@@ -281,6 +281,20 @@ class SqlStatementSplitterSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("statement splitting uses the session grammar for VECTOR") {
+    val firstStatement = "BEGIN SELECT CAST(NULL AS VECTOR(3, FLOAT))"
+    val compound = s"$firstStatement; SELECT 2; END"
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      val result = split(compound + ";")
+      assert(result.completeStatements == Seq(statement(compound)))
+      assert(result.partialStatement.isEmpty)
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      val statements = split(compound + ";").completeStatements
+      assert(statements.headOption.contains(statement(firstStatement)))
+    }
+  }
+
   test("BEGIN..END block followed by another statement") {
     val block = "BEGIN SELECT 1; END"
     val result = split(block + "; SELECT 99;")
@@ -288,6 +302,27 @@ class SqlStatementSplitterSuite extends SparkFunSuite with SQLHelper {
       statement(block),
       statement("SELECT 99")))
     assert(result.partialStatement.isEmpty)
+  }
+
+  test("BEGIN..END block with an optional reference") {
+    val block = "BEGIN SELECT a? FROM t; SELECT 1; END"
+    // With optional references, `a?` is a reference and the block is one statement.
+    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true") {
+      val result = split(block + "; SELECT 2;")
+      assert(result.completeStatements == Seq(statement(block), statement("SELECT 2")))
+      assert(result.partialStatement.isEmpty)
+    }
+    // Without them, `?` is a parameter marker, `SELECT a ? FROM t` is not a statement, and the
+    // input is split at every `;`, as before.
+    withSQLConf(SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "false") {
+      val result = split(block + "; SELECT 2;")
+      assert(result.completeStatements == Seq(
+        statement("BEGIN SELECT a? FROM t"),
+        statement("SELECT 1"),
+        statement("END"),
+        statement("SELECT 2")))
+      assert(result.partialStatement.isEmpty)
+    }
   }
 
   test("BEGIN..END block preceded by another statement") {

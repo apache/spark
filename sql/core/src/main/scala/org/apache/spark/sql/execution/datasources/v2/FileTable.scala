@@ -24,6 +24,7 @@ import org.apache.hadoop.fs.{FileStatus, Path}
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FileSourceOptions
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, Table, TableCapability}
 import org.apache.spark.sql.connector.catalog.TableCapability._
 import org.apache.spark.sql.connector.expressions.Transform
@@ -97,8 +98,12 @@ abstract class FileTable(
   }
 
   override lazy val schema: StructType = {
-    val caseSensitive = sparkSession.sessionState.conf.caseSensitiveAnalysis
+    val conf = sparkSession.sessionState.conf
+    val caseSensitive = conf.caseSensitiveAnalysis
     SchemaUtils.checkSchemaColumnNameDuplication(dataSchema, caseSensitive)
+    if (!conf.isUuidTypeEnabled && TypeUtils.containsUuid(dataSchema)) {
+      throw QueryCompilationErrors.unsupportedUuidTypeError()
+    }
     dataSchema.foreach { field =>
       if (!supportsDataType(field.dataType)) {
         throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(formatName, field)
@@ -212,7 +217,12 @@ abstract class FileTable(
       writeInfo.schema(),
       mergedOptions(writeInfo.options()),
       writeInfo.rowIdSchema(),
-      writeInfo.metadataSchema())
+      writeInfo.metadataSchema(),
+      writeInfo.columnUpdateSchema(),
+      isStreaming = writeInfo match {
+        case i: LogicalWriteInfoImpl => i.isStreaming
+        case _ => false
+      })
   }
 }
 

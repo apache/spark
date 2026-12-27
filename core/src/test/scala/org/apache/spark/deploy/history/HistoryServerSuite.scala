@@ -18,6 +18,7 @@ package org.apache.spark.deploy.history
 
 import java.io.{File, FileInputStream, FileWriter, InputStream, IOException}
 import java.net.{HttpURLConnection, URI, URL}
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.zip.ZipInputStream
 
@@ -120,6 +121,11 @@ abstract class HistoryServerSuite extends SparkFunSuite with BeforeAndAfter with
 
   before {
     if (server == null) {
+      // The provider of a test that failed before it set `server` keeps its store open.
+      // Stop it so that `init()` can open a store at the same path.
+      if (provider != null) {
+        provider.stop()
+      }
       init()
     }
   }
@@ -354,6 +360,28 @@ abstract class HistoryServerSuite extends SparkFunSuite with BeforeAndAfter with
     holdStatus._3 should be (Some("Hold status not available through the history server."))
   }
 
+  test("SPARK-61841: app UI action endpoints are not attached at global paths") {
+    // Start with no app loaded, so that the codes below come from the history server itself.
+    stop()
+    init()
+
+    // The paths the UI's forms post to. The trailing slash matters: without it, a handler
+    // attached at the path only redirects to add the slash, which hides the leak.
+    val actionPaths = Seq("/jobs/job/kill/", "/stages/stage/kill/", "/jobs/hold/", "/jobs/resume/")
+    def postCodes(basePath: String = ""): Seq[Int] = actionPaths.map { path =>
+      TestUtils.httpResponseCode(new URI(s"http://$localhost:$port$basePath$path").toURL, "POST")
+    }
+    val codesWithoutApp = postCodes()
+
+    // Loading an app attaches its UI handlers to the history server.
+    val appBasePath = "/history/local-1422981780767"
+    HistoryServerSuite.getUrl(new URI(s"http://$localhost:$port$appBasePath/jobs/").toURL)
+    assert(postCodes() === codesWithoutApp)
+    // They are attached under the app's base path instead, where a POST without the CSRF token
+    // is rejected.
+    assert(postCodes(appBasePath) === actionPaths.map(_ => HttpServletResponse.SC_FORBIDDEN))
+  }
+
   test("automatically retrieve uiRoot from request through Knox") {
     assert(sys.props.get("spark.ui.proxyBase").isEmpty,
       "spark.ui.proxyBase is defined but it should not for this UT")
@@ -453,7 +481,7 @@ abstract class HistoryServerSuite extends SparkFunSuite with BeforeAndAfter with
       .set(LOCAL_STORE_DIR, storeDir.getAbsolutePath())
       .remove(IS_TESTING)
       .set(HYBRID_STORE_DISK_BACKEND, diskBackend.toString)
-    val provider = new FsHistoryProvider(myConf)
+    provider = new FsHistoryProvider(myConf)
     val securityManager = HistoryServer.createSecurityManager(myConf)
 
     sc = new SparkContext("local", "test", myConf)
@@ -775,9 +803,34 @@ abstract class HistoryServerSuite extends SparkFunSuite with BeforeAndAfter with
     assert(conn.getResponseCode === 302)
     assert(conn.getHeaderField("Location") === "/")
   }
+
+  test("SPARK-59613: /static/sql resources are served on startup without loading any app") {
+    stop()
+    init()
+
+    val port = server.boundPort
+    Seq(
+      "allexecutionspage.js",
+      "executionpage.js",
+      "spark-sql-viz.css",
+      "spark-sql-viz.js",
+      "sql-table-utils.js").foreach { name =>
+      val url = new URI(s"http://$localhost:$port/static/sql/$name").toURL
+      assert(HistoryServerSuite.getUrl(url) === HistoryServerSuite.bundledStaticFile(s"sql/$name"),
+        s"$url did not return the bundled file")
+    }
+    assert(server.cacheMetrics.loadCount.getCount === 0, "no apps should be loaded")
+  }
 }
 
 object HistoryServerSuite {
+
+  /** Returns a file bundled under the core static resource dir, e.g. "sql/spark-sql-viz.js". */
+  def bundledStaticFile(relativePath: String): String = {
+    val in = getClass.getResourceAsStream(s"/${SparkUI.STATIC_RESOURCE_DIR}/$relativePath")
+    assert(in != null, s"missing bundled static file $relativePath")
+    Utils.tryWithResource(in)(s => new String(s.readAllBytes(), StandardCharsets.UTF_8))
+  }
 
   def getContentAndCode(url: URL): (Int, Option[String], Option[String]) = {
     val (code, in, errString) = connectAndGetInputStream(url)

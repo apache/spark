@@ -24,7 +24,9 @@ import org.apache.spark.sql.catalyst.plans.logical.{Assignment, UpdateTable}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.tags.DataSourceV2Test
 
+@DataSourceV2Test
 class AlignUpdateAssignmentsSuite extends AlignAssignmentsSuiteBase {
 
   test("align assignments (primitive types)") {
@@ -647,7 +649,7 @@ class AlignUpdateAssignmentsSuite extends AlignAssignmentsSuiteBase {
 
   private def parseAndAlignAssignments(query: String): Seq[Assignment] = {
     parseAndResolve(query) match {
-      case UpdateTable(_, assignments, _) => assignments
+      case UpdateTable(_, assignments, _, _) => assignments
       case plan => fail("Expected UpdateTable, but got:\n" + plan.treeString)
     }
   }

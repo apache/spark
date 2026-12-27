@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.optimizer.CollapseProject
 import org.apache.spark.sql.catalyst.plans.logical.Sample
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, SortMergeAsOfJoinExec,
   SortMergeJoinExec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
@@ -130,6 +131,58 @@ case class ProjectExec(projectList: Seq[NamedExpression], child: SparkPlan)
     copy(child = newChild)
 }
 
+/**
+ * The placement of the IsNotNull checks with `spark.sql.optimizer.evaluateNotNullChecksInOrder`
+ * (SPARK-60329): for each of `notNullPreds`, whether it can be generated at its position in the
+ * condition, and for each of `otherPreds`, whether the checks that precede it are generated
+ * before it, see `GeneratePredicateHelper.notNullCheckPlacement`. Both are indexed by position.
+ */
+private[execution] case class NotNullCheckPlacement(
+    atPosition: IndexedSeq[Boolean],
+    movesChecks: IndexedSeq[Boolean])
+
+/** A check or conjunct of a condition split by `GeneratePredicateHelper.splitNotNullPreds`. */
+private[sql] sealed trait PredicateStep
+
+private[sql] object PredicateStep {
+  /** The IsNotNull check at `index` in `notNullPreds`. */
+  case class NotNullCheck(index: Int) extends PredicateStep
+  /** A synthetic IsNotNull check on `attr`, see `GeneratePredicateHelper.generatePredicateCode`. */
+  case class SyntheticNotNullCheck(attr: Attribute) extends PredicateStep
+  /** The conjunct at `index` in `otherPreds`. */
+  case class Conjunct(index: Int) extends PredicateStep
+}
+
+/**
+ * The checks that `GeneratePredicateHelper.generatePredicateCode` generates before one of the
+ * other conjuncts, in their order: the checks written before it that it places there, see
+ * `precedingNotNullChecks`, a check or None for each column of `conjunct.references` in the order
+ * of that set, and the checks on expressions that it contains. The checks are indices in
+ * `notNullPreds`, and `referenceChecks` holds a `NotNullCheck` or a `SyntheticNotNullCheck`.
+ */
+private[sql] case class ConjunctChecks(
+    precedingChecks: Seq[Int],
+    referenceChecks: Seq[Option[PredicateStep]],
+    nestedChecks: Seq[Int])
+
+/**
+ * The order in which `GeneratePredicateHelper.generatePredicateCode` evaluates a condition split
+ * by `splitNotNullPreds`: the checks before each of the other conjuncts, then the checks left,
+ * by their indices in `notNullPreds`.
+ */
+private[sql] case class PredicateEvaluationOrder(
+    conjuncts: Seq[ConjunctChecks],
+    remainingChecks: Seq[Int]) {
+
+  /** The checks and conjuncts in the order in which they are evaluated. */
+  def steps: Seq[PredicateStep] = {
+    conjuncts.zipWithIndex.flatMap { case (checks, k) =>
+      checks.precedingChecks.map(PredicateStep.NotNullCheck) ++ checks.referenceChecks.flatten ++
+        checks.nestedChecks.map(PredicateStep.NotNullCheck) :+ PredicateStep.Conjunct(k)
+    } ++ remainingChecks.map(PredicateStep.NotNullCheck)
+  }
+}
+
 trait GeneratePredicateHelper extends PredicateHelper {
   self: CodegenSupport =>
 
@@ -156,19 +209,8 @@ trait GeneratePredicateHelper extends PredicateHelper {
    */
   protected def splitNotNullPreds(
       condition: Expression,
-      inputAttrs: AttributeSet): (Seq[Expression], Seq[Expression], Seq[Int]) = {
-    val notNullPreds = mutable.ArrayBuffer.empty[Expression]
-    val otherPreds = mutable.ArrayBuffer.empty[Expression]
-    val precedingNotNulls = mutable.ArrayBuffer.empty[Int]
-    splitConjunctivePredicates(condition).foreach {
-      case p @ IsNotNull(a) if isNullIntolerant(a) && a.references.subsetOf(inputAttrs) =>
-        notNullPreds += p
-      case p =>
-        otherPreds += p
-        precedingNotNulls += notNullPreds.length
-    }
-    (notNullPreds.toSeq, otherPreds.toSeq, precedingNotNulls.toSeq)
-  }
+      inputAttrs: AttributeSet): (Seq[Expression], Seq[Expression], Seq[Int]) =
+    GeneratePredicateHelper.splitNotNullPreds(condition, inputAttrs, ExpressionSet())
 
   /**
    * Whether evaluating `e` on a row can be observed other than through its value: it can raise
@@ -176,6 +218,81 @@ trait GeneratePredicateHelper extends PredicateHelper {
    * has to be evaluated on the rows, and in the order, that `And.eval` evaluates it on.
    */
   protected def mayRaise(e: Expression): Boolean = !ExprUtils.canEvaluateUnconditionally(e)
+
+  /**
+   * The columns of `inputAttrs` whose variables in `inputExprCode` are evaluated on demand, that
+   * is, whose code is not empty. The aggregate `FILTER` clause passes the attributes of the
+   * aggregation buffers before those of its input, with the variables of its input only, so the
+   * variables are paired with the last attributes.
+   */
+  private def deferredInputs(
+      inputAttrs: Seq[Attribute],
+      inputExprCode: Seq[ExprCode]): AttributeSet = {
+    assert(inputAttrs.length >= inputExprCode.length)
+    AttributeSet(inputAttrs.takeRight(inputExprCode.length).zip(inputExprCode).collect {
+      case (a, ev) if ev.code.nonEmpty => a
+    })
+  }
+
+  /**
+   * With `spark.sql.optimizer.evaluateNotNullChecksInOrder` (SPARK-60329), returns the placement of
+   * `notNullPreds` before `otherPreds`, or None without the config or without a check. A check can
+   * be generated at its position when it cannot raise itself and does not evaluate a computation
+   * that can. A conjunct moves the checks that precede it when evaluating it can be observed: it
+   * `mayRaise`, or evaluates a computation that can. `inputExprCode` must be the input variables of
+   * the predicate before any code is generated for it: a variable whose code is not empty is
+   * evaluated on demand, so a check or a conjunct on its column evaluates the expression that
+   * computes it, see `deferredMayRaise`. Each column is judged once.
+   */
+  protected def notNullCheckPlacement(
+      notNullPreds: Seq[Expression],
+      otherPreds: Seq[Expression],
+      inputAttrs: Seq[Attribute],
+      inputExprCode: Seq[ExprCode]): Option[NotNullCheckPlacement] = {
+    // Without a check to place, `precedingNotNullChecks` never reads the placement.
+    if (conf.evaluateNotNullChecksInOrder && notNullPreds.nonEmpty) {
+      val deferred = deferredInputs(inputAttrs, inputExprCode)
+      val raisingDeferred = mutable.HashMap.empty[Attribute, Boolean]
+      def computesRaising(e: Expression): Boolean = e.references.exists { a =>
+        deferred.contains(a) && raisingDeferred.getOrElseUpdate(a, deferredMayRaise(a))
+      }
+      Some(GeneratePredicateHelper.notNullCheckPlacement(
+        notNullPreds, otherPreds, mayRaise, computesRaising))
+    } else {
+      None
+    }
+  }
+
+  /**
+   * Whether the expression that computes the column `attr`, which this stage evaluates on
+   * demand, can raise: a projection alias, or a result of an aggregate, possibly through an
+   * operator that forwards the variables of its child, such as a filter, a sample or a limit.
+   * A column read from the input of the stage, a scan, a columnar batch or an exchange, cannot,
+   * except one that a batch scan checks under standard CHAR/VARCHAR semantics when it is read
+   * (see `FileSourceScanExec.checksColumnarValues`). Any other operator is not looked into, and
+   * its columns are taken to raise.
+   */
+  private def deferredMayRaise(attr: Attribute): Boolean = {
+    def readsCheckedColumn(transition: ColumnarToRowExec, e: Expression): Boolean = {
+      transition.fileScanInput.exists { scan =>
+        scan.checksColumnarValues && e.references.exists(a =>
+          scan.normalizedAttributeIds.contains(a.exprId))
+      }
+    }
+    def resolve(plan: SparkPlan, e: Expression): Option[Expression] = plan match {
+      case p: ProjectExec => resolve(p.child, replaceAlias(e, getAliasMap(p.projectList)))
+      case f: FilterExec => resolve(f.child, e)
+      case s: SampleExec => resolve(s.child, e)
+      case l: BaseLimitExec => resolve(l.child, e)
+      // The inputs of the result expressions, the grouping keys and the aggregation buffers, are
+      // evaluated before them.
+      case a: BaseAggregateExec => Some(replaceAlias(e, getAliasMap(a.resultExpressions)))
+      case c: ColumnarToRowExec if readsCheckedColumn(c, e) => None
+      case _: InputAdapter | _: ColumnarToRowExec | _: LeafExecNode => Some(e)
+      case _ => None
+    }
+    self.children.headOption.flatMap(resolve(_, attr)).forall(mayRaise)
+  }
 
   /**
    * Returns a fresh name for the flag that records a conjunct evaluated to NULL, or None if the
@@ -195,12 +312,46 @@ trait GeneratePredicateHelper extends PredicateHelper {
       otherPreds: Seq[Expression],
       boundOtherPreds: Seq[Expression],
       notNullPreds: Seq[Expression]): Option[String] = {
-    val firstNullable = boundOtherPreds.indexWhere(_.nullable)
-    if (conf.legacyFilterShortCircuitOnNullConjunct || firstNullable == -1 ||
-        !(otherPreds.drop(firstNullable + 1).exists(mayRaise) || notNullPreds.exists(mayRaise))) {
-      None
-    } else {
+    if (GeneratePredicateHelper.needsNullConjunctFlag(otherPreds, boundOtherPreds, notNullPreds,
+        conf.legacyFilterShortCircuitOnNullConjunct, mayRaise)) {
       Some(ctx.freshName("nullConjunct"))
+    } else {
+      None
+    }
+  }
+
+  /**
+   * Generates the states of the common subexpressions `commonExprs` to eliminate, for
+   * `generatePredicateCode`, with the code of the input columns hidden so no state carries a
+   * column's code. Generating a state reads the columns it needs from `ctx.currentVars`,
+   * taking their code into the state's own code (or, when the states are split into functions,
+   * into `exprCodesNeedEvaluate`). If it took a column's code, `generatePredicateCode` could no
+   * longer load the column itself: a conjunct before the first state that references the column
+   * would read it undeclared, and two states reading the same column would declare it twice.
+   *
+   * So the states are generated with `ctx.currentVars` swapped for copies whose code is blank;
+   * `input` keeps its code, and the states read only the columns' variables.
+   * `exprCodesNeedEvaluate`, which only the split fills, is then empty, as asserted, and is not
+   * emitted, unlike in `ProjectExec` and `ExpandExec`, which evaluate their states up front:
+   * `generatePredicateCode` loads each column, and a split state takes the columns it reads as
+   * parameters. Copies that keep the code would not do: kept inline, a state would declare a
+   * column that `generatePredicateCode` declares too, and split, the column's code would reach
+   * `exprCodesNeedEvaluate`. This hiding is the precondition `generatePredicateCode` documents
+   * for `subExprStates`, done here so a caller need not repeat it.
+   */
+  protected def subExprStatesToEliminate(
+      ctx: CodegenContext,
+      commonExprs: Seq[Expression],
+      input: Seq[ExprCode]): Map[ExpressionEquals, SubExprEliminationState] = {
+    val savedVars = ctx.currentVars
+    ctx.currentVars = input.map(_.copy(code = EmptyBlock)).toIndexedSeq
+    try {
+      val subExprs = ctx.commonSubexpressionEliminationForWholeStageCodegen(commonExprs)
+      assert(subExprs.exprCodesNeedEvaluate.isEmpty,
+        "the states must not carry the code of an input column, see subExprStatesToEliminate")
+      subExprs.states
+    } finally {
+      ctx.currentVars = savedVars
     }
   }
 
@@ -231,59 +382,18 @@ trait GeneratePredicateHelper extends PredicateHelper {
   }
 
   /**
-   * Returns the checks of `notNullPreds` that precede the k-th other conjunct `conjunct` in the
-   * condition and are not generated yet, and marks them generated, when `afterNullable` is set
-   * and the conjunct or one of these checks `mayRaise`, or Nil.
-   *
-   * With the NULL-conjunct flag, a NULL conjunct no longer drops the row, so the conjuncts after
-   * it are evaluated in the order of the condition, as `And.eval` does: a FALSE IsNotNull check
-   * drops the row before an error a later conjunct raises on it (SPARK-60315). `afterNullable`
-   * is set once a conjunct that can be NULL has been generated. The conjuncts before it are
-   * never reached after a NULL conjunct, so the checks before them keep the lazy placement. So
-   * do the checks before a conjunct when neither it nor one of them can raise: their order is
-   * not observable, and the checks are still generated before the next conjunct that can raise.
-   *
-   * The exception to the order is a check on a column, or on an expression over the column, that
-   * a later conjunct references: the check on the column is generated before the first such
-   * conjunct even when it is written after it, since the conjunct is bound with the column
-   * non-nullable, and so before the conjuncts between that one and its own position. The check
-   * is never NULL, so it only drops a row that `And.eval` drops too, unless one of these
-   * conjuncts raises an error on the row first. Also, the first conjunct that can be NULL keeps
-   * the checks on the expressions it contains before it (SPARK-51356).
-   */
-  protected def precedingNotNullChecks(
-      notNullPreds: Seq[Expression],
-      precedingNotNulls: Seq[Int],
-      k: Int,
-      conjunct: Expression,
-      afterNullable: Boolean,
-      generated: Array[Boolean]): Seq[Expression] = {
-    if (afterNullable) {
-      val pending = notNullPreds.take(precedingNotNulls(k)).zipWithIndex.filterNot {
-        case (_, idx) => generated(idx)
-      }
-      if (pending.nonEmpty && (mayRaise(conjunct) || pending.exists(p => mayRaise(p._1)))) {
-        pending.map { case (p, idx) =>
-          generated(idx) = true
-          p
-        }
-      } else {
-        Nil
-      }
-    } else {
-      Nil
-    }
-  }
-
-  /**
    * Generates the code that jumps out of the enclosing loop body, with `continue`, unless every
-   * conjunct of a condition, split by `splitNotNullPreds`, is TRUE on the row. This is the only
-   * place that decides the order in which the conjuncts and the IsNotNull checks are evaluated.
+   * conjunct of a condition, split by `splitNotNullPreds`, is TRUE on the row, in the order of
+   * `GeneratePredicateHelper.evaluationOrder`, the only place that decides the order in which the
+   * conjuncts and the IsNotNull checks are evaluated.
    *
    * The caller binds `otherPreds` against the output with the checked columns, those of
    * `nonNullAttrExprIds`, tightened to non-nullable, in `boundOtherPreds`. `subExprStates` holds
    * the states of the common subexpressions to eliminate from `boundOtherPreds`, if any. The
-   * caller must have evaluated the input variables they read before this code.
+   * caller must have generated them with the code of the input columns hidden (see
+   * `subExprStatesToEliminate`), so no state carries a column's code; this code then loads each
+   * column itself, before the first check or conjunct that reads it, and a state after the loads
+   * of the first conjunct that always evaluates it (4).
    *
    * The conjuncts are generated one by one, loading a column only when it is needed, so that a
    * FALSE conjunct skips the rest. This is very perf sensitive. The invariants:
@@ -291,19 +401,29 @@ trait GeneratePredicateHelper extends PredicateHelper {
    *     is bound with the column non-nullable. A column that only a check on an expression over
    *     it covers gets a synthetic check instead, so that the expression, which may be expensive
    *     or raise an error, is not evaluated on a row that an earlier conjunct drops.
-   *  2. A check on an expression that a conjunct contains is generated before the conjunct
-   *     (SPARK-51356).
+   *  2. A check on an expression that a conjunct contains is generated before the conjunct when
+   *     the expression cannot raise (SPARK-51356), or when it is written before the conjunct,
+   *     together with the checks before it, see `precedingNotNullChecks` (SPARK-60377).
+   *     Otherwise, the check is left to (6), as in (1).
    *  3. With the NULL-conjunct flag, once a conjunct that can be NULL is generated, the checks
    *     are evaluated in the order of the condition, as `And.eval` does (SPARK-60315): the ones
    *     written before a conjunct go before it, see `precedingNotNullChecks`, and (2) does not
    *     move a check written after it.
-   *  4. A common subexpression is evaluated right before the first conjunct that references it,
-   *     so not on a row that an earlier conjunct drops, and after the checks of that conjunct:
-   *     its state is computed with the checked columns non-nullable, and would otherwise hold
-   *     the NULL of such a column, which the code reading the state does not expect.
+   *  4. A common subexpression is evaluated right before the first conjunct that always
+   *     evaluates it, see `CodegenContext.firstReferencingExpression`, so not on a row that an
+   *     earlier conjunct drops, and after the checks of that conjunct: its state is computed with
+   *     the checked columns non-nullable, and would otherwise hold the NULL of such a column,
+   *     which the code reading the state does not expect. A conjunct reads only the states
+   *     evaluated before it, and evaluates its other occurrences itself, such as one in a branch
+   *     of its CASE WHEN, so that it does not raise an error there on a row where the branch is
+   *     not taken (SPARK-60774).
    *  5. The checks are bound with the nullability the child produced, unlike the states, so they
    *     are generated without the states.
    *  6. The checks left are generated after all the conjuncts.
+   *  7. With `spark.sql.optimizer.evaluateNotNullChecksInOrder`, the checks written before a
+   *     conjunct whose evaluation is observable go before it when they cannot raise, see
+   *     `precedingNotNullChecks` (SPARK-60329). `inputExprCode` must then be the input
+   *     variables before any code is generated for them, see `notNullCheckPlacement`.
    */
   protected def generatePredicateCode(
       ctx: CodegenContext,
@@ -317,14 +437,32 @@ trait GeneratePredicateHelper extends PredicateHelper {
       subExprStates: Map[ExpressionEquals, SubExprEliminationState] = Map.empty): String = {
     // The IsNotNull checks are never NULL, so only `otherPreds` can need the flag.
     val nullFlag = nullConjunctFlag(ctx, otherPreds, boundOtherPreds, notNullPreds)
+    val placement = notNullCheckPlacement(notNullPreds, otherPreds, inputAttrs, inputExprCode)
 
-    // The states by the index of the first conjunct that references them. Evaluating a state
-    // evaluates the states it depends on first and clears the code of each, so a state that an
-    // earlier conjunct evaluated is not evaluated again.
-    val statesByFirstUse: Map[Int, Seq[SubExprEliminationState]] =
-      subExprStates.toSeq.groupBy { case (subExpr, _) =>
-        ctx.firstReferencingExpression(boundOtherPreds, subExpr)
-      }.map { case (k, states) => k -> states.map(_._2) }
+    // The states by the index of the first conjunct that always evaluates them. Evaluating a
+    // state evaluates the states it depends on first and clears the code of each, so a state
+    // that an earlier conjunct evaluated is not evaluated again.
+    val subExprsByFirstUse: Map[Int, Seq[ExpressionEquals]] =
+      subExprStates.keys.toSeq.groupBy(ctx.firstReferencingExpression(boundOtherPreds, _))
+    // The subexpressions whose states are evaluated before a conjunct: those of the conjunct
+    // itself and of the earlier ones, and the subexpressions they contain, whose states they
+    // evaluate first.
+    val evaluatedSubExprs = mutable.HashSet.empty[ExpressionEquals]
+    // Marks `subExpr` and, recursively, the subexpressions whose states its state evaluates first:
+    // those its expression contains, as `commonSubexpressionEliminationForWholeStageCodegen` finds
+    // the children of a state, so the closure is the one `evaluateSubExprEliminationState` walks.
+    // One hop is not enough: a state can hold the state of a subexpression through a copy of it
+    // that lacks a subexpression the latter holds, e.g. `(a + c) + b` for `(a + b) + c` under the
+    // canonicalization of a commutative operator.
+    def markEvaluated(subExpr: ExpressionEquals): Unit = {
+      if (evaluatedSubExprs.add(subExpr)) {
+        subExprStates.keys.foreach { dep =>
+          if (dep != subExpr && subExpr.e.exists(e => ExpressionEquals(e) == dep)) {
+            markEvaluated(dep)
+          }
+        }
+      }
+    }
 
     /** Generates code with `states` as the common subexpressions that it reads. */
     def withSubExprStates(states: Map[ExpressionEquals, SubExprEliminationState])(
@@ -345,7 +483,7 @@ trait GeneratePredicateHelper extends PredicateHelper {
     /**
      * Generates code for `c`, given as `bound` after binding against the attributes whose
      * nullability it is generated with, after `subExprsCode`, the code of the states it is the
-     * first to reference. A NULL value sets `flag`, or drops the row if None.
+     * first to always evaluate. A NULL value sets `flag`, or drops the row if None.
      */
     def genPredicate(
         c: Expression,
@@ -375,73 +513,46 @@ trait GeneratePredicateHelper extends PredicateHelper {
     }
 
     // TODO: revisit this. We can consider reordering predicates as well.
-    val generatedIsNotNullChecks = new Array[Boolean](notNullPreds.length)
-    val extraIsNotNullAttrs = mutable.Set[Attribute]()
-    var nullableSeen = false
-    val generated = otherPreds.zip(boundOtherPreds).zipWithIndex.map { case ((c, bound), k) =>
-      val afterNullable = nullFlag.isDefined && nullableSeen
-      val precedingChecks = precedingNotNullChecks(
-        notNullPreds, precedingNotNulls, k, c, afterNullable,
-        generatedIsNotNullChecks).map(genNotNull).mkString("\n").trim
-      nullableSeen ||= bound.nullable
-
-      val nullChecks = c.references.map { r =>
-        val idx = notNullPreds.indexWhere {
-          case IsNotNull(n) => n.semanticEquals(r)
-          case _ => false
-        }
-        if (idx != -1 && !generatedIsNotNullChecks(idx)) {
-          generatedIsNotNullChecks(idx) = true
+    val order = GeneratePredicateHelper.evaluationOrder(notNullPreds, otherPreds,
+      boundOtherPreds, precedingNotNulls, nonNullAttrExprIds, placement, nullFlag.isDefined,
+      mayRaise)
+    def genChecks(indices: Seq[Int]): String =
+      indices.map(idx => genNotNull(notNullPreds(idx))).mkString("\n").trim
+    val generated = otherPreds.zip(boundOtherPreds).zip(order.conjuncts).zipWithIndex.map {
+      case (((c, bound), checks), k) =>
+        val precedingChecks = genChecks(checks.precedingChecks)
+        val nullChecks = checks.referenceChecks.map {
           // Use the child's output. The nullability is what the child produced.
-          genNotNull(notNullPreds(idx))
-        } else if ((idx == -1 || !afterNullable) && nonNullAttrExprIds.contains(r.exprId) &&
-            !extraIsNotNullAttrs.contains(r)) {
-          // A synthetic check for a column covered only by a check on an expression, or, before
-          // the flag applies, for a column whose check was generated before an earlier predicate.
-          // After a predicate that can be NULL, the check generated by `precedingNotNullChecks`
-          // already covers the column.
-          extraIsNotNullAttrs += r
-          genNotNull(IsNotNull(r))
-        } else {
-          ""
+          case Some(PredicateStep.NotNullCheck(idx)) => genNotNull(notNullPreds(idx))
+          case Some(PredicateStep.SyntheticNotNullCheck(r)) => genNotNull(IsNotNull(r))
+          case _ => ""
+        }.mkString("\n").trim
+        val nestedNullChecks = genChecks(checks.nestedChecks)
+
+        val firstUses = subExprsByFirstUse.getOrElse(k, Nil)
+        val subExprsCode = if (firstUses.isEmpty) "" else {
+          ctx.evaluateSubExprEliminationState(firstUses.map(subExprStates)) + "\n"
         }
-      }.mkString("\n").trim
+        firstUses.foreach(markEvaluated)
 
-      // A check on an expression that the predicate contains is generated before the predicate
-      // (SPARK-51356). After a predicate that can be NULL, the checks written before this one
-      // are generated above when one of them or the predicate can raise, and a check written
-      // after it is left to the remaining checks, as `And.eval` evaluates it after the
-      // predicate, so that it does not raise an error on a row that the predicate drops. The
-      // columns of the expression are covered by the checks above.
-      val nestedNullChecks = if (afterNullable) "" else notNullPreds.zipWithIndex.collect {
-        case (p @ IsNotNull(n), idx)
-            if !generatedIsNotNullChecks(idx) && !n.isInstanceOf[Attribute] &&
-              c.exists(_.semanticEquals(n)) =>
-          generatedIsNotNullChecks(idx) = true
-          genNotNull(p)
-      }.mkString("\n").trim
-
-      val subExprsCode = statesByFirstUse.get(k).map { states =>
-        ctx.evaluateSubExprEliminationState(states) + "\n"
-      }.getOrElse("")
-
-      // Here we use *this* operator's output with this output's nullability since we already
-      // enforced them with the IsNotNull checks above.
-      val predicate = withSubExprStates(subExprStates) {
-        genPredicate(c, bound, nullFlag, subExprsCode)
-      }
-      s"""
-         |$precedingChecks
-         |$nullChecks
-         |$nestedNullChecks
-         |$predicate
-       """.stripMargin.trim
+        // Here we use *this* operator's output with this output's nullability since we already
+        // enforced them with the IsNotNull checks above.
+        val predicate = withSubExprStates(subExprStates.filter(s => evaluatedSubExprs(s._1))) {
+          genPredicate(c, bound, nullFlag, subExprsCode)
+        }
+        s"""
+           |$precedingChecks
+           |$nullChecks
+           |$nestedNullChecks
+           |$predicate
+         """.stripMargin.trim
     }.mkString("\n")
 
     // A check on an expression is also left here when its columns got synthetic checks: those
     // only make the tightened binding safe, and the expression itself can still be NULL.
+    val remaining = order.remainingChecks.toSet
     val nullChecks = notNullPreds.zipWithIndex.map { case (c, idx) =>
-      if (!generatedIsNotNullChecks(idx)) {
+      if (remaining.contains(idx)) {
         genNotNull(c)
       } else {
         ""
@@ -454,6 +565,279 @@ trait GeneratePredicateHelper extends PredicateHelper {
          |$nullChecks
        """.stripMargin,
       nullFlag)
+  }
+}
+
+/** A filter predicate and whether it can be NULL at its position in the evaluation order. */
+private[sql] case class FilterStep(predicate: Expression, canBeNull: Boolean)
+
+/**
+ * The checks and conjuncts of a filter in evaluation order. If `nullDropsRow`, a NULL step drops
+ * the row without evaluating later steps. Otherwise, a NULL result drops the row at the end.
+ */
+private[sql] case class FilterEvaluation(
+    steps: Seq[FilterStep],
+    nullDropsRow: Boolean)
+
+private[sql] object GeneratePredicateHelper extends PredicateHelper {
+
+  /**
+   * See `GeneratePredicateHelper.splitNotNullPreds` of the trait. The null checks of
+   * `conjunctNullChecks` stay among the other conjuncts.
+   */
+  def splitNotNullPreds(
+      condition: Expression,
+      inputAttrs: AttributeSet,
+      conjunctNullChecks: ExpressionSet): (Seq[Expression], Seq[Expression], Seq[Int]) = {
+    val notNullPreds = mutable.ArrayBuffer.empty[Expression]
+    val otherPreds = mutable.ArrayBuffer.empty[Expression]
+    val precedingNotNulls = mutable.ArrayBuffer.empty[Int]
+    splitConjunctivePredicates(condition).foreach {
+      case p @ IsNotNull(a) if isNullIntolerant(a) && a.references.subsetOf(inputAttrs) &&
+          !conjunctNullChecks.contains(p) =>
+        notNullPreds += p
+      case p =>
+        otherPreds += p
+        precedingNotNulls += notNullPreds.length
+    }
+    (notNullPreds.toSeq, otherPreds.toSeq, precedingNotNulls.toSeq)
+  }
+
+  /**
+   * The placement of `notNullPreds` before `otherPreds` with
+   * `spark.sql.optimizer.evaluateNotNullChecksInOrder`, see `notNullCheckPlacement` of the trait,
+   * where `computesRaising` tells whether an expression evaluates a computation that can raise.
+   */
+  def notNullCheckPlacement(
+      notNullPreds: Seq[Expression],
+      otherPreds: Seq[Expression],
+      mayRaise: Expression => Boolean,
+      computesRaising: Expression => Boolean): NotNullCheckPlacement = {
+    NotNullCheckPlacement(
+      notNullPreds.map(p => !mayRaise(p) && !computesRaising(p)).toIndexedSeq,
+      otherPreds.map(c => mayRaise(c) || computesRaising(c)).toIndexedSeq)
+  }
+
+  /** Whether the condition needs the NULL-conjunct flag, see `nullConjunctFlag` of the trait. */
+  def needsNullConjunctFlag(
+      otherPreds: Seq[Expression],
+      boundOtherPreds: Seq[Expression],
+      notNullPreds: Seq[Expression],
+      legacyShortCircuit: Boolean,
+      mayRaise: Expression => Boolean): Boolean = {
+    val firstNullable = boundOtherPreds.indexWhere(_.nullable)
+    !(legacyShortCircuit || firstNullable == -1 ||
+      !(otherPreds.drop(firstNullable + 1).exists(mayRaise) || notNullPreds.exists(mayRaise)))
+  }
+
+  /**
+   * Returns the checks of `notNullPreds` that precede the k-th other conjunct `conjunct` in the
+   * condition, are not generated yet, and are to be generated before it, and marks them
+   * generated. The checks are otherwise generated lazily, before the first conjunct that
+   * references their column, or after all conjuncts, so that a column is not loaded until a
+   * conjunct needs it. `And.eval` evaluates the condition in its order instead, so a check is
+   * generated at its position when the difference is observable:
+   *
+   *  - With `spark.sql.optimizer.evaluateNotNullChecksInOrder`, before a conjunct that
+   *    `placement` moves the checks before, the pending checks that it allows at their position,
+   *    see `notNullCheckPlacement` (SPARK-60329). Such a check only drops a row before an error
+   *    the conjunct raises on it, as `And.eval` does. With the config,
+   *    `InferFiltersFromConstraints` places an inferred check just before the first conjunct at
+   *    which the conjuncts so far imply it, so it does not load its column any earlier. A check
+   *    that is not allowed at its position keeps the lazy placement, so on a row on which it
+   *    raises, a check after it can drop the row first, where `And.eval` raises the error of the
+   *    earlier check. Codegen then raises less than `And.eval`, as it does when a later conjunct
+   *    drops such a row.
+   *  - With the NULL-conjunct flag, a NULL conjunct no longer drops the row, so the conjuncts
+   *    after it are evaluated in the order of the condition: a FALSE IsNotNull check drops the
+   *    row before an error a later conjunct raises on it (SPARK-60315). Once a conjunct that can
+   *    be NULL has been generated (`afterNullable`), all the pending checks before a conjunct
+   *    are generated when it or one of them `mayRaise`. The conjuncts before the first one that
+   *    can be NULL are never reached after a NULL conjunct, so the checks before them keep the
+   *    lazy placement.
+   *  - Before a conjunct that contains the expression of a check on an expression that can raise,
+   *    the check and the pending checks before it, when it is written before the conjunct
+   *    (SPARK-60377). `And.eval` evaluates the check before the conjunct, so that the conjunct
+   *    does not raise an error on a row that the check drops, as in
+   *    `a[i] IS NOT NULL AND coalesce(a[i], cast(s AS INT)) > 0`. The checks before it are
+   *    generated with it, in their order, so that it is not evaluated, and does not raise, on a
+   *    row that one of them drops. A check that can raise among them is then evaluated before
+   *    the conjunct too, as with `And.eval`. A check written after the conjunct keeps the lazy
+   *    placement, so that it does not raise an error on a row that the conjunct drops.
+   *
+   * The exception to the order is a check on a column, or on an expression over the column, that
+   * a later conjunct references: the check on the column is generated before the first such
+   * conjunct even when it is written after it, since the conjunct is bound with the column
+   * non-nullable, and so before the conjuncts between that one and its own position. The check
+   * is never NULL, so it only drops a row that `And.eval` drops too, unless one of these
+   * conjuncts raises an error on the row first. Also, the first conjunct that can be NULL keeps
+   * before it the checks on the expressions it contains that cannot raise (SPARK-51356), and
+   * those generated here.
+   */
+  private def precedingNotNullChecks(
+      notNullPreds: Seq[Expression],
+      precedingNotNulls: Seq[Int],
+      placement: Option[NotNullCheckPlacement],
+      k: Int,
+      conjunct: Expression,
+      afterNullable: Boolean,
+      generated: Array[Boolean],
+      mayRaise: Expression => Boolean): Seq[Int] = {
+    lazy val pending = notNullPreds.take(precedingNotNulls(k)).zipWithIndex.filterNot {
+      case (_, idx) => generated(idx)
+    }
+    // Without the config, only the NULL-conjunct flag moves the checks, and with it, only a
+    // conjunct that `placement` moves the checks before. `pending` is built only then.
+    val positioned = if ((!afterNullable && !placement.exists(_.movesChecks(k))) ||
+        pending.isEmpty) {
+      Nil
+    } else if (afterNullable && (mayRaise(conjunct) || pending.exists(p => mayRaise(p._1)))) {
+      pending
+    } else if (placement.exists(_.movesChecks(k))) {
+      pending.filter { case (_, idx) => placement.get.atPosition(idx) }
+    } else {
+      Nil
+    }
+    // The last pending check on an expression that can raise and that the conjunct contains. It
+    // is generated with the pending checks before it, and `positioned` keeps those after it.
+    // After a NULL conjunct, all the pending checks are generated when one of them can raise.
+    val lastRequired = if (afterNullable) -1 else {
+      notNullPreds.take(precedingNotNulls(k)).zipWithIndex.collect {
+        case (IsNotNull(n), idx) if !generated(idx) && !n.isInstanceOf[Attribute] &&
+            mayRaise(n) && conjunct.exists(_.semanticEquals(n)) => idx
+      }.lastOption.getOrElse(-1)
+    }
+    val toGenerate = if (lastRequired < 0) {
+      positioned
+    } else {
+      val positionedIndices = positioned.map(_._2).toSet
+      pending.filter { case (_, idx) =>
+        idx <= lastRequired || positionedIndices.contains(idx)
+      }
+    }
+    toGenerate.map { case (_, idx) =>
+      generated(idx) = true
+      idx
+    }
+  }
+
+  /**
+   * The order in which `generatePredicateCode` of the trait evaluates a condition split by
+   * `splitNotNullPreds`, with the arguments it takes and the placement and the NULL-conjunct flag
+   * it decides. It decides nothing else about the order, so a planner can read it.
+   */
+  def evaluationOrder(
+      notNullPreds: Seq[Expression],
+      otherPreds: Seq[Expression],
+      boundOtherPreds: Seq[Expression],
+      precedingNotNulls: Seq[Int],
+      nonNullAttrExprIds: Seq[ExprId],
+      placement: Option[NotNullCheckPlacement],
+      nullConjunctFlag: Boolean,
+      mayRaise: Expression => Boolean): PredicateEvaluationOrder = {
+    val generated = new Array[Boolean](notNullPreds.length)
+    val extraIsNotNullAttrs = mutable.Set[Attribute]()
+    var nullableSeen = false
+    val conjuncts = otherPreds.zip(boundOtherPreds).zipWithIndex.map { case ((c, bound), k) =>
+      val afterNullable = nullConjunctFlag && nullableSeen
+      val preceding = precedingNotNullChecks(notNullPreds, precedingNotNulls, placement, k, c,
+        afterNullable, generated, mayRaise)
+      // The column of a check generated here needs no synthetic check below.
+      extraIsNotNullAttrs ++= preceding.map(notNullPreds).collect {
+        case IsNotNull(a: Attribute) => a
+      }
+      nullableSeen ||= bound.nullable
+
+      // Iterate the set rather than calling `toSeq`, which sorts by name, so the checks follow the
+      // order in which the conjunct mentions its columns, as `generatePredicateCode` has always
+      // emitted them. `toList` forces the map here, since each step marks the checks it generates.
+      val referenceChecks = c.references.iterator.map { r =>
+        val idx = notNullPreds.indexWhere {
+          case IsNotNull(n) => n.semanticEquals(r)
+          case _ => false
+        }
+        if (idx != -1 && !generated(idx)) {
+          generated(idx) = true
+          Some(PredicateStep.NotNullCheck(idx))
+        } else if ((idx == -1 || !afterNullable) && nonNullAttrExprIds.contains(r.exprId) &&
+            !extraIsNotNullAttrs.contains(r)) {
+          // A synthetic check for a column covered only by a check on an expression, or, before
+          // the flag applies, for a column whose check was generated before an earlier predicate.
+          // A check that `precedingNotNullChecks` generated, after a predicate that can be NULL or
+          // with `spark.sql.optimizer.evaluateNotNullChecksInOrder`, already covers the column.
+          extraIsNotNullAttrs += r
+          Some(PredicateStep.SyntheticNotNullCheck(r))
+        } else {
+          None
+        }
+      }.toList
+
+      // A check on an expression that the predicate contains is generated before the predicate
+      // when the expression cannot raise, such as a struct field (SPARK-51356). Such a check
+      // only drops a row earlier, and the columns it reads are loaded before the predicate
+      // anyway. A check on an expression that can raise is generated above, with the checks
+      // before it, when it is written before the predicate, see `precedingNotNullChecks`, and is
+      // otherwise left to the remaining checks, so that it does not raise an error on a row that
+      // a conjunct drops (SPARK-60377), see (1) of `generatePredicateCode`.
+      // After a predicate that can be NULL, the checks written before this one are generated
+      // above when one of them or the predicate can raise, and a check written after it is left
+      // to the remaining checks, as `And.eval` evaluates it after the predicate. The columns of
+      // the expression are covered by the checks above.
+      val nestedChecks = if (afterNullable) Nil else notNullPreds.zipWithIndex.collect {
+        case (IsNotNull(n), idx)
+            if !generated(idx) && !n.isInstanceOf[Attribute] && !mayRaise(n) &&
+              c.exists(_.semanticEquals(n)) =>
+          generated(idx) = true
+          idx
+      }
+      ConjunctChecks(preceding, referenceChecks, nestedChecks)
+    }
+    PredicateEvaluationOrder(conjuncts, notNullPreds.indices.filterNot(idx => generated(idx)))
+  }
+
+  /**
+   * The checks and conjuncts of `condition` in the order in which a `FilterExec` over a child
+   * with the output `inputAttrs` evaluates them, for a planner that evaluates a prefix of them
+   * ahead of the filter. When the filter is whole-stage compiled (`compiled`), the order is
+   * `evaluationOrder`, with the columns of the child read from its input, which cannot raise.
+   * Otherwise the filter evaluates `condition` in its order, as `And.eval` does. `mayRaise` judges
+   * the conjuncts as `GeneratePredicateHelper.mayRaise` of the trait does, unless the planner
+   * models a computation that the conjuncts do not hold, such as one it moves into the child.
+   * Likewise, the compiled order evaluates the null checks of `conjunctNullChecks` as conjuncts,
+   * at their position, as it does a null check on an expression that is not null-intolerant,
+   * such as one that the planner moves into the child.
+   */
+  def filterEvaluation(
+      condition: Expression,
+      inputAttrs: Seq[Attribute],
+      compiled: Boolean,
+      conf: SQLConf,
+      mayRaise: Expression => Boolean,
+      conjunctNullChecks: ExpressionSet = ExpressionSet()): FilterEvaluation = {
+    if (!compiled) {
+      val conjuncts = splitConjunctivePredicates(condition)
+      return FilterEvaluation(conjuncts.map(c => FilterStep(c, c.nullable)), nullDropsRow = false)
+    }
+    val (notNullPreds, otherPreds, precedingNotNulls) =
+      splitNotNullPreds(condition, AttributeSet(inputAttrs), conjunctNullChecks)
+    val nonNullAttrExprIds = notNullPreds.flatMap(_.references).distinct.map(_.exprId)
+    val output = outputWithNullability(inputAttrs, nonNullAttrExprIds)
+    val boundOtherPreds = otherPreds.map(BindReferences.bindReference(_, output))
+    val placement = if (conf.evaluateNotNullChecksInOrder && notNullPreds.nonEmpty) {
+      Some(notNullCheckPlacement(notNullPreds, otherPreds, mayRaise, _ => false))
+    } else {
+      None
+    }
+    val nullFlag = needsNullConjunctFlag(otherPreds, boundOtherPreds, notNullPreds,
+      conf.legacyFilterShortCircuitOnNullConjunct, mayRaise)
+    val order = evaluationOrder(notNullPreds, otherPreds, boundOtherPreds, precedingNotNulls,
+      nonNullAttrExprIds, placement, nullFlag, mayRaise)
+    FilterEvaluation(order.steps.map {
+      case PredicateStep.NotNullCheck(idx) => FilterStep(notNullPreds(idx), canBeNull = false)
+      case PredicateStep.SyntheticNotNullCheck(attr) =>
+        FilterStep(IsNotNull(attr), canBeNull = false)
+      case PredicateStep.Conjunct(k) => FilterStep(otherPreds(k), boundOtherPreds(k).nullable)
+    }, nullDropsRow = !nullFlag)
   }
 }
 
@@ -476,8 +860,8 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     otherPreds.map(BindReferences.bindReference(_, output))
 
   // CSE analysis of `boundOtherPreds`, built once and reused. `doConsume` consults it to decide
-  // whether any common subexpression is worth eliminating; when one is, the same analysis is
-  // handed to `subexpressionEliminationForWholeStageCodegen` rather than rebuilt. `@transient`
+  // whether any common subexpression is worth eliminating; when one is, the same analysis
+  // provides the subexpressions to eliminate rather than being rebuilt. `@transient`
   // because `EquivalentExpressions` is not serializable (and this is driver-only codegen state).
   @transient private lazy val otherPredsEquivalentExpressions: EquivalentExpressions = {
     val equivalentExpressions = new EquivalentExpressions
@@ -495,7 +879,15 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"))
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
-    child.asInstanceOf[CodegenSupport].inputRDDs()
+    // FileSourceStrategy puts this filter directly above a row scan that normalizes CHAR/VARCHAR,
+    // which keeps separate guards for a compiled and an interpreted filter when the two differ.
+    // Whole-stage codegen asks for these inputs only once the stage's code compiled and passed
+    // the method-size check, so the compiled guards are taken here, see
+    // `FileSourceScanExec.compiledFilterInput`.
+    FileSourceScanExec.compiledFilterInput(child) match {
+      case Some(input) => Seq(input)
+      case None => child.asInstanceOf[CodegenSupport].inputRDDs()
+    }
   }
 
   protected override def doProduce(ctx: CodegenContext): String = {
@@ -506,28 +898,29 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     val numOutput = metricTerm(ctx, "numOutputRows")
 
     // Eliminate the common subexpressions of `otherPreds` only when one of them is not cheap,
-    // per `CollapseProject.isCheap`. Elimination has a cost: the input columns of `otherPreds`
-    // are all evaluated at the top of the row loop, below, while without it each column is
-    // loaded lazily, just before the first conjunct that needs it, and not at all on a row that
-    // an earlier conjunct drops. Sharing a cheap subexpression, such as the struct field of
-    // `s.x > 5 AND s.x < 100`, does not pay for that. A column that conjuncts share is never a
-    // common subexpression, as `EquivalentExpressions` skips leaf expressions.
-    // `subexpressionElimination.filterExec.enabled` turns this off independently of
-    // subexpression elimination elsewhere.
+    // per `CollapseProject.isCheap`. Kept inline, a state computes the repeated expression once,
+    // before the first conjunct that always evaluates it, instead of at each occurrence, so it adds
+    // no local variable, but when the code of the states together exceeds `methodSplitThreshold`
+    // and the parameters of each fit in a Java method, each common subexpression becomes a
+    // method with up to two mutable fields, which is known only once the states are generated,
+    // after this gate. Sharing a cheap subexpression, such as the struct field of
+    // `s.x > 5 AND s.x < 100`, does not pay for that, since computing it again is a slot read.
+    // A column that conjuncts share is never a common subexpression, as `EquivalentExpressions`
+    // skips leaf expressions. `subexpressionElimination.filterExec.enabled` turns this off
+    // independently of subexpression elimination elsewhere.
+    // Only the common subexpressions that `conjunctSubexpressionsToEliminate` keeps are eliminated
+    // and count here: e.g., one that no conjunct always evaluates is evaluated where it occurs
+    // (SPARK-60774).
+    lazy val commonExprs = ctx.conjunctSubexpressionsToEliminate(
+      boundOtherPreds, otherPredsEquivalentExpressions.getCommonSubexpressions)
     val eliminateSubExprs = conf.subexpressionEliminationEnabled &&
       conf.subexpressionEliminationFilterExecEnabled && otherPreds.nonEmpty &&
-      otherPredsEquivalentExpressions.getCommonSubexpressions.exists(!CollapseProject.isCheap(_))
+      commonExprs.exists(!CollapseProject.isCheap(_))
 
-    val (inputVarsEvalCode, subExprStates) = if (eliminateSubExprs) {
-      // Evaluate the input variables before the states are generated: generating a state takes
-      // the code of the input variables it reads, and the conjuncts read the same variables.
-      val otherPredInputAttrs = AttributeSet(otherPreds.flatMap(_.references))
-      val evalCode = evaluateRequiredVariables(child.output, input, otherPredInputAttrs)
-      val subExprs =
-        ctx.subexpressionEliminationForWholeStageCodegen(otherPredsEquivalentExpressions)
-      (evalCode, subExprs.states)
+    val subExprStates = if (eliminateSubExprs) {
+      subExprStatesToEliminate(ctx, commonExprs, input)
     } else {
-      ("", Map.empty[ExpressionEquals, SubExprEliminationState])
+      Map.empty[ExpressionEquals, SubExprEliminationState]
     }
 
     val predicateCode = generatePredicateCode(
@@ -546,7 +939,6 @@ case class FilterExec(condition: Expression, child: SparkPlan)
     // Note: wrap in "do { } while (false);", so the generated checks can jump out with "continue;"
     s"""
        |do {
-       |  $inputVarsEvalCode
        |  $predicateCode
        |  $numOutput.add(1);
        |  ${consume(ctx, resultVars)}
@@ -557,13 +949,26 @@ case class FilterExec(condition: Expression, child: SparkPlan)
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
     val evaluatorFactory = new FilterEvaluatorFactory(condition, child.output, numOutputRows)
-    if (conf.usePartitionEvaluator) {
-      child.execute().mapPartitionsWithEvaluator(evaluatorFactory)
-    } else {
-      child.execute().mapPartitionsWithIndexInternal { (index, iter) =>
-        val evaluator = evaluatorFactory.createEvaluator()
-        evaluator.eval(index, iter)
-      }
+    // The interpreted filter runs on the batch rows of the normalizing scan below before they are
+    // copied, so a row it rejects has only the CHAR/VARCHAR values the filter reads normalized or
+    // checked, and only the rows it keeps are copied with all their columns, see
+    // `ColumnarToRowExec.executeWithFilter`. The transition is the child of this filter under
+    // NO_CODEGEN or after a compiled stage falls back at run time. When whole-stage codegen leaves
+    // out only this filter, the transition sits in a stage of its own, which this skips, so that
+    // stage reports no pipeline time.
+    child match {
+      case transition: ColumnarToRowExec if transition.hasNormalizedFileInput =>
+        transition.executeWithFilter(evaluatorFactory)
+      case WholeStageCodegenExec(transition: ColumnarToRowExec)
+          if transition.hasNormalizedFileInput =>
+        transition.executeWithFilter(evaluatorFactory)
+      case _ if conf.usePartitionEvaluator =>
+        child.execute().mapPartitionsWithEvaluator(evaluatorFactory)
+      case _ =>
+        child.execute().mapPartitionsWithIndexInternal { (index, iter) =>
+          val evaluator = evaluatorFactory.createEvaluator()
+          evaluator.eval(index, iter)
+        }
     }
   }
 

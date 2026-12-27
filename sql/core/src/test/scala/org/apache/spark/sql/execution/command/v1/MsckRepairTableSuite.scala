@@ -19,8 +19,14 @@ package org.apache.spark.sql.execution.command.v1
 
 import java.io.File
 
-import org.apache.spark.sql.Row
+import org.apache.hadoop.fs.{FileStatus, Path, RawLocalFileSystem}
+
+import org.apache.spark.SparkRuntimeException
+import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils.DEFAULT_PARTITION_NAME
 import org.apache.spark.sql.execution.command
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.util.Utils
 
 /**
@@ -67,10 +73,92 @@ trait MsckRepairTableSuiteBase extends command.MsckRepairTableSuiteBase {
       checkAnswer(sql(s"SELECT col, part FROM $t"), Seq(Row(1, 1), Row(0, 2)))
     }
   }
+
+  test("SPARK-62953: refresh cache when a later batch of partition adding fails") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (col INT, part INT) $defaultUsing PARTITIONED BY (part)")
+      sql(s"INSERT INTO $t PARTITION (part=0) SELECT 0")
+      cacheRelation(t)
+      copyPartition(t, "part=0", "part=1")
+      copyPartition(t, "part=0", "part=")
+      withSQLConf(
+        SQLConf.ADD_PARTITION_BATCH_SIZE.key -> "1",
+        "fs.file.impl" -> classOf[DescendingListingFileSystem].getName,
+        "fs.file.impl.disable.cache" -> "true") {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"MSCK REPAIR TABLE $t")
+          },
+          condition = "INVALID_PARTITION_SPEC",
+          parameters = Map(
+            "details" -> "The spec ([part=]) contains an empty partition column value"))
+      }
+      checkPartitions(t, Map("part" -> "0"), Map("part" -> "1"))
+      checkCachedRelation(t, Seq(Row(0, 0), Row(0, 1)))
+    }
+  }
+
+  test("SPARK-62953: refresh cache when SYNC PARTITIONS fails after dropping partitions") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (col INT, part INT) $defaultUsing PARTITIONED BY (part)")
+      sql(s"INSERT INTO $t PARTITION (part=0) SELECT 0")
+      sql(s"INSERT INTO $t PARTITION (part=1) SELECT 1")
+      cacheRelation(t)
+      copyPartition(t, "part=0", "part=")
+      deletePartitionDir(t, "part=1")
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"MSCK REPAIR TABLE $t SYNC PARTITIONS")
+        },
+        condition = "INVALID_PARTITION_SPEC",
+        parameters = Map(
+          "details" -> "The spec ([part=]) contains an empty partition column value"))
+      checkPartitions(t, Map("part" -> "0"))
+      checkCachedRelation(t, Seq(Row(0, 0)))
+    }
+  }
 }
 
 /**
  * The class contains tests for the `MSCK REPAIR TABLE` command to check
  * V1 In-Memory table catalog.
  */
-class MsckRepairTableSuite extends MsckRepairTableSuiteBase with CommandSuiteBase
+class MsckRepairTableSuite extends MsckRepairTableSuiteBase with CommandSuiteBase {
+  test("SPARK-62815: reject a NULL partition directory for a NOT NULL partition column") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (c INT, p INT NOT NULL) $defaultUsing PARTITIONED BY (p)")
+      sql(s"INSERT INTO $t PARTITION (p = 0) SELECT 0")
+      copyPartition(t, "p=0", s"p=$DEFAULT_PARTITION_NAME")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql(s"MSCK REPAIR TABLE $t")
+          },
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> "\np\n"))
+      }
+      checkPartitions(t, Map("p" -> "0"))
+    }
+  }
+
+  test("SPARK-62815: accept an already registered NULL partition of a NOT NULL partition column") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (c INT, p INT NOT NULL) $defaultUsing PARTITIONED BY (p)")
+      sql(s"INSERT INTO $t PARTITION (p = 0) SELECT 0")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+        sql(s"ALTER TABLE $t ADD PARTITION (p = NULL)")
+      }
+      copyPartition(t, "p=0", "p=1")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        sql(s"MSCK REPAIR TABLE $t")
+      }
+      checkPartitions(t, Map("p" -> "0"), Map("p" -> "1"), Map("p" -> DEFAULT_PARTITION_NAME))
+    }
+  }
+}
+
+// Lists entries in descending name order to make the order of partition directories stable.
+class DescendingListingFileSystem extends RawLocalFileSystem {
+  override def listStatus(f: Path): Array[FileStatus] =
+    super.listStatus(f).sortBy(_.getPath.getName).reverse
+}

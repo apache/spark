@@ -1625,6 +1625,11 @@ public class ParquetVectorUpdaterFactory {
     }
   }
 
+  /** Identity decoder for framework types stored as fixed-length byte arrays. */
+  public static ParquetVectorUpdater fixedLenByteArrayUpdater(int length) {
+    return new FixedLenByteArrayUpdater(length);
+  }
+
   private static class FixedLenByteArrayUpdater implements ParquetVectorUpdater {
     private final int arrayLen;
 

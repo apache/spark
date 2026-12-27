@@ -74,7 +74,8 @@ object GenerateOrdering extends CodeGenerator[Seq[SortOrder], BaseOrdering] with
     ctx.currentVars = null
     // SPARK-33260: To avoid unpredictable modifications to `ctx` when `ordering` is a Stream, we
     // use `toIndexedSeq` to make the transformation eager.
-    ordering.toIndexedSeq.map(_.child.genCode(ctx))
+    // Give each side its own stateful expressions so evaluating one key cannot overwrite the other.
+    ctx.generateExpressions(ordering.toIndexedSeq.map(_.child))
   }
 
   /**

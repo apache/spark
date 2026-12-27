@@ -2,81 +2,81 @@
 Benchmark ZStandardCompressionCodec
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 25.0.4+7-LTS on Linux 6.17.0-1022-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 Benchmark ZStandardCompressionCodec:                    Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 --------------------------------------------------------------------------------------------------------------------------------------
-Compression 10000 times at level 1 without buffer pool            685            693           9          0.0       68495.8       1.0X
-Compression 10000 times at level 2 without buffer pool            729            731           2          0.0       72854.9       0.9X
-Compression 10000 times at level 3 without buffer pool            823            824           1          0.0       82301.4       0.8X
-Compression 10000 times at level 1 with buffer pool               602            605           3          0.0       60220.4       1.1X
-Compression 10000 times at level 2 with buffer pool               636            638           2          0.0       63564.6       1.1X
-Compression 10000 times at level 3 with buffer pool               742            743           1          0.0       74186.5       0.9X
+Compression 10000 times at level 1 without buffer pool            693            695           2          0.0       69287.4       1.0X
+Compression 10000 times at level 2 without buffer pool            734            735           1          0.0       73410.4       0.9X
+Compression 10000 times at level 3 without buffer pool            853            858           4          0.0       85330.5       0.8X
+Compression 10000 times at level 1 with buffer pool               609            610           2          0.0       60898.8       1.1X
+Compression 10000 times at level 2 with buffer pool               643            644           1          0.0       64320.0       1.1X
+Compression 10000 times at level 3 with buffer pool               765            770           9          0.0       76495.5       0.9X
 
-OpenJDK 64-Bit Server VM 25.0.4+7-LTS on Linux 6.17.0-1022-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 Benchmark ZStandardCompressionCodec:                        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------------------------
-Decompression 10000 times from level 1 without buffer pool            652            652           1          0.0       65167.1       1.0X
-Decompression 10000 times from level 2 without buffer pool            645            648           3          0.0       64479.4       1.0X
-Decompression 10000 times from level 3 without buffer pool            652            652           0          0.0       65158.1       1.0X
-Decompression 10000 times from level 1 with buffer pool               573            574           1          0.0       57323.5       1.1X
-Decompression 10000 times from level 2 with buffer pool               572            573           1          0.0       57192.9       1.1X
-Decompression 10000 times from level 3 with buffer pool               572            574           2          0.0       57240.0       1.1X
+Decompression 10000 times from level 1 without buffer pool            648            649           1          0.0       64831.6       1.0X
+Decompression 10000 times from level 2 without buffer pool            647            648           1          0.0       64685.5       1.0X
+Decompression 10000 times from level 3 without buffer pool            649            649           1          0.0       64870.2       1.0X
+Decompression 10000 times from level 1 with buffer pool               566            567           2          0.0       56599.1       1.1X
+Decompression 10000 times from level 2 with buffer pool               565            567           3          0.0       56512.9       1.1X
+Decompression 10000 times from level 3 with buffer pool               564            567           2          0.0       56422.3       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.4+7-LTS on Linux 6.17.0-1022-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 Parallel Compression at level 3:          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parallel Compression with 0 workers                  72             74           1          0.0      564993.8       1.0X
-Parallel Compression with 1 workers                  72             75           3          0.0      560325.2       1.0X
-Parallel Compression with 2 workers                  54             57           3          0.0      424336.8       1.3X
-Parallel Compression with 4 workers                  48             51           2          0.0      375598.6       1.5X
-Parallel Compression with 8 workers                  47             50           2          0.0      364974.5       1.5X
-Parallel Compression with 16 workers                 47             51           2          0.0      369351.1       1.5X
+Parallel Compression with 0 workers                  69             71           2          0.0      536938.2       1.0X
+Parallel Compression with 1 workers                  68             71           4          0.0      533649.5       1.0X
+Parallel Compression with 2 workers                  65             71           6          0.0      506195.9       1.1X
+Parallel Compression with 4 workers                  68             74           6          0.0      531988.0       1.0X
+Parallel Compression with 8 workers                  86             88           2          0.0      667988.7       0.8X
+Parallel Compression with 16 workers                114            117           2          0.0      886874.1       0.6X
 
-OpenJDK 64-Bit Server VM 25.0.4+7-LTS on Linux 6.17.0-1022-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 Parallel Compression at level 9:          Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Parallel Compression with 0 workers                 263            264           1          0.0     2054467.0       1.0X
-Parallel Compression with 1 workers                 300            301           1          0.0     2344391.1       0.9X
-Parallel Compression with 2 workers                 166            174           7          0.0     1298543.1       1.6X
-Parallel Compression with 4 workers                 161            165           3          0.0     1259485.5       1.6X
-Parallel Compression with 8 workers                 162            168           4          0.0     1267148.5       1.6X
-Parallel Compression with 16 workers                166            169           2          0.0     1295491.4       1.6X
+Parallel Compression with 0 workers                 242            245           3          0.0     1892236.5       1.0X
+Parallel Compression with 1 workers                 326            335           7          0.0     2547743.9       0.7X
+Parallel Compression with 2 workers                 200            208          11          0.0     1565772.0       1.2X
+Parallel Compression with 4 workers                 200            207           8          0.0     1561531.6       1.2X
+Parallel Compression with 8 workers                 218            228          12          0.0     1705558.0       1.1X
+Parallel Compression with 16 workers                230            236           7          0.0     1798198.7       1.1X
 
-OpenJDK 64-Bit Server VM 25.0.4+7-LTS on Linux 6.17.0-1022-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 Compression at level 1:                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Compression by strategy -1                           60             62           2          0.0      472420.7       1.0X
-Compression by strategy 1                            59             61           1          0.0      463814.3       1.0X
-Compression by strategy 3                            93             94           1          0.0      727981.1       0.6X
-Compression by strategy 5                           253            255           2          0.0     1977012.0       0.2X
-Compression by strategy 7                           301            303           1          0.0     2353865.5       0.2X
-Compression by strategy 9                           303            304           1          0.0     2368279.4       0.2X
+Compression by strategy -1                           60             62           1          0.0      472572.1       1.0X
+Compression by strategy 1                            61             62           0          0.0      475190.1       1.0X
+Compression by strategy 3                            90             92           3          0.0      701119.7       0.7X
+Compression by strategy 5                           254            257           2          0.0     1985610.2       0.2X
+Compression by strategy 7                           256            259           2          0.0     1999926.1       0.2X
+Compression by strategy 9                           256            257           1          0.0     2001231.5       0.2X
 
-OpenJDK 64-Bit Server VM 25.0.4+7-LTS on Linux 6.17.0-1022-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 Compression at level 3:                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Compression by strategy -1                           71             72           1          0.0      556827.6       1.0X
-Compression by strategy 1                            60             61           1          0.0      466520.4       1.2X
-Compression by strategy 3                            93             94           1          0.0      723961.9       0.8X
-Compression by strategy 5                           259            261           1          0.0     2026244.8       0.3X
-Compression by strategy 7                           311            313           2          0.0     2430870.3       0.2X
-Compression by strategy 9                           310            312           1          0.0     2423793.5       0.2X
+Compression by strategy -1                           68             70           1          0.0      533814.0       1.0X
+Compression by strategy 1                            61             62           1          0.0      474451.5       1.1X
+Compression by strategy 3                            90             94           4          0.0      701386.9       0.8X
+Compression by strategy 5                           242            250          10          0.0     1894253.9       0.3X
+Compression by strategy 7                           274            279           4          0.0     2142138.7       0.2X
+Compression by strategy 9                           273            275           1          0.0     2135206.2       0.3X
 
-OpenJDK 64-Bit Server VM 25.0.4+7-LTS on Linux 6.17.0-1022-azure
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
 AMD EPYC 7763 64-Core Processor
 Compression at level 9:                   Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-Compression by strategy -1                          261            262           1          0.0     2036948.4       1.0X
-Compression by strategy 1                            60             62           1          0.0      472012.4       4.3X
-Compression by strategy 3                            93             95           1          0.0      728252.9       2.8X
-Compression by strategy 5                           262            263           1          0.0     2046583.8       1.0X
-Compression by strategy 7                           314            317           1          0.0     2457023.3       0.8X
-Compression by strategy 9                           309            314           2          0.0     2415788.7       0.8X
+Compression by strategy -1                          242            244           3          0.0     1892975.3       1.0X
+Compression by strategy 1                            62             63           1          0.0      485275.4       3.9X
+Compression by strategy 3                            90             91           1          0.0      701940.9       2.7X
+Compression by strategy 5                           242            244           1          0.0     1892639.3       1.0X
+Compression by strategy 7                           277            278           2          0.0     2162525.5       0.9X
+Compression by strategy 9                           276            278           3          0.0     2158775.4       0.9X
 
 

@@ -19,7 +19,7 @@ github:
   description: "Apache Spark - A unified analytics engine for large-scale data processing"
   homepage: https://spark.apache.org/
   collaborators:
-    # Triage lets this bot remove the ai-review-requested label after posting an AI review.
+    # Being a collaborator lets committers request a review from this bot to get an AI review.
     - spark-test
   features:
     issues: true
@@ -39,6 +39,7 @@ github:
     rebase: false
   ghp_branch: master
   ghp_path: /docs
+  autolink_jira: SPARK
 
 notifications:
   pullrequests: reviews@spark.apache.org

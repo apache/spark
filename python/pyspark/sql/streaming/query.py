@@ -16,9 +16,10 @@
 #
 
 import json
+import math
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from pyspark.errors import PySparkValueError, StreamingQueryException
+from pyspark.errors import PySparkTypeError, PySparkValueError, StreamingQueryException
 from pyspark.errors.exceptions.captured import (
     StreamingQueryException as CapturedStreamingQueryException,
 )
@@ -33,6 +34,23 @@ if TYPE_CHECKING:
 # TODO: Add StreamingCheckpointManager to __all__ once we add streaming checkpoint manager to the
 # public API
 __all__ = ["StreamingQuery", "StreamingQueryManager"]
+
+
+def _validate_timeout(timeout: Any) -> None:
+    if not isinstance(timeout, (int, float)):
+        raise PySparkTypeError(
+            errorClass="NOT_EXPECTED_TYPE",
+            messageParameters={
+                "arg_name": "timeout",
+                "expected_type": "float or int",
+                "arg_type": type(timeout).__name__,
+            },
+        )
+    if isinstance(timeout, float) and not math.isfinite(timeout):
+        raise PySparkValueError(
+            errorClass="VALUE_NOT_FINITE",
+            messageParameters={"arg_name": "timeout", "arg_value": str(timeout)},
+        )
 
 
 class StreamingQuery:
@@ -217,12 +235,13 @@ class StreamingQuery:
         >>> sq.stop()
         """
         if timeout is not None:
-            if not isinstance(timeout, (int, float)) or timeout <= 0:
+            _validate_timeout(timeout)
+            if timeout <= 0:
                 raise PySparkValueError(
                     errorClass="VALUE_NOT_POSITIVE",
                     messageParameters={"arg_name": "timeout", "arg_value": type(timeout).__name__},
                 )
-            return self._jsq.awaitTermination(int(timeout * 1000))
+            return self._jsq.awaitTermination(max(1, int(timeout * 1000)))
         else:
             return self._jsq.awaitTermination()
 
@@ -595,7 +614,8 @@ class StreamingQueryManager:
         >>> sq.stop()
         """
         if timeout is not None:
-            if not isinstance(timeout, (int, float)) or timeout < 0:
+            _validate_timeout(timeout)
+            if timeout < 0:
                 raise PySparkValueError(
                     errorClass="VALUE_NOT_POSITIVE",
                     messageParameters={"arg_name": "timeout", "arg_value": type(timeout).__name__},

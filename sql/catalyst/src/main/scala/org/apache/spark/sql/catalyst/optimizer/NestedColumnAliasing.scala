@@ -185,9 +185,23 @@ object NestedColumnAliasing {
       plan: LogicalPlan,
       nestedFieldToAlias: Map[Expression, Alias],
       attrToAliases: AttributeMap[Seq[Alias]]): LogicalPlan = {
-    plan.withNewChildren(plan.children.map { plan =>
-      Project(plan.output.flatMap(a => attrToAliases.getOrElse(a, Seq(a))), plan)
-    }).transformExpressions {
+    val newPlan = plan match {
+      // `unrequiredChildIndex` holds positions in the child output, which shift when an attribute
+      // is replaced by its aliases. The aliases of an unrequired attribute are unrequired too.
+      case g: Generate =>
+        val unrequired = g.unrequiredChildIndex.toSet
+        val newChildOutput = g.child.output.zipWithIndex.flatMap { case (a, i) =>
+          attrToAliases.getOrElse(a, Seq(a)).map(_ -> unrequired.contains(i))
+        }
+        g.copy(
+          unrequiredChildIndex = newChildOutput.zipWithIndex.collect { case ((_, true), i) => i },
+          child = Project(newChildOutput.map(_._1), g.child))
+      case _ =>
+        plan.withNewChildren(plan.children.map { plan =>
+          Project(plan.output.flatMap(a => attrToAliases.getOrElse(a, Seq(a))), plan)
+        })
+    }
+    newPlan.transformExpressions {
       case f: ExtractValue if nestedFieldToAlias.contains(f.canonicalized) =>
         nestedFieldToAlias(f.canonicalized).toAttribute
     }
@@ -308,7 +322,10 @@ object NestedColumnAliasing {
    */
   private def totalFieldNum(dataType: DataType): Int = dataType match {
     case _: AtomicType => 1
+    // A FILE counts its fields, so that accessing one of them, such as `f.uri`, is aliased.
+    case _: FileType => FileType.FIELDS.length
     case StructType(fields) => fields.map(f => totalFieldNum(f.dataType)).sum
+    case SqlObjectType(fields) => fields.map(f => totalFieldNum(f.dataType)).sum
     case ArrayType(elementType, _) => totalFieldNum(elementType)
     case MapType(keyType, valueType, _) => totalFieldNum(keyType) + totalFieldNum(valueType)
     case _ => 1 // UDT and others
@@ -373,6 +390,27 @@ object GeneratorNestedColumnAliasing {
       val pushedThrough = NestedColumnAliasing.rewritePlanWithAliases(
         plan, attrToExtractValuesNotOnGenerator)
 
+      // A FILE or OBJECT is not pruned, so a field extractor cannot be pushed into a FILE or
+      // OBJECT that the generator produces directly, such as an element of an `ARRAY<FILE>` or
+      // `ARRAY<OBJECT>`: there is no field of the element to push the FILE or OBJECT out of. A
+      // FILE or OBJECT read out of a field of the element is different, even when a lookup reads
+      // it, such as `d.files[0].uri`: the pushed field is the one that holds it (`docs.files`),
+      // the reads above the generator are redirected onto the retyped output, and the
+      // `hasStaleRead` check below keeps the input whole if a read is left on the old type. The
+      // project list is walked only when the generator output holds a FILE or OBJECT.
+      def isOpaque(dt: DataType): Boolean =
+        dt.isInstanceOf[FileType] || dt.isInstanceOf[SqlObjectType]
+      val accessesGeneratorOpaqueField =
+        g.qualifiedGeneratorOutput.exists(_.dataType.existsRecursively(isOpaque)) &&
+          projectList.exists(_.exists {
+            case GetStructField(c, _, _) if isOpaque(c.dataType) =>
+              c.isInstanceOf[Attribute] && c.references.subsetOf(generatorOutputSet)
+            case _ => false
+          })
+      if (accessesGeneratorOpaqueField) {
+        return Some(pushedThrough)
+      }
+
       // We cannot push through if the child of generator is `MapType`.
       g.generator.children.head.dataType match {
         case _: MapType => return Some(pushedThrough)
@@ -391,6 +429,11 @@ object GeneratorNestedColumnAliasing {
         // (nested GetStructField including the current level, all other nested GetStructField)
         def helper(e: Expression): (Seq[Expression], Seq[Expression]) = e match {
           case _: AttributeReference => (Seq(e), Seq.empty)
+          // A FILE or OBJECT is not pruned into its fields, so the chain ends there for every
+          // enclosing level.
+          case gsf: GetStructField if isOpaque(gsf.child.dataType) =>
+            val child_res = helper(gsf.child)
+            (Seq.empty, child_res._1 ++ child_res._2)
           case gsf: GetStructField =>
             val child_res = helper(gsf.child)
             (child_res._1.map(p => gsf.withNewChildren(Seq(p))), child_res._2)
@@ -443,15 +486,35 @@ object GeneratorNestedColumnAliasing {
                 "with original generator output.")
             val updatedGenerate = rewrittenG.copy(generatorOutput = updatedGeneratorOutput)
 
-            // Replace nested column accessor with generator output.
+            // Replace nested column accessor with generator output. The pushed field was picked
+            // by canonical form, which ignores the field name as spelled in the query, so reads
+            // that differ only in letter case (`d.f` and `d.F`) must be matched the same way.
             val attrExprIdsOnGenerator = attrToExtractValuesOnGenerator.keys.map(_.exprId).toSet
             val updatedProject = p.withNewChildren(Seq(updatedGenerate)).transformExpressions {
-              case f: GetStructField if nestedFieldsOnGenerator.contains(f) =>
+              case f: GetStructField if f.semanticEquals(nestedFieldOnGenerator) =>
                 updatedGenerate.output
                   .find(a => attrExprIdsOnGenerator.contains(a.exprId))
                   .getOrElse(f)
             }
-            Some(updatedProject)
+            // A read that the de-duplication dropped before the pushed field was chosen, such as
+            // `d.m[d.k].x` beside `d.k`, is not rewritten and still reads the old element type.
+            // Keep the generator input whole when any read of the retyped generator output
+            // has a type other than the one the updated generator produces.
+            val updatedOutputTypes = updatedGenerate.output
+              .filter(a => attrExprIdsOnGenerator.contains(a.exprId))
+              .map(a => a.exprId -> a.dataType).toMap
+            val hasStaleRead = updatedProject.expressions.exists(_.exists {
+              case a: Attribute =>
+                updatedOutputTypes.get(a.exprId).exists(_ != a.dataType)
+              // An extractor that reads a child of a type it does not accept is not rewritten
+              // to the new element type either.
+              case e: GetArrayItem => !e.child.dataType.isInstanceOf[ArrayType]
+              case e: GetMapValue => !e.child.dataType.isInstanceOf[MapType]
+              case e: GetStructField =>
+                !(e.child.dataType.isInstanceOf[StructType] || isOpaque(e.child.dataType))
+              case _ => false
+            })
+            if (hasStaleRead) Some(pushedThrough) else Some(updatedProject)
 
           case other =>
             // We should not reach here.

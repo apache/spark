@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.util
 
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.jdk.CollectionConverters._
@@ -43,10 +44,10 @@ private[sql] object ArrowUtils {
    * (Array, Struct, Map).
    *
    * Note: This checks compatibility with toArrowField(), not toArrowType(). Types like
-   * GeometryType, GeographyType, and VariantType are not supported by toArrowType() (which only
-   * handles primitive Arrow types), but ARE supported by toArrowField() which converts them to
-   * Arrow Struct representations with metadata. Since Arrow cache uses toArrowField() via
-   * toArrowSchema() to create the schema, these types are supported.
+   * GeometryType, GeographyType, VariantType and FileType are not supported by toArrowType()
+   * (which only handles primitive Arrow types), but ARE supported by toArrowField() which
+   * converts them to Arrow Struct representations with metadata. Since Arrow cache uses
+   * toArrowField() via toArrowSchema() to create the schema, these types are supported.
    */
   def isSupportedByArrow(dt: DataType): Boolean = {
     dt match {
@@ -67,7 +68,7 @@ private[sql] object ArrowUtils {
 
       // Complex types - recursively check element types
       case ArrayType(elementType, _) => isSupportedByArrow(elementType)
-      case StructType(fields) => fields.forall(f => isSupportedByArrow(f.dataType))
+      case StructLike(fields) => fields.forall(f => isSupportedByArrow(f.dataType))
       case MapType(keyType, valueType, _) =>
         isSupportedByArrow(keyType) && isSupportedByArrow(valueType)
 
@@ -77,6 +78,7 @@ private[sql] object ArrowUtils {
       case _: GeometryType => true // Converted to Struct with srid + wkb fields
       case _: GeographyType => true // Converted to Struct with srid + wkb fields
       case _: VariantType => true // Converted to Struct with value + metadata fields
+      case _: FileType => true // Converted to Struct with the FILE fields, see toArrowField
 
       // Unsupported types
       case _ => false
@@ -178,6 +180,11 @@ private[sql] object ArrowUtils {
   // `timestampNanosStructKey`, the tag lives on a child field so it cannot collide with user
   // metadata on the struct itself.
   private val calendarIntervalStructKey = "SPARK::calendarInterval::struct"
+  // Tags of the Arrow representation of a FILE, both on the uri child: `file` ("true") marks the
+  // struct as a FILE and `file_mode` carries the FileTypeMode ("external" or "unknown"; absent or
+  // unrecognized reads as unknown). They are part of the wire format shared with other clients.
+  private val fileKey = "file"
+  private val fileModeKey = "file_mode"
   private def toArrowMetaData(metadata: Metadata) = {
     if (metadata != null && !metadata.isEmpty) {
       Map(metadataKey -> metadata.json).asJava
@@ -266,6 +273,36 @@ private[sql] object ArrowUtils {
   }
 
   /**
+   * Builds the Arrow struct representation of a FILE: a struct of the nullable children of
+   * `FileType.FIELDS`, in that order, with the `file` and `file_mode` tags on the uri child (see
+   * `isFileField`). Unlike the lossless structs it does not depend on `losslessInternalTypes`, as
+   * FILE has no other Arrow representation. The string and binary children follow `largeVarTypes`
+   * like any other column.
+   */
+  private def toFileStructField(
+      name: String,
+      fileType: FileType,
+      nullable: Boolean,
+      metadata: Metadata,
+      largeVarTypes: Boolean): Field = {
+    val fieldType =
+      new FieldType(nullable, ArrowType.Struct.INSTANCE, null, toArrowMetaData(metadata))
+    val children = FileType.FIELDS.map { f =>
+      val childType = toArrowType(f.dataType, null, largeVarTypes)
+      val tags =
+        if (f.name == FileType.FIELDS(FileType.URI_INDEX).name) {
+          Map(
+            fileKey -> "true",
+            fileModeKey -> fileType.mode.name.toLowerCase(Locale.ROOT)).asJava
+        } else {
+          null
+        }
+      new Field(f.name, new FieldType(f.nullable, childType, null, tags), Seq.empty[Field].asJava)
+    }
+    new Field(name, fieldType, children.toSeq.asJava)
+  }
+
+  /**
    * Builds the lossless Arrow struct representation of a CalendarInterval: a struct of (months:
    * int32, days: int32, microseconds: int64) -- the type's own field layout, mirroring the
    * default in-memory cache's CALENDAR_INTERVAL ColumnType. The default Interval(MONTH_DAY_NANO)
@@ -333,7 +370,9 @@ private[sql] object ArrowUtils {
               largeVarTypes,
               Metadata.empty,
               losslessInternalTypes)).asJava)
-      case StructType(fields) =>
+      // OBJECT has no marker in Arrow, so `fromArrowField` reads it back as a STRUCT. Callers that
+      // need the logical type must keep the Spark schema, as the Arrow cache does.
+      case StructLike(fields) =>
         val fieldType =
           new FieldType(nullable, ArrowType.Struct.INSTANCE, null, toArrowMetaData(metadata))
         new Field(
@@ -432,6 +471,7 @@ private[sql] object ArrowUtils {
           Seq(
             toArrowField("value", BinaryType, false, timeZoneId, largeVarTypes),
             new Field("metadata", metadataFieldType, Seq.empty[Field].asJava)).asJava)
+      case f: FileType => toFileStructField(name, f, nullable, metadata, largeVarTypes)
       case CalendarIntervalType if losslessInternalTypes =>
         toCalendarIntervalStructField(name, nullable, metadata)
       case t: TimestampNTZNanosType if losslessInternalTypes =>
@@ -507,6 +547,44 @@ private[sql] object ArrowUtils {
       child.getName == "wkb" && child.getMetadata.getOrDefault("geography", "false") == "true"
     }
   }
+
+  /**
+   * Whether the Arrow struct field is the representation of a FILE built by `toArrowField`: the
+   * six children of `FileType.FIELDS`, in that order and with the matching Arrow types (strings
+   * may be large or view variants, as `fromArrowType` accepts them), all nullable, and the `file`
+   * tag on `uri`. Anything else, such as a reordered or extended struct from another producer, is
+   * not a FILE and reads as a plain struct, which is order-faithful. Also callable from Java.
+   */
+  private[sql] def isFileField(field: Field): Boolean = {
+    field.getType.isInstanceOf[ArrowType.Struct] && {
+      val children = field.getChildren
+      children.size == FileType.FIELDS.length &&
+      FileType.FIELDS.indices.forall { i =>
+        val child = children.get(i)
+        val expected = FileType.FIELDS(i)
+        child.getName == expected.name && child.isNullable && child.getChildren.isEmpty &&
+        isFileChildType(child.getType, expected.dataType)
+      } &&
+      children.get(FileType.URI_INDEX).getMetadata.getOrDefault(fileKey, "false") == "true"
+    }
+  }
+
+  // The Arrow types `fromArrowType` maps to the given FILE child type.
+  private def isFileChildType(arrowType: ArrowType, dt: DataType): Boolean =
+    (dt, arrowType) match {
+      case (
+            StringType,
+            ArrowType.Utf8.INSTANCE | ArrowType.LargeUtf8.INSTANCE |
+            ArrowType.Utf8View.INSTANCE) =>
+        true
+      case (
+            BinaryType,
+            ArrowType.Binary.INSTANCE | ArrowType.LargeBinary.INSTANCE |
+            ArrowType.BinaryView.INSTANCE) =>
+        true
+      case (LongType, int: ArrowType.Int) => int.getIsSigned && int.getBitWidth == 8 * 8
+      case _ => false
+    }
 
   // Both lossless-struct recognizers below accept only the exact canonical shape built by
   // `toArrowField` (child count, order, types, and nullability), not merely the presence of the
@@ -646,6 +724,17 @@ private[sql] object ArrowUtils {
         if (isNtz) TimestampNTZNanosType(precision) else TimestampLTZNanosType(precision)
       case ArrowType.Struct.INSTANCE if isVariantField(field) =>
         VariantType
+      // The FILE check runs, whatever spark.sql.fileType.enabled is, on every Arrow struct node
+      // of every conversion that the CalendarInterval, nanosecond-timestamp and Variant
+      // recognizers above do not claim. A struct without six children costs one child-count
+      // comparison in isFileField, and no cheaper test keeps FILE recognition, so keep that
+      // test first.
+      case ArrowType.Struct.INSTANCE if isFileField(field) =>
+        val mode = field.getChildren.get(FileType.URI_INDEX).getMetadata.get(fileModeKey) match {
+          case "external" => FileTypeMode.EXTERNAL
+          case _ => FileTypeMode.UNKNOWN
+        }
+        FileType(mode)
       case ArrowType.Struct.INSTANCE if isGeometryField(field) =>
         // We expect that type metadata is associated with wkb field.
         val metadataField =
@@ -753,12 +842,12 @@ private[sql] object ArrowUtils {
    */
   private def failDuplicatedFieldNamesImpl(dt: DataType): Unit = {
     dt match {
-      case st: StructType =>
-        if (st.names.toSet.size != st.names.length) {
-          throw ExecutionErrors.duplicatedFieldNameInArrowStructError(
-            st.names.toImmutableArraySeq)
+      case StructLike(fields) =>
+        val names = fields.map(_.name)
+        if (names.toSet.size != names.length) {
+          throw ExecutionErrors.duplicatedFieldNameInArrowStructError(names.toImmutableArraySeq)
         }
-        st.fields.foreach { field => failDuplicatedFieldNamesImpl(field.dataType) }
+        fields.foreach { field => failDuplicatedFieldNamesImpl(field.dataType) }
       case arr: ArrayType =>
         failDuplicatedFieldNamesImpl(arr.elementType)
       case map: MapType =>
@@ -785,21 +874,21 @@ private[sql] object ArrowUtils {
       errorOnDuplicatedFieldNames: Boolean): DataType = dt match {
     case udt: UserDefinedType[_] =>
       deduplicateFieldNames(udt.sqlType, errorOnDuplicatedFieldNames)
-    case st @ StructType(fields) =>
-      val newNames = if (st.names.toSet.size == st.names.length) {
-        st.names
+    case StructLike(fields) =>
+      val names = fields.map(_.name)
+      val newNames = if (names.toSet.size == names.length) {
+        names
       } else {
         if (errorOnDuplicatedFieldNames) {
-          throw ExecutionErrors.duplicatedFieldNameInArrowStructError(
-            st.names.toImmutableArraySeq)
+          throw ExecutionErrors.duplicatedFieldNameInArrowStructError(names.toImmutableArraySeq)
         }
-        val genNawName = st.names.groupBy(identity).map {
+        val genNawName = names.groupBy(identity).map {
           case (name, names) if names.length > 1 =>
             val i = new AtomicInteger()
             name -> { () => s"${name}_${i.getAndIncrement()}" }
           case (name, _) => name -> { () => name }
         }
-        st.names.map(genNawName(_)())
+        names.map(genNawName(_)())
       }
       val newFields =
         fields.zip(newNames).map { case (StructField(_, dataType, nullable, metadata), name) =>
@@ -809,7 +898,10 @@ private[sql] object ArrowUtils {
             nullable,
             metadata)
         }
-      StructType(newFields)
+      dt match {
+        case _: SqlObjectType => SqlObjectType(newFields)
+        case _ => StructType(newFields)
+      }
     case ArrayType(elementType, containsNull) =>
       ArrayType(deduplicateFieldNames(elementType, errorOnDuplicatedFieldNames), containsNull)
     case MapType(keyType, valueType, valueContainsNull) =>

@@ -15,14 +15,29 @@
 # limitations under the License.
 #
 
+import itertools
 import os
+import re
+import subprocess
 import unittest
-from pathlib import Path
+from functools import cache
+from pathlib import Path, PurePath
 from unittest import mock
+
+from lint.agent_docs import agent_docs_lint
 
 from sparktestsupport import SPARK_HOME, modules
 from sparktestsupport.shellutils import is_exe
 from sparktestsupport.utils import determine_modules_for_files, determine_modules_to_test
+
+
+@cache
+def _tracked_files() -> tuple[str, ...]:
+    output = subprocess.check_output(
+        ["git", "-C", SPARK_HOME, "ls-files", "-z"],
+        text=True,
+    )
+    return tuple(path for path in output.split("\0") if path)
 
 
 class IsIgnoredFileTests(unittest.TestCase):
@@ -35,6 +50,28 @@ class IsIgnoredFileTests(unittest.TestCase):
 
     def test_sparktestsupport_source_is_not_ignored(self):
         self.assertFalse(modules.is_ignored_file("dev/sparktestsupport/modules.py"))
+
+    def test_agent_docs_are_ignored(self):
+        for path in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "python/pyspark/ml/connect/AGENTS.md",
+            ".agents/pr-workflow.md",
+            "sql/core/.agents/x.md",
+            ".ignore",
+            "python/.ignore",
+        ]:
+            self.assertTrue(modules.is_ignored_file(path), path)
+        self.assertFalse(modules.is_ignored_file("x.agents/y.md"))
+
+    def test_every_ignore_pattern_matches_a_tracked_file(self):
+        paths = [PurePath("/") / filename for filename in _tracked_files()]
+        unmatched = [
+            pattern
+            for pattern in modules.ignored_file_patterns
+            if not any(modules._matches_ignore_pattern(path, pattern) for path in paths)
+        ]
+        self.assertEqual(unmatched, [])
 
 
 class ShellScriptTestGoalTests(unittest.TestCase):
@@ -160,6 +197,16 @@ class ModuleDefinitionsTests(unittest.TestCase):
                 with self.subTest(module=module.name, goal=str(goal.path)):
                     self.assertTrue(is_exe(os.path.join(SPARK_HOME, goal.path)))
 
+    def test_every_module_pattern_matches_a_tracked_file(self):
+        tracked_files = _tracked_files()
+        unmatched = []
+        for module in modules.all_modules:
+            for regex in module.source_file_prefixes:
+                compiled = re.compile(regex)
+                if not any(compiled.match(filename) for filename in tracked_files):
+                    unmatched.append((module.name, regex))
+        self.assertEqual(unmatched, [])
+
     def test_streaming_kafka_does_not_match_sql_kafka(self):
         self.assertTrue(
             modules.streaming_kafka_0_10.contains_file("connector/kafka-0-10/test.scala")
@@ -189,3 +236,77 @@ class ModuleDefinitionsTests(unittest.TestCase):
                 )
                 self.assertNotIn(modules.root, modules_to_test)
                 self.assertNotIn(modules.streaming_kinesis_asl, modules_to_test)
+
+    def test_rust_sdk_changes_select_rust_sdk_module(self):
+        for filename in (
+            "sql/native/rust/src/lib.rs",
+            "examples/src/main/rust/native-data-source/src/lib.rs",
+            "sql/core/src/main/resources/org/apache/spark/sql/datasource/spark_datasource.h",
+        ):
+            with self.subTest(filename=filename):
+                changed_modules = determine_modules_for_files([filename])
+                self.assertIn(modules.rust_sdk, changed_modules)
+                self.assertNotIn(modules.root, changed_modules)
+
+    def test_cargo_only_changes_select_only_rust_sdk_module(self):
+        for filename in (
+            "sql/native/rust/src/lib.rs",
+            "examples/src/main/rust/native-data-source/src/lib.rs",
+        ):
+            with self.subTest(filename=filename):
+                changed_modules = determine_modules_for_files([filename])
+                self.assertEqual({modules.rust_sdk}, changed_modules)
+
+    def test_non_rust_example_changes_select_examples_module(self):
+        changed_modules = determine_modules_for_files(["examples/src/main/scala/Example.scala"])
+        self.assertIn(modules.examples, changed_modules)
+
+    def test_sql_changes_do_not_select_rust_sdk_tests(self):
+        self.assertNotIn(modules.rust_sdk, determine_modules_to_test([modules.sql]))
+
+    def test_lint_agent_docs_matches_linter_inputs(self):
+        dirs = ("", "python/pyspark/ml/connect/")
+        names = {
+            *agent_docs_lint.NAMES,
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "CLAUDE.md",
+            ".agents/x.md",
+            ".agents/x.txt",
+            ".agents/sub/x.md",
+            "x.agents/y.md",
+            "NOT_AGENTS.md",
+            "AGENTS.MD",
+        }
+        for directory, name in itertools.product(dirs, sorted(names)):
+            path = directory + name
+            with self.subTest(path=path):
+                basename = os.path.basename(path)
+                is_instruction = basename in agent_docs_lint.NAMES
+                is_input = is_instruction or agent_docs_lint.is_detail_file(path)
+                self.assertEqual(modules.lint_agent_docs.contains_file(path), is_input)
+                self.assertEqual(
+                    modules.is_ignored_file(path),
+                    is_input and basename != "AGENTS.override.md",
+                )
+
+    def test_udf_worker_changes_select_core_catalyst_sql_and_root(self):
+        changed_modules = determine_modules_for_files(
+            ["udf/worker/grpc/src/main/scala/GrpcWorkerSession.scala"]
+        )
+        self.assertIn(modules.udf_worker, changed_modules)
+        self.assertIn(modules.udf_worker, modules.core.dependencies)
+        self.assertIn(modules.udf_worker, modules.catalyst.dependencies)
+        self.assertIn(modules.udf_worker, modules.sql.dependencies)
+        self.assertEqual(determine_modules_to_test(changed_modules), [modules.root])
+        all_modules_to_test = determine_modules_to_test(changed_modules, deduplicated=False)
+        self.assertIn(modules.udf_worker, all_modules_to_test)
+        self.assertIn(modules.core, all_modules_to_test)
+        self.assertIn(modules.catalyst, all_modules_to_test)
+        self.assertIn(modules.sql, all_modules_to_test)
+
+    def test_udf_worker_runs_core_and_grpc_tests(self):
+        self.assertEqual(
+            set(modules.udf_worker.sbt_test_goals),
+            {"udf-worker-core/test", "udf-worker-grpc/test"},
+        )

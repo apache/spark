@@ -21,7 +21,7 @@ import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, Collate, CreateArray, Expression, GetArrayItem, Literal, PythonUDF, Rand, ResolvedCollation, Substring, UpdateFields}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Collate, CreateArray, CreateSqlObject, Expression, GetArrayItem, Literal, PythonUDF, Rand, ResolvedCollation, Substring, UpdateFields}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -135,6 +135,23 @@ class CollapseProjectSuite extends PlanTest {
 
     val optimized = Optimize.execute(query)
     comparePlans(optimized, query)
+  }
+
+  test("SPARK-62158: collapse project with an OBJECT creation expression") {
+    val base = testRelation.select(
+      CreateSqlObject(Seq("a", $"a", "b", $"b", "c", $"a" + 1)).as("o"))
+    def query(reads: String*): LogicalPlan =
+      base.select(reads.map(r => $"o".getField(r).as(s"x$r")): _*).analyze
+
+    comparePlans(
+      Optimize.execute(query("a", "b")),
+      testRelation.select($"a".as("xa"), $"b".as("xb")).analyze)
+
+    // Two reads of an attribute that is not cheap would compute it twice.
+    val repeated = base
+      .select(($"o".getField("c") + $"o".getField("c")).as("x"))
+      .analyze
+    comparePlans(Optimize.execute(repeated), repeated)
   }
 
   test("SPARK-39699: collapse project with collection creation expressions") {
@@ -298,28 +315,6 @@ class CollapseProjectSuite extends PlanTest {
         .analyze
       comparePlans(optimized, expected)
     }
-  }
-
-  test("in-process Python UDFs do not force inline multiply referenced producers") {
-    def udf(e: Expression): PythonUDF = {
-      PythonUDF("udf", null, IntegerType, Seq(e),
-        PythonEvalType.SQL_SCALAR_ARROW_INPROCESS_UDF, udfDeterministic = true)
-    }
-    val query = testRelation
-      .select((udf($"a") + $"b" * $"b").as("value"))
-      .select(udf($"value").as("result"), $"value")
-      .analyze
-    comparePlans(Optimize.execute(query), query)
-  }
-
-  test("in-process Python UDFs do not force inline aggregate results") {
-    def udf(e: Expression): PythonUDF = {
-      PythonUDF("udf", null, IntegerType, Seq(e),
-        PythonEvalType.SQL_SCALAR_ARROW_INPROCESS_UDF, udfDeterministic = true)
-    }
-    val query = testRelation.groupBy($"a")(udf(sum($"b")).as("s"))
-      .select(udf($"s").as("r"), $"s").analyze
-    comparePlans(Optimize.execute(query), query)
   }
 
   test("SPARK-53399: Merge Python UDFs with same evalType") {

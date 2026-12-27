@@ -20,6 +20,7 @@ package org.apache.spark.sql.connector.catalog
 import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
 import org.apache.spark.sql.connector.catalog.ChangelogRange.{TimestampRange, UnboundedRange, VersionRange}
 import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference}
 import org.apache.spark.sql.connector.read._
@@ -34,7 +35,7 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  */
 class InMemoryChangelogCatalog extends InMemoryCatalog {
 
-  // tableName -> list of change rows (each row: Array[Any] matching changelog schema)
+  // Rows contain the changelog data columns followed by any declared metadata columns.
   private val changeData: mutable.Map[String, mutable.ArrayBuffer[InternalRow]] =
     mutable.Map.empty
 
@@ -65,6 +66,10 @@ class InMemoryChangelogCatalog extends InMemoryCatalog {
     changelogProperties(ident.toString) = properties
   }
 
+  // Whether the returned changelogs report the ID of the underlying table. Tests can unset it
+  // to simulate a connector that does not support the notion of table ID.
+  var reportsChangelogIds: Boolean = true
+
   override def loadChangelog(
       ident: Identifier,
       changelogContext: ChangelogContext,
@@ -72,16 +77,20 @@ class InMemoryChangelogCatalog extends InMemoryCatalog {
     _loadChangelogCalls += ((changelogContext, options))
     // Access the connector's own metadata without invoking the ordinary table-loading API.
     val table = liveTable(ident)
-    val allRows = changeData.getOrElse(
-      ident.toString, mutable.ArrayBuffer.empty)
     val numDataCols = table.columns.length
     // _commit_version is at index numDataCols + 1 (after _change_type)
     val commitVersionIdx = numDataCols + 1
-    val filtered = filterByRange(allRows.toSeq, commitVersionIdx, changelogContext.range())
+    def currentRows(): Seq[InternalRow] = changeData.synchronized {
+      val allRows = changeData.getOrElse(ident.toString, mutable.ArrayBuffer.empty).toVector
+      filterByRange(allRows, commitVersionIdx, changelogContext.range())
+    }
+    val filtered = currentRows()
     val props = changelogProperties.getOrElse(ident.toString, ChangelogProperties())
     new InMemoryChangelog(
       table.name + "_changelog", table.columns, filtered, props,
-      scanOptions => _lastScanOptions = Some(scanOptions))
+      scanOptions => _lastScanOptions = Some(scanOptions),
+      streamingRows = Some(() => currentRows()),
+      tableId = if (reportsChangelogIds) table.id else null)
   }
 
   /**
@@ -118,15 +127,16 @@ class InMemoryChangelogCatalog extends InMemoryCatalog {
 
   /**
    * Add change rows for a table. Each row should match the changelog schema:
-   * (data columns..., _change_type STRING, _commit_version LONG, _commit_timestamp LONG).
+   * (data columns..., _change_type STRING, _commit_version LONG, _commit_timestamp LONG),
+   * followed by any metadata columns declared in ChangelogProperties.
    */
-  def addChangeRows(ident: Identifier, rows: Seq[InternalRow]): Unit = {
+  def addChangeRows(ident: Identifier, rows: Seq[InternalRow]): Unit = changeData.synchronized {
     val buf = changeData.getOrElseUpdate(
       ident.toString, mutable.ArrayBuffer.empty)
     buf ++= rows
   }
 
-  def clearChangeRows(ident: Identifier): Unit = {
+  def clearChangeRows(ident: Identifier): Unit = changeData.synchronized {
     changeData.remove(ident.toString)
   }
 }
@@ -150,6 +160,7 @@ class InMemoryChangelogCatalog extends InMemoryCatalog {
  *                                nullable. Defaults to `true`. Tests that need to
  *                                exercise NullPropagation behaviour on a non-nullable
  *                                schema can set this to `false`.
+ * @param metadataColumns metadata columns required by changelog post-processing
  */
 case class ChangelogProperties(
     containsCarryoverRows: Boolean = false,
@@ -158,7 +169,8 @@ case class ChangelogProperties(
     rowIdNames: Seq[String] = Seq.empty,
     rowIdPaths: Seq[Seq[String]] = Seq.empty,
     rowVersionName: Option[String] = None,
-    commitTimestampNullable: Boolean = true)
+    commitTimestampNullable: Boolean = true,
+    metadataColumns: Seq[MetadataColumn] = Seq.empty)
 
 /**
  * A test [[Changelog]] that returns pre-populated change rows.
@@ -172,7 +184,9 @@ class InMemoryChangelog(
     dataColumns: Array[Column],
     changeRows: Seq[InternalRow],
     properties: ChangelogProperties = ChangelogProperties(),
-    onScan: CaseInsensitiveStringMap => Unit = _ => ()) extends Changelog {
+    onScan: CaseInsensitiveStringMap => Unit = _ => (),
+    streamingRows: Option[() => Seq[InternalRow]] = None,
+    tableId: String = null) extends Changelog {
 
   private val cdcColumns: Array[Column] = dataColumns ++ Array(
     Column.create("_change_type", StringType),
@@ -181,9 +195,11 @@ class InMemoryChangelog(
 
   private val rows = changeRows.iterator.map(_.copy()).toVector
   // Independent loads can share cached results only when their captured read states match.
-  private val readIdentity = (tableName, dataColumns.toVector, rows, properties)
+  private val readIdentity = (tableId, tableName, dataColumns.toVector, rows, properties)
 
   override def name(): String = tableName
+
+  override def id(): String = tableId
 
   override def columns(): Array[Column] = cdcColumns
 
@@ -193,6 +209,8 @@ class InMemoryChangelog(
   }
 
   override def hashCode(): Int = readIdentity.hashCode()
+
+  override def metadataColumns(): Array[MetadataColumn] = properties.metadataColumns.toArray
 
   override def containsCarryoverRows(): Boolean = properties.containsCarryoverRows
 
@@ -217,7 +235,11 @@ class InMemoryChangelog(
   override def newScanBuilder(
       options: CaseInsensitiveStringMap): ScanBuilder = {
     onScan(options)
-    new InMemoryChangelogScanBuilder(readSchema, rows)
+    val metadataFields = properties.metadataColumns.map { column =>
+      StructField(column.name(), column.dataType(), column.isNullable())
+    }
+    val scanSchema = StructType(readSchema.fields.toSeq ++ metadataFields)
+    new InMemoryChangelogScanBuilder(scanSchema, rows, streamingRows)
   }
 
   def readSchema: StructType = {
@@ -227,21 +249,39 @@ class InMemoryChangelog(
 
 private class InMemoryChangelogScanBuilder(
     schema: StructType,
-    rows: Seq[InternalRow]) extends ScanBuilder {
-  override def build(): Scan =
-    new InMemoryChangelogScan(schema, rows)
+    rows: Seq[InternalRow],
+    streamingRows: Option[() => Seq[InternalRow]])
+  extends ScanBuilder with SupportsPushDownRequiredColumns {
+  private var projectedSchema = schema
+
+  override def pruneColumns(requiredSchema: StructType): Unit = {
+    val requiredNames = requiredSchema.fieldNames.toSet
+    projectedSchema = StructType(schema.fields.filter(field => requiredNames.contains(field.name)))
+  }
+
+  override def build(): Scan = {
+    val ordinals = projectedSchema.fields.map(field => schema.fieldIndex(field.name))
+    def project(input: Seq[InternalRow]): Seq[InternalRow] = input.map { row =>
+      new GenericInternalRow(ordinals.map(ordinal => row.get(ordinal, schema(ordinal).dataType)))
+    }
+    // Batch reads retain their captured snapshot. Streaming reads see appended rows, with
+    // the same projection applied when planning every micro-batch, including after a restart.
+    new InMemoryChangelogScan(
+      projectedSchema, project(rows), () => project(streamingRows.fold(rows)(_.apply())))
+  }
 }
 
 private class InMemoryChangelogScan(
     schema: StructType,
-    rows: Seq[InternalRow]) extends Scan with Batch {
+    rows: Seq[InternalRow],
+    streamingRows: () => Seq[InternalRow]) extends Scan with Batch {
 
   override def readSchema(): StructType = schema
 
   override def toBatch: Batch = this
 
   override def toMicroBatchStream(checkpointLocation: String): MicroBatchStream = {
-    new InMemoryChangelogMicroBatchStream(schema, rows)
+    new InMemoryChangelogMicroBatchStream(streamingRows)
   }
 
   override def planInputPartitions(): Array[InputPartition] = {
@@ -284,27 +324,27 @@ private class InMemoryChangelogReader(
 
 /**
  * A simple offset for [[InMemoryChangelogMicroBatchStream]].
- * The offset value represents the number of rows consumed so far.
+ * The offset value is the zero-based index of the last consumed row (-1 before any rows).
  */
 private class InMemoryChangelogOffset(val offset: Long) extends Offset {
   override def json(): String = offset.toString
 }
 
 /**
- * A [[MicroBatchStream]] that serves pre-populated change rows in a single batch.
+ * A [[MicroBatchStream]] that serves appended change rows using stable row-index offsets.
+ * Tests append only after processAllAvailable() returns, so each append forms a new batch.
  */
 private class InMemoryChangelogMicroBatchStream(
-    schema: StructType,
-    rows: Seq[InternalRow]) extends MicroBatchStream {
+    rows: () => Seq[InternalRow]) extends MicroBatchStream {
 
   override def initialOffset(): Offset = new InMemoryChangelogOffset(-1)
 
-  override def latestOffset(): Offset = new InMemoryChangelogOffset(rows.size - 1)
+  override def latestOffset(): Offset = new InMemoryChangelogOffset(rows().size - 1)
 
   override def planInputPartitions(start: Offset, end: Offset): Array[InputPartition] = {
     val startIdx = start.asInstanceOf[InMemoryChangelogOffset].offset.toInt + 1
     val endIdx = end.asInstanceOf[InMemoryChangelogOffset].offset.toInt + 1
-    val slice = rows.slice(startIdx, endIdx)
+    val slice = rows().slice(startIdx, endIdx)
     Array(InMemoryChangelogPartition(slice))
   }
 

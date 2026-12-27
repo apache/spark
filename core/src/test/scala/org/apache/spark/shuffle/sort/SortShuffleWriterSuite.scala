@@ -221,6 +221,15 @@ class SortShuffleWriterSuite
       val sorter = writer.invokePrivate(sorterMethod())
       val expectSpillSize = if (doSpill) records.size else 0
       assert(sorter.numSpills === expectSpillSize)
+      // The sorter reports each spill where it happens, so the task metrics must equal its own
+      // counters. A report restored at the end of writePartitionedMapOutput would double them.
+      val taskMetrics = context.taskMetrics()
+      assert(taskMetrics.memoryBytesSpilled === sorter.memoryBytesSpilled)
+      assert(taskMetrics.diskBytesSpilled === sorter.diskBytesSpilled)
+      if (doSpill) {
+        assert(sorter.memoryBytesSpilled > 0)
+        assert(sorter.diskBytesSpilled > 0)
+      }
       writer.stop(success = true)
       val checksumAlgorithm = conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM)
       val checksumFile = shuffleBlockResolver.getChecksumFile(shuffleId, 0, checksumAlgorithm)

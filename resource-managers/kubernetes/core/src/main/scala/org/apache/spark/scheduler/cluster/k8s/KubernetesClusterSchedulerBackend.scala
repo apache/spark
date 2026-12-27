@@ -16,6 +16,7 @@
  */
 package org.apache.spark.scheduler.cluster.k8s
 
+import java.util.Locale
 import java.util.concurrent.{ScheduledExecutorService, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -27,14 +28,14 @@ import io.fabric8.kubernetes.api.model.PodBuilder
 import io.fabric8.kubernetes.client.KubernetesClient
 import io.fabric8.kubernetes.client.dsl.base.{PatchContext, PatchType}
 
-import org.apache.spark.SparkContext
+import org.apache.spark.{LogUrlHandler, SparkContext}
 import org.apache.spark.deploy.k8s.{KubernetesConf, KubernetesUtils}
 import org.apache.spark.deploy.k8s.Config._
 import org.apache.spark.deploy.k8s.Constants._
 import org.apache.spark.deploy.k8s.submit.KubernetesClientUtils
 import org.apache.spark.deploy.security.HadoopDelegationTokenManager
-import org.apache.spark.internal.LogKeys.{COUNT, TOTAL}
-import org.apache.spark.internal.config.SCHEDULER_MIN_REGISTERED_RESOURCES_RATIO
+import org.apache.spark.internal.LogKeys.{COST, COUNT, EXECUTOR_IDS, TOTAL}
+import org.apache.spark.internal.config.{SCHEDULER_MIN_REGISTERED_RESOURCES_RATIO, UI}
 import org.apache.spark.resource.ResourceProfile
 import org.apache.spark.rpc.{RpcAddress, RpcCallContext}
 import org.apache.spark.scheduler.{ExecutorDecommission, ExecutorDecommissionInfo, ExecutorKilled, ExecutorLossReason,
@@ -106,6 +107,48 @@ private[spark] class KubernetesClusterSchedulerBackend(
    * @return The application ID
    */
   override def applicationId(): String = appId
+
+  // The driver's environment, which provides the SPARK_DRIVER_ATTRIBUTE_* attributes.
+  private[k8s] def driverEnv: Map[String, String] = sys.env
+
+  // Reported only together with driver log urls, because AppStatusListener keeps the driver
+  // attributes only together with them.
+  override def getDriverAttributes: Option[Map[String, String]] =
+    driverLogUrls(driverEnv).map(_ => driverAttributes(driverEnv))
+
+  override def getDriverLogUrls: Option[Map[String, String]] = driverLogUrls(driverEnv)
+
+  /**
+   * Returns the driver attributes for the `spark.ui.custom.driver.log.url` pattern. The built-in
+   * attributes are `APP_ID` (the application ID), `KUBERNETES_NAMESPACE`
+   * (`spark.kubernetes.namespace`), `KUBERNETES_POD_NAME` (only if
+   * `spark.kubernetes.driver.pod.name` is set) and `LOG_FILES` (`log`, backs `{{FILE_NAME}}`).
+   * User-defined `SPARK_DRIVER_ATTRIBUTE_<NAME>` variables of `env` are added with the prefix
+   * removed and the name upper-cased, and take precedence over the built-in attributes.
+   */
+  private[k8s] def driverAttributes(env: Map[String, String]): Map[String, String] = {
+    val builtInAttributes = Map(
+      // Backs the {{FILE_NAME}} pattern; defaults to a single log entry named "log".
+      "LOG_FILES" -> "log",
+      "APP_ID" -> applicationId(),
+      "KUBERNETES_NAMESPACE" -> namespace
+    ) ++ conf.get(KUBERNETES_DRIVER_POD_NAME).map("KUBERNETES_POD_NAME" -> _)
+    builtInAttributes ++ userDriverAttributes(env)
+  }
+
+  // One handler, so that a pattern that cannot be filled is logged once.
+  private lazy val driverLogUrlHandler =
+    new LogUrlHandler(conf.get(UI.CUSTOM_DRIVER_LOG_URL), UI.CUSTOM_DRIVER_LOG_URL.key)
+
+  /** Returns None if the driver log url config is not set or its pattern cannot be filled. */
+  private[k8s] def driverLogUrls(env: Map[String, String]): Option[Map[String, String]] =
+    driverLogUrlHandler.tryApplyPattern(driverAttributes(env)).filter(_.nonEmpty)
+
+  private def userDriverAttributes(env: Map[String, String]): Map[String, String] = {
+    val prefix = "SPARK_DRIVER_ATTRIBUTE_"
+    env.filter { case (k, _) => k.startsWith(prefix) }
+      .map { case (k, v) => k.substring(prefix.length).toUpperCase(Locale.ROOT) -> v }
+  }
 
   override def start(): Unit = {
     super.start()
@@ -226,7 +269,8 @@ private[spark] class KubernetesClusterSchedulerBackend(
   // order of the value of this annotation, ascending.
   private def annotateExecutorDeletionCost(execIds: Seq[String]): Unit = {
     conf.get(KUBERNETES_EXECUTOR_POD_DELETION_COST).foreach { cost =>
-      logInfo(s"Annotating executor pod(s) ${execIds.mkString(",")} with deletion cost $cost")
+      logInfo(log"Annotating executor pod(s) ${MDC(EXECUTOR_IDS, execIds.mkString(","))} " +
+        log"with deletion cost ${MDC(COST, cost)}")
       val annotateTask = new Runnable() {
         override def run(): Unit = Utils.tryLogNonFatalError {
           kubernetesClient

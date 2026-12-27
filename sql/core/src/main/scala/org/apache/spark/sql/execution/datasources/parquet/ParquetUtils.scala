@@ -46,7 +46,9 @@ import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeO
 import org.apache.spark.sql.execution.datasources.v2.V2ColumnUtils
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.internal.SQLConf.PARQUET_AGGREGATE_PUSHDOWN_ENABLED
-import org.apache.spark.sql.types.{ArrayType, AtomicType, DataType, MapType, NullType, StructField, StructType, UserDefinedType, VariantType}
+import org.apache.spark.sql.types.{
+  ArrayType, AtomicType, DataType, MapType, NullType, StructField, StructLike, StructType,
+  UserDefinedType, VariantType}
 import org.apache.spark.util.ArrayImplicits._
 
 object ParquetUtils extends Logging {
@@ -173,8 +175,8 @@ object ParquetUtils extends Logging {
   def hasFieldIds(schema: StructType): Boolean = {
     def recursiveCheck(schema: DataType): Boolean = {
       schema match {
-        case st: StructType =>
-          st.exists(field => hasFieldId(field) || recursiveCheck(field.dataType))
+        case StructLike(fields) =>
+          fields.exists(field => hasFieldId(field) || recursiveCheck(field.dataType))
 
         case at: ArrayType => recursiveCheck(at.elementType)
 
@@ -204,6 +206,13 @@ object ParquetUtils extends Logging {
   }
 
   /**
+   * Whether Parquet can store `dt`, if `dt` is a framework type with Parquet support, or None
+   * otherwise. For the Parquet data sources outside this package, such as the V2 `ParquetTable`.
+   */
+  def supportFrameworkDataType(dt: DataType): Option[Boolean] =
+    ParquetTypeOps(dt).map(_.supportDataType)
+
+  /**
    * Whether columnar read is supported for the input `schema`.
    */
   def isBatchReadSupportedForSchema(sqlConf: SQLConf, schema: StructType): Boolean =
@@ -227,9 +236,9 @@ object ParquetUtils extends Logging {
       sqlConf.parquetVectorizedReaderNestedColumnEnabled &&
         isBatchReadSupported(sqlConf, mt.keyType) &&
         isBatchReadSupported(sqlConf, mt.valueType)
-    case st: StructType =>
+    case StructLike(fields) =>
       sqlConf.parquetVectorizedReaderNestedColumnEnabled &&
-        st.fields.forall(f => isBatchReadSupported(sqlConf, f.dataType))
+        fields.forall(f => isBatchReadSupported(sqlConf, f.dataType))
     case udt: UserDefinedType[_] =>
       isBatchReadSupported(sqlConf, udt.sqlType)
     case _ =>
@@ -271,7 +280,7 @@ object ParquetUtils extends Logging {
     val converter = new ParquetRowConverter(
       schemaConverter,
       parquetSchema,
-      schemaWithoutGroupBy,
+      schemaWithoutGroupBy.fields,
       None,
       datetimeRebaseSpec,
       RebaseSpec(LegacyBehaviorPolicy.CORRECTED),

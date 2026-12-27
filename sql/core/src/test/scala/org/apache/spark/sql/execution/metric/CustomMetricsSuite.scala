@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.metric
 
+import java.util.Locale
+
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.connector.metric.{CustomAvgMetric, CustomSumMetric, CustomTaskMetric}
 
@@ -51,6 +53,17 @@ class CustomMetricsSuite extends SparkFunSuite {
 
     val metricValues2 = Array.empty[Long]
     assert(metric.aggregateTaskMetrics(metricValues2) == "0")
+  }
+
+  test("SPARK-62708: CustomAvgMetric should not depend on the default locale") {
+    val metric = new TestCustomAvgMetric
+    val originalLocale = Locale.getDefault
+    try {
+      Locale.setDefault(Locale.GERMANY)
+      assert(metric.aggregateTaskMetrics(Array(1234L, 1235L)) == "1234.500")
+    } finally {
+      Locale.setDefault(originalLocale)
+    }
   }
 
   test("Report unsupported metrics should be non-op") {

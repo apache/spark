@@ -19,11 +19,16 @@ package org.apache.spark.sql.execution.planmerging
 
 import org.scalatest.BeforeAndAfter
 
+import org.apache.spark.{SparkArithmeticException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.expressions.And
+import org.apache.spark.sql.catalyst.optimizer.PushDownPredicates
+import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils.ReadSidePadding
 import org.apache.spark.sql.connector.FakeV2ProviderWithCustomSchema
 import org.apache.spark.sql.connector.catalog.{InMemoryScanMergingPartitionFilterCatalog, InMemoryScanMergingReportingCatalog}
-import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation}
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.tags.DataSourceV2Test
@@ -107,6 +112,266 @@ class DSv2PlanMergingSuite extends QueryTest with SharedSparkSession
         s"the part_col filter should be re-pushed strict onto the merged scan; " +
           s"got pushedFilters=${scan.pushedFilters.mkString("[", ", ", "]")}")
       assertNoPlaceholderRelation(df)
+    }
+  }
+
+  test("SPARK-62531: merged scans retain padding in strict CHAR partition predicates") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"CREATE TABLE $tbl (p CHAR(5), x INT, y INT) USING $v2Source PARTITIONED BY (p)")
+        sql(s"INSERT INTO $tbl VALUES ('a', 1, 10), ('b', 9, 90)")
+      }
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        // LIKE cannot be translated to a padded V2 comparison. The iterative pass evaluates
+        // the expression on the raw partition key, including the spaces added by padding.
+        Seq("p = 'a'", "p LIKE 'a  %'").foreach { condition =>
+          val df = sql(s"SELECT (SELECT max(x) FROM $tbl WHERE $condition), " +
+            s"(SELECT max(y) FROM $tbl WHERE $condition)")
+          checkAnswer(df, Row(1, 10))
+          val scans = v2Scans(df)
+          assert(scans.map(_.canonicalized).distinct.size == 1, df.queryExecution.optimizedPlan)
+          assert(scans.head.output.map(_.name).toSet == Set("x", "y"))
+          assert(scans.head.pushedFilters.exists(_.references.exists(_.name == "p")))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62531: a rejected predicate with an ambiguous V2 leaf is not recorded as strict") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"CREATE TABLE $tbl (c CHAR(5), i INT, j BIGINT, q INT, p INT) USING $v2Source " +
+          "PARTITIONED BY (p)")
+        sql(s"INSERT INTO $tbl VALUES ('a', 1, 5, 1, 0), ('b', 2, 5, 1, 0), " +
+          "('b', 3, 3, 0, 101), ('a', 4, 5, 0, 0)")
+      }
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+        // The source rejects both ORs. The widening casts translate to the same V2 leaf, so
+        // rebuilding the first OR from that leaf can give it the second OR's cast mode.
+        val df = sql(s"SELECT i FROM $tbl WHERE (c = 'a' OR CAST(i AS BIGINT) = j) " +
+          "AND (q = 1 OR TRY_CAST(i AS BIGINT) = j)")
+        checkAnswer(df, Seq(Row(1), Row(3)))
+        val scan = v2Scans(df).head
+        assert(scan.pushedFilters.isEmpty, scan.pushedFilters)
+
+        // The rejected casts translate alike. Neither is strict, but they must not prevent
+        // the iterative pass from pruning on the independent partition key.
+        val same = sql(s"SELECT i, c FROM $tbl WHERE CAST(i AS BIGINT) = j " +
+          "AND TRY_CAST(i AS BIGINT) = j AND p > 100")
+        checkAnswer(same, Row(3, "b    "))
+        val sameScan = v2Scans(same).head
+        assert(sameScan.pushedFilters.flatMap(_.references.map(_.name)).toSet == Set("p"))
+      }
+    }
+  }
+
+  // In the baseline the read projection separates the filter from the scan when V2 offers
+  // predicates. Column pruning can still inline that projection later. With pushdown enabled,
+  // move the whole AND through the projection so V2 can offer its partition conjunct alone.
+  private def withReadFilterPushdown(enabled: Boolean)(f: => Unit): Unit = {
+    withSQLConf(
+        SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> (if (enabled) "" else PushDownPredicates.ruleName),
+        SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> (!enabled).toString)(f)
+  }
+
+  private def checkResidualReadFilter(column: String, condition: String)(
+      check: DataFrame => Unit): Unit = {
+    for (enabled <- Seq(false, true)) {
+      withReadFilterPushdown(enabled) {
+        val df = sql(s"SELECT $column FROM $tbl WHERE $condition")
+        val plan = df.queryExecution.optimizedPlan
+        val scan = v2Scans(df).head
+        assert(scan.pushedFilters.isEmpty, s"$condition: pushed ${scan.pushedFilters}\n$plan")
+        // Each fixture has one good and one bad partition. Neither may be pruned.
+        assert(scan.scan.toBatch.planInputPartitions().length == 2, plan)
+        if (enabled) {
+          assert(plan.exists {
+            case Filter(cond: And, _: DataSourceV2ScanRelation) =>
+              cond.exists(ReadSidePadding.unapply(_).isDefined)
+            case _ => false
+          }, plan)
+        }
+        check(df)
+      }
+    }
+  }
+
+  test("SPARK-62531: CHAR partition pruning does not hide duplicate padded map keys") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"CREATE TABLE $tbl (k CHAR(2), m MAP<CHAR(2), INT>) USING $v2Source " +
+          "PARTITIONED BY (k)")
+        sql(s"INSERT INTO $tbl VALUES ('x', map('a', 1, 'a ', 2)), ('y', map('b', 3))")
+      }
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+          checkResidualReadFilter("k", "size(m) > 0 AND k = 'y'") { df =>
+            val e = intercept[SparkRuntimeException](df.collect())
+            assert(e.getCondition == "DUPLICATED_MAP_KEY", inScan)
+          }
+
+          // With ordinary predicate pushdown, an unread map does not inhibit strict pruning.
+          val df = sql(s"SELECT k FROM $tbl WHERE k = 'y'")
+          checkAnswer(df, Row("y "))
+          val scan = v2Scans(df).head
+          assert(scan.pushedFilters.exists(_.references.exists(_.name == "k")))
+          assert(scan.scan.toBatch.planInputPartitions().length == 1)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62531: a checked cast of a CHAR partition key stays behind its guard") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"CREATE TABLE $tbl (p CHAR(5), id INT) USING $v2Source PARTITIONED BY (p)")
+        sql(s"INSERT INTO $tbl VALUES ('1', 1), ('bad', 2)")
+      }
+      withSQLConf(
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+        // The data-column filter cannot prune a partition. Casting the key while pruning
+        // would therefore cast 'bad', even though its row cannot pass the guard.
+        checkAnswer(sql(s"SELECT id FROM $tbl WHERE id = 1 AND CAST(p AS INT) > 0"), Row(1))
+      }
+    }
+  }
+
+  test("SPARK-62531: iterative pruning keeps a checked VARCHAR guard ahead of division") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        sql(s"CREATE TABLE $tbl (id INT, v VARCHAR(1), i INT) USING $v2Source " +
+          "PARTITIONED BY (v, i)")
+        sql(s"INSERT INTO $tbl VALUES (10, 'n', 0), (20, 'y ', 1), (30, 'y', 2)")
+      }
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+          // Both predicates are untranslatable but evaluable on the identity partition key.
+          // Offering DIV alone would fail on ('n', 0); comparing raw v would miss ('y ', 1).
+          val df = sql(s"SELECT id FROM $tbl WHERE v = 'y' AND 1 DIV i > 0")
+          checkAnswer(df, Row(20))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62531: a Spark-side CHAR comparison does not hide a safe partition guard") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+          SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> "true") {
+        sql(s"CREATE TABLE $tbl (c CHAR(3), p INT, i INT) USING $v2Source PARTITIONED BY (p)")
+        sql(s"INSERT INTO $tbl VALUES ('x', NULL, 0), ('x', 1, 1)")
+        val df = sql(s"SELECT i FROM $tbl WHERE (octet_length(c) <=> 3) " +
+          "AND p IS NOT NULL AND 1 DIV i > 0")
+        checkAnswer(df, Row(1))
+        assert(v2Scans(df).head.pushedFilters.exists(_.references.exists(_.name == "p")))
+      }
+    }
+  }
+
+  test("SPARK-62531: an independent partition filter cannot hide an ANSI error in a CHAR read") {
+    withTable(tbl) {
+      sql(s"CREATE TABLE $tbl (a INT, b INT, id INT, c CHAR(5)) USING $v2Source " +
+        "PARTITIONED BY (id)")
+      sql(s"INSERT INTO $tbl VALUES (1, 0, 2, 'Y'), (4, 2, 3, 'Y')")
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+            SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> "false") {
+          val query = s"SELECT id FROM $tbl WHERE a / b > 1 AND id = 3"
+          val df = sql(s"$query AND c = 'Y'")
+          val scan = v2Scans(df).head
+          assert(scan.pushedFilters.isEmpty, scan.pushedFilters)
+          val e = intercept[SparkArithmeticException](df.collect())
+          assert(e.getCondition == "DIVIDE_BY_ZERO")
+
+          // Without the CHAR predicate, id = 3 prunes the partition containing the zero divisor.
+          val control = sql(query)
+          val pushed = v2Scans(control).head.pushedFilters
+          assert(pushed.flatMap(_.references.map(_.name)) == Seq("id"), pushed)
+          checkAnswer(control, Row(3))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62531: partition pruning preserves the order of CHAR guards and ANSI casts") {
+    withTable(tbl) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"CREATE TABLE $tbl (c CHAR(5), p STRING, k CHAR(5)) USING $v2Source " +
+          "PARTITIONED BY (p, k)")
+        sql(s"INSERT INTO $tbl VALUES ('1', '1', '1'), ('bad', 'bad', NULL)")
+      }
+      for (inScan <- Seq(false, true)) {
+        withSQLConf(
+            SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+            SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key -> "false",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+          // The connector rejects the data-column guard but can evaluate the raw partition cast.
+          checkResidualReadFilter("p", "c = '1' AND CAST(p AS INT) > 0") { df =>
+            checkAnswer(df, Row("1"))
+          }
+          // The connector can enforce the padded partition guard. Pushing it across the cast
+          // hides the error; even when written first, a NULL guard must not short-circuit AND.
+          val cast = "CAST(c AS INT) > 0"
+          for (condition <- Seq(s"$cast AND k = '1'", s"k = '1' AND $cast")) {
+            checkResidualReadFilter("p", condition) { df =>
+              val e = intercept[SparkNumberFormatException](df.collect())
+              assert(e.getCondition == "CAST_INVALID_INPUT", condition)
+            }
+          }
+
+          // With a non-throwing data comparison, the same partition guard can prune.
+          for (enabled <- Seq(false, true)) {
+            withReadFilterPushdown(enabled) {
+              val df = sql(s"SELECT p FROM $tbl WHERE c = '1' AND k = '1'")
+              checkAnswer(df, Row("1"))
+              val scan = v2Scans(df).head
+              val pushed = scan.pushedFilters.flatMap(_.references.map(_.name)).toSet
+              assert(pushed == (if (enabled) Set("k") else Set.empty), scan.pushedFilters)
+              assert(scan.scan.toBatch.planInputPartitions().length == (if (enabled) 1 else 2))
+            }
+          }
+        }
+      }
     }
   }
 

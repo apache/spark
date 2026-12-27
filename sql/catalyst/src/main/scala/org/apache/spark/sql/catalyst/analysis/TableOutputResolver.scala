@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, StoredSqlText}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getDefaultValueExprOrNullLit
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
@@ -96,6 +96,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
             expectedVariable.dataType,
             Option(conf.sessionLocalTimeZone),
             ansiEnabled = true)
+          cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
           newAlias(cast, expectedVariable.identifier.name)
         }
       }
@@ -379,7 +380,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       defaultExpr: Expression,
       expectedCol: Attribute,
       conf: SQLConf): NamedExpression = {
-    val rawType = CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
+    val rawType = CharVarcharUtils.getRawType(expectedCol.dataType, expectedCol.metadata)
+      .getOrElse(expectedCol.dataType)
     val checked = if (CharVarcharUtils.hasCharVarchar(rawType) &&
         CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
       val value = defaultExpr match {
@@ -465,7 +467,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         matchedCols += matched.head.name
         val matchedCol = matched.head
         val actualExpectedCol = expectedCol.withDataType {
-          CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
+          CharVarcharUtils.getRawTypeWithNullability(expectedCol).getOrElse(expectedCol.dataType)
         }
         val childFillDefaultValue = defaultValueFillMode == RECURSE
         (matchedCol.dataType, actualExpectedCol.dataType) match {
@@ -532,7 +534,9 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     // for top-level columns, since generated columns cannot be nested.
     val autoFilledGenCols = mutable.Set.empty[String]
     val actualExpectedCols = expectedCols.map { attr =>
-      attr.withDataType { CharVarcharUtils.getRawType(attr.metadata).getOrElse(attr.dataType) }
+      attr.withDataType {
+        CharVarcharUtils.getRawTypeWithNullability(attr).getOrElse(attr.dataType)
+      }
     }
     if (inputCols.size > actualExpectedCols.size) {
       val extraColsStr = inputCols.takeRight(inputCols.size - actualExpectedCols.size)
@@ -666,8 +670,19 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       enforceFullOutput: Boolean,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Option[NamedExpression] = {
     val nullCheckedInput = checkNullability(input, expected, conf, colPath)
+    // Under LEGACY store assignment policy, `requiresNullChecks` skips `AssertNotNull`, which
+    // would otherwise downgrade a NOT NULL field inside a nullable struct to nullable via
+    // `GetStructField`. Since `struct` is only evaluated in the non-null branch of
+    // `If(IsNull(nullCheckedInput), ...)`, wrap `nullCheckedInput` in `KnownNotNull` there.
+    val structInput =
+      if (conf.storeAssignmentPolicy == StoreAssignmentPolicy.LEGACY &&
+          nullCheckedInput.nullable && inputType.fields.exists(!_.nullable)) {
+        KnownNotNull(nullCheckedInput)
+      } else {
+        nullCheckedInput
+      }
     val fields = inputType.zipWithIndex.map { case (f, i) =>
-      Alias(GetStructField(nullCheckedInput, i, Some(f.name)), f.name)()
+      Alias(GetStructField(structInput, i, Some(f.name)), f.name)()
     }
     val defaultValueMode = if (fillDefaultValue) RECURSE else NONE
     // Generated columns cannot be nested, so the auto-filled set is always empty here.
@@ -826,7 +841,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
   private def readGenerationExpression(attr: Attribute): Option[() => Expression] = {
     GeneratedColumn.getGenerationExpression(attr.metadata)
-      .map(sql => () => CatalystSqlParser.parseExpression(sql))
+      .map(sql => () => StoredSqlText.withStoredText(CatalystSqlParser.parseExpression(sql)))
   }
 
   // For table insertions, capture the overflow errors and show proper message.
@@ -959,10 +974,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         checkCastOverflowInTableInsert(cast, colName)
 
       case StoreAssignmentPolicy.LEGACY =>
-        Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = false)
+        val cast =
+          Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = false)
+        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        cast
 
       case _ =>
-        Cast(expr, expectedType, Option(conf.sessionLocalTimeZone))
+        val cast = Cast(expr, expectedType, Option(conf.sessionLocalTimeZone))
+        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        cast
     }
   }
 }

@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.expressions.aggregate
 
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, UnresolvedWithinGroup}
+import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, TypeCheckResult, UnresolvedWithinGroup}
 import org.apache.spark.sql.catalyst.expressions.{Ascending, BoundReference, Descending, Expression, ExpressionDescription, ImplicitCastInputTypes, SortOrder, UnsafeProjection}
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLExpr
 import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
@@ -155,6 +155,13 @@ case class Mode(
   override def inputTypes: Seq[AbstractDataType] = Seq(AnyDataType)
 
   override def prettyName: String = "mode"
+
+  override def checkInputDataTypes(): TypeCheckResult =
+    if (FileTypeDeduplicatingAggregates.rejects(child.dataType)) {
+      FileTypeDeduplicatingAggregates.mismatch(prettyName, child.dataType)
+    } else {
+      super.checkInputDataTypes()
+    }
 
   @transient private lazy val keyNormalizer: Any => Any =
     ModeKeyNormalizer.forType(child.dataType)
@@ -354,6 +361,13 @@ case class PandasMode(
   override def inputTypes: Seq[AbstractDataType] = Seq(AnyDataType)
 
   override def prettyName: String = "pandas_mode"
+
+  override def checkInputDataTypes(): TypeCheckResult =
+    if (FileTypeDeduplicatingAggregates.rejects(child.dataType)) {
+      FileTypeDeduplicatingAggregates.mismatch(prettyName, child.dataType)
+    } else {
+      super.checkInputDataTypes()
+    }
 
   @transient private lazy val keyNormalizer: Any => Any =
     ModeKeyNormalizer.forType(child.dataType)

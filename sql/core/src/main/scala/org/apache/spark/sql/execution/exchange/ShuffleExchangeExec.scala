@@ -69,6 +69,18 @@ trait ShuffleExchangeLike extends Exchange {
    */
   def shuffleOrigin: ShuffleOrigin
 
+  /**
+   * Whether this shuffle was inserted to guarantee CTE (subplan) reuse.
+   *
+   * When true, shuffle-planning rules must treat this exchange as immutable so that all
+   * references to the same CTE stay canonically equal and dedup into a single
+   * `ReusedExchangeExec`. In particular `EnsureRequirements` must not rewrite its
+   * partitioning in place; a consumer needing a different partitioning wraps it in a new
+   * shuffle instead. A shuffle qualifies when it carries the `LOCAL_SHUFFLE_FOR_CTE`
+   * origin, which is only produced for CTE reuse.
+   */
+  def isCreatedForSubplanReuse: Boolean = shuffleOrigin.isInstanceOf[LOCAL_SHUFFLE_FOR_CTE]
+
   @transient
   private lazy val promise = Promise[MapOutputStatistics]()
 
@@ -184,6 +196,12 @@ case object REBALANCE_PARTITIONS_BY_COL extends ShuffleOrigin
 // change it.
 case object REQUIRED_BY_STATEFUL_OPERATOR extends ShuffleOrigin
 
+// Indicates that the shuffle operator facilitates CTE reuse. The `cteId` is the plan-reuse id of
+// the shared body, which every reference of one sealed definition carries. Sealed definitions
+// whose deterministic bodies are canonically equal share it, and so does a sealed definition whose
+// body only selects another sealed definition. It is not the CTERelationDef id that plans print.
+case class LOCAL_SHUFFLE_FOR_CTE(cteId: Long) extends ShuffleOrigin
+
 /**
  * Performs a shuffle that will result in the desired partitioning.
  */
@@ -206,6 +224,14 @@ case class ShuffleExchangeExec(
 
   override def nodeName: String = "Exchange"
 
+  // Batch and streaming RTM rules mark existing exchanges. A case-class copy drops TreeNode tags,
+  // including the link to the logical plan, so preserve them when enabling pipelined shuffle.
+  private[sql] def withPipelinedShuffle: ShuffleExchangeExec = {
+    val marked = copy(pipelined = true)
+    marked.copyTagsFrom(this)
+    marked
+  }
+
   // The default arg string is positional, so printing `pipelined` unconditionally would add a bare
   // `false` to every shuffle in every plan. Show it only when set, and name it when shown.
   override def stringArgs: Iterator[Any] = {
@@ -213,7 +239,9 @@ case class ShuffleExchangeExec(
     // the child on its own. Exchange's `[plan_id=...]` suffix is re-appended here.
     val argsWithoutPipelined = productIterator.toSeq.dropRight(1).iterator
     val pipelinedArg = if (pipelined) Iterator("isPipelined=true") else Iterator.empty
-    argsWithoutPipelined ++ pipelinedArg ++ Iterator(s"[plan_id=$id]")
+    val candidate = getTagValue(DistributedPipelinedShuffle.candidate)
+      .iterator.map(_ => "batchPipelinedCandidate=true")
+    argsWithoutPipelined ++ pipelinedArg ++ candidate ++ Iterator(s"[plan_id=$id]")
   }
 
   private lazy val serializer: Serializer =
@@ -247,6 +275,10 @@ case class ShuffleExchangeExec(
 
   override def shuffleId: Int = shuffleDependency.shuffleId
 
+  // Cleanup after a failed prefix must not construct dependencies or start broadcast jobs.
+  @transient @volatile private var allocatedShuffleId: Option[Int] = None
+  private[execution] def initializedShuffleId: Option[Int] = allocatedShuffleId
+
   /**
    * A [[ShuffleDependency]] that will partition rows of its child based on
    * the partitioning scheme defined in `newPartitioning`. Those partitions of
@@ -265,6 +297,7 @@ case class ShuffleExchangeExec(
         serializer,
         writeMetrics,
         pipelined)
+      allocatedShuffleId = Some(dep.shuffleId)
       metrics("numPartitions").set(dep.partitioner.numPartitions)
       val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
       SQLMetrics.postDriverMetricUpdates(

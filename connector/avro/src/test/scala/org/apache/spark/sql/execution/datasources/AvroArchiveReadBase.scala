@@ -95,6 +95,17 @@ trait AvroArchiveReadBase extends ArchiveReadSuiteBase {
       assert(count == 3, s"expected all 3 records read through 1-byte reads, got $count")
     } finally stream.close()
   }
+
+  test("SPARK-62907: the DSv2 Avro source rejects an archive read with the avroSchema option") {
+    // Like a given schema, the `avroSchema` option makes the schema without reading any file.
+    withArchiveFile() { archive =>
+      writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
+      val avroSchema = """{"type": "record", "name": "r", "fields": [""" +
+        """{"name": "id", "type": "int"}, {"name": "name", "type": "string"}]}"""
+      checkArchiveRejectedByDataSourceV2(
+        spark.read.options(readOptions).option("avroSchema", avroSchema), archive, archive)
+    }
+  }
 }
 
 class AvroTarArchiveReadSuite

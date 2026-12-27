@@ -1,6 +1,5 @@
 ---
 layout: global
-displayTitle: Integration with Cloud Infrastructures
 title: Integration with Cloud Infrastructures
 description: Introduction to cloud storage support in Apache Spark SPARK_VERSION_SHORT
 license: |
@@ -254,6 +253,14 @@ configuration to `org.apache.spark.internal.io.cloud.AbortableStreamBasedCheckpo
 which eliminates the slow rename. In this case users must be extra careful to avoid the reuse of
 the checkpoint location among multiple queries running parallelly as that could lead to corruption
 of the checkpointing data.
+
+1. Rename-based checkpoint file managers, including the default, write each checkpoint file to a
+temporary file and then rename it into place, trusting the rename as long as it does not throw.
+On an object store whose rename is not guaranteed to be atomic, consider setting
+`spark.sql.streaming.checkpoint.renamedFileCheck.enabled` to `true`. Spark then verifies that each
+checkpoint file exists after the rename and fails the write if it does not, instead of committing
+a batch whose checkpoint file is missing, which would make later restarts of the query fail.
+The check adds one existence request per checkpoint file written, so it is disabled by default.
 
 ## Committing work into cloud storage safely and fast.
 

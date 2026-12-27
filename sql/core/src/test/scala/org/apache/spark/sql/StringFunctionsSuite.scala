@@ -17,10 +17,11 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkIllegalArgumentException, SparkRuntimeException}
+import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.expressions.{Contains, IsNotNull, RLike}
 import org.apache.spark.sql.catalyst.expressions.Cast._
-import org.apache.spark.sql.catalyst.expressions.IsNotNull
-import org.apache.spark.sql.execution.{FilterExec, FormattedMode, WholeStageCodegenExec}
+import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, FormattedMode, WholeStageCodegenExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -177,6 +178,62 @@ class StringFunctionsSuite extends SharedSparkSession {
       Row(false, false, false) :: Row(true, true, true) :: Nil)
   }
 
+  // scalastyle:off nonascii
+  test("rlike simplification preserves literal alternation results") {
+    val df = Seq[String](
+      "a foo b", "a bar b", "baz", "", null, "foo\nbar", "\u03b1\u03b2").toDF("value")
+    val testCases = Seq(
+      ".*(foo|bar).*" -> Seq[Any](true, true, false, false, null, true, false),
+      "foo" -> Seq[Any](true, false, false, false, null, true, false),
+      "bar|baz" -> Seq[Any](false, true, true, false, null, true, false),
+      "\u03b1|\u03b2" -> Seq[Any](false, false, false, false, null, false, true))
+
+    withSQLConf(
+        SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+      val query = df.filter(rlike($"value", lit(".*(foo|bar).*")))
+      val optimizedExpressions = query.queryExecution.optimizedPlan.expressions
+      assert(optimizedExpressions.exists(_.exists(_.isInstanceOf[Contains])))
+      assert(!optimizedExpressions.exists(_.exists(_.isInstanceOf[RLike])))
+
+      testCases.foreach { case (pattern, expected) =>
+        checkAnswer(df.select(rlike($"value", lit(pattern))), expected.map(Row(_)))
+      }
+    }
+  }
+
+  // scalastyle:on nonascii
+
+  test("SPARK-60844: RLIKE alternation preserves nullability under IS NOT NULL") {
+    val df = Seq[String]("foo", "bar", "baz", null).toDF("value")
+    Seq(false, true).foreach { simplificationEnabled =>
+      withSQLConf(
+          SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> simplificationEnabled.toString,
+          SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "2",
+          SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true") {
+        val filtered = df.filter(rlike($"value", lit("foo|bar")).isNotNull)
+        val optimizedExpressions = filtered.queryExecution.optimizedPlan.expressions
+
+        // Prove that the enabled path exercises the OR rewrite rather than passing through RLIKE.
+        if (simplificationEnabled) {
+          assert(optimizedExpressions.exists(_.exists(_.isInstanceOf[Contains])))
+          assert(!optimizedExpressions.exists(_.exists(_.isInstanceOf[RLike])))
+        } else {
+          assert(optimizedExpressions.exists(_.exists(_.isInstanceOf[RLike])))
+        }
+
+        val filter = filtered.queryExecution.executedPlan.collectFirst {
+          case f: FilterExec => f
+        }.getOrElse(fail(s"FilterExec not found in ${filtered.queryExecution.executedPlan}"))
+
+        // False matches are also non-null, so "baz" survives with a non-nullable input.
+        assert(filter.output.find(_.name == "value").exists(!_.nullable),
+          s"Nullable FilterExec output with simplification=$simplificationEnabled")
+        checkAnswer(filtered, Seq(Row("foo"), Row("bar"), Row("baz")))
+      }
+    }
+  }
+
   test("string regexp_count") {
     val df = Seq(
       ("1a 2b 14m", "\\d+"),
@@ -218,6 +275,28 @@ class StringFunctionsSuite extends SharedSparkSession {
         "regexp_replace(a, b, c)",
         "regexp_extract(a, b, 1)"),
       Row("300", "100") :: Row("400", "100") :: Row("400-400", "100") :: Nil)
+  }
+
+  test("regexp_replace keeps invalid UTF-8 bytes outside the matches") {
+    // Two distinct values whose results differ only in invalid UTF-8 bytes outside the matches.
+    checkAnswer(
+      sql("""
+        |SELECT count(DISTINCT regexp_replace(s, '\\s+', ' '))
+        |FROM VALUES
+        |  (CAST(X'4A6F73E9202050E972657A' AS STRING)),
+        |  (CAST(X'4A6F73E82050E872657A' AS STRING)) AS t(s)
+        |""".stripMargin),
+      Row(2))
+    checkAnswer(
+      sql("SELECT hex(regexp_replace(CAST(X'4A6F73E9' AS STRING), 'x', 'y'))"),
+      Row("4A6F73E9"))
+    // regexp_replace returns the same bytes as replace.
+    checkAnswer(
+      sql("""
+        |SELECT hex(replace(s, '-', ' ')), hex(regexp_replace(s, '[-]', ' '))
+        |FROM VALUES (CAST(X'E92DE8' AS STRING)) AS t(s)
+        |""".stripMargin),
+      Row("E920E8", "E920E8"))
   }
 
   test("non-matching optional group") {
@@ -364,6 +443,34 @@ class StringFunctionsSuite extends SharedSparkSession {
   test("string substring function using columns") {
     val df = Seq(("Spark", 2, 3)).toDF("a", "b", "c")
     checkAnswer(df.select(substring($"a", $"b", $"c")), Row("par"))
+  }
+
+  test("SPARK-62933: substring without a length from -2147483648 returns the whole input") {
+    val df = Seq(("abc", Array[Byte](1, 2, 3)), ("", Array.empty[Byte])).toDF("a", "b")
+    checkAnswer(
+      df.selectExpr("substring(a, -2147483648)", "substring(b, -2147483648)"),
+      Seq(Row("abc", Array[Byte](1, 2, 3)), Row("", Array.empty[Byte])))
+    checkAnswer(df.select(substring($"a", Int.MinValue, Int.MaxValue)), Seq(Row("abc"), Row("")))
+    checkAnswer(sql("SELECT substring('abc', -2147483648), hex(substring(X'010203', -2147483648))"),
+      Row("abc", "010203"))
+    // A neighbouring position is unaffected.
+    checkAnswer(df.selectExpr("substring(a, -2147483647)"), Seq(Row("abc"), Row("")))
+  }
+
+  test("SPARK-62933: substring of a string ending in a truncated multi-byte sequence") {
+    // The cast wraps the bytes without validating them, so the last character of each value
+    // is a lead byte that claims more bytes than remain.
+    checkAnswer(
+      sql("SELECT hex(substring(CAST(X'41E0' AS STRING), -2147483648)), " +
+        "hex(substring(CAST(X'41F0' AS STRING), 1, 5))"),
+      Row("41E0", "41F0"))
+    val df = Seq(Array[Byte](0x41, 0xE0.toByte)).toDF("a")
+    checkAnswer(
+      df.selectExpr(
+        "hex(substring(CAST(a AS STRING), -2147483648))",
+        "hex(substring(CAST(a AS STRING), -2147483647))",
+        "hex(substring(CAST(a AS STRING), 2))"),
+      Row("41E0", "41E0", "E0"))
   }
 
   test("string encode/decode function") {
@@ -872,11 +979,12 @@ class StringFunctionsSuite extends SharedSparkSession {
         df.selectExpr("sentences()")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("sentences"),
         "expectedNum" -> "[1, 2, 3]",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext(
         fragment = "sentences()",
@@ -1089,11 +1197,12 @@ class StringFunctionsSuite extends SharedSparkSession {
           sql(s"select $funcName('a', 'b', 'c')")
         },
         condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+        sqlState = "42605",
         parameters = Map(
           "functionName" -> s"`$funcName`",
           "expectedNum" -> "2",
           "actualNum" -> "3",
-          "docroot" -> SPARK_DOC_ROOT),
+          "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot),
         context = ExpectedContext("", "", 7, 21 + funcName.length, s"$funcName('a', 'b', 'c')"))
       checkError(
         exception = intercept[AnalysisException] {
@@ -1109,6 +1218,21 @@ class StringFunctionsSuite extends SharedSparkSession {
           7,
           51 + funcName.length,
           s"$funcName(x'537061726b2053514c', CAST(NULL AS STRING))"))
+    }
+  }
+
+  test("to_char: cached results are not reused for a different formatZeroAsBlank value") {
+    val query = "SELECT to_char(id, '999') AS s FROM range(1)"
+    withSQLConf(SQLConf.LEGACY_TO_CHAR_FORMAT_ZERO_AS_BLANK.key -> "false") {
+      val cached = spark.sql(query).cache()
+      try {
+        checkAnswer(cached, Row("  0"))
+        withSQLConf(SQLConf.LEGACY_TO_CHAR_FORMAT_ZERO_AS_BLANK.key -> "true") {
+          checkAnswer(spark.sql(query), Row("   "))
+        }
+      } finally {
+        cached.unpersist(blocking = true)
+      }
     }
   }
 
@@ -1256,6 +1380,46 @@ class StringFunctionsSuite extends SharedSparkSession {
 
     checkAnswer(df.selectExpr("right(a, b)"), Seq(Row("SQL")))
     checkAnswer(df.select(right(col("a"), col("b"))), Seq(Row("SQL")))
+  }
+
+  test("SPARK-62547: right reads a nondeterministic argument once") {
+    // `right` read each argument twice, and two reads of a seeded generator draw two values: the
+    // string could pass the null check and then be null, and the length could pass the sign check
+    // with one value and be negated with another. A single partition makes the reference query
+    // draw the same values, and `id` is selected because `checkAnswer` compares rows as a bag.
+    val df = spark.range(0, 20, 1, 1)
+    val str = "IF(rand(0) < 0.5, NULL, 'abcdef')"
+    val len = "CAST(rand(1) * 3 AS INT) - 1"
+    val expected = df.selectExpr("id", str, len).collect().map { r =>
+      Row(r.getLong(0), if (r.isNullAt(1)) null else "ef", if (r.getInt(2) <= 0) "" else "f")
+    }.toSeq
+    Seq("NO_CODEGEN", "CODEGEN_ONLY").foreach { codegenMode =>
+      withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> codegenMode) {
+        checkAnswer(df.selectExpr("id", s"right($str, 2)", s"right('abcdef', $len)"), expected)
+      }
+    }
+    // Nullable as before, though neither argument is.
+    assert(df.selectExpr("right(uuid(), 1)").schema.head.nullable)
+  }
+
+  test("SPARK-62547: right on a nondeterministic argument keeps the other filters pushed down") {
+    // A nondeterministic argument is read where `right` is evaluated. Evaluating it in a
+    // projection under the filter instead would make that projection nondeterministic, and `p = 1`
+    // would no longer reach the scan as a partition filter.
+    withTable("t") {
+      sql("CREATE TABLE t (v INT, p INT) USING parquet PARTITIONED BY (p)")
+      val df = sql(
+        "SELECT v FROM t WHERE p = 1 AND right('abcdef', CAST(rand(0) * 3 AS INT) - 1) = 'f'")
+      val scan = df.queryExecution.sparkPlan.collectFirst { case s: FileSourceScanExec => s }.get
+      assert(scan.partitionFilters.nonEmpty, s"no partition filter in ${df.queryExecution}")
+    }
+  }
+
+  test("SPARK-62547: right on a nondeterministic string with a negative length literal") {
+    // The generated code negates the length, which must still compile for a negative literal.
+    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+      checkAnswer(spark.range(0, 2, 1, 1).selectExpr("right(uuid(), -1)"), Seq(Row(""), Row("")))
+    }
   }
 
   test("replace") {

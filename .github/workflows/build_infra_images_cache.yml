@@ -35,7 +35,6 @@ on:
     paths:
     - 'dev/spark-test-image/docs/Dockerfile'
     - 'dev/spark-test-image/lint/Dockerfile'
-    - 'dev/spark-test-image/sparkr/Dockerfile'
     - 'dev/spark-test-image/python-minimum/Dockerfile'
     - 'dev/spark-test-image/python-311/Dockerfile'
     - 'dev/spark-test-image/python-312/Dockerfile'
@@ -52,7 +51,18 @@ on:
   workflow_dispatch:
 jobs:
   main:
-    if: github.repository == 'apache/spark'
+    if: >-
+      github.repository == 'apache/spark' &&
+      (
+        github.event_name != 'create' ||
+        (
+          !contains(github.ref_name, '/') &&
+          (
+            (github.ref_type == 'branch' && startsWith(github.ref_name, 'branch-')) ||
+            (github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
+          )
+        )
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 180
     permissions:
@@ -65,7 +75,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
       - name: Login to DockerHub
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -102,20 +112,6 @@ jobs:
       - name: Image digest (Linter)
         if: hashFiles('dev/spark-test-image/lint/Dockerfile') != ''
         run: echo ${{ steps.docker_build_lint.outputs.digest }}
-      - name: Build and push (SparkR)
-        if: hashFiles('dev/spark-test-image/sparkr/Dockerfile') != ''
-        id: docker_build_sparkr
-        continue-on-error: true
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
-        with:
-          context: ./dev/spark-test-image/sparkr/
-          push: true
-          tags: ghcr.io/apache/spark/apache-spark-github-action-image-sparkr-cache:${{ github.ref_name }}-static
-          cache-from: type=registry,ref=ghcr.io/apache/spark/apache-spark-github-action-image-sparkr-cache:${{ github.ref_name }}
-          cache-to: type=registry,ref=ghcr.io/apache/spark/apache-spark-github-action-image-sparkr-cache:${{ github.ref_name }},mode=max
-      - name: Image digest (SparkR)
-        if: hashFiles('dev/spark-test-image/sparkr/Dockerfile') != ''
-        run: echo ${{ steps.docker_build_sparkr.outputs.digest }}
       - name: Build and push (PySpark with old dependencies)
         if: hashFiles('dev/spark-test-image/python-minimum/Dockerfile') != ''
         id: docker_build_pyspark_python_minimum
@@ -232,7 +228,7 @@ jobs:
         if: hashFiles('dev/spark-test-image/python-315/Dockerfile') != ''
         id: docker_build_pyspark_python_315
         continue-on-error: true
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: ./dev/spark-test-image/python-315/
           build-contexts: |
@@ -274,7 +270,6 @@ jobs:
           }
           check "docs"                            "${{ steps.docker_build_docs.outcome }}"
           check "lint"                            "${{ steps.docker_build_lint.outcome }}"
-          check "sparkr"                          "${{ steps.docker_build_sparkr.outcome }}"
           check "pyspark-python-minimum"          "${{ steps.docker_build_pyspark_python_minimum.outcome }}"
           check "pyspark-python-311"              "${{ steps.docker_build_pyspark_python_311.outcome }}"
           check "pyspark-python-312-classic-only" "${{ steps.docker_build_pyspark_python_312_classic_only.outcome }}"

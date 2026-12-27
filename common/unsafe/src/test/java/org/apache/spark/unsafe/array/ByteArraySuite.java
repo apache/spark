@@ -157,8 +157,18 @@ public class ByteArraySuite {
 
     // The same offsets, in combinations that do have a non-empty result.
     Assertions.assertArrayEquals(bytes, ByteArray.subStringSQL(bytes, 1, Integer.MAX_VALUE));
-    Assertions.assertArrayEquals(new byte[]{(byte) 1, (byte) 2, (byte) 3, (byte) 4},
+
+    // SPARK-62933: a length of Integer.MAX_VALUE runs to the end of the input from every
+    // position, Integer.MIN_VALUE included. It used to drop the last byte there.
+    Assertions.assertArrayEquals(bytes,
             ByteArray.subStringSQL(bytes, Integer.MIN_VALUE, Integer.MAX_VALUE));
+    Assertions.assertArrayEquals(empty,
+            ByteArray.subStringSQL(empty, Integer.MIN_VALUE, Integer.MAX_VALUE));
+    // Neighbouring positions and lengths keep their results.
+    Assertions.assertArrayEquals(bytes,
+            ByteArray.subStringSQL(bytes, Integer.MIN_VALUE + 1, Integer.MAX_VALUE));
+    Assertions.assertArrayEquals(new byte[]{(byte) 1, (byte) 2, (byte) 3},
+            ByteArray.subStringSQL(bytes, Integer.MIN_VALUE, Integer.MAX_VALUE - 1));
   }
 
   @Test

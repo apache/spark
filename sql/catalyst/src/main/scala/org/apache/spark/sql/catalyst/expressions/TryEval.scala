@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.expressions
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.types.{DataType, NumericType}
+import org.apache.spark.sql.types.{AnsiIntervalType, CalendarIntervalType, DataType, DoubleType, IntegralType, StringType}
 
 case class TryEval(child: Expression) extends UnaryExpression {
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
@@ -52,6 +52,132 @@ case class TryEval(child: Expression) extends UnaryExpression {
 
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
+}
+
+/**
+ * A binary expression that returns NULL where it would raise an error of its own, such as an
+ * overflow or a division by zero, when [[nullOnError]] is set. Its children are evaluated as
+ * usual, so an error raised by one of them still surfaces. The analyzer replaces the datetime and
+ * interval arithmetic of `try_add`, `try_subtract`, `try_multiply` and `try_divide` with such
+ * expressions, as [[BinaryArithmetic]] does with the arithmetic over numbers in the TRY eval mode.
+ */
+trait NullOnErrorBinaryExpression extends BinaryExpression {
+  def nullOnError: Boolean
+
+  override def nullable: Boolean = nullOnError || super.nullable
+
+  override def eval(input: InternalRow): Any = if (nullOnError) {
+    val value1 = left.eval(input)
+    if (value1 == null) {
+      null
+    } else {
+      val value2 = right.eval(input)
+      if (value2 == null) {
+        null
+      } else {
+        try {
+          nullSafeEval(value1, value2)
+        } catch {
+          case _: Exception => null
+        }
+      }
+    }
+  } else {
+    super.eval(input)
+  }
+
+  override protected def nullSafeCodeGen(
+      ctx: CodegenContext,
+      ev: ExprCode,
+      f: (String, String) => String): ExprCode = if (nullOnError) {
+    super.nullSafeCodeGen(ctx, ev, (eval1, eval2) =>
+      s"""
+         |try {
+         |  ${f(eval1, eval2)}
+         |} catch (Exception e) {
+         |  ${ev.isNull} = true;
+         |}
+         |""".stripMargin)
+  } else {
+    super.nullSafeCodeGen(ctx, ev, f)
+  }
+}
+
+@ExpressionDescription(
+  usage = "_FUNC_(expr) - Returns the absolute value of `expr`, and NULL on overflow or " +
+    "when a string argument cannot be cast to a number. The acceptable input types are the " +
+    "same as for `abs`.",
+  arguments = """
+    Arguments:
+      * expr - The numeric or interval value to take the absolute value of.
+        An expression that evaluates to a numeric or interval.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_(-1);
+       1
+      > SELECT _FUNC_(-2147483648);
+       NULL
+      > SELECT _FUNC_(INTERVAL -'1-1' YEAR TO MONTH);
+       1-1
+  """,
+  since = "4.5.0",
+  group = "math_funcs")
+case class TryAbs(expr: Expression, replacement: Expression)
+  extends RuntimeReplaceable with InheritAnalysisRules {
+  def this(expr: Expression) = this(expr, expr.dataType match {
+    case _: IntegralType | _: AnsiIntervalType => AbsOrNull(expr)
+    // A string is cast to DOUBLE as for `abs`, but by `try_cast`, so that a string that is not a
+    // number gives NULL, as for `try_add`, while an error of the argument itself still surfaces.
+    case _: StringType => Abs(Cast(expr, DoubleType, evalMode = EvalMode.TRY))
+    // The other types that `abs` accepts cannot overflow.
+    case _ => Abs(expr)
+  })
+
+  override def prettyName: String = "try_abs"
+
+  override def parameters: Seq[Expression] = Seq(expr)
+
+  override protected def withNewChildInternal(newChild: Expression): Expression =
+    this.copy(replacement = newChild)
+}
+
+@ExpressionDescription(
+  usage = "_FUNC_(expr) - Returns the negated value of `expr`, and NULL on overflow or " +
+    "when a string argument cannot be cast to a number. The acceptable input types are the " +
+    "same as for `negative`.",
+  arguments = """
+    Arguments:
+      * expr - The expression to negate.
+        An expression that evaluates to a numeric or interval.
+  """,
+  examples = """
+    Examples:
+      > SELECT _FUNC_(1);
+       -1
+      > SELECT _FUNC_(-2147483648);
+       NULL
+      > SELECT _FUNC_(INTERVAL '1-1' YEAR TO MONTH);
+       -1-1
+  """,
+  since = "4.5.0",
+  group = "math_funcs")
+case class TryNegative(expr: Expression, replacement: Expression)
+  extends RuntimeReplaceable with InheritAnalysisRules {
+  def this(expr: Expression) = this(expr, expr.dataType match {
+    case _: IntegralType | _: AnsiIntervalType | CalendarIntervalType => NegateOrNull(expr)
+    // A string is cast to DOUBLE by `try_cast`, as in `TryAbs`.
+    case _: StringType => UnaryMinus(Cast(expr, DoubleType, evalMode = EvalMode.TRY))
+    // The other types that `negative` accepts cannot overflow.
+    case _ => UnaryMinus(expr)
+  })
+
+  override def prettyName: String = "try_negative"
+
+  override def parameters: Seq[Expression] = Seq(expr)
+
+  override protected def withNewChildInternal(newChild: Expression): Expression =
+    this.copy(replacement = newChild)
 }
 
 // scalastyle:off line.size.limit
@@ -89,13 +215,8 @@ case class TryEval(child: Expression) extends UnaryExpression {
 // scalastyle:on line.size.limit
 case class TryAdd(left: Expression, right: Expression, replacement: Expression)
     extends RuntimeReplaceable with InheritAnalysisRules {
-  def this(left: Expression, right: Expression) = this(left, right,
-    (left.dataType, right.dataType) match {
-      case (_: NumericType, _: NumericType) => Add(left, right, EvalMode.TRY)
-      // TODO: support TRY eval mode on datetime arithmetic expressions.
-      case _ => TryEval(Add(left, right, EvalMode.ANSI))
-    }
-  )
+  def this(left: Expression, right: Expression) =
+    this(left, right, Add(left, right, EvalMode.TRY))
 
   override def prettyName: String = "try_add"
 
@@ -134,13 +255,8 @@ case class TryAdd(left: Expression, right: Expression, replacement: Expression)
 // scalastyle:on line.size.limit
 case class TryDivide(left: Expression, right: Expression, replacement: Expression)
   extends RuntimeReplaceable with InheritAnalysisRules {
-  def this(left: Expression, right: Expression) = this(left, right,
-    (left.dataType, right.dataType) match {
-      case (_: NumericType, _: NumericType) => Divide(left, right, EvalMode.TRY)
-      // TODO: support TRY eval mode on datetime arithmetic expressions.
-      case _ => TryEval(Divide(left, right, EvalMode.ANSI))
-    }
-  )
+  def this(left: Expression, right: Expression) =
+    this(left, right, Divide(left, right, EvalMode.TRY))
 
   override def prettyName: String = "try_divide"
 
@@ -178,13 +294,8 @@ case class TryDivide(left: Expression, right: Expression, replacement: Expressio
 // scalastyle:on line.size.limit
 case class TryMod(left: Expression, right: Expression, replacement: Expression)
   extends RuntimeReplaceable with InheritAnalysisRules {
-  def this(left: Expression, right: Expression) = this(left, right,
-    (left.dataType, right.dataType) match {
-      case (_: NumericType, _: NumericType) => Remainder(left, right, EvalMode.TRY)
-      // TODO: support TRY eval mode on datetime arithmetic expressions.
-      case _ => TryEval(Remainder(left, right, EvalMode.ANSI))
-    }
-  )
+  def this(left: Expression, right: Expression) =
+    this(left, right, Remainder(left, right, EvalMode.TRY))
 
   override def prettyName: String = "try_mod"
 
@@ -228,13 +339,8 @@ case class TryMod(left: Expression, right: Expression, replacement: Expression)
   group = "math_funcs")
 case class TrySubtract(left: Expression, right: Expression, replacement: Expression)
   extends RuntimeReplaceable with InheritAnalysisRules {
-  def this(left: Expression, right: Expression) = this(left, right,
-    (left.dataType, right.dataType) match {
-      case (_: NumericType, _: NumericType) => Subtract(left, right, EvalMode.TRY)
-      // TODO: support TRY eval mode on datetime arithmetic expressions.
-      case _ => TryEval(Subtract(left, right, EvalMode.ANSI))
-    }
-  )
+  def this(left: Expression, right: Expression) =
+    this(left, right, Subtract(left, right, EvalMode.TRY))
 
   override def prettyName: String = "try_subtract"
 
@@ -267,13 +373,8 @@ case class TrySubtract(left: Expression, right: Expression, replacement: Express
   group = "math_funcs")
 case class TryMultiply(left: Expression, right: Expression, replacement: Expression)
   extends RuntimeReplaceable with InheritAnalysisRules {
-  def this(left: Expression, right: Expression) = this(left, right,
-    (left.dataType, right.dataType) match {
-      case (_: NumericType, _: NumericType) => Multiply(left, right, EvalMode.TRY)
-      // TODO: support TRY eval mode on datetime arithmetic expressions.
-      case _ => TryEval(Multiply(left, right, EvalMode.ANSI))
-    }
-  )
+  def this(left: Expression, right: Expression) =
+    this(left, right, Multiply(left, right, EvalMode.TRY))
 
   override def prettyName: String = "try_multiply"
 
@@ -311,11 +412,12 @@ case class TryToBinary(
     replacement: Expression) extends RuntimeReplaceable
   with InheritAnalysisRules {
   def this(expr: Expression) =
-    this(expr, None, TryEval(ToBinary(expr, None, nullOnInvalidFormat = true)))
+    this(expr, None, ToBinary(expr, None, nullOnInvalidFormat = true, nullOnInvalidInput = true))
 
   def this(expr: Expression, formatExpression: Expression) =
     this(expr, Some(formatExpression),
-      TryEval(ToBinary(expr, Some(formatExpression), nullOnInvalidFormat = true)))
+      ToBinary(expr, Some(formatExpression), nullOnInvalidFormat = true,
+        nullOnInvalidInput = true))
 
   override def prettyName: String = "try_to_binary"
 

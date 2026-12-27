@@ -40,6 +40,7 @@ class ExtractPythonUDFFromLambdaSuite extends QueryTest with SharedSparkSession 
   import testImplicits._
 
   private val pythonUDF = new MyDummyPythonUDF
+  private val arrowOptimizedUDF = new MyDummyArrowOptimizedPythonUDF
   private val scalarPandasUDF = new MyDummyScalarPandasUDF
   private val scalarArrowUDF = new MyDummyScalarArrowUDF
   private val scalarPandasIterUDF = new MyDummyScalarPandasIterUDF
@@ -74,7 +75,8 @@ class ExtractPythonUDFFromLambdaSuite extends QueryTest with SharedSparkSession 
 
     val lifted = liftedUDFs(df)
     assert(lifted.size == 1)
-    assert(lifted.head.evalType == PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF)
+    // A pickled UDF keeps its pickled semantics: it lifts to its own element-wise type.
+    assert(lifted.head.evalType == PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF)
     // The lifted UDF takes the array and returns an array of the original return type.
     assert(lifted.head.dataType == ArrayType(pythonUDF.dataType, containsNull = true))
     assert(lifted.head.children.size == 1)
@@ -90,7 +92,7 @@ class ExtractPythonUDFFromLambdaSuite extends QueryTest with SharedSparkSession 
     exprs.foreach { e =>
       val df = arrayDF.select(e.as("r"))
       assert(udfsInsideLambda(df).isEmpty, s"UDF still inside a lambda for $e")
-      assert(liftedUDFs(df).forall(_.evalType == PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF))
+      assert(liftedUDFs(df).forall(_.evalType == PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF))
     }
   }
 
@@ -233,7 +235,7 @@ class ExtractPythonUDFFromLambdaSuite extends QueryTest with SharedSparkSession 
     assert(udfsInsideLambda(df).isEmpty)
     val lifted = liftedUDFs(df)
     assert(lifted.size == 1)
-    assert(lifted.head.evalType == PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF)
+    assert(lifted.head.evalType == PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF)
     // Re-lifted once per enclosing lambda: depth 2, over an array<array<...>> argument.
     assert(lifted.head.elementwiseNestingDepth == 2)
     assert(lifted.head.dataType ==
@@ -389,10 +391,13 @@ class ExtractPythonUDFFromLambdaSuite extends QueryTest with SharedSparkSession 
     assert(liftedUDFs(wrapped).size == 2)
   }
 
-  test("a vectorized scalar UDF inside a lambda is lifted to its element-wise eval type") {
-    // Each vectorized scalar flavor lifts to its own element-wise eval type so the worker keeps
-    // that flavor's batching contract (pandas Series, Arrow Array, or an iterator of batches).
+  test("a Python UDF inside a lambda is lifted to the element-wise eval type of its flavor") {
+    // A pickled and an Arrow-optimized UDF lift to their own element-wise eval types so the worker
+    // keeps their type conversions; each vectorized scalar flavor lifts to its own so the worker
+    // keeps its batching contract (pandas Series, Arrow Array, or an iterator of batches).
     val cases = Seq(
+      pythonUDF -> PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF,
+      arrowOptimizedUDF -> PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
       scalarPandasUDF -> PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF,
       scalarArrowUDF -> PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF,
       scalarPandasIterUDF -> PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF,
@@ -431,6 +436,7 @@ class ExtractPythonUDFFromLambdaSuite extends QueryTest with SharedSparkSession 
     // Every row-at-a-time and vectorized scalar eval type is rewritable; each maps to its own
     // element-wise lifted eval type.
     Seq(
+      PythonEvalType.SQL_BATCHED_UDF -> PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF,
       PythonEvalType.SQL_ARROW_BATCHED_UDF -> PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_PANDAS_UDF -> PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_PANDAS_ITER_UDF ->
@@ -442,12 +448,11 @@ class ExtractPythonUDFFromLambdaSuite extends QueryTest with SharedSparkSession 
         assert(PythonUDF.isElementwiseRewritableUDF(plain.copy(evalType = base)))
         assert(PythonUDF.liftedElementwiseEvalType(base) == lifted)
     }
-    assert(PythonUDF.liftedElementwiseEvalType(PythonEvalType.SQL_BATCHED_UDF) ==
-      PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF)
 
     // An already-lifted element-wise UDF is rewritable again (nested lambdas re-lift it), and its
     // lifted eval type is itself - only the nesting depth changes.
     Seq(
+      PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF,
       PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF,

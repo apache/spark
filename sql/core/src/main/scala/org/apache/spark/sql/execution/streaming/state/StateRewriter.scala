@@ -29,11 +29,11 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.execution.datasources.v2.state.StateSourceOptions
+import org.apache.spark.sql.execution.datasources.v2.state.{StatePartitionReaderUtils, StateSourceOptions}
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
 import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqMetadata
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, StatefulOperatorsUtils}
-import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.{StateVariableType, TransformWithStateOperatorProperties, TransformWithStateVariableInfo}
+import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.{TransformWithStateOperatorProperties, TransformWithStateVariableInfo}
 import org.apache.spark.sql.execution.streaming.runtime.{StreamingCheckpointConstants, StreamingQueryCheckpointMetadata}
 import org.apache.spark.sql.execution.streaming.state.{StatePartitionAllColumnFamiliesWriter, StateSchemaCompatibilityChecker}
 import org.apache.spark.sql.internal.SQLConf
@@ -301,9 +301,11 @@ class StateRewriter(
   ): Map[String, StatePartitionWriterColumnFamilyInfo] = {
     getLatestColFamilyToSchemaMap(operatorId, storeMetadata, schemaFiles)
       .map { case (colFamilyName, schema) =>
+        // Write each column family the way the reader reads it, so that the multi-valued
+        // families of stream-stream join state format V4 stay multi-valued.
         colFamilyName -> StatePartitionWriterColumnFamilyInfo(schema,
-          useMultipleValuesPerKey = twsStateVariables.get(colFamilyName)
-            .map(_.stateVariableType == StateVariableType.ListState).getOrElse(false))
+          useMultipleValuesPerKey = StatePartitionReaderUtils.isMultiValuedCF(
+            Some(colFamilyName), twsStateVariables.get(colFamilyName)))
       }
   }
 

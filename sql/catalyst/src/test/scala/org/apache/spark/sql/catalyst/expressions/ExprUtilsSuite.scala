@@ -23,13 +23,15 @@ import java.util.jar.JarFile
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException, SparkThrowable}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
+import org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CharType, DataType, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, StringType, StructField, StructType, TestUDT, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VarcharType, VariantType, YearMonthIntervalType}
-import org.apache.spark.unsafe.types.UTF8String
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CalendarIntervalType, CharType, DataType, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, SqlObjectType, StringType, StructField, StructType, TestUDT, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VarcharType, VariantType, YearMonthIntervalType}
+import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
 import org.apache.spark.util.{SparkErrorUtils, Utils}
 
 class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
@@ -326,6 +328,15 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       evalEach(t, values)(UnaryMinus(_, failOnError = true))
       evalEach(t, values)(Abs(_, failOnError = true))
     }
+    // The null-on-overflow forms of try_abs and try_negative.
+    for ((t, values) <- Seq(longs, ints, shorts, bytes,
+        (DayTimeIntervalType(), longs._2), (YearMonthIntervalType(), ints._2))) {
+      evalEach(t, values)(AbsOrNull(_))
+      evalEach(t, values)(NegateOrNull(_))
+    }
+    evalEach(CalendarIntervalType, Seq(new CalendarInterval(1, -2, 3L),
+      new CalendarInterval(Int.MinValue, 0, 0L), new CalendarInterval(0, Int.MinValue, 0L),
+      new CalendarInterval(0, 0, Long.MinValue)))(NegateOrNull(_))
     for ((t, values) <- nonDecimals ++ Seq(decimals, smallDecimals)) {
       Seq(legacy, tryMode).foreach(ctx => evalPairs(t, values)(Remainder(_, _, ctx)))
       evalPairs(t, values)(Pmod(_, _, legacy))
@@ -614,7 +625,8 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
       Year(date), YearOfWeek(date), Quarter(date), Month(date), DayOfMonth(date),
       DayOfYear(date), DayOfWeek(date), WeekDay(date), WeekOfYear(date), MonthName(date),
       DayName(date), Hour(ts, Some("UTC")), Minute(ts, Some("UTC")), Second(ts, Some("UTC")),
-      SecondWithFraction(ts, Some("UTC")))
+      SecondWithFraction(ts, Some("UTC")), NormalizeNaNAndZero(d), KnownFloatingPointNormalized(d),
+      CollationKey(s), AbsOrNull(a), NegateOrNull(a))
     always.foreach { e =>
       assert(e.isInstanceOf[NoThrow], e)
       assert(e.isTotal, e)
@@ -725,13 +737,16 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     val (always, others) = classes.partition(classOf[NoThrow].isAssignableFrom)
     always.foreach(c => assert(!Modifier.isAbstract(c.getModifiers), c))
     assert(always.map(_.getSimpleName).sorted === Seq(
-      "And", "Coalesce", "Collate", "Contains", "CreateArray", "CreateNamedStruct", "DayName",
-      "DayOfMonth", "DayOfWeek", "DayOfYear", "EndsWith", "EqualNullSafe", "EqualTo",
-      "GetArrayStructFields", "GetMapValue", "GetStructField", "GreaterThan",
-      "GreaterThanOrEqual", "Hour", "In", "InSet", "IsNaN", "IsNotNull", "IsNull", "Length",
-      "LessThan", "LessThanOrEqual", "Minute", "Month", "MonthName", "Not", "NullIf",
-      "OctetLength", "Or", "Quarter", "Second", "SecondWithFraction", "Size", "StartsWith",
-      "Substring", "WeekDay", "WeekOfYear", "Year", "YearOfWeek"))
+      "AbsOrNull", "And", "Coalesce", "Collate", "CollationKey", "Contains", "CreateArray",
+      "CreateNamedStruct", "CreateSqlObject", "DayName", "DayOfMonth", "DayOfWeek", "DayOfYear",
+      "EndsWith",
+      "EqualNullSafe", "EqualTo", "GetArrayStructFields", "GetMapValue", "GetStructField",
+      "GreaterThan", "GreaterThanOrEqual", "Hour", "In", "InSet", "InferredFilter", "IsNaN",
+      "IsNotNull", "IsNull",
+      "KnownFloatingPointNormalized", "Length", "LessThan", "LessThanOrEqual", "Minute", "Month",
+      "MonthName", "NegateOrNull", "NormalizeNaNAndZero", "Not", "NullIf", "OctetLength", "Or",
+      "Quarter", "Second", "SecondWithFraction", "Size", "StartsWith", "Substring", "WeekDay",
+      "WeekOfYear", "Year", "YearOfWeek"))
     // The ones that decide it by their input types or eval mode.
     val conditional = others.filter { c =>
       c != classOf[Expression] && c.getMethod("isTotal").getDeclaringClass != classOf[Expression]
@@ -742,5 +757,56 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
 
   test("canEvaluateUnconditionally: non-deterministic expressions are excluded") {
     assert(!ExprUtils.canEvaluateUnconditionally(LessThan(Rand(Literal(0L)), Literal(0.5))))
+  }
+
+  test("SPARK-62155: evalTypeExpr gates OBJECT in DDL and JSON schema strings") {
+    val obj = SqlObjectType(Array(StructField("a", IntegerType)))
+    val json = Literal(StructType(Seq(StructField("o", obj))).json)
+    val ddl = Literal("OBJECT<a INT>")
+    val ddlSchema = Literal("o OBJECT<a INT>")
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assert(ExprUtils.evalTypeExpr(json) === StructType(Seq(StructField("o", obj))))
+      assert(ExprUtils.evalTypeExpr(ddl) === obj)
+      assert(ExprUtils.evalTypeExpr(ddlSchema) === StructType(Seq(StructField("o", obj))))
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      // Rejected by the OBJECT gate. Which error the DDL/JSON fallback surfaces is not
+      // part of the contract, so accept the gate error at the top or among the suppressed.
+      val e = intercept[Exception](ExprUtils.evalTypeExpr(ddlSchema))
+      assert((e +: e.getSuppressed.toSeq).exists {
+        case t: SparkThrowable => t.getCondition == "FEATURE_NOT_ENABLED"
+        case _ => false
+      })
+      Seq(json, ddl).foreach { schema =>
+        checkError(
+          exception = intercept[SparkException](ExprUtils.evalTypeExpr(schema)),
+          condition = "FEATURE_NOT_ENABLED",
+          parameters = Map(
+            "featureName" -> "OBJECT type",
+            "configKey" -> "spark.sql.objectType.enabled",
+            "configValue" -> "true"))
+      }
+      // Decoding persisted schemas is not gated.
+      assert(DataType.fromJson(obj.json) === obj)
+    }
+  }
+
+  test("SPARK-62156: evalTypeExpr checks OBJECT attribute names in JSON schema strings") {
+    val mixed = SqlObjectType(Array(StructField("a", IntegerType), StructField("A", IntegerType)))
+    val schema = StructType(Seq(StructField("s", ArrayType(mixed))))
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "true") {
+      assert(ExprUtils.evalTypeExpr(Literal(schema.json)) === schema)
+    }
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](ExprUtils.evalTypeExpr(Literal(schema.json))),
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        parameters = Map(
+          "attributeName" -> "`A`", "objectType" -> "\"OBJECT<a: INT, A: INT>\""))
+    }
   }
 }

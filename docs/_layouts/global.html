@@ -22,6 +22,10 @@
         {% endif %}
 
 
+        {% comment %}
+        Keep Bootstrap CSS in sync with Bootstrap JS below and with what's used on the main website.
+        See: https://github.com/apache/spark-website/blob/asf-site/css/bootstrap.min.css
+        {% endcomment %}
         <link rel="stylesheet" href="{{ rel_path_to_root }}css/bootstrap.min.css">
         <link rel="preconnect" href="https://fonts.googleapis.com">
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -54,18 +58,34 @@
 
     </head>
     <body class="global">
-        <!-- This code is taken from http://twitter.github.com/bootstrap/examples/hero.html -->
-        <nav class="navbar navbar-expand-lg navbar-dark p-0 px-4 fixed-top" style="background: #1d6890;" id="topbar">
-            <div class="navbar-brand"><a href="{{ rel_path_to_root }}index.html">
-                <img src="https://spark.apache.org/images/spark-logo-rev.svg" width="141" height="72"/></a><span class="version">{{site.SPARK_VERSION_SHORT}}</span>
+        {% include global-navbar.html %}
+
+        <nav class="navbar navbar-expand-lg navbar-light spark-docs-bar fixed-top" id="topbar" aria-label="Spark documentation navigation">
+            <div class="docs-bar-context">
+                <a class="docs-bar-title" href="{{ rel_path_to_root }}index.html">Docs</a>
+                <div class="nav-item dropdown docs-version-dropdown">
+                    <a href="#" class="docs-version-pill dropdown-toggle" id="navbarVersion" role="button"
+                       data-bs-toggle="dropdown" aria-haspopup="true" aria-expanded="false">
+                        {{site.SPARK_VERSION_SHORT}}
+                    </a>
+                    <div class="dropdown-menu" aria-labelledby="navbarVersion" id="docs-version-menu"
+                         data-website-url="{{ site.SPARK_WEBSITE_URL }}"
+                         data-versions-url="{{ site.SPARK_WEBSITE_URL }}/static/versions.json"
+                         data-current-version="{{site.SPARK_VERSION_SHORT}}">
+                        <a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/docs/latest/">Latest Release</a>
+                        <div class="dropdown-divider"></div>
+                        <a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/documentation.html">All Versions &rarr;</a>
+                    </div>
+                </div>
+                <span class="docs-bar-sep" aria-hidden="true"></span>
             </div>
             <button class="navbar-toggler" type="button" data-bs-toggle="collapse"
-                    data-bs-target="#navbarCollapse" aria-controls="navbarCollapse"
-                    aria-expanded="false" aria-label="Toggle navigation">
+                    data-bs-target="#docsNavbarCollapse" aria-controls="docsNavbarCollapse"
+                    aria-expanded="false" aria-label="Toggle documentation navigation">
                 <span class="navbar-toggler-icon"></span>
             </button>
-            <div class="collapse navbar-collapse" id="navbarCollapse">
-                <ul class="navbar-nav me-auto">
+            <div class="collapse navbar-collapse" id="docsNavbarCollapse">
+                <ul class="navbar-nav docs-nav-primary">
                     <li class="nav-item"><a href="{{ rel_path_to_root }}index.html" class="nav-link">Overview</a></li>
 
                     <li class="nav-item dropdown">
@@ -79,7 +99,6 @@
                             <a class="dropdown-item" href="{{ rel_path_to_root }}streaming-programming-guide.html">Spark Streaming (DStreams)</a>
                             <a class="dropdown-item" href="{{ rel_path_to_root }}ml-guide.html">MLlib (Machine Learning)</a>
                             <a class="dropdown-item" href="{{ rel_path_to_root }}graphx-programming-guide.html">GraphX (Graph Processing)</a>
-                            <a class="dropdown-item" href="{{ rel_path_to_root }}sparkr.html">SparkR (R on Spark)</a>
                             <a class="dropdown-item" href="{{ rel_path_to_root }}api/python/getting_started/index.html">PySpark (Python on Spark)</a>
                             <a class="dropdown-item" href="{{ rel_path_to_root }}declarative-pipelines-programming-guide.html">Declarative Pipelines</a>
                         </div>
@@ -91,7 +110,6 @@
                             <a class="dropdown-item" href="{{ rel_path_to_root }}api/python/index.html">Python</a>
                             <a class="dropdown-item" href="{{ rel_path_to_root }}api/scala/org/apache/spark/index.html">Scala</a>
                             <a class="dropdown-item" href="{{ rel_path_to_root }}api/java/index.html">Java</a>
-                            <a class="dropdown-item" href="{{ rel_path_to_root }}api/R/index.html">R</a>
                             <a class="dropdown-item" href="{{ rel_path_to_root }}api/sql/index.html">SQL, Built-in Functions</a>
                         </div>
                     </li>
@@ -120,16 +138,15 @@
                             <a class="dropdown-item" href="{{ rel_path_to_root }}migration-guide.html">Migration Guide</a>
                             <div class="dropdown-divider"></div>
                             <a class="dropdown-item" href="{{ rel_path_to_root }}building-spark.html">Building Spark</a>
-                            <a class="dropdown-item" href="https://spark.apache.org/contributing.html">Contributing to Spark</a>
-                            <a class="dropdown-item" href="https://spark.apache.org/third-party-projects.html">Third Party Projects</a>
+                            <a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/contributing.html">Contributing to Spark</a>
+                            <a class="dropdown-item" href="{{ site.SPARK_WEBSITE_URL }}/third-party-projects.html">Third Party Projects</a>
                         </div>
                     </li>
-
-                    <li class="nav-item">
-                        <input type="text" id="docsearch-input" placeholder="Search the docs…">
-                    </li>
                 </ul>
-                <!--<span class="navbar-text navbar-right"><span class="version-text">v{{site.SPARK_VERSION_SHORT}}</span></span>-->
+
+                <div class="docs-search">
+                    <input type="text" id="docsearch-input" placeholder="Search the docs" aria-label="Search the docs">
+                </div>
             </div>
         </nav>
 
@@ -139,9 +156,9 @@
                 <div class="row">
                   <h1 style="max-width: 680px;">Apache Spark - A Unified engine for large-scale data analytics</h1>
                 </div>
-                <div class="content mr-3">
+                <div class="content me-3">
                   Apache Spark is a unified analytics engine for large-scale data processing.
-                  It provides high-level APIs in Java, Scala, Python and R,
+                  It provides high-level APIs in Java, Scala and Python,
                   and an optimized engine that supports general execution graphs.
                   It also supports a rich set of higher-level tools including
                   <a href="{{ rel_path_to_root }}sql-programming-guide.html">Spark SQL</a> for SQL and structured data processing,
@@ -171,24 +188,16 @@
                 {% endif %}
                 <input id="nav-trigger" class="nav-trigger" checked type="checkbox">
                 <label for="nav-trigger"></label>
-                <div class="content-with-sidebar mr-3" id="content">
-                    {% if page.displayTitle %}
-                        <h1 class="title">{{ page.displayTitle }}</h1>
-                    {% else %}
-                        <h1 class="title">{{ page.title }}</h1>
-                    {% endif %}
+                <div class="content-with-sidebar me-3" id="content">
+                    <h1 class="title">{{ page.title }}</h1>
 
                     {{ content }}
 
                 </div>
             {% else %}
-                <div class="content mr-3" id="content">
+                <div class="content me-3" id="content">
                     {% if page.url != "/" %}
-                        {% if page.displayTitle %}
-                            <h1 class="title">{{ page.displayTitle }}</h1>
-                        {% else %}
-                            <h1 class="title">{{ page.title }}</h1>
-                        {% endif %}
+                        <h1 class="title">{{ page.title }}</h1>
                     {% endif %}
                     {{ content }}
                 </div>
@@ -197,6 +206,10 @@
         </div>
 
         <script src="{{ rel_path_to_root }}js/vendor/jquery.min.js"></script>
+        {% comment %}
+        Keep Bootstrap JS in sync with Bootstrap CSS above and with what's used on the main website.
+        See: https://github.com/apache/spark-website/blob/asf-site/js/bootstrap.bundle.min.js
+        {% endcomment %}
         <script src="{{ rel_path_to_root }}js/vendor/bootstrap.bundle.min.js"></script>
 
         {% comment %}

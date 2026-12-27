@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.sql.catalyst.expressions.Rand
+import org.apache.spark.sql.catalyst.expressions.{Rand, UniformIntegralDraw}
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.functions.{lit, rand, uniform}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -169,7 +169,7 @@ class DataFrameZipSuite extends QueryTest with SharedSparkSession {
     // Both sides derive from the same `parent` whose alias `r` is a nondeterministic random int.
     // Each side's chain walk collects `r`, so without de-duplication the layered chain would emit
     // `r` twice and evaluate the producer once per copy. Assert the optimized plan keeps a single
-    // Rand.
+    // random draw.
     val df = spark.range(10).toDF("id")
     // `uniform(0, 1000000)` (no explicit seed) is a nondeterministic random int producer.
     val parent = df.withColumn("r", uniform(lit(0), lit(1000000)))
@@ -177,11 +177,11 @@ class DataFrameZipSuite extends QueryTest with SharedSparkSession {
     val right = parent.withColumn("x", $"r" + $"r").select("x")
     val zipped = left.zip(right)
 
-    // Structural guard against duplication: the producer (a Rand inside uniform's replacement)
-    // must appear exactly once in the optimized plan.
+    // Structural guard against duplication: the producer (the random draw inside uniform's
+    // replacement) must appear exactly once in the optimized plan.
     val optimized = zipped.queryExecution.optimizedPlan
     val randCount = optimized.flatMap { p =>
-      p.expressions.flatMap(_.collect { case _: Rand => 1 })
+      p.expressions.flatMap(_.collect { case _: UniformIntegralDraw | _: Rand => 1 })
     }.sum
     assert(randCount == 1,
       s"the random producer must appear exactly once after the rewrite, got $randCount; " +

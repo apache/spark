@@ -21,12 +21,15 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayTransform, Expression, GenericInternalRow, LambdaFunction, LessThan, Literal, NamedLambdaVariable, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayTransform, AttributeReference, Expression, GenericInternalRow, LambdaFunction, LessThan, Literal, NamedLambdaVariable, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, StructType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, FileType, IntegerType, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 
 
 class ConvertToLocalRelationSuite extends PlanTest {
@@ -73,6 +76,22 @@ class ConvertToLocalRelationSuite extends PlanTest {
     comparePlans(optimized, correctAnswer)
   }
 
+  test("SPARK-63143: a limit on a streaming LocalRelation is kept") {
+    val streamingRelation = LocalRelation(
+      LocalRelation($"a".int).output, InternalRow(1) :: InternalRow(2) :: Nil, isStreaming = true)
+    // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+    def limit(): LogicalPlan = streamingRelation.limit(1).analyze
+    def localLimit(): LogicalPlan = LocalLimit(Literal(1), streamingRelation).analyze
+    comparePlans(Optimize.execute(limit()), limit())
+    comparePlans(Optimize.execute(localLimit()), localLimit())
+
+    withSQLConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT.key -> "true") {
+      val firstRow = streamingRelation.copy(data = InternalRow(1) :: Nil)
+      comparePlans(Optimize.execute(limit()), firstRow)
+      comparePlans(Optimize.execute(localLimit()), firstRow)
+    }
+  }
+
   test("SPARK-27798: Expression reusing output shouldn't override values in local relation") {
     val testRelation = LocalRelation(
       LocalRelation($"a".int).output,
@@ -98,6 +117,21 @@ class ConvertToLocalRelationSuite extends PlanTest {
     Optimize.execute(project)
 
     assert(element.value.get() == null)
+  }
+
+  test("an expression that reads a file is not evaluated on a LocalRelation") {
+    val file = AttributeReference("f", FileType.external)()
+    val missing = new GenericInternalRow(Array[Any](
+      UTF8String.fromString("file:///no/such/file"),
+      null, null, null, null, null))
+    val relation = LocalRelation(Seq(file), InternalRow(missing) :: Nil)
+    val read = LoadFileContent(file, failOnError = true)
+    val project = Project(Seq(Alias(read, "c")()), relation)
+    // The file does not exist: evaluating the expression would fail.
+    comparePlans(Optimize.execute(project), project)
+    val filter = Filter(org.apache.spark.sql.catalyst.expressions.IsNotNull(read), relation)
+    comparePlans(Optimize.execute(filter), filter)
+    assert(read.dataType === BinaryType)
   }
 }
 

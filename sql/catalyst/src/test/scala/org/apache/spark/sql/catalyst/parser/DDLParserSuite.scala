@@ -30,7 +30,7 @@ import org.apache.spark.sql.connector.catalog.TableChange.ColumnPosition.{after,
 import org.apache.spark.sql.connector.expressions.{ApplyTransform, BucketTransform, ClusterByTransform, DaysTransform, FieldReference, HoursTransform, IdentityTransform, LiteralValue, MonthsTransform, Transform, YearsTransform}
 import org.apache.spark.sql.connector.expressions.LogicalExpressions.bucket
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, Decimal, IntegerType, LongType, StringType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampType, TimeType}
+import org.apache.spark.sql.types.{DataType, Decimal, IntegerType, LongType, SqlObjectType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampType, TimeType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.storage.StorageLevelMapper
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
@@ -90,6 +90,35 @@ class DDLParserSuite extends AnalysisTest {
       exception = parseException(sql),
       condition = "PARSE_SYNTAX_ERROR",
       parameters = Map("error" -> "':'", "hint" -> ""))
+  }
+
+  test("SPARK-62155: OBJECT columns in CREATE TABLE") {
+    val sql = "CREATE TABLE my_tab(o OBJECT<a: INT NOT NULL, b STRING>, e OBJECT<>) USING parquet"
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val expectedTableSpec = TableSpec(
+        Seq("my_tab"),
+        Some(Seq(
+          ColumnDefinition("o", SqlObjectType(Array(
+            StructField("a", IntegerType, nullable = false), StructField("b", StringType)))),
+          ColumnDefinition("e", SqlObjectType(Array.empty)))),
+        Seq.empty[Transform],
+        Map.empty[String, String],
+        Some("parquet"),
+        OptionList(Seq.empty),
+        None,
+        None,
+        None)
+      testCreateOrReplaceDdl(sql, expectedTableSpec, expectedIfNotExists = false)
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException](parsePlan(sql)),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "OBJECT type",
+          "configKey" -> "spark.sql.objectType.enabled",
+          "configValue" -> "true"))
+    }
   }
 
   test("SPARK-57164: nanos timestamp types in CREATE TABLE / ALTER TABLE columns") {
@@ -280,6 +309,20 @@ class DDLParserSuite extends AnalysisTest {
     Seq(createSql, replaceSql).foreach { sql =>
       testCreateOrReplaceDdl(sql, expectedTableSpec, expectedIfNotExists = false)
     }
+  }
+
+  test("CLUSTERED BY reports overflow in the number of buckets") {
+    val buckets = "CLUSTERED BY (a) INTO 2147483648 BUCKETS"
+    checkError(
+      exception = parseException(s"CREATE TABLE t(a INT) USING parquet $buckets"),
+      condition = "INVALID_NUMERIC_LITERAL_RANGE",
+      sqlState = "22003",
+      parameters = Map(
+        "rawStrippedQualifier" -> "2147483648",
+        "minValue" -> Int.MinValue.toString,
+        "maxValue" -> Int.MaxValue.toString,
+        "typeName" -> "int"),
+      context = ExpectedContext(fragment = buckets, start = 36, stop = 75))
   }
 
   test("create/replace table - with cluster by") {
@@ -1496,15 +1539,25 @@ class DDLParserSuite extends AnalysisTest {
     val sql4 = "ALTER TABLE table_name CHANGE COLUMN a.b.c new_name INT"
     checkError(
       exception = parseException(sql4),
-      condition = "_LEGACY_ERROR_TEMP_0034",
-      parameters = Map(
-        "operation" -> "Renaming column",
-        "command" -> "ALTER COLUMN",
-        "msg" -> ", please run RENAME COLUMN instead"),
+      condition = "UNSUPPORTED_CHANGE_COLUMN.RENAME",
+      sqlState = "0A000",
+      parameters = Map.empty,
       context = ExpectedContext(
         fragment = sql4,
         start = 0,
         stop = 54))
+
+    // NOT NULL not supported in hive style ALTER COLUMN.
+    val sqlNotNull = "ALTER TABLE table_name CHANGE COLUMN a.b.c c INT NOT NULL"
+    checkError(
+      exception = parseException(sqlNotNull),
+      condition = "UNSUPPORTED_CHANGE_COLUMN.NOT_NULL",
+      sqlState = "0A000",
+      parameters = Map.empty,
+      context = ExpectedContext(
+        fragment = sqlNotNull,
+        start = 0,
+        stop = 56))
 
     // ALTER COLUMN for a partition is not supported.
     val sql5 = "ALTER TABLE table_name PARTITION (a='1') CHANGE COLUMN a.b.c c INT"
@@ -1567,8 +1620,9 @@ class DDLParserSuite extends AnalysisTest {
     val sql6 = "ALTER TABLE table_name REPLACE COLUMNS (x string NOT NULL)"
     checkError(
       exception = parseException(sql6),
-      condition = "_LEGACY_ERROR_TEMP_0034",
-      parameters = Map("operation" -> "NOT NULL", "command" -> "REPLACE COLUMNS", "msg" -> ""),
+      condition = "UNSUPPORTED_REPLACE_COLUMNS.NOT_NULL",
+      sqlState = "0A000",
+      parameters = Map.empty,
       context = ExpectedContext(
         fragment = sql6,
         start = 0,
@@ -1577,11 +1631,9 @@ class DDLParserSuite extends AnalysisTest {
     val sql7 = "ALTER TABLE table_name REPLACE COLUMNS (x string FIRST)"
     checkError(
       exception = parseException(sql7),
-      condition = "_LEGACY_ERROR_TEMP_0034",
-      parameters = Map(
-        "operation" -> "Column position",
-        "command" -> "REPLACE COLUMNS",
-        "msg" -> ""),
+      condition = "UNSUPPORTED_REPLACE_COLUMNS.COLUMN_POSITION",
+      sqlState = "0A000",
+      parameters = Map.empty,
       context = ExpectedContext(
         fragment = sql7,
         start = 0,
@@ -1590,11 +1642,9 @@ class DDLParserSuite extends AnalysisTest {
     val sql8 = "ALTER TABLE table_name REPLACE COLUMNS (a.b.c string)"
     checkError(
       exception = parseException(sql8),
-      condition = "_LEGACY_ERROR_TEMP_0034",
-      parameters = Map(
-        "operation" -> "Replacing with a nested column",
-        "command" -> "REPLACE COLUMNS",
-        "msg" -> ""),
+      condition = "UNSUPPORTED_REPLACE_COLUMNS.NESTED_COLUMN",
+      sqlState = "0A000",
+      parameters = Map("columnName" -> "`a`.`b`.`c`"),
       context = ExpectedContext(
         fragment = sql8,
         start = 0,
@@ -3083,8 +3133,9 @@ class DDLParserSuite extends AnalysisTest {
     val sql = "CACHE TABLE a.b.c AS SELECT * FROM testData"
     checkError(
       exception = parseException(sql),
-      condition = "_LEGACY_ERROR_TEMP_0037",
-      parameters = Map("quoted" -> "a.b"),
+      condition = "INVALID_SQL_SYNTAX.MULTI_PART_NAME",
+      sqlState = "42000",
+      parameters = Map("statement" -> "CACHE TABLE ... AS SELECT", "name" -> "`a`.`b`.`c`"),
       context = ExpectedContext(
         fragment = sql,
         start = 0,

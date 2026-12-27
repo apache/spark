@@ -61,12 +61,36 @@ case class SortMergeJoinExec(
     // For left and right outer joins, the output is ordered by the streamed input's join keys.
     case LeftOuter => getKeyOrdering(leftKeys, left.outputOrdering)
     case RightOuter => getKeyOrdering(rightKeys, right.outputOrdering)
-    // There are null rows in both streams, so there is no order.
-    case FullOuter => Nil
+    case FullOuter => fullOuterOutputOrdering
     case LeftExistence(_) => getKeyOrdering(leftKeys, left.outputOrdering)
     case x =>
       throw new IllegalArgumentException(
         s"${getClass.getSimpleName} should not take $x as the JoinType")
+  }
+
+  /**
+   * For a single key or non-nullable composite keys, a FULL OUTER join merges in ascending
+   * order. Coalescing each key pair preserves that order when the absent side's key evaluates
+   * to NULL on the padded output row.
+   *
+   * A single nullable key is safe: NULL keys precede all non-NULL keys. With multiple keys, the
+   * scanners emit a row containing any NULL before comparing its leading components, e.g.
+   * (2, NULL) before (1, 0), so every input key must be non-nullable in that case.
+   */
+  private lazy val fullOuterOutputOrdering: Seq[SortOrder] = {
+    val supportsKeyNullability = leftKeys.length == 1 ||
+      (leftKeys.forall(!_.nullable) && rightKeys.forall(!_.nullable))
+
+    if (!supportsKeyNullability ||
+        !leftKeys.forall(isNullOnNullPadding(_, left.outputSet)) ||
+        !rightKeys.forall(isNullOnNullPadding(_, right.outputSet))) {
+      Nil
+    } else {
+      val Seq(leftFirst, rightFirst) = coalescedKeys(leftKeys.zip(rightKeys))
+      leftFirst.zip(rightFirst).map { case (l, r) =>
+        SortOrder(l, Ascending, NullsFirst, Seq(r))
+      }
+    }
   }
 
   /**
@@ -142,8 +166,9 @@ case class SortMergeJoinExec(
       rightKeys,
       joinType,
       condition,
-      left,
-      right,
+      left.output,
+      right.output,
+      TaskResourceCleaner.inStage(this),
       output,
       inMemoryThreshold,
       spillThreshold,
@@ -577,8 +602,9 @@ case class SortMergeJoinExec(
          |${streamedBeforeLoop.trim}
          |$streamedOnlyPre
          |$existsVarDecl
-         |scala.collection.Iterator<UnsafeRow> $iterator = $matches.generateIterator();
        """.stripMargin
+    val createIterator =
+      s"scala.collection.Iterator<UnsafeRow> $iterator = $matches.generateIterator();"
     val outputRow =
       s"""
          |$numOutput.add(1);
@@ -599,8 +625,7 @@ case class SortMergeJoinExec(
       case _ => outputRow
     }
     val findNextJoinRows = s"$findNextJoinRowsFuncName($streamedInput, $bufferedInput)"
-    val thisPlan = ctx.addReferenceObj("plan", this)
-    val eagerCleanup = s"$thisPlan.cleanupResources();"
+    val eagerCleanup = TaskResourceCleaner.genCleanupInStage(ctx, this)
 
     // For join types with a streamed-only guard, prepend the guard to beforeLoop
     // so the row is emitted before the inner loop.
@@ -614,8 +639,9 @@ case class SortMergeJoinExec(
            |  $guardOutputRow
            |  continue;
            |}
+           |$createIterator
          """.stripMargin
-      case None => beforeLoopWithoutGuard
+      case None => s"$beforeLoopWithoutGuard\n$createIterator"
     }
 
     val doJoin = joinType match {
@@ -654,6 +680,14 @@ case class SortMergeJoinExec(
        |  $addHookToRecordMetrics
        |}
        |$doJoin
+     """.stripMargin
+  }
+
+  private def closeIteratorCode(iterator: String): String = {
+    s"""
+       |if ($iterator instanceof java.io.Closeable) {
+       |  ((java.io.Closeable) $iterator).close();
+       |}
      """.stripMargin
   }
 
@@ -743,11 +777,15 @@ case class SortMergeJoinExec(
        |  $beforeLoop
        |  boolean $hasOutputRow = false;
        |
-       |  while (!$hasOutputRow && $matchIterator.hasNext()) {
-       |    InternalRow $bufferedRow = (InternalRow) $matchIterator.next();
-       |    $conditionCheck
-       |    $hasOutputRow = true;
-       |    $outputRow
+       |  try {
+       |    while (!$hasOutputRow && $matchIterator.hasNext()) {
+       |      InternalRow $bufferedRow = (InternalRow) $matchIterator.next();
+       |      $conditionCheck
+       |      $hasOutputRow = true;
+       |      $outputRow
+       |    }
+       |  } finally {
+       |    ${closeIteratorCode(matchIterator)}
        |  }
        |  if (shouldStop()) return;
        |}
@@ -776,10 +814,14 @@ case class SortMergeJoinExec(
        |  $beforeLoop
        |  boolean $hasMatchedRow = false;
        |
-       |  while (!$hasMatchedRow && $matchIterator.hasNext()) {
-       |    InternalRow $bufferedRow = (InternalRow) $matchIterator.next();
-       |    $conditionCheck
-       |    $hasMatchedRow = true;
+       |  try {
+       |    while (!$hasMatchedRow && $matchIterator.hasNext()) {
+       |      InternalRow $bufferedRow = (InternalRow) $matchIterator.next();
+       |      $conditionCheck
+       |      $hasMatchedRow = true;
+       |    }
+       |  } finally {
+       |    ${closeIteratorCode(matchIterator)}
        |  }
        |
        |  if (!$hasMatchedRow) {
@@ -813,10 +855,14 @@ case class SortMergeJoinExec(
        |  $findNextJoinRows;
        |  $beforeLoop
        |
-       |  while (!$exists && $matchIterator.hasNext()) {
-       |    InternalRow $bufferedRow = (InternalRow) $matchIterator.next();
-       |    $conditionCheck
-       |    $exists = true;
+       |  try {
+       |    while (!$exists && $matchIterator.hasNext()) {
+       |      InternalRow $bufferedRow = (InternalRow) $matchIterator.next();
+       |      $conditionCheck
+       |      $exists = true;
+       |    }
+       |  } finally {
+       |    ${closeIteratorCode(matchIterator)}
        |  }
        |
        |  if (!$exists) {

@@ -20,10 +20,12 @@ package org.apache.spark.sql.catalyst.plans
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression}
 import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.util._
+import org.apache.spark.sql.types.BooleanType
 
 /**
  * Tests for the sameResult function of [[LogicalPlan]].
@@ -86,5 +88,39 @@ class SameResultSuite extends SparkFunSuite {
     val df1Optimized = Optimize.execute(df1.analyze)
     val df2Optimized = Optimize.execute(df2.analyze)
     assertSameResult(df1Optimized, df2Optimized)
+  }
+
+  test("SPARK-61818: existence join") {
+    val Seq(a, b, _) = testRelation.output
+    val a2 = testRelation2.output.head
+    def existenceJoin(condition: Expression): LogicalPlan = {
+      // `RewritePredicateSubquery` creates a fresh `exists` attribute for every join it builds.
+      val exists = AttributeReference("exists", BooleanType, nullable = false)()
+      testRelation.join(testRelation2, ExistenceJoin(exists), Some(condition))
+        .where(exists || b > 0)
+    }
+    assertSameResult(existenceJoin(a === a2), existenceJoin(a === a2))
+    assertSameResult(existenceJoin(a === a2), existenceJoin(a > a2), result = false)
+  }
+
+  // Before analysis only allowExactMatches says whether exact matches count, so the canonical form
+  // must keep it. Analysis clears the match operands, so only the joins compared unanalyzed fail
+  // if the canonical form drops the field before analysis.
+  test("SPARK-62650: as-of joins with and without exact matches") {
+    val a = testRelation.output.head
+    val a2 = testRelation2.output.head
+    def asOfJoin(allowExactMatches: Boolean, direction: String): LogicalPlan =
+      AsOfJoin(testRelation, testRelation2, a, a2, None, Inner, tolerance = None,
+        allowExactMatches = allowExactMatches, direction = AsOfJoinDirection(direction))
+    for (direction <- Seq("backward", "forward", "nearest")) {
+      withClue(s"$direction: ") {
+        assertSameResult(asOfJoin(true, direction), asOfJoin(true, direction))
+        assertSameResult(asOfJoin(false, direction), asOfJoin(false, direction))
+        assertSameResult(asOfJoin(true, direction), asOfJoin(false, direction), result = false)
+        assert(asOfJoin(true, direction).sameResult(asOfJoin(true, direction)))
+        assert(asOfJoin(false, direction).sameResult(asOfJoin(false, direction)))
+        assert(!asOfJoin(true, direction).sameResult(asOfJoin(false, direction)))
+      }
+    }
   }
 }
