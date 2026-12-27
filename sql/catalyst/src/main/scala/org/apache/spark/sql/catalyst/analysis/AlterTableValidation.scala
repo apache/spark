@@ -120,6 +120,8 @@ private[sql] object AlterTableValidation {
                 case (c1: CharType, c2: CharType) => c1.length == c2.length
                 case (c: CharType, v: VarcharType) => c.length <= v.length
                 case (v1: VarcharType, v2: VarcharType) => v1.length <= v2.length
+                // The new type would replace the nullability and comments of the attributes.
+                case (_: SqlObjectType, _: SqlObjectType) => from == to
                 case _ => Cast.canUpCast(from, to)
               }
               if (!canAlterColumnType(field.dataType, newDataType)) {
