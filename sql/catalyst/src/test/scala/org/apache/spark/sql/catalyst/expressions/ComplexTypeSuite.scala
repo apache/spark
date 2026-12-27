@@ -654,6 +654,27 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(accessWithHint.canonicalized == accessWithoutHint.canonicalized)
   }
 
+  test("SPARK-63310: GetStructField over OBJECT") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true)))
+    val objectAttr = AttributeReference("o", objectType)()
+    val access = GetStructField(objectAttr, 0, Some("a"))
+    assert(access.childSchema == StructType(objectType.fields))
+    assert(access.dataType == IntegerType)
+    assert(access.checkInputDataTypes().isSuccess)
+
+    val value = CreateObjectValue(
+      CreateNamedStruct(Seq(
+        Literal("a"), Literal(7),
+        Literal("b"), Literal.create(null, StringType))),
+      objectType)
+    assert(value.dataType == objectType)
+    assert(!value.nullable)
+    checkEvaluation(GetStructField(value, 0, Some("a")), 7)
+    checkEvaluation(GetStructField(value, 1, Some("b")), null)
+  }
+
   test("ExtractValue over FileType: the public fields by name") {
     val file = Literal.create(
       InternalRow(UTF8String.fromString("s3://bucket/a.pdf"), 10L, null,

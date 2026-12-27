@@ -811,7 +811,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def fieldNumberMismatchForDeserializerError(
-      schema: StructType, maxOrdinal: Int): Throwable = {
+      schema: DataType, maxOrdinal: Int): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_DESERIALIZER.FIELD_NUMBER_MISMATCH",
       messageParameters = Map(
