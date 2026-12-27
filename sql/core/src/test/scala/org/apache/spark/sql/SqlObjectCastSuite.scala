@@ -99,7 +99,7 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     def cast(name: String): String = s"CAST(object('$name', 1) AS OBJECT<a INT>)"
     val queries = Seq("SELECT %s AS o", "SELECT * FROM VALUES (%s) AS t(o)")
     for (query <- queries; caseSensitive <- Seq(true, false); singlePass <- Seq(true, false)) {
-      // The single-pass analyzer does not support collecting rows, so it only analyzes the query.
+      // `checkAnswer` does not work with the single-pass analyzer, so it only analyzes the query.
       def analyze(name: String): DataFrame =
         withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
           sql(query.format(cast(name)))

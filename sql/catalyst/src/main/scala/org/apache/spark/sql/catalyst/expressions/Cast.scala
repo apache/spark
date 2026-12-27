@@ -1430,7 +1430,8 @@ case class Cast(
         errorClass = "_LEGACY_ERROR_TEMP_3232",
         messageParameters = Map("other" -> other.toString))
     }
-    // A cast without this tag, e.g. of a column default, had its names compared before.
+    // A cast without this tag, e.g. of a column default, had its names compared before, or is a
+    // user CAST or DECLARE default that is not resolved yet.
     lazy val caseSensitive = getTagValue(Cast.OBJECT_CASE_SENSITIVE).getOrElse(false)
     val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
       Cast.canCastMatchingObjects(
