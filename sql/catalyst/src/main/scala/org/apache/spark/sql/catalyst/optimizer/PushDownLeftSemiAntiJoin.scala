@@ -240,9 +240,12 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   }
 
   /**
-   * Whether `plan`, the left input of one stream-stream left semi join, has a Union input that
-   * holds an operator that a split semi join can be pushed through, with a result that one join
-   * over the Union does not have. The check matches such an operator anywhere in a Union input,
+   * Whether `plan`, the left input of one stream-stream left semi join, has a streaming Union
+   * input that holds an operator that a split semi join can be pushed through, with a result
+   * that one join over the Union does not have. A Union that is not streaming, such as a union of
+   * static tables that a join of the left input reads, is not one of them: no join is split over
+   * it, and the inputs of a streaming Union read static relations through it. The check matches
+   * such an operator anywhere in a streaming Union input,
    * also below an operator that the semi join is not pushed through, such as a watermark or a
    * deduplication:
    *  - a stream-stream inner, left outer, right outer or full outer join. The split semi join is
@@ -284,7 +287,7 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // scalar subquery, which never becomes a join, and a stream-static left semi or anti join. A
     // union input that reads no streaming relation still needs one join after that fix, as
     // splitting would join it as `static LEFT SEMI streaming`, which repeats its rows.
-    case u: Union => u.children.exists(child => readsStaticRelation(child) || child.exists {
+    case u: Union if u.isStreaming => u.children.exists(c => readsStaticRelation(c) || c.exists {
       // TODO(SPARK-63341): Drop this case, so that LeftSemiJoinSplitStartupCheck decides a union
       // input that holds a stream-stream join: when a new query starts, it runs the output
       // watermark check of the first micro-batch on the plan that splits the join, and keeps one

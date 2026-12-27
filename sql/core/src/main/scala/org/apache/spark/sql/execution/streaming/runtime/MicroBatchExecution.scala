@@ -630,6 +630,11 @@ class MicroBatchExecution(
         log"query keeps " +
         log"one join over a union, which judges every union input's rows by the first input's " +
         log"watermark, so it can drop rows that are on time by their own input's watermark.")
+      // TODO(SPARK-63342): Decide the split for each stream-stream left semi join over a
+      // streaming Union on its own. Until then, one such join that cannot be split keeps every
+      // such join of the query as one join over its union, also a join whose right input and
+      // union inputs pass every check, which then judges the rows of later union inputs by the
+      // first input's watermark.
       streamConf.setConf(split, false)
     }
   }
@@ -661,6 +666,9 @@ class MicroBatchExecution(
           log"query keeps one join over a union, which judges every union input's rows by the " +
           log"first input's watermark, so it can drop rows that are on time by their own " +
           log"input's watermark.")
+        // TODO(SPARK-63342): Decide the split for each stream-stream left semi join on its own.
+        // Until then, when the check rejects the plan that splits every such join, every such
+        // join keeps one join over its union, also one whose own split the check would accept.
         streamConf.setConf(split, false)
       }
     }

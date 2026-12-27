@@ -918,6 +918,19 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
     }
   }
 
+  test("a union of static tables outside the streaming union does not keep one join") {
+    // The static side of the stream-static join is a union of two tables. No input of the
+    // streaming union reads a static relation, so the query splits, as with one static table.
+    val dimA = Seq(1).toDF("sk")
+    val dimB = Seq(2).toDF("sk")
+    val withUnion = (in: Inputs) => in("a").union(in("b"))
+      .join(dimA.union(dimB), $"k" === $"sk")
+      .join(in("r"), expr("k = rk AND rt < t2"), "left_semi")
+      .select($"k", $"t1".cast("long"), $"t2".cast("long"))
+    val result = checkSplit(withUnion, allBatches, joins = 2)
+    assert(visible(result.rows).contains("[1,150,400]"), result.rows)
+  }
+
   test("a query that lets the optimizer prune a union input without data keeps one join") {
     // With the setting, PropagateEmptyRelation removes a union input that has no data in a
     // micro-batch before the split, so the split would plan another number of joins in each
