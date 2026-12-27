@@ -1,5 +1,6 @@
 --SET spark.sql.objectType.enabled=true
 --SET spark.sql.caseSensitive=false
+--SET spark.sql.catalog.testcat=org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 
 -- ASSERT: empty OBJECT is allowed.
 SELECT typeof(CAST(NULL AS OBJECT<>));
@@ -38,6 +39,47 @@ SET spark.sql.objectType.enabled=true;
 DESCRIBE QUERY SELECT object('a', 1, 'n', object('x', 'y')) AS o;
 EXPLAIN EXTENDED SELECT object('a', 1, 'n', object('x', 'y')) AS o;
 EXPLAIN EXTENDED SELECT CAST(NULL AS OBJECT<firstname STRING, `last name` STRING>) AS o;
+
+-- OBJECT_PICK projects source attributes in key order and preserves OBJECT identity.
+SET spark.sql.objectType.enabled=true;
+SET spark.sql.caseSensitive=false;
+SELECT object_pick(object('a', 1, 'b', 'x'), 'b', 'a');
+SELECT typeof(object_pick(object('a', 1, 'b', 'x'), 'b', 'a'));
+SELECT typeof(object_pick(object('Camel', 1, 'b', 2), 'camel'));
+SELECT object_pick(
+  object('a', CAST(NULL AS INT), 'nested', object('x', 2)), 'nested', 'a');
+SELECT object_pick(CAST(NULL AS OBJECT<a INT, b STRING>), 'b');
+-- Attributes that ROLLUP makes nullable.
+SELECT object_pick(object('x', id, 'y', 1), 'y', 'x') FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_pick(object('s', s), 's') FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s;
+-- A nested OBJECT attribute that ROLLUP makes nullable.
+SELECT object_pick(object('n', object('x', id)), 'n') FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_pick(object('n', array(object('x', id))), 'n') FROM range(2) GROUP BY ROLLUP(id)
+  ORDER BY id;
+
+-- ASSERT ERROR: at least one key is required.
+SELECT object_pick(object('a', 1));
+
+-- ASSERT ERROR: keys must resolve once, be unique, and be nonempty foldable strings.
+SELECT object_pick(object('a', 1), 'missing');
+SELECT object_pick(object('a', 1), 'a', 'A');
+SELECT object_pick(object('a', 1), k) FROM VALUES ('a') AS t(k);
+SELECT object_pick(object('a', 1), NULL);
+SELECT object_pick(object('a', 1), '');
+SELECT object_pick(object('a', 1), 1);
+
+-- ASSERT ERROR: the first argument must be OBJECT.
+SELECT object_pick(named_struct('a', 1), 'a');
+
+SET spark.sql.caseSensitive=true;
+SELECT object_pick(object('A', 1, 'a', 2), 'a', 'A');
+-- ASSERT ERROR: differently cased keys do not resolve in case-sensitive mode.
+SELECT object_pick(object('a', 1), 'A');
+
+-- ASSERT ERROR: OBJECT_PICK is feature gated even when its input is not OBJECT.
+SET spark.sql.objectType.enabled=false;
+SELECT object_pick(named_struct('a', 1), 'a');
 
 -- Equality compares OBJECT values whose attribute names match in order (SPARK-62160).
 SET spark.sql.objectType.enabled=true;
@@ -218,3 +260,80 @@ SELECT CAST(object('a', 1) AS MAP<STRING, INT>);
 SELECT CAST(map('a', 1) AS OBJECT<a INT>);
 SELECT CAST(array(object('a', 1)) AS ARRAY<MAP<STRING, INT>>);
 SELECT CAST(array(map('a', 1)) AS ARRAY<OBJECT<a INT>>);
+
+-- Declared function returns use name-checked positional OBJECT assignment.
+SET spark.sql.caseSensitive=false;
+CREATE TEMPORARY FUNCTION object_return_exact()
+  RETURNS OBJECT<a INT> RETURN object('A', 1);
+SELECT object_return_exact();
+DROP TEMPORARY FUNCTION object_return_exact;
+
+CREATE TEMPORARY FUNCTION object_return_widen()
+  RETURNS OBJECT<a BIGINT> RETURN object('A', 1);
+SELECT object_return_widen();
+DROP TEMPORARY FUNCTION object_return_widen;
+
+-- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, nullable, and STRUCT/OBJECT
+-- return assignments are rejected.
+CREATE TEMPORARY FUNCTION object_return_reordered()
+  RETURNS OBJECT<a INT, b STRING> RETURN object('b', 1, 'a', 'x');
+CREATE TEMPORARY FUNCTION object_return_renamed()
+  RETURNS OBJECT<a INT, b STRING> RETURN object('renamed', 1, 'b', 'x');
+CREATE TEMPORARY FUNCTION object_return_degree()
+  RETURNS OBJECT<a INT, b STRING> RETURN object('a', 1);
+CREATE TEMPORARY FUNCTION object_return_incompatible()
+  RETURNS OBJECT<a INT> RETURN object('a', array(1));
+CREATE TEMPORARY FUNCTION object_return_nullable()
+  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
+CREATE TEMPORARY FUNCTION object_return_struct()
+  RETURNS OBJECT<a INT> RETURN named_struct('a', 1);
+CREATE TEMPORARY FUNCTION struct_return_object()
+  RETURNS STRUCT<a: INT> RETURN object('a', 1);
+
+-- Function arguments and parameter defaults are assigned by the same rule.
+CREATE TEMPORARY FUNCTION object_param(
+    o OBJECT<a BIGINT, b STRING> DEFAULT object('a', 1, 'b', 'd'))
+  RETURNS STRING RETURN to_json(named_struct('t', typeof(o), 's', CAST(o AS STRING)));
+SELECT object_param(), object_param(object('A', 2, 'b', NULL)), object_param(NULL);
+-- ASSERT ERROR: an argument with other attribute names, or a STRUCT, is rejected.
+SELECT object_param(object('b', 1, 'a', 'x'));
+SELECT object_param(named_struct('a', 1, 'b', 'x'));
+DROP TEMPORARY FUNCTION object_param;
+
+-- Default expressions use the same OBJECT assignment rule.
+CREATE TABLE testcat.object_default_exact (
+  o OBJECT<a INT> DEFAULT object('A', 1)) USING parquet;
+INSERT INTO testcat.object_default_exact VALUES (DEFAULT);
+SELECT * FROM testcat.object_default_exact;
+DROP TABLE testcat.object_default_exact;
+
+CREATE TABLE testcat.object_default_widen (
+  o OBJECT<a BIGINT> DEFAULT object('A', 1)) USING parquet;
+INSERT INTO testcat.object_default_widen VALUES (DEFAULT);
+SELECT * FROM testcat.object_default_widen;
+DROP TABLE testcat.object_default_widen;
+
+-- ASSERT ERROR: invalid OBJECT defaults are rejected.
+CREATE TABLE testcat.object_default_reordered (
+  o OBJECT<a INT, b STRING> DEFAULT object('b', 1, 'a', 'x')) USING parquet;
+CREATE TABLE testcat.object_default_renamed (
+  o OBJECT<a INT, b STRING> DEFAULT object('renamed', 1, 'b', 'x')) USING parquet;
+CREATE TABLE testcat.object_default_degree (
+  o OBJECT<a INT, b STRING> DEFAULT object('a', 1)) USING parquet;
+CREATE TABLE testcat.object_default_incompatible (
+  o OBJECT<a INT> DEFAULT object('a', array(1))) USING parquet;
+CREATE TABLE testcat.object_default_nullable (
+  o OBJECT<a INT NOT NULL> DEFAULT object('a', CAST(NULL AS INT))) USING parquet;
+CREATE TABLE testcat.object_default_struct (
+  o OBJECT<a INT> DEFAULT named_struct('a', 1)) USING parquet;
+CREATE TABLE testcat.struct_default_object (
+  s STRUCT<a: INT> DEFAULT object('a', 1)) USING parquet;
+
+-- The resolver controls name matching for function returns and defaults.
+SET spark.sql.caseSensitive=true;
+CREATE TEMPORARY FUNCTION object_return_case_sensitive()
+  RETURNS OBJECT<A INT> RETURN object('a', 1);
+CREATE TABLE testcat.object_default_case_sensitive (
+  o OBJECT<A INT> DEFAULT object('a', 1)) USING parquet;
+
+SET spark.sql.caseSensitive=false;

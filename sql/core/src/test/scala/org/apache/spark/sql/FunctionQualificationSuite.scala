@@ -1873,6 +1873,17 @@ class FunctionQualificationSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("SPARK-62178: disabled OBJECT_PICK does not hide a user function") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      sql("CREATE TEMPORARY FUNCTION object_pick(a INT, b INT) RETURNS INT RETURN a + b")
+      try {
+        checkAnswer(sql("SELECT object_pick(1, 2)"), Row(3))
+      } finally {
+        sql("DROP TEMPORARY FUNCTION IF EXISTS object_pick")
+      }
+    }
+  }
 }
 
 /**
