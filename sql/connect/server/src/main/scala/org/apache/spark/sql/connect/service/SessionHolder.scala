@@ -36,7 +36,7 @@ import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.{Expression, StructFieldsOperation, WindowFrame, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith}
-import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connect.IllegalStateErrors
 import org.apache.spark.sql.connect.common.InvalidPlanInput
@@ -684,7 +684,7 @@ object SessionHolder {
       // These nodes describe how to compute a value. Even when resolved, asking for their
       // own data type throws. Expression.exists still visits the inputs beneath them.
       case _: WindowSpecDefinition | _: WindowFrame | _: StructFieldsOperation => false
-      case e => e.resolved && UuidTypeOps.containsUuid(e.dataType)
+      case e => e.resolved && TypeUtils.containsUuid(e.dataType)
     }
 
     // A parsed node can hold resolved expressions before its output is available. Inspect
