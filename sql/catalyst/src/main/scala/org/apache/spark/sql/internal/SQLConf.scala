@@ -8217,8 +8217,10 @@ object SQLConf {
         "outputs a left row again in every micro-batch in which its right input has a match. " +
         "When a new query starts with this flag false, it records true when the plan that " +
         "keeps the join above cannot be planned, as a stream-stream join needs an equality " +
-        "between its inputs, which the optimizer can fold into a constant and move into a " +
-        "filter, or when the optimization of that plan at the start fails; false otherwise. " +
+        "between its inputs, and the optimizer can fold the columns that such an equality " +
+        "reads into constants and move it into a filter, or when the output watermark check " +
+        "that the first micro-batch runs rejects that plan, or when the optimization of that " +
+        "plan at the start fails; false otherwise. " +
         "A new query that starts with this flag true records true. This flag restores the " +
         "prior behavior: a streaming query restarted from a checkpoint written before this " +
         "flag existed reads it as true.")

@@ -464,13 +464,16 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   where it keeps no state, so the query output the same left row again in every micro-batch in which
   the right input of the semi join had a match; now it outputs that row once. The join that now
   stays above is an ordinary stream-stream left semi join, so it behaves differently in two ways
-  that the earlier plan did not: it drops every right row that arrives after the watermark of the
-  right input has passed its event time, whatever the condition is, so it does not output a left row
-  whose matching right rows all arrive that late, and, when an equality between its inputs pairs a
-  column of the static side with the event-time column of its right input, which has a watermark,
-  and its left input has no watermark, it can miss a left row that arrives after that watermark has
-  passed the right row it matches. The earlier plan, whose semi join with the static side keeps no
-  state, matches such rows. A new query that needs them can keep the earlier plan by setting the
+  that the earlier plan did not: it drops every right row that arrives after the watermark that it
+  receives from its inputs has passed its event time, whatever the condition is, so it does not
+  output a left row whose matching right rows all arrive that late, and, when an equality between
+  its inputs pairs a column of the static side with the event-time column of its right input, which
+  has a watermark, and its left input has no watermark, it can miss a left row that arrives after
+  that watermark has passed the right row it matches. That watermark is the global watermark of the
+  query: the watermark of the right input when it is the only one that the query defines, or the one
+  that the multiple watermark policy gives when another input also has one, which can be lower, or
+  higher, than the right input's own. The earlier plan, whose semi join with the static side keeps
+  no state, matches such rows. A new query that needs them can keep the earlier plan by setting the
   internal `spark.sql.optimizer.canPushStatefulJoinToStaticSide` to `true` before its first start.
   When a new query starts, Spark checks whether the plan that keeps the join above can run, and
   keeps the earlier plan, and logs a warning, if it cannot or if the check fails. That plan cannot
@@ -488,10 +491,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   rejects. A new query of that shape that starts with cross joins disabled keeps the earlier plan. A
   query of that shape that kept the join above while cross joins were enabled stops with the error
   that it contains an implicit cartesian product at every restart that disables them; enabling them
-  again, or starting the query from a new checkpoint, lets it run.
-  Queries restarted from checkpoints written by earlier Spark versions keep moving the join as those
-  versions did, so they keep running and keep outputting the repeated rows; to get the fix, start
-  such a query from a new checkpoint.
+  again, or starting the query from a new checkpoint, lets it run. Queries restarted from
+  checkpoints written by earlier Spark versions keep moving the join as those versions did, so they
+  keep running and keep outputting the repeated rows; to get the fix, start such a query from a new
+  checkpoint.
 
 - Since Spark 4.5, `array_agg`, `collect_list` and `collect_set` with `RESPECT NULLS`, `any_value`
   without `IGNORE NULLS`, and user-defined and DataSource V2 aggregate functions see only the rows

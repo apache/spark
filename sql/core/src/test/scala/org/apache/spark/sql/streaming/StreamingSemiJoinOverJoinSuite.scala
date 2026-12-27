@@ -17,9 +17,15 @@
 
 package org.apache.spark.sql.streaming
 
+import java.io.File
+
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
+import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
+import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqLog
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StaticSidePushdownStartupCheck}
 import org.apache.spark.sql.functions._
@@ -45,6 +51,15 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
 
   private val key = SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key
 
+  // The value of the setting that the last offset log entry of the checkpoint records.
+  private def recordedDecision(checkpoint: File): Option[String] = {
+    val offsetLog = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+    offsetLog.getLatest().get._2.metadataOpt.get.conf.get(key)
+  }
+
+  private def classicSession: org.apache.spark.sql.classic.SparkSession =
+    spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession]
+
   /**
    * A stream-stream left semi join of `a` joined with a static table and a right input `r`
    * with a watermark. The condition, which each test passes, can read the columns `k` and `t`
@@ -56,13 +71,14 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
       condition: String,
       static: DataFrame = Seq((1, 100L)).toDF("sk", "sv")
         .select($"sk", timestamp_seconds($"sv").as("st")),
-      literalRightKey: Boolean = false): DataFrame = {
+      literalRightKey: Boolean = false,
+      rightInput: Option[DataFrame] = None): DataFrame = {
     val left = a.toDF().toDF("k", "ts")
       .join(static, $"k" === $"sk").select($"sk".as("k"), $"st".as("t"))
     val rightKey = if (literalRightKey) lit(1).as("rk") else $"rk"
-    val right = r.toDF().toDF("rk", "rts")
+    val right = rightInput.getOrElse(r.toDF().toDF("rk", "rts")
       .select(rightKey, timestamp_seconds($"rts").as("rt"))
-      .withWatermark("rt", "10 seconds")
+      .withWatermark("rt", "10 seconds"))
     left.join(right, expr(condition), "left_semi").select($"k", $"t".cast("long"))
   }
 
@@ -81,7 +97,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
 
   test("SPARK-63326: a stream-stream left semi join over a stream-static join " +
     "outputs each left row once") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       val a = MemoryStream[(Int, Long)]
       val r = MemoryStream[(Int, Long)]
       val query = semiJoinOverStaticJoin(a, r, withEquality)
@@ -108,7 +126,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
   }
 
   test("SPARK-63326: a new query records the setting as false") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       val a = MemoryStream[(Int, Long)]
       val r = MemoryStream[(Int, Long)]
       testStream(semiJoinOverStaticJoin(a, r, withEquality))(
@@ -122,7 +142,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
   }
 
   test("SPARK-63326: a checkpoint without the setting keeps the join on the static side") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       withTempDir { checkpointDir =>
         val a = MemoryStream[(Int, Long)]
         val r = MemoryStream[(Int, Long)]
@@ -154,7 +176,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
   }
 
   test("SPARK-63326: a join whose equalities are all with constants keeps the earlier plan") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       val a = MemoryStream[(Int, Long)]
       val r = MemoryStream[(Int, Long)]
       // The static side defines both columns that the semi join reads as literals, so the
@@ -182,7 +206,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
       spark.range(3).select(coalesce(lit(1), $"id".cast("int")).as("sk"),
         timestamp_seconds(lit(100L)).as("st")))).foreach { case (name, static) =>
     test(s"SPARK-63326: a key that is $name keeps the earlier plan") {
-      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      withSQLConf(
+          SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
         val a = MemoryStream[(Int, Long)]
         val r = MemoryStream[(Int, Long)]
         testStream(semiJoinOverStaticJoin(a, r, withEquality, static()))(
@@ -195,7 +221,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
   }
 
   test("SPARK-63326: a join with a plain key and a computed time gets the fix") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       withTable("static_t") {
         Seq((1, 100L)).toDF("sk", "sv").write.saveAsTable("static_t")
         // The key is a column of the table, and the time is computed from one.
@@ -222,7 +250,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
     "sk + 0" -> (() => $"sk" + 0),
     "abs(sk)" -> (() => abs($"sk"))).foreach { case (name, key) =>
     test(s"SPARK-63326: a join whose key is $name gets the fix") {
-      withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      withSQLConf(
+          SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+          SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
         withTable("static_t") {
           Seq((1, 100L)).toDF("sk", "sv").write.saveAsTable("static_t")
           val static = spark.table("static_t")
@@ -242,7 +272,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
   }
 
   test("SPARK-63326: a key of a collated string, which the optimizer wraps, gets the fix") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       val a = MemoryStream[(String, Long)]
       val r = MemoryStream[(String, Long)]
       val static = Seq(("a", 100L)).toDF("sk", "sv")
@@ -268,7 +300,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
   }
 
   test("SPARK-63326: a null-safe key of columns of different types gets the fix") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       val a = MemoryStream[(Int, Long)]
       val r = MemoryStream[(Long, Long)]
       val static = Seq((1, 100L)).toDF("sk", "sv")
@@ -293,7 +327,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
   }
 
   test("SPARK-63326: caching and uncaching the static side does not change the stateful join") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       withTable("static_t") {
         Seq((1, 100L)).toDF("sk", "sv").write.saveAsTable("static_t")
         // A computed key: the cached relation hides its expression, and the optimizer sees the
@@ -345,42 +381,220 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
       ("a coalesce key", () => spark.range(3).select(coalesce(lit(1), $"id".cast("int")).as("sk"),
         timestamp_seconds(lit(100L)).as("st")), withEquality, true),
       ("no equality", () => local.select($"sk", timestamp_seconds($"sv").as("st")),
-        noEquality, true))
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
-      shapes.foreach { case (name, static, condition, expected) =>
-        withTempDir { dir =>
-          val a = MemoryStream[(Int, Long)]
-          val r = MemoryStream[(Int, Long)]
-          val query = semiJoinOverStaticJoin(a, r, condition, static())
-          val verdict = StaticSidePushdownStartupCheck.keepsEarlierPlan(
-            spark.asInstanceOf[org.apache.spark.sql.classic.SparkSession],
-            query.queryExecution.analyzed, System.currentTimeMillis())
-          assert(verdict === expected, name)
-          def run(): Boolean = {
-            val q = query.writeStream.option("checkpointLocation", dir.getCanonicalPath)
-              .foreachBatch { (d: DataFrame, _: Long) => d.collect(); () }.start()
-            try {
-              a.addData((1, 50L))
-              r.addData((1, 100L))
-              q.processAllAvailable()
-              true
-            } catch {
-              case _: StreamingQueryException => false
-            } finally {
-              q.stop()
-            }
-          }
-          assert(run(), name)
-          // The query recorded the decision. Record false, so that a restart plans the join above
-          // in its first micro-batch, as the plan that the decision is about, and see whether
-          // the plan runs.
-          val recorded = if (expected) "true" else "false"
-          rewriteOffsetLog(dir) { content =>
-            content.replace(s""""$key":"$recorded"""", s""""$key":"false"""")
-          }
-          assert(run() === !expected, name)
+        noEquality, true),
+      ("a catalog table plain key", () => spark.table("static_t")
+        .select($"sk", timestamp_seconds($"sv").as("st")), withEquality, false),
+      ("a catalog table literal keys", () => spark.table("static_t")
+        .select(lit(1).as("sk"), timestamp_seconds(lit(100L)).as("st")), withEquality, true),
+      ("a DSv2 table plain key", () => spark.table("testcat.ns.static_v2")
+        .select($"sk", timestamp_seconds($"sv").as("st")), withEquality, false),
+      ("a DSv2 table literal keys", () => spark.table("testcat.ns.static_v2")
+        .select(lit(1).as("sk"), timestamp_seconds(lit(100L)).as("st")), withEquality, true))
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false",
+        "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      withTable("static_t", "testcat.ns.static_v2") {
+        Seq((1, 100L)).toDF("sk", "sv").write.saveAsTable("static_t")
+        sql("CREATE TABLE testcat.ns.static_v2 (sk INT, sv BIGINT) USING foo")
+        sql("INSERT INTO testcat.ns.static_v2 VALUES (1, 100)")
+        shapes.foreach { case (name, static, condition, expected) =>
+          checkDecision(name, static(), condition, expected)
         }
       }
+    }
+  }
+
+  // Checks that the start-time decision is `expected`, that a new query records it, and that the
+  // plan that keeps the join above runs in the first micro-batch exactly when it is false.
+  private def checkDecision(
+      name: String,
+      static: DataFrame,
+      condition: String,
+      expected: Boolean): Unit = {
+    withTempDir { dir =>
+      val a = MemoryStream[(Int, Long)]
+      val r = MemoryStream[(Int, Long)]
+      val query = semiJoinOverStaticJoin(a, r, condition, static)
+      val verdict = StaticSidePushdownStartupCheck.keepsEarlierPlan(
+        classicSession, query.queryExecution.analyzed, System.currentTimeMillis())
+      assert(verdict === expected, name)
+      def run(): Boolean = {
+        val q = query.writeStream.option("checkpointLocation", dir.getCanonicalPath)
+          .foreachBatch { (d: DataFrame, _: Long) => d.collect(); () }.start()
+        try {
+          a.addData((1, 50L))
+          r.addData((1, 100L))
+          q.processAllAvailable()
+          true
+        } catch {
+          case _: StreamingQueryException => false
+        } finally {
+          q.stop()
+        }
+      }
+      assert(run(), name)
+      assert(recordedDecision(dir) === Some(expected.toString), name)
+      // Record false, so that a restart plans the join above in its first micro-batch, as the
+      // plan that the decision is about, and see whether the plan runs.
+      val recorded = if (expected) "true" else "false"
+      rewriteOffsetLog(dir) { content =>
+        content.replace(s""""$key":"$recorded"""", s""""$key":"false"""")
+      }
+      assert(run() === !expected, name)
+    }
+  }
+
+  private def pinnedConfs: Seq[(String, String)] = Seq(
+    SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+    SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false")
+
+  private def recorded(expected: String): StreamAction = AssertOnQuery { q =>
+    q.offsetLog.getLatest().get._2.metadataOpt.get.conf.get(key) === Some(expected)
+  }
+
+  test("SPARK-63326: a right input whose join has no cutoff keeps the earlier plan") {
+    // Kept above, the stream-stream semi join drops late rows by the event time of its right
+    // input, and the join of r1 and r2 below has no cutoff on it, which the output watermark
+    // check of the first micro-batch rejects, where the earlier plan runs.
+    withSQLConf(pinnedConfs: _*) {
+      val a = MemoryStream[(Int, Long)]
+      val r1 = MemoryStream[(Int, Long)]
+      val r2 = MemoryStream[Int]
+      val right = r1.toDF().toDF("rk", "rts")
+        .select($"rk", timestamp_seconds($"rts").as("rt")).withWatermark("rt", "10 seconds")
+        .join(r2.toDF().toDF("id"), $"rk" === $"id").select($"rk", $"rt")
+      testStream(semiJoinOverStaticJoin(a, r1, withEquality, rightInput = Some(right)))(
+        AddData(a, (1, 50L)),
+        AddData(r1, (1, 105L)),
+        AddData(r2, 1),
+        CheckNewAnswer((1, 100L)),
+        semiJoinKeepsNoState(expected = true),
+        recorded("true"))
+    }
+  }
+
+  test("SPARK-63326: the start-time optimization builds no scan of a static side") {
+    withSQLConf(pinnedConfs :+ ("spark.sql.catalog.testcat" ->
+        classOf[InMemoryTableCatalog].getName): _*) {
+      withTable("static_t", "testcat.ns.static_v2") {
+        Seq((1, 100L)).toDF("sk", "sv").write.saveAsTable("static_t")
+        sql("CREATE TABLE testcat.ns.static_v2 (sk INT, sv BIGINT) USING foo")
+        sql("INSERT INTO testcat.ns.static_v2 VALUES (1, 100)")
+        Seq("static_t", "testcat.ns.static_v2").foreach { table =>
+          val a = MemoryStream[(Int, Long)]
+          val r = MemoryStream[(Int, Long)]
+          val static = spark.table(table).select($"sk", timestamp_seconds($"sv").as("st"))
+          val plan = semiJoinOverStaticJoin(a, r, withEquality, static).queryExecution.analyzed
+          val optimized = StaticSidePushdownStartupCheck.optimizedKeepingJoinAbove(
+            classicSession, plan, System.currentTimeMillis()).get
+          // No scan is built or planned, and the stream-stream join above keeps its equality.
+          assert(!optimized.exists(_.isInstanceOf[DataSourceV2ScanRelation]), table)
+          assert(!optimized.exists(_.isInstanceOf[LogicalRelation]), table)
+          assert(!StaticSidePushdownStartupCheck.keepsEarlierPlan(
+            classicSession, plan, System.currentTimeMillis()), table)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63326: a cached static side with literal keys keeps the earlier plan, also " +
+      "after it is uncached") {
+    withSQLConf(pinnedConfs: _*) {
+      withTable("static_t") {
+        Seq((1, 100L)).toDF("sk", "sv").write.saveAsTable("static_t")
+        // The cached relation would hide the literals from a start-time plan that applied the
+        // cache, which would keep the join above and then fail once the cache is gone.
+        val static = spark.table("static_t")
+          .select(lit(1).as("sk"), timestamp_seconds(lit(100L)).as("st"))
+        static.cache()
+        try {
+          val a = MemoryStream[(Int, Long)]
+          val r = MemoryStream[(Int, Long)]
+          testStream(semiJoinOverStaticJoin(a, r, withEquality, static))(
+            AddData(a, (1, 50L)),
+            AddData(r, (1, 100L)),
+            CheckNewAnswer((1, 100L)),
+            semiJoinKeepsNoState(expected = true),
+            recorded("true"),
+            Execute { _ => static.unpersist(blocking = true) },
+            AddData(r, (1, 101L)),
+            CheckNewAnswer((1, 100L)),
+            semiJoinKeepsNoState(expected = true))
+        } finally {
+          static.unpersist(blocking = true)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63326: a failed start-time optimization keeps the earlier plan") {
+    // With cross joins disabled, the plan that keeps the join above has a stream-static join that
+    // lost its condition to the literal key, which CheckCartesianProducts rejects when the plan
+    // is optimized at the start. The query keeps the earlier plan, as on Spark 4.4.
+    withSQLConf(pinnedConfs :+ (SQLConf.CROSS_JOINS_ENABLED.key -> "false"): _*) {
+      val a = MemoryStream[(Int, Long)]
+      val r = MemoryStream[(Int, Long)]
+      val static = spark.range(3).select(lit(1).as("sk"), timestamp_seconds(lit(100L)).as("st"))
+      testStream(semiJoinOverStaticJoin(a, r, withEquality, static))(
+        AddData(a, (1, 50L)),
+        AddData(r, (1, 100L)),
+        CheckNewAnswer((1, 100L), (1, 100L), (1, 100L)),
+        semiJoinKeepsNoState(expected = true),
+        recorded("true"))
+    }
+  }
+
+  test("SPARK-63326: a query that recorded true keeps the earlier plan after a restart") {
+    withSQLConf(pinnedConfs: _*) {
+      withTempDir { dir =>
+        val a = MemoryStream[(Int, Long)]
+        val r = MemoryStream[(Int, Long)]
+        val static = spark.range(3)
+          .select(lit(1).as("sk"), timestamp_seconds(lit(100L)).as("st"))
+        val query = semiJoinOverStaticJoin(a, r, withEquality, static)
+        testStream(query)(
+          StartStream(checkpointLocation = dir.getCanonicalPath),
+          AddData(a, (1, 50L)),
+          AddData(r, (1, 100L)),
+          CheckNewAnswer((1, 100L), (1, 100L), (1, 100L)),
+          recorded("true"),
+          StopStream,
+          StartStream(checkpointLocation = dir.getCanonicalPath),
+          AddData(r, (1, 101L)),
+          CheckNewAnswer((1, 100L), (1, 100L), (1, 100L)),
+          semiJoinKeepsNoState(expected = true),
+          recorded("true"))
+      }
+    }
+  }
+
+  test("SPARK-63326: the pre-filter sees a CTE, a lateral join and a subquery") {
+    val a = MemoryStream[(Int, Long)]
+    val r = MemoryStream[(Int, Long)]
+    a.toDF().toDF("k", "ts").createOrReplaceTempView("a_v")
+    r.toDF().toDF("rk", "rts").select($"rk", timestamp_seconds($"rts").as("rt"))
+      .withWatermark("rt", "10 seconds").createOrReplaceTempView("r_v")
+    Seq((1, 100L)).toDF("sk", "sv").select($"sk", timestamp_seconds($"sv").as("st"))
+      .createOrReplaceTempView("s_v")
+    def keeps(sqlText: String): Boolean = StaticSidePushdownStartupCheck.keepsEarlierPlan(
+      classicSession, sql(sqlText).queryExecution.analyzed, System.currentTimeMillis())
+    val noEquality = "ON r_v.rt >= l.st AND r_v.rt <= l.st + INTERVAL 20 SECONDS"
+    val withKey = "ON l.k = r_v.rk AND r_v.rt >= l.st AND r_v.rt <= l.st + INTERVAL 20 SECONDS"
+    withSQLConf(pinnedConfs: _*) {
+      // The stream-static join is in a WITH clause.
+      val cte = "WITH l AS (SELECT a_v.k, s_v.st FROM a_v JOIN s_v ON a_v.k = s_v.sk) " +
+        "SELECT l.k FROM l LEFT SEMI JOIN r_v "
+      assert(keeps(cte + noEquality))
+      assert(!keeps(cte + withKey))
+      // A lateral join of the stream with a correlated subquery of the static table.
+      val lateral = "SELECT l.k FROM (SELECT a_v.k, s.st FROM a_v, " +
+        "LATERAL (SELECT st FROM s_v WHERE s_v.sk = a_v.k) s) l LEFT SEMI JOIN r_v "
+      assert(keeps(lateral + noEquality))
+      // A static column read through a correlated scalar subquery.
+      val scalar = "SELECT l.k FROM (SELECT a_v.k, " +
+        "(SELECT max(st) FROM s_v WHERE s_v.sk = a_v.k) AS st FROM a_v) l LEFT SEMI JOIN r_v "
+      assert(keeps(scalar + noEquality))
     }
   }
 
@@ -395,7 +609,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
 
   test("SPARK-63326: the stateful join is the same in a micro-batch in which a source has " +
       "no data") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       val a = MemoryStream[(Int, Long)]
       val r = MemoryStream[(Int, Long)]
       testStream(semiJoinOverStaticJoin(a, r, withEquality))(
@@ -416,7 +632,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
 
   test("SPARK-63326: a literal key of the right input does not change the join between " +
       "micro-batches") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       val a = MemoryStream[(Int, Long)]
       val r = MemoryStream[(Int, Long)]
       // The plan of r in a micro-batch in which it has no data has the literal folded into an
@@ -437,7 +655,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
   }
 
   test("SPARK-63326: a join without an equality between its inputs keeps the earlier plan") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       val a = MemoryStream[(Int, Long)]
       val r = MemoryStream[(Int, Long)]
       // A stream-stream join without an equality can't be planned, so the join stays on the
@@ -453,7 +673,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
 
   test("SPARK-63326: a stream-stream left semi join over a stream-stream join " +
     "is still pushed down") {
-    withSQLConf(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+    withSQLConf(
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false",
+        SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false") {
       val a = MemoryStream[(Int, Long)]
       val b = MemoryStream[(Int, Int)]
       val r = MemoryStream[(Int, Long)]

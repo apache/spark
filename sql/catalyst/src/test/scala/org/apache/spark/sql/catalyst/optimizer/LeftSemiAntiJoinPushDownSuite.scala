@@ -30,6 +30,14 @@ import org.apache.spark.sql.types.IntegerType
 
 class LeftSemiAntiJoinPushDownSuite extends PlanTest {
 
+  // A test that needs the stateful left semi join to stay above a stream-static join, the default
+  // of `canPushStatefulJoinToStaticSide`, pins it.
+  private def pinnedTest(name: String)(body: => Unit): Unit = {
+    test(name) {
+      withSQLConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key -> "false")(body)
+    }
+  }
+
   object Optimize extends RuleExecutor[LogicalPlan] {
     val batches =
       Batch("Subqueries", Once,
@@ -587,8 +595,8 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
 
   Seq(LeftSemi, LeftAnti).foreach { case outerJT =>
     Seq(Inner, LeftOuter).foreach { case innerJT =>
-      test(s"SPARK-63326: stream-stream $outerJT join is not pushed to a static left side of " +
-        s"a join - join type $innerJT") {
+      pinnedTest(s"SPARK-63326: stream-stream $outerJT join is not pushed to a static left side " +
+        s"of a join - join type $innerJT") {
         def query: LogicalPlan = {
           val joined = staticRelation($"d".int)
             .join(streamingRelation($"e".int), joinType = innerJT, Some($"d" === $"e"))
@@ -598,8 +606,8 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         comparePlans(Optimize.execute(query), query)
       }
 
-      test(s"SPARK-63326: $outerJT join with a static right side is pushed to a static left " +
-        s"side of a join - join type $innerJT") {
+      pinnedTest(s"SPARK-63326: $outerJT join with a static right side is pushed to a static " +
+        s"left side of a join - join type $innerJT") {
         def query: LogicalPlan = {
           val joined = staticRelation($"d".int)
             .join(streamingRelation($"e".int), joinType = innerJT, Some($"d" === $"e"))
@@ -612,8 +620,8 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         comparePlans(Optimize.execute(query), correctAnswer)
       }
 
-      test(s"SPARK-63326: stream-stream $outerJT join is pushed to a streaming left side of " +
-        s"a join - join type $innerJT") {
+      pinnedTest(s"SPARK-63326: stream-stream $outerJT join is pushed to a streaming left side " +
+        s"of a join - join type $innerJT") {
         def query: LogicalPlan = {
           val joined = streamingRelation($"d".int)
             .join(staticRelation($"e".int), joinType = innerJT, Some($"d" === $"e"))
@@ -628,8 +636,8 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     }
 
     Seq(Inner, RightOuter).foreach { case innerJT =>
-      test(s"SPARK-63326: stream-stream $outerJT join is not pushed to a static right side of " +
-        s"a join - join type $innerJT") {
+      pinnedTest(s"SPARK-63326: stream-stream $outerJT join is not pushed to a static right side " +
+        s"of a join - join type $innerJT") {
         def query: LogicalPlan = {
           val joined = streamingRelation($"d".int)
             .join(staticRelation($"e".int), joinType = innerJT, Some($"d" === $"e"))
@@ -639,8 +647,8 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         comparePlans(Optimize.execute(query), query)
       }
 
-      test(s"SPARK-63326: stream-stream $outerJT join is pushed to a streaming right side of " +
-        s"a join - join type $innerJT") {
+      pinnedTest(s"SPARK-63326: stream-stream $outerJT join is pushed to a streaming right side " +
+        s"of a join - join type $innerJT") {
         def query: LogicalPlan = {
           val joined = staticRelation($"d".int)
             .join(streamingRelation($"e".int), joinType = innerJT, Some($"d" === $"e"))
@@ -656,7 +664,7 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     }
   }
 
-  test("SPARK-63326: canPushStatefulJoinToStaticSide pushes a stream-stream LeftSemi join " +
+  pinnedTest("SPARK-63326: canPushStatefulJoinToStaticSide pushes a stream-stream LeftSemi join " +
     "to a static side") {
     def query: LogicalPlan = staticRelation($"d".int)
       .join(streamingRelation($"e".int), joinType = Inner, Some($"d" === $"e"))
@@ -672,8 +680,8 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
     }
   }
 
-  test("SPARK-63326: the rule follows only the setting: a stateful LeftSemi join stays above " +
-      "whatever its condition is") {
+  pinnedTest("SPARK-63326: the rule follows only the setting: a stateful LeftSemi join stays " +
+      "above whatever its condition is") {
     def constants: LogicalPlan = staticRelation($"d".int)
       .select($"d", Literal(1).as("k"), Alias(Literal(2) + Literal(3), "t")())
     def query(condition: Expression): LogicalPlan = constants
