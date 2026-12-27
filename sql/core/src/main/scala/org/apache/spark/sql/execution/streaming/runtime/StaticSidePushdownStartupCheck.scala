@@ -39,13 +39,13 @@ import org.apache.spark.sql.internal.SQLConf
  * if it has an equality between its inputs, and the optimizer can fold the columns that the
  * equality reads into constants and move it into a filter. This check optimizes the plan with
  * the join kept above, with the optimizer of the micro-batches and their configuration, and
- * looks for a stream-stream join without an equality in the result. If it has one, and the
- * earlier plan has none, the query keeps the earlier plan, and logs why. If the optimization
- * fails, or neither plan can be planned, the query keeps the earlier plan too, as it runs on
- * Spark 4.4. The query records the decision in the offset log as
- * `canPushStatefulJoinToStaticSide`, and the rule follows only that value, so the plan of a
- * micro-batch, which can differ, for example when a cache entry replaces a static subtree, does
- * not change the stateful join. A restarted query keeps its recorded value.
+ * looks for a stream-stream join without an equality in the result. If it has one, the query
+ * keeps the earlier plan, and logs a warning that says why. If the optimization fails, the query
+ * keeps the earlier plan too, as it runs on Spark 4.4, and logs a warning with the cause. The
+ * query records the decision in the offset log as `canPushStatefulJoinToStaticSide`, and the
+ * rule follows only that value, so the plan of a micro-batch, which can differ, for example when
+ * a cache entry replaces a static subtree, does not change the stateful join. A restarted query
+ * keeps its recorded value.
  */
 private[sql] object StaticSidePushdownStartupCheck extends Logging {
 
@@ -63,28 +63,17 @@ private[sql] object StaticSidePushdownStartupCheck extends Logging {
     val keepAbove = ExternalLookupJoinStartupCheck.startupConf(session, None)
     keepAbove.setConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE, false)
     optimizeAtStart(session, plan, keepAbove, startTimeMs) match {
-      case None =>
-        logInfo("Could not optimize the streaming query when it starts to check whether it " +
-          "can keep a stream-stream left semi join above a stream-static join. It keeps the " +
-          "earlier plan.")
-        true
+      case None => true
       case Some(optimized) if canPlan(optimized) => false
       case Some(_) =>
-        val earlier = ExternalLookupJoinStartupCheck.startupConf(session, None)
-        earlier.setConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE, true)
-        val earlierCanRun = optimizeAtStart(session, plan, earlier, startTimeMs).exists(canPlan)
-        if (earlierCanRun) {
-          logWarning(log"The plan that keeps a stream-stream left semi join above a " +
-            log"stream-static join has a stream-stream join without an equality between its " +
-            log"inputs, which cannot be planned, as the optimizer folds the columns of its " +
-            log"equalities into constants. The query keeps the earlier plan, which moves the " +
-            log"join onto the static side and can output a left row again in every " +
-            log"micro-batch in which the right input has its key.")
-        } else {
-          logInfo("Neither the plan that keeps a stream-stream left semi join above a " +
-            "stream-static join nor the earlier plan can be planned. The query keeps the " +
-            "earlier plan.")
-        }
+        logWarning(log"The plan that keeps a stream-stream left semi join above a " +
+          log"stream-static join has a stream-stream join without an equality between its " +
+          log"inputs, which cannot be planned: the condition of the semi join has none, or the " +
+          log"optimizer folded the columns of its equalities into constants and moved them " +
+          log"into a filter. The query keeps the earlier plan, which moves the join onto the " +
+          log"static side and can output a left row again in every micro-batch in which the " +
+          log"right input has its key. If that plan has no equality between its inputs either, " +
+          log"the first micro-batch fails with the planner's error.")
         true
     }
   }
@@ -94,8 +83,8 @@ private[sql] object StaticSidePushdownStartupCheck extends Logging {
    * its micro-batches and `conf`, and with its static subtrees, which the optimizer folds, so
    * that the columns that they define as constants show. No cache entry replaces a static
    * subtree: the plan of a micro-batch applies the cache, which can change after the query
-   * starts, and the decision does not depend on it. Returns None, and logs why, if the
-   * optimization fails.
+   * starts, and the decision does not depend on it. Returns None, and logs a warning with the
+   * cause, if the optimization fails.
    */
   private def optimizeAtStart(
       session: SparkSession,
@@ -110,7 +99,11 @@ private[sql] object StaticSidePushdownStartupCheck extends Logging {
           Some(session.sessionState.optimizer.execute(normalized))
         } catch {
           case NonFatal(e) =>
-            logInfo("Could not optimize the streaming query when it starts.", e)
+            logWarning("Could not optimize the streaming query when it starts, to check " +
+              "whether it can keep a stream-stream left semi join above a stream-static join. " +
+              "The query keeps the earlier plan, which moves the join onto the static side and " +
+              "can output a left row again in every micro-batch in which the right input has " +
+              "its key.", e)
             None
         }
       }

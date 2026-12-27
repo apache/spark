@@ -473,20 +473,22 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   state, matches such rows. A new query that needs them can keep the earlier plan by setting the
   internal `spark.sql.optimizer.canPushStatefulJoinToStaticSide` to `true` before its first start.
   When a new query starts, Spark checks whether the plan that keeps the join above can run, and
-  keeps the earlier plan, and logs a warning, if it cannot: a stream-stream join needs an equality
-  between its inputs, and the optimizer can fold the columns of an equality into constants and move
-  it into a filter, such as a literal column of the static side, the null check of a column that is
-  not nullable, or a condition without such an equality. Such a query keeps running and can still
-  output a row again. To get the fix, add an equality between the inputs on a column that the
-  optimizer does not turn into a constant. Spark decides once, when the query starts, and records
-  the decision, so caching or uncaching the static side later does not change it. With the internal
-  `spark.sql.crossJoin.enabled` set to `false`, a query whose left semi join now stays above the
-  stream-static join stops with the error that it contains an implicit cartesian product when that
-  join is not an explicit cross join and every comparison between its two inputs has on one side a
-  value that the optimizer can replace with a constant, such as a literal column of either input,
-  because the optimizer turns such comparisons into filters and leaves the join without a condition.
-  Earlier, such a query ran, and a new one still runs with the earlier plan when
-  `spark.sql.optimizer.canPushStatefulJoinToStaticSide` is set to `true` before its first start.
+  keeps the earlier plan, and logs a warning, if it cannot or if the check fails. That plan cannot
+  run when the condition of the semi join has no equality between its inputs, as a stream-stream
+  join needs one, or when the optimizer folds the columns of each such equality into constants and
+  moves it into a filter, such as a literal column of the static side or the null check of a column
+  that is not nullable. Such a query keeps running and can still output a row again. To get the fix,
+  add an equality between the inputs on a column that the optimizer does not turn into a constant.
+  Spark decides once, when the query starts, and records the decision, so caching or uncaching the
+  static side later does not change it. When the stream-static join is not an explicit cross join
+  and every comparison between its two inputs has on one side a value that the optimizer can replace
+  with a constant, such as a literal column of either input, the optimizer turns such comparisons
+  into filters and leaves the join without a condition, so the plan that keeps the join above has an
+  implicit cartesian product, which the internal `spark.sql.crossJoin.enabled` set to `false`
+  rejects. A new query of that shape that starts with cross joins disabled keeps the earlier plan. A
+  query of that shape that kept the join above while cross joins were enabled stops with the error
+  that it contains an implicit cartesian product at every restart that disables them; enabling them
+  again, or starting the query from a new checkpoint, lets it run.
   Queries restarted from checkpoints written by earlier Spark versions keep moving the join as those
   versions did, so they keep running and keep outputting the repeated rows; to get the fix, start
   such a query from a new checkpoint.

@@ -171,9 +171,9 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
     }
   }
 
-  // A static key column that is a literal only after a later rule has folded it, which the rule
-  // cannot see when it decides: the equalities with it become filters, and a stream-stream join
-  // above would have no key.
+  // A static key column that is a literal only after a later rule has folded it: the start-time
+  // check, which optimizes the whole plan, sees the equalities with it become filters, which would
+  // leave a stream-stream join above without a key, and keeps the earlier plan.
   Seq[(String, () => DataFrame)](
     "a null check of a non-nullable column" -> (() =>
       spark.range(3).select($"id".isNotNull.cast("int").as("sk"),
