@@ -908,7 +908,11 @@ case class ObjectAttributeCast(
 
   override def checkInputDataTypes(): TypeCheckResult = check(replacement)
 
-  /** The type check of `e` in the session that resolved the call. */
+  /**
+   * The type check of `e` with `spark.sql.legacy.variant.allowCastToNonNullableTarget` set to
+   * `variantToNonNullable`, its value in the session that resolved the call. Any other setting
+   * the check reads comes from the active session.
+   */
   private def check(e: Expression): TypeCheckResult = {
     val key = SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET
     val conf = SQLConf.get
