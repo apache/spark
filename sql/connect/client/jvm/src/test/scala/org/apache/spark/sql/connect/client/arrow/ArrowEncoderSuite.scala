@@ -47,6 +47,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_SECOND
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
 import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils._
 import org.apache.spark.sql.catalyst.util.SparkIntervalUtils._
+import org.apache.spark.sql.connect.client.SparkResult
 import org.apache.spark.sql.connect.client.arrow.FooEnum.FooEnum
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
@@ -1464,6 +1465,28 @@ class ArrowEncoderSuite extends ConnectFunSuite {
         } finally {
           root.close()
         }
+      }
+    }
+  }
+
+  test("SPARK-62609: a Connect result rejects an ordinary type change between batches") {
+    withAllocator { allocator =>
+      def response[T](value: T, encoder: AgnosticEncoder[T]): proto.ExecutePlanResponse = {
+        val data = ArrowSerializer.serialize(Iterator(value), encoder, allocator, "UTC", false)
+        proto.ExecutePlanResponse
+          .newBuilder()
+          .setArrowBatch(
+            proto.ExecutePlanResponse.ArrowBatch.newBuilder().setData(data).setRowCount(1))
+          .build()
+      }
+      val batches = Iterator(response(1, PrimitiveIntEncoder), response(2L, PrimitiveLongEncoder))
+      val result =
+        new SparkResult(CloseableIterator(batches), allocator, PrimitiveIntEncoder, "UTC")
+      try {
+        val error = intercept[IllegalStateException](result.toArray)
+        assert(error.getMessage.contains("Schema Mismatch"))
+      } finally {
+        result.close()
       }
     }
   }

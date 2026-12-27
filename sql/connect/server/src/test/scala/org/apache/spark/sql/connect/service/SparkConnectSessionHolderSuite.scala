@@ -34,8 +34,8 @@ import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException
 import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
-import org.apache.spark.sql.catalyst.expressions.Cast
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, SubqueryAlias}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, IsNull, LeafExpression, Literal, ScalarSubquery, Unevaluable}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalRelation, Project, SubqueryAlias}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.{PythonTestDepsChecker, SparkConnectTestUtils}
 import org.apache.spark.sql.connect.common.InvalidPlanInput
@@ -47,7 +47,7 @@ import org.apache.spark.sql.pipelines.graph.{DataflowGraph, PipelineUpdateContex
 import org.apache.spark.sql.pipelines.logging.PipelineEvent
 import org.apache.spark.sql.streaming.StreamingQueryListener
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{BooleanType, DataType, LongType}
 import org.apache.spark.util.ArrayImplicits._
 
 class SparkConnectSessionHolderSuite extends SharedSparkSession {
@@ -510,6 +510,66 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
         assert(cachedRelations.size == expectedCachedRelations.size)
         expectedCachedRelations.foreach(relation => assert(cachedRelations.contains(relation)))
       case None => assert(sessionHolder.getPlanCache.isEmpty)
+    }
+  }
+
+  test("SPARK-62609: skip only previously checked plan instances in the UUID cache check") {
+    var reads = 0
+    case class CountingPredicate() extends LeafExpression with Unevaluable {
+      override def nullable: Boolean = false
+      override def dataType: DataType = {
+        reads += 1
+        BooleanType
+      }
+    }
+
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val filter = Filter(CountingPredicate(), LocalRelation())
+        holder.usePlanCache(buildRelation("filter"), cachePlan = true)(_ => filter)
+        assert(reads > 0)
+        val first = reads
+        holder.usePlanCache(buildRelation("limit"), cachePlan = true) { _ =>
+          GlobalLimit(Literal(1), filter)
+        }
+        assert(reads == first)
+
+        val copy = filter.copy(condition = CountingPredicate())
+        assert(copy == filter && !(copy eq filter))
+        val beforeCopy = reads
+        holder.usePlanCache(buildRelation("copy"), cachePlan = true) { _ =>
+          GlobalLimit(Literal(1), copy)
+        }
+        assert(reads > beforeCopy)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: check new UUID expressions and subqueries above a cached child") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val id = withSQLConf(flag -> "true") { Literal(new java.util.UUID(0L, 1L)) }
+      withSQLConf(flag -> "false") {
+        val child = LocalRelation()
+        holder.usePlanCache(buildRelation("child"), cachePlan = true)(_ => child)
+        val direct = Project(Seq(Alias(IsNull(id), "missing")()), child)
+        val nested = Project(Seq(Alias(ScalarSubquery(direct), "nested")()), child)
+        val directRel = buildRelation("direct")
+        val nestedRel = buildRelation("nested")
+        holder.usePlanCache(directRel, cachePlan = true)(_ => direct)
+        holder.usePlanCache(nestedRel, cachePlan = true)(_ => nested)
+        // The subquery is itself cached, but its tag requires the preview.
+        Seq(directRel, nestedRel).foreach { rel =>
+          val replacement = LocalRelation()
+          assert(holder.usePlanCache(rel, cachePlan = true)(_ => replacement) eq replacement)
+        }
+      }
+    } finally {
+      holder.close()
     }
   }
 

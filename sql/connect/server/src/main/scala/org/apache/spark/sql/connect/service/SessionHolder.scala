@@ -28,6 +28,7 @@ import scala.util.Try
 
 import com.google.common.base.Ticker
 import com.google.common.cache.{Cache, CacheBuilder}
+import com.google.common.collect.Sets
 
 import org.apache.spark.{SparkEnv, SparkException, SparkSQLException}
 import org.apache.spark.api.python.PythonFunction.PythonAccumulator
@@ -636,7 +637,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     // before their arguments resolve. Check other expressions and plan outputs only once
     // they are resolved, including expressions in parsed WITH and WINDOW clauses.
     // If resolution or type inspection throws, require the preview for reuse as for a UUID.
-    // Other plans retain the preview setting recorded at lookup.
+    // Skip subtrees that this cache has already checked with the preview off. Other plans
+    // retain the preview setting recorded at lookup.
     def uuidEnabled: Boolean = Option(session).exists(_.sessionState.conf.isUuidTypeEnabled)
     lazy val enabledAtLookup = uuidEnabled
 
@@ -658,7 +660,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       planCache match {
         case Some(cache) if planCacheEnabled && hasPlanId && enabledAtLookup == uuidEnabled =>
           val requiresPreview =
-            enabledAtLookup || Try(SessionHolder.containsUuid(plan)).getOrElse(true)
+            enabledAtLookup ||
+              Try(SessionHolder.containsUuid(plan, cache.asMap().values())).getOrElse(true)
           cache.put(rel, (requiresPreview, plan))
         case _ =>
       }
@@ -680,7 +683,17 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 
 object SessionHolder {
 
-  private def containsUuid(plan: LogicalPlan): Boolean = {
+  private def containsUuid(
+      plan: LogicalPlan,
+      cached: java.util.Collection[(Boolean, LogicalPlan)]): Boolean = {
+    // A new plan often wraps the exact plan of an earlier request. Structural equality
+    // would traverse it again. Concurrent evictions only affect how much work we skip.
+    val checked = Sets.newIdentityHashSet[LogicalPlan]()
+    cached.asScala.foreach {
+      case (false, child) => checked.add(child)
+      case _ =>
+    }
+
     def hasUuidValue(expr: Expression): Boolean = expr match {
       // A Scala UDF's output encoder has already checked the preview at this point.
       // Its declared result type is available even if a column argument is unresolved.
@@ -688,27 +701,33 @@ object SessionHolder {
       // These nodes describe how to compute a value. Even when resolved, asking for their
       // own data type throws. Expression.exists still visits the inputs beneath them.
       case _: WindowSpecDefinition | _: WindowFrame | _: StructFieldsOperation => false
+      // Visit subqueries here so a separate pass cannot descend into a skipped subtree.
+      case s: SubqueryExpression =>
+        (s.resolved && TypeUtils.containsUuid(s.dataType)) || hasUuid(s.plan)
       case e => e.resolved && TypeUtils.containsUuid(e.dataType)
     }
 
     // Inspect resolved expressions and declared Scala UDF results on every node.
     // If a resolution or type check throws (e.g. a MERGE action), the caller conservatively
     // treats the plan as holding a UUID instead of failing the request.
-    def hasUuid(node: LogicalPlan): Boolean =
-      node.expressions.exists(_.exists(hasUuidValue)) ||
-        (node.resolved && node.output.exists(hasUuidValue)) || (node match {
-          // WITH definitions are outside children and subqueries. The map of WINDOW
-          // definitions is absent from both QueryPlan.expressions and its subqueries.
-          case w: UnresolvedWith => w.cteRelations.exists(cte => containsUuid(cte.plan))
+    def hasUuid(node: LogicalPlan): Boolean = {
+      if (checked.contains(node)) {
+        false
+      } else {
+        node.expressions.exists(_.exists(hasUuidValue)) ||
+        (node.resolved && node.output.exists(hasUuidValue)) ||
+        node.children.exists(hasUuid) || (node match {
+          // WITH definitions are outside children and the map of WINDOW definitions is
+          // absent from QueryPlan.expressions.
+          case w: UnresolvedWith => w.cteRelations.exists(cte => hasUuid(cte.plan))
           case w: WithWindowDefinition =>
-            w.windowDefinitions.values.exists(_.exists {
-              case s: SubqueryExpression => containsUuid(s.plan)
-              case e => hasUuidValue(e)
-            })
+            w.windowDefinitions.values.exists(_.exists(hasUuidValue))
           case _ => false
         })
+      }
+    }
 
-    plan.collectFirstWithSubqueries { case node if hasUuid(node) => true }.isDefined
+    hasUuid(plan)
   }
 
   // The maximum number of distinct errors in the cache.

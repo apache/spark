@@ -651,6 +651,11 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           // (a UDF in a nested lambda is lifted out one level at a time), and a root's
           // `functions.exists` sees UDFs at every depth, so firing on inner HOFs too would
           // double-report and reject nests the rule actually handles.
+          //
+          // When spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled is on, analysis
+          // also rejects Arrow-optimized UDFs with UUID arguments even though the rule can lift
+          // them. The legacy pandas conversion can turn UUIDs into bytes. ArrowEvalPythonExec
+          // checks the setting again in the configuration it sends to the Python worker.
           case UnsupportedPythonUDFInLambda(hof, udf) =>
             throw QueryCompilationErrors.pythonUDFInLambdaError(udf, hof.origin)
 
