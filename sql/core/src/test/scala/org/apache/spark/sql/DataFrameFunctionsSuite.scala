@@ -26,7 +26,7 @@ import scala.util.Random
 import org.apache.spark.{QueryContextType, SparkArithmeticException, SparkArrayIndexOutOfBoundsException, SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, Expression, Literal, UnaryExpression, UniformIntegralDraw}
+import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, Expression, Literal, RowValueReadInPlace, UnaryExpression, UniformIntegralDraw}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project, SerializeFromObject}
@@ -7386,11 +7386,16 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
             SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
           Seq("true", "false").foreach { dualRun =>
             withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
                 SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> dualRun) {
-              val ids = sql("SELECT transform(array(1, 2, 3), x -> " +
-                "object_append(object('id', uuid()), 'x', x)) FROM range(1)")
-                .head().getSeq[Row](0).map(_.getString(0))
-              assert(ids.distinct.length == 3, mode)
+              // The first input reads no lambda variable, and must not move out of the lambda.
+              Seq("object('id', uuid())", "object('id', uuid(), 'y', x)").foreach { input =>
+                val ids = sql("SELECT transform(array(1, 2, 3), x -> " +
+                  s"object_append($input, 'x', x)) FROM range(1)")
+                  .head().getSeq[Row](0).map(_.getString(0))
+                assert(ids.distinct.length == 3, s"$mode $input")
+              }
             }
           }
 
@@ -7406,6 +7411,51 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
             sql("SELECT object_append(object('a', counted(), 'm', max(id)), 'c', count(*)) " +
               "FROM range(5)"),
             Row(Row(1, 4, 5)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62180: object_append evaluates a deterministic input once per lambda element") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_append_deterministic_calls")
+      spark.udf.register("counted_x", (x: Int) => { calls.add(1); x })
+      def isMarked(df: DataFrame): Boolean = df.queryExecution.optimizedPlan
+        .exists(_.expressions.exists(_.exists(_.isInstanceOf[RowValueReadInPlace])))
+      Seq("CODEGEN_ONLY" -> "true", "NO_CODEGEN" -> "false").foreach { case (mode, wholeStage) =>
+        withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+          Seq(
+            "object('a', counted_x(x), 'b', x)",
+            "CASE WHEN x > 0 THEN object('a', counted_x(x), 'b', x) END"
+          ).foreach { input =>
+            calls.reset()
+            val rows = sql("SELECT transform(array(1, 2, 3), x -> " +
+              s"object_append($input, 'c', 0)) FROM range(5)").collect()
+            assert(rows.toSeq == Seq.fill(5)(Row(Seq(1, 2, 3).map(x => Row(x, x, 0)))), input)
+            assert(calls.value == 15L, s"$mode $input")
+          }
+
+          // An input that reads no variable of the enclosing lambda is evaluated once per row.
+          calls.reset()
+          val input =
+            "object('a', counted_x(size(transform(array(CAST(id AS INT)), y -> y + 1))), 'b', 1)"
+          val once = sql("SELECT transform(array(1, 2, 3), x -> " +
+            s"object_append($input, 'c', 0)) FROM range(5)")
+          assert(!isMarked(once))
+          assert(once.collect().toSeq == Seq.fill(5)(Row(Seq.fill(3)(Row(1, 1, 0)))))
+          assert(calls.value == 5L, mode)
+
+          val columns = sql("SELECT object_append(object('a', id + 1, 'b', id), 'c', 0) " +
+            "FROM range(3)")
+          assert(!isMarked(columns))
+          checkAnswer(columns, Seq(Row(Row(1, 0, 0)), Row(Row(2, 1, 0)), Row(Row(3, 2, 0))))
+          val variable = sql(
+            "SELECT transform(l, x -> object_append(x, 'c', 0)) " +
+              "FROM (SELECT array(object('a', 1)) AS l)")
+          assert(!isMarked(variable))
+          checkAnswer(variable, Row(Seq(Row(1, 0))))
         }
       }
     }

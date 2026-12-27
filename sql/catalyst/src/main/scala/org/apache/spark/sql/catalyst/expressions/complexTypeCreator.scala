@@ -859,10 +859,7 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
       val guarded = CaseWhen(Seq(IsNotNull(inputRef) -> result))
       StructToObject(guarded, resultFields.map(_.metadata))
     }
-    // `RewriteWithExpression` moves the definition of a `With` out of a lambda, or copies it into
-    // each reference. Neither is right for a nondeterministic input, so its `With` stays in place.
-    ObjectAppend(expressions,
-      if (input.deterministic) replacement else RowValueReadInPlace(replacement))
+    ObjectAppend(expressions, RowValueReadInPlace.forInput(input, replacement))
   }
 }
 
