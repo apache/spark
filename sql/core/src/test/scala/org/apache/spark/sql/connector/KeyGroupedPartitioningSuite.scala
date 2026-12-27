@@ -23,7 +23,7 @@ import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.rdd.SortedMergeCoalescedRDD
-import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Encoders, ExplainSuiteHelper, KeyValueGroupedDataset, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, BloomFilterMightContain, Cast, Descending, DynamicPruningExpression, ExprId, Literal, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
@@ -59,6 +59,7 @@ import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
+import org.apache.spark.unsafe.types.UTF8String
 
 abstract class KeyGroupedPartitioningSuiteBase extends DistributionAndOrderingSuiteBase {
 
@@ -3478,6 +3479,717 @@ class KeyGroupedPartitioningSuite
           catalog.clearTables()
         }
       }
+    }
+  }
+
+  // Pairs of values that are equal under a collation but have different bytes.
+  private val collationEqualPairs =
+    Seq("UTF8_LCASE" -> ("A", "a"), "UTF8_BINARY_RTRIM" -> ("a", "a "))
+
+  /** The bucket InMemoryBaseTable puts a string in, which `StringBucketFunction` computes. */
+  private def stringBucket(value: String, numBuckets: Int): Int =
+    StringBucketFunction.produceResult(InternalRow(numBuckets, UTF8String.fromString(value)))
+
+  /**
+   * A bucket count that puts the two values of every pair into different buckets, and 'b' and 'B',
+   * and the strings of `0.0` and `-0.0` too.
+   */
+  private lazy val separatingBucketCount: Int = (2 to 64).find { n =>
+    (collationEqualPairs.map(_._2) ++ Seq(("b", "B"), ("0.0", "-0.0"))).forall { case (a, b) =>
+      stringBucket(a, n) != stringBucket(b, n)
+    }
+  }.get
+
+  private def shuffleCount(df: DataFrame): Int =
+    collectAllShuffles(df.queryExecution.executedPlan).size
+
+  test("SPARK-62150: a transform of a collated string column does not cluster it") {
+    // A bucket over the raw bytes puts the two values of each pair into two buckets, so if
+    // `bucket(n, s)` clustered `s`, a window or an aggregate over `s` would skip its shuffle and
+    // split the pair. Both shuffle, and see one value.
+    collationEqualPairs.foreach { case (collation, (a, b)) =>
+      withFunction(UnboundStringBucketFunction) {
+        createTable("collated", Array(Column.create("s", StringType(collation))),
+          Array(bucket(separatingBucketCount, "s")))
+        sql(s"INSERT INTO testcat.ns.collated VALUES ('$a'), ('$b')")
+        val window = sql("SELECT s, count(*) OVER (PARTITION BY s) FROM testcat.ns.collated")
+        checkAnswer(window, Seq(Row(a, 2L), Row(b, 2L)))
+        assert(shuffleCount(window) == 1, collation)
+        val aggregate = sql("SELECT count(*) FROM testcat.ns.collated GROUP BY s")
+        checkAnswer(aggregate, Seq(Row(2L)))
+        assert(shuffleCount(aggregate) == 1, collation)
+        catalog.clearTables()
+      }
+    }
+  }
+
+  test("SPARK-62150: a union of scans bucketed by a collated column does not cluster it") {
+    // Each scan holds one value of the pair, so the union's layout would put them into two
+    // partitions.
+    withFunction(UnboundStringBucketFunction) {
+      Seq("t1" -> "A", "t2" -> "a").foreach { case (t, v) =>
+        createTable(t, Array(Column.create("s", StringType("UTF8_LCASE"))),
+          Array(bucket(separatingBucketCount, "s")))
+        sql(s"INSERT INTO testcat.ns.$t VALUES ('$v')")
+      }
+      checkAnswer(sql("SELECT count(*) FROM (SELECT s FROM testcat.ns.t1 UNION ALL " +
+        "SELECT s FROM testcat.ns.t2) GROUP BY s"), Seq(Row(2L)))
+    }
+  }
+
+  test("SPARK-62150: a broadcast join's layout over a collated build key does not cluster it") {
+    // The join reports the streamed side's layout over the build side's key, here
+    // `c.s COLLATE UTF8_BINARY`, a function of the collated `c.s` that tells 'A' from 'a'. If it
+    // clustered `c.s`, an aggregate or a window over `c.s` would skip its shuffle and split the
+    // pair, whether the streamed side is bucketed by its binary column or keyed by it as it is.
+    Seq(bucket(separatingBucketCount, "b"), identity("b")).foreach { partitioning =>
+      withFunction(UnboundStringBucketFunction) {
+        createTable("f", Array(Column.create("b", StringType)), Array(partitioning))
+        createTable("c", Array(Column.create("s", StringType("UTF8_LCASE"))), Array.empty)
+        Seq("f", "c").foreach(t => sql(s"INSERT INTO testcat.ns.$t VALUES ('A'), ('a')"))
+        val join = "FROM testcat.ns.f JOIN testcat.ns.c ON f.b = c.s COLLATE UTF8_BINARY"
+        val aggregate = sql(s"SELECT /*+ BROADCAST(c) */ count(*) $join GROUP BY c.s")
+        checkAnswer(aggregate, Seq(Row(2L)))
+        assert(shuffleCount(aggregate) == 1, partitioning.describe)
+        checkAnswer(sql(s"SELECT /*+ BROADCAST(c) */ count(*) OVER (PARTITION BY c.s) $join"),
+          Seq(Row(2L), Row(2L)))
+        catalog.clearTables()
+      }
+    }
+  }
+
+  test("SPARK-62150: a bucket of a collated key's binary form pairs on that form only") {
+    // A broadcast hash join reports the streamed side's `bucket(n, b)` over its build key
+    // `c.s COLLATE UTF8_BINARY`. That bucket covers a cluster key `s COLLATE UTF8_BINARY` through
+    // its argument, and its reference `s`, a collated key, through nothing. So two such layouts
+    // pair as they stand where they meet on the binary form, and must not pair on `s` itself
+    // where their binary forms sit at different keys.
+    withFunction(UnboundStringBucketFunction) {
+      Seq("f1" -> "('A'), ('B')", "f2" -> "('a'), ('B')", "g" -> "('A'), ('B')").foreach {
+        case (t, rows) =>
+          createTable(t, Array(Column.create("b", StringType)),
+            Array(bucket(separatingBucketCount, "b")))
+          sql(s"INSERT INTO testcat.ns.$t VALUES $rows")
+      }
+      createTable("c1", Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("w", StringType)), Array.empty)
+      createTable("c2", Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("z", StringType)), Array.empty)
+      sql("INSERT INTO testcat.ns.c1 VALUES ('A', 'a'), ('B', 'x')")
+      sql("INSERT INTO testcat.ns.c2 VALUES ('a', 'A'), ('B', 'x')")
+      withSQLConf(
+          SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8") {
+        // Crossed: each side's binary form is at a different key, so they pair on nothing.
+        val crossed = "SELECT count(*) FROM " +
+          "(SELECT /*+ BROADCAST(c1) */ c1.s, c1.w FROM testcat.ns.f1 f1 JOIN testcat.ns.c1 c1 " +
+          "ON f1.b = c1.s COLLATE UTF8_BINARY) l, " +
+          "(SELECT /*+ BROADCAST(c2) */ c2.s, c2.z FROM testcat.ns.f2 f2 JOIN testcat.ns.c2 c2 " +
+          "ON f2.b = c2.s COLLATE UTF8_BINARY) r " +
+          "WHERE l.s = r.s AND l.s COLLATE UTF8_BINARY = r.z AND l.w = r.s COLLATE UTF8_BINARY"
+        checkAnswer(sql(crossed), Seq(Row(1L)))
+        // Aligned: both layouts meet on the binary form, which keeps their plan.
+        val aligned = sql("SELECT /*+ BROADCAST(c1) */ count(*) FROM testcat.ns.f1 f1 " +
+          "JOIN testcat.ns.c1 c1 ON f1.b = c1.s COLLATE UTF8_BINARY " +
+          "JOIN testcat.ns.g g ON c1.s COLLATE UTF8_BINARY = g.b")
+        checkAnswer(aligned, Seq(Row(2L)))
+        assert(shuffleCount(aligned) == 1)
+        // Two such layouts whose binary forms are at one key pair as they stand.
+        val alignedPair = sql("SELECT count(*) FROM " +
+          "(SELECT /*+ BROADCAST(c1) */ c1.s, c1.w FROM testcat.ns.f1 f1 JOIN testcat.ns.c1 c1 " +
+          "ON f1.b = c1.s COLLATE UTF8_BINARY) l, " +
+          "(SELECT /*+ BROADCAST(c2) */ c2.s, c2.z FROM testcat.ns.f2 f2 JOIN testcat.ns.c2 c2 " +
+          "ON f2.b = c2.s COLLATE UTF8_BINARY) r " +
+          "WHERE l.s = r.s AND l.s COLLATE UTF8_BINARY = r.s COLLATE UTF8_BINARY AND l.w = r.z")
+        checkAnswer(alignedPair, Seq(Row(1L)))
+        assert(shuffleCount(alignedPair) == 0)
+      }
+    }
+  }
+
+  test("SPARK-62150: a one-side shuffle's layout over a collated key does not cluster it") {
+    // With `spark.sql.sources.v2.bucketing.shuffle.enabled`, the unpartitioned side is shuffled
+    // onto the keyed side's layout, which is then reported over its own join key, here
+    // `c.s COLLATE UTF8_BINARY` or `CAST(c.d AS STRING)`: a function of `c.s` that tells 'A' from
+    // 'a', or of `c.d` that tells 0.0 from -0.0. If it clustered the column, an aggregate over it
+    // would skip its shuffle and split the pair.
+    def check(query: String): Unit = {
+      val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+        sql(query).collect().toSeq
+      }
+      assert(expected.length == 1, query)
+      withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        val exchanges = collectAllShuffles(df.queryExecution.executedPlan)
+        assert(exchanges.exists(_.outputPartitioning.isInstanceOf[KeyedPartitioning]),
+          s"the unpartitioned side is shuffled onto the keyed layout: $query")
+        assert(exchanges.size == 2, query)
+      }
+    }
+    Seq(bucket(separatingBucketCount, "b"), identity("b")).foreach { partitioning =>
+      withFunction(UnboundStringBucketFunction) {
+        createTable("f", Array(Column.create("b", StringType), Column.create("k", IntegerType)),
+          Array(partitioning))
+        createTable("c", Array(Column.create("s", StringType("UTF8_LCASE")),
+          Column.create("k", IntegerType)), Array.empty)
+        sql("INSERT INTO testcat.ns.f VALUES ('A', 1), ('a', 2), ('A', 3)")
+        sql("INSERT INTO testcat.ns.c VALUES ('A', 1), ('a', 2), ('a', 3), ('A', 4)")
+        check("SELECT count(*) FROM testcat.ns.f JOIN testcat.ns.c " +
+          "ON f.b = c.s COLLATE UTF8_BINARY GROUP BY c.s")
+        catalog.clearTables()
+      }
+    }
+    withFunction(UnboundStringBucketFunction) {
+      createTable("f", Array(Column.create("str", StringType)),
+        Array(bucket(separatingBucketCount, "str")))
+      createTable("c", Array(Column.create("d", DoubleType)), Array.empty)
+      sql("INSERT INTO testcat.ns.f VALUES ('0.0'), ('-0.0')")
+      sql("INSERT INTO testcat.ns.c VALUES (0.0D), (-0.0D)")
+      check("SELECT count(*) FROM testcat.ns.f JOIN testcat.ns.c " +
+        "ON f.str = CAST(c.d AS STRING) GROUP BY c.d")
+    }
+  }
+
+  test("SPARK-62150: a transform of a floating point column does not cluster it") {
+    // `0.0` and `-0.0` are equal, but `sign_bit` keys them apart, and so does a bucket of their
+    // strings, the layout a broadcast join on `f.str = CAST(c.d AS STRING)` reports over `c.d`.
+    // An aggregate normalizes its key but clusters on the column, so it would split them.
+    withFunction(SignBitFunction) {
+      createTable("signed", Array(Column.create("d", DoubleType)),
+        Array(Expressions.apply("sign_bit", Expressions.column("d"))))
+      sql("INSERT INTO testcat.ns.signed VALUES (0.0D), (-0.0D), (NULL)")
+      val aggregate = sql("SELECT count(*) FROM testcat.ns.signed GROUP BY d")
+      checkAnswer(aggregate, Seq(Row(2L), Row(1L)))
+      assert(shuffleCount(aggregate) == 1)
+      checkAnswer(
+        sql("SELECT count(*) FROM (SELECT DISTINCT d FROM testcat.ns.signed)"), Seq(Row(2L)))
+      createTable("signed2", Array(Column.create("d", DoubleType)),
+        Array(Expressions.apply("sign_bit", Expressions.column("d"))))
+      sql("INSERT INTO testcat.ns.signed2 VALUES (-0.0D), (0.0D), (2.0D)")
+      // A correlated scalar subquery aggregates its side by the column, so it would split 0.0
+      // from -0.0 and match each outer row twice.
+      checkAnswer(sql("SELECT (SELECT count(*) FROM testcat.ns.signed2 b WHERE b.d = a.d) " +
+        "FROM testcat.ns.signed a"), Seq(Row(0L), Row(2L), Row(2L)))
+    }
+    withFunction(UnboundStringBucketFunction) {
+      createTable("f", Array(Column.create("str", StringType)),
+        Array(bucket(separatingBucketCount, "str")))
+      createTable("c", Array(Column.create("d", DoubleType)), Array.empty)
+      sql("INSERT INTO testcat.ns.f VALUES ('0.0'), ('-0.0')")
+      sql("INSERT INTO testcat.ns.c VALUES (0.0D), (-0.0D)")
+      checkAnswer(sql("SELECT /*+ BROADCAST(c) */ count(*) FROM testcat.ns.f " +
+        "JOIN testcat.ns.c ON f.str = CAST(c.d AS STRING) GROUP BY c.d"), Seq(Row(2L)))
+    }
+  }
+
+  test("SPARK-62150: a broadcast join's layout over an integral cast of a floating point key " +
+      "still clusters it") {
+    // A cast of a DOUBLE to BIGINT, and `floor` and `ceil` of one, map 0.0 and -0.0 to one value,
+    // so the layout a broadcast hash join reports over such a build key keeps the rows sharing
+    // `cd.d` together, and an aggregate over `cd.d` needs no shuffle, as on master.
+    createTable("x_id", Array(Column.create("id", LongType)), Array(identity("id")))
+    createTable("x_b4", Array(Column.create("id", LongType)), Array(bucket(4, "id")))
+    Seq("x_id", "x_b4").foreach(t => sql(s"INSERT INTO testcat.ns.$t VALUES (0), (1), (2)"))
+    createTable("cd", Array(Column.create("d", DoubleType)), Array.empty)
+    sql("INSERT INTO testcat.ns.cd VALUES (0.0D), (-0.0D), (1.0D)")
+    withSQLConf(SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8") {
+      for (
+        fact <- Seq("x_id", "x_b4");
+        key <- Seq("CAST(cd.d AS BIGINT)", "TRY_CAST(cd.d AS BIGINT)", "floor(cd.d)", "ceil(cd.d)")
+      ) {
+        val query = s"SELECT /*+ BROADCAST(cd) */ cd.d, count(*) FROM testcat.ns.$fact x " +
+          s"JOIN testcat.ns.cd cd ON x.id = $key GROUP BY cd.d"
+        val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+          sql(query).collect().toSeq
+        }
+        assert(expected.nonEmpty, query)
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assert(shuffleCount(df) == 0, query)
+      }
+    }
+  }
+
+  test("SPARK-62150: the legacy conf restores the plans of a transform of a collated column") {
+    // With the legacy conf, a bucket of a collated column clusters it again, as for a connector
+    // whose bucket maps equal values to one key. The rows here hold no two equal values, so the
+    // answer is the same either way.
+    withFunction(UnboundStringBucketFunction) {
+      createTable("collated", Array(Column.create("s", StringType("UTF8_LCASE"))),
+        Array(bucket(separatingBucketCount, "s")))
+      sql("INSERT INTO testcat.ns.collated VALUES ('A'), ('b')")
+      val query = "SELECT s, count(*) OVER (PARTITION BY s) FROM testcat.ns.collated"
+      Seq("false" -> 1, "true" -> 0).foreach { case (legacy, shuffles) =>
+        withSQLConf(SQLConf.LEGACY_V2_BUCKETING_TRANSFORM_CLUSTERS_UNSTABLE_COLUMNS.key -> legacy) {
+          val df = sql(query)
+          checkAnswer(df, Seq(Row("A", 1L), Row("b", 1L)))
+          assert(shuffleCount(df) == shuffles, s"legacy=$legacy")
+        }
+      }
+    }
+  }
+
+  /**
+   * Writes `rows` of `(s, v)` into `table`, `v` stored by [[ExampleDoubleUDT]]. A SQL literal
+   * cannot hold a user-defined type, so the rows go through a DataFrame.
+   */
+  private def appendWithDoubleUDT(table: String, rows: (String, Double)*): Unit = {
+    val schema = StructType(Seq(StructField("s", StringType("UTF8_LCASE")),
+      StructField("v", new ExampleDoubleUDT)))
+    spark.createDataFrame(
+      spark.sparkContext.parallelize(rows.map { case (s, v) => Row(s, new ExampleDouble(v)) }),
+      schema).writeTo(s"testcat.ns.$table").append()
+  }
+
+  test("SPARK-62150: a one-side shuffle is not laid out on a transform of a user-defined type " +
+      "stored as a DOUBLE") {
+    // A sort-merge join compares `v` as its stored DOUBLE, so it matches 0.0 and -0.0, while
+    // `sign_bit(v)` keys them apart. With a layout over each side, the side with more partitions
+    // is the one laid out on, here `l`'s `raw_length(s)`. That one cannot be laid out on, since it
+    // can split values of the collated `s` that are equal. If `r`'s `sign_bit(v)` could, `l`
+    // would be shuffled onto it instead, and the two 'a' rows, which match, would land in
+    // different partitions.
+    withFunction(RawLengthFunction, SignBitFunction) {
+      val cols = Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("v", new ExampleDoubleUDT))
+      createTable("l", cols, Array(Expressions.apply("raw_length", Expressions.column("s"))))
+      createTable("r", cols, Array(Expressions.apply("sign_bit", Expressions.column("v"))))
+      appendWithDoubleUDT("l", "a" -> 0.0, "bb" -> 2.0, "ccc" -> 3.0)
+      appendWithDoubleUDT("r", "a" -> -0.0, "x" -> 1.0)
+      val query = "SELECT /*+ MERGE(l, r) */ count(*) FROM testcat.ns.l l, testcat.ns.r r " +
+        "WHERE l.s = r.s AND l.v = r.v"
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+          val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+            sql(query).collect().toSeq
+          }
+          assert(expected == Seq(Row(1L)), s"aqe=$aqe")
+          checkAnswer(sql(query), expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62150: a one-side shuffle does not lay a side out on a transform of a " +
+      "user-defined type stored as a DOUBLE") {
+    // `pl` has no layout, so with the one-side shuffle it would be laid out on `pr`'s
+    // `sign_bit(v)`, which keeps its -0.0 row apart from `pl`'s 0.0, while the sort-merge join
+    // matches them.
+    withFunction(SignBitFunction) {
+      val cols = Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("v", new ExampleDoubleUDT))
+      createTable("pl", cols, Array.empty)
+      createTable("pr", cols, Array(Expressions.apply("sign_bit", Expressions.column("v"))))
+      appendWithDoubleUDT("pl", "a" -> 0.0)
+      appendWithDoubleUDT("pr", "a" -> -0.0, "x" -> 1.0)
+      val query = "SELECT /*+ MERGE(pl, pr) */ count(*) FROM testcat.ns.pl pl " +
+        "JOIN testcat.ns.pr pr ON pl.v = pr.v"
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+          checkAnswer(sql(query), Row(1L))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62150: a grouped map over a transform of a user-defined type stored as a " +
+      "DOUBLE shuffles") {
+    // A grouped map compares its key as its stored DOUBLE, so 0.0 and -0.0 form one group, while
+    // `sign_bit(v)` keys them apart.
+    import testImplicits._
+    withFunction(SignBitFunction) {
+      val cols = Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("v", new ExampleDoubleUDT))
+      createTable("gm", cols, Array(Expressions.apply("sign_bit", Expressions.column("v"))))
+      appendWithDoubleUDT("gm", "a" -> 0.0, "b" -> -0.0)
+      val schema = StructType(Seq(StructField("s", StringType("UTF8_LCASE")),
+        StructField("v", new ExampleDoubleUDT)))
+      val keySchema = StructType(Seq(StructField("v", new ExampleDoubleUDT)))
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          val df = spark.table("testcat.ns.gm").groupBy($"v")
+            .as[Row, Row](Encoders.row(keySchema), Encoders.row(schema))
+            .mapGroups((_, rows) => rows.size)(Encoders.scalaInt).toDF("n")
+          checkAnswer(df, Seq(Row(2)))
+          assert(shuffleCount(df) == 1, s"aqe=$aqe")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62150: a cogroup over a transform of a user-defined type stored as a DOUBLE " +
+      "shuffles") {
+    // With the one-side shuffle, two `sign_bit(v)` sides paired as they stood and kept 0.0 apart
+    // from -0.0, while a cogroup groups each side by its stored DOUBLE. A group's key is its
+    // first row's, and the test catalog returns each side's `sign_bit` 0 split, which holds its
+    // 0.0 rows, first, so both keys are 0.0. Where one side's key is -0.0 and the other's 0.0,
+    // `CoGroupedIterator` fails, as it does with V2 bucketing disabled (see the migration guide).
+    withFunction(SignBitFunction) {
+      val cols = Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("v", new ExampleDoubleUDT))
+      Seq("c1", "c2").foreach { t =>
+        createTable(t, cols, Array(Expressions.apply("sign_bit", Expressions.column("v"))))
+      }
+      appendWithDoubleUDT("c1", "a" -> 0.0, "b" -> -0.0, "c" -> 0.0)
+      appendWithDoubleUDT("c2", "d" -> -0.0, "e" -> 0.0)
+      val schema = StructType(Seq(StructField("s", StringType("UTF8_LCASE")),
+        StructField("v", new ExampleDoubleUDT)))
+      val keySchema = StructType(Seq(StructField("v", new ExampleDoubleUDT)))
+      def grouped(t: String): KeyValueGroupedDataset[Row, Row] =
+        spark.table(s"testcat.ns.$t").groupBy(col("v"))
+          .as[Row, Row](Encoders.row(keySchema), Encoders.row(schema))
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe,
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+          val df = grouped("c1").cogroup(grouped("c2")) { (_, l, r) =>
+            Iterator((l.size, r.size))
+          }(Encoders.tuple(Encoders.scalaInt, Encoders.scalaInt)).toDF("l", "r")
+          checkAnswer(df, Seq(Row(3, 2)))
+          assert(shuffleCount(df) == 2, s"aqe=$aqe")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62150: a join does not pair transforms of a user-defined type stored as a DOUBLE") {
+    // Both sides are keyed by the sign bit of `v`, which puts 0.0 and -0.0 in different
+    // partitions, while the sort-merge join matches them.
+    withFunction(SignBitFunction) {
+      val cols = Array(Column.create("s", StringType("UTF8_LCASE")),
+        Column.create("v", new ExampleDoubleUDT))
+      Seq("t1", "t2").foreach { t =>
+        createTable(t, cols, Array(Expressions.apply("sign_bit", Expressions.column("v"))))
+      }
+      appendWithDoubleUDT("t1", "a" -> 0.0, "b" -> 1.0)
+      appendWithDoubleUDT("t2", "a" -> -0.0, "b" -> 1.0)
+      val query = "SELECT /*+ MERGE(t1, t2) */ count(*) FROM testcat.ns.t1 t1 " +
+        "JOIN testcat.ns.t2 t2 ON t1.v = t2.v"
+      Seq("false", "true").foreach { aqe =>
+        withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+          val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+            sql(query).collect().toSeq
+          }
+          assert(expected == Seq(Row(2L)), s"aqe=$aqe")
+          checkAnswer(sql(query), expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62150: a semi-join on a collated column does not pair a bucket of it") {
+    // A semi-join from an IN or EXISTS subquery is built after `RewriteCollationJoin`, so it
+    // compares the collated `s` itself rather than its collation key, and asks each side to be
+    // clustered on `s`. A bucket of `s` must not pair the sides on it: 'A' and 'a' are in
+    // different buckets. In `(identity(id), bucket(n, s))`, the sides may pair on `id` alone, with
+    // the subset conf, but only where the co-partition key requirement allows keys that cover
+    // only some of the join keys, since the bucket of `s` covers none.
+    val n = separatingBucketCount
+    val subset = SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key
+    val requireAll = SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key
+    val cols = Array(Column.create("id", IntegerType), Column.create("s", StringType("UTF8_LCASE")))
+    Seq(
+      Array(bucket(n, "s")),
+      Array(identity("id"), bucket(n, "s")),
+      Array(bucket(n, "s"), identity("id"))
+    ).foreach { partitioning =>
+      withFunction(UnboundStringBucketFunction) {
+        createTable("t1", cols, partitioning)
+        createTable("t2", cols, partitioning)
+        sql("INSERT INTO testcat.ns.t1 VALUES (1, 'A'), (2, 'b')")
+        sql("INSERT INTO testcat.ns.t2 VALUES (1, 'a'), (2, 'B')")
+        val order = partitioning.map(_.describe).mkString(", ")
+        // Each query, and whether it joins on `id` too.
+        Seq(
+          "SELECT id, s FROM testcat.ns.t1 WHERE (id, s) IN (SELECT id, s FROM testcat.ns.t2)" ->
+            true,
+          "SELECT id, s FROM testcat.ns.t1 WHERE EXISTS (SELECT 1 FROM testcat.ns.t2 " +
+            "WHERE t2.id = t1.id AND t2.s = t1.s)" -> true,
+          "SELECT id, s FROM testcat.ns.t1 WHERE s IN (SELECT s FROM testcat.ns.t2)" -> false,
+          "SELECT id, s FROM testcat.ns.t1 WHERE EXISTS (SELECT 1 FROM testcat.ns.t2 " +
+            "WHERE t2.s = t1.s)" -> false
+        ).foreach { case (query, onId) =>
+          for (allowSubset <- Seq("true", "false"); requireAllKeys <- Seq("true", "false")) {
+            withSQLConf(subset -> allowSubset, requireAll -> requireAllKeys) {
+              val df = sql(query)
+              val clue = s"$order, allowKeysSubsetOfPartitionKeys=$allowSubset, " +
+                s"requireAllClusterKeysForCoPartition=$requireAllKeys: "
+              withClue(clue) {
+                checkAnswer(df, Seq(Row(1, "A"), Row(2, "b")))
+                if (allowSubset == "true" && partitioning.length == 2 && onId) {
+                  if (requireAllKeys == "true") {
+                    assert(shuffleCount(df) > 0, "`id` alone does not cover the join keys")
+                  } else {
+                    assert(shuffleCount(df) == 0, "the sides pair on `id`")
+                  }
+                }
+              }
+            }
+          }
+        }
+        catalog.clearTables()
+      }
+    }
+  }
+
+  test("SPARK-62150: a join that compares a collated column itself does not pair a bucket of it") {
+    // `RewriteCollationJoin` compares an equi-join of two collated columns through their
+    // collation keys, but it runs before the optimizer moves an equality out of `WHERE` into the
+    // join, and before a `LATERAL` join or a correlated scalar subquery becomes a join. Each of
+    // those joins compares `s` itself, so a bucket of `s` must not pair the sides on it.
+    withFunction(UnboundStringBucketFunction) {
+      Seq("t1" -> "'A'", "t2" -> "'a'").foreach { case (t, v) =>
+        createTable(t, Array(Column.create("s", StringType("UTF8_LCASE"))),
+          Array(bucket(separatingBucketCount, "s")))
+        sql(s"INSERT INTO testcat.ns.$t VALUES ($v)")
+      }
+      Seq(
+        "SELECT count(*) FROM testcat.ns.t1, testcat.ns.t2 WHERE t1.s = t2.s" -> Row(1L),
+        "SELECT count(*) FROM testcat.ns.t1, LATERAL " +
+          "(SELECT * FROM testcat.ns.t2 WHERE t2.s = t1.s)" -> Row(1L),
+        "SELECT t1.s, (SELECT count(*) FROM testcat.ns.t2 WHERE t2.s = t1.s) " +
+          "FROM testcat.ns.t1" -> Row("A", 1L)
+      ).foreach { case (query, expected) =>
+        checkAnswer(sql(query), Seq(expected))
+      }
+    }
+  }
+
+  test("SPARK-62150: a grouped map over a transform of a collated or floating point column " +
+      "shuffles") {
+    // A grouped map clusters rows by its grouping column as it is, like an aggregate, so a
+    // transform that splits equal values must not stand in for it.
+    import testImplicits._
+    withFunction(UnboundStringBucketFunction) {
+      createTable("collated", Array(Column.create("s", StringType("UTF8_LCASE"))),
+        Array(bucket(separatingBucketCount, "s")))
+      sql("INSERT INTO testcat.ns.collated VALUES ('A'), ('a')")
+      val df = spark.table("testcat.ns.collated").groupBy($"s").as[String, String]
+        .mapGroups((_, rows) => rows.size).toDF("n")
+      checkAnswer(df, Seq(Row(2)))
+      assert(shuffleCount(df) == 1)
+    }
+    withFunction(SignBitFunction) {
+      createTable("signed", Array(Column.create("d", DoubleType)),
+        Array(Expressions.apply("sign_bit", Expressions.column("d"))))
+      sql("INSERT INTO testcat.ns.signed VALUES (0.0D), (-0.0D)")
+      val df = spark.table("testcat.ns.signed").groupBy($"d").as[Double, Double]
+        .mapGroups((_, rows) => rows.size).toDF("n")
+      checkAnswer(df, Seq(Row(2)))
+      assert(shuffleCount(df) == 1)
+
+      // A cogroup clusters both sides by their grouping columns as they are, so with the
+      // one-side shuffle on, two `sign_bit` sides must not pair as they stand.
+      createTable("signed2", Array(Column.create("d", DoubleType)),
+        Array(Expressions.apply("sign_bit", Expressions.column("d"))))
+      sql("INSERT INTO testcat.ns.signed2 VALUES (-0.0D), (0.0D), (2.0D)")
+      withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        val left = spark.table("testcat.ns.signed").groupBy($"d").as[Double, Double]
+        val right = spark.table("testcat.ns.signed2").groupBy($"d").as[Double, Double]
+        val cogrouped = left.cogroup(right) { (key, l, r) =>
+          Iterator((math.abs(key), l.size, r.size))
+        }.toDF("d", "l", "r")
+        checkAnswer(cogrouped, Seq(Row(0.0, 2, 2), Row(2.0, 0, 1)))
+      }
+    }
+  }
+
+  test("SPARK-62150: a one-side shuffle is laid out on the covering positions of a layout") {
+    // `(identity(id), bucket(n, s))` over a collated `s` is projected onto `identity(id)` for a
+    // join on `(id, s)`, so the other side is shuffled onto that and the keyed side keeps its
+    // layout. Laying the other side out on the bucket of `s` too would split 'A' from 'a'.
+    withFunction(UnboundStringBucketFunction) {
+      val cols =
+        Array(Column.create("id", IntegerType), Column.create("s", StringType("UTF8_LCASE")))
+      createTable("t1", cols, Array(identity("id"), bucket(separatingBucketCount, "s")))
+      createTable("u", cols, Array.empty)
+      sql("INSERT INTO testcat.ns.t1 VALUES (1, 'A'), (2, 'b'), (3, 'C')")
+      sql("INSERT INTO testcat.ns.u VALUES (1, 'a'), (2, 'B'), (4, 'd')")
+      withSQLConf(
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+          SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+        val df = sql("SELECT id FROM testcat.ns.t1 WHERE EXISTS " +
+          "(SELECT 1 FROM testcat.ns.u WHERE u.id = t1.id AND u.s = t1.s)")
+        checkAnswer(df, Seq(Row(1), Row(2)))
+        assert(shuffleCount(df) == 1)
+      }
+    }
+  }
+
+  test("SPARK-62150: a semi-join does not pair a bucket of a collated column beside a join key " +
+      "expression") {
+    // A broadcast hash join reports the streamed side's `(identity(id), bucket(n, s))` over its
+    // build key `d.x + 1`, which is itself the semi-join's cluster key, so the bucket of `s` sits
+    // beside it unprojected. Pairing two such layouts would meet the sides through the bucket,
+    // which keeps 'A' and 'a' apart.
+    withFunction(UnboundStringBucketFunction) {
+      val cols =
+        Array(Column.create("id", IntegerType), Column.create("s", StringType("UTF8_LCASE")))
+      Seq("t1" -> "(1, 'A'), (2, 'b')", "t2" -> "(1, 'a'), (2, 'B')").foreach { case (t, rows) =>
+        createTable(t, cols, Array(identity("id"), bucket(separatingBucketCount, "s")))
+        sql(s"INSERT INTO testcat.ns.$t VALUES $rows")
+      }
+      Seq("d1", "d2").foreach { t =>
+        createTable(t, Array(Column.create("x", IntegerType)), Array.empty)
+        sql(s"INSERT INTO testcat.ns.$t VALUES (0), (1)")
+      }
+      val exists = "SELECT /*+ BROADCAST(d1) */ t1.id FROM testcat.ns.t1 JOIN testcat.ns.d1 " +
+        "ON t1.id = d1.x + 1 WHERE EXISTS (SELECT /*+ BROADCAST(d2) */ 1 FROM testcat.ns.t2 " +
+        "JOIN testcat.ns.d2 ON t2.id = d2.x + 1 WHERE d2.x + 1 = d1.x + 1 AND t2.s = t1.s)"
+      for (allowSubset <- Seq("true", "false"); requireAll <- Seq("true", "false")) {
+        withSQLConf(
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> allowSubset,
+            SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> requireAll) {
+          withClue(s"allowKeysSubsetOfPartitionKeys=$allowSubset, " +
+              s"requireAllClusterKeysForCoPartition=$requireAll: ") {
+            checkAnswer(sql(exists), Seq(Row(1), Row(2)))
+            checkAnswer(sql(exists.replace("WHERE EXISTS", "WHERE NOT EXISTS")), Nil)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62150: a layout over a part of a column as a key of its own still clusters it") {
+    // A broadcast hash join reports the streamed side's layout over the build side's key, here a
+    // field of a struct or of an array's element. Such a part keeps rows that share the struct or
+    // the array together, since equal structs have equal fields and equal arrays equal elements,
+    // whatever the other fields hold: a DOUBLE with 0.0 and -0.0, and a collated string.
+    createTable("x_id", Array(Column.create("id", LongType)), Array(identity("id")))
+    createTable("x_b4", Array(Column.create("id", LongType)), Array(bucket(4, "id")))
+    Seq("x_id", "x_b4").foreach(t => sql(s"INSERT INTO testcat.ns.$t VALUES (1), (2)"))
+    val lcase = StringType("UTF8_LCASE")
+    createTable("ps", Array(Column.create("st", StructType(Seq(StructField("a", LongType),
+      StructField("d", DoubleType), StructField("c", lcase))))), Array.empty)
+    sql("INSERT INTO testcat.ns.ps VALUES (named_struct('a', 1L, 'd', 0.0D, 'c', 'A')), " +
+      "(named_struct('a', 1L, 'd', -0.0D, 'c', 'a')), (named_struct('a', 2L, 'd', 1.0D, 'c', 'b'))")
+    createTable("pa", Array(Column.create("arr", ArrayType(StructType(Seq(
+      StructField("a", LongType), StructField("c", lcase)))))), Array.empty)
+    sql("INSERT INTO testcat.ns.pa VALUES (array(named_struct('a', 1L, 'c', 'A'))), " +
+      "(array(named_struct('a', 1L, 'c', 'a'))), (array(named_struct('a', 2L, 'c', 'b')))")
+    for (
+      fact <- Seq("x_id", "x_b4");
+      (dim, key, group) <- Seq(("ps", "ps.st.a", "ps.st"), ("pa", "pa.arr[0].a", "pa.arr"),
+        ("pa", "element_at(pa.arr, 1).a", "pa.arr"),
+        ("pa", "try_element_at(pa.arr, 1).a", "pa.arr"))
+    ) {
+      val query = s"SELECT /*+ BROADCAST($dim) */ count(*) FROM testcat.ns.$fact x " +
+        s"JOIN testcat.ns.$dim $dim ON x.id = $key GROUP BY $group"
+      val expected = withSQLConf(SQLConf.V2_BUCKETING_ENABLED.key -> "false") {
+        sql(query).collect().toSeq
+      }
+      assert(expected.map(_.getLong(0)).sorted == Seq(1L, 2L), query)
+      // The broadcast hash join reports a layout over its build key only with a positive expand
+      // limit.
+      withSQLConf(SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8") {
+        val df = sql(query)
+        checkAnswer(df, expected)
+        assert(shuffleCount(df) == 0, query)
+      }
+    }
+
+    // An element picked by an index computed from a collated column is not such a part: 'A' and
+    // 'a' pick different elements, here the first and the second, so the rows of one group would
+    // be laid out apart.
+    createTable("pc", Array(Column.create("arr", ArrayType(StructType(Seq(
+      StructField("a", LongType))))), Column.create("s", lcase)), Array.empty)
+    sql("INSERT INTO testcat.ns.pc VALUES (array(named_struct('a', 1L), named_struct('a', 2L)), " +
+      "'A'), (array(named_struct('a', 1L), named_struct('a', 2L)), 'a')")
+    Seq("x_id", "x_b4").foreach { fact =>
+      val query = s"SELECT /*+ BROADCAST(pc) */ count(*) FROM testcat.ns.$fact x " +
+        "JOIN testcat.ns.pc pc ON x.id = pc.arr[ascii(pc.s) div 32 - 2].a GROUP BY pc.arr, pc.s"
+      checkAnswer(sql(query), Seq(Row(2L)))
+    }
+  }
+
+  test("SPARK-62150: a column as a key of its own, a transform of a binary string, and a " +
+      "layout's other positions still cluster") {
+    // Spark compares partition keys under their type's equality, so `identity(s)` and
+    // `identity(d)` group the partitions of equal values into one and need no shuffle. A binary
+    // string compares by its bytes, so a bucket of it still clusters it.
+    withFunction(UnboundStringBucketFunction) {
+      createTable("ident", Array(Column.create("s", StringType("UTF8_LCASE"))),
+        Array(identity("s")))
+      createTable("binary", Array(Column.create("s", StringType)),
+        Array(bucket(separatingBucketCount, "s")))
+      Seq("ident", "binary").foreach(t => sql(s"INSERT INTO testcat.ns.$t VALUES ('A'), ('a')"))
+      Seq(("ident", 2L), ("binary", 1L)).foreach { case (table, count) =>
+        val window = sql(s"SELECT s, count(*) OVER (PARTITION BY s) FROM testcat.ns.$table")
+        checkAnswer(window, Seq(Row("A", count), Row("a", count)))
+        assert(shuffleCount(window) == 0, table)
+      }
+      createTable("doubles", Array(Column.create("d", DoubleType)), Array(identity("d")))
+      sql("INSERT INTO testcat.ns.doubles VALUES (0.0D), (-0.0D)")
+      val aggregate = sql("SELECT count(*) FROM testcat.ns.doubles GROUP BY d")
+      checkAnswer(aggregate, Seq(Row(2L)))
+      assert(shuffleCount(aggregate) == 0)
+      catalog.clearTables()
+
+      // A collated column as a key of its own also covers itself when the layout is grouped on it
+      // alone: in `(identity(id), identity(s))`, a window over `s` and a semi-join on `s` group
+      // the partitions on `s`, which merges 'A' and 'a', with no shuffle.
+      withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+        val idents =
+          Array(Column.create("id", IntegerType), Column.create("s", StringType("UTF8_LCASE")))
+        createTable("i1", idents, Array(identity("id"), identity("s")))
+        createTable("i2", idents, Array(identity("id"), identity("s")))
+        sql("INSERT INTO testcat.ns.i1 VALUES (1, 'A'), (2, 'a')")
+        sql("INSERT INTO testcat.ns.i2 VALUES (3, 'a')")
+        val window = sql("SELECT id, s, count(*) OVER (PARTITION BY s) FROM testcat.ns.i1")
+        checkAnswer(window, Seq(Row(1, "A", 2L), Row(2, "a", 2L)))
+        assert(shuffleCount(window) == 0)
+        val semiJoin =
+          sql("SELECT id, s FROM testcat.ns.i1 WHERE s IN (SELECT s FROM testcat.ns.i2)")
+        checkAnswer(semiJoin, Seq(Row(1, "A"), Row(2, "a")))
+        assert(shuffleCount(semiJoin) == 0)
+      }
+      catalog.clearTables()
+
+      // In `(identity(id), bucket(n, s))`, `identity(id)` still clusters `id`. With the layout
+      // grouped on `id` alone, which merges partitions the source kept apart and so needs
+      // `allowKeysSubsetOfPartitionKeys`, an aggregate on `id, s` counts both values of the pair
+      // together, and a join on `id` pairs the scans, with no shuffle. Without the conf, the
+      // aggregate shuffles. Both orders of the two positions.
+      val n = separatingBucketCount
+      Seq(Array(identity("id"), bucket(n, "s")), Array(bucket(n, "s"), identity("id")))
+        .foreach { partitioning =>
+          val cols =
+            Array(Column.create("id", IntegerType), Column.create("s", StringType("UTF8_LCASE")))
+          Seq("t1", "t2").foreach { t =>
+            createTable(t, cols, partitioning)
+            sql(s"INSERT INTO testcat.ns.$t VALUES (1, 'A'), (2, 'a'), (1, 'a'), (2, 'A')")
+          }
+          val order = partitioning.map(_.describe).mkString(", ")
+          val groupBy = "SELECT id, count(*) FROM testcat.ns.t1 GROUP BY id, s"
+          withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+            val aggregate = sql(groupBy)
+            checkAnswer(aggregate, Seq(Row(1, 2L), Row(2, 2L)))
+            assert(shuffleCount(aggregate) == 0, order)
+            val join = sql("SELECT t1.id, t1.s, t2.s FROM testcat.ns.t1 JOIN testcat.ns.t2 " +
+              "ON t1.id = t2.id")
+            checkAnswer(join, for (id <- Seq(1, 2); l <- Seq("A", "a"); r <- Seq("A", "a"))
+              yield Row(id, l, r))
+            assert(shuffleCount(join) == 0, order)
+          }
+          withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "false") {
+            val aggregate = sql(groupBy)
+            checkAnswer(aggregate, Seq(Row(1, 2L), Row(2, 2L)))
+            assert(shuffleCount(aggregate) == 1, order)
+          }
+          catalog.clearTables()
+        }
     }
   }
 
