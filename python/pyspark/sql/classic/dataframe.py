@@ -678,12 +678,22 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
 
     @overload
     def sample(
-        self, *, withReplacement: Optional[bool] = None, fraction: float, seed: Optional[int] = ...
+        self,
+        *,
+        withReplacement: Optional[bool] = None,
+        fraction: float,
+        seed: Optional[int] = ...,
+        sampleMethod: Optional[str] = ...,
     ) -> ParentDataFrame: ...
 
     @overload
     def sample(
-        self, withReplacement: float, fraction: Optional[int] = ..., /
+        self,
+        withReplacement: float,
+        fraction: Optional[int] = ...,
+        /,
+        *,
+        sampleMethod: Optional[str] = ...,
     ) -> ParentDataFrame: ...
 
     @overload
@@ -692,6 +702,8 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
         withReplacement: Optional[bool],
         fraction: float,
         seed: Optional[int] = ...,
+        *,
+        sampleMethod: Optional[str] = ...,
     ) -> ParentDataFrame: ...
 
     def sample(
@@ -699,9 +711,16 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
         withReplacement: Optional[Union[float, bool]] = None,
         fraction: Optional[Union[int, float]] = None,
         seed: Optional[int] = None,
+        *,
+        sampleMethod: Optional[str] = None,
     ) -> ParentDataFrame:
+        _m = self._prepare_sample_method(sampleMethod, withReplacement, fraction, seed)
         _w, _f, _s = self._preapare_args_for_sample(withReplacement, fraction, seed)
-        jdf = self._jdf.sample(*[_w, _f, _s])
+        if _m is None:
+            jdf = self._jdf.sample(*[_w, _f, _s])
+        else:
+            # The seed is the one generated for the sample, as SYSTEM takes no seed.
+            jdf = self._jdf.sample(_f, _s, _m)
         return DataFrame(jdf, self.sparkSession)
 
     def sampleBy(

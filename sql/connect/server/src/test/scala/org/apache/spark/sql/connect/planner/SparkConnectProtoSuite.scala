@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.analysis
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow, UnresolvedInSubqueryPlanId, UnsafeProjection}
 import org.apache.spark.sql.catalyst.optimizer.RewriteAsOfJoin
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi, PlanTest, RightOuter}
+import org.apache.spark.sql.catalyst.plans.logical
 import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, CollectMetrics, Deduplicate, DeduplicateWithinWatermark, Distinct, LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.classic.ClassicConversions._
@@ -172,6 +173,64 @@ class SparkConnectProtoSuite extends PlanTest with SparkConnectPlanTest {
     val connectPlan = connectTestRelation.sample(0, 0.2, false, 1)
     val sparkPlan = sparkTestRelation.sample(false, 0.2 - 0, 1)
     comparePlans(connectPlan, sparkPlan)
+  }
+
+  test("SPARK-56503: Test sample with a sample method") {
+    import proto.Sample.SampleMethod._
+    // Clients that predate the sample method leave it unset, which means BERNOULLI.
+    comparePlans(
+      connectTestRelation.sample(0, 0.2, false, 1, SAMPLE_METHOD_UNSPECIFIED),
+      sparkTestRelation.sample(false, 0.2, 1))
+    comparePlans(
+      connectTestRelation.sample(0, 0.2, false, 1, SAMPLE_METHOD_BERNOULLI),
+      sparkTestRelation.sample(0.2, 1L, "bernoulli"))
+    comparePlans(
+      connectTestRelation.sample(0, 0.2, false, 1, SAMPLE_METHOD_SYSTEM),
+      sparkTestRelation.sample(0.2, 1L, "system"))
+    val sample = transform(connectTestRelation.sample(0, 0.2, false, 1, SAMPLE_METHOD_SYSTEM))
+    assert(sample === logical.Sample(
+      0.0, 0.2, withReplacement = false, Some(1L), sample.children.head,
+      logical.SampleMethod.System))
+  }
+
+  test("SPARK-56503: Test SYSTEM sample with replacement") {
+    // The clients do not send it, as SYSTEM sampling selects each block at most once.
+    val relation = connectTestRelation.sample(
+      0, 0.5, true, 1, proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM)
+    val e = intercept[IllegalArgumentException](transform(relation))
+    assert(e.getMessage.contains("SYSTEM sampling does not support sampling with replacement"))
+  }
+
+  test("SPARK-56503: Test SYSTEM sample with a deterministic order") {
+    // The clients do not send it: only randomSplit asks for a deterministic order, and it
+    // samples rows. The input is not cached for it, as the plan fails.
+    val relation = connectTestRelation.sample(
+      0, 0.5, false, 1, proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM)
+    val withOrder = relation.toBuilder
+    withOrder.getSampleBuilder.setDeterministicOrder(true)
+    checkError(
+      exception = intercept[AnalysisException](transform(withOrder.build())),
+      condition = "UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM_NO_SCAN")
+  }
+
+  test("SPARK-56503: Test sample with an unknown sample method") {
+    val relation = proto.Relation
+      .newBuilder()
+      .setSample(
+        proto.Sample
+          .newBuilder()
+          .setInput(connectTestRelation)
+          .setUpperBound(0.2)
+          .setSeed(1)
+          .setSampleMethodValue(99))
+      .build()
+    // E.g. a sample method of a newer client.
+    val e = intercept[InvalidPlanInput](transform(relation))
+    assert(e.getCondition === "CONNECT_INVALID_PLAN.INVALID_ENUM")
+    assert(e.getMessageParameters.asScala === Map(
+      "fullName" -> "spark.connect.Sample.SampleMethod",
+      "name" -> "UNRECOGNIZED",
+      "number" -> "99"))
   }
 
   test("Test sort") {

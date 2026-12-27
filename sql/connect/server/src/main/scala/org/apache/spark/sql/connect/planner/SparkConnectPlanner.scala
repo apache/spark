@@ -52,7 +52,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.parser.{NamedParameterContext, ParameterContext, ParseException, ParserUtils, PositionalParameterContext}
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi, RightOuter, UsingJoin}
 import org.apache.spark.sql.catalyst.plans.logical
-import org.apache.spark.sql.catalyst.plans.logical.{AppendColumns, Assignment, BinByOutputAliases, CoGroup, CollectMetrics, CommandResult, DeduplicateAllColumnsAsKey, DeduplicateKeyColumns, DeleteAction, DeserializeToObject, Except, FlatMapGroupsWithState, InsertAction, InsertStarAction, Intersect, JoinWith, LocalRelation, LogicalGroupState, LogicalPlan, MapGroups, MapPartitions, MergeAction, Project, Sample, SerializeFromObject, Sort, SubqueryAlias, TimeModes, TransformWithState, TypedFilter, Union, Unpivot, UnresolvedBinBy, UnresolvedCTERelation, UnresolvedHint, UnresolvedWith, UpdateAction, UpdateEventTimeWatermarkColumn, UpdateStarAction}
+import org.apache.spark.sql.catalyst.plans.logical.{AppendColumns, Assignment, BinByOutputAliases, CoGroup, CollectMetrics, CommandResult, DeduplicateAllColumnsAsKey, DeduplicateKeyColumns, DeleteAction, DeserializeToObject, Except, FlatMapGroupsWithState, InsertAction, InsertStarAction, Intersect, JoinWith, LocalRelation, LogicalGroupState, LogicalPlan, MapGroups, MapPartitions, MergeAction, Project, Sample, SampleMethod, SerializeFromObject, Sort, SubqueryAlias, TimeModes, TransformWithState, TypedFilter, Union, Unpivot, UnresolvedBinBy, UnresolvedCTERelation, UnresolvedHint, UnresolvedWith, UpdateAction, UpdateEventTimeWatermarkColumn, UpdateStarAction}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -496,6 +496,14 @@ class SparkConnectPlanner private (
    * wrap such fields into proto messages.
    */
   private def transformSample(rel: proto.Sample): LogicalPlan = {
+    val sampleMethod = transformSampleMethod(rel)
+    if (sampleMethod == SampleMethod.System && rel.getDeterministicOrder) {
+      // Sorting or caching the input for a deterministic order leaves no table scan to sample
+      // the blocks of. Fail before the input is cached.
+      throw new AnalysisException(
+        errorClass = "UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM_NO_SCAN",
+        messageParameters = Map.empty)
+    }
     val plan = if (rel.getDeterministicOrder) {
       val inputPlan = transformRelation(rel.getInput)
       val input = Dataset.ofRows(session, inputPlan)
@@ -525,7 +533,21 @@ class SparkConnectPlanner private (
       rel.getUpperBound,
       rel.getWithReplacement,
       if (rel.hasSeed) Some(rel.getSeed) else None,
-      plan)
+      plan,
+      sampleMethod)
+  }
+
+  private def transformSampleMethod(rel: proto.Sample): SampleMethod = {
+    rel.getSampleMethod match {
+      // Clients that predate the sample method leave it unset, which means BERNOULLI.
+      case proto.Sample.SampleMethod.SAMPLE_METHOD_UNSPECIFIED |
+          proto.Sample.SampleMethod.SAMPLE_METHOD_BERNOULLI =>
+        SampleMethod.Bernoulli
+      case proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM => SampleMethod.System
+      case _ =>
+        throw InvalidInputErrors.unrecognizedEnum(
+          proto.Sample.SampleMethod.getDescriptor, rel.getSampleMethodValue)
+    }
   }
 
   private def transformRepartition(rel: proto.Repartition): LogicalPlan = {

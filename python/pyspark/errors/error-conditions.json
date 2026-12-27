@@ -1303,6 +1303,12 @@
       "`<plot_type>` is not supported, it should be one of the values from <supported_plot_types>"
     ]
   },
+  "UNSUPPORTED_SAMPLE_METHOD": {
+    "message": [
+      "Unsupported sample method '<method>'. Supported sample methods: <supported>."
+    ],
+    "sqlState": "0A000"
+  },
   "UNSUPPORTED_SIGNATURE": {
     "message": [
       "Unsupported signature: <signature>."

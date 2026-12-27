@@ -1,0 +1,19 @@
+{
+  "common": {
+    "planId": "2"
+  },
+  "sample": {
+    "input": {
+      "common": {
+        "planId": "0"
+      },
+      "localRelation": {
+        "schema": "struct\u003cid:bigint,a:int,b:double\u003e"
+      }
+    },
+    "upperBound": 0.43,
+    "withReplacement": false,
+    "seed": "9890823",
+    "sampleMethod": "SAMPLE_METHOD_SYSTEM"
+  }
+}

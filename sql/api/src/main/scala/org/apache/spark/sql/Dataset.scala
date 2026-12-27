@@ -2307,6 +2307,37 @@ abstract class Dataset[T] extends Serializable {
   }
 
   /**
+   * Returns a new [[Dataset]] by sampling a fraction of the data (without replacement) using the
+   * given sample method, the DataFrame equivalent of SQL `TABLESAMPLE <method> (x PERCENT)`.
+   *
+   * The sample methods are the ones ANSI SQL defines for `TABLESAMPLE`:
+   *   - `bernoulli`: each row is selected independently with probability `fraction`. This is
+   *     the same as `sample(fraction)`.
+   *   - `system`: whole blocks of data (for example, file splits) are selected, each with
+   *     probability `fraction`, so the data source can skip reading the blocks it leaves out.
+   *     This must apply directly to a table of a DataSource V2 source that supports block
+   *     sampling (`SupportsPushDownTableSample`), optionally through column selections;
+   *     otherwise, the query fails when it runs. Like SQL `TABLESAMPLE SYSTEM`, it does not
+   *     take a seed and the data source decides which blocks it returns.
+   *
+   * {{{
+   *   spark.table("catalog.db.events").sample(0.1, "system")
+   * }}}
+   *
+   * @param fraction
+   *   Fraction of the data to sample, range [0.0, 1.0]: of the rows with `bernoulli`, of the
+   *   blocks with `system`.
+   * @param sampleMethod
+   *   The sample method, `bernoulli` or `system` (case-insensitive).
+   * @note
+   *   This is NOT guaranteed to provide exactly the fraction of the count of the given
+   *   [[Dataset]].
+   * @group typedrel
+   * @since 4.5.0
+   */
+  def sample(fraction: Double, sampleMethod: String): Dataset[T]
+
+  /**
    * Randomly splits this Dataset with the provided weights.
    *
    * @param weights

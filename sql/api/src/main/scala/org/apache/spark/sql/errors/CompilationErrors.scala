@@ -98,6 +98,14 @@ private[sql] trait CompilationErrors extends DataTypeErrorsBase {
       messageParameters = Map("mode" -> toDSOption(saveMode)))
   }
 
+  def unsupportedSampleMethodError(method: String, supported: Seq[String]): AnalysisException = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_SAMPLE_METHOD",
+      messageParameters = Map(
+        "method" -> method,
+        "supported" -> supported.mkString("'", "', '", "'")))
+  }
+
   def sortByWithoutBucketingError(): Throwable = {
     new AnalysisException(errorClass = "SORT_BY_WITHOUT_BUCKETING", messageParameters = Map.empty)
   }

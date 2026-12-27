@@ -718,7 +718,9 @@ package object dsl {
           lowerBound: Double,
           upperBound: Double,
           withReplacement: Boolean,
-          seed: Long): Relation = {
+          seed: Long,
+          sampleMethod: Sample.SampleMethod = Sample.SampleMethod.SAMPLE_METHOD_UNSPECIFIED)
+          : Relation = {
         Relation
           .newBuilder()
           .setSample(
@@ -729,6 +731,7 @@ package object dsl {
               .setLowerBound(lowerBound)
               .setWithReplacement(withReplacement)
               .setSeed(seed)
+              .setSampleMethod(sampleMethod)
               .build())
           .build()
       }

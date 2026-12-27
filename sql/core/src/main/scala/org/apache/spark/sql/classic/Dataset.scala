@@ -1384,6 +1384,28 @@ class Dataset[T] private[sql](
   }
 
   /** @inheritdoc */
+  def sample(fraction: Double, sampleMethod: String): Dataset[T] = {
+    // Like SQL TABLESAMPLE and `sample(fraction)`, leave the seed unset so that a random one is
+    // generated when the query runs.
+    sample(fraction, None, SampleMethod(sampleMethod))
+  }
+
+  /**
+   * Python-specific `sample(fraction, sampleMethod)`. PySpark generates the seed of all of its
+   * samples, so that every execution of the DataFrame picks the same sample.
+   */
+  private[spark] def sample(fraction: Double, seed: Long, sampleMethod: String): Dataset[T] = {
+    sample(fraction, Some(seed), SampleMethod(sampleMethod))
+  }
+
+  private def sample(
+      fraction: Double,
+      seed: Option[Long],
+      sampleMethod: SampleMethod): Dataset[T] = withSameTypedPlan {
+    Sample(0.0, fraction, withReplacement = false, seed, logicalPlan, sampleMethod)
+  }
+
+  /** @inheritdoc */
   def randomSplit(weights: Array[Double], seed: Long): Array[sql.Dataset[T]] = {
     require(weights.forall(_ >= 0),
       s"Weights must be nonnegative, but got ${weights.mkString("[", ",", "]")}")

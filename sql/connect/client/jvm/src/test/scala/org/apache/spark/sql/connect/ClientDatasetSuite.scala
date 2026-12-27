@@ -20,11 +20,13 @@ import java.util.Properties
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+import scala.jdk.CollectionConverters._
+
 import io.grpc.Server
 import io.grpc.inprocess.{InProcessChannelBuilder, InProcessServerBuilder}
 
 import org.apache.spark.connect.proto
-import org.apache.spark.sql.Column
+import org.apache.spark.sql.{AnalysisException, Column}
 import org.apache.spark.sql.connect.client.{DummySparkConnectService, SparkConnectClient}
 import org.apache.spark.sql.connect.test.ConnectFunSuite
 import org.apache.spark.sql.functions._
@@ -169,6 +171,65 @@ class ClientDatasetSuite extends ConnectFunSuite {
       .createOrReplace()
     val actualPlan = service.getAndClearLatestInputPlan()
     assert(actualPlan.equals(expectedPlan))
+  }
+
+  test("SPARK-56503: sample with the SYSTEM sample method") {
+    val df = ss.newDataFrame(_ => ())
+    Seq("system", "SYSTEM", "System").foreach { method =>
+      val sampled = df.sample(0.3, method)
+      val sample = sampled.plan.getRoot.getSample
+      assert(sample.getInput == df.plan.getRoot)
+      assert(sample.getSampleMethod == proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM)
+      assert(sample.getLowerBound == 0.0)
+      assert(sample.getUpperBound == 0.3)
+      assert(sample.hasWithReplacement && !sample.getWithReplacement)
+      assert(!sample.getDeterministicOrder)
+      // Like the other samples of this client, the seed is set when the Dataset is created, so
+      // that every execution of the Dataset picks the same sample. It is non-negative, like the
+      // seeds Spark generates.
+      assert(sample.hasSeed && sample.getSeed >= 0)
+      assert(sampled.plan.getRoot.getSample.getSeed == sample.getSeed)
+    }
+    // Every Dataset gets its own seed.
+    val seeds = Seq.fill(100)(df.sample(0.3, "system").plan.getRoot.getSample.getSeed)
+    assert(seeds.forall(_ >= 0) && seeds.distinct.size > 1)
+  }
+
+  test("SPARK-56503: sample with the BERNOULLI sample method is the same as sample(fraction)") {
+    val df = ss.newDataFrame(_ => ())
+    def withoutSeed(ds: Dataset[_]): proto.Sample =
+      ds.plan.getRoot.getSample.toBuilder.clearSeed().build()
+    val default = df.sample(0.3)
+    Seq("bernoulli", "BERNOULLI", "Bernoulli").foreach { method =>
+      val bernoulli = df.sample(0.3, method)
+      // The sample method is left unset, so the plan also runs on servers that predate it.
+      assert(!bernoulli.plan.getRoot.getSample.hasField(
+        proto.Sample.getDescriptor.findFieldByName("sample_method")))
+      assert(bernoulli.plan.getRoot.getSample.getSampleMethodValue == 0)
+      assert(withoutSeed(bernoulli) == withoutSeed(default))
+      assert(bernoulli.plan.getRoot.getSample.hasSeed)
+    }
+    // The existing sample API does not set the sample method either.
+    Seq(
+      df.sample(0.3),
+      df.sample(0.3, 1L),
+      df.sample(withReplacement = true, 0.3),
+      df.sample(withReplacement = true, 0.3, 1L)).foreach { ds =>
+      assert(ds.plan.getRoot.getSample.getSampleMethod ==
+        proto.Sample.SampleMethod.SAMPLE_METHOD_UNSPECIFIED)
+    }
+  }
+
+  test("SPARK-56503: sample rejects unsupported sample methods") {
+    val df = ss.newDataFrame(_ => ())
+    Seq("row", "block", "percent", "", " system", null).foreach { method =>
+      val e = intercept[AnalysisException](df.sample(0.3, method))
+      assert(e.getCondition == "UNSUPPORTED_SAMPLE_METHOD")
+      assert(e.getSqlState == "0A000")
+      assert(e.getMessageParameters.asScala == Map(
+        "method" -> String.valueOf(method),
+        "supported" -> "'bernoulli', 'system'"))
+    }
   }
 
   test("Pivot") {

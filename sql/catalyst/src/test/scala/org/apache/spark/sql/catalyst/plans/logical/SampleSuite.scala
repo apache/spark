@@ -18,6 +18,8 @@
 package org.apache.spark.sql.catalyst.plans.logical
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.plans.SampleMethodValidation
 
 class SampleSuite extends SparkFunSuite {
 
@@ -46,5 +48,47 @@ class SampleSuite extends SparkFunSuite {
     assert(seeds.size > 9000, s"expected nearly all seeds to be distinct, got ${seeds.size}")
     // The old implementation could never exceed 999.
     assert(seeds.exists(_ > 1000L))
+  }
+
+  test("SPARK-56503: SampleMethod resolves the ANSI sample method names case-insensitively") {
+    Seq("bernoulli", "BERNOULLI", "Bernoulli", "bErNoUlLi").foreach { name =>
+      assert(SampleMethod(name) === SampleMethod.Bernoulli, name)
+    }
+    Seq("system", "SYSTEM", "System", "sYsTeM").foreach { name =>
+      assert(SampleMethod(name) === SampleMethod.System, name)
+    }
+    assert(SampleMethod.supported === SampleMethodValidation.SupportedSampleMethods)
+    assert(SampleMethod.supported === Seq("bernoulli", "system"))
+  }
+
+  test("SPARK-56503: SampleMethod rejects unsupported sample method names") {
+    // Names from other engines (row/block), SQL sample clauses (PERCENT/ROWS/BUCKET), names
+    // with whitespace and the empty string are not ANSI sample methods.
+    Seq("row", "block", "percent", "rows", "bucket", " system", "system ", "", "poisson")
+      .foreach { name =>
+        checkError(
+          exception = intercept[AnalysisException](SampleMethod(name)),
+          condition = "UNSUPPORTED_SAMPLE_METHOD",
+          sqlState = Some("0A000"),
+          parameters = Map("method" -> name, "supported" -> "'bernoulli', 'system'"))
+      }
+  }
+
+  test("SPARK-56503: SampleMethod rejects a null sample method name") {
+    checkError(
+      exception = intercept[AnalysisException](SampleMethod(null)),
+      condition = "UNSUPPORTED_SAMPLE_METHOD",
+      parameters = Map("method" -> "null", "supported" -> "'bernoulli', 'system'"))
+  }
+
+  test("SPARK-56503: SYSTEM sampling does not sample with replacement") {
+    val child = LocalRelation()
+    val e = intercept[IllegalArgumentException] {
+      Sample(0.0, 0.5, withReplacement = true, None, child, SampleMethod.System)
+    }
+    assert(e.getMessage.contains("SYSTEM sampling does not support sampling with replacement"))
+    // BERNOULLI keeps supporting it, as the DataFrame API samples with replacement with it.
+    Sample(0.0, 2.0, withReplacement = true, None, child, SampleMethod.Bernoulli)
+    Sample(0.0, 0.5, withReplacement = false, None, child, SampleMethod.System)
   }
 }

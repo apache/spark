@@ -615,6 +615,9 @@ abstract class InMemoryBaseTable(
       scan
     }
 
+    /** The schema the scan reads, after [[pruneColumns]]. */
+    protected def prunedSchema: StructType = schema
+
     /**
      * Creates the batch scan for [[build]].
      */
