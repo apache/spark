@@ -3403,12 +3403,6 @@ def _infer_type(
         return obj.__UDT__
 
     dataType = _type_mappings.get(type(obj))
-    if dataType is None and isinstance(obj, uuid.UUID):
-        # The verifier accepts exact UUIDs only. Do not infer a subclass as an empty struct.
-        raise PySparkTypeError(
-            errorClass="UNSUPPORTED_DATA_TYPE",
-            messageParameters={"data_type": type(obj).__name__},
-        )
     if dataType is GeographyType:
         assert isinstance(obj, Geography)
         return GeographyType(obj.getSrid())
@@ -3804,8 +3798,21 @@ def _contains_uuid(value: Any) -> bool:
 def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callable:
     """Create a converter to drop the names of fields in obj"""
     needs_conversion = _need_converter(dataType)
-    if not check_uuid and not needs_conversion:
-        return lambda x: x
+    if not check_uuid:
+        if not needs_conversion:
+            return lambda x: x
+        if isinstance(dataType, NullType):
+            return lambda x: None
+
+    def unacceptable_value(value: Any) -> PySparkTypeError:
+        return PySparkTypeError(
+            errorClass="FIELD_DATA_TYPE_UNACCEPTABLE",
+            messageParameters={
+                "data_type": str(dataType),
+                "obj": repr(value),
+                "obj_type": str(type(value)),
+            },
+        )
 
     if isinstance(dataType, ArrayType):
         conv = _create_converter(dataType.elementType, check_uuid=check_uuid)
@@ -3813,6 +3820,8 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
         def convert_array(row: Any) -> Any:
             if row is None:
                 return None
+            if check_uuid and not isinstance(row, (list, tuple, array)):
+                raise unacceptable_value(row)
             if needs_conversion:
                 return [conv(v) for v in row]
             # Validation alone should not allocate a second collection.
@@ -3830,6 +3839,8 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
         def convert_map(row: Any) -> Any:
             if row is None:
                 return None
+            if check_uuid and not isinstance(row, dict):
+                raise unacceptable_value(row)
             if check_keys and None in row:
                 raise PySparkValueError(errorClass="FIELD_NOT_NULLABLE", messageParameters={})
             if needs_conversion:
@@ -3841,50 +3852,40 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
 
         return convert_map
 
-    elif check_uuid and not isinstance(dataType, StructType):
-        # RDD sampling and legacy array/map inference can skip values. Check before
-        # string conversion or pickling can turn an unexpected UUID into text or null.
-        convert = _create_converter(dataType)
-        is_uuid = isinstance(dataType, UuidType)
-
-        def convert_value(value: Any) -> Any:
-            if value is None:
-                return None
-            if (type(value) is uuid.UUID) != is_uuid or (
-                isinstance(dataType, StringType) and _contains_uuid(value)
-            ):
-                raise PySparkTypeError(
-                    errorClass="FIELD_DATA_TYPE_UNACCEPTABLE",
-                    messageParameters={
-                        "data_type": str(dataType),
-                        "obj": repr(value),
-                        "obj_type": str(type(value)),
-                    },
-                )
-            return convert(value)
-
-        return convert_value
-
-    elif isinstance(dataType, NullType):
-        return lambda x: None
-
     elif isinstance(dataType, StringType):
 
         def convert_string(value: Any) -> Any:
-            if value is None:
-                return None
-            else:
-                if isinstance(value, bool):
-                    # To match the Classic behavior
-                    return str(value).lower()
-                else:
-                    # Coercion to StringType is allowed, e.g. dict -> str
-                    return str(value)
+            if value is None or type(value) is str:
+                return value
+            if check_uuid and _contains_uuid(value):
+                raise unacceptable_value(value)
+            if isinstance(value, bool):
+                # To match the Classic behavior
+                return str(value).lower()
+            # Coercion to StringType is allowed, e.g. dict -> str
+            return str(value)
 
         return convert_string
 
     elif not isinstance(dataType, StructType):
-        return lambda x: x
+        # With the preview on, check every inferred value before pickling. Sampling
+        # can skip values and positional conversion can put them in a different field.
+        # UUID columns require exact UUIDs, but a UDT may use a UUID subclass.
+        is_uuid = isinstance(dataType, UuidType)
+        is_udt = isinstance(dataType, UserDefinedType)
+        is_null = isinstance(dataType, NullType)
+
+        def convert_value(value: Any) -> Any:
+            if value is None:
+                return None
+            if is_uuid:
+                if type(value) is not uuid.UUID:
+                    raise unacceptable_value(value)
+            elif isinstance(value, uuid.UUID) and (not is_udt or type(value) is uuid.UUID):
+                raise unacceptable_value(value)
+            return None if is_null else value
+
+        return convert_value
 
     # dataType must be StructType
     names = [f.name for f in dataType.fields]
@@ -3909,6 +3910,8 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
             else:
                 return tuple(obj)
 
+        if check_uuid and isinstance(obj, uuid.UUID):
+            raise unacceptable_value(obj)
         if isinstance(obj, dict):
             d = obj
         elif hasattr(obj, "__dict__"):  # object
