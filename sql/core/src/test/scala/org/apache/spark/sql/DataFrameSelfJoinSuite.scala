@@ -589,13 +589,15 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
         val y = x.union(three).distinct()
         assertAmbiguousSelfJoin(x.join(y.union(Seq(4).toDF("k")), x("k") > 1))
       }
-      // This also removes the Union of `u` below the `Deduplicate`.
-      assertAmbiguousSelfJoin(u.join(u.distinct().union(three).distinct(), u("k") > 1))
+      // The last `union` also removes the Union of `u` below the `Deduplicate`.
+      val four = Seq(4).toDF("k")
+      assertAmbiguousSelfJoin(u.join(u.distinct().union(three).distinct().union(four), u("k") > 1))
 
       // `v.union(...)` moves the Dataset id of `v` to the `Deduplicate` of `u.distinct()`, and the
-      // second `distinct()` removes that node too.
+      // last `union` removes that node too.
       val v = u.distinct().union(three)
-      assertAmbiguousSelfJoin(v.join(v.union(Seq(4).toDF("k")).distinct(), v("k") > 1))
+      assertAmbiguousSelfJoin(
+        v.join(v.union(four).distinct().union(Seq(5).toDF("k")), v("k") > 1))
     }
   }
 
