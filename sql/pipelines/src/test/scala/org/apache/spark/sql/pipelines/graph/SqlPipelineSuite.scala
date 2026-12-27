@@ -219,6 +219,31 @@ class SqlPipelineSuite extends PipelineTest with SharedSparkSession {
     )
   }
 
+  test("SPARK-63343: streaming reads within a pipeline preserve string collations") {
+    val names = fullyQualifiedIdentifier("names")
+    val silver = fullyQualifiedIdentifier("silver")
+    val counts = fullyQualifiedIdentifier("counts")
+    withTable(names.quotedString) {
+      spark.sql(
+        s"CREATE TABLE $names (id INT, name STRING COLLATE UTF8_LCASE, raw STRING) USING parquet")
+      spark.sql(
+        s"INSERT INTO $names VALUES (1, 'alice', 'alice'), (2, 'ALICE', 'ALICE'), (3, NULL, NULL)")
+
+      val graph = unresolvedDataflowGraphFromSql(
+        s"""
+           |CREATE STREAMING TABLE bronze AS SELECT * FROM STREAM($names);
+           |CREATE STREAMING TABLE silver AS SELECT * FROM STREAM(bronze);
+           |CREATE MATERIALIZED VIEW counts AS SELECT name, count(*) AS n FROM silver GROUP BY name;
+           |""".stripMargin)
+      startPipelineAndWaitForCompletion(graph)
+
+      assert(spark.table(silver.quotedString).schema == spark.table(names.quotedString).schema)
+      checkAnswer(spark.sql(s"SELECT id FROM $silver WHERE name = 'alice'"), Seq(Row(1), Row(2)))
+      checkAnswer(spark.sql(s"SELECT id FROM $silver WHERE raw = 'alice'"), Row(1))
+      checkAnswer(spark.sql(s"SELECT n FROM $counts"), Seq(Row(2L), Row(1L)))
+    }
+  }
+
   test("SQL aggregation works") {
     val unresolvedDataflowGraph = unresolvedDataflowGraphFromSql(
       sqlText =
