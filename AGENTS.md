@@ -74,6 +74,10 @@ Before the first code edit or running test in a session, ensure a clean working 
   requires it.
 - Spark Connect protocol is defined in proto files under `sql/connect/common/src/main/protobuf/`.
   Read the README there before modifying proto definitions.
+- In Spark Connect, do not check type feature flags in `DataTypeProtoConverter` or the `SCHEMA`
+  and `DDL_PARSE` handlers. The SQL parser gates type syntax and the engine gates data operations.
+  Keep the FILE and VECTOR checks before projecting local relation rows: Connect converts Arrow
+  batches to internal rows without `CatalystTypeConverters`.
 - A change that needs a version (`@since`, config `.version("...")`, a `MimaExcludes` entry): read
   `.agents/versioning.md` first. It is usually not `master`'s version.
 

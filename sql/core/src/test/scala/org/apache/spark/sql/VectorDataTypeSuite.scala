@@ -167,10 +167,12 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
 
   test("Python rows preserve FILE priority and accept other preview types and numeric arrays") {
     val empty = spark.sparkContext.emptyRDD[Array[Any]]
-    val mixed = new StructType().add("v", VectorDataType(FloatType, 3)).add("f", FileType())
+    val mixed = new StructType().add("u", UuidType)
+      .add("v", VectorDataType(FloatType, 3)).add("f", FileType())
     val controls = new StructType().add("a", ArrayType(FloatType)).add("t", TimeType())
-      .add("ts", TimestampNTZNanosType(9)).add("u", UuidType)
+      .add("ts", TimestampNTZNanosType(9))
       .add("g", GeometryType(GeometryType.GEOMETRY_DEFAULT_CRS))
+    val withUuid = controls.add("u", UuidType)
     withSQLConf(
         SQLConf.FILE_TYPE_ENABLED.key -> "false",
         SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
@@ -179,6 +181,15 @@ class VectorDataTypeSuite extends QueryTest with SharedSparkSession with QueryEr
         SQLConf.UUID_TYPE_ENABLED.key -> "false",
         SQLConf.GEOSPATIAL_ENABLED.key -> "false") {
       assert(spark.applySchemaToPythonRDD(empty, controls.json).schema == controls)
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.applySchemaToPythonRDD(empty, withUuid.json)
+        },
+        condition = "UNSUPPORTED_UUID_TYPE",
+        parameters = Map.empty)
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        assert(spark.applySchemaToPythonRDD(empty, withUuid.json).schema == withUuid)
+      }
       checkError(
         exception = intercept[AnalysisException](spark.applySchemaToPythonRDD(empty, mixed.json)),
         condition = "UNSUPPORTED_FILE_TYPE",
