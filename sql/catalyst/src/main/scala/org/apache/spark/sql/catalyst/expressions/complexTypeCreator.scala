@@ -810,10 +810,7 @@ object ObjectPickExpressionBuilder extends ExpressionBuilder {
       val guarded = CaseWhen(Seq(IsNotNull(inputRef) -> projected))
       StructToObject(guarded, selected.map(_._2.metadata))
     }
-    // `RewriteWithExpression` moves the definition of a `With` out of a lambda, or copies it into
-    // each reference. Neither is right for a nondeterministic input, so its `With` stays in place.
-    ObjectPick(input, expressions.tail,
-      if (input.deterministic) replacement else RowValueReadInPlace(replacement))
+    ObjectPick(input, expressions.tail, RowValueReadInPlace.forInput(input, replacement))
   }
 }
 
