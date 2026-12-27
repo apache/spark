@@ -984,6 +984,94 @@ class UDFInHigherOrderFunctionTestsMixin:
                 df.select(agg).collect()
             self.assertIn("LAMBDA_FUNCTION_WITH_PYTHON_UDF", str(ctx.exception))
 
+    def test_uuid_arguments_in_pandas_backed_lambdas(self):
+        from typing import Iterator
+
+        import pandas as pd
+
+        from pyspark.sql.functions import pandas_udf
+
+        @pandas_udf(StringType())
+        def pandas_type(s: pd.Series) -> pd.Series:
+            return s.map(lambda x: type(x).__name__)
+
+        @pandas_udf(StringType())
+        def pandas_iter_type(it: Iterator[pd.Series]) -> Iterator[pd.Series]:
+            for s in it:
+                yield s.map(lambda x: type(x).__name__)
+
+        legacy = "spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled"
+        with (
+            self.sql_conf(
+                {
+                    "spark.sql.uuidType.enabled": True,
+                    "spark.sql.execution.pythonUDF.inHigherOrderFunction.enabled": True,
+                }
+            ),
+            self.temp_func("pandas_type", "pandas_iter_type", "arrow_type"),
+        ):
+            self.spark.udf.register("pandas_type", pandas_type)
+            self.spark.udf.register("pandas_iter_type", pandas_iter_type)
+            self.spark.udf.register(
+                "arrow_type", udf(lambda x: type(x).__name__, StringType(), useArrow=True)
+            )
+            # Some PyArrow versions convert arrow.uuid to bytes on the way to pandas.
+            ids = "array(UUID '00112233-4455-6677-8899-aabbccddeeff')"
+            for name, arg in [
+                ("pandas_type", "x"),
+                ("pandas_iter_type", "x"),
+                ("arrow_type", "x"),
+                ("pandas_type", "array(x)"),
+                ("pandas_type", "map('id', x)"),
+                ("pandas_type", "named_struct('id', x)"),
+            ]:
+                with (
+                    self.subTest(name=name, arg=arg),
+                    self.sql_conf({legacy: name == "arrow_type"}),
+                ):
+                    with self.assertRaises(AnalysisException) as err:
+                        self.spark.sql(f"SELECT transform({ids}, x -> {name}({arg}))").collect()
+                    self.assertEqual(
+                        err.exception.getCondition(),
+                        "UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF",
+                    )
+                    self.assertIn(name, err.exception.getMessageParameters()["funcName"])
+
+            result = self.spark.sql("SELECT transform(array('text'), x -> pandas_type(x))")
+            self.assertEqual(result.first()[0], ["str"])
+
+    def test_uuid_arguments_in_lambdas_without_pandas_conversion(self):
+        import uuid
+
+        import pyarrow as pa
+
+        from pyspark.sql.functions import arrow_udf
+
+        def as_string(value):
+            return str(value) if isinstance(value, uuid.UUID) else type(value).__name__
+
+        @arrow_udf(StringType())
+        def arrow_as_string(a: pa.Array) -> pa.Array:
+            return pa.array([as_string(item.as_py()) for item in a])
+
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDF.inHigherOrderFunction.enabled": True,
+                "spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled": False,
+            }
+        ):
+            value = "00112233-4455-6677-8899-aabbccddeeff"
+            df = self.spark.sql(f"SELECT array(UUID '{value}') AS ids")
+            for f in [
+                udf(as_string, StringType(), useArrow=False),
+                udf(as_string, StringType(), useArrow=True),
+                arrow_as_string,
+            ]:
+                with self.subTest(eval_type=f.evalType):
+                    result = df.select(sf.transform("ids", lambda x: f(x)))
+                    self.assertEqual(result.first()[0], [value])
+
     def test_scalar_pandas_udf_in_lambda(self):
         # A vectorized scalar pandas UDF is lifted and applied over the flattened elements, so it
         # still receives a pandas Series (its native contract) once per batch, not per element.

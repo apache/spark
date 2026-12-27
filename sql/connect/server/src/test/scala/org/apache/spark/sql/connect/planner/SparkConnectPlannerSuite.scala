@@ -45,7 +45,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.SparkConnectTestUtils
-import org.apache.spark.sql.connect.common.InvalidPlanInput
+import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, UdfPacket}
 import org.apache.spark.sql.connect.common.LiteralValueProtoConverter.toLiteralProto
 import org.apache.spark.sql.connect.service.SessionHolder
 import org.apache.spark.sql.execution.arrow.ArrowConverters
@@ -954,6 +954,75 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
           .build()
         val plan = planner.transformRelation(ordinary, cachePlan = true)
         assert(planner.transformRelation(ordinary, cachePlan = true) eq plan)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: the cache checks declared result types of unresolved Scala UDFs") {
+    import AgnosticEncoders.{ArrayEncoder, PrimitiveIntEncoder, UuidEncoder}
+
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val input =
+        createLocalRelationProto(new StructType().add("i", IntegerType), Seq(InternalRow(1)))
+      def project(id: Long, packet: UdfPacket): proto.Relation = {
+        val call = proto.CommonInlineUserDefinedFunction
+          .newBuilder()
+          .setScalarScalaUdf(
+            proto.ScalarScalaUDF
+              .newBuilder()
+              .setPayload(packet.toByteString)
+              .setOutputType(
+                DataTypeProtoConverter.toConnectProtoType(packet.outputEncoder.dataType)))
+          .addArguments(
+            proto.Expression
+              .newBuilder()
+              .setUnresolvedAttribute(
+                proto.Expression.UnresolvedAttribute.newBuilder().setUnparsedIdentifier("i")))
+        val isNull = proto.Expression.UnresolvedFunction
+          .newBuilder()
+          .setFunctionName("isnull")
+          .addArguments(proto.Expression.newBuilder().setCommonInlineUserDefinedFunction(call))
+        proto.Relation
+          .newBuilder()
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(id))
+          .setProject(
+            proto.Project
+              .newBuilder()
+              .setInput(input)
+              .addExpressions(proto.Expression.newBuilder().setUnresolvedFunction(isNull)))
+          .build()
+      }
+
+      val args = Seq(PrimitiveIntEncoder)
+      val ordinary = project(1L, UdfPacket((i: Int) => i + 1, args, PrimitiveIntEncoder))
+      val scalar =
+        project(2L, UdfPacket((i: Int) => new java.util.UUID(0L, i), args, UuidEncoder))
+      val nested = project(
+        3L,
+        UdfPacket(
+          (i: Int) => Array(new java.util.UUID(0L, i)),
+          args,
+          ArrayEncoder(UuidEncoder, containsNull = true)))
+
+      withSQLConf(flag -> "false") {
+        val plan = planner.transformRelation(ordinary, cachePlan = true)
+        assert(planner.transformRelation(ordinary, cachePlan = true) eq plan)
+        Seq(scalar, nested).foreach { rel =>
+          holder.usePlanCache(rel, cachePlan = true) { r =>
+            withSQLConf(flag -> "true") { planner.transformRelation(r) }
+          }
+          val err = intercept[AnalysisException](planner.transformRelation(rel, cachePlan = true))
+          assert(err.getCondition === "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+      withSQLConf(flag -> "true") {
+        val plan = planner.transformRelation(scalar, cachePlan = true)
+        assert(planner.transformRelation(scalar, cachePlan = true) eq plan)
       }
     } finally {
       holder.close()

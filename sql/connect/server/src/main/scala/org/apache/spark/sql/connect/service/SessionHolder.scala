@@ -34,7 +34,7 @@ import org.apache.spark.api.python.PythonFunction.PythonAccumulator
 import org.apache.spark.connect.proto
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.catalyst.expressions.{Expression, StructFieldsOperation, SubqueryExpression, WindowFrame, WindowSpecDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Expression, ScalaUDF, StructFieldsOperation, SubqueryExpression, WindowFrame, WindowSpecDefinition}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith, WithWindowDefinition}
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.classic.SparkSession
@@ -632,8 +632,9 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     lazy val isDataSourceRead = rel.hasRead && rel.getRead.hasDataSource
 
     // Skip insertion if the preview changed during resolution. If it changed and changed
-    // back, even an unresolved plan or a parsed WITH or WINDOW clause can hold a UUID
-    // literal. Check resolved expressions on every node and outputs on resolved nodes only.
+    // back, even an unresolved plan can hold UUIDs. Scala UDFs declare their result type
+    // before their arguments resolve. Check other expressions and plan outputs only once
+    // they are resolved, including expressions in parsed WITH and WINDOW clauses.
     // If resolution or type inspection throws, require the preview for reuse as for a UUID.
     // Other plans retain the preview setting recorded at lookup.
     def uuidEnabled: Boolean = Option(session).exists(_.sessionState.conf.isUuidTypeEnabled)
@@ -681,15 +682,18 @@ object SessionHolder {
 
   private def containsUuid(plan: LogicalPlan): Boolean = {
     def hasUuidValue(expr: Expression): Boolean = expr match {
+      // A Scala UDF's output encoder has already checked the preview at this point.
+      // Its declared result type is available even if a column argument is unresolved.
+      case udf: ScalaUDF => TypeUtils.containsUuid(udf.dataType)
       // These nodes describe how to compute a value. Even when resolved, asking for their
       // own data type throws. Expression.exists still visits the inputs beneath them.
       case _: WindowSpecDefinition | _: WindowFrame | _: StructFieldsOperation => false
       case e => e.resolved && TypeUtils.containsUuid(e.dataType)
     }
 
-    // A parsed node can hold resolved expressions before its output is available. Inspect
-    // only resolved values. If a resolution or type check throws (e.g. a MERGE action), the
-    // caller conservatively treats the plan as holding a UUID instead of failing the request.
+    // Inspect resolved expressions and declared Scala UDF results on every node.
+    // If a resolution or type check throws (e.g. a MERGE action), the caller conservatively
+    // treats the plan as holding a UUID instead of failing the request.
     def hasUuid(node: LogicalPlan): Boolean =
       node.expressions.exists(_.exists(hasUuidValue)) ||
         (node.resolved && node.output.exists(hasUuidValue)) || (node match {
