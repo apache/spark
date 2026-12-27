@@ -20,6 +20,7 @@ import datetime
 import decimal
 import json
 import struct
+import uuid
 from array import array
 from typing import Any, Callable, Dict, List, NamedTuple, Tuple
 from zoneinfo import ZoneInfo
@@ -108,6 +109,8 @@ class VariantUtils:
     # Long string value. The content is (4-byte little-endian unsigned integer representing the
     # string size) + (size bytes of string content).
     LONG_STR = 16
+    # UUID values contain 16 bytes in big-endian order.
+    UUID = 20
 
     VERSION = 1
     # The lower 4 bits of the first metadata byte contain the version.
@@ -371,6 +374,8 @@ class VariantUtils:
             return decimal.Decimal
         elif type_info == VariantUtils.BINARY:
             return bytes
+        elif type_info == VariantUtils.UUID:
+            return uuid.UUID
         elif type_info == VariantUtils.DATE:
             return datetime.date
         elif type_info == VariantUtils.TIMESTAMP or type_info == VariantUtils.TIMESTAMP_NTZ:
@@ -413,7 +418,7 @@ class VariantUtils:
             if isinstance(value, bytes):
                 # decoding simply converts byte array to string
                 return '"' + base64.b64encode(value).decode("utf-8") + '"'
-            if isinstance(value, (datetime.date, datetime.datetime)):
+            if isinstance(value, (datetime.date, datetime.datetime, uuid.UUID)):
                 return '"' + str(value) + '"'
             return str(value)
 
@@ -460,6 +465,9 @@ class VariantUtils:
             return cls._get_decimal(value, pos)
         elif variant_type is bytes:
             return cls._get_binary(value, pos)
+        elif variant_type is uuid.UUID:
+            cls._check_index(pos + 16, len(value))
+            return uuid.UUID(bytes=bytes(value[pos + 1 : pos + 17]))
         elif variant_type is datetime.date:
             return cls._get_date(value, pos)
         elif variant_type is datetime.datetime:

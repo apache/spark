@@ -69,6 +69,8 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
       val df = sql(s"SELECT to_variant_object(named_struct('a', array(UUID '$id', NULL))) AS v")
+      checkAnswer(df.select(variant_get($"v", "$.a[0]", "UUID"),
+        try_variant_get($"v", "$.a[1]", "UUID")), Row(id, null))
       checkAnswer(df.selectExpr(
         "variant_get(v, '$.a[0]', 'UUID')",
         "schema_of_variant(variant_get(v, '$.a[0]'))",
@@ -113,6 +115,76 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
             val df = spark.read.parquet(path.getCanonicalPath)
             checkAnswer(df.selectExpr("try_variant_get(v, '$.u', 'UUID')"),
               Seq(Row(id), Row(id), Row(null)))
+            val error = intercept[Exception] {
+              df.selectExpr("variant_get(v, '$.u', 'UUID')").collect()
+            }
+            // A cast pushed into the scan can be wrapped in a file read failure.
+            assert(Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).exists {
+              case e: SparkRuntimeException => e.getCondition == "INVALID_VARIANT_CAST"
+              case _ => false
+            }, error)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: direct UUID casts from a Parquet VARIANT column") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { path =>
+        val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+        sql(s"""SELECT CAST(UUID '$id' AS VARIANT) AS v
+               |UNION ALL SELECT CAST('$id' AS VARIANT)""".stripMargin)
+          .write.parquet(path.getCanonicalPath)
+        for (pushDown <- Seq("true", "false")) {
+          withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN.key -> pushDown) {
+            val df = spark.read.parquet(path.getCanonicalPath)
+            checkAnswer(df.selectExpr("CAST(v AS UUID)"), Seq(Row(id), Row(id)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: PIVOT rejects implicit VARIANT to UUID conversions in both analyzers") {
+    for (singlePass <- Seq("true", "false")) {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "true",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        val err = intercept[AnalysisException] {
+          sql("""SELECT * FROM VALUES (CAST(NULL AS ARRAY<UUID>))
+                |PIVOT (COUNT(1) FOR col1 IN (parse_json('["bad"]')))""".stripMargin)
+        }
+        assert(err.getCondition == "PIVOT_VALUE_DATA_TYPE_MISMATCH")
+      }
+    }
+  }
+
+  test("SPARK-62609: existing rows retain UUIDs in a VARIANT column default") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "parquet") {
+      withTable("uuid_defaults") {
+        val id = "00112233-4455-6677-8899-aabbccddeeff"
+        sql("CREATE TABLE uuid_defaults (i INT) USING parquet")
+        sql("INSERT INTO uuid_defaults VALUES (1)")
+        sql(s"""ALTER TABLE uuid_defaults ADD COLUMNS (
+               |  v VARIANT DEFAULT CAST(UUID '$id' AS VARIANT),
+               |  obj VARIANT DEFAULT to_variant_object(named_struct(
+               |    'ids', array(UUID '$id', NULL), 'label', 'abc'))
+               |)""".stripMargin)
+        sql("INSERT INTO uuid_defaults (i) VALUES (2)")
+        for (vectorized <- Seq("true", "false"); enabled <- Seq("true", "false")) {
+          withSQLConf(
+              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+              SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
+            val df = sql("SELECT schema_of_variant(v), CAST(v AS STRING), " +
+              "schema_of_variant(variant_get(obj, '$.ids[0]')), " +
+              "variant_get(obj, '$.label', 'STRING') FROM uuid_defaults")
+            checkAnswer(df, Seq.fill(2)(Row("UUID", id, "UUID", "abc")))
+            assert(spark.sessionState.conf.isUuidTypeEnabled == enabled.toBoolean)
           }
         }
       }

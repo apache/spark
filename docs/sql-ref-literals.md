@@ -195,8 +195,9 @@ or numeric types.
 
 Casting a UUID to `VARIANT` preserves the UUID tag and all 128 bits.
 Casting a `VARIANT` to `UUID` accepts a native UUID or a string in the UUID formats above.
-Use `variant_get(v, '$.id', 'UUID')` to extract a UUID from an object, or
-`try_variant_get` to return `NULL` on a conversion error.
+Use `variant_get(v, '$.id', 'UUID')` to extract a UUID from an object.
+Invalid values raise `INVALID_VARIANT_CAST` in both ANSI and non-ANSI mode.
+`TRY_CAST` and `try_variant_get` return `NULL` on a conversion error.
 
 In `JSON_TABLE`, declaring a value column as `UUID` converts the extracted text
 using the same rules as `CAST(... AS UUID)`, including ANSI error handling.
