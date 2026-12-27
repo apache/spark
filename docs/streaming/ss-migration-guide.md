@@ -163,11 +163,13 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     that stream-stream joins run when the first micro-batch is planned would reject it, such as a
     stateful operator or a join after the semi join that drops late rows by a union column that only
     some inputs watermark, the query is planned as one join over the union instead, and Spark logs a
-    warning with the cause. A query with a real-time trigger keeps one join too. A query that sets
-    the internal `spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren` to
-    `true`, which removes a union input without data in a micro-batch and so would change the joins
-    between micro-batches, also keeps one join. An input of the union with a streaming aggregation
-    that groups by a column, including a SQL `SELECT DISTINCT`, is split. Only when
+    warning with the cause. A query with a real-time trigger keeps one join too. A query that
+    started in micro-batch mode with the split keeps it, so restart it in real-time mode only from a
+    new checkpoint. A query that sets the internal
+    `spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren` to `true`, which
+    removes a union input without data in a micro-batch and so would change the joins between
+    micro-batches, also keeps one join. An input of the union with a streaming aggregation that
+    groups by a column, including a SQL `SELECT DISTINCT`, is split. Only when
     `spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate` is `true` does the query keep
     one join for such an aggregation, as a split join can then move below it in a micro-batch in
     which the right input has no data, which fails the query. A union input with a deduplication,
