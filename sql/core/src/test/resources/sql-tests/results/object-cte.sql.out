@@ -86,11 +86,12 @@ struct<o:object<a:int,b:string>>
 
 
 -- !query
-WITH t AS (SELECT object('r', rand()) AS o) SELECT x.o = y.o AS same FROM t x CROSS JOIN t y
+WITH t AS MATERIALIZED (SELECT id, o FROM src)
+SELECT x.o.a, y.o.b FROM t x JOIN t y ON x.id = y.id WHERE x.o.a > 0 AND y.o.b < '2'
 -- !query schema
-struct<same:boolean>
+struct<a:int,b:string>
 -- !query output
-true
+1	1
 
 
 -- !query

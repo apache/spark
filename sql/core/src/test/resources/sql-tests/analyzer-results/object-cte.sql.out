@@ -173,9 +173,28 @@ WithCTE
 
 
 -- !query
-WITH t AS (SELECT object('r', rand()) AS o) SELECT x.o = y.o AS same FROM t x CROSS JOIN t y
+WITH t AS MATERIALIZED (SELECT id, o FROM src)
+SELECT x.o.a, y.o.b FROM t x JOIN t y ON x.id = y.id WHERE x.o.a > 0 AND y.o.b < '2'
 -- !query analysis
-[Analyzer test output redacted due to nondeterminism]
+WithCTE
+:- CTERelationDef xxxx, false, MATERIALIZED
+:  +- SubqueryAlias t
+:     +- Project [id#x, o#x]
+:        +- SubqueryAlias src
+:           +- View (`src`, [id#x, o#x])
+:              +- Project [cast(id#x as int) AS id#x, cast(o#x as object<a:int,b:string>) AS o#x]
+:                 +- Project [id#x, object(a, id#x, b, cast(id#x as string)) AS o#x]
+:                    +- SubqueryAlias t
+:                       +- LocalRelation [id#x]
++- Project [o#x.a AS a#x, o#x.b AS b#x]
+   +- Filter ((o#x.a > 0) AND (o#x.b < 2))
+      +- Join Inner, (id#x = id#x)
+         :- SubqueryAlias x
+         :  +- SubqueryAlias t
+         :     +- CTERelationRef xxxx, true, [id#x, o#x], false, false
+         +- SubqueryAlias y
+            +- SubqueryAlias t
+               +- CTERelationRef xxxx, true, [id#x, o#x], false, false
 
 
 -- !query

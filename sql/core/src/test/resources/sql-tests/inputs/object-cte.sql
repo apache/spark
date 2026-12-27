@@ -14,7 +14,9 @@ SELECT (WITH t AS (SELECT o FROM src WHERE id = 2) SELECT o FROM t) AS o;
 WITH t AS (SELECT id, o FROM src) SELECT x.o.a, y.o.b FROM t x JOIN t y ON x.id = y.id;
 WITH t AS (SELECT id, o FROM src) SELECT x.id FROM t x JOIN t y ON x.o = y.o;
 WITH t AS (SELECT id, o FROM src) SELECT o FROM t UNION ALL SELECT o FROM t WHERE id = 1;
-WITH t AS (SELECT object('r', rand()) AS o) SELECT x.o = y.o AS same FROM t x CROSS JOIN t y;
+-- Each reference filters on another attribute of the materialized CTE.
+WITH t AS MATERIALIZED (SELECT id, o FROM src)
+SELECT x.o.a, y.o.b FROM t x JOIN t y ON x.id = y.id WHERE x.o.a > 0 AND y.o.b < '2';
 -- OBJECT values nested in other types.
 WITH t AS (
   SELECT array(o) AS l, map('k', o) AS m, named_struct('o', o) AS s FROM src WHERE id = 1)
