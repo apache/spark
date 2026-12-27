@@ -1590,11 +1590,11 @@ struct<to_json(to_variant_object(object())):string>
 
 
 -- !query
-SELECT to_variant_object(CAST(NULL AS OBJECT<a INT>))
+SELECT to_variant_object(CAST(NULL AS OBJECT<a INT>)) IS NULL
 -- !query schema
-struct<to_variant_object(CAST(NULL AS OBJECT<a: INT>)):variant>
+struct<(to_variant_object(CAST(NULL AS OBJECT<a: INT>)) IS NULL):boolean>
 -- !query output
-NULL
+true
 
 
 -- !query

@@ -226,7 +226,7 @@ SELECT to_json(to_variant_object(object(
   'struct', named_struct('o', object('x', 5)),
   'null', CAST(NULL AS STRING))));
 SELECT to_json(to_variant_object(object()));
-SELECT to_variant_object(CAST(NULL AS OBJECT<a INT>));
+SELECT to_variant_object(CAST(NULL AS OBJECT<a INT>)) IS NULL;
 SELECT to_json(variant_from_arrays(array('o'), array(object('a', 1))));
 SELECT to_json(variant_from_entries(array(named_struct('k', 'o', 'v', object('a', 1)))));
 

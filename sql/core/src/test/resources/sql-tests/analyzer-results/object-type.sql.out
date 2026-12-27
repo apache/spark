@@ -1427,9 +1427,9 @@ Project [to_json(to_variant_object(object()), Some(America/Los_Angeles)) AS to_j
 
 
 -- !query
-SELECT to_variant_object(CAST(NULL AS OBJECT<a INT>))
+SELECT to_variant_object(CAST(NULL AS OBJECT<a INT>)) IS NULL
 -- !query analysis
-Project [to_variant_object(cast(null as object<a:int>)) AS to_variant_object(CAST(NULL AS OBJECT<a: INT>))#x]
+Project [isnull(to_variant_object(cast(null as object<a:int>))) AS (to_variant_object(CAST(NULL AS OBJECT<a: INT>)) IS NULL)#x]
 +- OneRowRelation
 
 
