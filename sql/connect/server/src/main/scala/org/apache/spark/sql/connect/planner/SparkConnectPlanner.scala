@@ -546,7 +546,8 @@ class SparkConnectPlanner private (
       case proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM => SampleMethod.System
       case _ =>
         throw InvalidInputErrors.unrecognizedEnum(
-          proto.Sample.SampleMethod.getDescriptor, rel.getSampleMethodValue)
+          proto.Sample.SampleMethod.getDescriptor,
+          rel.getSampleMethodValue)
     }
   }
 

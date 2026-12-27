@@ -188,15 +188,20 @@ class SparkConnectProtoSuite extends PlanTest with SparkConnectPlanTest {
       connectTestRelation.sample(0, 0.2, false, 1, SAMPLE_METHOD_SYSTEM),
       sparkTestRelation.sample(0.2, 1L, "system"))
     val sample = transform(connectTestRelation.sample(0, 0.2, false, 1, SAMPLE_METHOD_SYSTEM))
-    assert(sample === logical.Sample(
-      0.0, 0.2, withReplacement = false, Some(1L), sample.children.head,
-      logical.SampleMethod.System))
+    assert(
+      sample === logical.Sample(
+        0.0,
+        0.2,
+        withReplacement = false,
+        Some(1L),
+        sample.children.head,
+        logical.SampleMethod.System))
   }
 
   test("SPARK-56503: Test SYSTEM sample with replacement") {
     // The clients do not send it, as SYSTEM sampling selects each block at most once.
-    val relation = connectTestRelation.sample(
-      0, 0.5, true, 1, proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM)
+    val relation =
+      connectTestRelation.sample(0, 0.5, true, 1, proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM)
     val e = intercept[IllegalArgumentException](transform(relation))
     assert(e.getMessage.contains("SYSTEM sampling does not support sampling with replacement"))
   }
@@ -204,8 +209,8 @@ class SparkConnectProtoSuite extends PlanTest with SparkConnectPlanTest {
   test("SPARK-56503: Test SYSTEM sample with a deterministic order") {
     // The clients do not send it: only randomSplit asks for a deterministic order, and it
     // samples rows. The input is not cached for it, as the plan fails.
-    val relation = connectTestRelation.sample(
-      0, 0.5, false, 1, proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM)
+    val relation =
+      connectTestRelation.sample(0, 0.5, false, 1, proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM)
     val withOrder = relation.toBuilder
     withOrder.getSampleBuilder.setDeterministicOrder(true)
     checkError(
@@ -227,10 +232,11 @@ class SparkConnectProtoSuite extends PlanTest with SparkConnectPlanTest {
     // E.g. a sample method of a newer client.
     val e = intercept[InvalidPlanInput](transform(relation))
     assert(e.getCondition === "CONNECT_INVALID_PLAN.INVALID_ENUM")
-    assert(e.getMessageParameters.asScala === Map(
-      "fullName" -> "spark.connect.Sample.SampleMethod",
-      "name" -> "UNRECOGNIZED",
-      "number" -> "99"))
+    assert(
+      e.getMessageParameters.asScala === Map(
+        "fullName" -> "spark.connect.Sample.SampleMethod",
+        "name" -> "UNRECOGNIZED",
+        "number" -> "99"))
   }
 
   test("Test sort") {

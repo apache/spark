@@ -203,8 +203,9 @@ class ClientDatasetSuite extends ConnectFunSuite {
     Seq("bernoulli", "BERNOULLI", "Bernoulli").foreach { method =>
       val bernoulli = df.sample(0.3, method)
       // The sample method is left unset, so the plan also runs on servers that predate it.
-      assert(!bernoulli.plan.getRoot.getSample.hasField(
-        proto.Sample.getDescriptor.findFieldByName("sample_method")))
+      assert(
+        !bernoulli.plan.getRoot.getSample
+          .hasField(proto.Sample.getDescriptor.findFieldByName("sample_method")))
       assert(bernoulli.plan.getRoot.getSample.getSampleMethodValue == 0)
       assert(withoutSeed(bernoulli) == withoutSeed(default))
       assert(bernoulli.plan.getRoot.getSample.hasSeed)
@@ -215,8 +216,9 @@ class ClientDatasetSuite extends ConnectFunSuite {
       df.sample(0.3, 1L),
       df.sample(withReplacement = true, 0.3),
       df.sample(withReplacement = true, 0.3, 1L)).foreach { ds =>
-      assert(ds.plan.getRoot.getSample.getSampleMethod ==
-        proto.Sample.SampleMethod.SAMPLE_METHOD_UNSPECIFIED)
+      assert(
+        ds.plan.getRoot.getSample.getSampleMethod ==
+          proto.Sample.SampleMethod.SAMPLE_METHOD_UNSPECIFIED)
     }
   }
 
@@ -226,9 +228,10 @@ class ClientDatasetSuite extends ConnectFunSuite {
       val e = intercept[AnalysisException](df.sample(0.3, method))
       assert(e.getCondition == "UNSUPPORTED_SAMPLE_METHOD")
       assert(e.getSqlState == "0A000")
-      assert(e.getMessageParameters.asScala == Map(
-        "method" -> String.valueOf(method),
-        "supported" -> "'bernoulli', 'system'"))
+      assert(
+        e.getMessageParameters.asScala == Map(
+          "method" -> String.valueOf(method),
+          "supported" -> "'bernoulli', 'system'"))
     }
   }
 

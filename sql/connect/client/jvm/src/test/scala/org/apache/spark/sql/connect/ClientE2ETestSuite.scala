@@ -822,10 +822,19 @@ class ClientE2ETestSuite
 
         assert(spark.table(table).sample(1.0, "SYSTEM").count() === 12)
         assert(spark.table(table).sample(0.0, "system").isEmpty)
-        assert(spark.table(table).select("id").sample(1.0, "system")
-          .join(spark.table(table).sample(1.0, "System"), "id").count() === 12)
-        assert(spark.table(table).sample(0.5, "bernoulli").explainString("simple")
-          .contains("BERNOULLI SAMPLE (50.0) false SEED("))
+        assert(
+          spark
+            .table(table)
+            .select("id")
+            .sample(1.0, "system")
+            .join(spark.table(table).sample(1.0, "System"), "id")
+            .count() === 12)
+        assert(
+          spark
+            .table(table)
+            .sample(0.5, "bernoulli")
+            .explainString("simple")
+            .contains("BERNOULLI SAMPLE (50.0) false SEED("))
 
         // The server rejects SYSTEM samples that do not apply directly to a table that
         // supports block sampling, like SQL TABLESAMPLE SYSTEM.
