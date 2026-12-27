@@ -29,12 +29,12 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{AbstractMapType, StringTypeWithCollation}
 import org.apache.spark.sql.types.{DataType, FileType, MapType, SqlObjectType, StringType,
-  StructType, UuidType, VariantType}
+  StructType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 
 object ExprUtils extends EvalHelper with QueryErrorsBase {
@@ -65,8 +65,7 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
               false
             case _ => false
           }
-          if (!SQLConf.get.isUuidTypeEnabled &&
-            dataType.existsRecursively(_.isInstanceOf[UuidType])) {
+          if (!SQLConf.get.isUuidTypeEnabled && TypeUtils.containsUuid(dataType)) {
             throw QueryCompilationErrors.unsupportedUuidTypeError()
           }
           CharVarcharUtils.failIfHasCharVarchar(dataType)

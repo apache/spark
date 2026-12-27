@@ -341,7 +341,7 @@ class JacksonGenerator(
   // type but not the key. The expressions reject such keys at analysis; this covers
   // `Dataset.toJSON`, which has no check.
   private def makeMapKeyNamer(keyType: DataType): MapKeyNamer = keyType match {
-    case _ if keyType.existsRecursively(_.isInstanceOf[UuidType]) =>
+    case _ if TypeUtils.containsUuid(keyType) =>
       (_: ArrayData, _: Int) => throw QueryExecutionErrors.unsupportedJsonMapKeyTypeError(keyType)
     case _: StringType =>
       (keyArray: ArrayData, ordinal: Int) => keyArray.getUTF8String(ordinal).toString
