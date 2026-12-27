@@ -412,6 +412,16 @@ class FrameMissingDataMixin:
             pdf.replace({("Y", "C"): ["a", None]}, "e"),
         )
 
+    def test_replace_fractional_keys(self):
+        # SPARK-63335: only the floating-point column can match 1.7.
+        pdf = pd.DataFrame({"id": [2**53 + 1, 1], "value": [1.7, 2.0]})
+        psdf = ps.from_pandas(pdf)
+        for ansi in [True, False]:
+            with self.sql_conf({"spark.sql.ansi.enabled": ansi}):
+                for args in [(1.7, 1.5), ([1.7], 1.5), ({1.7: 1.5},)]:
+                    with self.subTest(ansi=ansi, args=args):
+                        self.assert_eq(psdf.replace(*args), pdf.replace(*args))
+
     def test_ffill(self):
         idx = np.random.rand(6)
         pdf = pd.DataFrame(
