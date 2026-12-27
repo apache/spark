@@ -19,7 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, EqualTo, NamedExpression, PythonUDF, SortOrder}
-import org.apache.spark.sql.catalyst.plans.logical.{Expand, Generate, Join, ScriptInputOutputSchema, ScriptTransformation, Window => WindowPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{Expand, Generate, Join, ScriptInputOutputSchema, ScriptTransformation, Union, Window => WindowPlan}
 import org.apache.spark.sql.classic.{Dataset => DatasetImpl}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.expressions.Window
@@ -635,6 +635,16 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
       val six = Seq(6L).toDF("x")
       checkAnswer(lazyDf.union(five).union(six), Seq(Row(1L), Row(5L), Row(6L)))
       checkAnswer(five.union(lazyDf).union(six), Seq(Row(1L), Row(5L), Row(6L)))
+
+      // A lazy plan has no Dataset id, so the unions above have no id to keep. `u` has one.
+      val u = five.union(six)
+      Seq(u.union(lazyDf), u.unionByName(lazyDf)).foreach { flattened =>
+        val unions = flattened.queryExecution.analyzed.collect { case union: Union => union }
+        assert(unions.map(_.children.length) == Seq(3))
+        val ids = unions.head.children.head.getTagValue(DatasetImpl.DATASET_ID_TAG)
+        assert(ids.exists(_.contains(u.asInstanceOf[DatasetImpl[_]].id)))
+        checkAnswer(flattened, Seq(Row(1L), Row(5L), Row(6L)))
+      }
     }
   }
 
