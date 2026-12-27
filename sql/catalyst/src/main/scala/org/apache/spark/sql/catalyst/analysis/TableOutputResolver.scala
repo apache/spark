@@ -973,10 +973,9 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       MapFromArrays(newKeys, newValues)
 
     case st: StructType =>
-      // Inside an OBJECT, the cast checks the nullability of the fields, so keep it here.
-      val nonNull = if (inObject) KnownNotNull(expr) else expr
+      val value = if (inObject) nonNullValue(expr) else expr
       val newFieldExprs = st.indices.map { i =>
-        unwrapUDT(GetStructField(nonNull, i), fieldType(expected, i), inObject)
+        unwrapUDT(GetStructField(value, i), fieldType(expected, i), inObject)
       }
       val struct = CreateNamedStruct(st.zip(newFieldExprs).flatMap {
         case (field, newExpr) => Seq(Literal(field.name), newExpr)
@@ -988,9 +987,9 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       }
 
     case o: SqlObjectType if hasUDTToUnwrap(o, expected) =>
+      val value = nonNullValue(expr)
       val newFields = o.fields.toSeq.zipWithIndex.map { case (field, i) =>
-        field -> unwrapUDT(
-          GetStructField(KnownNotNull(expr), i), fieldType(expected, i), inObject = true)
+        field -> unwrapUDT(GetStructField(value, i), fieldType(expected, i), inObject = true)
       }
       val struct = CreateNamedStruct(newFields.flatMap {
         case (field, newExpr) => Seq(Literal(field.name), newExpr)
@@ -1001,13 +1000,22 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         struct
       }
       CreateObjectValue(nullChecked, SqlObjectType(newFields.map { case (field, newExpr) =>
-        field.copy(dataType = newExpr.dataType)
+        field.copy(dataType = newExpr.dataType, nullable = newExpr.nullable)
       }.toArray))
 
     case _: UserDefinedType[_] => UnwrapUDT(expr)
 
     case _ => expr
   }
+
+  /**
+   * The OBJECT, or STRUCT inside an OBJECT, `expr` for reading its fields after a null check. The
+   * cast of the OBJECT checks the nullability of the fields, so a deterministic value is read as
+   * NOT NULL to keep it. A nondeterministic value is evaluated again by each read and can be NULL
+   * there, so its fields are nullable.
+   */
+  private def nonNullValue(expr: Expression): Expression =
+    if (expr.deterministic) KnownNotNull(expr) else expr
 
   /** Whether `dataType`, inside an OBJECT, has a UDT where `expected` does not. */
   private def hasUDTToUnwrap(dataType: DataType, expected: DataType): Boolean =

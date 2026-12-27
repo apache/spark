@@ -8453,8 +8453,10 @@ class AstBuilder extends DataTypeAstBuilder
     } else {
       val default = visitVariableDefaultExpression(ctx.variableDefaultExpression())
       dataTypeOpt.map { dt =>
-        default.copy(child =
-          Cast.tagAssignment(Cast(default.child, dt), Cast.BY_VARIABLE_ASSIGNMENT, conf))
+        val cast = Cast(default.child, dt)
+        // The analyzer adds the case sensitivity, see `Cast.recordCaseSensitivity`.
+        cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+        default.copy(child = cast)
       }.getOrElse(default)
     }
     CreateVariable(
