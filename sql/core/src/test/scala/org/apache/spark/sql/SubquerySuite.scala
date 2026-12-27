@@ -719,6 +719,75 @@ class SubquerySuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62277: scalar LIMIT with a non-injective outer expression") {
+    withSQLConf(
+        SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+        SQLConf.DECORRELATE_LIMIT_ENABLED.key -> "true") {
+      checkAnswer(
+        sql(
+          """
+            |SELECT k, (SELECT v FROM VALUES ('a', 1), ('a', 2), ('b', 3), ('b', 4) s(k, v)
+            |           WHERE s.k = lower(o.k) ORDER BY v DESC LIMIT 1)
+            |FROM VALUES ('a'), ('A'), ('b'), (NULL) o(k)
+          """.stripMargin),
+        Seq(Row("a", 2), Row("A", 2), Row("b", 4), Row(null, null)))
+    }
+  }
+
+  test("SPARK-62277: LATERAL with OFFSET and an implicit cast of the outer key") {
+    withSQLConf(
+        SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+        SQLConf.DECORRELATE_LIMIT_ENABLED.key -> "true",
+        SQLConf.DECORRELATE_OFFSET_ENABLED.key -> "true") {
+      Seq("LIMIT 1 OFFSET 1", "OFFSET 1").foreach { clause =>
+        checkAnswer(
+          sql(
+            s"""
+               |SELECT o.k, t.v FROM VALUES (1), (1), (2), (NULL) o(k), LATERAL (
+               |  SELECT v FROM VALUES (1L, 1), (1L, 2), (2L, 3), (2L, 4) s(k, v)
+               |  WHERE s.k = o.k ORDER BY v DESC $clause
+               |) t
+             """.stripMargin),
+          Seq(Row(1, 1), Row(1, 1), Row(2, 3)))
+      }
+    }
+  }
+
+  test("SPARK-62277: EXISTS with LIMIT on both a direct and a cast outer key") {
+    withSQLConf(
+        SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+        SQLConf.DECORRELATE_EXISTS_IN_SUBQUERY_LEGACY_INCORRECT_COUNT_HANDLING_ENABLED.key ->
+          "false",
+        SQLConf.DECORRELATE_LIMIT_ENABLED.key -> "true") {
+      checkAnswer(
+        sql(
+          """
+            |SELECT k FROM VALUES (1, 1), (1, 2), (1, 3) o(g, k)
+            |WHERE EXISTS (SELECT 1 FROM VALUES (1, 1L), (1, 2L) s(g, k)
+            |              WHERE s.g = o.g AND s.k = o.k LIMIT 1)
+          """.stripMargin),
+        Seq(Row(1), Row(2)))
+    }
+  }
+
+  test("SPARK-62277: LIMIT groups inner keys that cast to the same value") {
+    withSQLConf(
+        SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+        SQLConf.DECORRELATE_LIMIT_ENABLED.key -> "true") {
+      // The first two BIGINT values are equal when compared as DOUBLE.
+      checkAnswer(
+        sql(
+          """
+            |SELECT o.k, t.v FROM VALUES (9007199254740992D), (3D) o(k), LATERAL (
+            |  SELECT v FROM VALUES (9007199254740992L, 1), (9007199254740993L, 2),
+            |                       (3L, 4) s(k, v)
+            |  WHERE s.k = o.k ORDER BY v DESC LIMIT 1
+            |) t
+          """.stripMargin),
+        Seq(Row(9007199254740992D, 2), Row(3D, 4)))
+    }
+  }
+
   test("SPARK-17337: Incorrect column resolution leads to incorrect results") {
     withTempView("t1", "t2") {
       Seq(1, 2).toDF("c1").createOrReplaceTempView("t1")
