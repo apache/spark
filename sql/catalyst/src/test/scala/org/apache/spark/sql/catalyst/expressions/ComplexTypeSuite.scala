@@ -1577,4 +1577,124 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         parameters = Map("field" -> "`a`", "count" -> "2"))
     }
   }
+
+  test("SPARK-62180: OBJECT_APPEND preserves OBJECT fields and evaluates typed updates") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val metadata = new MetadataBuilder().putString("source", "a").build()
+      val nestedType = SqlObjectType(Array(
+        StructField("x", IntegerType, nullable = false)))
+      val objectType = SqlObjectType(Array(
+        StructField("a", IntegerType, nullable = false, metadata),
+        StructField("B", StringType, nullable = true),
+        StructField("nested", nestedType, nullable = false)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val append = ObjectAppendExpressionBuilder.build(
+        "object_append", Seq(input, Literal("tail"), Literal(3L)))
+      val appendFields = append.dataType.asInstanceOf[SqlObjectType].fields
+
+      assert(appendFields.take(3).sameElements(objectType.fields))
+      assert(appendFields.last == StructField("tail", LongType, nullable = false))
+      assert(append.nullable)
+      assert(GenerateUnsafeProjection.canSupport(append.dataType))
+      checkEvaluation(
+        append,
+        create_row(7, null, create_row(3), 3L),
+        create_row(create_row(7, null, create_row(3))))
+      checkEvaluation(append, null, create_row(null))
+
+      val update = ObjectAppendExpressionBuilder.build(
+        "object_append", Seq(input, Literal("A"), Literal(9L), Literal(true)))
+      val updateFields = update.dataType.asInstanceOf[SqlObjectType].fields
+      assert(updateFields(0) == objectType.fields(0))
+      assert(updateFields(1) == objectType.fields(1))
+      assert(updateFields(2) == objectType.fields(2))
+      assert(updateFields(0).metadata == metadata)
+      checkEvaluation(
+        update,
+        create_row(9, null, create_row(3)),
+        create_row(create_row(7, null, create_row(3))))
+
+      val nullableUpdate = ObjectAppendExpressionBuilder.build(
+        "object_append",
+        Seq(input, Literal("a"),
+          BoundReference(1, IntegerType, nullable = true), Literal(true)))
+      val nullableFields = nullableUpdate.dataType.asInstanceOf[SqlObjectType].fields
+      assert(nullableFields(0) == objectType.fields(0).copy(nullable = true))
+      assert(nullableFields(0).metadata == metadata)
+      assert(nullableFields(1) == objectType.fields(1))
+      assert(nullableFields(2) == objectType.fields(2))
+      checkEvaluation(
+        nullableUpdate,
+        create_row(null, null, create_row(3)),
+        create_row(create_row(7, null, create_row(3)), null))
+
+      intercept[AnalysisException] {
+        ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), Literal(9)))
+      }
+    }
+  }
+
+  test("SPARK-62180: an OBJECT_APPEND update keeps the ANSI mode it is resolved with") {
+    val input = BoundReference(0,
+      SqlObjectType(Array(StructField("a", IntegerType))), nullable = true)
+    val s = AttributeReference("s", StringType)()
+    def update(ansi: Boolean): Expression =
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+        val e = ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), s, Literal(true)))
+        assert(e.resolved)
+        e
+      }
+    val legacy = update(ansi = false)
+    val ansi = update(ansi = true)
+    Seq("true", "false").foreach { active =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> active) {
+        def modes(e: Expression): Seq[EvalMode.Value] = e.collect { case c: Cast => c.evalMode }
+        assert(modes(legacy.canonicalized) === Seq(EvalMode.LEGACY))
+        assert(modes(ansi.canonicalized) === Seq(EvalMode.ANSI))
+        assert(!legacy.semanticEquals(ansi))
+      }
+    }
+  }
+
+  test("SPARK-62180: an OBJECT_APPEND update keeps the VARIANT cast setting it is resolved with") {
+    val setting = SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key
+    val input = BoundReference(0, SqlObjectType(Array(
+      StructField("n", ArrayType(IntegerType, containsNull = false)))), nullable = true)
+    val v = AttributeReference("v", VariantType)()
+    Seq(true, false).foreach { allowed =>
+      val update = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          setting -> allowed.toString) {
+        val e = ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("n"), v, Literal(true)))
+        assert(e.resolved)
+        e
+      }
+      withSQLConf(setting -> (!allowed).toString) {
+        val targets = update.canonicalized.collect { case c: Cast => c.dataType }
+        assert(targets === Seq(ArrayType(IntegerType, containsNull = !allowed)))
+      }
+    }
+  }
+
+  test("SPARK-62180: OBJECT_APPEND reports ambiguous key when two attributes differ only in case") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val objectType = SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = true),
+        StructField("a", IntegerType, nullable = true)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val e = intercept[AnalysisException] {
+        ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), Literal(3), Literal(true)))
+      }
+      checkError(
+        exception = e,
+        condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+        parameters = Map("field" -> "`a`", "count" -> "2"))
+    }
+  }
 }

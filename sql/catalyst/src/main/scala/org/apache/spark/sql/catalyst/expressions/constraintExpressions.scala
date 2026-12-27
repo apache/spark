@@ -84,9 +84,9 @@ case class KnownVariantCanonicalized(child: Expression) extends TaggingExpressio
  * comparison, its SQL is that of the ordering or equality the `With` holds, so that a generated
  * name shows it, with references that show the fields they read (see `usePrettyExpression`).
  *
- * `object_pick` also uses it, to read its input where the call is evaluated: once per element in a
- * lambda (see `forInput` for which inputs are marked). The name of an `object_pick` call comes from
- * `ObjectPick`, whose replacement holds the mark.
+ * `object_append` and `object_pick` also use it, to read their input where the call is evaluated:
+ * once per element in a lambda (see `forInput` for which inputs are marked). The name of such a
+ * call comes from `ObjectAppend` or `ObjectPick`, whose replacement holds the mark.
  */
 case class RowValueReadInPlace(child: Expression) extends TaggingExpression {
   override def sql: String = child match {
