@@ -688,23 +688,19 @@ object CreateSqlObjectExpressionBuilder extends ExpressionBuilder {
 }
 
 /**
- * Gives the struct `child` an OBJECT type with the field names and metadata of `objectType`.
- * Field types follow the child, and a field is nullable if either side is, so that the type stays
- * correct when the analyzer widens the child's nullability. The encoder of an OBJECT uses it to
- * serialize a Row. It does not check whether the OBJECT type is enabled, so that existing values
- * can be read while it is disabled.
+ * Gives the struct `child` the OBJECT type `objectType`. Only nullability follows the child: an
+ * attribute, element, value or nested OBJECT attribute is nullable if either side is, so that the
+ * type stays correct when the analyzer widens the child's nullability, e.g. for ROLLUP. Wherever
+ * the child differs from the declared type in anything else, such as a collated string or an
+ * interval range, the declared type is kept. The encoder of an OBJECT uses it to serialize a Row.
+ * It does not check whether the OBJECT type is enabled, so that existing values can be read while
+ * it is disabled.
  */
 case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
   extends UnaryExpression with NonSQLExpression {
 
-  override def dataType: DataType = child.dataType match {
-    case StructType(current) if current.length == objectType.fields.length =>
-      SqlObjectType(objectType.fields.zip(current).map { case (f, c) =>
-        if (f.dataType == c.dataType && (f.nullable || !c.nullable)) f
-        else f.copy(dataType = c.dataType, nullable = f.nullable || c.nullable)
-      })
-    case _ => objectType
-  }
+  override lazy val dataType: DataType =
+    CreateObjectValue.withChildNullability(objectType, child.dataType)
 
   override def eval(input: InternalRow): Any = child.eval(input)
 
@@ -715,15 +711,54 @@ case class CreateObjectValue(child: Expression, objectType: SqlObjectType)
       newChild: Expression): CreateObjectValue = copy(child = newChild)
 }
 
+object CreateObjectValue {
+  /**
+   * Returns `declared` with the nullability of `child` merged into it, recursively. Shapes that
+   * do not match on both sides are returned as declared.
+   */
+  private def withChildNullability(declared: DataType, child: DataType): DataType =
+    (declared, child) match {
+      case (d: SqlObjectType, c) if fieldsOf(c).exists(_.length == d.fields.length) =>
+        SqlObjectType(mergeFields(d.fields, fieldsOf(c).get))
+      case (d: StructType, c) if fieldsOf(c).exists(_.length == d.fields.length) =>
+        StructType(mergeFields(d.fields, fieldsOf(c).get))
+      case (ArrayType(de, dn), ArrayType(ce, cn)) =>
+        ArrayType(withChildNullability(de, ce), dn || cn)
+      case (MapType(dk, dv, dvn), MapType(ck, cv, cvn)) =>
+        MapType(withChildNullability(dk, ck), withChildNullability(dv, cv), dvn || cvn)
+      case _ => declared
+    }
+
+  private def fieldsOf(dataType: DataType): Option[Array[StructField]] = dataType match {
+    case s: StructType => Some(s.fields)
+    case s: SqlObjectType => Some(s.fields)
+    case _ => None
+  }
+
+  private def mergeFields(
+      declared: Array[StructField],
+      child: Array[StructField]): Array[StructField] =
+    declared.zip(child).map { case (f, c) =>
+      val dataType = withChildNullability(f.dataType, c.dataType)
+      val nullable = f.nullable || c.nullable
+      if (dataType == f.dataType && nullable == f.nullable) f
+      else f.copy(dataType = dataType, nullable = nullable)
+    }
+}
+
 @ExpressionDescription(
   usage = "_FUNC_(object, key, value [, updateFlag]) - Appends or updates an object attribute.",
   arguments = """
     Arguments:
       * object - An OBJECT expression.
-      * key - A non-null, nonempty foldable STRING expression naming the attribute.
+      * key - A non-null, nonempty foldable STRING expression naming the attribute. It matches
+          an attribute whose name differs only in case unless spark.sql.caseSensitive is true,
+          and a key that matches more than one attribute is an error.
       * value - An expression providing the attribute value.
       * updateFlag - An optional non-null foldable BOOLEAN expression. When true, an existing
-          attribute is updated in place. When false or omitted, an existing attribute is an error.
+          attribute is updated in place and keeps its position, original name and metadata; a
+          value of another type is cast to the attribute's type, following
+          spark.sql.ansi.enabled. When false or omitted, an existing attribute is an error.
   """,
   examples = """
     Examples:
@@ -749,8 +784,9 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
     val objectType = input.dataType match {
       case objectType: SqlObjectType => objectType
       case _ =>
-        throw QueryCompilationErrors.unexpectedInputDataTypeError(
-          funcName, 1, SqlObjectType(Array.empty), input)
+        // Any OBJECT is accepted, so the message names the type without its attributes.
+        throw QueryCompilationErrors.unexpectedInputTypeNameError(
+          funcName, 1, "\"OBJECT\"", input)
     }
     val keyExpr = expressions(1)
     val key = keyExpr.dataType match {
@@ -808,8 +844,7 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
       case 0 => -1
       case 1 => matches.head._2
       case n =>
-        throw QueryCompilationErrors.ambiguousReferenceToFieldsError(
-          matches.head._1.name, n)
+        throw QueryCompilationErrors.ambiguousReferenceToFieldsError(key, n)
     }
     val (resultFields, replacementOrdinal, replacementValue) = if (existingOrdinal < 0) {
       val newField = StructField(key, replacementExpr.dataType, replacementExpr.nullable)
@@ -826,11 +861,10 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
         val timeZone = Some(SQLConf.get.sessionLocalTimeZone)
         val strict = Cast(replacementExpr, existingField.dataType, timeZone)
         val relaxed = Cast(replacementExpr, existingField.dataType.asNullable, timeZone)
-        // Keep the declared nested nullability unless the replacement can hold nested NULLs.
-        if (strict.checkInputDataTypes().isFailure && relaxed.checkInputDataTypes().isSuccess) {
-          relaxed
-        } else {
+        if (relaxed.checkInputDataTypes().isFailure) {
           strict
+        } else {
+          ObjectAttributeCast(replacementExpr, existingField.dataType, timeZone)
         }
       }
       val updatedField =
@@ -857,11 +891,38 @@ object ObjectAppendExpressionBuilder extends ExpressionBuilder {
         }
         Seq(Literal(field.name), value)
       })
-      val guarded = If(IsNotNull(inputRef), result, Literal.create(null, result.dataType))
+      val guarded = CaseWhen(Seq(IsNotNull(inputRef) -> result))
       CreateObjectValue(guarded, resultType)
     }
     ObjectAppend(expressions, replacement)
   }
+}
+
+/**
+ * Casts an `object_append` update value to `attributeType`, keeping the declared nested
+ * nullability unless the child can hold nested NULLs. Choosing lazily per instance lets
+ * grouping analytics such as ROLLUP, CUBE and GROUPING SETS widen the child's nested nullability
+ * after `object_append` is resolved.
+ */
+case class ObjectAttributeCast(
+    child: Expression,
+    attributeType: DataType,
+    timeZoneId: Option[String] = None)
+  extends UnaryExpression with RuntimeReplaceable {
+
+  override lazy val replacement: Expression = {
+    val strict = Cast(child, attributeType, timeZoneId)
+    if (strict.checkInputDataTypes().isSuccess) {
+      strict
+    } else {
+      Cast(child, attributeType.asNullable, timeZoneId)
+    }
+  }
+
+  override def checkInputDataTypes(): TypeCheckResult = replacement.checkInputDataTypes()
+
+  override protected def withNewChildInternal(newChild: Expression): ObjectAttributeCast =
+    copy(child = newChild)
 }
 
 /**

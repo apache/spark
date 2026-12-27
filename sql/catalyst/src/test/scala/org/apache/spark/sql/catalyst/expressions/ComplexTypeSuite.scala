@@ -1489,4 +1489,36 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       }
     }
   }
+
+  test("SPARK-62180: CreateObjectValue widens nested nullability and keeps declared types") {
+    val metadata = new MetadataBuilder().putString("source", "n").build()
+    val declared = SqlObjectType(Array(
+      StructField("n", ArrayType(LongType, containsNull = false), nullable = false, metadata)))
+    val child = CreateNamedStruct(Seq(
+      Literal("n"),
+      Literal.create(null, ArrayType(LongType, containsNull = true))))
+    val value = CreateObjectValue(child, declared)
+    val resultType = value.dataType.asInstanceOf[SqlObjectType]
+    assert(resultType == SqlObjectType(Array(
+      StructField("n", ArrayType(LongType, containsNull = true), nullable = true, metadata))))
+    assert(resultType.fields(0).metadata == metadata)
+  }
+
+  test("SPARK-62180: OBJECT_APPEND reports ambiguous key when two attributes differ only in case") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val objectType = SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = true),
+        StructField("a", IntegerType, nullable = true)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val e = intercept[AnalysisException] {
+        ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), Literal(3), Literal(true)))
+      }
+      checkError(
+        exception = e,
+        condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+        parameters = Map("field" -> "`a`", "count" -> "2"))
+    }
+  }
 }

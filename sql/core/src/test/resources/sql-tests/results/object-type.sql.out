@@ -448,6 +448,56 @@ struct<object_append(object(), s, s):object<s:string>>
 
 
 -- !query
+SELECT object_append(object(), 'n', array(id)) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query schema
+struct<object_append(object(), n, array(id)):object<n:array<bigint>>>
+-- !query output
+{"n":[null]}
+{"n":[0]}
+{"n":[1]}
+
+
+-- !query
+SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id
+-- !query schema
+struct<object_append(object(n, array(1)), n, array(id), true):object<n:array<int>>>
+-- !query output
+{"n":[null]}
+{"n":[0]}
+{"n":[1]}
+
+
+-- !query
+SELECT object('n', array(1)) UNION ALL
+  SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)
+    GROUP BY ROLLUP(id)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "INCOMPATIBLE_COLUMN_TYPE",
+  "sqlState" : "42825",
+  "messageParameters" : {
+    "columnOrdinalNumber" : "first",
+    "dataType1" : "\"OBJECT<n: ARRAY<INT> NOT NULL>\"",
+    "dataType2" : "\"OBJECT<n: ARRAY<INT> NOT NULL>\"",
+    "hint" : "",
+    "operator" : "UNION",
+    "tableOrdinalNumber" : "second"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 144,
+    "fragment" : "SELECT object('n', array(1)) UNION ALL\n  SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)\n    GROUP BY ROLLUP(id)"
+  } ]
+}
+
+
+-- !query
 SELECT object_append(object('a', 1), 'a', 2)
 -- !query schema
 struct<>
@@ -581,7 +631,7 @@ org.apache.spark.sql.AnalysisException
     "inputSql" : "\"named_struct(a, 1)\"",
     "inputType" : "\"STRUCT<a: INT NOT NULL>\"",
     "paramIndex" : "first",
-    "requiredType" : "\"OBJECT<>\""
+    "requiredType" : "\"OBJECT\""
   },
   "queryContext" : [ {
     "objectType" : "",

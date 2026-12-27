@@ -372,6 +372,56 @@ Project [object_append(object(), s, s)#x]
 
 
 -- !query
+SELECT object_append(object(), 'n', array(id)) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query analysis
+Project [object_append(object(), n, array(id))#x]
++- Sort [id#xL ASC NULLS FIRST], true
+   +- Aggregate [id#xL, spark_grouping_id#xL], [object_append(object(), n, array(id#xL)) AS object_append(object(), n, array(id))#x, id#xL]
+      +- Expand [[id#xL, id#xL, 0], [id#xL, null, 1]], [id#xL, id#xL, spark_grouping_id#xL]
+         +- Project [id#xL, id#xL AS id#xL]
+            +- Range (0, 2, step=1)
+
+
+-- !query
+SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id
+-- !query analysis
+Project [object_append(object(n, array(1)), n, array(id), true)#x]
++- Sort [id#xL ASC NULLS FIRST], true
+   +- Aggregate [id#xL, spark_grouping_id#xL], [object_append(object(n, array(1)), n, array(id#xL), true) AS object_append(object(n, array(1)), n, array(id), true)#x, id#xL]
+      +- Expand [[id#xL, id#xL, 0], [id#xL, null, 1]], [id#xL, id#xL, spark_grouping_id#xL]
+         +- Project [id#xL, id#xL AS id#xL]
+            +- Range (0, 2, step=1)
+
+
+-- !query
+SELECT object('n', array(1)) UNION ALL
+  SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)
+    GROUP BY ROLLUP(id)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "INCOMPATIBLE_COLUMN_TYPE",
+  "sqlState" : "42825",
+  "messageParameters" : {
+    "columnOrdinalNumber" : "first",
+    "dataType1" : "\"OBJECT<n: ARRAY<INT> NOT NULL>\"",
+    "dataType2" : "\"OBJECT<n: ARRAY<INT> NOT NULL>\"",
+    "hint" : "",
+    "operator" : "UNION",
+    "tableOrdinalNumber" : "second"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 144,
+    "fragment" : "SELECT object('n', array(1)) UNION ALL\n  SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)\n    GROUP BY ROLLUP(id)"
+  } ]
+}
+
+
+-- !query
 SELECT object_append(object('a', 1), 'a', 2)
 -- !query analysis
 org.apache.spark.sql.AnalysisException
@@ -493,7 +543,7 @@ org.apache.spark.sql.AnalysisException
     "inputSql" : "\"named_struct(a, 1)\"",
     "inputType" : "\"STRUCT<a: INT NOT NULL>\"",
     "paramIndex" : "first",
-    "requiredType" : "\"OBJECT<>\""
+    "requiredType" : "\"OBJECT\""
   },
   "queryContext" : [ {
     "objectType" : "",

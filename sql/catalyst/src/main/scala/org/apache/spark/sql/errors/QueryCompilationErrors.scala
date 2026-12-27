@@ -2683,19 +2683,28 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
-  def unexpectedInputDataTypeError(
+  /** Like `unexpectedInputDataTypeError`, for a required type given by its rendered name. */
+  def unexpectedInputTypeNameError(
       functionName: String,
       paramIndex: Int,
-      dataType: DataType,
+      typeName: String,
       expression: Expression): Throwable = {
     new AnalysisException(
       errorClass = "UNEXPECTED_INPUT_TYPE",
       messageParameters = Map(
         "paramIndex" -> ordinalNumber(paramIndex - 1),
         "functionName" -> toSQLId(functionName),
-        "requiredType" -> toSQLType(dataType),
+        "requiredType" -> typeName,
         "inputSql" -> toSQLExpr(expression),
         "inputType" -> toSQLType(expression.dataType)))
+  }
+
+  def unexpectedInputDataTypeError(
+      functionName: String,
+      paramIndex: Int,
+      dataType: DataType,
+      expression: Expression): Throwable = {
+    unexpectedInputTypeNameError(functionName, paramIndex, toSQLType(dataType), expression)
   }
 
   def unexpectedNullError(exprName: String, expression: Expression): Throwable = {

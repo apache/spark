@@ -61,6 +61,12 @@ SELECT object_append(object('n', array(1)), 'n', array(2L, NULL), true);
 SELECT object_append(object(), 'a', id) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
 SELECT object_append(object('x', id), 'b', 1) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
 SELECT object_append(object(), 's', s) FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s;
+SELECT object_append(object(), 'n', array(id)) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object('n', array(1)) UNION ALL
+  SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)
+    GROUP BY ROLLUP(id);
 
 -- ASSERT ERROR: existing attributes require updateFlag=true.
 SELECT object_append(object('a', 1), 'a', 2);
