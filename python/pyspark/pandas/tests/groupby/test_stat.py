@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+from decimal import Decimal
 from typing import Optional, Type
 
 import numpy as np
@@ -123,6 +124,48 @@ class GroupbyStatMixin(GroupbyStatTestingFuncMixin):
             lambda groupby_obj: groupby_obj.sum(numeric_only=None),
             expected_error=ValueError if using_pandas3 else None,
         )
+
+    def test_sum_missing_group_key(self):
+        # SPARK-63256: the missing key can itself be the column being summed.
+        pdf = pd.DataFrame({"A": [np.nan]})
+        psdf = ps.from_pandas(pdf)
+        self.assert_eq(
+            psdf.groupby("A", dropna=False)["A"].sum(),
+            pdf.groupby("A", dropna=False)["A"].sum(),
+        )
+
+    def test_sum_all_missing(self):
+        pdf = pd.DataFrame(
+            {
+                "A": [1, 1, 2, 2, np.nan],
+                "B": [np.nan, np.nan, 4.0, np.nan, np.nan],
+                "C": [1, 2, 3, 4, 5],
+            }
+        )
+        psdf = ps.from_pandas(pdf)
+        for dropna in [True, False]:
+            pgb = pdf.groupby("A", dropna=dropna)
+            psgb = psdf.groupby("A", dropna=dropna)
+            for min_count in [-1, 0, 1, 2]:
+                with self.subTest(dropna=dropna, min_count=min_count):
+                    self.assert_eq(
+                        psgb.sum(min_count=min_count).sort_index(),
+                        pgb.sum(min_count=min_count).sort_index(),
+                    )
+                    self.assert_eq(
+                        psgb["B"].sum(min_count=min_count).sort_index(),
+                        pgb["B"].sum(min_count=min_count).sort_index(),
+                    )
+
+    def test_sum_decimal_overflow(self):
+        # A non-ANSI sum can also be null when the group has non-null values.
+        with self.sql_conf({"spark.sql.ansi.enabled": False}):
+            psdf = self.spark.createDataFrame(
+                [(1, None), (2, Decimal(9)), (2, Decimal(1))], "A int, B decimal(38, 37)"
+            ).pandas_api()
+            result = psdf.groupby("A")["B"].sum()
+            self.assertEqual(result.spark.data_type, psdf["B"].spark.data_type)
+            self.assertEqual(result.to_pandas().to_dict(), {1: Decimal(0), 2: None})
 
 
 class GroupbyStatTests(
