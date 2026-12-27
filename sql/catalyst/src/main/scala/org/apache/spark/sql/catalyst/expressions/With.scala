@@ -354,7 +354,21 @@ case class CommonExpressionDef(child: Expression, id: CommonExpressionId = new C
  */
 case class CommonExpressionRef(id: CommonExpressionId, dataType: DataType, nullable: Boolean)
   extends LeafExpression {
-  def this(exprDef: CommonExpressionDef) = this(exprDef.id, exprDef.dataType, exprDef.nullable)
+  def this(exprDef: CommonExpressionDef) = {
+    this(exprDef.id, exprDef.dataType, exprDef.nullable)
+    createdFrom = exprDef.child
+  }
+
+  /**
+   * The definition this reference was created from, kept only so that an error message or a
+   * generated name shows the user's expression instead of the reference (see
+   * `usePrettyExpression`). Like the binding below, it is left out of the case class parameters,
+   * so equality, hashing and canonicalization are unchanged. It is not that binding, which is
+   * empty outside `With.eval`. A copy or a deserialized reference does not have it.
+   */
+  @transient private var createdFrom: Expression = _
+
+  private[sql] def definitionCreatedFrom: Option[Expression] = Option(createdFrom)
 
   /**
    * The definition this reference names, and the cell holding its value for the current row. Both

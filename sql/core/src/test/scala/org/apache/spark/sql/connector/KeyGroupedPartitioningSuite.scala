@@ -3579,29 +3579,32 @@ class KeyGroupedPartitioningSuite
     createTable("t1", Array(Column.create("a", LongType), Column.create("c", LongType)),
       Array(identity("a"), identity("c")))
     sql("INSERT INTO testcat.ns.t1 VALUES (1, 1), (1, 2), (1, 3), (2, 4), (2, 5)")
-    createTable("p", Array(Column.create("y", LongType)), Array.empty)
-    sql("INSERT INTO testcat.ns.p VALUES (0), (1), (2), (3), (4)")
-    createTable("q", Array(Column.create("m", LongType), Column.create("n", LongType)),
-      Array(bucket(4, "m")))
-    sql("INSERT INTO testcat.ns.q VALUES (1, 0), (2, 3), (3, 9)")
+    createTable("p", Array(Column.create("x", LongType), Column.create("y", LongType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.p VALUES (0, 0), (0, 1), (0, 2), (1, 3), (1, 4)")
+    createTable("q", Array(Column.create("m", LongType), Column.create("n", LongType),
+      Column.create("z", LongType)), Array(bucket(4, "m")))
+    sql("INSERT INTO testcat.ns.q VALUES (1, 0, 0), (2, 1, 3), (3, 2, 9)")
 
-    // The broadcast join reports `[a, c]` and `[a, y + 1]`. The first projects to `[a]`, 2
-    // partitions, and can serve as the layout. The second keeps 5 partitions and cannot. So `q`,
-    // with 3 partitions and no exchange, ranks first, and the other side is shuffled onto it.
-    // `q` and `[a]` cover only one of the two join keys, so the co-partition key requirement is
-    // turned off. `q` is bucketed, so the storage-partitioned join cannot pair it with `[a]`.
+    // For clustering on `[a, x, y]`, the broadcast join's `[a, c]` and `[a, y + 1]` both
+    // project to `[a]` (2 partitions). `[x + 1, y + 1]` has no template position, so it keeps
+    // all 5 partitions but cannot serve. Only the 2 partitions count against `q`'s 3.
     withSQLConf(
+        SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "32",
         SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "false",
+        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key -> "false",
         SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       val df = sql(
         """SELECT /*+ BROADCAST(p) */ * FROM testcat.ns.t1
-          |JOIN testcat.ns.p ON t1.c = p.y + 1
-          |JOIN testcat.ns.q ON t1.a = q.m AND p.y = q.n""".stripMargin)
-      checkAnswer(df, Seq(Row(1L, 1L, 0L, 1L, 0L), Row(2L, 4L, 3L, 2L, 3L)))
-      assert(collectAllShuffles(df.queryExecution.executedPlan)
-        .map(_.outputPartitioning.numPartitions) == Seq(3))
+          |JOIN testcat.ns.p ON t1.a = p.x + 1 AND t1.c = p.y + 1
+          |JOIN testcat.ns.q ON t1.a = q.m AND p.x = q.n AND p.y = q.z""".stripMargin)
+      checkAnswer(df, Seq(Row(1L, 1L, 0L, 0L, 1L, 0L, 0L), Row(2L, 4L, 1L, 3L, 2L, 1L, 3L)))
+      val plan = df.queryExecution.executedPlan
+      assert(collectAllShuffles(plan).map(_.outputPartitioning.numPartitions) == Seq(3))
+      assert(satisfiesRequirements(plan))
     }
   }
 
@@ -4565,10 +4568,7 @@ class KeyGroupedPartitioningSuite
         withSQLConf(
             SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
             SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
-            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> subset.toString,
-            // SPARK-62614 does not count a partition expression that is itself the key yet.
-            // Remove this override when that ticket lands.
-            SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> subset.toString) {
           val df = sql(
             """SELECT i.id, p.b, p.e, z.z FROM testcat.ns.identPair i
               |JOIN testcat.ns.plainBE p ON i.id = p.b + 1 AND i.d = p.e
@@ -4602,10 +4602,7 @@ class KeyGroupedPartitioningSuite
         withSQLConf(
             SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
             SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
-            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> subset.toString,
-            // SPARK-62614 does not count a partition expression that is itself the key yet.
-            // Remove this override when that ticket lands.
-            SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+            SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> subset.toString) {
           val df = sql(
             """SELECT k.id1, k.id2, p.x, p.y, p.b, q.id FROM testcat.ns.identPair2 k
               |JOIN testcat.ns.plainXY p ON k.id1 = p.x + p.y AND k.id2 = p.b
@@ -4678,10 +4675,10 @@ class KeyGroupedPartitioningSuite
           |SELECT al.b, cr.x FROM al JOIN cr
           |ON al.b - 1 = cr.x AND al.b = cr.x + 1""".stripMargin)
       checkAnswer(df, expected)
-      // The pair is refused, so the final join lays both sides out: two keyed one-side shuffles
-      // and two more for the join. Pairing the two layouts would leave two exchanges and no rows.
-      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 4,
-        s"the final join must lay both sides out:\n${df.queryExecution.executedPlan}")
+      // Pairing the layouts as they stand would lose every match. The final join instead
+      // reuses one side's transform-argument template and shuffles only the other side.
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 3,
+        s"the final join must lay only one side out:\n${df.queryExecution.executedPlan}")
       assert(satisfiesRequirements(df.queryExecution.executedPlan))
     }
   }
@@ -4718,13 +4715,392 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-62614: an identity-form position survives the subset projection") {
+    // The first join lays `plain3` out on `[b + c, bucket(4, d)]`, the keyed side's layout rebuilt
+    // over its join keys. `b + c` is its own cluster key for the second join, and
+    // `bucket(4, d)` maps through its reference. Under `allowKeysSubsetOfPartitionKeys`, a
+    // projection derived from `keyPositions` alone drops `b + c`: the member then has one position
+    // where the keyed side has two, the second join cannot pair it, and it shuffles the layout
+    // again.
+    createTable("identMulti", Array(Column.create("id", LongType), Column.create("d", LongType)),
+      Array(identity("id"), bucket(4, "d")))
+    sql("INSERT INTO testcat.ns.identMulti VALUES (1, 1), (2, 2), (3, 3), (4, 0)")
+    createTable("plain3", Array(Column.create("b", LongType), Column.create("c", LongType),
+      Column.create("d", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plain3 VALUES (0, 1, 1), (0, 2, 2), (1, 1, 2), (1, 2, 3)")
+    val expected = Seq(Row(1L, 0L, 1L, 1L), Row(2L, 0L, 2L, 2L),
+      Row(2L, 1L, 1L, 2L), Row(3L, 1L, 2L, 3L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val df = sql(
+        """SELECT i.id, p.b, p.c, p.d FROM testcat.ns.identMulti i
+          |JOIN testcat.ns.plain3 p ON i.id = p.b + p.c AND i.d = p.d
+          |JOIN testcat.ns.identMulti j ON p.b + p.c = j.id AND p.d = j.d""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the second join must pair the first join's layout as it stands:\n" +
+          s"${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62614: a join on an identity key over several columns projects onto it") {
+    // The first join leaves `plain3` on `[b + c, bucket(4, d)]`. The second join keys on `b + c`
+    // alone, so the layout is coarser than the clustering and only a projection onto that
+    // position can satisfy it. Without admitting the identity-form position that covers it, the
+    // member is not offered and the second join lays the layout out again.
+    createTable("identMulti", Array(Column.create("id", LongType), Column.create("d", LongType)),
+      Array(identity("id"), bucket(4, "d")))
+    sql("INSERT INTO testcat.ns.identMulti VALUES (1, 1), (2, 2), (3, 3), (4, 0)")
+    createTable("plain3", Array(Column.create("b", LongType), Column.create("c", LongType),
+      Column.create("d", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plain3 VALUES (0, 1, 1), (0, 2, 2), (1, 1, 2), (1, 2, 3)")
+    val expected = Seq(Row(1L, 0L, 1L, 1L, 1L), Row(2L, 0L, 2L, 2L, 2L),
+      Row(2L, 1L, 1L, 2L, 2L), Row(3L, 1L, 2L, 3L, 3L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val df = sql(
+        """SELECT i.id, p.b, p.c, p.d, j.id FROM testcat.ns.identMulti i
+          |JOIN testcat.ns.plain3 p ON i.id = p.b + p.c AND i.d = p.d
+          |JOIN testcat.ns.identMulti j ON p.b + p.c = j.id""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the second join must project onto b + c instead of shuffling:\n" +
+          s"${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62614: a multi-column key is not projected onto a subset it does not name") {
+    // The first join leaves `plain2` on `[b + c]`. The second join keys on `b` alone: `b + c` is
+    // not a cluster key there, and keeping an expression over several columns could split the rows
+    // that share `b`, so the layout must be laid out again rather than projected.
+    createIdentityIdTable()
+    createPlain2Table()
+    createPlainTable()
+    val expected = Seq(Row(1L, 0L, 1L, 0L), Row(2L, 0L, 2L, 0L),
+      Row(2L, 1L, 1L, 1L), Row(3L, 1L, 2L, 1L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val df = sql(
+        """SELECT i.id, p.b, p.c, q.b FROM testcat.ns.ident i
+          |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c
+          |JOIN testcat.ns.plain q ON p.b = q.b""".stripMargin)
+      checkAnswer(df, expected)
+      // The first join lays `plain2` out once; the second cannot project `b + c` onto `b`, so it
+      // shuffles both sides.
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 3,
+        s"the second join must not project a key that is not the clustering:\n" +
+          s"${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62614: a transform of the key does not get the identity projection") {
+    // The first join lays `plain2` out on `[bucket(4, b + c)]`, a function of its join key. The
+    // second join keys on `b + c` itself: the layout covers that key as a transform argument, so
+    // it serves as the template and `plain` is laid out on the same function of its key `b`, not
+    // on `b` itself as an identity position would.
+    createTable("bucket4", Array(Column.create("id", LongType)), Array(bucket(4, "id")))
+    sql("INSERT INTO testcat.ns.bucket4 VALUES (0), (1), (2), (3), (4), (5), (6), (7)")
+    createPlain2Table()
+    createPlainTable()
+    val expected = Seq(Row(1L, 0L, 1L, 1L), Row(2L, 0L, 2L, 2L),
+      Row(2L, 1L, 1L, 2L), Row(3L, 1L, 2L, 3L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val df = sql(
+        """SELECT i.id, p.b, p.c, q.b FROM testcat.ns.bucket4 i
+          |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c
+          |JOIN testcat.ns.plain q ON p.b + p.c = q.b""".stripMargin)
+      checkAnswer(df, expected)
+      val plan = df.queryExecution.executedPlan
+      val shuffles = collectAllShuffles(plan)
+      assert(shuffles.size === 2,
+        s"the second join must reuse the transform-argument layout:\n$plan")
+      assert(shuffles.map(_.outputPartitioning).forall {
+        case KeyedPartitioning(Seq(_: TransformExpression), _) => true
+        case _ => false
+      }, s"both shuffles must partition by a single transform:\n$plan")
+      assert(satisfiesRequirements(plan))
+    }
+  }
+
+  test("SPARK-62614: a template drops a position no template can place") {
+    // The first join lays `p` out on `[bucket(4, b + c), bucket(4, b), bucket(4, c)]`, rebuilt
+    // from the keyed side's `[bucket(4, x), bucket(4, y), bucket(4, z)]`. The second join keys on
+    // `b` and `c`: `bucket(4, b + c)` covers neither through a reference, as a key, nor as a
+    // transform argument, so the projection must drop it and keep the two positions a template
+    // places.
+    createTable("bucket3", Array(Column.create("x", LongType), Column.create("y", LongType),
+      Column.create("z", LongType)), Array(bucket(4, "x"), bucket(4, "y"), bucket(4, "z")))
+    sql("INSERT INTO testcat.ns.bucket3 VALUES (2, 1, 1), (3, 1, 2), (3, 2, 1), (4, 2, 2)")
+    createTable("plainBC", Array(Column.create("b", LongType), Column.create("c", LongType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.plainBC VALUES (1, 1), (1, 2), (2, 1), (2, 2)")
+    createTable("plainKM", Array(Column.create("k", LongType), Column.create("m", LongType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.plainKM VALUES (1, 1), (1, 2), (2, 1), (2, 2)")
+    val expected = Seq(Row(2L, 1L, 1L, 1L, 1L, 1L, 1L), Row(3L, 1L, 2L, 1L, 2L, 1L, 2L),
+      Row(3L, 2L, 1L, 2L, 1L, 2L, 1L), Row(4L, 2L, 2L, 2L, 2L, 2L, 2L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val df = sql(
+        """SELECT i.x, i.y, i.z, p.b, p.c, q.k, q.m FROM testcat.ns.bucket3 i
+          |JOIN testcat.ns.plainBC p ON i.x = p.b + p.c AND i.y = p.b AND i.z = p.c
+          |JOIN testcat.ns.plainKM q ON p.b = q.k AND p.c = q.m""".stripMargin)
+      checkAnswer(df, expected)
+      // The first join lays `p` out; the second reuses that layout instead of shuffling it.
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 2,
+        s"the second join must reuse the first join's layout:\n" +
+          s"${df.queryExecution.executedPlan}")
+      assert(collectAllGroupPartitions(df.queryExecution.executedPlan).exists(
+        _.joinKeyPositions.isDefined), "the second join must group `p` onto its two positions")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62614: a template drops a transform that only references the join key") {
+    // The first join builds [bucket(4, b + 1), bucket(4, c)]. Both positions reference a
+    // join key, but rebuilding the first over k would drop the + 1. Only c can be reused.
+    createTable("bucketPair", Array(Column.create("x", LongType), Column.create("y", LongType)),
+      Array(bucket(4, "x"), bucket(4, "y")))
+    sql("INSERT INTO testcat.ns.bucketPair VALUES (2, 1), (3, 1), (3, 2)")
+    createTable("plainBC", Array(Column.create("b", LongType), Column.create("c", LongType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.plainBC VALUES (1, 1), (2, 1), (2, 2)")
+    createTable("plainKM", Array(Column.create("k", LongType), Column.create("m", LongType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.plainKM VALUES (1, 1), (2, 1), (2, 2), (1, 2)")
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false") {
+      val df = sql(
+        """SELECT p.b, p.c, q.k, q.m FROM testcat.ns.bucketPair i
+          |JOIN testcat.ns.plainBC p ON i.x = p.b + 1 AND i.y = p.c
+          |JOIN testcat.ns.plainKM q ON p.b = q.k AND p.c = q.m""".stripMargin)
+      checkAnswer(df, Seq(Row(1L, 1L, 1L, 1L), Row(2L, 1L, 2L, 1L), Row(2L, 2L, 2L, 2L)))
+      val plan = df.queryExecution.executedPlan
+      assert(collectAllShuffles(plan).size === 2, s"only the plain tables shuffle:\n$plan")
+      assert(collectAllGroupPartitions(plan).exists(_.joinKeyPositions.contains(Seq(1))),
+        s"the second join must group on c alone:\n$plan")
+      assert(satisfiesRequirements(plan))
+    }
+  }
+
+  test("SPARK-62614: a window does not keep a multi-column key layout") {
+    // The first join leaves `plain2` on `[b + c]`. The window partitions by `b` alone, which
+    // `b + c` does not cover, so it has to lay the join output out again. Keeping the layout
+    // would compute each window within one `b + c` partition and count one row per value.
+    createIdentityIdTable()
+    createPlain2Table()
+    val expected = Seq(Row(0L, 1L, 2L), Row(0L, 2L, 2L), Row(1L, 1L, 2L), Row(1L, 2L, 2L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val df = sql(
+        """SELECT p.b, p.c, count(*) OVER (PARTITION BY p.b) AS cnt
+          |FROM testcat.ns.ident i
+          |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 2,
+        s"the window must not keep the b + c layout:\n" +
+          s"${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62614: a merging projection onto an identity key is grouped, not shuffled") {
+    // The first join leaves `plain3` on `[b + c, bucket(4, d)]`, and one `b + c` spans two
+    // buckets because `id` repeats across `d` on the keyed side. The second join keys on `b + c`
+    // alone, so the projection merges partitions; it has to be admitted and grouped, not
+    // shuffled.
+    createTable("identMulti", Array(Column.create("id", LongType), Column.create("d", LongType)),
+      Array(identity("id"), bucket(4, "d")))
+    sql("INSERT INTO testcat.ns.identMulti VALUES (1, 1), (1, 2), (2, 2), (3, 3)")
+    createTable("plain3", Array(Column.create("b", LongType), Column.create("c", LongType),
+      Column.create("d", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plain3 VALUES (0, 1, 1), (0, 1, 2), (0, 2, 2), (1, 2, 3)")
+    val expected = Seq(Row(1L, 0L, 1L, 1L, 1L), Row(1L, 0L, 1L, 1L, 2L),
+      Row(1L, 0L, 1L, 2L, 1L), Row(1L, 0L, 1L, 2L, 2L),
+      Row(2L, 0L, 2L, 2L, 2L), Row(3L, 1L, 2L, 3L, 3L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val df = sql(
+        """SELECT i.id, p.b, p.c, p.d, j.d FROM testcat.ns.identMulti i
+          |JOIN testcat.ns.plain3 p ON i.id = p.b + p.c AND i.d = p.d
+          |JOIN testcat.ns.identMulti j ON p.b + p.c = j.id""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 1,
+        s"the second join must group onto b + c instead of shuffling:\n" +
+          s"${df.queryExecution.executedPlan}")
+      assert(collectAllGroupPartitions(df.queryExecution.executedPlan).exists(
+        _.joinKeyPositions.isDefined), "the second join must group a side onto b + c")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62614: a join over the identity-form expression reuses its layout") {
+    // The first join lays `plain2` out on `[b + c]`, its own join key, which is the identity form
+    // for the second join's key. `plainK` is unpartitioned, so the second join must reuse that
+    // layout as the target and shuffle `plainK` onto its own key `k` at that position. Without the
+    // identity form as a template the second join lays out both sides, one of them the layout it
+    // already holds.
+    createIdentityIdTable()
+    createPlain2Table()
+    createTable("plainK", Array(Column.create("k", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plainK VALUES (1), (2), (3), (4)")
+    val expected = Seq(Row(1L, 0L, 1L, 1L), Row(2L, 0L, 2L, 2L),
+      Row(2L, 1L, 1L, 2L), Row(3L, 1L, 2L, 3L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+      val df = sql(
+        """SELECT i.id, p.b, p.c, q.k FROM testcat.ns.ident i
+          |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c
+          |JOIN testcat.ns.plainK q ON p.b + p.c = q.k""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 2,
+        s"the second join must layout only plainK:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62614: a multi-key layout serves as the template for an unpartitioned side") {
+    // The first join builds `[b + c, bucket(4, d)]`, one identity and one reference position.
+    // `plain4` is unpartitioned, so the second join must reuse that layout as the target: `b + c`
+    // is taken as `plain4`'s own key and `bucket(4, d)` is rebuilt over its `d2`.
+    createTable("identMulti", Array(Column.create("id", LongType), Column.create("d", LongType)),
+      Array(identity("id"), bucket(4, "d")))
+    sql("INSERT INTO testcat.ns.identMulti VALUES (1, 1), (2, 2), (3, 3), (4, 0)")
+    createTable("plain3", Array(Column.create("b", LongType), Column.create("c", LongType),
+      Column.create("d", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plain3 VALUES (0, 1, 1), (0, 2, 2), (1, 1, 2), (1, 2, 3)")
+    createTable("plain4", Array(Column.create("k", LongType), Column.create("d2", LongType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.plain4 VALUES (1, 1), (2, 2), (3, 3), (4, 0)")
+    val expected = Seq(Row(1L, 0L, 1L, 1L, 1L), Row(2L, 0L, 2L, 2L, 2L),
+      Row(2L, 1L, 1L, 2L, 2L), Row(3L, 1L, 2L, 3L, 3L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+      val df = sql(
+        """SELECT i.id, p.b, p.c, p.d, q.k FROM testcat.ns.identMulti i
+          |JOIN testcat.ns.plain3 p ON i.id = p.b + p.c AND i.d = p.d
+          |JOIN testcat.ns.plain4 q ON p.b + p.c = q.k AND p.d = q.d2""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 2,
+        s"the second join must layout only plain4:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62614: a transform-argument layout serves as the template for an unpartitioned " +
+      "side") {
+    // The first join lays `plainXYP` out on `[bucket(4, x + y), bucket(4, b)]`: the first position
+    // is a transform applied to the cluster key `x + y`, and the second reaches `b` by reference.
+    // `plainZP` is unpartitioned, so the second join must reuse that layout as the target,
+    // rebuilding the first transform over `plainZP`'s `u` and the second over its `v`.
+    createTable("bucketPairP", Array(Column.create("id1", LongType),
+      Column.create("id2", LongType)), Array(bucket(4, "id1"), bucket(4, "id2")))
+    sql("INSERT INTO testcat.ns.bucketPairP VALUES (1, 1), (2, 1), (2, 2), (3, 2)")
+    createTable("plainXYP", Array(Column.create("x", LongType), Column.create("y", LongType),
+      Column.create("b", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plainXYP VALUES (0, 1, 1), (0, 2, 1), (1, 1, 2), (1, 2, 2)")
+    createTable("plainZP", Array(Column.create("u", LongType), Column.create("v", LongType)),
+      Array.empty)
+    sql("INSERT INTO testcat.ns.plainZP VALUES (1, 1), (2, 1), (3, 2)")
+    val expected = Seq(Row(1L, 1L, 0L, 1L, 1L, 1L, 1L), Row(2L, 1L, 0L, 2L, 1L, 2L, 1L),
+      Row(3L, 2L, 1L, 2L, 2L, 3L, 2L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val df = sql(
+        """SELECT k.id1, k.id2, p.x, p.y, p.b, z.u, z.v FROM testcat.ns.bucketPairP k
+          |JOIN testcat.ns.plainXYP p ON k.id1 = p.x + p.y AND k.id2 = p.b
+          |JOIN testcat.ns.plainZP z ON p.x + p.y = z.u AND p.b = z.v""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 2,
+        s"the second join must layout only plainZP:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62614: the identity-form layout survives two template hops") {
+    // Each join reuses the layout the previous one left: `ident` lays `plain2` out on `[b + c]`,
+    // `plainK` is shuffled onto `[q.k]` over that layout, and `ident` pairs with `[q.k]` as it
+    // stands. Only the two unpartitioned tables are laid out.
+    createIdentityIdTable()
+    createPlain2Table()
+    createTable("plainK", Array(Column.create("k", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.plainK VALUES (1), (2), (3), (4)")
+    val expected = Seq(Row(1L, 0L, 1L, 1L, 1L), Row(2L, 0L, 2L, 2L, 2L),
+      Row(2L, 1L, 1L, 2L, 2L), Row(3L, 1L, 2L, 3L, 3L))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true") {
+      val df = sql(
+        """SELECT i.id, p.b, p.c, q.k, j.id FROM testcat.ns.ident i
+          |JOIN testcat.ns.plain2 p ON i.id = p.b + p.c
+          |JOIN testcat.ns.plainK q ON p.b + p.c = q.k
+          |JOIN testcat.ns.ident j ON q.k = j.id""".stripMargin)
+      checkAnswer(df, expected)
+      assert(collectAllShuffles(df.queryExecution.executedPlan).size === 2,
+        s"only plain2 and plainK are laid out:\n${df.queryExecution.executedPlan}")
+      assert(satisfiesRequirements(df.queryExecution.executedPlan))
+    }
+  }
+
+  test("SPARK-62614: a join chain uses all three shuffle templates") {
+    // `mixedKeyed` is partitioned by [identity(id), bucket(4, d)]. The first join keys on
+    // id = b + c and d = e1 + e2: the identity position lays `plain1` out on b + c as it
+    // stands, and the reference position rebuilds bucket(4, d) over e1 + e2, giving
+    // [b + c, bucket(4, e1 + e2)]. The second join keys on b + c = k and e1 + e2 = f1 + f2:
+    // b + c is now a key itself (identity form) and lays `plain2` out on k, while
+    // bucket(4, e1 + e2) takes e1 + e2 as its transform argument and rebuilds over f1 + f2,
+    // giving [k, bucket(4, f1 + f2)]. Only `plain1` and `plain2` are shuffled.
+    createTable("mixedKMP", Array(Column.create("id", LongType), Column.create("d", LongType)),
+      Array(identity("id"), bucket(4, "d")))
+    sql("INSERT INTO testcat.ns.mixedKMP VALUES (1, 2), (2, 3), (3, 4)")
+    createTable("p1P", Array(Column.create("b", LongType), Column.create("c", LongType),
+      Column.create("e1", LongType), Column.create("e2", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.p1P VALUES (0, 1, 1, 1), (1, 1, 1, 2), (0, 3, 2, 2)")
+    createTable("p2P", Array(Column.create("k", LongType), Column.create("f1", LongType),
+      Column.create("f2", LongType)), Array.empty)
+    sql("INSERT INTO testcat.ns.p2P VALUES (1, 0, 2), (2, 1, 2), (3, 2, 2)")
+    val expected = Seq(Row(1L, 2L, 0L, 1L, 1L, 1L, 1L, 0L, 2L),
+      Row(2L, 3L, 1L, 1L, 1L, 2L, 2L, 1L, 2L),
+      Row(3L, 4L, 0L, 3L, 2L, 2L, 3L, 2L, 2L))
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+      val df = sql(
+        """SELECT k.id, k.d, p.b, p.c, p.e1, p.e2, q.k, q.f1, q.f2
+          |FROM testcat.ns.mixedKMP k
+          |JOIN testcat.ns.p1P p ON k.id = p.b + p.c AND k.d = p.e1 + p.e2
+          |JOIN testcat.ns.p2P q ON p.b + p.c = q.k AND p.e1 + p.e2 = q.f1 + q.f2""".stripMargin)
+      checkAnswer(df, expected)
+      val plan = df.queryExecution.executedPlan
+      assert(collectAllShuffles(plan).size === 2,
+        s"only plain1 and plain2 are laid out:\n$plan")
+      assert(collectAllShuffles(plan).forall(
+        _.outputPartitioning.isInstanceOf[KeyedPartitioning]),
+        s"both sides are laid out on keyed layouts:\n$plan")
+      assert(satisfiesRequirements(plan))
+    }
+  }
+
   test("SPARK-62561: a one-side shuffle's identity layout is not shuffled again on a re-plan") {
     // A one-side shuffle builds its partition expression over the shuffled side's own join key,
     // which can be over several columns, so `keyPositions` maps that layout to nothing. A re-plan
     // has to pair it as it stands: `forceOptimizeSkewedJoin` re-runs `EnsureRequirements` on a
-    // plan whose pair fails validation, which is what nests a second shuffle over the first. A
-    // bucketed template (`bucket(4, b + c)`) is not covered here: it cannot be reused as a
-    // template, and it pairs through its transform argument.
+    // plan whose pair fails validation, which is what nests a second shuffle over the first.
+    // This test covers the identity layout, not a bucketed layout such as `bucket(4, b + c)`.
     createIdentityIdTable()
     createPlain2Table()
     val expected = Seq(Row(1L, 0L, 1L), Row(2L, 0L, 2L), Row(2L, 1L, 1L), Row(3L, 1L, 2L))

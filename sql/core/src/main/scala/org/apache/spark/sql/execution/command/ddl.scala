@@ -254,8 +254,10 @@ case class DropTableCommand(
       }
 
       try {
-        sparkSession.sharedState.cacheManager.uncacheQuery(
-          sparkSession.table(tableName), cascade = true)
+        // Like UNCACHE TABLE, this also removes the entries that read the table through a relation
+        // of other CHAR/VARCHAR typing, which do not match the plan of this read.
+        CommandUtils.uncacheTableOrView(
+          sparkSession, sparkSession.table(tableName).queryExecution.analyzed, cascade = true)
       } catch {
         case NonFatal(e) => log.warn(e.toString, e)
       }

@@ -247,14 +247,20 @@ case class StreamingSymmetricHashJoinExec(
     SerializableConfiguration.broadcast(
       sparkContext,
       SessionState.newHadoopConf(sparkContext.hadoopConfiguration, conf))
+  // The confs below are read when the plan is built on the driver. The joiners in tasks use
+  // these values, as a job that runs them need not have the confs of the query.
   private val allowMultipleStatefulOperators =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
+  private val skipNullEqualityKeys = conf.getConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS)
 
   /**
    * The eviction rules of this join, read when the planner builds it on the driver, from the confs
    * that the checkpoint restores. They travel with the plan, so executors do not read them.
    */
   private[sql] val evictionRules: JoinEvictionRules = JoinEvictionRules.fromConf(conf)
+  /** The value of [[SQLConf.STREAMING_WATERMARK_READ_WINDOW_END]], read as the eviction rules. */
+  private[sql] val watermarkReadsWindowEnd: Boolean =
+    conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
   private val accountsForKeyShiftInStateWatermark =
     !conf.getConf(SQLConf.STREAMING_JOIN_LEGACY_IGNORE_KEY_SHIFT_IN_STATE_WATERMARK)
 
@@ -1137,7 +1143,8 @@ case class StreamingSymmetricHashJoinExec(
       stateFormatVersion = stateFormatVersion,
       skippedNullValueCount = skippedNullValueCount,
       joinStoreGenerator = joinStateManagerStoreGenerator,
-      joinKeyOrdinalForWatermark = joinKeyOrdinalForWatermark)
+      joinKeyOrdinalForWatermark = joinKeyOrdinalForWatermark,
+      readWindowEnd = watermarkReadsWindowEnd)
 
     private[this] val keyGenerator = UnsafeProjection.create(joinKeys, inputAttributes)
 
@@ -1148,7 +1155,7 @@ case class StreamingSymmetricHashJoinExec(
     // instead of being stored. The predicates that evict by the other key also remove such a row
     // that the legacy mode stored, see anotherKeyValuePredicateFunc.
     private[this] val hasNullKey: UnsafeRow => Boolean =
-      if (!conf.getConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS)) {
+      if (!skipNullEqualityKeys) {
         key => (joinKeyOrdinalForWatermark ++ evictionKeyOrdinal).exists(key.isNullAt)
       } else if (nullCheckedKeyOrdinals.size == joinKeys.size) {
         _.anyNull
@@ -1194,8 +1201,6 @@ case class StreamingSymmetricHashJoinExec(
 
     private[this] var updatedStateRowsCount = 0
     private[this] var numRemovedFromOtherSideDuringJoinCount = 0
-    private[this] val allowMultipleStatefulOperators: Boolean =
-      conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
 
     // When the join condition bounds the column that the value predicate tests, a row with a NULL
     // in it can never match, and `column <= cutoff` never holds for it. For the exceptions, which
@@ -1226,7 +1231,8 @@ case class StreamingSymmetricHashJoinExec(
       if (joinType == LeftSemi && joinSide == RightSide) {
         val (keyCutoff, valueCutoff) = getLeftSemiExactRightCutoffs(left.output, right.output,
           leftKeys, rightKeys, condition.full, eventTimeWatermarkForLateEvents,
-          useFirstEventTimeColumn = !allowMultipleStatefulOperators)
+          useFirstEventTimeColumn = !allowMultipleStatefulOperators,
+          readWindowEnd = watermarkReadsWindowEnd)
         val keyFunc = keyCutoff.map(Predicate.create(_, Seq.empty).eval _)
         val valueFunc = valueCutoff.map(Predicate.create(_, inputAttributes).eval _)
         (key, row) => keyFunc.exists(_(key)) || valueFunc.exists(_(row))
@@ -1283,7 +1289,7 @@ case class StreamingSymmetricHashJoinExec(
         allowMultipleEventTimeColumns = !allowMultipleStatefulOperators)
       val nonLateRows =
         WatermarkSupport.watermarkExpression(
-          watermarkAttribute, eventTimeWatermarkForLateEvents) match {
+          watermarkAttribute, eventTimeWatermarkForLateEvents, watermarkReadsWindowEnd) match {
           case Some(watermarkExpr) =>
             val predicate = Predicate.create(watermarkExpr, inputAttributes)
             applyRemovingRowsOlderThanWatermark(inputIter, predicate)

@@ -1043,6 +1043,65 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       Some(10000L + 2 * day - hour))
   }
 
+  test("SPARK-62899: TIMESTAMP literal in range condition under cast and unix_seconds") {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    def cutoff(
+        condition: Expression,
+        watermarkMs: Long,
+        seesThroughUnixTimeFunctions: Boolean = true): Option[Long] =
+      StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(condition), Some(watermarkMs),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions, CutoffConjuncts.RisingOnly)
+
+    val tenSecondsTs = Literal(10000000L, TimestampType)
+    val castPlus = leftTime.cast(DoubleType) > rightTime.cast(DoubleType) +
+      tenSecondsTs.cast(DoubleType)
+    // Rules that do not see through unix time functions give a TIMESTAMP literal inside a cast
+    // no terms, so checkpoints written before Spark 4.5 keep their earlier cutoffs.
+    Seq(CutoffConjuncts.RisingOnly, CutoffConjuncts.AnySign).foreach { conjuncts =>
+      assert(StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(castPlus), Some(10000L),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions = false, conjuncts) === None)
+    }
+    assert(cutoff(castPlus, 10000L) === Some(20000L))
+    assert(cutoff(leftTime.cast(DoubleType) > rightTime.cast(DoubleType) -
+      tenSecondsTs.cast(DoubleType), 20000L) === Some(10000L))
+
+    // Each of the three UnixSeconds calls lowers the cutoff by 1 second.
+    assert(cutoff(UnixSeconds(leftTime) > UnixSeconds(rightTime) + UnixSeconds(tenSecondsTs),
+      10000L) === Some(17000L))
+    assert(cutoff(UnixSeconds(leftTime) > UnixSeconds(rightTime) - UnixSeconds(tenSecondsTs),
+      20000L) === Some(7000L))
+
+    // The literal gives its microseconds whatever the unit of its conversion: each of the three
+    // UnixMillis calls lowers the cutoff by 1 millisecond, and the UnixMicros calls by nothing.
+    assert(cutoff(UnixMillis(leftTime) > UnixMillis(rightTime) + UnixMillis(tenSecondsTs),
+      10000L) === Some(19997L))
+    assert(cutoff(UnixMicros(leftTime) > UnixMicros(rightTime) + UnixMicros(tenSecondsTs),
+      10000L) === Some(20000L))
+
+    // Null TIMESTAMP literal yields no cutoff.
+    val nullTs = Literal(null, TimestampType)
+    assert(cutoff(leftTime.cast(DoubleType) > rightTime.cast(DoubleType) +
+      nullTs.cast(DoubleType), 10000L) === None)
+
+    // A bare TIMESTAMP literal gives no cutoff and does not cap another conjunct under AnySign.
+    val bareLit = Literal(5000000L, TimestampType)
+    val bareLitOnly = leftTime > bareLit
+    val bareLitWithRange = (leftTime > rightTime) && bareLitOnly
+    Seq(CutoffConjuncts.RisingOnly, CutoffConjuncts.AnySign).foreach { conjuncts =>
+      assert(StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(bareLitOnly), Some(100000L),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, conjuncts) === None)
+      assert(StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(bareLitWithRange), Some(100000L),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, conjuncts) ===
+        Some(100000L))
+    }
+  }
+
   test("the equality key that evicts each input is the other input's watermarked key") {
     val watermark = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 0L).build()
     val la = AttributeReference("la", TimestampType, metadata = watermark)()

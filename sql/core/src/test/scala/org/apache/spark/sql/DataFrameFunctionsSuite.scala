@@ -26,13 +26,15 @@ import scala.util.Random
 import org.apache.spark.{QueryContextType, SparkArithmeticException, SparkArrayIndexOutOfBoundsException, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.{ArrayExists, Expression, Literal, UnaryExpression, UniformIntegralDraw}
+import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, Expression, Literal, UnaryExpression, UniformIntegralDraw}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project, SerializeFromObject}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, UTC}
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
+import org.apache.spark.sql.execution.joins.{BroadcastNestedLoopJoinExec, CartesianProductExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -124,6 +126,495 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       + onlyDataFrameFunctions.union(expectedOnlyDataFrameFunctions)
       .diff(onlyDataFrameFunctions.intersect(expectedOnlyDataFrameFunctions))
     )
+  }
+
+  test("SPARK-62160: OBJECT column equality uses widening casts") {
+    for (ansi <- Seq("true", "false")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+        val df = sql("""
+          |SELECT id FROM range(3)
+          |WHERE object('n', object('x', IF(id = 1, NULL, CAST(id AS INT)))) =
+          |      object('n', object('X', IF(id = 1, NULL, id)))
+          |""".stripMargin)
+        checkAnswer(df, Seq(Row(0L), Row(1L), Row(2L)))
+        assert(df.queryExecution.executedPlan.collect {
+          case w: WholeStageCodegenExec => w
+        }.nonEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62160: OBJECT equality with attributes that differ in name case or nullability") {
+    for (mode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+        checkAnswer(
+          sql("""
+            |SELECT id, object('a', id) = object('A', id),
+            |  object('a', id) = object('a', IF(id = 1, NULL, id))
+            |FROM range(3)
+            |""".stripMargin),
+          Seq(Row(0L, true, true), Row(1L, true, false), Row(2L, true, true)))
+      }
+    }
+  }
+
+  test("SPARK-62160: OBJECT joins use residual equality") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.CROSS_JOINS_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.OPTIMIZE_NULL_AWARE_ANTI_JOIN.key -> "true",
+        SQLConf.NULL_AWARE_ANTI_JOIN_BROADCAST_THRESHOLD.key -> "-1") {
+      Seq("=", "<=>").foreach { op =>
+        val df = sql(s"""
+          |SELECT l.id, r.id FROM
+          |  (SELECT id, object('f', IF(id = 0, CAST('-0.0' AS DOUBLE), 1D)) o
+          |   FROM range(1)) l
+          |JOIN
+          |  (SELECT id, object('f', id * 0D) o FROM range(1)) r
+          |ON l.o $op r.o
+          |""".stripMargin)
+        checkAnswer(df, Row(0L, 0L))
+        assert(df.queryExecution.executedPlan.collect {
+          case c: CartesianProductExec => c
+        }.nonEmpty)
+      }
+      val nullSafe = sql("""
+        |SELECT l.id, r.id FROM
+        |  (SELECT id, IF(id = 1, NULL, object('f', id)) o FROM range(2)) l
+        |JOIN
+        |  (SELECT id, IF(id = 1, NULL, object('f', id)) o FROM range(2)) r
+        |ON l.o <=> r.o
+        |""".stripMargin)
+      checkAnswer(nullSafe, Seq(Row(0L, 0L), Row(1L, 1L)))
+      val mixed = sql("""
+        |SELECT l.id FROM
+        |  (SELECT id, object('a', id % 2) o FROM range(2)) l
+        |JOIN
+        |  (SELECT id, object('a', (id + 1) % 2) o FROM range(2)) r
+        |ON l.id = r.id AND l.o = r.o
+        |""".stripMargin)
+      checkAnswer(mixed, Seq.empty[Row])
+      val anti = sql("""
+        |SELECT l.id FROM
+        |  (SELECT id, IF(id = 1, NULL, object('f', -(id * 0D))) o FROM range(2)) l
+        |LEFT ANTI JOIN
+        |  (SELECT id, IF(id = 1, NULL, object('f', id * 0D)) o FROM range(2)) r
+        |ON l.o = r.o OR (l.o = r.o) IS NULL
+        |""".stripMargin)
+      checkAnswer(anti, Seq.empty[Row])
+      assert(anti.queryExecution.executedPlan.collect {
+        case b: BroadcastNestedLoopJoinExec => b
+      }.nonEmpty)
+    }
+  }
+
+  test("SPARK-62160: OBJECT equality analyzer parity") {
+    for (singlePass <- Seq("false", "true")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        val df = sql(
+          """SELECT object('a', 1, 'b', 2) = object('a', 1L, 'B', 2),
+            |  object('a', 1) <> object('a', 2),
+            |  object('a', 1) <=> CAST(NULL AS OBJECT<a INT>),
+            |  object('a', 1) IS DISTINCT FROM object('a', 2)""".stripMargin)
+        assert(df.collect() === Array(Row(true, true, false, true)))
+      }
+    }
+  }
+
+  test("SPARK-62157: alternating OBJECT calls retain function shadowing") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false",
+        SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "first") {
+      spark.udf.register("object", (name: String, value: Int) => s"$name:$value")
+      try {
+        checkAnswer(sql("SELECT object('a', 1)"), Row("a:1"))
+      } finally {
+        spark.sessionState.catalog.dropTempFunction("object", ignoreIfNotExists = true)
+      }
+    }
+  }
+
+  test("SPARK-62157: internal OBJECT rows with both analyzers and codegen modes") {
+    Seq(false, true).foreach { singlePass =>
+      Seq(("false", "NO_CODEGEN"), ("true", "CODEGEN_ONLY")).foreach {
+        case (wholeStage, factoryMode) =>
+          withSQLConf(
+              SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+              SQLConf.CASE_SENSITIVE.key -> "false",
+              SQLConf.ANSI_ENABLED.key -> "true",
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+              SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode,
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+            Seq("object('A', id, 'b', id + 1)", "object(id AS A, (id + 1) AS b)")
+              .foreach { expr =>
+                val df = sql(s"SELECT $expr AS o FROM range(2)")
+                val expected = SqlObjectType(Array(
+                  StructField("A", LongType, nullable = false),
+                  StructField("b", LongType, nullable = false)))
+                assert(df.schema.head.dataType == expected)
+                assert(df.queryExecution.optimizedPlan.output.head.dataType == expected)
+                val values = df.queryExecution.executedPlan.executeCollect().map { row =>
+                  val obj = row.getStruct(0, 2)
+                  (obj.getLong(0), obj.getLong(1))
+                }.toSeq.sorted
+                assert(values == Seq((0L, 1L), (1L, 2L)))
+              }
+          }
+      }
+    }
+  }
+
+  test("SPARK-62157: alias attributes use the active case-sensitive resolver") {
+    Seq(false, true).foreach { singlePass =>
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        val df = sql("SELECT object(1 AS A, 2 AS a) AS o")
+        val fields = df.schema.head.dataType.asInstanceOf[SqlObjectType].fields
+        assert(fields.map(_.name).toSeq == Seq("A", "a"))
+        val result = df.queryExecution.executedPlan.executeCollect()
+        val value = result.head.getStruct(0, 2)
+        assert(value.getInt(0) == 1 && value.getInt(1) == 2)
+      }
+    }
+  }
+
+  test("SPARK-62157: isolated session keeps the resolved OBJECT attribute names") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true", SQLConf.CASE_SENSITIVE.key -> "false") {
+      val isolated = spark.newSession()
+      isolated.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+      isolated.conf.set(SQLConf.CASE_SENSITIVE.key, "true")
+      Seq("object('A', 1, 'a', 2)", "object(1 AS A, 2 AS a)").foreach { expr =>
+        val df = isolated.sql(s"SELECT $expr AS o")
+        val fields = df.schema.head.dataType.asInstanceOf[SqlObjectType].fields
+        assert(fields.map(_.name).toSeq == Seq("A", "a"))
+        assert(df.queryExecution.analyzed.toString.nonEmpty)
+        val value = df.queryExecution.executedPlan.executeCollect().head.getStruct(0, 2)
+        assert(value.getInt(0) == 1 && value.getInt(1) == 2)
+      }
+    }
+  }
+
+  test("SPARK-62157: a view keeps the case sensitivity its OBJECT constructor was created with") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withView("object_view") {
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+          sql("CREATE VIEW object_view AS SELECT object('A', id, 'a', id + 1) AS o FROM range(2)")
+        }
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+          val df = sql("SELECT o FROM object_view WHERE o IS NOT NULL")
+          val values = df.queryExecution.executedPlan.executeCollect().map { row =>
+            val obj = row.getStruct(0, 2)
+            (obj.getLong(0), obj.getLong(1))
+          }.toSeq.sorted
+          assert(values == Seq((0L, 1L), (1L, 2L)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62157: OBJECT and named_struct infer the same numeric field types") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true") {
+      val obj = sql("SELECT object('a', 1, 'b', 2.0) AS o")
+        .schema.head.dataType.asInstanceOf[SqlObjectType]
+      val struct = sql("SELECT named_struct('a', 1, 'b', 2.0) AS s")
+        .schema.head.dataType.asInstanceOf[StructType]
+      assert(obj.fields.map(_.dataType).toSeq == struct.fields.map(_.dataType).toSeq)
+      assert(obj.fields(1).dataType == DecimalType(2, 1))
+    }
+  }
+
+  test("SPARK-62157: both analyzers gate constructors and validate alias names") {
+    Seq(false, true).foreach { singlePass =>
+      withSQLConf(
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+          Seq(
+            "SELECT object('A', 1, 'a', 2)" -> "OBJECT_DUPLICATE_ATTRIBUTE",
+            "SELECT object(1 AS A, 2 AS a)" -> "OBJECT_DUPLICATE_ATTRIBUTE",
+            "SELECT object(1 AS ``)" -> "OBJECT_EMPTY_ATTRIBUTE_NAME"
+          ).foreach { case (query, condition) =>
+            assert(intercept[AnalysisException](sql(query)).getCondition == condition)
+          }
+          val empty = sql("SELECT object() AS o")
+          assert(empty.schema.head.dataType == SqlObjectType(Array.empty[StructField]))
+          val rows = empty.queryExecution.executedPlan.executeCollect()
+          assert(rows.length == 1 && rows.head.getStruct(0, 0).numFields == 0)
+        }
+        withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+          Seq("SELECT object('a', 1)", "SELECT object(1 AS a)", "SELECT object()")
+            .foreach { query =>
+              val error = intercept[SparkException] { sql(query) }
+              assert(error.getCondition == "FEATURE_NOT_ENABLED")
+            }
+          QueryTest.checkAnswer(sql("SELECT struct(1 AS a)"), Seq(Row(Row(1))),
+            checkToRDD = false)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62157: pretyped OBJECT internal rows remain readable with creation disabled") {
+    val objType = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val output = AttributeReference("o", objType, nullable = false)()
+      val relation = LocalRelation(Seq(output), Seq(InternalRow(InternalRow(7))))
+      val df = Dataset.ofRows(spark, relation)
+      assert(df.schema.head.dataType == objType)
+      val rows = df.queryExecution.executedPlan.executeCollect()
+      assert(rows.length == 1)
+      assert(rows.head.getStruct(0, 1).getInt(0) == 7)
+    }
+  }
+
+  test("SPARK-63310: createDataFrame, map and collect with an OBJECT column") {
+    // Existing values can be read while the type is disabled, and their names may differ only in
+    // case.
+    val objType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("a", StringType, nullable = true)))
+    val schema = new StructType().add("o", objType)
+    val rows = Seq(Row(Row(1L, "x")), Row(Row(2L, null)), Row(null))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      Seq(
+        spark.createDataFrame(java.util.Arrays.asList(rows: _*), schema),
+        spark.createDataFrame(spark.sparkContext.parallelize(rows), schema)).foreach { df =>
+        assert(df.schema == schema)
+        checkAnswer(df, rows)
+        val mapped = df.map((r: Row) => r, df.encoder)
+        assert(mapped.schema == schema)
+        checkAnswer(mapped, rows)
+      }
+    }
+  }
+
+  test("SPARK-63310: prune STRUCT fields next to an OBJECT column") {
+    val objType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("b", new StructType().add("q", IntegerType).add("r", StringType))))
+    val z = new StructType().add("q", IntegerType).add("r", StringType)
+    val objRow = Row(1L, Row(2, "x"))
+    val s = new StructType().add("o", objType).add("m", MapType(StringType, objType)).add("z", z)
+    val schema = new StructType().add("s", s)
+    val row = Row(Row(objRow, Map("k" -> objRow), Row(3, "y")))
+    withSQLConf(SQLConf.SERIALIZER_NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      val df = spark.createDataFrame(java.util.Arrays.asList(row), schema)
+      val mapped = df.map((r: Row) => r, df.encoder)
+      val out = mapped.select($"s.o", $"s.m", $"s.z.r")
+      val serialized = out.queryExecution.optimizedPlan.collect {
+        case s: SerializeFromObject => s.output.head.dataType.asInstanceOf[StructType]
+      }
+      assert(serialized.map(_("z").dataType.asInstanceOf[StructType].fieldNames.toSeq) ==
+        Seq(Seq("r")))
+      assert(out.schema("o").dataType == objType)
+      checkAnswer(out, Row(objRow, Map("k" -> objRow), "y"))
+    }
+  }
+
+  test("SPARK-63310: toJSON and Row.json with an OBJECT column") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val df = sql("SELECT object('a', 1, 'b', array(object('c', 'x'))) AS o")
+      val json = """{"o":{"a":1,"b":[{"c":"x"}]}}"""
+      assert(df.toJSON.collect().toSeq == Seq(json))
+      assert(df.head().json == json)
+    }
+  }
+
+  test("SPARK-62158: OBJECT field access with both analyzers and codegen modes") {
+    val (objType, casedType) = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "true") {
+      val inner = SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))
+      (SqlObjectType(Array(
+        StructField("A", LongType, nullable = false),
+        StructField("b", StringType, nullable = true),
+        StructField("inner", inner, nullable = true))),
+        SqlObjectType(Array(
+          StructField("C", IntegerType, nullable = false),
+          StructField("c", IntegerType, nullable = false))))
+    }
+    // A LocalRelation keeps the plan within what the single-pass analyzer supports.
+    val relation = LocalRelation(
+      Seq(AttributeReference("o", objType)(), AttributeReference("k", casedType)()),
+      Seq(
+        InternalRow(
+          InternalRow(1L, org.apache.spark.unsafe.types.UTF8String.fromString("x"), InternalRow(3)),
+          InternalRow(5, 6)),
+        InternalRow(null, InternalRow(7, 8))))
+    val df = Dataset.ofRows(spark, relation)
+    val structRelation = LocalRelation(
+      Seq(AttributeReference("o", StructType(objType.fields))(),
+        AttributeReference("k", StructType(casedType.fields))()),
+      relation.data)
+    // The single-pass analyzer cannot create views, so the views are created up front.
+    withTempView("t", "s") {
+      df.createOrReplaceTempView("t")
+      Dataset.ofRows(spark, structRelation).createOrReplaceTempView("s")
+      for {
+        singlePass <- Seq(false, true)
+        (wholeStage, factoryMode) <- Seq(("false", "NO_CODEGEN"), ("true", "CODEGEN_ONLY"))
+        // Field access needs no OBJECT creation, so it also works on pretyped values while
+        // OBJECT is disabled.
+        enabled <- Seq("true", "false")
+      } withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> enabled,
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode,
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        val q = sql("SELECT o.A, o.a, t.o.`b`, o.inner, o.inner.x FROM t")
+        assert(q.schema.map(_.dataType) ==
+          Seq(LongType, LongType, StringType, objType.fields(2).dataType, IntegerType))
+        // The RDD check goes through a deserializer the single-pass analyzer does not support.
+        QueryTest.checkAnswer(q,
+          Seq(Row(1L, 1L, "x", Row(3), 3), Row(null, null, null, null, null)), checkToRDD = false)
+        QueryTest.checkAnswer(
+          df.select(col("o.a"), col("o").getField("b"), col("o")("inner")("x")),
+          Seq(Row(1L, "x", 3), Row(null, null, null)), checkToRDD = false)
+        val missing = intercept[AnalysisException](df.select(col("o").getField("missing")))
+        assert(missing.getCondition == "FIELD_NOT_FOUND")
+        assert(missing.messageParameters ==
+          Map("fieldName" -> "`missing`", "fields" -> "`A`, `b`, `inner`"))
+        // Missing, ambiguous and case-mismatched names fail exactly as on a STRUCT view `s`
+        // with the same field names.
+        def assertStructErrorParity(query: String): Unit = {
+          val objectError = intercept[AnalysisException](sql(query.format("t")))
+          val structError = intercept[AnalysisException](sql(query.format("s")))
+          assert(objectError.getCondition == structError.getCondition, query)
+          assert(objectError.messageParameters ==
+            structError.messageParameters.map { case (k, v) => k -> v.replace("`s`", "`t`") },
+            query)
+        }
+        assertStructErrorParity("SELECT o.missing FROM %s")
+        assertStructErrorParity("SELECT k.c FROM %s")
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+          QueryTest.checkAnswer(sql("SELECT k.C, k.c FROM t"), Seq(Row(5, 6), Row(7, 8)),
+            checkToRDD = false)
+          assertStructErrorParity("SELECT o.a FROM %s")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62158: read attributes of an OBJECT built in a subquery") {
+    for ((wholeStage, factoryMode) <- Seq(("false", "NO_CODEGEN"), ("true", "CODEGEN_ONLY"))) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode) {
+        val subquery = "(SELECT object('a', id, 'b', IF(id = 1, NULL, id * 10)) AS o FROM range(3))"
+        checkAnswer(sql(s"SELECT o.b FROM $subquery"), Seq(Row(0L), Row(null), Row(20L)))
+        checkAnswer(
+          sql(s"SELECT o.a, o.b FROM $subquery WHERE o.a > 0"), Seq(Row(1L, null), Row(2L, 20L)))
+      }
+    }
+  }
+
+  test("SPARK-62158: typed map keeps the whole OBJECT when its fields are accessed") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.SERIALIZER_NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      val objType = SqlObjectType(Array(
+        StructField("A", LongType, nullable = false),
+        StructField("b", StringType, nullable = true)))
+      val z = new StructType().add("A", IntegerType).add("b", StringType).add("q", IntegerType)
+      Seq(
+        new StructType().add("o", objType).add("z", z),
+        new StructType().add("z", z).add("o", objType)).foreach { s =>
+        val schema = new StructType().add("s", s)
+        val sRow = if (s.fieldNames.head == "o") {
+          Row(Row(1L, "x"), Row(7, "y", 9))
+        } else {
+          Row(Row(7, "y", 9), Row(1L, "x"))
+        }
+        val df = spark.createDataFrame(java.util.Arrays.asList(Row(sRow)), schema)
+        val mapped = df.map((r: Row) => r)(df.encoder)
+        // The STRUCT sibling is pruned while the OBJECT stays whole, so field ordinals still match.
+        val pruned = mapped.select(col("s.o.b"), col("s.o.A"), col("s.z.q"))
+        val serializer = pruned.queryExecution.optimizedPlan.collectFirst {
+          case p: org.apache.spark.sql.catalyst.plans.logical.SerializeFromObject => p
+        }.get
+        val prunedType = serializer.output.head.dataType.asInstanceOf[StructType]
+        assert(prunedType("o").dataType == objType)
+        assert(prunedType("z").dataType == new StructType().add("q", IntegerType))
+        checkAnswer(pruned, Row("x", 1L, 9) :: Nil)
+        checkAnswer(mapped.select(col("s.o.b")), Row("x") :: Nil)
+      }
+    }
+  }
+
+  test("SPARK-62158: OBJECT fields read through generators and lambdas stay whole") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      val objType = SqlObjectType(Array(
+        StructField("a", IntegerType, nullable = false),
+        StructField("b", StringType, nullable = true)))
+      val elemType = new StructType().add("o", objType).add("t", IntegerType)
+      val schema = new StructType().add("arr", ArrayType(elemType))
+        .add("objs", ArrayType(objType))
+      val df = spark.createDataFrame(java.util.Arrays.asList(Row(
+        Seq(Row(Row(1, "x"), 10), Row(Row(2, "y"), 20)), Seq(Row(3, "z")))), schema)
+      // The typed map adds a serializer, so serializer pruning also sees the lambda accesses.
+      val mapped = df.map((r: Row) => r)(df.encoder)
+      for {
+        schemaPruning <- Seq("true", "false")
+        exprPruning <- Seq("true", "false")
+        serializerPruning <- Seq("true", "false")
+        d <- Seq(df, mapped)
+      } withSQLConf(
+          SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> schemaPruning,
+          SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> exprPruning,
+          SQLConf.SERIALIZER_NESTED_SCHEMA_PRUNING_ENABLED.key -> serializerPruning) {
+        val exploded = d.select(explode(col("arr")).as("c"))
+        checkAnswer(exploded.select(col("c.o.a")), Row(1) :: Row(2) :: Nil)
+        checkAnswer(exploded.select(col("c.o.b"), col("c.t")), Row("x", 10) :: Row("y", 20) :: Nil)
+        checkAnswer(exploded.select(col("c.o.a"), col("c.o")),
+          Row(1, Row(1, "x")) :: Row(2, Row(2, "y")) :: Nil)
+        checkAnswer(d.select(explode(col("objs")).as("e")).select(col("e.a"), col("e.b")),
+          Row(3, "z"))
+        checkAnswer(d.selectExpr("transform(arr, x -> x.o.a)"), Row(Seq(1, 2)))
+        checkAnswer(d.selectExpr("transform(arr, x -> x.o.a)", "transform(arr, x -> x.o)"),
+          Row(Seq(1, 2), Seq(Row(1, "x"), Row(2, "y"))))
+        checkAnswer(d.selectExpr("transform(arr, x -> x.o.b)", "arr[0].o.a"),
+          Row(Seq("x", "y"), 1))
+        checkAnswer(d.selectExpr("filter(arr, x -> x.o.a > 1)", "exists(arr, x -> x.o.b = 'x')"),
+          Row(Seq(Row(Row(2, "y"), 20)), true))
+      }
+      // Collection-wide extraction is not supported on ARRAY<OBJECT>: the name is an array index.
+      val e = intercept[AnalysisException](df.selectExpr("objs.a"))
+      assert(e.getCondition == "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", e.getMessage)
+      assert(e.messageParameters("sqlExpr") == "\"objs[a]\"", e.getMessage)
+    }
   }
 
   test("array with column name") {
@@ -4517,6 +5008,42 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         start = 11,
         stop = 11)
     )
+  }
+
+  test("SPARK-62959: map_filter codegen") {
+    val df = Seq(
+      (Some(Map("a" -> 1, "b" -> 2, "c" -> 3)), Some(Map("d" -> 4)), 1),
+      (Some(Map("a" -> 1)), Some(Map("c" -> 4)), 2),
+      (None, Some(Map("x" -> 5)), 3),
+      (Some(Map.empty[String, Int]), Some(Map.empty[String, Int]), 4)
+    ).toDF("m1", "m2", "threshold")
+
+    def query: DataFrame = df.selectExpr(
+      "map_filter(map_concat(m1, m2), (k, v) -> v > threshold)",
+      "map_filter(m1, (k, v) -> length(k) >= threshold)")
+
+    val expected = Seq(
+      Row(
+        Map[String, Any]("b" -> 2, "c" -> 3, "d" -> 4),
+        Map[String, Any]("a" -> 1, "b" -> 2, "c" -> 3)),
+      Row(Map[String, Any]("c" -> 4), Map.empty[String, Any]),
+      Row(null, null),
+      Row(Map.empty[String, Any], Map.empty[String, Any]))
+
+    // A local relation runs the projection inside whole-stage codegen.
+    withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+      val codegenQuery = query
+      assert(codegenQuery.queryExecution.executedPlan.exists(_.isInstanceOf[WholeStageCodegenExec]),
+        "expected the map_filter query to run inside whole-stage codegen")
+      checkAnswer(codegenQuery, expected)
+    }
+
+    // With whole-stage codegen disabled and NO_CODEGEN, interpreted eval gives the same results.
+    withSQLConf(
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN") {
+      checkAnswer(query, expected)
+    }
   }
 
   test("filter function - array for primitive type not containing null") {

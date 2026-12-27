@@ -519,10 +519,14 @@ class Dataset[T] private[sql](
   def as[U : Encoder]: Dataset[U] = Dataset[U](sparkSession, logicalPlan)
 
   /** @inheritdoc */
-  def to(schema: StructType): DataFrame = withPlan {
-    val replaced = CharVarcharUtils.failIfHasCharVarchar(schema).asInstanceOf[StructType]
-    Project.matchSchema(logicalPlan, replaced, sparkSession.sessionState.conf)
-  }
+  def to(schema: StructType): DataFrame = to(schema, allowTimePrecisionNarrowing = false)
+
+  private[sql] def to(schema: StructType, allowTimePrecisionNarrowing: Boolean): DataFrame =
+    withPlan {
+      val replaced = CharVarcharUtils.failIfHasCharVarchar(schema).asInstanceOf[StructType]
+      Project.matchSchema(
+        logicalPlan, replaced, sparkSession.sessionState.conf, allowTimePrecisionNarrowing)
+    }
 
   /** @inheritdoc */
   @scala.annotation.varargs
@@ -1651,6 +1655,13 @@ class Dataset[T] private[sql](
 
   /** @inheritdoc */
   def collect(): Array[T] = withAction("collect", queryExecution)(collectFromPlan)
+
+  /**
+   * Returns all rows as Catalyst internal rows, tracked as a "collect" action like `collect()`.
+   * Each value keeps its internal form, such as a `UTF8String` with the exact bytes of a string.
+   */
+  private[sql] def collectInternalRows(): Array[InternalRow] =
+    withAction("collect", queryExecution)(_.executeCollect())
 
   /** @inheritdoc */
   def collectAsList(): java.util.List[T] = withAction("collectAsList", queryExecution) { plan =>

@@ -27,6 +27,7 @@ Data Types
 
     ArrayType
     BinaryType
+    UuidType
     BooleanType
     ByteType
     DataType

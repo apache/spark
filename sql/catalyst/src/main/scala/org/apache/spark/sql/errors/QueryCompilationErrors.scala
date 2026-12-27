@@ -811,7 +811,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def fieldNumberMismatchForDeserializerError(
-      schema: StructType, maxOrdinal: Int): Throwable = {
+      schema: DataType, maxOrdinal: Int): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_DESERIALIZER.FIELD_NUMBER_MISMATCH",
       messageParameters = Map(
@@ -1886,7 +1886,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def dataTypeUnsupportedByExtractValueError(
       dataType: DataType, extraction: Expression, child: Expression): Throwable = {
     dataType match {
-      case StructType(_) =>
+      case StructLike(_) =>
         new AnalysisException(
           errorClass = "INVALID_EXTRACT_FIELD_TYPE",
           messageParameters = Map("extraction" -> toSQLExpr(extraction)))
@@ -4845,6 +4845,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = origin)
   }
 
+  def materializedCTEInTimeTravelTimestampError(cteName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP",
+      messageParameters = Map("cteName" -> toSQLId(cteName)),
+      origin = origin)
+  }
+
   def optionalReferenceInDmlNotSupportedError(statement: String, origin: Origin): Throwable = {
     new AnalysisException(
       errorClass = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
@@ -5622,6 +5629,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def unsupportedTimeTypeError(): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_TIME_TYPE",
+      messageParameters = Map.empty)
+  }
+
+  def unsupportedUuidTypeError(): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_UUID_TYPE",
       messageParameters = Map.empty)
   }
 

@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.expressions.variant._
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, DateTimeUtils, GenericArrayData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, ArrayData, DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.RowToColumnConverter
 import org.apache.spark.sql.execution.datasources.VariantMetadata
@@ -35,6 +35,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.types.variant._
 import org.apache.spark.types.variant.VariantUtil.Type
 import org.apache.spark.unsafe.types._
+import org.apache.spark.util.collection.{KVArraySortDataFormat, Sorter}
 
 case class SparkShreddedRow(row: SpecializedGetters) extends ShreddingUtils.ShreddedRow {
   override def isNullAt(ordinal: Int): Boolean = row.isNullAt(ordinal)
@@ -354,6 +355,27 @@ private[this] final class MapReader(
   } else {
     null
   }
+  // A key collation without binary equality can make two field names equal, and the map then
+  // applies `spark.sql.mapKeyDedupPolicy`, see `VariantGet.buildMap`. Its LAST_WIN keeps the first
+  // of the keys, so the fields go in the order of the variant object, sorted by name, as for a
+  // cast after a scan that reads the whole variant. As the scan does not defer a duplicate key
+  // error, `PushVariantIntoScan` does not push a strict cast to such a map when it defers cast
+  // errors.
+  private[this] val sortFields =
+    VariantGet.deduplicatesMapKeys(targetType, castArgs.allowDuplicateMapKeys)
+  // Such a map is built with one builder for every row, as `from` leaves it fresh also when it
+  // fails, and its fields are sorted as an array of name and value pairs.
+  private[this] val mapBuilder = if (sortFields) {
+    new ArrayBasedMapBuilder(targetType.keyType, targetType.valueType)
+  } else {
+    null
+  }
+  private[this] val fieldSorter = if (sortFields) {
+    new Sorter(new KVArraySortDataFormat[UTF8String, AnyRef])
+  } else {
+    null
+  }
+  private[this] val fieldNameOrder: java.util.Comparator[UTF8String] = _.binaryCompare(_)
 
   override def readFromTyped(row: InternalRow, topLevelMetadata: Array[Byte]): Any = {
     if (schema.objectSchema == null) return invalidCast(row, topLevelMetadata)
@@ -394,12 +416,32 @@ private[this] final class MapReader(
       mapLength += 1
       i += 1
     }
-    // Need to shrink the arrays if there are missing shredded fields.
-    if (mapLength < keyArray.length) {
-      keyArray = keyArray.slice(0, mapLength)
-      valueArray = valueArray.slice(0, mapLength)
+    if (sortFields) {
+      val fields = new Array[AnyRef](2 * mapLength)
+      i = 0
+      while (i < mapLength) {
+        fields(2 * i) = keyArray(i)
+        fields(2 * i + 1) = valueArray(i).asInstanceOf[AnyRef]
+        i += 1
+      }
+      fieldSorter.sort(fields, 0, mapLength, fieldNameOrder)
+      val sortedKeys = new Array[UTF8String](mapLength)
+      val sortedValues = new Array[Any](mapLength)
+      i = 0
+      while (i < mapLength) {
+        sortedKeys(i) = fields(2 * i).asInstanceOf[UTF8String]
+        sortedValues(i) = fields(2 * i + 1)
+        i += 1
+      }
+      VariantGet.buildMap(sortedKeys, sortedValues, mapBuilder, castArgs)
+    } else {
+      if (mapLength < keyArray.length) {
+        // Need to shrink the arrays if there are missing shredded fields.
+        keyArray = keyArray.slice(0, mapLength)
+        valueArray = valueArray.slice(0, mapLength)
+      }
+      ArrayBasedMapData(keyArray, valueArray)
     }
-    ArrayBasedMapData(keyArray, valueArray)
   }
 }
 
@@ -779,7 +821,8 @@ case object SparkShreddingUtils {
             val reader = ParquetVariantReader(schema, f.dataType, VariantCastArgs(
               metadata.failOnError,
               Some(metadata.timeZoneId),
-              DateTimeUtils.getZoneId(metadata.timeZoneId)),
+              DateTimeUtils.getZoneId(metadata.timeZoneId),
+              metadata.allowDuplicateMapKeys),
               isTopLevelUnshredded = schemaPath.isEmpty && inputSchema.isUnshredded)
             val castErrorOrdinal = companionIdxByDataName.getOrElse(f.name, -1)
             if (castErrorOrdinal >= 0) {

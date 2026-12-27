@@ -24,6 +24,8 @@ import pickle
 import re
 import sys
 import unittest
+import uuid
+from collections import deque
 from dataclasses import asdict, dataclass
 
 from pyspark.errors import (
@@ -34,6 +36,7 @@ from pyspark.errors import (
     PySparkRuntimeError,
     PySparkTypeError,
     PySparkValueError,
+    PythonException,
     SparkRuntimeException,
 )
 from pyspark.sql import Row
@@ -50,6 +53,7 @@ from pyspark.sql.types import (
     DayTimeIntervalType,
     DecimalType,
     DoubleType,
+    FileRef,
     FileType,
     FileTypeMode,
     FloatType,
@@ -71,6 +75,7 @@ from pyspark.sql.types import (
     TimestampType,
     TimeType,
     UserDefinedType,
+    UuidType,
     VarcharType,
     VariantType,
     VariantVal,
@@ -80,6 +85,7 @@ from pyspark.sql.types import (
     _array_type_mappings,
     _array_unsigned_int_typecode_ctype_mappings,
     _check_no_char_varchar,
+    _create_converter,
     _create_row,
     _infer_type,
     _make_type_verifier,
@@ -93,7 +99,8 @@ from pyspark.testing.objects import (
     PythonOnlyUDT,
 )
 from pyspark.testing.sqlutils import ReusedSQLTestCase
-from pyspark.testing.utils import PySparkErrorTestUtils
+from pyspark.testing.utils import PySparkErrorTestUtils, have_pandas, have_pyarrow
+from pyspark.util import PythonEvalType
 
 
 class TypesTestsMixin:
@@ -3720,6 +3727,32 @@ class TypesTestsMixin:
 
 
 class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
+    def test_uuid_type(self):
+        from pyspark.sql.types import _parse_datatype_json_string
+
+        dt = UuidType()
+        self.assertEqual(dt.simpleString(), "uuid")
+        self.assertEqual(dt.json(), '"uuid"')
+        self.assertEqual(_parse_datatype_json_string(dt.json()), dt)
+        self.assertIsNone(dt.toInternal(None))
+        self.assertIsNone(dt.fromInternal(None))
+        for value in (
+            uuid.UUID(int=0),
+            uuid.UUID("00112233-4455-6677-8899-aabbccddeeff"),
+            uuid.UUID(int=(1 << 128) - 1),
+        ):
+            self.assertEqual(dt.toInternal(value), value.bytes)
+            self.assertEqual(dt.fromInternal(value.bytes), value)
+            self.assertEqual(dt.fromInternal(bytearray(value.bytes)), value)
+            _make_type_verifier(dt)(value)
+        for invalid in (str(uuid.UUID(int=0)), bytes(16), 0):
+            with self.assertRaises(PySparkTypeError) as err:
+                _make_type_verifier(dt)(invalid)
+            self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+        for length in (0, 15, 17):
+            with self.assertRaises(ValueError):
+                dt.fromInternal(bytes(length))
+
     def test_from_json_does_not_mutate_collation_metadata(self):
         import copy
 
@@ -4472,7 +4505,520 @@ class DataTypeVerificationTests(unittest.TestCase, PySparkErrorTestUtils):
         self.assertEqual(repr(struct_field), "StructField('c1', StringType(), True)")
 
 
+# UDTs must be importable by name when Spark reconstructs the result schema.
+class _Id:
+    def __init__(self, value):
+        self.value = value
+
+
+class _IdStorage(UserDefinedType):
+    @classmethod
+    def module(cls):
+        return cls.__module__
+
+    def serialize(self, obj):
+        return obj.value
+
+    def deserialize(self, datum):
+        return _Id(datum)
+
+
+class _IdType(_IdStorage):
+    @classmethod
+    def sqlType(cls):
+        return UuidType()
+
+
+class _IdsType(_IdStorage):
+    @classmethod
+    def sqlType(cls):
+        return ArrayType(UuidType())
+
+
 class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
+    def test_uuid_inference_with_column_names(self):
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        rows = [(value,), (None,)]
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            df = self.spark.createDataFrame(rows, ["id"])
+            self.assertEqual(df.schema, StructType().add("id", UuidType()))
+            self.assertEqual(df.collect(), rows)
+            self.assertEqual(df.selectExpr("CAST(id AS STRING)").first()[0], str(value))
+
+    def test_uuid_inferred_schema(self):
+        nil = uuid.UUID(int=0)
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        maximum = uuid.UUID(int=(1 << 128) - 1)
+        rows = [
+            Row(id=None, items=[], lookup={}),
+            Row(id=nil, items=[None, Row(id=value)], lookup={nil: maximum, value: None}),
+            Row(id=maximum, items=[Row(id=None)], lookup=None),
+        ]
+        schema = (
+            StructType()
+            .add("id", UuidType())
+            .add("items", ArrayType(StructType().add("id", UuidType())))
+            .add("lookup", MapType(UuidType(), UuidType()))
+        )
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.pyspark.inferNestedDictAsStruct.enabled": False,
+                "spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled": False,
+                "spark.sql.pyspark.legacy.inferMapTypeFromFirstPair.enabled": False,
+            }
+        ):
+            rdd = self.sc.parallelize(rows, 2)
+            for data, ratio in [(rows, None), (rdd, None), (rdd, 1.0)]:
+                with self.subTest(local=data is rows, samplingRatio=ratio):
+                    df = self.spark.createDataFrame(data, samplingRatio=ratio)
+                    self.assertEqual(df.schema, schema)
+                    self.assertEqual(df.collect(), rows)
+
+    def test_uuid_inferred_schema_disabled(self):
+        rows = [([uuid.UUID(int=0)],)]
+        with self.sql_conf({"spark.sql.uuidType.enabled": False}):
+            for data in (rows, self.sc.parallelize(rows)):
+                with self.subTest(local=data is rows):
+                    with self.assertRaises(AnalysisException) as err:
+                        self.spark.createDataFrame(data, ["ids"])
+                    self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
+
+    def test_uuid_inference_validates_misplaced_values_when_disabled(self):
+        u1, u2 = uuid.UUID(int=1), uuid.UUID(int=2)
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": False,
+                "spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled": True,
+                "spark.sql.pyspark.legacy.inferMapTypeFromFirstPair.enabled": True,
+                "spark.sql.pyspark.inferNestedDictAsStruct.enabled": False,
+            }
+        ):
+            for rows in [
+                [Row(a=u1, b="s"), Row(b="t", a=u2)],
+                [([u1, 1],)],
+                [({"a": u1, "b": 1},)],
+            ]:
+                with self.subTest(rows=rows):
+                    with self.assertRaises(PySparkTypeError) as err:
+                        self.spark.createDataFrame(rows)
+                    self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+
+    def test_uuid_inference_preserves_string_and_binary(self):
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        rows = [(str(value), value.bytes, bytearray(value.bytes))]
+        schema = (
+            StructType()
+            .add("text", StringType())
+            .add("raw", BinaryType())
+            .add("mutable", BinaryType())
+        )
+        for enabled in (False, True):
+            with self.sql_conf({"spark.sql.uuidType.enabled": enabled}):
+                df = self.spark.createDataFrame(rows, schema.names)
+                self.assertEqual(df.schema, schema)
+                self.assertEqual(df.collect(), rows)
+
+    def test_uuid_inference_rejects_mixed_types(self):
+        value = uuid.UUID(int=0)
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            for other in (str(value), value.bytes, 0):
+                for pair in [(value, other), (other, value)]:
+                    with self.subTest(pair=pair):
+                        with self.assertRaises(PySparkTypeError) as err:
+                            self.spark.createDataFrame([(v,) for v in pair])
+                        self.assertEqual(err.exception.getCondition(), "CANNOT_MERGE_TYPE")
+
+            for pair in [(1, "x"), ("x", 1), ("x", "y")]:
+                df = self.spark.createDataFrame([(v,) for v in pair], ["s"])
+                self.assertEqual(df.schema, StructType().add("s", StringType()))
+
+    def test_uuid_inference_rejects_reordered_fields(self):
+        value = uuid.UUID(int=1)
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            for rows in [
+                [Row(a=value, b="s"), Row(b=None, a=uuid.UUID(int=2))],
+                [Row(a=1, b=None), Row(b=[value], a=None)],
+            ]:
+                with self.subTest(rows=rows):
+                    with self.assertRaises(PySparkTypeError) as err:
+                        self.spark.createDataFrame(rows)
+                    self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+
+    def test_uuid_inference_validates_unsampled_values(self):
+        value = uuid.UUID(int=1)
+        with (
+            self.sql_conf(
+                {
+                    "spark.sql.uuidType.enabled": True,
+                    "spark.sql.pyspark.inferNestedDictAsStruct.enabled": False,
+                }
+            ),
+            self.quiet(),
+        ):
+            # RDD inference normally sees only the first row.
+            for pair in [
+                (value, str(value)),
+                (str(value), value),
+                (value.bytes, value),
+                ({"a": 1}, {"b": value}),
+                ({1: 2}, {value: 3}),
+                ("x", {value: 1}),
+                ("x", {"a": value}),
+                ("x", (1, value)),
+                ("x", {value}),
+                ("x", frozenset({value})),
+                ("x", deque([value])),
+                (1, [value]),
+                (1, (value,)),
+                (1, {"k": value}),
+                ([1, 2], {"k": value}),
+            ]:
+                with self.subTest(pair=pair):
+                    rdd = self.sc.parallelize([(v,) for v in pair], 2)
+                    with self.assertRaisesRegex(PythonException, "FIELD_DATA_TYPE_UNACCEPTABLE"):
+                        self.spark.createDataFrame(rdd).collect()
+
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled": True,
+            }
+        ):
+            for items in [
+                [value, value.bytes],
+                [str(value), value],
+                ["x", [value]],
+                ["x", {value}],
+                [1, [value]],
+            ]:
+                with self.subTest(items=items):
+                    with self.assertRaises(PySparkTypeError) as err:
+                        self.spark.createDataFrame([(items,)])
+                    self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+
+    def test_uuid_inference_validates_unsampled_map_entries(self):
+        value = uuid.UUID(int=1)
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.pyspark.inferNestedDictAsStruct.enabled": False,
+                "spark.sql.pyspark.legacy.inferMapTypeFromFirstPair.enabled": True,
+            }
+        ):
+            for mapping in ({"a": "x", "b": value}, {1: 2, value: 3}):
+                with self.subTest(mapping=mapping):
+                    with self.assertRaises(PySparkTypeError) as err:
+                        self.spark.createDataFrame([(mapping,)])
+                    self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+
+    def test_uuid_inference_preserves_string_coercion(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            rows = [("x",), ({"a": 1},), ({1, 2},), (True,), (42,), (None,)]
+            rdd = self.sc.parallelize(rows, 2)
+            self.assertEqual(
+                self.spark.createDataFrame(rdd).collect(),
+                [("x",), ("{'a': 1}",), (str({1, 2}),), ("true",), ("42",), (None,)],
+            )
+            rdd = self.sc.parallelize([(1,), ([2],)], 2)
+            self.assertEqual(self.spark.createDataFrame(rdd).collect(), [(1,), (None,)])
+
+    def test_uuid_inference_checks_nested_collections(self):
+        value = uuid.UUID(int=1)
+        mapping = {value: "v", "k": value}
+        cycle = []
+        cycle.append(cycle)
+        for data_type in (LongType(), StringType()):
+            convert = _create_converter(data_type, check_uuid=True)
+            for obj in [mapping.keys(), mapping.values(), mapping.items(), [deque([{value}])]]:
+                with self.subTest(data_type=data_type, obj=obj):
+                    with self.assertRaises(PySparkTypeError) as err:
+                        convert(obj)
+                    self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+        self.assertEqual(_create_converter(StringType(), check_uuid=True)(cycle), str(cycle))
+
+    def test_uuid_inference_rejects_wrong_collection_shapes(self):
+        value = uuid.UUID(int=1)
+        for data_type, inputs in [
+            (ArrayType(LongType()), [5, value, {"k": value}]),
+            (ArrayType(StringType()), [{"k": value}]),
+            (MapType(LongType(), LongType()), [5, [1, 2]]),
+            (MapType(StringType(), UuidType()), [value, [None]]),
+        ]:
+            convert = _create_converter(data_type, check_uuid=True)
+            for obj in inputs:
+                with self.subTest(data_type=data_type, obj=obj):
+                    with self.assertRaises(PySparkTypeError) as err:
+                        convert(obj)
+                    self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+                    self.assertEqual(
+                        err.exception.getMessageParameters()["data_type"], str(data_type)
+                    )
+
+        for data_type in (ArrayType(LongType()), MapType(LongType(), LongType())):
+            self.assertEqual(_create_converter(data_type)(5), 5)
+
+    def test_uuid_inference_preserves_row_width_checks(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}), self.quiet():
+            rdd = self.sc.parallelize([(1,), (2, 3)], 2)
+            with self.assertRaisesRegex(PythonException, "FIELD_STRUCT_LENGTH_MISMATCH"):
+                self.spark.createDataFrame(rdd).collect()
+
+    def test_uuid_inference_preserves_primitive_collections(self):
+        class NoIteration(array.array):
+            def __iter__(self):
+                raise AssertionError("A primitive typed array does not need a UUID scan")
+
+        convert = _create_converter(ArrayType(LongType()), check_uuid=True)
+        for values in ([1, 2], (1, 2), array.array("l", [1, 2]), NoIteration("l", [1, 2])):
+            self.assertIs(convert(values), values)
+        mapping = {1: 2}
+        self.assertIs(_create_converter(_infer_type(mapping), check_uuid=True)(mapping), mapping)
+        for element_type in (UuidType(), ArrayType(LongType())):
+            convert = _create_converter(ArrayType(element_type), check_uuid=True)
+            with self.assertRaises(PySparkTypeError) as err:
+                convert(array.array("l", [1]))
+            self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+
+    def test_uuid_inference_rejects_subclass(self):
+        class CustomUUID(uuid.UUID):
+            pass
+
+        value = CustomUUID(int=1)
+        with self.subTest(enabled=False), self.sql_conf({"spark.sql.uuidType.enabled": False}):
+            df = self.spark.createDataFrame([(value,)], ["id"])
+            self.assertEqual(df.schema, StructType().add("id", StructType()))
+            self.assertEqual(df.collect(), [Row(id=Row())])
+
+        with self.subTest(enabled=True), self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            with self.assertRaises(PySparkTypeError) as err:
+                self.spark.createDataFrame([(value,)], ["id"])
+            self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+
+        for first in (1, Row(x=1), uuid.UUID(int=0)):
+            with self.subTest(first=first):
+                convert = _create_converter(_infer_type(first), check_uuid=True)
+                with self.assertRaises(PySparkTypeError) as err:
+                    convert(value)
+                self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+
+    def test_uuid_inference_preserves_udt_subclass(self):
+        class UserId(uuid.UUID):
+            __UDT__ = _IdType()
+
+            @property
+            def value(self):
+                return uuid.UUID(int=self.int)
+
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            value = UserId(int=1)
+            df = self.spark.createDataFrame([(value,)], ["id"])
+            self.assertEqual(df.schema, StructType().add("id", _IdType()))
+            self.assertEqual(df.first().id.value, value.value)
+
+    def test_uuid_inference_checks_scalar_values(self):
+        value = uuid.UUID(int=1)
+        for data_type in (LongType(), StringType(), NullType(), _IdType()):
+            convert = _create_converter(data_type, check_uuid=True)
+            self.assertIsNone(convert(None))
+            with self.assertRaises(PySparkTypeError) as err:
+                convert(value)
+            self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+        self.assertIsNone(_create_converter(NullType(), check_uuid=True)(1))
+
+    def test_uuid_inference_preserves_variant_and_file_values(self):
+        value = uuid.UUID(int=1)
+        for obj in (VariantVal.parseJson('{"a": 1}'), FileRef("/a.pdf")):
+            convert = _create_converter(_infer_type(obj), check_uuid=True)
+            self.assertIs(convert(obj), obj)
+            for invalid in (value, [value]):
+                with self.assertRaises(PySparkTypeError) as err:
+                    convert(invalid)
+                self.assertEqual(err.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE")
+
+    def test_uuid_inference_rejects_null_map_keys(self):
+        value = uuid.UUID(int=0)
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.pyspark.inferNestedDictAsStruct.enabled": False,
+            }
+        ):
+            for key in (value, "key"):
+                with self.assertRaises(PySparkValueError) as err:
+                    self.spark.createDataFrame([({key: value, None: value},)])
+                self.assertEqual(err.exception.getCondition(), "FIELD_NOT_NULLABLE")
+
+    def test_uuid_explicit_schema(self):
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        schema = (
+            StructType()
+            .add("id", UuidType())
+            .add("ids", ArrayType(UuidType()))
+            .add("lookup", MapType(UuidType(), UuidType()))
+        )
+        rows = [(value, [None, value], {value: value}), (None, [], {})]
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            self.assertEqual(DataType.fromDDL("UUID"), UuidType())
+            df = self.spark.createDataFrame(rows, schema)
+            self.assertEqual(df.schema, schema)
+            for as_bytes in (False, True):
+                with self.sql_conf({"spark.sql.execution.pyspark.binaryAsBytes": as_bytes}):
+                    self.assertEqual(df.collect(), rows)
+            self.assertEqual(df.selectExpr("CAST(id AS STRING)").first()[0], str(value))
+            self.assertEqual(self.spark.sql(f"SELECT UUID '{value}'").first()[0], value)
+
+    def test_uuid_udt_schema_verification(self):
+        value = uuid.UUID(int=7)
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            for storage, data in [(_IdType(), value), (_IdsType(), [value, None])]:
+                obj = _Id(data)
+                obj.__UDT__ = storage
+                df = self.spark.createDataFrame([(obj,)], StructType().add("id", storage))
+                self.assertEqual(df.first().id.value, data)
+                obj.value = "invalid"
+                with self.assertRaises(PySparkTypeError):
+                    _make_type_verifier(storage)(obj)
+
+    def test_uuid_udt_json_keys_and_cast(self):
+        key = _Id(uuid.UUID(int=7))
+        key.__UDT__ = _IdType()
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            schema = StructType().add("id", _IdType()).add("m", MapType(_IdType(), IntegerType()))
+            df = self.spark.createDataFrame([(key, {key: 1})], schema)
+            with self.assertRaises(AnalysisException) as err:
+                df.select(F.to_json("m")).collect()
+            self.assertEqual(
+                err.exception.getCondition(), "DATATYPE_MISMATCH.CANNOT_CONVERT_TO_JSON"
+            )
+        with self.sql_conf({"spark.sql.uuidType.enabled": False}):
+            with self.assertRaises(AnalysisException) as err:
+                df.select(F.col("id").cast("string")).collect()
+            self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
+
+    def test_uuid_udf_disabled_with_other_previews_enabled(self):
+        with self.sql_conf(
+            {
+                "spark.sql.fileType.enabled": True,
+                "spark.sql.vectorType.enabled": True,
+                "spark.sql.uuidType.enabled": False,
+            }
+        ):
+            make_id = F.udf(lambda: uuid.UUID(int=0), UuidType(), useArrow=False)
+            with self.assertRaises(AnalysisException) as err:
+                self.spark.range(1).select(make_id()).collect()
+            self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
+
+    def test_uuid_udf_arguments(self):
+        value = uuid.UUID(int=7)
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDF.arrow.enabled": True,
+            }
+        ):
+            df = self.spark.createDataFrame([(value,)], "id UUID")
+            as_hex = F.udf(lambda u: u.hex, "string")
+            is_uuid = F.udf(lambda a: int(isinstance(a[0], uuid.UUID)), "int")
+            if have_pandas and have_pyarrow:
+                self.assertEqual(as_hex.evalType, PythonEvalType.SQL_ARROW_BATCHED_UDF)
+                self.assertEqual(is_uuid.evalType, PythonEvalType.SQL_ARROW_BATCHED_UDF)
+            self.assertEqual(df.select(as_hex("id")).first()[0], value.hex)
+            self.assertEqual(df.select(is_uuid(F.array("id"))).first()[0], 1)
+
+    def test_uuid_udtf_declared_result(self):
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDTF.arrow.enabled": True,
+            }
+        ):
+
+            @F.udtf(returnType="id UUID")
+            class MakeId:
+                def eval(self):
+                    yield (uuid.UUID(int=7),)
+
+            if have_pandas and have_pyarrow:
+                self.assertEqual(MakeId.evalType, PythonEvalType.SQL_ARROW_TABLE_UDF)
+            self.assertEqual(MakeId().collect(), [(uuid.UUID(int=7),)])
+
+    def test_uuid_udtf_analyzed_result(self):
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDTF.arrow.enabled": True,
+            }
+        ):
+
+            @F.udtf
+            class MakeId:
+                @staticmethod
+                def analyze():
+                    return F.AnalyzeResult(StructType().add("id", UuidType()))
+
+                def eval(self):
+                    yield (uuid.UUID(int=7),)
+
+            if have_pandas and have_pyarrow:
+                self.assertEqual(MakeId.evalType, PythonEvalType.SQL_ARROW_TABLE_UDF)
+            self.assertEqual(MakeId().collect(), [(uuid.UUID(int=7),)])
+
+    def test_uuid_udtf_argument(self):
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDTF.arrow.enabled": True,
+            }
+        ):
+
+            @F.udtf(returnType="hex STRING")
+            class AsHex:
+                def eval(self, u):
+                    yield (u.hex,)
+
+            value = uuid.UUID(int=7)
+            if have_pandas and have_pyarrow:
+                self.assertEqual(AsHex.evalType, PythonEvalType.SQL_ARROW_TABLE_UDF)
+            self.assertEqual(AsHex(F.lit(str(value)).cast("uuid")).collect(), [(value.hex,)])
+
+    def test_uuid_udf_return_type(self):
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDF.arrow.enabled": True,
+            }
+        ):
+            value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+            df = self.spark.createDataFrame([(value,), (None,)], "id UUID")
+            for result in (UuidType(), "UUID"):
+                identity = F.udf(lambda x: x, result)
+                self.assertEqual(df.select(identity("id")).collect(), [(value,), (None,)])
+            wrap = F.udf(lambda x: [x], ArrayType(UuidType()))
+            self.assertEqual(df.select(wrap("id")).collect(), [([value],), ([None],)])
+
+    def test_uuid_udf_explicit_arrow(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            if have_pandas and have_pyarrow:
+                with self.assertRaises(PySparkNotImplementedError) as err:
+                    F.udf(lambda x: x, UuidType(), useArrow=True)
+                self.assertEqual(err.exception.getCondition(), "NOT_IMPLEMENTED")
+            else:
+                with self.assertWarnsRegex(RuntimeWarning, "Falling back"):
+                    identity = F.udf(lambda x: x, UuidType(), useArrow=True)
+                value = uuid.UUID(int=7)
+                df = self.spark.createDataFrame([(value,)], "id UUID")
+                self.assertEqual(df.select(identity("id")).first()[0], value)
+
+    def test_uuid_explicit_schema_disabled(self):
+        value = uuid.UUID(int=0)
+        with self.sql_conf({"spark.sql.uuidType.enabled": False}):
+            with self.assertRaises(AnalysisException) as err:
+                self.spark.createDataFrame(
+                    [([value],)], StructType().add("ids", ArrayType(UuidType()))
+                )
+            self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
+
     def test_vector_data_type_ddl(self):
         with self.sql_conf({"spark.sql.vectorType.enabled": True}):
             embedding = VectorDataType(FloatType(), 768)

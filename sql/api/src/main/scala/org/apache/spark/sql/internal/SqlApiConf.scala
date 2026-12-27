@@ -62,7 +62,9 @@ private[sql] trait SqlApiConf {
   def legacyParameterSubstitutionConstantsOnly: Boolean
   def legacyIdentifierClauseOnly: Boolean
   def timestampNanosTypesEnabled: Boolean
+  def objectTypeEnabled: Boolean
   def isFileTypeEnabled: Boolean
+  def isUuidTypeEnabled: Boolean
   def isVectorTypeEnabled: Boolean
   def optionalReferencesEnabled: Boolean
   def allowCreatingUDTFromString: Boolean
@@ -128,7 +130,9 @@ private[sql] object DefaultSqlApiConf extends SqlApiConf {
   override def legacyParameterSubstitutionConstantsOnly: Boolean = false
   override def legacyIdentifierClauseOnly: Boolean = false
   override def timestampNanosTypesEnabled: Boolean = SparkEnvUtils.isTesting
+  override def objectTypeEnabled: Boolean = false
   override def isFileTypeEnabled: Boolean = false
+  override def isUuidTypeEnabled: Boolean = false
   override def isVectorTypeEnabled: Boolean = false
   override def optionalReferencesEnabled: Boolean = false
   override def allowCreatingUDTFromString: Boolean = true

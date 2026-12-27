@@ -102,6 +102,12 @@ package object util extends Logging {
     // A read of a file is an implementation detail of a cast of a FILE, so that a name shows the
     // cast as written, such as `upper(CAST(f AS STRING))`. Plans still show the read.
     case l: LoadFileContent => usePrettyExpression(l.child, shouldTrimTempResolvedColumn)
+    // A reference to a common expression of a `With` shows the expression it stands for. That
+    // expression was saved when the reference was created, outside the plan, so it can still hold
+    // the `TempResolvedColumn`s that the analyzer later removes from the plan.
+    case r: CommonExpressionRef if r.definitionCreatedFrom.isDefined =>
+      usePrettyExpression(
+        trimTempResolvedColumn(r.definitionCreatedFrom.get), shouldTrimTempResolvedColumn)
     case a: Attribute => new PrettyAttribute(a)
     case Literal(s: UTF8String, StringType) => PrettyAttribute(s.toString, StringType)
     case Literal(v, t: NumericType) if v != null => PrettyAttribute(v.toString, t)

@@ -206,6 +206,7 @@ object DataType {
       DateType,
       TimestampType,
       BinaryType,
+      UuidType,
       IntegerType,
       BooleanType,
       LongType,
@@ -467,6 +468,11 @@ object DataType {
       assertValidTypeForCharVarcharCollations(fieldPath, "struct", charVarcharCollationsMap)
       StructType(fields.map(parseStructField))
 
+    case JSortedObject(("fields", JArray(fields)), ("type", JString("object"))) =>
+      assertValidTypeForCollations(fieldPath, "object", collationsMap)
+      assertValidTypeForCharVarcharCollations(fieldPath, "object", charVarcharCollationsMap)
+      SqlObjectType(fields.map(parseStructField).toArray)
+
     // Scala/Java UDT
     case JSortedObject(
           ("class", JString(udtClass)),
@@ -663,6 +669,8 @@ object DataType {
         array.buildFormattedString(prefix, stringConcat, maxDepth - 1)
       case struct: StructType =>
         struct.buildFormattedString(prefix, stringConcat, maxDepth - 1)
+      case SqlObjectType(fields) =>
+        fields.foreach(_.buildFormattedString(prefix, stringConcat, maxDepth - 1))
       case map: MapType =>
         map.buildFormattedString(prefix, stringConcat, maxDepth - 1)
       case _ =>

@@ -33,10 +33,12 @@ import org.apache.spark.sql.catalyst.expressions.{
   JsonConstructorNullBehavior,
   JsonObjectExpr,
   Literal,
+  TryEval,
   UnresolvedJsonConstructor
 }
 import org.apache.spark.sql.catalyst.parser.{ParseException, SparkParserBailErrorStrategy, SqlBaseLexer, SqlBaseParser}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join}
+import org.apache.spark.sql.classic.ExpressionUtils
 import org.apache.spark.sql.connector.ConstantStringOfAnyArity
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog}
 import org.apache.spark.sql.execution.{ProjectExec, WholeStageCodegenExec}
@@ -1186,14 +1188,15 @@ world'))"""))
 
   test("a caught FORMAT JSON error does not corrupt later rows in the same task") {
     // The evaluator validates every raw value before writing to its per-task generator, so a
-    // malformed row that a `try_*` wrapper swallows must leave the generator clean: later rows
-    // reusing the same evaluator must render exactly as they would on their own. `decode(..utf-8)`
-    // round-trips the bytes back to the JSON string so the per-row result is checkable.
-    // Force one task so the valid rows after `'{bad'` share its evaluator -- otherwise the rows
-    // split across tasks and `'{bad'` is the last row its evaluator sees, hiding the corruption.
-    val query =
-      "SELECT decode(try_to_binary(json_object('a' VALUE s FORMAT JSON), 'utf-8'), 'utf-8') " +
-        "FROM VALUES ('1'), ('{bad'), ('2'), ('3') AS t(s)"
+    // malformed row whose error an enclosing `TryEval` swallows must leave the generator clean:
+    // later rows reusing the same evaluator must render exactly as they would on their own.
+    // `TryEval` is applied directly because the `try_*` functions do not catch their arguments'
+    // errors. Force one task so the valid rows after `'{bad'` share its evaluator -- otherwise the
+    // rows split across tasks and `'{bad'` is the last row its evaluator sees, hiding the
+    // corruption.
+    val input = "VALUES ('1'), ('{bad'), ('2'), ('3') AS t(s)"
+    val jsonObject = ExpressionUtils.expression(expr("json_object('a' VALUE s FORMAT JSON)"))
+    val caught = ExpressionUtils.column(TryEval(jsonObject))
     val expected = Seq(Row("""{"a":1}"""), Row(null), Row("""{"a":2}"""), Row("""{"a":3}"""))
     val modes = Seq(CodegenObjectFactoryMode.NO_CODEGEN, CodegenObjectFactoryMode.CODEGEN_ONLY)
     modes.foreach { mode =>
@@ -1202,7 +1205,7 @@ world'))"""))
         SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString,
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key ->
           (mode == CodegenObjectFactoryMode.CODEGEN_ONLY).toString) {
-        checkAnswer(sql(query), expected)
+        checkAnswer(sql(s"SELECT * FROM $input").select(caught), expected)
       }
     }
   }

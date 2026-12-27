@@ -126,6 +126,8 @@ object FileFormatWriter extends Logging {
     // that only describe how a union merged its children's declared VARCHAR types.
     val dataSchema = CharVarcharUtils.removeUnionMergeMetadata(dataColumns.toStructType)
     DataSourceUtils.verifySchema(fileFormat, dataSchema)
+    // The data schema excludes partition columns, but their values are persisted too.
+    DataSourceUtils.checkNoUuidWrite(fileFormat.toString, partitionColumns.toStructType)
     DataSourceUtils.checkFieldNames(fileFormat, dataSchema)
     // Note: prepareWrite has side effect. It sets "job".
     val outputWriterFactory =

@@ -391,6 +391,9 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // A Variant canonicalization shares its input only within itself. Keep that scope: its
       // consumer may be a filtered aggregate or a lambda that evaluates it only for some rows.
       case canonicalized: KnownVariantCanonicalized => inlineWithsThatGainNothing(canonicalized)
+      // A row value comparison reads its nondeterministic fields in place, where the comparison
+      // reaches them (see `RowValueComparison`).
+      case inPlace: RowValueReadInPlace => inlineWithsThatGainNothing(inPlace)
 
       case w: With if w.getTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE).isDefined =>
         inlineWithsThatGainNothing(w)
