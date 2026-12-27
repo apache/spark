@@ -28,6 +28,7 @@ import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.{BINARY, FIXED_
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row, SparkSession}
 import org.apache.spark.sql.catalyst.{QualifiedTableName, TableIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
+import org.apache.spark.sql.catalyst.expressions.UuidAsStringTestUDT
 import org.apache.spark.sql.catalyst.util.UuidUtils
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -323,6 +324,76 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
     }
   }
 
+  private def createDeclaredTable(dir: File, schema: StructType): Unit = {
+    spark.sessionState.catalog.createTable(CatalogTable(
+      identifier = TableIdentifier("src", Some("default")),
+      tableType = CatalogTableType.EXTERNAL,
+      storage = CatalogStorageFormat.empty.copy(locationUri = Some(dir.toURI)),
+      schema = schema,
+      provider = Some("parquet")), ignoreIfExists = false)
+  }
+
+  test("SPARK-62609: a cached table cannot hide a UUID in a declared UDT") {
+    withTempDir { dir =>
+      withTable("src") {
+        val schema = new StructType().add("id", new ParquetUuidTestUDT)
+        withSQLConf(preview -> "true") {
+          createDeclaredTable(dir, schema)
+          assert(spark.table("src").schema == schema)
+        }
+        withSQLConf(preview -> "false") {
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql("SELECT count(id) FROM src").collect()
+            },
+            condition = "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+    }
+  }
+
+  gridTest("CREATE TABLE LIKE checks UUID storage inside a UDT")(
+      Seq(true, false)) { enabled =>
+    withTempDir { dir =>
+      withTable("src", "dst") {
+        withSQLConf(preview -> "true") {
+          createDeclaredTable(dir, new StructType().add("id", new ParquetUuidTestUDT))
+        }
+        withSQLConf(preview -> enabled.toString) {
+          val format = if (enabled) "json" else "parquet"
+          val err = intercept[AnalysisException](sql(s"CREATE TABLE dst LIKE src USING $format"))
+          val expected = if (enabled) "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE"
+            else "UNSUPPORTED_UUID_TYPE"
+          assert(err.getCondition == expected, err.getMessage)
+          assert(!spark.catalog.tableExists("dst"))
+        }
+      }
+    }
+  }
+
+  test("string-backed UDTs still support table copies and streams with UUID disabled") {
+    val schema = new StructType().add("id", new UuidAsStringTestUDT)
+    withSQLConf(preview -> "false") {
+      withTempDir { dir =>
+        withTable("src", "dst") {
+          createDeclaredTable(dir, schema)
+          sql("CREATE TABLE dst LIKE src USING parquet")
+          assert(spark.table("dst").schema == schema)
+          val stream = spark.readStream.schema(schema).parquet(dir.getPath)
+          withTempPath { checkpoint =>
+            val query = stream.writeStream.format("noop").trigger(Trigger.AvailableNow())
+              .option("checkpointLocation", checkpoint.getPath).start()
+            try {
+              assert(query.awaitTermination(60000))
+            } finally {
+              query.stop()
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("readStream.table checks a declared UUID before starting the stream") {
     withTempDir { dir =>
       withTable("t") {
@@ -339,9 +410,11 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
     }
   }
 
-  test("readStream checks an explicit UUID schema even before the first file arrives") {
+  gridTest("readStream checks an explicit UUID schema even before the first file arrives")(
+      Seq("UUID", "UDT")) { kind =>
+    val dt = if (kind == "UUID") UuidType else new ParquetUuidTestUDT
     withTempDir { dir =>
-      val schema = new StructType().add("id", UuidType)
+      val schema = new StructType().add("id", dt)
       withSQLConf(preview -> "true") {
         assert(spark.readStream.schema(schema).parquet(dir.getPath).schema == schema)
       }
@@ -370,10 +443,12 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
     }
   }
 
-  test("starting an already resolved UUID file stream rechecks the preview before checkpointing") {
+  gridTest("starting a resolved UUID file stream rechecks the preview before checkpointing")(
+      Seq("UUID", "UDT")) { kind =>
+    val dt = if (kind == "UUID") UuidType else new ParquetUuidTestUDT
     withTempDir { dir =>
       withSQLConf(preview -> "true") {
-        val stream = spark.readStream.schema(new StructType().add("id", UuidType))
+        val stream = spark.readStream.schema(new StructType().add("id", dt))
           .parquet(dir.getPath).selectExpr("id IS NOT NULL AS present")
         checkStartRejected(stream)
       }
@@ -397,6 +472,9 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
         }
         checkStartRejected(stream.join(dimension, "k").selectExpr("hash(id) AS h"))
         checkStartRejected(stream.select(dimension.selectExpr("hash(id)").scalar()))
+        val schema = new StructType().add("k", "int").add("id", new ParquetUuidTestUDT)
+        val wrapped = spark.read.schema(schema).parquet(dim)
+        checkStartRejected(stream.join(wrapped, "k").selectExpr("id IS NULL"))
       }
     }
   }
