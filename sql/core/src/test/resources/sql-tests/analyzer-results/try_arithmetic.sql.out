@@ -870,3 +870,577 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "fragment" : "try_abs(make_interval(0, 1))"
   } ]
 }
+
+
+-- !query
+CREATE TEMPORARY VIEW try_args AS
+SELECT id, CAST(id AS STRING) || 'x' AS s, CAST(id AS INT) AS i FROM range(1)
+-- !query analysis
+CreateViewCommand `try_args`, SELECT id, CAST(id AS STRING) || 'x' AS s, CAST(id AS INT) AS i FROM range(1), false, false, LocalTempView, UNSUPPORTED, true
+   +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+      +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_add(date'2024-01-10', CAST('n/a' AS INT))
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(1, CAST('n/a' AS INT))
+-- !query analysis
+Project [try_add(1, cast(n/a as int)) AS try_add(1, CAST(n/a AS INT))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_add(date'2024-01-10', IF(1 > 0, raise_error('boom'), 1))
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(date'2024-01-10', CAST(s AS INT)) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(date'2024-01-10', IF(id >= 0, raise_error('boom'), 1)) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(date'2024-01-10', 2147483647 + i) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_subtract(date'2024-01-10', CAST(s AS INT)) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_subtract(date'2024-01-10', -2147483647 - i) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_subtract(date'2024-01-10', CAST(s AS DATE)) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(timestamp'2024-01-10 00:00:00', make_dt_interval(CAST(s AS INT))) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(timestamp'2024-01-10 00:00:00', make_ym_interval(CAST(s AS INT))) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(timestamp_ntz'2024-01-10 00:00:00', make_interval(0, 0, 0, CAST(s AS INT))) FROM try_args
+-- !query analysis
+Project [try_add(2024-01-10 00:00:00, make_interval(0, 0, 0, cast(s#x as int), 0, 0, 0.000000, true)) AS try_add(TIMESTAMP_NTZ '2024-01-10 00:00:00', make_interval(0, 0, 0, CAST(s AS INT), 0, 0, 0.000000))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_add(timestamp'2024-01-10 00:00:00', interval 106751991 day + make_dt_interval(i)) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_subtract(timestamp'2024-01-10 00:00:00', CAST(s AS TIMESTAMP)) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(time'10:00:00', make_dt_interval(0, CAST(s AS INT))) FROM try_args
+-- !query analysis
+Project [try_add(10:00:00, make_dt_interval(0, cast(s#x as int), 0, 0.000000)) AS try_add(TIME '10:00:00', make_dt_interval(0, CAST(s AS INT), 0, 0.000000))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_add(time'23:00:00', make_dt_interval(0, 2 + i)) FROM try_args
+-- !query analysis
+Project [try_add(23:00:00, make_dt_interval(0, (2 + i#x), 0, 0.000000)) AS try_add(TIME '23:00:00', make_dt_interval(0, (2 + i), 0, 0.000000))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_subtract(time'00:30:00', make_dt_interval(0, 1 + i)) FROM try_args
+-- !query analysis
+Project [try_subtract(00:30:00, make_dt_interval(0, (1 + i#x), 0, 0.000000)) AS try_subtract(TIME '00:30:00', make_dt_interval(0, (1 + i), 0, 0.000000))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_add(date'2024-01-10', make_ym_interval(0, 2147483647 - i)) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_subtract(date'2024-01-10', make_ym_interval(0, i - 2147483647)) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_subtract(date'2024-01-10', INTERVAL '-178956970-8' YEAR TO MONTH + make_ym_interval(i))
+FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(date_from_unix_date(2147483647), interval 1 second)
+-- !query analysis
+Project [try_add(date_from_unix_date(2147483647), INTERVAL '01' SECOND) AS try_add(date_from_unix_date(2147483647), INTERVAL '01' SECOND)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_add(interval 1 second, date_from_unix_date(2147483647))
+-- !query analysis
+Project [try_add(INTERVAL '01' SECOND, date_from_unix_date(2147483647)) AS try_add(INTERVAL '01' SECOND, date_from_unix_date(2147483647))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_subtract(date_from_unix_date(2147483647), interval 1 second)
+-- !query analysis
+Project [try_subtract(date_from_unix_date(2147483647), INTERVAL '01' SECOND) AS try_subtract(date_from_unix_date(2147483647), INTERVAL '01' SECOND)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_subtract(date_from_unix_date(2147483647), timestamp'2024-01-10 00:00:00')
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_subtract(timestamp'2024-01-10 00:00:00', date_from_unix_date(2147483647))
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(date_from_unix_date(2147483647 - i), interval 1 second),
+  try_add(interval 1 second, date_from_unix_date(2147483647 - i)),
+  try_subtract(date_from_unix_date(2147483647 - i), interval 1 second),
+  try_subtract(date_from_unix_date(2147483647 - i), timestamp'2024-01-10 00:00:00'),
+  try_subtract(timestamp'2024-01-10 00:00:00', date_from_unix_date(2147483647 - i))
+FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add(date_from_unix_date(CAST(s AS INT)), interval 1 second) FROM try_args
+-- !query analysis
+Project [try_add(date_from_unix_date(cast(s#x as int)), INTERVAL '01' SECOND) AS try_add(date_from_unix_date(CAST(s AS INT)), INTERVAL '01' SECOND)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_subtract(date_from_unix_date(CAST(s AS INT)), timestamp'2024-01-10 00:00:00')
+FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SET spark.sql.session.timeZone=Asia/Tokyo
+-- !query analysis
+SetCommand (spark.sql.session.timeZone,Some(Asia/Tokyo))
+
+
+-- !query
+SELECT try_subtract(timestamp_micros(9223372036854775807), timestamp_ntz'2024-01-10 00:00:00')
+-- !query analysis
+Project [try_subtract(timestamp_micros(9223372036854775807), 2024-01-10 00:00:00) AS try_subtract(timestamp_micros(9223372036854775807), TIMESTAMP_NTZ '2024-01-10 00:00:00')#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_subtract(timestamp_micros(9223372036854775807 - id), timestamp_ntz'2024-01-10 00:00:00'),
+  try_subtract(timestamp_ntz'2024-01-10 00:00:00', timestamp_micros(9223372036854775807 - id)),
+  try_cast(timestamp_micros(9223372036854775807 - id) AS TIMESTAMP_NTZ)
+FROM try_args
+-- !query analysis
+Project [try_subtract(timestamp_micros((9223372036854775807 - id#xL)), 2024-01-10 00:00:00) AS try_subtract(timestamp_micros((9223372036854775807 - id)), TIMESTAMP_NTZ '2024-01-10 00:00:00')#x, try_subtract(2024-01-10 00:00:00, timestamp_micros((9223372036854775807 - id#xL))) AS try_subtract(TIMESTAMP_NTZ '2024-01-10 00:00:00', timestamp_micros((9223372036854775807 - id)))#x, try_cast(timestamp_micros((9223372036854775807 - id#xL)) as timestamp_ntz) AS TRY_CAST(timestamp_micros((9223372036854775807 - id)) AS TIMESTAMP_NTZ)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_subtract(timestamp_micros(CAST(s AS BIGINT)), timestamp_ntz'2024-01-10 00:00:00')
+FROM try_args
+-- !query analysis
+Project [try_subtract(timestamp_micros(cast(s#x as bigint)), 2024-01-10 00:00:00) AS try_subtract(timestamp_micros(CAST(s AS BIGINT)), TIMESTAMP_NTZ '2024-01-10 00:00:00')#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+RESET spark.sql.session.timeZone
+-- !query analysis
+ResetCommand spark.sql.session.timeZone
+
+
+-- !query
+SELECT try_subtract(interval 1 year, make_ym_interval(CAST('x' AS INT), 0))
+-- !query analysis
+Project [try_subtract(INTERVAL '1' YEAR, make_ym_interval(cast(x as int), 0)) AS try_subtract(INTERVAL '1' YEAR, make_ym_interval(CAST(x AS INT), 0))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_divide(interval 2 month, 1 / 0)
+-- !query analysis
+Project [try_divide(INTERVAL '2' MONTH, (cast(1 as double) / cast(0 as double))) AS try_divide(INTERVAL '2' MONTH, (1 / 0))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_subtract(interval 1 year, make_ym_interval(CAST(s AS INT), 0)) FROM try_args
+-- !query analysis
+Project [try_subtract(INTERVAL '1' YEAR, make_ym_interval(cast(s#x as int), 0)) AS try_subtract(INTERVAL '1' YEAR, make_ym_interval(CAST(s AS INT), 0))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_divide(interval 2 month, 1 / i) FROM try_args
+-- !query analysis
+Project [try_divide(INTERVAL '2' MONTH, (cast(1 as double) / cast(i#x as double))) AS try_divide(INTERVAL '2' MONTH, (1 / i))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_divide(interval 2 month, i) FROM try_args
+-- !query analysis
+Project [try_divide(INTERVAL '2' MONTH, i#x) AS try_divide(INTERVAL '2' MONTH, i)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_divide(interval 2 second, i) FROM try_args
+-- !query analysis
+Project [try_divide(INTERVAL '02' SECOND, i#x) AS try_divide(INTERVAL '02' SECOND, i)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_multiply(interval 2 year, CAST(s AS INT)) FROM try_args
+-- !query analysis
+Project [try_multiply(INTERVAL '2' YEAR, cast(s#x as int)) AS try_multiply(INTERVAL '2' YEAR, CAST(s AS INT))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_multiply(interval 2147483647 month, 2 + i) FROM try_args
+-- !query analysis
+Project [try_multiply(INTERVAL '2147483647' MONTH, (2 + i#x)) AS try_multiply(INTERVAL '2147483647' MONTH, (2 + i))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_multiply(interval 106751991 day, 2 + i) FROM try_args
+-- !query analysis
+Project [try_multiply(INTERVAL '106751991' DAY, (2 + i#x)) AS try_multiply(INTERVAL '106751991' DAY, (2 + i))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_add(interval 2147483647 month, make_ym_interval(0, 1 + i)) FROM try_args
+-- !query analysis
+Project [try_add(INTERVAL '2147483647' MONTH, make_ym_interval(0, (1 + i#x))) AS try_add(INTERVAL '2147483647' MONTH, make_ym_interval(0, (1 + i)))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_add(interval 1 day, make_dt_interval(CAST(s AS INT))) FROM try_args
+-- !query analysis
+Project [try_add(INTERVAL '1' DAY, make_dt_interval(cast(s#x as int), 0, 0, 0.000000)) AS try_add(INTERVAL '1' DAY, make_dt_interval(CAST(s AS INT), 0, 0, 0.000000))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_multiply(make_interval(1), CAST(s AS DOUBLE)) FROM try_args
+-- !query analysis
+Project [try_multiply(make_interval(1, 0, 0, 0, 0, 0, 0.000000, true), cast(s#x as double)) AS try_multiply(make_interval(1, 0, 0, 0, 0, 0, 0.000000), CAST(s AS DOUBLE))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_multiply(make_interval(0, 2147483647), 2 + i) FROM try_args
+-- !query analysis
+Project [try_multiply(make_interval(0, 2147483647, 0, 0, 0, 0, 0.000000, true), (2 + i#x)) AS try_multiply(make_interval(0, 2147483647, 0, 0, 0, 0, 0.000000), (2 + i))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_divide(make_interval(1), i) FROM try_args
+-- !query analysis
+Project [try_divide(make_interval(1, 0, 0, 0, 0, 0, 0.000000, true), i#x) AS try_divide(make_interval(1, 0, 0, 0, 0, 0, 0.000000), i)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_add(1, s) FROM try_args
+-- !query analysis
+Project [try_add(1, s#x) AS try_add(1, s)#xL]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_divide(1, s) FROM try_args
+-- !query analysis
+Project [try_divide(1, s#x) AS try_divide(1, s)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_add(1, s), try_subtract(1, s), try_multiply(1, s), try_divide(1, s), try_mod(1, s)
+FROM try_args
+-- !query analysis
+Project [try_add(1, s#x) AS try_add(1, s)#xL, try_subtract(1, s#x) AS try_subtract(1, s)#xL, try_multiply(1, s#x) AS try_multiply(1, s)#xL, try_divide(1, s#x) AS try_divide(1, s)#x, try_mod(1, s#x) AS try_mod(1, s)#xL]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_add(1, element_at(array('1'), 5))
+-- !query analysis
+Project [try_add(1, element_at(array(1), 5, None, true)) AS try_add(1, element_at(array(1), 5))#xL]
++- OneRowRelation
+
+
+-- !query
+SELECT try_add(1, element_at(array(s), 5)) FROM try_args
+-- !query analysis
+Project [try_add(1, element_at(array(s#x), 5, None, true)) AS try_add(1, element_at(array(s), 5))#xL]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_mod(5, '2'), try_mod(5, 'x'), try_mod(5, '0'), try_mod('5', 2)
+-- !query analysis
+Project [try_mod(5, 2) AS try_mod(5, 2)#xL, try_mod(5, x) AS try_mod(5, x)#xL, try_mod(5, 0) AS try_mod(5, 0)#xL, try_mod(5, 2) AS try_mod(5, 2)#xL]
++- OneRowRelation
+
+
+-- !query
+SELECT try_mod(5, element_at(array('2'), 5))
+-- !query analysis
+Project [try_mod(5, element_at(array(2), 5, None, true)) AS try_mod(5, element_at(array(2), 5))#xL]
++- OneRowRelation
+
+
+-- !query
+SELECT try_mod(5, element_at(array(s), 5)) FROM try_args
+-- !query analysis
+Project [try_mod(5, element_at(array(s#x), 5, None, true)) AS try_mod(5, element_at(array(s), 5))#xL]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_divide(element_at(array(s), 5), 2) FROM try_args
+-- !query analysis
+Project [try_divide(element_at(array(s#x), 5, None, true), 2) AS try_divide(element_at(array(s), 5), 2)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_subtract(date'2024-01-10', '2024-01-01'), try_subtract(date'2024-01-10', 'x')
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_subtract(date'2024-01-10', s) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_subtract(date'2024-01-10', element_at(array(s), 5)) FROM try_args
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT try_add('2024-01-01', interval 1 day), try_add('x', interval 1 day)
+-- !query analysis
+Project [try_add(2024-01-01, INTERVAL '1' DAY) AS try_add(2024-01-01, INTERVAL '1' DAY)#x, try_add(x, INTERVAL '1' DAY) AS try_add(x, INTERVAL '1' DAY)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_add(s, interval 1 day) FROM try_args
+-- !query analysis
+Project [try_add(s#x, INTERVAL '1' DAY) AS try_add(s, INTERVAL '1' DAY)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_add(element_at(array(s), 5), interval 1 day) FROM try_args
+-- !query analysis
+Project [try_add(element_at(array(s#x), 5, None, true), INTERVAL '1' DAY) AS try_add(element_at(array(s), 5), INTERVAL '1' DAY)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_multiply(interval 1 year, '2'), try_multiply(interval 1 year, 'x')
+-- !query analysis
+Project [try_multiply(INTERVAL '1' YEAR, 2) AS try_multiply(INTERVAL '1' YEAR, 2)#x, try_multiply(INTERVAL '1' YEAR, x) AS try_multiply(INTERVAL '1' YEAR, x)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT try_multiply(interval 1 year, s), try_divide(interval 1 year, s) FROM try_args
+-- !query analysis
+Project [try_multiply(INTERVAL '1' YEAR, s#x) AS try_multiply(INTERVAL '1' YEAR, s)#x, try_divide(INTERVAL '1' YEAR, s#x) AS try_divide(INTERVAL '1' YEAR, s)#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+SELECT try_multiply(interval 1 year, element_at(array(s), 5)) FROM try_args
+-- !query analysis
+Project [try_multiply(INTERVAL '1' YEAR, element_at(array(s#x), 5, None, true)) AS try_multiply(INTERVAL '1' YEAR, element_at(array(s), 5))#x]
++- SubqueryAlias try_args
+   +- View (`try_args`, [id#xL, s#x, i#x])
+      +- Project [cast(id#xL as bigint) AS id#xL, cast(s#x as string) AS s#x, cast(i#x as int) AS i#x]
+         +- Project [id#xL, concat(cast(id#xL as string), x) AS s#x, cast(id#xL as int) AS i#x]
+            +- Range (0, 1, step=1)
+
+
+-- !query
+DROP VIEW try_args
+-- !query analysis
+DropTempViewCommand try_args, false

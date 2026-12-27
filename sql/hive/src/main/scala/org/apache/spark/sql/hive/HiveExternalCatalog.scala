@@ -1583,6 +1583,8 @@ object HiveExternalCatalog {
     case _: VariantType => false
     case _: GeometryType | _: GeographyType => false
     case _: FileType => false
+    case _: UuidType => false
+    case _: SqlObjectType => false
     case s: StructType =>
       s.forall { f =>
         // Because HMS thrift API passes StructType's catalog string in a whole, we can not

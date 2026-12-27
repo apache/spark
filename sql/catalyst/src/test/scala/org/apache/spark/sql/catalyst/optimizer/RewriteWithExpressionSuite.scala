@@ -1071,4 +1071,30 @@ class RewriteWithExpressionSuite extends PlanTest {
     // excludes too, and fail the query on a row whose JSON is invalid.
     assert(RewriteWithExpression(plan) === plan)
   }
+
+  test("SPARK-62678: a row value ordering reads its leading field in place after a rebuild") {
+    val a = testRelation.output.head
+    // `(rand(0), a) < (0.5D, 2)` reads its nondeterministic leading field through a `With`.
+    val replacement = RowValueComparison(
+      "<", Seq(Rand(0L), a), Seq(Literal(0.5D), Literal(2))).replacement
+    assert(replacement.exists(_.isInstanceOf[With]), replacement)
+    // Rebuild every `With` with `copy`, which carries no tree-node tags, as a rule may.
+    def rebuild(e: Expression): Expression = {
+      val children = e.children.map(rebuild)
+      e match {
+        case w: With =>
+          val defs = children.tail.map(_.asInstanceOf[CommonExpressionDef])
+          w.copy(child = children.head, defs = defs)
+        case other => other.withNewChildren(children)
+      }
+    }
+    val rebuilt = rebuild(replacement)
+    assert(rebuilt.collect {
+      case w: With => w.getTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE)
+    }.forall(_.isEmpty), rebuilt)
+    // A projection below the filter would read the field for every row, also where the comparison
+    // does not reach it, so the `With` stays in the condition.
+    val plan = testRelation.where(rebuilt)
+    assert(RewriteWithExpression(plan) === plan)
+  }
 }

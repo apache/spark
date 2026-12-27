@@ -702,6 +702,30 @@ class StreamingDeduplicationSuite extends StateStoreMetricsTest
     assert(ex.getMessage.contains("State store encoding format as avro is not supported"))
   }
 
+  test("SPARK-63077: dropDuplicates in foreachBatch that runs a batch in a job of another " +
+      "session keeps a key on an end-first window until its end passes the watermark") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    val input = MemoryStream[Int]
+    // The end comes first, so the old read takes the start as the event time.
+    val time = timestamp_seconds($"value")
+    val result = input.toDF()
+      .select(struct((time + expr("INTERVAL 10 SECONDS")).as("end"), time.as("start")).as("w"))
+      .withWatermark("w", "15 seconds")
+      .dropDuplicates("w")
+      .select($"w.start".cast("long"))
+    // A new query records true in its checkpoint, and the tasks of each batch get false.
+    val output = outputOfForeachBatchInAnotherSession(
+        result, key, queryValue = "true", sessionValue = "false") { query =>
+      Seq(100001, 100012, 100001).foreach { t =>
+        input.addData(t)
+        query.processAllAvailable()
+      }
+    }.map(row => row.getLong(0))
+    // The batch at 100012 moves the watermark to 100007, before the end of window
+    // [100001, 100011), so its key is kept and the last row is dropped as a duplicate.
+    assert(output === Seq(100001L, 100012L))
+  }
+
   test("Partition key extraction - Dedupe") {
     val df = (input: Dataset[(String, Int)]) => input.dropDuplicates("_1").toDF()
 

@@ -60,7 +60,7 @@ object StoredExpressionFunctions {
    * too, and the built-in still splices them as for the flat call.
    */
   def qualifyBuiltinFunctions(expr: Expression): Expression = expr.transform {
-    case f @ UnresolvedFunction(Seq(name), _, _, _, _, _, _, _) if isBuiltin(name) =>
+    case f @ UnresolvedFunction(Seq(name), _, _, _, _, _, _, _, _) if isBuiltin(name) =>
       qualifyBuiltin(f)
     case r: RoutedJsonConstructor if isBuiltin(r.prettyName) =>
       qualifyBuiltin(r.toUnresolvedFunction)

@@ -17,10 +17,15 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.sql.catalyst.expressions.SortOrder
+import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, MonotonicallyIncreasingID,
+  SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{Project, Sort}
-import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+import org.apache.spark.sql.catalyst.plans.physical.{PartitioningCollection, RangePartitioning,
+  SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, ResultQueryStageExec,
+  TableCacheQueryStageExec}
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.python.{EvalPythonExec, EvalPythonUDTFExec}
 import org.apache.spark.sql.internal.SQLConf
@@ -46,7 +51,7 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
           // we can still rewrite the query plan.
           s @ ShuffleExchangeExec(SinglePartition, child, _, _, _),
           _) if child.logicalLink.isDefined =>
-        extractOrderingAndPropagateOrderingColumns(child) match {
+        extractOrderingAndPropagateOrderingColumns(child).orElse(sortByRowPosition(child)) match {
           case Some((ordering, newChild)) =>
             val newShuffle = s.withNewChildren(Seq(newChild))
             val sorted = SortExec(ordering, global = false, child = newShuffle)
@@ -161,4 +166,84 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
       }
     case _ => None
   }
+
+  /**
+   * For an input that is in its total order when read partition by partition, but has no global
+   * [[SortExec]] the rule could sort by, such as the scan of a cached global sort, adds the
+   * position of each row above the chain of operators that keep each partition's rows in order,
+   * directly under the single-partition shuffle, and returns the ordering by it. The position is
+   * the partition index and the row index in the partition, as `MonotonicallyIncreasingID`
+   * computes it. Sorting by the ordering columns instead would need them in the output, and
+   * sorting by only the ones there, or by range partitioning keys that are a strict prefix of the
+   * order, could reorder the rows tied on them.
+   *
+   * Above the chain, the projection stays out of the operators that the planner builds together
+   * with the scan of a cache. AQE re-plans those as one logical query stage once the cache is
+   * built, which must keep the output of its logical plan.
+   */
+  private def sortByRowPosition(plan: SparkPlan): Option[(Seq[SortOrder], SparkPlan)] = {
+    if (conf.getConf(SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_SORTED_INPUT) ||
+        !readsSortedInput(plan)) {
+      None
+    } else {
+      val position = Alias(MonotonicallyIncreasingID(), "row_position")()
+      Some((Seq(SortOrder(position.toAttribute, Ascending)),
+        ProjectExec(plan.output :+ position, plan)))
+    }
+  }
+
+  /**
+   * Whether the rows of a plan are in a total order when read partition by partition: below a
+   * chain of operators that keep each partition's rows in order, and the partitions, there is a
+   * global [[SortExec]], the scan of a cache of such a plan, or a plan that [[isGloballySorted]].
+   */
+  private def readsSortedInput(plan: SparkPlan): Boolean = plan match {
+    case s: SortExec if s.global => true
+    case s: InMemoryTableScanExec if readsSortedInput(cachedPlan(s)) => true
+    case TableCacheQueryStageExec(_, s: InMemoryTableScanExec)
+        if readsSortedInput(cachedPlan(s)) => true
+    case r: ResultQueryStageExec => readsSortedInput(r.plan)
+    case p if isGloballySorted(p) => true
+    case p => orderPreservingChild(p).exists(readsSortedInput)
+  }
+
+  // For an adaptive cached plan, its current plan, which has the exchanges also before the cache
+  // is built.
+  private def cachedPlan(scan: InMemoryTableScanExec): SparkPlan =
+    scan.relation.cachedPlan match {
+      case adaptive: AdaptiveSparkPlanExec => adaptive.executedPlan
+      case other => other
+    }
+
+  /**
+   * The child of an operator that keeps the rows of each partition in order, and the partitions.
+   * Generators and Python UDTFs pass under the same conditions as in
+   * [[extractOrderingAndPropagateOrderingColumns]].
+   */
+  private def orderPreservingChild(plan: SparkPlan): Option[SparkPlan] = plan match {
+    case p @ (_: LocalLimitExec | _: WholeStageCodegenExec | _: InputAdapter |
+        _: ColumnarToRowExec | _: FilterExec | _: ProjectExec | _: EvalPythonExec) =>
+      Some(p.children.head)
+    case g: GenerateExec
+        if !conf.getConf(SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE) &&
+          !(g.requiredChildOutput.isEmpty && g.generator.mayProduceRowsOnTerminate) =>
+      Some(g.child)
+    case p: EvalPythonUDTFExec
+        if !conf.getConf(SQLConf.LEGACY_ORDERING_AWARE_LIMIT_OFFSET_IGNORE_GENERATE) =>
+      Some(p.child)
+    case _ => None
+  }
+
+  /**
+   * Whether the rows of a plan are in a total order when read partition by partition, without a
+   * global [[SortExec]] in it: it is range partitioned over several partitions by an ordering, and
+   * sorted within each partition by an ordering that starts with it. For example the scan of a
+   * cached global sort, which keeps reporting the partitioning and ordering of the sort.
+   */
+  private def isGloballySorted(plan: SparkPlan): Boolean =
+    PartitioningCollection.flatten(plan.outputPartitioning).exists {
+      case RangePartitioning(ordering, numPartitions) =>
+        numPartitions > 1 && SortOrder.orderingSatisfies(plan.outputOrdering, ordering)
+      case _ => false
+    }
 }

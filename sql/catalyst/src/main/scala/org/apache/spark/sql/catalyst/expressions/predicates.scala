@@ -195,7 +195,8 @@ trait PredicateHelper extends AliasHelper with Logging {
   protected def buildBalancedPredicate(
       expressions: Seq[Expression], op: (Expression, Expression) => Expression): Expression = {
     assert(expressions.nonEmpty)
-    var currentResult = expressions
+    // Indexing a linear sequence, such as a List, would make each pass quadratic.
+    var currentResult: IndexedSeq[Expression] = expressions.toIndexedSeq
     while (currentResult.size != 1) {
       var i = 0
       val nextResult = new Array[Expression](currentResult.size / 2 + currentResult.size % 2)
@@ -822,7 +823,7 @@ case class InSet(child: Expression, hset: Set[Any])
     case st: StringType if !st.isUTF8BinaryCollation =>
       new InSet.CollationAwareSet(
         hset.asInstanceOf[Set[UTF8String]], st.collationId).asInstanceOf[Set[Any]]
-    case t: AtomicType if !t.isInstanceOf[BinaryType] => hset
+    case t: AtomicType if TypeUtils.typeWithProperEquals(t) => hset
     case _: NullType => hset
     case _ =>
       // for structs use interpreted ordering to be able to compare UnsafeRows with non-UnsafeRows
@@ -1395,6 +1396,36 @@ case class EqualNull(left: Expression, right: Expression, replacement: Expressio
 
   override protected def withNewChildInternal(newChild: Expression): EqualNull =
     this.copy(replacement = newChild)
+}
+
+/**
+ * A comparison, IN, IN subquery or map_contains_key of decimals that type coercion rewrote to
+ * compare exactly, because their common type would round an operand (see
+ * `DecimalPrecisionTypeCoercion`). It keeps the `original` expression for its SQL form, so that
+ * the rewrite does not change the name of an unaliased column, and shows the rewrite in plans.
+ */
+case class ExactDecimalComparison(original: Expression, replacement: Expression)
+    extends RuntimeReplaceable with InheritAnalysisRules {
+
+  override def parameters: Seq[Expression] = original.children
+
+  // A comparison of constants stays a constant, as analysis checks such as LIMIT require one.
+  override def foldable: Boolean = replacement.foldable
+
+  override def makeSQLString(childrenSQL: Seq[String]): String = original match {
+    // As `InSubquery.sql`, which cannot take the query's SQL in place of the query.
+    case _: InSubquery => s"(${childrenSQL.head} IN (${childrenSQL.last}))"
+    case _ =>
+      val prettyChildren = original.children.zip(childrenSQL).map {
+        case (child, sql) => PrettyAttribute(sql, child.dataType)
+      }
+      original.withNewChildren(prettyChildren).sql
+  }
+
+  override def toString: String = replacement.toString
+
+  override protected def withNewChildInternal(newChild: Expression): ExactDecimalComparison =
+    copy(replacement = newChild)
 }
 
 @ExpressionDescription(

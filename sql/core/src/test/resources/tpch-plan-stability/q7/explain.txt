@@ -138,7 +138,7 @@ Input [7]: [s_nationkey#2, l_extendedprice#5, l_discount#6, l_shipdate#7, o_cust
 Output [2]: [n_nationkey#12, n_name#13]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/nation]
-PushedFilters: [IsNotNull(n_nationkey), Or(EqualTo(n_name,FRANCE),EqualTo(n_name,GERMANY))]
+PushedFilters: [IsNotNull(n_nationkey), IsNotNull(n_name), Or(EqualTo(n_name,FRANCE),EqualTo(n_name,GERMANY))]
 ReadSchema: struct<n_nationkey:bigint,n_name:string>
 
 (23) ColumnarToRow [codegen id : 4]
@@ -146,7 +146,7 @@ Input [2]: [n_nationkey#12, n_name#13]
 
 (24) Filter [codegen id : 4]
 Input [2]: [n_nationkey#12, n_name#13]
-Condition : (isnotnull(n_nationkey#12) AND ((n_name#13 = FRANCE) OR (n_name#13 = GERMANY)))
+Condition : ((isnotnull(n_nationkey#12) AND isnotnull(n_name#13)) AND ((n_name#13 = FRANCE) OR (n_name#13 = GERMANY)))
 
 (25) BroadcastExchange
 Input [2]: [n_nationkey#12, n_name#13]

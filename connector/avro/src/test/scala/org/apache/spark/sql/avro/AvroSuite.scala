@@ -32,6 +32,7 @@ import org.apache.avro.Schema.Type._
 import org.apache.avro.file.{DataFileReader, DataFileWriter}
 import org.apache.avro.generic.{GenericData, GenericDatumReader, GenericDatumWriter, GenericRecord}
 import org.apache.avro.generic.GenericData.{EnumSymbol, Fixed}
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SPARK_VERSION_SHORT, SparkArithmeticException, SparkConf, SparkException, SparkRuntimeException, SparkThrowable, SparkUpgradeException}
 import org.apache.spark.TestUtils.assertExceptionMsg
@@ -4168,6 +4169,23 @@ class AvroV1Suite extends AvroSuite {
           parameters = Map(
             "datasource" -> "AvroFileFormat", "columnName" -> "`(IF((ID = 1), 1, 0))`")
         )
+      }
+    }
+  }
+
+  test("SPARK-63040: isSplitable does not build the Avro options for each file") {
+    withTempPath { missing =>
+      val format = new AvroFileFormat()
+      // Building `AvroOptions` opens `avroSchemaUrl`, so a missing schema file fails the check
+      // if it builds them.
+      val options = Map("avroSchemaUrl" -> missing.toURI.toString)
+      assert(format.isSplitable(spark, options, new Path("a.avro")))
+      withSQLConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "false") {
+        assert(format.isSplitable(spark, options, new Path("a.tar")))
+      }
+      withSQLConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "true") {
+        assert(!format.isSplitable(spark, options, new Path("a.tar")))
+        assert(format.isSplitable(spark, options, new Path("a.avro")))
       }
     }
   }

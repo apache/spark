@@ -1271,6 +1271,45 @@ object FunctionRegistry {
     registerInternalExpression[VectorDotProduct]("ml_vector_dot_product")
     registerInternalExpression[VectorPosExplode]("ml_vector_posexplode")
     registerInternalExpression[VectorToArray]("vector_to_array")
+    registerRowValueComparisons()
+  }
+
+  /**
+   * The parser compares and null-tests row value constructors with these, e.g. `(a, b) < (x, y)`
+   * is `row_value_lt(a, b, x, y)`, `(a, b) = (x, y)` is `row_value_eq(a, b, x, y)`,
+   * `(a, b) IS NULL` is `row_value_fields_is_null(a, b)`, and `(t.*, c) = (x, y, z)` is
+   * `row_values_compare('=', (t.*, c), (x, y, z))` once the star is expanded.
+   */
+  private def registerRowValueComparisons(): Unit = {
+    def register(name: String, builder: Seq[Expression] => Expression): Unit = {
+      internal.registerFunction(
+        FunctionIdentifier(name),
+        new ExpressionInfo(classOf[RowValueComparison].getCanonicalName, name),
+        builder)
+    }
+    import RowValueComparison._
+    comparisonFunctionNames.foreach { case (symbol, name) =>
+      register(name, fields => fromFunctionArguments(symbol, fields))
+    }
+    Seq(fieldsIsNullFunctionName -> true, fieldsIsNotNullFunctionName -> false).foreach {
+      case (name, isNull) => register(name, fields => fromNullTestArguments(isNull, fields))
+    }
+    register(compareRowsFunctionName, {
+      case Seq(Literal(symbol, _: StringType), left, right)
+          if symbol != null && symbols.contains(symbol.toString) =>
+        compareRows(symbol.toString, left, right)
+      case arguments =>
+        throw QueryCompilationErrors.wrongNumArgsError(
+          compareRowsFunctionName, Seq(3), arguments.length)
+    })
+    Seq(isNullFunctionName -> true, isNotNullFunctionName -> false).foreach {
+      case (name, isNull) =>
+        register(name, {
+          case Seq(row) => nullTest(isNull, row)
+          case arguments => throw QueryCompilationErrors.wrongNumArgsError(
+            name, Seq(1), arguments.length)
+        })
+    }
   }
 
   registerInternalExpressions()
@@ -1390,7 +1429,9 @@ object FunctionRegistry {
       if (argSize != 1) {
         throw QueryCompilationErrors.wrongNumArgsError(name, Seq(1), argSize)
       }
-      Cast(args.head, dataType)
+      val cast = Cast(args.head, dataType)
+      cast.setTagValue(Cast.FUNCTION_CAST, ())
+      cast
     }
     val clazz = scala.reflect.classTag[Cast].runtimeClass
     val usage = "_FUNC_(expr) - Casts the value `expr` to the target data type `_FUNC_`."

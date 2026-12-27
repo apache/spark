@@ -25,7 +25,7 @@ import java.nio.file.{Files, Paths}
 import java.sql.{Date, Timestamp}
 import java.time.{Duration, Period}
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 
 import scala.collection.mutable
 
@@ -33,16 +33,17 @@ import org.apache.spark.{AccumulatorSuite, SPARK_DOC_ROOT, SparkArithmeticExcept
 import org.apache.spark.internal.config.LEGACY_RANGE_PARTITIONER_RDD_ID_SEED
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, CodegenObjectFactoryMode, GenericRow, Hex}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayFilter, ArrayTransform, Attribute, Cast, CodegenObjectFactoryMode, EqualNullSafe, ExactDecimalBound, ExactDecimalComparison, Expression, GenericRow, GreaterThan, Hex, IsNotNull, Rand, ScalaUDF, With}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Partial}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, EliminateOffsets, NestedColumnAliasingSuite, RewriteWithExpression}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
+import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractRangeJoinKeys}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LogicalPlan, Project, RepartitionByExpression, Sort, Union}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.execution.{CommandResultExec, OneRowRelationExec, SortExec, UnionExec}
+import org.apache.spark.sql.execution.{CommandResultExec, FileSourceScanExec, FilterExec, OneRowRelationExec, SortExec, UnionExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate._
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
@@ -3122,12 +3123,15 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             format,
             df.where(($"id" < 2 and $"s".contains("foo")) or
               ($"id" > 10 and $"s".contains("bar"))),
-            Array(sources.Or(sources.LessThan("id", 2), sources.GreaterThan("id", 10))))
+            Array(
+              sources.IsNotNull("id"),
+              sources.IsNotNull("s"),
+              sources.Or(sources.LessThan("id", 2), sources.GreaterThan("id", 10))))
           checkPushedFilters(
             format,
             df.where($"s".contains("foo") or
               ($"id" > 10 and $"s".contains("bar"))),
-            Array.empty)
+            Array(sources.IsNotNull("s")))
           checkPushedFilters(
             format,
             df.where($"id" < 2 and not($"id" > 10 and $"s".contains("bar"))),
@@ -3317,6 +3321,577 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       checkAnswer(df2, Array(Row(100)))
       val df3 = sql("select case when 1=2 then 1 else 1.000000000000000000000001 end / 10")
       checkAnswer(df3, Array(Row(new java.math.BigDecimal("0.100000000000000000000000100"))))
+    }
+  }
+
+  test("SPARK-62676: decimal comparison whose common type exceeds the max precision compares " +
+      "exactly") {
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      // (a DECIMAL(38, 6), b DECIMAL(38, 3), z DECIMAL(38, 0), q BIGINT, d DECIMAL(38, 20)). The
+      // common type of a and b is DECIMAL(38, 3), of a and z DECIMAL(38, 0) and of q and d
+      // DECIMAL(38, 18), so casting to it would round a and d.
+      val rows = Seq(
+        ("1.000500", "1.001", "1", 5L, "5.00000000000000000001"),
+        ("149.999600", "150.000", "150", 7L, "7"),
+        ("0.650000", "0.650", "1", 5L, "4.99999999999999999999"),
+        ("1.270400", "1.270", "1", -5L, "-5.00000000000000000001"),
+        ("-1.000500", "-1.001", "-1", -5L, "-4.99999999999999999999"),
+        ("-1.000400", "-1.000", "-1", 3L, "3.00000000000000000005"),
+        ("2.000000", "1.999", "2", 3L, "2.99999999999999999995"))
+      def compare(x: BigDecimal, y: BigDecimal): Seq[Boolean] = {
+        val c = x.compare(y)
+        Seq(c == 0, c < 0, c <= 0, c > 0, c >= 0)
+      }
+      def equal(x: String, y: String): Boolean = BigDecimal(x).compare(BigDecimal(y)) == 0
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, a DECIMAL(38, 6), b DECIMAL(38, 3), z DECIMAL(38, 0), " +
+          "q BIGINT, d DECIMAL(38, 20)) USING parquet")
+        val values = rows.zipWithIndex.map { case (r, i) =>
+          (i +: r.productIterator.toSeq).mkString("(", ", ", ")")
+        }
+        sql(s"INSERT INTO t VALUES ${values.mkString(", ")}, (97, NULL, NULL, NULL, NULL, NULL), " +
+          "(98, NULL, 1.0, 1, NULL, 1.0), (99, 1.0, NULL, NULL, 1, NULL)")
+        val df = sql("SELECT id, a = b, a < b, a <= b, a > b, a >= b, b > a, b <= a, a <=> b, " +
+          "a IN (b), a NOT IN (b, 0), a = z, a < z, q = d, q < d, q <= d, q > d, q >= d, d > q, " +
+          "d <= q, q <=> d FROM t")
+        val expected = rows.zipWithIndex.map { case ((a, b, z, q, d), i) =>
+          val ab = compare(BigDecimal(a), BigDecimal(b))
+          val az = compare(BigDecimal(a), BigDecimal(z))
+          val qd = compare(BigDecimal(q), BigDecimal(d))
+          Row(Seq(i) ++ ab ++ Seq(ab(1), ab(4), ab(0), ab(0), !ab(0)) ++ az.take(2) ++
+            qd ++ Seq(qd(1), qd(4), qd(0)): _*)
+        } ++ Seq(97 -> true, 98 -> false, 99 -> false).map { case (i, bothNull) =>
+          Row(Seq(i) ++ Seq.fill(7)(null) ++ Seq(bothNull) ++ Seq.fill(11)(null) ++
+            Seq(bothNull): _*)
+        }
+        checkAnswer(df, expected)
+        // The rewrite keeps the names of unaliased columns.
+        assert(df.columns.slice(1, 3).toSeq == Seq("(a = b)", "(a < b)"))
+        assert(df.columns(9) == "(a IN (b))")
+
+        // Each form of IN: the value is rounded, literal items are rounded, or neither alone.
+        def in(value: Option[BigDecimal], items: Seq[Option[BigDecimal]]): Any = {
+          if (value.isEmpty) null
+          else if (items.flatten.exists(_.compare(value.get) == 0)) true
+          else if (items.contains(None)) null
+          else false
+        }
+        def decimal(s: String): Option[BigDecimal] = Option(s).map(BigDecimal(_))
+        val nullRows = Seq((97, None, None, None), (98, None, decimal("1.0"), decimal("1")),
+          (99, decimal("1.0"), None, None))
+        val dataRows = rows.zipWithIndex.map { case ((a, b, z, _, _), i) =>
+          (i, decimal(a), decimal(b), decimal(z))
+        }
+        val inForms = sql("SELECT id, a IN (b, NULL), b IN (1.0010, 0.6505, NULL), " +
+          "b IN (0.6505), b NOT IN (1.2700, 1.0005), b IN (a, z), " +
+          "a IN (CAST(1.001 AS DECIMAL(38, 3)), CAST(2 AS DECIMAL(38, 3)), NULL) FROM t")
+        // The last IN rounds only the value, so it compares the floor and ceiling of the value.
+        assert(inForms.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+          case EqualNullSafe(_: ExactDecimalBound, _: ExactDecimalBound) => true
+          case _ => false
+        })), inForms.queryExecution.analyzed)
+        checkAnswer(
+          inForms,
+          (dataRows ++ nullRows).map { case (i, a, b, z) =>
+            val notIn = in(b, Seq(decimal("1.27"), decimal("1.0005"))) match {
+              case x: Boolean => !x
+              case _ => null
+            }
+            Row(i, in(a, Seq(b, None)), in(b, Seq(decimal("1.001"), decimal("0.6505"), None)),
+              in(b, Seq(decimal("0.6505"))), notIn, in(b, Seq(a, z)),
+              in(a, Seq(decimal("1.001"), decimal("2"), None)))
+          })
+        // BIGINT vs DECIMAL(38, 20), whose common type DECIMAL(38, 18) rounds d.
+        val columns = Seq("a", "b", "z", "q", "d")
+        val table: Seq[(Int, Map[String, Option[BigDecimal]])] = rows.zipWithIndex.map {
+          case (r, i) => i -> columns.zip(r.productIterator.map(v => decimal(v.toString))).toMap
+        } ++ Seq(
+          97 -> columns.map(_ -> None).toMap,
+          98 -> Map("a" -> None, "b" -> decimal("1.0"), "z" -> decimal("1"), "q" -> None,
+            "d" -> decimal("1.0")),
+          99 -> Map("a" -> decimal("1.0"), "b" -> None, "z" -> None, "q" -> decimal("1"),
+            "d" -> None))
+        def not(x: Any): Any = x match {
+          case b: Boolean => !b
+          case _ => null
+        }
+        checkAnswer(
+          sql("SELECT id, q IN (d), q IN (d, NULL), d IN (q, 7), q NOT IN (d, 0), " +
+            "q IN (5.00000000000000000001, 7.00000000000000000000) FROM t"),
+          table.map { case (i, r) =>
+            Row(i, in(r("q"), Seq(r("d"))), in(r("q"), Seq(r("d"), None)),
+              in(r("d"), Seq(r("q"), decimal("7"))), not(in(r("q"), Seq(r("d"), decimal("0")))),
+              in(r("q"), Seq(decimal("5.00000000000000000001"), decimal("7"))))
+          })
+
+        // Expressions built from comparisons.
+        checkAnswer(
+          sql("SELECT id, a BETWEEN b AND b, NULLIF(a, b), CASE a WHEN b THEN 1 ELSE 0 END, " +
+            "decode(a, b, 1, 0), q BETWEEN d AND d FROM t"),
+          rows.zipWithIndex.map { case ((a, b, _, q, d), i) =>
+            val ab = equal(a, b)
+            Row(i, ab, if (ab) null else BigDecimal(a), if (ab) 1 else 0, if (ab) 1 else 0,
+              equal(q.toString, d))
+          } ++ Seq(Row(97, null, null, 0, 1, null), Row(98, null, null, 0, 0, null),
+            Row(99, null, BigDecimal("1.000000"), 0, 0, null)))
+        checkAnswer(
+          sql("SELECT id, map_contains_key(map(a, 0), b), map_contains_key(map(b, 0), a), " +
+            "map_contains_key(map(q, 0), d), map_contains_key(map(d, 0), q) FROM t " +
+            "WHERE id < 97"),
+          rows.zipWithIndex.map { case ((a, b, _, q, d), i) =>
+            Row(i, equal(a, b), equal(a, b), equal(q.toString, d), equal(q.toString, d))
+          })
+        checkAnswer(
+          sql("SELECT map_contains_key(map(a, 0), CAST(NULL AS DECIMAL(38, 3))) FROM t " +
+            "WHERE id = 0"),
+          Row(null))
+        // Map keys of DECIMAL(1, -37) looked up with a DECIMAL(38, 2) value, and the reverse: a
+        // DECIMAL(1, -37) value looked up in DECIMAL(38, 2) map keys, which can equal it only
+        // when it is 0, as the map keys cannot hold a multiple of 10^37.
+        withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+          checkAnswer(
+            sql("SELECT map_contains_key(map(0E37BD, 1), CAST(0 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(0E37BD, 1), CAST(0.01 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(1E37BD, 1), CAST(0 AS DECIMAL(38, 2))), " +
+              "map_contains_key(map(CAST(0 AS DECIMAL(38, 2)), 1), 0E37BD), " +
+              "map_contains_key(map(CAST(0.01 AS DECIMAL(38, 2)), 1), 0E37BD), " +
+              "map_contains_key(map(CAST(0 AS DECIMAL(38, 2)), 1), 1E37BD)"),
+            Row(true, false, false, true, false, false))
+        }
+
+        val as = rows.map(_._1) :+ "1.0"
+        val bs = rows.map(_._2) :+ "1.0"
+        val joinCount = as.flatMap(a => bs.map(equal(a, _))).count(identity)
+        checkAnswer(sql("SELECT count(*) FROM t l JOIN t r ON l.a = r.b"), Row(joinCount))
+        // A correlated <=> compares both bounds null-safely, so rows where both are NULL match.
+        checkAnswer(
+          sql("SELECT id FROM t l WHERE EXISTS " +
+            "(SELECT 1 FROM t r WHERE r.id = l.id AND r.b <=> l.a)"),
+          table.filter { case (_, r) =>
+            (r("a"), r("b")) match {
+              case (Some(x), Some(y)) => x.compare(y) == 0
+              case (x, y) => x.isEmpty && y.isEmpty
+            }
+          }.map(r => Row(r._1)))
+        // IN / NOT IN subqueries with the rounded column (a, d) as the value, as in a IN
+        // (SELECT b), and as the subquery column, as in b IN (SELECT a): uncorrelated, correlated,
+        // empty, and with a NULL in the subquery, with and without a match.
+        Seq("a" -> "b", "b" -> "a", "d" -> "q", "q" -> "d").foreach { case (v, c) =>
+          def ids(matches: Map[String, Option[BigDecimal]] => Boolean): Seq[Row] =
+            table.filter(r => matches(r._2)).map(r => Row(r._1))
+          val all = table.map(_._2(c))
+          checkAnswer(sql(s"SELECT id FROM t WHERE $v IN (SELECT $c FROM t)"),
+            ids(r => in(r(v), all) == true))
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $v NOT IN (SELECT $c FROM t WHERE $c IS NOT NULL)"),
+            ids(r => in(r(v), all.filter(_.nonEmpty)) == false))
+          checkAnswer(
+            sql(s"SELECT id FROM t l WHERE $v IN (SELECT $c FROM t r WHERE r.id = l.id)"),
+            ids(r => in(r(v), Seq(r(c))) == true))
+          checkAnswer(
+            sql(s"SELECT id FROM t l WHERE $v NOT IN (SELECT $c FROM t r WHERE r.id = l.id)"),
+            ids(r => in(r(v), Seq(r(c))) == false))
+          checkAnswer(
+            sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id < 0), " +
+              s"$v NOT IN (SELECT $c FROM t WHERE id < 0) FROM t"),
+            table.map(r => Row(r._1, false, true)))
+          // Outside a filter, an IN subquery is planned as an existence join and returns false
+          // rather than NULL, whatever the types: IN is true if a row matches, and NOT IN is
+          // false if a row matches or a NULL is involved.
+          val withNull = Seq(1, 2, 97).map(i => table.toMap.apply(i)(c))
+          checkAnswer(
+            sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id IN (1, 2, 97)), " +
+              s"$v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97)) FROM t"),
+            table.map { case (i, r) =>
+              Row(i, in(r(v), withNull) == true, in(r(v), withNull) == false)
+            })
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97))"),
+            Nil)
+        }
+        // The same as with a common type that does not round.
+        val inSubqueryWithNull = "SELECT id, %s IN (SELECT %s FROM t WHERE id IN (1, 2, 97)), " +
+          "%s NOT IN (SELECT %s FROM t WHERE id IN (1, 2, 97)) FROM t"
+        checkAnswer(sql(inSubqueryWithNull.format("a", "b", "a", "b")),
+          sql(inSubqueryWithNull.format("CAST(a AS DECIMAL(20, 6))", "CAST(b AS DECIMAL(20, 3))",
+            "CAST(a AS DECIMAL(20, 6))", "CAST(b AS DECIMAL(20, 3))")).collect().toSeq)
+      }
+    }
+  }
+
+  test("SPARK-62676: decimal comparisons that are not rewritten to compare exactly") {
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      def roundings(df: DataFrame): Seq[Expression] = df.queryExecution.analyzed.flatMap {
+        _.expressions.flatMap(_.collect { case e: ExactDecimalBound => e })
+      }
+      def narrowingCasts(df: DataFrame): Seq[Expression] = df.queryExecution.analyzed.flatMap {
+        _.expressions.flatMap(_.collect {
+          case c @ Cast(DecimalExpression(_, childScale), DecimalType.Fixed(_, s), _, _)
+              if childScale > s => c
+        })
+      }
+      withTable("t") {
+        sql("CREATE TABLE t (a DECIMAL(38, 6), b DECIMAL(38, 3), c DECIMAL(20, 3)) USING parquet")
+        val exact = sql("SELECT a = b, a < b, a IN (b, 1.5), a IN (SELECT b FROM t) FROM t")
+        assert(roundings(exact).nonEmpty)
+        // A nondeterministic operand keeps the rounding cast to the common type.
+        Seq("CAST(rand(7) AS DECIMAL(38, 6)) = b", "CAST(rand(7) AS DECIMAL(38, 6)) < b",
+            "CAST(rand(7) AS DECIMAL(38, 6)) IN (b)",
+            "CAST(rand(7) AS DECIMAL(38, 6)) IN (SELECT b FROM t)").foreach { predicate =>
+          val df = sql(s"SELECT $predicate FROM t")
+          assert(roundings(df).isEmpty, predicate)
+          assert(narrowingCasts(df).nonEmpty, predicate)
+        }
+        // BETWEEN and NULLIF evaluate their first argument once, so they compare it exactly even
+        // when it is nondeterministic.
+        withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+          Seq("CAST(rand(7) AS DECIMAL(38, 6)) BETWEEN b AND b",
+              "NULLIF(CAST(rand(7) AS DECIMAL(38, 6)), b)").foreach { expression =>
+            val df = sql(s"SELECT $expression FROM t")
+            assert(roundings(df).nonEmpty, expression)
+          }
+        }
+        // An equality or IN reads its operands twice, so an operand that holds a subquery keeps
+        // the rounding cast. An inequality reads it once, so it is rewritten.
+        Seq("a = (SELECT max(b) FROM t)", "a <=> (SELECT max(b) FROM t)",
+            "a IN ((SELECT max(b) FROM t), 1.5)",
+            "map_contains_key(map(b, 1), (SELECT max(a) FROM t))").foreach { predicate =>
+          val df = sql(s"SELECT $predicate FROM t")
+          assert(roundings(df).isEmpty, predicate)
+          assert(narrowingCasts(df).nonEmpty, predicate)
+        }
+        // An explicit cast to the common type keeps the rounding comparison.
+        val explicitCast = sql("SELECT CAST(CAST(1.0005 AS DECIMAL(38, 6)) AS DECIMAL(38, 3)) = " +
+          "CAST(1.001 AS DECIMAL(38, 3)), " +
+          "CAST(1.0005 AS DECIMAL(38, 6)) = CAST(1.001 AS DECIMAL(38, 3))")
+        val Seq(withCast, withoutCast) = explicitCast.queryExecution.analyzed.expressions
+        assert(!withCast.exists(_.isInstanceOf[ExactDecimalBound]), withCast)
+        assert(withoutCast.exists(_.isInstanceOf[ExactDecimalBound]), withoutCast)
+        checkAnswer(explicitCast, Row(true, false))
+        val subqueryInequality = sql("SELECT b > (SELECT avg(b) FROM t) FROM t")
+        assert(roundings(subqueryInequality).nonEmpty)
+        assert(narrowingCasts(subqueryInequality).isEmpty)
+        // Comparisons whose common type fits in the max precision are not rewritten.
+        Seq("SELECT a = c, a < c, a IN (c, 1.5), a IN (SELECT c FROM t) FROM t",
+            "SELECT b = c FROM t").foreach { query =>
+          val df = sql(query)
+          assert(roundings(df).isEmpty, query)
+          assert(narrowingCasts(df).isEmpty, query)
+        }
+        // Result types of other expressions keep rounding to the common type.
+        assert(sql("SELECT a FROM t UNION ALL SELECT b FROM t").schema.head.dataType ==
+          DecimalType(38, 3))
+        assert(sql("SELECT coalesce(a, b), CASE WHEN a > 0 THEN a ELSE b END FROM t").schema
+          .map(_.dataType) == Seq(DecimalType(38, 3), DecimalType(38, 3)))
+        // The exact comparisons of NOT NULL operands are NOT NULL, as the comparisons they
+        // replace, and those of nullable operands are nullable.
+        val nonNull = sql("SELECT CAST(id AS DECIMAL(38, 6)) = CAST(id AS DECIMAL(38, 3)), " +
+          "CAST(id AS DECIMAL(38, 6)) < CAST(id AS DECIMAL(38, 3)), " +
+          "CAST(id AS DECIMAL(38, 6)) IN (CAST(id AS DECIMAL(38, 3)), 1.5), " +
+          "CAST(id AS DECIMAL(38, 3)) IN (1.0005), " +
+          "CAST(id AS DECIMAL(38, 6)) IN (SELECT CAST(id AS DECIMAL(38, 3)) FROM range(1)) " +
+          "FROM range(2)")
+        assert(nonNull.schema.forall(!_.nullable), nonNull.schema)
+        checkAnswer(nonNull, Seq(Row(true, false, true, false, true),
+          Row(true, false, true, false, false)))
+        assert(sql("SELECT a = b, a IN (b, 1.5) FROM t").schema.forall(_.nullable))
+      }
+    }
+  }
+
+  test("SPARK-62676: exact decimal comparisons in map_contains_key, subqueries and plans") {
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      // map_contains_key never casts a key or a map key to a type it overflows, so it returns
+      // false without an error or a NULL.
+      checkAnswer(
+        sql("SELECT map_contains_key(map(CAST(1E32 AS DECIMAL(38, 3)), 1), " +
+          "CAST(1 AS DECIMAL(38, 6))), " +
+          "map_contains_key(map(CAST(1 AS DECIMAL(38, 6)), 1), CAST(1E32 AS DECIMAL(38, 3))), " +
+          "map_contains_key(map(CAST(1E18 AS BIGINT), 1), CAST(1.5 AS DECIMAL(38, 20))), " +
+          "map_contains_key(map(CAST(1E18 AS BIGINT), 1), CAST(1E18 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(1L, 1), CAST(9300000000000000000 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(CAST(1 AS DECIMAL(38, 20)), 1), -9223372036854775808L), " +
+          "map_contains_key(map(CAST(-9223372036854775808 AS DECIMAL(38, 19)), 1), " +
+          "-9223372036854775808L), " +
+          "map_contains_key(map(-9223372036854775808L, 1), " +
+          "CAST(-9223372036854775808 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(9223372036854775807L, 1), " +
+          "CAST(9223372036854775807 AS DECIMAL(38, 19))), " +
+          "map_contains_key(map(1L, 1), CAST(-9300000000000000000 AS DECIMAL(38, 19)))"),
+        Row(false, false, false, true, false, false, true, true, true, false))
+      checkAnswer(sql("SELECT map_contains_key(map(CAST(id AS DECIMAL(38, 6)), 1), " +
+        "CAST(id AS DECIMAL(38, 3))) FROM range(3)"), Seq.fill(3)(Row(true)))
+
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, a DECIMAL(38, 6), b DECIMAL(38, 3), " +
+          "m MAP<DECIMAL(38, 6), INT>) USING parquet")
+        sql("INSERT INTO t VALUES (0, 1.000500, 1.001, map(1.000500, 1)), " +
+          "(1, 1.001000, 1.001, map(1.001000, 1)), (2, NULL, 2.000, map(2.000000, 1)), " +
+          "(3, 2.000000, NULL, NULL)")
+        // The lookup is chosen during analysis, so a later change of the legacy common type
+        // does not change it.
+        val expected = Seq(Row(0, false), Row(1, true), Row(2, true), Row(3, null))
+        val lookup = sql("SELECT id, map_contains_key(m, b) FROM t")
+        lookup.queryExecution.analyzed
+        // A key of 10^32 overflows the legacy common type DECIMAL(38, 6), so a lookup chosen
+        // again under the legacy setting would not return false.
+        val largeKey = sql("SELECT map_contains_key(map(CAST(id AS DECIMAL(38, 6)), 1), " +
+          "CAST(1E32 AS DECIMAL(38, 3))) FROM range(1)")
+        assert(largeKey.queryExecution.analyzed.exists(_.expressions.exists(_.exists(
+          _.isInstanceOf[ExactDecimalComparison]))), largeKey.queryExecution.analyzed)
+        withView("v") {
+          sql("CREATE VIEW v AS SELECT id, map_contains_key(m, b) AS found FROM t")
+          withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "true") {
+            checkAnswer(lookup, expected)
+            checkAnswer(sql("SELECT * FROM v"), expected)
+            checkAnswer(largeKey, Row(false))
+          }
+        }
+        checkAnswer(lookup, expected)
+        assert(lookup.queryExecution.optimizedPlan.expressions.forall(!_.exists {
+          case _: ArrayFilter | _: ArrayTransform => true
+          case _ => false
+        }))
+
+        // An inequality with a subquery operand is rewritten: avg(a) is DECIMAL(38, 10), so the
+        // common type DECIMAL(38, 3) would round 1.0005 to 1.001.
+        checkAnswer(sql("SELECT id FROM t WHERE b > (SELECT avg(a) FROM t WHERE id = 0)"),
+          Seq(Row(0), Row(1), Row(2)))
+        checkAnswer(sql("SELECT id FROM t WHERE b <= (SELECT avg(a) FROM t WHERE id = 0)"), Nil)
+
+        // Unaliased correlated IN subqueries keep their names.
+        val names = sql("SELECT a IN (SELECT b FROM t r WHERE r.id = l.id), " +
+          "a NOT IN (SELECT b FROM t r WHERE r.id = l.id), " +
+          "b IN (SELECT a FROM t r WHERE r.id = l.id) FROM t l").columns.toSeq
+        assert(names == Seq("(a IN (listquery(id)))", "(NOT (a IN (listquery(id))))",
+          "(b IN (listquery(id)))"))
+
+        // The subquery checks recognize an exact equality as a correlated equality.
+        val correlatedIn = "SELECT id FROM t l WHERE l.id IN (SELECT max(r.id) FROM t r " +
+          "WHERE r.b = l.a)"
+        checkAnswer(sql(correlatedIn), Row(1))
+        withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "false") {
+          checkAnswer(sql(correlatedIn), Row(1))
+        }
+        val groupedScalar = "SELECT id, (SELECT sum(r.id) FROM t r WHERE r.b = l.a " +
+          "GROUP BY r.b) FROM t l"
+        val scalarRows = Seq(Row(0, null), Row(1, 1L), Row(2, null), Row(3, 2L))
+        checkAnswer(sql(groupedScalar), scalarRows)
+        withSQLConf(SQLConf.SCALAR_SUBQUERY_USE_SINGLE_JOIN.key -> "false") {
+          checkAnswer(sql(groupedScalar), scalarRows)
+        }
+
+        // The optimizer infers that the rounded operand of a join key is not NULL.
+        val join = sql("SELECT l.id, r.id FROM t l JOIN t r ON l.a = r.b")
+        checkAnswer(join, Seq(Row(1, 0), Row(1, 1), Row(3, 2)))
+        assert(join.queryExecution.optimizedPlan.exists(_.expressions.exists(_.exists {
+          case IsNotNull(attribute: Attribute) => attribute.name == "a"
+          case _ => false
+        })))
+        // The exact equality has one equi-join key, the rounding cast of a, as the rounding
+        // equality had.
+        val joinKeys = join.queryExecution.optimizedPlan.collect {
+          case ExtractEquiJoinKeys(_, leftKeys, rightKeys, _, _, _, _, _) => (leftKeys, rightKeys)
+        }
+        assert(joinKeys.length == 1 && joinKeys.head._1.length == 1, joinKeys)
+        assert(joinKeys.head._1.head.exists {
+          case Cast(attribute: Attribute, DecimalType.Fixed(38, 3), _, _) => attribute.name == "a"
+          case _ => false
+        }, joinKeys)
+        // An IN between join sides adds no equi-join key, with one item or a repeated one.
+        Seq("l.a IN (r.b)", "l.a IN (r.b, r.b)").foreach { in =>
+          val inJoin = sql(s"SELECT l.id, r.id FROM t l JOIN t r ON l.id = r.id AND $in")
+          checkAnswer(inJoin, Row(1, 1))
+          val inJoinKeys = inJoin.queryExecution.optimizedPlan.collect {
+            case ExtractEquiJoinKeys(_, leftKeys, _, _, _, _, _, _) => leftKeys
+          }
+          assert(inJoinKeys.map(_.length) == Seq(1), inJoin.queryExecution.optimizedPlan)
+        }
+        // A broadcast range join takes the exact bound, not the relaxed cast comparison, as its
+        // range key.
+        withSQLConf(SQLConf.BROADCAST_RANGE_JOIN_ENABLED.key -> "true") {
+          val rangeJoin = sql("SELECT l.id, r.id FROM t l JOIN t r ON l.a < r.b")
+          checkAnswer(rangeJoin, Seq(Row(0, 0), Row(0, 1), Row(0, 2), Row(1, 2)))
+          val rangeKeys = rangeJoin.queryExecution.optimizedPlan.collect {
+            case ExtractRangeJoinKeys(leftKeys, _, _) => leftKeys
+          }
+          assert(rangeKeys.nonEmpty && rangeKeys.forall(_.exists(_.exists {
+            case _: ExactDecimalBound => true
+            case _ => false
+          })), rangeJoin.queryExecution.optimizedPlan)
+        }
+        // With ANSI mode off, constraint inference carries a filter on b across the cast
+        // equality to the rounded side, as it did for the rounding equality.
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          val filtered = sql("SELECT l.id, r.id FROM t l JOIN t r ON l.a = r.b WHERE r.b > 1.5")
+          checkAnswer(filtered, Row(3, 2))
+          assert(filtered.queryExecution.optimizedPlan.exists {
+            case Filter(condition, _) => condition.exists {
+              case GreaterThan(Cast(attribute: Attribute, _, _, _), _) => attribute.name == "a"
+              case _ => false
+            }
+            case _ => false
+          }, filtered.queryExecution.optimizedPlan)
+        }
+        // A comparison of constants stays a constant during analysis.
+        checkAnswer(sql("SELECT sort_array(array(2, 1), " +
+          "CAST(1.0005 AS DECIMAL(38, 6)) < CAST(1.001 AS DECIMAL(38, 3)))"), Row(Seq(1, 2)))
+        checkAnswer(sql("SELECT * FROM range(5) " +
+          "LIMIT IF(CAST(2 AS DECIMAL(38, 6)) < CAST(1.001 AS DECIMAL(38, 3)), 1, 2)"),
+          Seq(Row(0L), Row(1L)))
+        checkAnswer(sql("SELECT * FROM range(5) LIMIT IF(CAST(1.0005 AS DECIMAL(38, 6)) " +
+          "IN (CAST(1.001 AS DECIMAL(38, 3)), 2), 1, 2)"), Seq(Row(0L), Row(1L)))
+        // Typed NULL items, which only the Dataset API produces, keep the NULL semantics of IN.
+        val typedNull = typedLit[java.math.BigDecimal](null)
+        checkAnswer(spark.table("t").select(col("b").isin(typedNull),
+          !col("b").isin(lit(BigDecimal("1.0005")), typedNull)), Seq.fill(4)(Row(null, null)))
+
+        // An IN that rounds only the value, of constant items, reads the floor of the value once,
+        // with no With and whatever spark.sql.alwaysInlineCommonExpr is, in a projection and in
+        // a filter.
+        def floors(df: DataFrame): Seq[Expression] =
+          df.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(_.collect {
+            case f @ ExactDecimalBound(_, _, false) => f
+          }))
+        Seq("true", "false").foreach { alwaysInline =>
+          withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> alwaysInline) {
+            val constants = "(CAST(1.001 AS DECIMAL(38, 3)), 1.5)"
+            val in = sql(s"SELECT id, a IN $constants FROM t")
+            checkAnswer(in, Seq(Row(0, false), Row(1, true), Row(2, null), Row(3, false)))
+            assert(!in.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+              case _: With => true
+              case _ => false
+            })))
+            assert(floors(in).length == 1, in.queryExecution.optimizedPlan)
+            val filtered = sql(s"SELECT id FROM t WHERE a IN $constants")
+            checkAnswer(filtered, Row(1))
+            assert(floors(filtered).length == 1, filtered.queryExecution.optimizedPlan)
+          }
+        }
+        // With a column item, it compares the value with each item exactly.
+        checkAnswer(sql("SELECT id, a IN (b, 1.5), a NOT IN (b, 1.5) FROM t"),
+          Seq(Row(0, false, true), Row(1, true, false), Row(2, null, null),
+            Row(3, null, null)))
+        // A correlated subquery keeps an IN of an outer column among its predicates, so that
+        // decorrelation pulls it up into the join, with or without the decorrelation framework.
+        Seq("true", "false").foreach { decorrelate =>
+          withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> decorrelate) {
+            Seq(
+              "SELECT id FROM t l WHERE EXISTS " +
+                "(SELECT 1 FROM t r WHERE r.id = l.id AND l.a IN (r.b, 1.5))",
+              "SELECT id FROM t l WHERE l.id IN " +
+                "(SELECT r.id FROM t r WHERE r.id = l.id AND l.a IN (r.b, 1.5))"
+            ).foreach { query =>
+              val df = sql(query)
+              checkAnswer(df, Row(1))
+              assert(!df.queryExecution.optimizedPlan.exists {
+                case p: Project => p.projectList.exists(_.exists(_.isInstanceOf[ExactDecimalBound]))
+                case _ => false
+              }, df.queryExecution.optimizedPlan)
+            }
+          }
+        }
+        // Rewritten comparisons without the cast comparison, here with a scalar subquery
+        // operand, still give the rounded column an inferred IS NOT NULL filter.
+        val subqueryBound = sql("SELECT id FROM t WHERE a > (SELECT min(b) FROM t)")
+        checkAnswer(subqueryBound, Row(3))
+        assert(subqueryBound.queryExecution.optimizedPlan.exists(_.expressions.exists(_.exists {
+          case IsNotNull(attribute: Attribute) => attribute.name == "a"
+          case _ => false
+        })), subqueryBound.queryExecution.optimizedPlan)
+        // The scalar subquery checks of the single-pass resolver see the exact equality in a
+        // CTE body as a correlated equality.
+        withSQLConf(SQLConf.SCALAR_SUBQUERY_USE_SINGLE_JOIN.key -> "false") {
+          val cteSubquery = withSQLConf(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+            val df = sql("SELECT id, (WITH cte AS (SELECT r.b, count(*) AS cnt FROM t r " +
+              "WHERE r.b = l.a GROUP BY r.b) SELECT cnt FROM cte) FROM t l")
+            df.queryExecution.assertAnalyzed()
+            df
+          }
+          checkAnswer(cteSubquery, Seq(Row(0, null), Row(1, 2L), Row(2, null), Row(3, 1L)))
+        }
+        // The single-pass resolver resolves rewritten IN subqueries itself.
+        Seq(
+          "SELECT id FROM t WHERE a IN (SELECT b FROM t)" -> Seq(Row(1), Row(3)),
+          "SELECT id FROM t WHERE a NOT IN (SELECT b FROM t WHERE b IS NOT NULL)" -> Seq(Row(0)),
+          "SELECT id FROM t l WHERE l.a IN (SELECT r.b FROM t r WHERE r.id = l.id)" -> Seq(Row(1))
+        ).foreach { case (query, expectedRows) =>
+          val df = withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+            val df = sql(query)
+            df.queryExecution.assertAnalyzed()
+            df
+          }
+          checkAnswer(df, expectedRows)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62676: exact decimal comparisons take their nullability from their inputs") {
+    // ROLLUP and the outer joins of a Dataset make an operand nullable after type coercion.
+    withSQLConf(SQLConf.LEGACY_RETAIN_FRACTION_DIGITS_FIRST.key -> "false") {
+      Seq("true", "false").foreach { codegen =>
+        withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
+          val comparison = sql("SELECT d, d = CAST(0 AS DECIMAL(38, 3)), " +
+            "(d = CAST(0 AS DECIMAL(38, 3))) IS NULL " +
+            "FROM (SELECT CAST(id AS DECIMAL(38, 6)) AS d FROM range(1)) GROUP BY ROLLUP(d)")
+          assert(comparison.schema(1).nullable)
+          checkAnswer(comparison, Seq(Row(BigDecimal("0.000000"), true, false),
+            Row(null, null, true)))
+          checkAnswer(
+            sql("SELECT c, c IN (1.0005), c NOT IN (1.0005) " +
+              "FROM (SELECT CAST(id AS DECIMAL(38, 3)) AS c FROM range(1)) GROUP BY ROLLUP(c)"),
+            Seq(Row(BigDecimal("0.000"), false, true), Row(null, null, null)))
+          // Grouping by a literal item replaces it with a nullable column.
+          checkAnswer(
+            sql("SELECT a, b, a IN (b, 1.5) FROM VALUES " +
+              "(CAST(1.0005 AS DECIMAL(38, 6)), CAST(2 AS DECIMAL(38, 3))) AS v(a, b) " +
+              "GROUP BY ROLLUP(a, b, 1.5)"),
+            Seq(Row(BigDecimal("1.000500"), BigDecimal("2.000"), false),
+              Row(BigDecimal("1.000500"), BigDecimal("2.000"), null),
+              Row(BigDecimal("1.000500"), null, null), Row(null, null, null)))
+          // Also in an IN that rounds only the value, whose items are constants.
+          val valueRounded = sql("SELECT a, a IN (CAST(1.001 AS DECIMAL(38, 3)), 1.5) FROM " +
+            "VALUES (CAST(1.0005 AS DECIMAL(38, 6))) AS v(a) GROUP BY ROLLUP(a, 1.5)")
+          assert(valueRounded.queryExecution.analyzed.exists(_.expressions.exists(_.exists {
+            case EqualNullSafe(_: ExactDecimalBound, _: ExactDecimalBound) => true
+            case _ => false
+          })), valueRounded.queryExecution.analyzed)
+          checkAnswer(valueRounded, Seq(Row(BigDecimal("1.000500"), false),
+            Row(BigDecimal("1.000500"), null), Row(null, null)))
+          checkAnswer(
+            sql("SELECT c, c IN (1.0005) " +
+              "FROM (SELECT CAST(id AS DECIMAL(38, 3)) AS c FROM range(1)) " +
+              "GROUP BY ROLLUP(c, 1.0005)"),
+            Seq(Row(BigDecimal("0.000"), false), Row(BigDecimal("0.000"), null),
+              Row(null, null)))
+
+          val left = spark.createDataFrame(
+            java.util.Arrays.asList(Row(0L, new java.math.BigDecimal("1.000500")),
+              Row(1L, new java.math.BigDecimal("1.000500"))),
+            new StructType().add("id", LongType, nullable = false)
+              .add("d6", DecimalType(38, 6), nullable = false))
+          val right = spark.createDataFrame(
+            java.util.Arrays.asList(Row(0L, new java.math.BigDecimal("1.001"),
+              new java.math.BigDecimal("0.000500"),
+              Map(new java.math.BigDecimal("1.000500") -> 1))),
+            new StructType().add("id", LongType, nullable = false)
+              .add("d3", DecimalType(38, 3), nullable = false)
+              .add("r6", DecimalType(38, 6), nullable = false)
+              .add("m", MapType(DecimalType(38, 6), IntegerType), nullable = false))
+          val joined = left.join(right, left("id") === right("id"), "left_outer")
+          // The unmatched row's NULL item makes NOT IN NULL, so the filter drops it.
+          checkAnswer(joined.filter(!left("d6").isin(right("d3"))).select(left("id")), Row(0L))
+          val zero = lit(new java.math.BigDecimal("0.000")).cast(DecimalType(38, 3))
+          val bigKey = lit(new java.math.BigDecimal("100000000000000000000000000000000"))
+            .cast(DecimalType(38, 3))
+          checkAnswer(
+            joined.select(left("id"), right("r6") === zero, (right("r6") === zero).isNull,
+              map_contains_key(right("m"), bigKey)),
+            Seq(Row(0L, false, false, false), Row(1L, null, true, null)))
+        }
+      }
     }
   }
 
@@ -5768,6 +6343,581 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
           s"SELECT l.a FROM join_r r RIGHT JOIN $top5 l ON l.a = r.b LIMIT 3").foreach { query =>
           val rows = sql(query).collect().map(_.getLong(0))
           assert(rows.length == 3 && rows.forall(_ < 5), rows.mkString(", "))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62678: row value ordering comparisons keep fields lazy and read each once") {
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      // A field stays under the AND or OR operand that guards it.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        withTable("row_value_t") {
+          sql("CREATE TABLE row_value_t USING parquet AS SELECT * FROM VALUES (0), (1) AS t(x)")
+          Seq("10 / x", "10 / x + rand()").foreach { field =>
+            checkAnswer(
+              sql(s"SELECT x = 0 OR ($field, 1) < (100, 2) FROM row_value_t"),
+              Seq(Row(true), Row(true)))
+            checkAnswer(
+              sql(s"SELECT x FROM row_value_t WHERE x <> 0 AND ($field, 1) >= (10, 1)"),
+              Seq(Row(1)))
+          }
+        }
+      }
+
+      // A nondeterministic leading field is read once per row, also in a lambda. next_call()
+      // returns how many times the task called it before, so one read per row gives each row its
+      // id and each element its value, and the comparison holds for all of them; a second read
+      // would return a larger value and make it false.
+      assert(sql("SELECT (rand(), id) < (0.5D, 3L) FROM range(1)").queryExecution.optimizedPlan
+        .flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length == 1)
+      withUserDefinedFunction("next_call" -> true) {
+        val calls = new AtomicLong()
+        spark.udf.register("next_call", udf(() => calls.getAndIncrement()).asNondeterministic())
+        Seq(
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (next_call(), 0) < (id, 1)",
+          "SELECT size(filter(sequence(0L, 999L), x -> (next_call(), 0) < (x, 1))) " +
+            "FROM range(0, 1, 1, 1)").foreach { query =>
+          val df = sql(query)
+          // The plan holds one next_call(), so the comparison reads it through one definition.
+          assert(df.queryExecution.optimizedPlan.flatMap(
+            _.expressions.flatMap(_.collect { case u: ScalaUDF => u })).length == 1, query)
+          checkAnswer(df, Row(1000))
+        }
+        // Also in the right row, at a leading position after the first, in the last position
+        // and in `=` and `<>`, which read every nondeterministic field through the definition too.
+        Seq(
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (id, 1) > (next_call(), 0)",
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (0, next_call(), 0) < (0, id, 1)",
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (0, next_call()) <= (0, id)",
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE (next_call(), 0) = (id, 0)",
+          "SELECT count(*) FROM range(0, 1000, 1, 1) WHERE NOT ((0, next_call()) <> (0, id))"
+        ).foreach { query =>
+          val df = sql(query)
+          assert(df.queryExecution.optimizedPlan.flatMap(
+            _.expressions.flatMap(_.collect { case u: ScalaUDF => u })).length == 1, query)
+          checkAnswer(df, Row(1000))
+        }
+      }
+      // A nondeterministic last field: (0, v) <= (0, true) holds for any boolean v.
+      checkAnswer(
+        sql("SELECT count(*) FROM range(1000) WHERE (0, rand() > 0.5) <= (0, true)"),
+        Row(1000))
+      // The comparison is generated with its operator, so the filter stays in whole-stage codegen.
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+        val plan = sql("SELECT id FROM range(10) WHERE (rand(0), id) < (0.5D, 3L)")
+          .queryExecution.executedPlan
+        assert(plan.exists(_.isInstanceOf[FilterExec]), plan)
+        assert(plan.exists {
+          case stage: WholeStageCodegenExec => stage.child.exists(_.isInstanceOf[FilterExec])
+          case _ => false
+        }, plan)
+      }
+      // In = only the pair of a nondeterministic field is read through a definition, so the
+      // equalities of the other pairs still prune partitions and are pushed to the scan.
+      withTable("row_value_parts") {
+        sql("CREATE TABLE row_value_parts (a INT, p INT) USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO row_value_parts VALUES (1, 1), (2, 1), (1, 2)")
+        val df = sql("SELECT a FROM row_value_parts WHERE (p, a, rand(0) < 2) = (1, 1, true)")
+        checkAnswer(df, Row(1))
+        val scans = collect(df.queryExecution.executedPlan) { case s: FileSourceScanExec => s }
+        assert(scans.nonEmpty && scans.forall { scan =>
+          scan.partitionFilters.exists(_.references.exists(_.name == "p")) &&
+            scan.dataFilters.exists(_.references.exists(_.name == "a"))
+        }, df.queryExecution.executedPlan)
+      }
+      // It is still compared field by field: the equal first fields leave a NULL field to decide.
+      checkAnswer(
+        sql("SELECT (rand() * 0, 1) < (0, CAST(NULL AS INT)), (rand() * 0, 1) < (1, NULL)"),
+        Row(null, true))
+      // Coercion may fold a comparison of its fields, here INT < DECIMAL(21, 0) into true.
+      checkAnswer(
+        sql("SELECT (rand(), 1) < (1D, 100000000000000000000), " +
+          "(rand() * 0, 1) >= (0D, 100000000000000000000)"),
+        Row(true, false))
+
+      // Aggregates, window functions and scalar subqueries as leading fields.
+      checkAnswer(
+        sql("SELECT (max(id), 1) < (2, 1), (rank() OVER (ORDER BY max(id)), 0) >= (1, 0) " +
+          "FROM range(3) GROUP BY id % 2"),
+        Seq(Row(false, true), Row(true, true)))
+      checkAnswer(
+        sql("SELECT id FROM range(5) WHERE ((SELECT 1), id) <= (1, 2)"),
+        Seq(Row(0), Row(1), Row(2)))
+    }
+  }
+
+  test("SPARK-62678: row value comparisons of mixed types resolve in both analyzers") {
+    Seq("false", "true").foreach { singlePass =>
+      // With the tentative mode off, the `false` leg resolves with the fixed-point Analyzer.
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+        // The single-pass analyzer cannot analyze the plan that `checkToRDD` deserializes.
+        QueryTest.checkAnswer(
+          sql("SELECT (1, 2) < (1L, 3L), (1, 2) >= (1L, 3L), " +
+            "(1, CAST(NULL AS INT)) <= (1L, 3L), (1, 2.5D) > (1L, 2), " +
+            "(CAST(1 AS SMALLINT), 2) = (1L, 2L)"),
+          Row(true, false, null, true, true) :: Nil,
+          checkToRDD = false)
+        QueryTest.checkAnswer(
+          sql("SELECT (rand() * 0, 1) < (0L, 2L), (rand() * 0, 1) > (0L, CAST(NULL AS BIGINT))"),
+          Row(true, null) :: Nil,
+          checkToRDD = false)
+        // Coercion folds an INT against a decimal beyond the BIGINT range; a NULL field still
+        // leaves the comparison unknown, in a leading and in the final position.
+        QueryTest.checkAnswer(
+          sql("SELECT (CAST(NULL AS INT), 0) < (100000000000000000000, 0), " +
+            "(0, CAST(NULL AS INT)) >= (0, -100000000000000000000), " +
+            "(1, CAST(NULL AS INT)) < (100000000000000000000, 0)"),
+          Row(null, null, true) :: Nil,
+          checkToRDD = false)
+        // An integral field and a fractional decimal literal are never equal, as the orderings
+        // find, and a nondeterministic leading field keeps the literal visible to coercion.
+        QueryTest.checkAnswer(
+          sql("SELECT (id, 0) = (1E-30BD, 0), (id, 0) < (1E-30BD, 0), " +
+            "(CAST(NULL AS BIGINT), 0) = (1E-30BD, 0), (rand(0) * 0, id) < (0D, 1E-30BD) " +
+            "FROM range(1)"),
+          Row(false, true, null, true) :: Nil,
+          checkToRDD = false)
+        // A foldable field beside a nondeterministic leading field still takes the query's start
+        // time.
+        QueryTest.checkAnswer(
+          sql("SELECT (rand(0) * 0, current_timestamp()) > (0D, start_ts), " +
+            "(rand(0) * 0, current_timestamp()) <= (0D, start_ts) " +
+            "FROM (SELECT current_timestamp() AS start_ts) AS v"),
+          Row(false, true) :: Nil,
+          checkToRDD = false)
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "false",
+            SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {
+          // `=` would compare these as timestamps and `<` compares them as strings; a leading
+          // pair counts as equal only when neither `<` nor `>` holds, so '2024-01-02' is less.
+          QueryTest.checkAnswer(
+            sql("SELECT ('2024-01-02', 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 1) >= (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "(IF(rand() < 2, '2024-01-02', ''), 1) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)"),
+            Row(true, false, true) :: Nil,
+            checkToRDD = false)
+          // = and <> coerce the pair as the orderings do, so they agree with them.
+          QueryTest.checkAnswer(
+            sql("SELECT ('2024-01-02', 0) = (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 0) <> (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)"),
+            Row(false, true, true) :: Nil,
+            checkToRDD = false)
+          // So is a nanosecond TIMESTAMP_LTZ, which a scalar = compares as a timestamp too.
+          withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+            QueryTest.checkAnswer(
+              sql("SELECT ('2024-01-02', 0) = (CAST('2024-01-02' AS TIMESTAMP_LTZ(9)), 0), " +
+                "('2024-01-02', 0) <> (CAST('2024-01-02' AS TIMESTAMP_LTZ(9)), 0), " +
+                "('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ(9)), 0)"),
+              Row(false, true, true) :: Nil,
+              checkToRDD = false)
+          }
+        }
+        // With ANSI on the legacy setting does not apply, and every comparison of the pair,
+        // = included, compares it as timestamps.
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {
+          QueryTest.checkAnswer(
+            sql("SELECT ('2024-01-02', 0) = (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 0) <> (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0), " +
+              "('2024-01-02', 0) < (CAST('2024-01-02' AS TIMESTAMP_LTZ), 0)"),
+            Row(true, false, false) :: Nil,
+            checkToRDD = false)
+        }
+        // A nondeterministic DECIMAL(38, 6) field is compared exactly with a DECIMAL(38, 3) field
+        // in every position and in =, where their common type would round 1.0005 to 1.001, so
+        // exactly one of <, = and > holds.
+        val d = "IF(rand(0) < 2, d0, d0)"
+        QueryTest.checkAnswer(
+          sql(s"SELECT ($d, 0) = (x, 0), ($d, 0) <> (x, 0), ($d, 0) < (x, 0), " +
+            s"($d, 0) >= (x, 0), (0, $d) < (0, x), (0, $d) >= (0, x) " +
+            "FROM VALUES (CAST(1.0005 AS DECIMAL(38, 6)), CAST(1.001 AS DECIMAL(38, 3))) " +
+            "AS v(d0, x)"),
+          Row(false, true, true, false, true, false) :: Nil,
+          checkToRDD = false)
+      }
+    }
+  }
+
+  test("SPARK-62678: a type mismatch error names the input read through a With") {
+    // The ordering reads its nondeterministic leading field, and BETWEEN its input, through a
+    // reference of a `With`; the error shows the expression the reference stands for, also when
+    // the fixed-point Analyzer resolves it in HAVING, where its columns are resolved through
+    // `TempResolvedColumn`.
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      val having = "SELECT max(id) FROM range(3) GROUP BY id HAVING"
+      Seq(
+        ("SELECT (rand(), 1) < (DATE'2024-01-01', 2)", "(rand() < DATE '2024-01-01')", "DOUBLE"),
+        ("SELECT rand() BETWEEN DATE'2024-01-01' AND DATE'2024-02-01'",
+          "(rand() >= DATE '2024-01-01')", "DOUBLE"),
+        (s"$having (max(id) + rand(), 1) < (DATE'2024-01-01', 2)",
+          "((max(id) + rand()) < DATE '2024-01-01')", "DOUBLE"),
+        (s"$having max(id) BETWEEN DATE'2024-01-01' AND DATE'2024-02-01'",
+          "(max(id) >= DATE '2024-01-01')", "BIGINT")
+      ).foreach { case (query, sqlExpr, leftType) =>
+        val e = intercept[AnalysisException](sql(query))
+        assert(e.getCondition == "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES", query)
+        assert(e.messageParameters == Map(
+          "sqlExpr" -> s""""$sqlExpr"""", "left" -> s""""$leftType"""", "right" -> "\"DATE\""),
+          query)
+      }
+    }
+  }
+
+  test("SPARK-62678: an error on a pair of a grouped row reports the comparison as written") {
+    // A comparison of a row that the aggregate groups by is built again over the grouping, in the
+    // SELECT list, HAVING and ORDER BY. An error on one of its pairs still names the field as
+    // written and points at the comparison, as it does outside an aggregate.
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      withTempView("row_value_groups") {
+        sql("CREATE TEMPORARY VIEW row_value_groups AS " +
+          "SELECT * FROM VALUES (1, 2), (1, CAST(NULL AS INT)) AS t(a, b)")
+        def context(query: String, fragment: String): ExpectedContext = {
+          val start = query.indexOf(fragment)
+          assert(start >= 0, query)
+          ExpectedContext(fragment, start, start + fragment.length - 1)
+        }
+        val lt = "(a, b) < (1, DATE'2024-01-01')"
+        val eq = "(a, b) = (1, DATE'2024-01-01')"
+        val from = "FROM row_value_groups GROUP BY"
+        Seq(
+          (s"SELECT $lt, count(*) $from (a, b)", lt, "<"),
+          (s"SELECT count(*) $from (a, b) HAVING $lt", lt, "<"),
+          (s"SELECT count(*) $from (a, b) ORDER BY $lt", lt, "<"),
+          (s"SELECT $eq, count(*) $from (a, b)", eq, "="),
+          (s"SELECT count(*) $from (a, b) HAVING $eq", eq, "="),
+          (s"SELECT count(*) $from (a, b) ORDER BY $eq", eq, "="),
+          (s"SELECT $lt, count(*) $from (a, b) WITH ROLLUP", lt, "<"),
+          (s"SELECT count(*) $from (a, b) WITH ROLLUP HAVING $lt", lt, "<"),
+          (s"SELECT $eq, count(*) $from (a, b) WITH CUBE", eq, "="),
+          (s"SELECT $lt, count(*) $from GROUPING SETS (((a, b)))", lt, "<")
+        ).foreach { case (query, comparison, symbol) =>
+          checkError(
+            exception = intercept[AnalysisException](sql(query)),
+            condition = "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+            parameters = Map(
+              "sqlExpr" -> s""""(b $symbol DATE '2024-01-01')"""",
+              "left" -> "\"INT\"",
+              "right" -> "\"DATE\""),
+            context = context(query, comparison))
+        }
+        // A runtime error of a pair, here the cast of 'x' to the type both fields compare as.
+        val castFailure = "(a, b) < (1, 'x')"
+        val query = s"SELECT $castFailure, count(*) $from (a, b)"
+        checkError(
+          exception = intercept[SparkNumberFormatException](sql(query).collect()),
+          condition = "CAST_INVALID_INPUT",
+          parameters = Map(
+            "expression" -> "'x'",
+            "sourceType" -> "\"STRING\"",
+            "targetType" -> "\"BIGINT\"",
+            "ansiConfig" -> "\"spark.sql.ansi.enabled\""),
+          context = context(query, castFailure))
+      }
+    }
+  }
+
+  /**
+   * `query`, after checking that each of its `comparisons` row value comparisons reads its rand()
+   * through one definition, so that it takes the read-once path.
+   */
+  private def rowValuesReadOnce(query: String, comparisons: Int): DataFrame = {
+    val df = sql(query)
+    val plan = df.queryExecution.optimizedPlan
+    assert(plan.flatMap(_.expressions.flatMap(_.collect { case r: Rand => r })).length ==
+      comparisons, plan)
+    df
+  }
+
+  test("SPARK-62678: a CHAR field beside a nondeterministic leading field is padded") {
+    // 'a  ' equals 'a', as in a scalar comparison, so the NULL field after it decides.
+    withSQLConf(
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      withTable("row_value_char") {
+        sql("CREATE TABLE row_value_char (c CHAR(3), b INT) USING parquet")
+        sql("INSERT INTO row_value_char VALUES ('a', NULL)")
+        checkAnswer(
+          rowValuesReadOnce("SELECT c > 'a', (rand() * 0, c) > (0, 'a'), " +
+            "(rand() * 0, c, b) < (0, 'a', 5) FROM row_value_char", comparisons = 2),
+          Row(false, false, null))
+        // The pair is padded as a comparison of the field alone is, which a struct comparison is
+        // not, as the migration guide says.
+        val equal = "SELECT (c, 1) = ('a', 1) FROM row_value_char"
+        checkAnswer(sql(equal), Row(true))
+        withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "true") {
+          checkAnswer(sql(equal), Row(false))
+        }
+        // Also when an aggregate groups by the row and the field is read from it, and when the
+        // grouped row holds the constant, which ROLLUP, CUBE and GROUPING SETS read from it too.
+        checkAnswer(
+          sql("SELECT (c, 1) = ('a', 1), ('a', 1) = (c, 1) FROM row_value_char GROUP BY (c, 1)"),
+          Row(true, true))
+        checkAnswer(
+          sql("SELECT ('a', 1) = (c, 1), ('a', 1) <> (c, 1), count(*) FROM row_value_char " +
+            "GROUP BY ('a', 1), c"),
+          Row(true, false, 1))
+        checkAnswer(
+          sql("SELECT ('a', 1) = (c, 1), count(*) FROM row_value_char " +
+            "GROUP BY GROUPING SETS ((('a', 1), c))"),
+          Row(true, 1))
+        // And when HAVING or ORDER BY reads the field, which they resolve through the grouping.
+        checkAnswer(
+          sql("SELECT count(*) FROM row_value_char GROUP BY (c, 1) HAVING (c, 1) = ('a', 1)"),
+          Row(1))
+        sql("INSERT INTO row_value_char VALUES ('a', 1), ('b', 1)")
+        checkAnswer(
+          sql("SELECT count(*) FROM row_value_char GROUP BY (c, 1) " +
+            "ORDER BY (c, 1) = ('a', 1) DESC, count(*) ASC"),
+          Seq(Row(2), Row(1)))
+      }
+    }
+  }
+
+  test("SPARK-62678: a special datetime string beside a nondeterministic leading field") {
+    // 'today' means the current date, as in a scalar comparison, with ANSI off and on.
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+        checkAnswer(
+          rowValuesReadOnce("SELECT (rand(0) * 0, current_date()) <= (0D, 'today'), " +
+            "(rand(0) * 0, current_date()) > (0D, 'today')", comparisons = 2),
+          Row(true, false))
+        // Also as a constant field of a row that an aggregate groups by.
+        checkAnswer(
+          sql("SELECT (id, 'today') = (id, current_date()), count(*) FROM range(2) " +
+            "GROUP BY (id, 'today'), id"),
+          Seq(Row(true, 1), Row(true, 1)))
+      }
+    }
+  }
+
+  test("SPARK-62678: an ASOF JOIN match condition keeps struct semantics for row values") {
+    withSQLConf(
+        SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+        SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      // (NULL, NULL) IS NULL is false as a struct, so the left row keeps k = 0 and has no
+      // match; the ON clause still tests every field, so (NULL, NULL) IS NULL there is true.
+      val query = "SELECT l.id, r.id FROM " +
+        "VALUES (1, CAST(NULL AS INT), CAST(NULL AS INT), 0) AS l(id, a, b, k) " +
+        "LEFT ASOF JOIN VALUES (10, 1) AS r(id, k) " +
+        "MATCH_CONDITION (IF((l.a, l.b) IS NULL, l.k + 2, l.k) >= r.k) "
+      checkAnswer(sql(query), Row(1, null))
+      checkAnswer(sql(query + "ON (l.a, l.b) IS NULL"), Row(1, null))
+      checkAnswer(
+        sql("SELECT l.id, r.id FROM " +
+          "VALUES (1, CAST(NULL AS INT), CAST(NULL AS INT), 2) AS l(id, a, b, k) " +
+          "LEFT ASOF JOIN VALUES (10, 1) AS r(id, k) " +
+          "MATCH_CONDITION (l.k >= r.k) ON (l.a, l.b) IS NULL"),
+        Row(1, 10))
+    }
+  }
+
+  test("SPARK-62678: STRUCT values and the Column API keep struct comparisons") {
+    import org.apache.spark.sql.functions.{lit, struct}
+    val df = Seq[(Int, Integer, Integer)]((1, 1, null), (2, 1, 2), (3, null, 1), (4, 2, 0))
+      .toDF("id", "w", "b")
+    val s = struct($"w", $"b")
+    val nullField = lit(null).cast("int")
+    val columns = df.select($"id",
+      s === struct(lit(1), lit(2)), s =!= struct(lit(1), lit(2)),
+      s < struct(lit(1), lit(3)), s >= struct(lit(1), lit(3)),
+      s === struct(lit(1), nullField), s.isNull, s.isNotNull)
+    val structColumn = df.select($"id", s.as("s"))
+    val expected = Seq(
+      Row(1, false, true, true, false, true, false, true),
+      Row(2, true, false, true, false, false, false, true),
+      Row(3, false, true, true, false, false, false, true),
+      Row(4, false, true, false, true, false, false, true))
+    Seq("false", "true").foreach { legacy =>
+      withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> legacy) {
+        checkAnswer(columns, expected)
+        checkAnswer(
+          structColumn.selectExpr("id",
+            "s = named_struct('w', 1, 'b', 2)", "s <> named_struct('w', 1, 'b', 2)",
+            "s < named_struct('w', 1, 'b', 3)", "s >= named_struct('w', 1, 'b', 3)",
+            "s = named_struct('w', 1, 'b', CAST(NULL AS INT))", "s IS NULL", "s IS NOT NULL"),
+          expected)
+      }
+    }
+  }
+
+  test("SPARK-62678: an aggregate that groups by a row value compares it field by field") {
+    // The tentative single-pass resolver leaves these queries to the fixed-point Analyzer.
+    Seq("true", "false").foreach { tentative =>
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> tentative,
+          SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+        withTempView("row_value_groups") {
+          sql("CREATE TEMPORARY VIEW row_value_groups AS " +
+            "SELECT * FROM VALUES (1, 2), (1, CAST(NULL AS INT)) AS t(a, b)")
+          val df = sql("SELECT (a, b) = (1, 2), (a, b) < (1, 3), (a, b) IS NULL, count(*) " +
+            "FROM row_value_groups GROUP BY (a, b)")
+          checkAnswer(df, Seq(Row(true, true, false, 1), Row(null, null, false, 1)))
+          // A column is named after its predicate, as outside an aggregate.
+          assert(df.columns.toSeq.init == Seq(
+            "((a = 1) AND (b = 2))", "((a, b) < (1, 3))", "((a IS NULL) AND (b IS NULL))"))
+          checkAnswer(
+            sql("SELECT (a, b) <> (1, 2), count(*) FROM row_value_groups GROUP BY struct(a, b)"),
+            Seq(Row(false, 1), Row(null, 1)))
+          checkAnswer(
+            sql("SELECT count(*) FROM row_value_groups GROUP BY (a, b) HAVING (a, b) <> (1, 2)"),
+            Nil)
+          checkAnswer(
+            sql("SELECT (a, b) FROM row_value_groups GROUP BY (a, b) ORDER BY (a, b) < (1, 3)"),
+            Seq(Row(Row(1, null)), Row(Row(1, 2))))
+          checkAnswer(
+            sql("SELECT (a, b) = (1, 2), (a, b) IS NULL, count(*) " +
+              "FROM row_value_groups GROUP BY (a, b) WITH ROLLUP"),
+            Seq(Row(true, false, 1), Row(null, false, 1), Row(null, true, 2)))
+          checkAnswer(
+            sql("SELECT (a, b) IS NULL, count(*) " +
+              "FROM row_value_groups GROUP BY GROUPING SETS (((a, b)))"),
+            Seq(Row(false, 1), Row(false, 1)))
+          // A row of constants that the aggregate groups by is left as it is, also beside a
+          // nondeterministic field. Under ROLLUP and CUBE its constant fields are read from the
+          // grouping, so that the row is NULL in a super-aggregate row, as the struct is.
+          checkAnswer(
+            sql("SELECT (rand(0), 1) < (1, 2), count(*) FROM row_value_groups GROUP BY (1, 2)"),
+            Row(true, 2))
+          checkAnswer(
+            sql("SELECT count(*) FROM row_value_groups GROUP BY (1, 2) " +
+              "HAVING (rand(0), 1) < (1, 2)"),
+            Row(2))
+          checkAnswer(
+            sql("SELECT (1, a) IS NULL, (1, a) <> (2, 2), count(*) " +
+              "FROM row_value_groups GROUP BY CUBE(((1, a)))"),
+            Seq(Row(false, true, 2), Row(true, null, 2)))
+          checkAnswer(
+            sql("SELECT (1, 2) IS NULL, (1, 2) < (0, 5), count(*) " +
+              "FROM row_value_groups GROUP BY (1, 2) WITH ROLLUP"),
+            Seq(Row(false, false, 2), Row(true, null, 2)))
+          // A column of the row on its own, and another row of its columns, are not grouped.
+          Seq(
+            "SELECT a, count(*) FROM row_value_groups GROUP BY (a, b)",
+            "SELECT (a, b) = (b, a), count(*) FROM row_value_groups GROUP BY (a, b)"
+          ).foreach { query =>
+            val e = intercept[AnalysisException](sql(query))
+            assert(e.getCondition == "MISSING_AGGREGATION", query)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62678: row value predicates return what their field-wise definitions do") {
+    // Every combination of 0, 1 and NULL in two rows of degree 2 and 3, against
+    // `a < x OR (a = x AND b < y)` and the like (ISO/IEC 9075-2 8.2 and 8.8), interpreted and
+    // generated.
+    Seq(2, 3).foreach { degree =>
+      val left = (1 to degree).map(i => s"l$i")
+      val right = (1 to degree).map(i => s"r$i")
+      val columns = (left ++ right).zipWithIndex.map { case (column, i) =>
+        s"nullif(CAST(floor(id / ${math.pow(3, i).toLong}) % 3 AS INT), 2) AS $column"
+      }
+      def ordering(op: String, strict: String, pairs: Seq[(String, String)]): String =
+        pairs match {
+          case Seq((l, r)) => s"($l $op $r)"
+          case (l, r) +: rest => s"($l $strict $r OR ($l = $r AND ${ordering(op, strict, rest)}))"
+        }
+      val pairs = left.zip(right)
+      val equal = pairs.map { case (l, r) => s"$l = $r" }.mkString("(", " AND ", ")")
+      val (leftRow, rightRow) = (left.mkString("(", ", ", ")"), right.mkString("(", ", ", ")"))
+      val definitions = Seq(
+        s"$leftRow = $rightRow" -> equal,
+        s"$leftRow <> $rightRow" -> s"NOT $equal",
+        s"$leftRow < $rightRow" -> ordering("<", "<", pairs),
+        s"$leftRow <= $rightRow" -> ordering("<=", "<", pairs),
+        s"$leftRow > $rightRow" -> ordering(">", ">", pairs),
+        s"$leftRow >= $rightRow" -> ordering(">=", ">", pairs),
+        s"$leftRow IS NULL" -> left.map(c => s"$c IS NULL").mkString("(", " AND ", ")"),
+        s"$leftRow IS NOT NULL" -> left.map(c => s"$c IS NOT NULL").mkString("(", " AND ", ")"))
+      val agree = definitions.map { case (p, definition) => s"(($p) <=> $definition)" }
+      Seq(
+        ("true", CodegenObjectFactoryMode.CODEGEN_ONLY),
+        ("false", CodegenObjectFactoryMode.NO_CODEGEN)).foreach { case (wholeStage, mode) =>
+        withSQLConf(
+            SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString) {
+          checkAnswer(
+            sql(s"SELECT * FROM (SELECT ${columns.mkString(", ")} " +
+              s"FROM range(${math.pow(3, 2 * degree).toLong})) " +
+              s"WHERE NOT (${agree.mkString(" AND ")})"),
+            Nil)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62678: row value predicates of many fields analyze with a small stack") {
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      val columns = (1 to 3000).map(i => s"c$i")
+      val row = columns.mkString("(", ", ", ")")
+      val query = s"SELECT $row < $row, $row = $row, $row <> $row, $row IS NULL " +
+        s"FROM VALUES (${columns.map(_ => "1").mkString(", ")}) AS t(${columns.mkString(", ")})"
+      // A thread's default stack, 1 MB, where predicates whose depth grows with their degree
+      // overflow during analysis.
+      val result = new AtomicReference[Either[Throwable, Seq[Row]]]()
+      val thread = new Thread(null, () => {
+        val outcome = try {
+          Right(sql(query).collect().toSeq)
+        } catch {
+          case e: Throwable => Left(e)
+        }
+        result.set(outcome)
+      }, "row-value-predicates", 1L << 20)
+      thread.start()
+      thread.join()
+      assert(result.get == Right(Seq(Row(false, true, false, false))), result.get)
+    }
+  }
+
+  test("SPARK-62964: signed zero array literals in subexpression elimination") {
+    withTempView("t") {
+      sql("""
+        |CREATE OR REPLACE TEMP VIEW t AS
+        |SELECT id, IF(id = 0, CAST(NULL AS DOUBLE), CAST(id AS DOUBLE)) AS y
+        |FROM range(2)
+        |""".stripMargin)
+      def arr(zero: String): String =
+        s"CAST(coalesce(IF(y IS NULL, NULL, array(y)), array($zero)) AS STRING)"
+      Seq("true", "false").foreach { wholeStage =>
+        withSQLConf(
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+            SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+          checkAnswer(
+            sql(s"""
+              |SELECT id,
+              |       concat(${arr("-0.0D")}, '|', ${arr("0.0D")}) AS a,
+              |       concat(${arr("0.0D")}, '|', ${arr("-0.0D")}) AS b
+              |FROM t
+              |""".stripMargin),
+            Row(0L, "[-0.0]|[0.0]", "[0.0]|[-0.0]") :: Row(1L, "[1.0]|[1.0]", "[1.0]|[1.0]") :: Nil)
+          checkAnswer(
+            sql(s"""
+              |SELECT id FROM t
+              |WHERE concat(${arr("-0.0D")}, ${arr("0.0D")}) = '[-0.0][0.0]'
+              |  AND concat(${arr("0.0D")}, ${arr("-0.0D")}) = '[0.0][-0.0]'
+              |""".stripMargin),
+            Row(0L) :: Nil)
         }
       }
     }

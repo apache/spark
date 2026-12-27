@@ -57,6 +57,7 @@ object FunctionType {
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.V1Function
 import org.apache.spark.sql.types._
 import org.apache.spark.util.ArrayImplicits._
@@ -715,6 +716,12 @@ class FunctionResolution(
       numArgs: Int,
       unresolvedFunc: UnresolvedFunction): Expression = {
     func match {
+      // Only CollectWithOrdering functions accept ORDER BY in the argument list.
+      case f if unresolvedFunc.isOrderingInArguments && !f.isInstanceOf[CollectWithOrdering] =>
+        throw QueryCompilationErrors.functionWithUnsupportedSyntaxError(
+          f.prettyName,
+          orderingSyntax(unresolvedFunc)
+        )
       case owg: SupportsOrderingWithinGroup
           if !owg.isDistinctSupported && unresolvedFunc.isDistinct =>
         throw QueryCompilationErrors.distinctWithOrderingFunctionUnsupportedError(owg.prettyName)
@@ -850,6 +857,32 @@ class FunctionResolution(
   }
 
   /**
+   * Fails if a DataSource V2 function call has an ordering, which these functions cannot apply.
+   * The legacy setting ignores WITHIN GROUP instead.
+   */
+  private def checkV2FunctionOrdering(
+      funcName: String,
+      unresolvedFunc: UnresolvedFunction): Unit = {
+    val ignoreWithinGroup = !unresolvedFunc.isOrderingInArguments &&
+      conf.getConf(SQLConf.LEGACY_V2_FUNCTIONS_IGNORE_ORDERING)
+    if (unresolvedFunc.orderingWithinGroup.nonEmpty && !ignoreWithinGroup) {
+      throw QueryCompilationErrors.functionWithUnsupportedSyntaxError(
+        funcName,
+        orderingSyntax(unresolvedFunc)
+      )
+    }
+  }
+
+  /** The ordering syntax of the function call, for error messages. */
+  private def orderingSyntax(unresolvedFunc: UnresolvedFunction): String = {
+    if (unresolvedFunc.isOrderingInArguments) {
+      "ORDER BY in the argument list"
+    } else {
+      "WITHIN GROUP (ORDER BY ...)"
+    }
+  }
+
+  /**
    * Resolves the IGNORE NULLS / RESPECT NULLS clause for a function.
    * If ignoreNulls is defined, applies it to the function; otherwise returns unchanged.
    */
@@ -896,6 +929,7 @@ class FunctionResolution(
         processV2AggregateFunction(aggregator, unresolvedFunc)
       case scalarExpr =>
         checkUnsupportedAggregateClause(unbound.name(), unresolvedFunc)
+        checkV2FunctionOrdering(unbound.name(), unresolvedFunc)
         scalarExpr
     }
   }
@@ -910,6 +944,7 @@ class FunctionResolution(
         "IGNORE NULLS"
       )
     }
+    checkV2FunctionOrdering(aggregator.aggrFunc.name(), unresolvedFunc)
     aggregator.toAggregateExpression(unresolvedFunc.isDistinct, unresolvedFunc.filter)
   }
 

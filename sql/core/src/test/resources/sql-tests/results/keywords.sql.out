@@ -453,12 +453,14 @@ UPDATES	false
 USE	false
 USER	false
 USING	false
+UUID	false
 VALUE	false
 VALUES	false
 VAR	false
 VARCHAR	false
 VARIABLE	false
 VARIANT	false
+VECTOR	false
 VERSION	false
 VIEW	false
 VIEWS	false

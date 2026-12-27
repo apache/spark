@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.analysis
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{OuterReference, OuterScopeReference, SubExprUtils, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{NamedExpression, OuterReference, OuterScopeReference, SubExprUtils}
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, LogicalPlan, SubqueryAlias, WithCTE}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CTE
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -69,16 +69,27 @@ object MaterializedCTECheck extends (LogicalPlan => Unit) {
   }
 
   private def checkDefinition(cteDef: CTERelationDef): Unit = {
-    cteDef.child.foreach(_.expressions.foreach(_.foreach {
-      case o: OuterReference =>
-        throw QueryCompilationErrors.materializedCTEWithOuterReferenceError(o)
-      case s: SubqueryExpression if s.outerScopeAttrs.nonEmpty =>
-        // Defense in depth: resolution rejects a subquery whose outer-scope reference crosses the
-        // boundary before this check, so this branch is only reached by hand-built plans.
-        s.outerScopeAttrs.flatMap(_.collect { case r: OuterScopeReference => r }).headOption
-          .foreach(r => throw QueryCompilationErrors.materializedCTEWithOuterReferenceError(r))
-      case _ =>
-    }))
+    findOuterReference(cteDef).foreach { reference =>
+      throw QueryCompilationErrors.materializedCTEWithOuterReferenceError(reference)
+    }
+  }
+
+  /**
+   * Returns the first reference to a column of an outer query that the given definition holds at
+   * its own operator level, if any. The plans of its subqueries are not searched: an outer
+   * reference in such a plan correlates that subquery with the definition, not with an outer
+   * query. An outer-scope reference is in the outer attributes of a subquery expression, which
+   * are among its children.
+   */
+  private[analysis] def findOuterReference(cteDef: CTERelationDef): Option[NamedExpression] = {
+    cteDef.child.flatMap(_.expressions).iterator.flatMap { expr =>
+      expr.collectFirst[NamedExpression] {
+        case r: OuterReference => r
+        // Defense in depth: resolution rejects a subquery whose outer-scope reference crosses
+        // the boundary before this check, so this case is only reached by hand-built plans.
+        case r: OuterScopeReference => r
+      }
+    }.nextOption()
   }
 
   /**

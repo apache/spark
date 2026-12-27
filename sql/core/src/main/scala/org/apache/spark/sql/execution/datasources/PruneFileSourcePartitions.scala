@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.sql.catalyst.catalog.CatalogStatistics
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.FilterEstimation
@@ -74,6 +75,8 @@ private[sql] object PruneFileSourcePartitions extends Rule[LogicalPlan] {
       val normalizedFilters = DataSourceStrategy.normalizeExprs(
         filters.filter { f =>
           f.deterministic &&
+            // The tasks read files, not the driver that prunes partitions.
+            !LoadFileContent.readsFile(f) &&
             !SubqueryExpression.hasSubquery(f) &&
             // Python UDFs might exist because this rule is applied before ``ExtractPythonUDFs``.
             !f.exists(_.isInstanceOf[PythonUDF])

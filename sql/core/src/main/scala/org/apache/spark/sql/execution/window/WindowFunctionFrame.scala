@@ -82,6 +82,13 @@ object WindowFunctionFrame {
   def getNextOrNull(iterator: Iterator[UnsafeRow]): UnsafeRow = {
     if (iterator.hasNext) iterator.next() else null
   }
+
+  // A frame may stop before exhausting its spill readers. Clearing the partition buffer
+  // invalidates the iterator but does not close those readers.
+  private[window] def closeIterator(iterator: Iterator[UnsafeRow]): Unit = iterator match {
+    case closeable: Closeable => closeable.close()
+    case _ => // First partition or an in-memory iterator.
+  }
 }
 
 /**
@@ -167,6 +174,7 @@ abstract class OffsetWindowFunctionFrameBase(
 
   // Reset the states by the data of the new partition.
   protected def resetStates(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    WindowFunctionFrame.closeIterator(inputIterator)
     input = rows
     inputIterator = input.generateIterator()
     inputIndex = 0
@@ -449,7 +457,7 @@ final class SlidingWindowFunctionFrame(
     processor: AggregateProcessor,
     lbound: BoundOrdering,
     ubound: BoundOrdering)
-  extends WindowFunctionFrame {
+  extends WindowFunctionFrame with AutoCloseable {
 
   /** Rows of the partition currently being processed. */
   private[this] var input: ExternalAppendOnlyUnsafeRowArray = null
@@ -477,8 +485,14 @@ final class SlidingWindowFunctionFrame(
    */
   private[this] var upperBound = 0
 
+  override def close(): Unit = {
+    WindowFunctionFrame.closeIterator(inputIterator)
+    inputIterator = null
+  }
+
   /** Prepare the frame for calculating a new partition. Reset all variables. */
   override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    close()
     input = rows
     inputIterator = input.generateIterator()
     nextRow = WindowFunctionFrame.getNextOrNull(inputIterator)
@@ -619,6 +633,7 @@ final class UnboundedPrecedingWindowFunctionFrame(
 
   /** Prepare the frame for calculating a new partition. */
   override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    WindowFunctionFrame.closeIterator(inputIterator)
     input = rows
     inputIndex = 0
     inputIterator = input.generateIterator()
@@ -705,26 +720,30 @@ final class UnboundedFollowingWindowFunctionFrame(
     // the output row lower bound.
     val iterator = input.generateIterator(startIndex = inputIndex)
 
-    var nextRow = WindowFunctionFrame.getNextOrNull(iterator)
-    while (nextRow != null && lbound.compare(nextRow, inputIndex, current, index) < 0) {
-      inputIndex += 1
-      bufferUpdated = true
-      nextRow = WindowFunctionFrame.getNextOrNull(iterator)
-    }
+    try {
+      var nextRow = WindowFunctionFrame.getNextOrNull(iterator)
+      while (nextRow != null && lbound.compare(nextRow, inputIndex, current, index) < 0) {
+        inputIndex += 1
+        bufferUpdated = true
+        nextRow = WindowFunctionFrame.getNextOrNull(iterator)
+      }
 
-    // Only recalculate and update when the buffer changes.
-    if (processor != null && bufferUpdated) {
-      // The window driver rejects partitions larger than Int.MaxValue rows before any frame runs
-      // (see WindowEvaluatorFactoryBase.checkPartitionSizeLimit); toIntExact is a defensive
-      // backstop that fails loudly rather than silently truncating if that guard is bypassed.
-      processor.initialize(Math.toIntExact(input.length))
-      if (nextRow != null) {
-        processor.update(nextRow)
+      // Only recalculate and update when the buffer changes.
+      if (processor != null && bufferUpdated) {
+        // The window driver rejects partitions larger than Int.MaxValue rows before any frame runs
+        // (see WindowEvaluatorFactoryBase.checkPartitionSizeLimit); toIntExact is a defensive
+        // backstop that fails loudly rather than silently truncating if that guard is bypassed.
+        processor.initialize(Math.toIntExact(input.length))
+        if (nextRow != null) {
+          processor.update(nextRow)
+        }
+        while (iterator.hasNext) {
+          processor.update(iterator.next())
+        }
+        processor.evaluate(target)
       }
-      while (iterator.hasNext) {
-        processor.update(iterator.next())
-      }
-      processor.evaluate(target)
+    } finally {
+      WindowFunctionFrame.closeIterator(iterator)
     }
   }
 
@@ -927,6 +946,112 @@ final class InterpolateWindowFunctionFrame(
     // releases their spill readers before the window operator buffers the next partition.
     if (index + 1L == input.length) {
       closeAheadIterators()
+    }
+  }
+
+  override def currentLowerBound(): Int = throw SparkUnsupportedOperationException()
+
+  override def currentUpperBound(): Int = throw SparkUnsupportedOperationException()
+}
+
+/**
+ * The frame of [[GapFillNeighbors]], the window function of GAP FILL. It computes the struct of
+ * each row of a partition in one pass in the window order, where the rows without a time come
+ * first. It computes `next_time`, `first` and the `last_k` field of each FFILL column, which is
+ * all that FFILL reads. It computes no other field, because the planner rejects BFILL and LINEAR.
+ * An iterator one row ahead gives the time of the next row, so each row is read a fixed number of
+ * times, also when the buffer has spilled. Only rows with a time give values. The value fields of
+ * a row with a time hold the last non-NULL value of each column up to and including that row, and
+ * those of a row without a time are NULL. [[GapFillRows]] decides which rows it adds, and reads
+ * them only for the rows it adds after the row.
+ *
+ * @param target to write results to.
+ * @param ordinal the position in `target` of the result of the first function.
+ * @param functions the calls of this frame, which are all the same call.
+ * @param inputSchema required for creating a projection.
+ * @param newMutableProjection function used to create the projections.
+ */
+final class GapFillNeighborsWindowFunctionFrame(
+    target: InternalRow,
+    ordinal: Int,
+    functions: Array[GapFillNeighbors],
+    inputSchema: Seq[Attribute],
+    newMutableProjection: (Seq[Expression], Seq[Attribute]) => MutableProjection)
+  extends WindowFunctionFrame {
+
+  private[this] val function = functions.head
+  private[this] val timeType = function.timeColumn.dataType
+  private[this] val numColumns = function.valueColumns.length
+  private[this] val types = function.valueColumns.map(_.dataType).toArray
+  private[this] val result = new GenericInternalRow(function.dataType.length)
+  // The first field of each value column in the result struct.
+  private[this] val resultFields = GapFillNeighbors.firstValueFields(function.fillMethods)
+
+  // The time and the value of each column of this frame, with the time first: the time at
+  // GapFillRows.TIME_FIELD and value column `column` at GapFillRows.valueField(column). These are
+  // the positions of a row that GapFillRows makes, but this frame has only the columns that the
+  // struct reads, so a value is not at the position of its column in that row. The time of the
+  // row ahead is also at GapFillRows.TIME_FIELD.
+  private[this] val rowInputs =
+    newMutableProjection(function.timeColumn +: function.valueColumns, inputSchema)
+  private[this] val aheadTime = newMutableProjection(Seq(function.timeColumn), inputSchema)
+
+  private[this] var ahead: Iterator[UnsafeRow] = _
+  private[this] var previousTimeIsNull = true
+  // The last non-NULL value of each column so far.
+  private[this] val last = new Array[Any](numColumns)
+
+  override def prepare(rows: ExternalAppendOnlyUnsafeRowArray): Unit = {
+    // After the last row of a partition, the iterator one row ahead has read every row, so it holds
+    // no spill reader. A partition left before its last row still has one, so it is closed here.
+    ahead match {
+      case closeable: Closeable => closeable.close()
+      case _ =>
+    }
+    ahead = rows.generateIterator()
+    if (ahead.hasNext) {
+      ahead.next()
+    }
+    previousTimeIsNull = true
+    var column = 0
+    while (column < numColumns) {
+      last(column) = null
+      column += 1
+    }
+  }
+
+  override def write(index: Int, current: InternalRow): Unit = {
+    val inputs = rowInputs(current)
+    val nextTime = if (ahead.hasNext) aheadTime(ahead.next()) else null
+    val isLast = nextTime == null || nextTime.isNullAt(GapFillRows.TIME_FIELD)
+    if (isLast) {
+      result.setNullAt(GapFillNeighbors.NEXT_TIME_FIELD)
+    } else {
+      result.update(
+        GapFillNeighbors.NEXT_TIME_FIELD, nextTime.get(GapFillRows.TIME_FIELD, timeType))
+    }
+    result.setBoolean(GapFillNeighbors.FIRST_FIELD, previousTimeIsNull)
+    val hasTime = !inputs.isNullAt(GapFillRows.TIME_FIELD)
+    previousTimeIsNull = !hasTime
+    // TODO(SPARK-62458): compute the fields of BFILL and LINEAR. This loop writes the last value
+    // into the first field of each column, which is right only for FFILL.
+    var column = 0
+    while (column < numColumns) {
+      if (hasTime) {
+        val field = GapFillRows.valueField(column)
+        if (!inputs.isNullAt(field)) {
+          last(column) = InternalRow.copyValue(inputs.get(field, types(column)))
+        }
+        result.update(resultFields(column), last(column))
+      } else {
+        result.setNullAt(resultFields(column))
+      }
+      column += 1
+    }
+    var i = 0
+    while (i < functions.length) {
+      target.update(ordinal + i, result)
+      i += 1
     }
   }
 

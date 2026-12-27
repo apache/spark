@@ -169,7 +169,7 @@ object ExtractIntervalPart {
 abstract class IntervalNumOperation(
     interval: Expression,
     num: Expression)
-  extends BinaryExpression with ImplicitCastInputTypes with Serializable {
+  extends NullOnErrorBinaryExpression with ImplicitCastInputTypes with Serializable {
   override def nullIntolerant: Boolean = true
 
   override def left: Expression = interval
@@ -198,13 +198,16 @@ abstract class IntervalNumOperation(
 case class MultiplyInterval(
     interval: Expression,
     num: Expression,
-    failOnError: Boolean = SQLConf.get.ansiEnabled)
+    failOnError: Boolean = SQLConf.get.ansiEnabled,
+    nullOnError: Boolean = false)
   extends IntervalNumOperation(interval, num) {
 
   override protected val operation: (CalendarInterval, Double) => CalendarInterval =
     if (failOnError) multiplyExact else multiply
 
   override protected def operationName: String = if (failOnError) "multiplyExact" else "multiply"
+
+  override protected def stringArgs: Iterator[Any] = Iterator(interval, num, failOnError)
 
   override protected def withNewChildrenInternal(
       newLeft: Expression, newRight: Expression): MultiplyInterval =
@@ -214,13 +217,16 @@ case class MultiplyInterval(
 case class DivideInterval(
     interval: Expression,
     num: Expression,
-    failOnError: Boolean = SQLConf.get.ansiEnabled)
+    failOnError: Boolean = SQLConf.get.ansiEnabled,
+    nullOnError: Boolean = false)
   extends IntervalNumOperation(interval, num) {
 
   override protected val operation: (CalendarInterval, Double) => CalendarInterval =
     if (failOnError) divideExact else divide
 
   override protected def operationName: String = if (failOnError) "divideExact" else "divide"
+
+  override protected def stringArgs: Iterator[Any] = Iterator(interval, num, failOnError)
 
   override protected def withNewChildrenInternal(
       newLeft: Expression, newRight: Expression): DivideInterval =
@@ -631,8 +637,9 @@ case class MakeYMInterval(years: Expression, months: Expression)
 // Multiply an year-month interval by a numeric
 case class MultiplyYMInterval(
     interval: Expression,
-    num: Expression)
-  extends BinaryExpression with ImplicitCastInputTypes with Serializable {
+    num: Expression,
+    nullOnError: Boolean = false)
+  extends NullOnErrorBinaryExpression with ImplicitCastInputTypes with Serializable {
   override def nullIntolerant: Boolean = true
   override def left: Expression = interval
   override def right: Expression = num
@@ -684,8 +691,9 @@ case class MultiplyYMInterval(
 // Multiply a day-time interval by a numeric
 case class MultiplyDTInterval(
     interval: Expression,
-    num: Expression)
-  extends BinaryExpression with ImplicitCastInputTypes with Serializable {
+    num: Expression,
+    nullOnError: Boolean = false)
+  extends NullOnErrorBinaryExpression with ImplicitCastInputTypes with Serializable {
   override def nullIntolerant: Boolean = true
   override def left: Expression = interval
   override def right: Expression = num
@@ -740,7 +748,7 @@ case class MultiplyDTInterval(
  * serialized, so a copy of the expression deserialized on an executor, where an interpreted or a
  * non-whole-stage projection is built, has an empty one.
  */
-trait IntervalDivide extends BinaryExpression with SupportQueryContext {
+trait IntervalDivide extends NullOnErrorBinaryExpression with SupportQueryContext {
   override def initQueryContext(): Option[QueryContext] = Some(origin.context)
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
@@ -759,7 +767,8 @@ trait IntervalDivide extends BinaryExpression with SupportQueryContext {
 // Divide an year-month interval by a numeric
 case class DivideYMInterval(
     interval: Expression,
-    num: Expression)
+    num: Expression,
+    nullOnError: Boolean = false)
   extends IntervalDivide with ImplicitCastInputTypes {
   override def nullIntolerant: Boolean = true
   override def left: Expression = interval
@@ -793,7 +802,8 @@ case class DivideYMInterval(
 // Divide a day-time interval by a numeric
 case class DivideDTInterval(
     interval: Expression,
-    num: Expression)
+    num: Expression,
+    nullOnError: Boolean = false)
   extends IntervalDivide with ImplicitCastInputTypes {
   override def nullIntolerant: Boolean = true
 

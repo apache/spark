@@ -3419,7 +3419,7 @@ class RocksDBStateStoreSuite extends StateStoreSuiteBase[RocksDBStateStoreProvid
     val threadId = threadInfo.get.threadRef.get.get.threadId
     assert(
       threadId == Thread.currentThread().threadId,
-      s"acquired thread should be curent thread ${Thread.currentThread().threadId} " +
+      s"acquired thread should be current thread ${Thread.currentThread().threadId} " +
         s"after load but was $threadId")
   }
 

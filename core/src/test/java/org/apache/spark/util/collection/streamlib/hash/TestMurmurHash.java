@@ -1,6 +1,6 @@
 // Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
 //   src/test/java/com/clearspring/analytics/hash/TestMurmurHash.java
-// Changed: the package prefix, and JUnit 4 to JUnit 5.
+// Changed: the package prefix, JUnit 4 to JUnit 5, and the tests of removed code are removed.
 
 package org.apache.spark.util.collection.streamlib.hash;
 /**
@@ -30,18 +30,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 public class TestMurmurHash {
 
     @Test
-    public void testHashByteArrayOverload() {
-        String input = "hashthis";
-        byte[] inputBytes = input.getBytes();
-
-        int hashOfString = MurmurHash.hash(input);
-        assertEquals(hashOfString, MurmurHash.hash(inputBytes), "MurmurHash.hash(byte[]) did not match MurmurHash.hash(String)");
-
-        Object bytesAsObject = inputBytes;
-        assertEquals(hashOfString, MurmurHash.hash(bytesAsObject), "MurmurHash.hash(Object) given a byte[] did not match MurmurHash.hash(String)");
-    }
-
-    @Test
     public void testHash64ByteArrayOverload() {
         String input = "hashthis";
         byte[] inputBytes = input.getBytes();
@@ -61,13 +49,5 @@ public class TestMurmurHash {
         final long expectedHash = -8896273065425798843L;
 
         assertEquals(expectedHash, actualHash, "MurmurHash.hash64(String) returns wrong hash value");
-    }
-
-    @Test
-    public void testHash() throws Exception {
-        final long actualHash = MurmurHash.hash("hashthis");
-        final long expectedHash = -1974946086L;
-
-        assertEquals(expectedHash, actualHash, "MurmurHash.hash(String) returns wrong hash value");
     }
 }

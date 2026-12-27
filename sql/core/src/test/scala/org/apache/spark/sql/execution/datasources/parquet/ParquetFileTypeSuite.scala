@@ -122,6 +122,29 @@ class ParquetFileTypeSuite extends QueryTest with SharedSparkSession {
     roundTrip(schema, values.zipWithIndex.map { case (v, i) => Row(i, v) })
   }
 
+  test("a FILE with inline bytes casts to BINARY and STRING with every Parquet reader") {
+    // The uri of the value does not exist: the cast returns the inline bytes without a read.
+    val text = FileRefInternals.create(
+      "file:///does/not/exist.txt", null, null, null, null, "abc".getBytes("UTF-8"))
+    val schema = new StructType().add("id", IntegerType).add("f", FileType.external)
+    val rows = Seq(Row(1, text), Row(2, inlineOnly), Row(3, null))
+    withSourceAndReader { (source, reader) =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.createDataFrame(spark.sparkContext.parallelize(rows, 2), schema)
+          .write.parquet(path)
+        withClue(s"$source, $reader: ") {
+          checkAnswer(
+            spark.read.parquet(path).selectExpr("id", "CAST(f AS BINARY)", "TRY_CAST(f AS STRING)"),
+            Seq(
+              Row(1, "abc".getBytes("UTF-8"), "abc"),
+              Row(2, Array[Byte](9), "\t"),
+              Row(3, null, null)))
+        }
+      }
+    }
+  }
+
   test("FILE column of unknown mode round trip") {
     val schema = new StructType().add("id", IntegerType).add("f", FileType())
     roundTrip(schema, Seq(Row(1, f1), Row(2, null), Row(3, withInline)))

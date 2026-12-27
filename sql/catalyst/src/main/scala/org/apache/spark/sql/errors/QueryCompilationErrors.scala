@@ -4845,6 +4845,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = origin)
   }
 
+  def materializedCTEInTimeTravelTimestampError(cteName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP",
+      messageParameters = Map("cteName" -> toSQLId(cteName)),
+      origin = origin)
+  }
+
   def optionalReferenceInDmlNotSupportedError(statement: String, origin: Origin): Throwable = {
     new AnalysisException(
       errorClass = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
@@ -5622,6 +5629,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def unsupportedTimeTypeError(): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_TIME_TYPE",
+      messageParameters = Map.empty)
+  }
+
+  def unsupportedUuidTypeError(): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_UUID_TYPE",
       messageParameters = Map.empty)
   }
 

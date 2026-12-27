@@ -58,6 +58,9 @@ private[sql] class TableConstraintResolution(
   }
 
   private def buildCheckInvariant(c: Check, input: Seq[Attribute]): Expression = {
+    // TODO: A CHECK constraint added before Spark 4.4 on decimals whose common type needs more
+    // than 38 digits stored the rounding cast comparison as its predicate, so it keeps enforcing
+    // that comparison. Comparing it exactly needs the constraint to be stored again.
     Option(c.predicate()).flatMap(V2ExpressionUtils.toCatalyst) match {
       case Some(expr) => resolveCondition(toCheckInvariant(c, expr), input)
       case None if SQLConf.get.getConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT) =>
