@@ -18,22 +18,22 @@
 package org.apache.spark.sql
 
 import java.time.Instant
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import scala.util.Try
 
 import org.apache.spark.{SparkArithmeticException, SparkRuntimeException}
-import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.{CurrentUserContext, InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Between, Divide, Expression, LeafExpression, Literal, NullIf, Rand, TypeOf}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, DateTimeUtils, ResolveDefaultColumns}
-import org.apache.spark.sql.connector.catalog.{InMemoryRowLevelOperationTableCatalog, InMemoryTableCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryRowLevelOperationTableCatalog, InMemoryTableCatalog, Table}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, IntegerType, MetadataBuilder, StringType, StructField}
+import org.apache.spark.sql.types.{BooleanType, DataType, DoubleType, IntegerType, MetadataBuilder, StringType, StructField, StructType}
 
 class ResolveDefaultColumnsSuite extends SharedSparkSession {
   test("column without default value defined (null as default)") {
@@ -623,6 +623,307 @@ class ResolveDefaultColumnsSuite extends SharedSparkSession {
       }
     }
   }
+
+  // Folds current_catalog(), current_schema() and current_path() in the built-in context.
+  private val ignoreContextKey = "spark.sql.legacy.defaultColumn.ignoreCurrentCatalogAndNamespace"
+
+  test("current-like defaults and existence defaults read the context of the session that " +
+      "writes or folds them") {
+    // The conf lets INSERT WITH SCHEMA EVOLUTION fill the trailing columns of a by-position INSERT.
+    withSQLConf(SQLConf.INSERT_INTO_NESTED_TYPE_COERCION_ENABLED.key -> "true",
+        "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName,
+        "spark.sql.catalog.cat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName,
+        "spark.sql.catalog.probecat" -> classOf[ExistenceDefaultProbeCatalog].getName) {
+      val defaults = Seq("cat" -> "current_catalog()", "sch" -> "current_schema()",
+        "db" -> "current_database()", "p" -> "current_path()", "u" -> "current_user()")
+      def list(f: ((String, String)) => String): String = defaults.map(f).mkString(", ")
+      val (all, xs, sets) = (list(_ => "DEFAULT"), list(_ => "'x'"), list(_._1 + " = DEFAULT"))
+      def merge(t: String, i: Int, action: String): String =
+        s"MERGE INTO $t AS t USING (SELECT $i AS i) AS s ON t.i = s.i WHEN $action"
+      val forms = Seq[(String, Int) => String](
+        (t, i) => s"INSERT INTO $t (i) VALUES ($i)",
+        (t, i) => s"INSERT INTO $t (i) SELECT $i",
+        (t, i) => s"INSERT INTO $t VALUES ($i, $all)",
+        (t, i) => s"INSERT INTO $t SELECT $i, $all",
+        (t, i) => s"INSERT WITH SCHEMA EVOLUTION INTO $t VALUES ($i)",
+        (t, i) => s"INSERT WITH SCHEMA EVOLUTION INTO $t SELECT $i",
+        // UPDATE and MERGE UPDATE set the defaults in a row of other values.
+        (t, i) => s"INSERT INTO $t VALUES ($i, $xs); UPDATE $t SET $sets WHERE i = $i",
+        (t, i) => s"INSERT INTO $t VALUES ($i, $xs); " +
+          merge(t, i, s"MATCHED THEN UPDATE SET $sets"),
+        (t, i) => merge(t, i, "NOT MATCHED THEN INSERT (i) VALUES (s.i)"),
+        (t, i) => merge(t, i, s"NOT MATCHED THEN INSERT (i, ${list(_._1)}) VALUES (s.i, $all)"))
+      // Each table and the number of the forms that it supports. A V1 table rejects a by-position
+      // INSERT of fewer columns than it has, see "column with default value defined".
+      val tables = Seq(("spark_catalog.s1.t", "parquet", 4), ("testcat.ns.t", "foo", 6),
+        ("cat.ns.t", "foo", forms.length))
+      withNamespace("spark_catalog.s1", "spark_catalog.s2", "testcat.ns", "cat.ns", "probecat.ns") {
+        withSessionVariable("v", "w") {
+          Seq("s1", "s2").foreach(s => sql(s"CREATE DATABASE $s"))
+          val columns = list { case (c, d) => s"$c STRING DEFAULT $d" }
+          tables.foreach(t => sql(s"CREATE TABLE ${t._1} (i INT, $columns) USING ${t._2}"))
+          sql("CREATE TABLE probecat.ns.t (i INT) USING foo")
+          // A row written before the current user is set.
+          sql("INSERT INTO spark_catalog.s1.t (i) VALUES (0)")
+          // DECLARE evaluates its default in the statement, as any expression of a query.
+          sql("DECLARE VARIABLE v STRING DEFAULT current_schema()")
+          checkAnswer(sql("SELECT v"), Row("default"))
+          val defaultPath = sql("SELECT current_path()").head().getString(0)
+          val (testUser, pathKey) = ("default_column_test_user", SQLConf.PATH_ENABLED.key)
+          val legacy = Seq(ignoreContextKey -> "true")
+          // The USE and the configs of each context, the catalog and schema that the defaults read
+          // in it, and their path unless it is the path of the session, as SET PATH sets it last.
+          val contexts = Seq[(String, Seq[(String, String)], String, String, Option[String])](
+            ("spark_catalog.s1", Nil, "spark_catalog", "s1", None),
+            ("spark_catalog.s2", Nil, "spark_catalog", "s2", None),
+            ("testcat.ns", Nil, "testcat", "ns", None),
+            ("cat.ns", Nil, "cat", "ns", None),
+            ("spark_catalog.s1", legacy, "spark_catalog", "default", Some(defaultPath)),
+            ("testcat.ns", legacy, "spark_catalog", "default", Some(defaultPath)),
+            ("spark_catalog.s1", Seq(pathKey -> "true"), "spark_catalog", "s1",
+              Some("spark_catalog.s1,system.builtin")))
+          var n = 0
+          withCurrentCatalogAndNamespace {
+            val previousUser = CurrentUserContext.CURRENT_USER.get()
+            CurrentUserContext.CURRENT_USER.set(testUser)
+            try {
+              for ((use, confs, cat, sch, path) <- contexts) withSQLConf(confs: _*) {
+                sql(s"USE $use")
+                val sessionPath = sql("SELECT current_path()").head().getString(0)
+                assert(sessionPath.contains(use))
+                sql("SET VAR v = DEFAULT")
+                sql("DECLARE OR REPLACE VARIABLE w STRING DEFAULT current_schema()")
+                checkAnswer(sql("SELECT v, w = current_schema(), current_user()"),
+                  Row(sch, true, testUser))
+                if (confs.contains(pathKey -> "true")) sql(s"SET PATH = ${path.get}")
+                for ((t, _, count) <- tables; form <- forms.take(count)) {
+                  n += 1
+                  val statement = form(t, n)
+                  withClue(s"USE $use, $confs: $statement") {
+                    statement.split("; ").foreach(sql(_))
+                    checkAnswer(sql(s"SELECT * FROM $t WHERE i = $n"),
+                      Row(n, cat, sch, sch, path.getOrElse(sessionPath), testUser))
+                  }
+                }
+              }
+            } finally {
+              CurrentUserContext.CURRENT_USER.set(previousUser)
+              withSQLConf(pathKey -> "true")(sql("SET PATH = DEFAULT_PATH"))
+            }
+            // V1 DDL folds an existence default in the session, or with the legacy config in the
+            // built-in context. ADD COLUMNS back-fills the rows written before.
+            sql("USE s1")
+            sql("CREATE TABLE c1 (i INT, e1 STRING DEFAULT current_schema()) USING parquet")
+            sql("ALTER TABLE t ADD COLUMNS (e1 STRING DEFAULT current_schema())")
+            withSQLConf(ignoreContextKey -> "true") {
+              sql("CREATE TABLE c2 (i INT, e2 STRING DEFAULT current_schema()) USING parquet")
+              sql("ALTER TABLE t ADD COLUMNS (e2 STRING DEFAULT current_schema())")
+            }
+            // A catalog may store an existence default that is not folded yet. Every reader, in a
+            // task or in the analysis of a statement after any USE, must read the same value.
+            val field = StructField("sch", StringType, metadata = Seq(
+              ResolveDefaultColumns.CURRENT_DEFAULT_COLUMN_METADATA_KEY,
+              ResolveDefaultColumns.EXISTS_DEFAULT_COLUMN_METADATA_KEY)
+              .foldLeft(new MetadataBuilder())(_.putString(_, "current_schema()")).build())
+            // A task reads it outside of any analysis.
+            assert(ResolveDefaultColumns.getExistenceDefaultValue(field).toString == "default")
+            // The analysis of a SELECT loads the table, where the probe reads the existence default
+            // as `Table.columns` of a V1 table and the field give it, and the current default.
+            val probed = new AtomicReference(Seq.empty[(String, String, Expression)])
+            ExistenceDefaultProbeCatalog.probe.set { () =>
+              val column = CatalogV2Util.structTypeToV2Columns(StructType(Seq(field))).head
+              probed.updateAndGet(_ :+ ((column.defaultValue().getValue.value().toString,
+                ResolveDefaultColumns.getExistenceDefaultValue(field).toString,
+                ResolveDefaultColumns.analyze(field, "INSERT"))))
+            }
+            try sql("SELECT * FROM probecat.ns.t").collect()
+            finally ExistenceDefaultProbeCatalog.probe.set(() => ())
+            // The analyzer evaluates the current default in the session. Tables are also loaded
+            // outside of it, for example to refresh them after the analysis.
+            assert(probed.get().exists(_._3 == Literal("s1")))
+            assert(probed.get().map(p => (p._1, p._2)).toSet == Set(("default", "default")))
+            sql("USE testcat.ns")
+            sql("ALTER TABLE t ADD COLUMNS (e1 STRING DEFAULT current_catalog(), " +
+              "e2 STRING DEFAULT current_schema())")
+          }
+          assert(Seq("c1", "c2", "t").flatMap(t => spark.sessionState.catalog.getTableMetadata(
+            TableIdentifier(t, Some("s1"))).schema.filter(_.name.startsWith("e")).map(f => f.name ->
+            f.getExistenceDefaultValue().get)).toSet == Set("e1" -> "'s1'", "e2" -> "'default'"))
+          // The rows written before ADD COLUMNS read the existence defaults in any session.
+          checkAnswer(sql("SELECT DISTINCT e1, e2 FROM s1.t"), Row("s1", "default"))
+          checkAnswer(sql("SELECT DISTINCT e1, e2 FROM testcat.ns.t"), Row("testcat", "ns"))
+          checkAnswer(sql("SELECT u FROM s1.t WHERE i = 0"), Row(spark.sparkContext.sparkUser))
+        }
+      }
+    }
+  }
+
+  // Lets a MERGE INSERT store the default of a CHAR or VARCHAR column that it omits unchecked.
+  private val skipMergeCheckKey = "spark.sql.legacy.defaultColumn.skipMergeInsertLengthCheck"
+
+  /**
+   * Checks that `f` fails as the current_schema() default of `name` is too long for `dataType`: by
+   * default for its length, and when CHAR and VARCHAR stay types, with `skipMergeCheckKey` set to
+   * each of `skips`, as of a wrong type.
+   */
+  private def checkTooLong(name: String, dataType: String, skips: Seq[String] = Seq("false"))(
+      f: => Unit): Unit = {
+    checkError(intercept[SparkRuntimeException](f), "EXCEED_LIMIT_LENGTH",
+      parameters = Map("limit" -> "10"))
+    for (key <- Seq("spark.sql.preserveCharVarcharTypeInfo",
+        "spark.sql.charVarchar.standardSemantics.enabled"); skip <- skips) {
+      withSQLConf(key -> "true", skipMergeCheckKey -> skip) {
+        withClue(s"$key, $skipMergeCheckKey: $skip") {
+          checkError(intercept[AnalysisException](f), "INVALID_DEFAULT_VALUE.DATA_TYPE",
+            parameters = Map("statement" -> "INSERT", "colName" -> s"`$name`",
+              "defaultValue" -> "current_schema()", "expectedType" -> ("\"" + dataType + "\""),
+              "actualType" -> "\"STRING\""))
+        }
+      }
+    }
+  }
+
+  test("a current_schema() default too long for its CHAR or VARCHAR target fails an INSERT, a " +
+      "DataFrame write and SET VAR") {
+    import testImplicits._
+    withSQLConf("spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      // The targets of each type, named `v` or `c` after it: a column of a session catalog table,
+      // one of a table in the empty namespace of testcat, where `save` finds it, and a variable.
+      withNamespace("testcat.analytics_prod", "testcat.ns") {
+        withTable("default.tv", "default.tc", "testcat.tv", "testcat.tc") {
+          withSessionVariable("v", "c") {
+            Seq("analytics_prod", "ns").foreach(ns => sql(s"CREATE NAMESPACE testcat.$ns"))
+            val source = classOf[connector.CatalogSupportingInMemoryTableProvider].getName
+            var n = 0
+            for ((col, dataType) <- Seq("v" -> "VARCHAR(10)", "c" -> "CHAR(10)")) withClue(col) {
+              val (v1, v2) = (s"spark_catalog.default.t$col", s"testcat.t$col")
+              Seq(v1 -> "parquet", v2 -> "foo PARTITIONED BY (i)").foreach { case (t, u) =>
+                sql(s"CREATE TABLE $t (i INT, $col $dataType DEFAULT current_schema()) USING $u")
+                sql(s"INSERT INTO $t VALUES (0, 'x')")
+              }
+              // DECLARE evaluates the default in the schema `default`, where it fits.
+              sql(s"DECLARE VARIABLE $col $dataType DEFAULT current_schema()")
+              sql(s"SET VAR $col = 'x'")
+              // How to read the value of a target for the row `i`, and the writes of its default.
+              // A row with a CHAR or VARCHAR value cannot be collected, so a variable is cast.
+              val targets = Seq[(Int => DataFrame, Seq[Int => Any])](
+                (i => sql(s"SELECT $col FROM $v1 WHERE i = $i"), Seq(
+                  i => sql(s"INSERT INTO $v1 (i) VALUES ($i)"),
+                  i => sql(s"INSERT INTO $v1 VALUES ($i, DEFAULT)"))),
+                (i => sql(s"SELECT $col FROM $v2 WHERE i = $i"), Seq(
+                  i => Seq(i).toDF("i").writeTo(v2).append(),
+                  i => Seq(i).toDF("i").writeTo(v2).overwrite($"i" === i),
+                  i => Seq(i).toDF("i").writeTo(v2).overwritePartitions(),
+                  i => Seq(i).toDF("i").write.mode("append").saveAsTable(v2),
+                  i => Seq(i).toDF("i").write.format(source).option("catalog", "testcat")
+                    .option("name", v2.stripPrefix("testcat.")).mode("append").save())),
+                (_ => sql(s"SELECT string($col)"), Seq(_ => sql(s"SET VAR $col = DEFAULT"))))
+              def padded(value: String): Row = Row(if (col == "c") value.padTo(10, ' ') else value)
+              withCurrentCatalogAndNamespace {
+                // The value of the defaults, 'analytics_prod', has 14 characters.
+                sql("USE testcat.analytics_prod")
+                for ((read, writes) <- targets; (write, k) <- writes.zipWithIndex) withClue(k) {
+                  checkTooLong(col, dataType)(write(0))
+                  checkAnswer(read(0), padded("x"))
+                }
+                // The defaults fit with the legacy config and in the namespace `ns`.
+                val fits = Seq(("analytics_prod", Seq(ignoreContextKey -> "true"), "default"),
+                  ("ns", Nil, "ns"))
+                for ((ns, confs, value) <- fits; (read, writes) <- targets; write <- writes) {
+                  sql(s"USE testcat.$ns")
+                  n += 1
+                  withSQLConf(confs: _*)(write(n))
+                  checkAnswer(read(n), padded(value))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("UPDATE and MERGE check the length of the current-like default of a CHAR or VARCHAR " +
+      "column") {
+    withSQLConf(
+        "spark.sql.catalog.cat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      // A group-based and a delta-based table. A MERGE with only a WHEN NOT MATCHED action is
+      // planned as an insert-only merge, one with a WHEN MATCHED action too replaces groups or
+      // writes deltas.
+      for (props <- Seq("", "TBLPROPERTIES ('supports-deltas' = 'true')");
+          matched <- Seq("", "WHEN MATCHED THEN UPDATE SET n = 'm' ")) withClue(props + matched) {
+        withNamespace("cat.analytics_prod", "cat.ns") {
+          sql("CREATE TABLE cat.ns.t (pk INT NOT NULL, cat VARCHAR(10) DEFAULT current_catalog()," +
+            " v VARCHAR(10) DEFAULT current_schema(), c CHAR(10) DEFAULT current_schema()," +
+            s" n VARCHAR(10)) USING foo $props")
+          sql("CREATE NAMESPACE cat.analytics_prod")
+          def merge(pk: Int, actions: String): String =
+            s"MERGE INTO cat.ns.t AS t USING (SELECT $pk AS pk) AS s ON t.pk = s.pk $actions"
+          def insert(pk: Int, values: String = "(pk) VALUES (s.pk)"): String =
+            merge(pk, s"${matched}WHEN NOT MATCHED THEN INSERT $values")
+          withCurrentCatalogAndNamespace {
+            // The defaults fit in the namespace `ns`. A column without a default is NULL.
+            sql("USE cat.ns")
+            sql(insert(1))
+            // The current_schema() defaults have 14 characters in `analytics_prod`.
+            sql("USE cat.analytics_prod")
+            for ((col, dataType, other) <- Seq(("v", "VARCHAR(10)", "c"), ("c", "CHAR(10)", "v"))) {
+              // The statements that set the column to DEFAULT, and a MERGE INSERT that omits it.
+              Seq(s"UPDATE cat.ns.t SET $col = DEFAULT",
+                merge(1, s"WHEN MATCHED THEN UPDATE SET $col = DEFAULT"),
+                insert(2, s"(pk, $col, $other) VALUES (s.pk, DEFAULT, 'x')")).foreach { statement =>
+                withClue(statement)(checkTooLong(col, dataType)(sql(statement)))
+              }
+              checkTooLong(col, dataType, Seq("false", "true")) {
+                sql(insert(2, s"(pk, $other) VALUES (s.pk, 'x')"))
+              }
+            }
+            // The current catalog of the built-in context, 'spark_catalog', has 13 characters.
+            withSQLConf(ignoreContextKey -> "true") {
+              checkError(intercept[SparkRuntimeException](sql(insert(2))), "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "10"))
+            }
+            // Without the length check, the MERGE stores the session values unchecked, and with
+            // both configs the built-in values, as before the session values and the length check.
+            withSQLConf(skipMergeCheckKey -> "true") {
+              sql(insert(3))
+              withSQLConf(ignoreContextKey -> "true")(sql(insert(4)))
+            }
+            // A session that treats CHAR and VARCHAR as STRING neither checks nor pads the
+            // default, as for an INSERT that omits the column, nor pads a CHAR value it reads.
+            withSQLConf("spark.sql.legacy.charVarcharAsString" -> "true") {
+              sql(insert(5))
+              sql("USE cat.ns")
+              sql(insert(6))
+              checkAnswer(spark.table("cat.ns.t").where("pk >= 5"), Seq(
+                Row(5, "cat", "analytics_prod", "analytics_prod", null),
+                Row(6, "cat", "ns", "ns", null)))
+            }
+          }
+          // The failing statements leave row 1 as it was.
+          checkAnswer(spark.table("cat.ns.t"),
+            Seq(1, 6).map(Row(_, "cat", "ns", "ns        ", null)) ++
+            Seq(3, 5).map(Row(_, "cat", "analytics_prod", "analytics_prod", null)) :+
+            Row(4, "spark_catalog", "default", "default   ", null))
+        }
+      }
+    }
+  }
+}
+
+/**
+ * An [[InMemoryTableCatalog]] that runs `probe` on each `loadTable(ident)` call, inside an analysis
+ * or not. A load with write privileges or with time travel does not run it.
+ */
+class ExistenceDefaultProbeCatalog extends InMemoryTableCatalog {
+  override def loadTable(ident: Identifier): Table = {
+    ExistenceDefaultProbeCatalog.probe.get().apply()
+    super.loadTable(ident)
+  }
+}
+
+object ExistenceDefaultProbeCatalog {
+  val probe = new AtomicReference[() => Unit](() => ())
 }
 
 /** A foldable integer that counts how many times it is evaluated. */

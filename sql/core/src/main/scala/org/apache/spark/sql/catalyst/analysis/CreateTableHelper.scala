@@ -289,6 +289,13 @@ private[sql] object CreateTableHelper extends SQLConfHelper with Logging with Al
   }
 
   /** Validates and constant-folds a V1 column default for EXISTS_DEFAULT metadata. */
+  // TODO: V1 CREATE TABLE and ALTER TABLE ... ADD COLUMNS store the folded existence default
+  // without the CHAR/VARCHAR length check that INSERT and MERGE INSERT apply when they fill the
+  // column. A current_user() default, and a current_schema() default after USE of a longer
+  // namespace, are inputs that can exceed the length. A check here must still let the V1
+  // CREATE TABLE in the ResolveDefaultColumnsSuite test 'non-foldable default exceeding
+  // CHAR/VARCHAR length fails at INSERT time (implicit default)' succeed, or must move to the
+  // read side.
   private[analysis] def constantFoldDefaultValue(
       defaultValue: DefaultValueExpression,
       colName: String,
