@@ -1464,7 +1464,9 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
     // For each query, the number of streaming aggregations and of streaming limits.
     val queries = Seq(
       ("SELECT w FROM windowed GROUP BY w LIMIT 1", 1, 1),
-      ("SELECT DISTINCT w, n FROM (SELECT w, count(*) AS n FROM windowed GROUP BY w)", 2, 0),
+      ("SELECT DISTINCT w FROM (SELECT * FROM windowed LIMIT 1)", 1, 1),
+      // The upper aggregation is redundant, as the lower one keeps the groups in its state.
+      ("SELECT DISTINCT w, n FROM (SELECT w, count(*) AS n FROM windowed GROUP BY w)", 1, 0),
       // The lower aggregation is redundant, as the upper one keeps the groups in its state.
       ("SELECT w, max(k) FROM (SELECT DISTINCT w, k FROM windowed) GROUP BY w", 1, 0))
     def withWindows(df: DataFrame, query: String): DataFrame = {
@@ -1486,7 +1488,10 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
           // No window is closed yet.
           CheckNewAnswer(),
           assertStatefulOperators(aggregates, limits),
-          AddData(inputData, closed.drop(2) :+ ((4, 20)): _*),
+          AddData(inputData, closed.drop(2): _*),
+          // In a micro-batch of its own, as a LIMIT 1 below the aggregation stops reading the input
+          // after one row, and the watermark only advances by the rows that are read.
+          AddData(inputData, (4, 20)),
           ProcessAllAvailable(),
           assertStatefulOperators(aggregates, limits),
           if (limits == 0) {
@@ -1497,6 +1502,25 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
               rows.head.getStruct(0).getTimestamp(0).getTime / 1000), rows), lastOnly = false)
           })
       }
+    }
+  }
+
+  test("SPARK-63328: a redundant upper aggregation does not need binary stable keys") {
+    withTempView("windowed") {
+      val inputData = MemoryStream[(String, Int)]
+      inputData.toDF().toDF("c", "s")
+        .select(expr("c COLLATE UTF8_LCASE").as("c"), timestamp_seconds($"s").as("t"))
+        .withWatermark("t", "0 seconds")
+        .select($"c", window($"t", "5 seconds").as("w"))
+        .createOrReplaceTempView("windowed")
+      // The upper aggregation would keep m in its keys, which the state store does not support.
+      val df = spark.sql(
+        "SELECT DISTINCT w, m FROM (SELECT w, max(c) AS m FROM windowed GROUP BY w)")
+      testStream(df.select($"m"))(
+        AddData(inputData, ("a", 1), ("b", 2)),
+        AddData(inputData, ("c", 20)),
+        CheckAnswer("b"),
+        assertStatefulOperators(aggregates = 1, limits = 0))
     }
   }
 

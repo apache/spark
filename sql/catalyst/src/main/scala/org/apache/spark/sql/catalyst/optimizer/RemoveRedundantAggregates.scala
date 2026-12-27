@@ -17,9 +17,11 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import scala.annotation.tailrec
+
 import org.apache.spark.sql.catalyst.expressions.{AliasHelper, Attribute, AttributeSet, Expression, ExpressionSet}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
 import org.apache.spark.sql.internal.SQLConf
@@ -34,10 +36,9 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     case upper @ Aggregate(_, _, lower: Aggregate, _) if isLowerRedundant(upper, lower) =>
       val projectList = lower.aggregateExpressions.filter(upper.references.contains(_))
       upper.copy(child = Project(projectList, lower.child))
-    // The distinct keys of a streaming child do not make the Aggregate redundant: it keeps its
-    // groups in the state, and Complete mode outputs all of them in each micro-batch. In the case
-    // above, the upper Aggregate keeps the groups, so the lower one can be removed from a
-    // streaming plan too.
+    // In a streaming plan, only one of the Aggregates that keep the groups in the state is
+    // redundant. In the case above, the upper Aggregate keeps them. In this case, the child must
+    // keep them, see canReplaceWithProject.
     case agg @ Aggregate(groupingExps, _, child, _)
         if agg.groupOnly && canReplaceWithProject(agg) &&
           child.distinctKeys.exists(_.subsetOf(ExpressionSet(groupingExps))) &&
@@ -45,8 +46,22 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
       Project(agg.aggregateExpressions, child)
   }
 
+  // A streaming Aggregate keeps its groups in the state, and Complete mode outputs all of them in
+  // each micro-batch. A Project over a streaming LIMIT 1, for example, only sees the rows of one
+  // micro-batch, so it can not replace the Aggregate. An optimizer rule does not know the output
+  // mode, so the Aggregate stays in Append mode too, where a Project returns correct rows.
   private def canReplaceWithProject(agg: Aggregate): Boolean = {
-    !agg.isStreaming || conf.getConf(SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT)
+    !agg.isStreaming || keepsGroups(agg.child) ||
+      conf.getConf(SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT)
+  }
+
+  // Whether the rows of a streaming plan are the groups that an Aggregate keeps in its state.
+  @tailrec
+  private def keepsGroups(plan: LogicalPlan): Boolean = plan match {
+    case _: Aggregate => true
+    case Project(_, child) => keepsGroups(child)
+    case Filter(_, child) => keepsGroups(child)
+    case _ => false
   }
 
   private def isLowerRedundant(upper: Aggregate, lower: Aggregate): Boolean = {
