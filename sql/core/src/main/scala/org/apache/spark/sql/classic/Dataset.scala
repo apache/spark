@@ -53,6 +53,7 @@ import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.classic.TypedAggUtils.withInputType
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution._
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.aggregate.TypedAggregateExpression
 import org.apache.spark.sql.execution.arrow.{ArrowBatchStreamWriter, ArrowConverters}
 import org.apache.spark.sql.execution.command._
@@ -571,7 +572,13 @@ class Dataset[T] private[sql](
       storageLevel: Option[StorageLevel]): Dataset[T] = {
     val actionName = if (reliableCheckpoint) "checkpoint" else "localCheckpoint"
     withAction(actionName, queryExecution.withRegularShuffle) { physicalPlan =>
-      val internalRdd = physicalPlan.execute().map(_.copy())
+      // Another action of this Dataset can run the same adaptive plan before the layout is
+      // recorded below, so keep the final plan of this run, which produced the rows.
+      val (executed, producedBy) = physicalPlan match {
+        case adaptive: AdaptiveSparkPlanExec => adaptive.executeWithFinalPlan()
+        case plan => (plan.execute(), plan)
+      }
+      val internalRdd = executed.map(_.copy())
       if (reliableCheckpoint) {
         assert(storageLevel.isEmpty, "StorageLevel should not be defined for reliableCheckpoint")
         internalRdd.checkpoint()
@@ -589,7 +596,8 @@ class Dataset[T] private[sql](
           rdd = internalRdd,
           originDataset = this,
           isStreaming = isStreaming,
-          fromCheckpoint = true)
+          fromCheckpoint = true,
+          producedBy = Some(producedBy))
       }
     }
   }

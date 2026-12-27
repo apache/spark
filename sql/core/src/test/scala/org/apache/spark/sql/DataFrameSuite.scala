@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, EqualTo, ExpressionSet, GreaterThan, Literal, PythonUDF, ScalarSubquery}
 import org.apache.spark.sql.catalyst.optimizer.{ConvertToLocalRelation, NullPropagation}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, LocalRelation, LogicalPlan, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, LocalRelation, LogicalPlan, Offset, OneRowRelation, Project, Sort}
 import org.apache.spark.sql.catalyst.util.RandomUUIDGenerator
 import org.apache.spark.sql.connector.FakeV2Provider
 import org.apache.spark.sql.execution.{FilterExec, LogicalRDD, QueryExecution, SortExec, WholeStageCodegenExec}
@@ -658,6 +658,36 @@ class DataFrameSuite extends SharedSparkSession
     checkAnswer(
       testData.offset(5).limit(10),
       testData.take(15).drop(5).toSeq)
+  }
+
+  test("a sort above an offset of rows sorted only within each partition sorts them") {
+    // A non-root offset reads a single-partition shuffle in any block order; legacy: no sort.
+    val input = "SELECT id AS v, CAST(id % 3 AS INT) AS p FROM range(0, 12, 1, 3)"
+    def queries: Seq[classic.DataFrame] = Seq(
+      sql(s"SELECT p, v FROM ($input SORT BY p OFFSET 1) SORT BY p"),
+      sql(input).sortWithinPartitions($"p").offset(1).sortWithinPartitions($"p"))
+    Seq(true, false).foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+        queries.foreach { df =>
+          val plan = df.queryExecution.optimizedPlan
+          assert(plan.exists {
+            case Sort(_, false, child, _) => child.exists(_.isInstanceOf[Offset])
+            case _ => false
+          }, s"The sort above the offset must stay:\n$plan")
+          val rows = df.collect()
+          val (ps, vs) = (rows.map(_.getAs[Int]("p")).toSeq, rows.map(_.getAs[Long]("v")).toSeq)
+          assert(rows.length == 11 && vs.distinct.length == 11 && vs.forall(v => v >= 0 && v < 12),
+            s"Expected 11 distinct rows of the input: $vs")
+          assert(ps == ps.sorted, s"Expected the rows sorted by p: $ps")
+        }
+      }
+    }
+    withSQLConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING.key -> "true") {
+      queries.foreach { df =>
+        val plan = df.queryExecution.optimizedPlan
+        assert(plan.isInstanceOf[Offset], s"Expected the offset at the root:\n$plan")
+      }
+    }
   }
 
   test("withColumn") {

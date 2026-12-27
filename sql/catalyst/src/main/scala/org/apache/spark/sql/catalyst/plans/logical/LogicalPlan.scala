@@ -260,6 +260,17 @@ trait LeafNode extends LogicalPlan with LeafLike[LogicalPlan] {
   /** Leaf nodes that can survive analysis must define their own statistics. */
   def computeStats(): Statistics =
     throw new SparkUnsupportedOperationException("_LEGACY_ERROR_TEMP_3114")
+
+  /**
+   * How the rows of this leaf are laid out across its partitions, read one partition after another
+   * as the scan of the leaf reads them, if that is known: all in one partition, or range
+   * partitioned by keys, with whether the rows that are equal by the keys share a partition. It is
+   * reported independently of [[outputOrdering]], which holds within each partition, and must not
+   * claim more than the partitions of the leaf guarantee. [[Offset]] uses it to tell whether an
+   * ordering that holds within each partition also holds across the partitions. None, the
+   * default, when it is not known, for which Offset reports no ordering of the leaf.
+   */
+  private[sql] def partitionLayout: Option[Offset.PartitionLayout] = None
 }
 
 /**

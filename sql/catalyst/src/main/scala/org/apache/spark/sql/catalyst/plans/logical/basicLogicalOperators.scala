@@ -1462,6 +1462,15 @@ case class Range(
     }
     output.map(a => SortOrder(a, order))
   }
+
+  // Each slice holds the next consecutive values, so the rows are range partitioned by their
+  // ordering, and no two rows are equal by it. A single slice is one partition.
+  override private[sql] def partitionLayout: Option[Offset.PartitionLayout] =
+    if (numSlices.contains(1)) {
+      Some(Offset.OnePartition)
+    } else {
+      Some(Offset.RangeKeys(outputOrdering, exact = true))
+    }
 }
 
 /**
@@ -1805,8 +1814,36 @@ case class Expand(
 /**
  * A logical offset, which may removing a specified number of rows from the beginning of the
  * output of child logical plan.
+ *
+ * Note that, like [[GlobalLimit]], we can not make it inherit [[OrderPreservingUnaryNode]] due to
+ * the different strategy of physical plan. An offset that is not the root reads its child through
+ * a single-partition shuffle exchange, whose reader fetches blocks in random order. That breaks
+ * an ordering that holds only within each partition, which InsertSortForLimitAndOffset does not
+ * restore after the shuffle. An offset at the root, planned as CollectLimitExec, reads the
+ * partitions in order when it collects its result through `executeCollect`, so it keeps an
+ * ordering that holds across partitions. That is why it reports the output ordering of its child
+ * only when that ordering holds across the partitions of the child read in order, see
+ * `Offset.layout`. CollectLimitExec runs through `doExecute` instead in other reads, such as when
+ * a cache is built from it, Dataset.checkpoint or localCheckpoint runs it, Dataset.toLocalIterator
+ * or PySpark's DataFrame.toLocalIterator reads it, the Arrow batch conversion that PySpark's
+ * toPandas uses reads it, or Spark Connect returns its result while adaptive execution wraps the
+ * plan. It then reads a child with one partition as it is, which keeps that partition's order, but
+ * it moves the rows of a child with more than one partition into one partition through a shuffle,
+ * in the order in which its reader fetches the blocks, before it skips the first rows.
+ *
+ * TODO: Two kinds of single-partition reads can still lose an ordering that an offset reports.
+ * Keeping the partition order on them is left to a follow-up: (1) the read of a non-root offset
+ * that InsertSortForLimitAndOffset does not sort again, such as that of an offset of a local sort
+ * by a strict prefix of the keys of a range repartition, or that of an offset over a checkpoint
+ * or a foreachBatch DataFrame whose layout comes from the plan that produced its rows, and every
+ * such read when spark.sql.orderingAwareLimitOffset is false, or when the rule would sort it by row
+ * position and spark.sql.legacy.orderingAwareLimitOffset.ignoreSortedInputWithoutGlobalSort is
+ * true; (2) the read of a root offset over a child with more than one partition that runs through
+ * CollectLimitExec.doExecute rather than executeCollect, such as for a cache build,
+ * Dataset.checkpoint or Dataset.localCheckpoint.
  */
-case class Offset(offsetExpr: Expression, child: LogicalPlan) extends OrderPreservingUnaryNode {
+case class Offset(offsetExpr: Expression, child: LogicalPlan)
+  extends UnaryNode with AliasAwareQueryOutputOrdering[LogicalPlan] {
   override def output: Seq[Attribute] = child.output
   override def maxRows: Option[Long] = {
     import scala.math.max
@@ -1815,10 +1852,193 @@ case class Offset(offsetExpr: Expression, child: LogicalPlan) extends OrderPrese
       case _ => None
     }
   }
+
+  override protected def outputExpressions: Seq[NamedExpression] = child.output
+  // The output ordering of the child, when all of it holds across the partitions of the child.
+  // With the legacy flag, it is reported in any case, as Offset reported it when it was an
+  // OrderPreservingUnaryNode, whose ordering is computed the same way. When only a leading part of
+  // it holds, as for a local sort by `a` and `c` of rows range partitioned by `a` and `b`, the
+  // offset reports no ordering rather than that part. A non-root offset reads its child through a
+  // single-partition shuffle, and InsertSortForLimitAndOffset sorts the rows again only for inputs
+  // that it recognizes as sorted across partitions, which such an input need not be. A sort above
+  // the offset, or the sort of a write, that the part satisfies could then be removed while the
+  // rows arrive out of order. The cost is that, for such an input, a sort by that part above the
+  // offset, or the sort of a write that requires it, stays and sorts the rows in a single task, and
+  // an offset that ran at the root because that sort was removed now first reads its child into
+  // one partition through a shuffle, so it can skip other rows than before.
+  override protected def orderingExpressions: Seq[SortOrder] = {
+    val ordering = child.outputOrdering
+    if (conf.getConf(SQLConf.LEGACY_OFFSET_INHERITS_LOCAL_ORDERING) ||
+        Offset.holdsAcross(ordering, childLayout)) {
+      ordering
+    } else {
+      Nil
+    }
+  }
+
+  // Memoized, so that each node finds the layout of its child once.
+  @transient private lazy val childLayout: Option[Offset.PartitionLayout] = Offset.layout(child)
+
   override protected def withNewChildInternal(newChild: LogicalPlan): Offset =
     copy(child = newChild)
 
   override val nodePatterns: Seq[TreePattern] = Seq(OFFSET)
+}
+
+object Offset {
+  /**
+   * How the rows of a plan are laid out across its partitions, read one partition after another.
+   * It does not depend on the output ordering of the plan, which holds within each partition, and
+   * tells which of the orderings that hold within each partition also hold across them.
+   */
+  private[sql] sealed trait PartitionLayout {
+    /** Applies `f` to each sort order of the layout, as when its attributes are replaced. */
+    def mapKeys(f: SortOrder => SortOrder): PartitionLayout
+  }
+
+  /** All the rows are in one partition, so each ordering of the partition holds across them. */
+  private[sql] case object OnePartition extends PartitionLayout {
+    override def mapKeys(f: SortOrder => SortOrder): PartitionLayout = this
+  }
+
+  /**
+   * The rows are range partitioned by `keys`: read one partition after another, the partitions
+   * hold consecutive ranges of the rows in `keys` order, so no row of a partition comes after a
+   * row of a later partition, and an ordering that is a prefix of the keys holds across the
+   * partitions. `exact` is true when the rows that are equal by `keys` also share a partition, so
+   * that an ordering that extends the keys holds across the partitions too. It is false when the
+   * keys are only a prefix of the keys that place the rows, as for a global sort that keeps the
+   * partitions of a child range partitioned by longer keys, or after a [[Project]] that does not
+   * output a later key.
+   */
+  private[sql] case class RangeKeys(keys: Seq[SortOrder], exact: Boolean)
+    extends PartitionLayout {
+    override def mapKeys(f: SortOrder => SortOrder): PartitionLayout = RangeKeys(keys.map(f), exact)
+  }
+
+  /**
+   * Whether two sort orders sort the rows the same way: in the same direction and null ordering,
+   * by an expression that both know the rows are sorted by. Unlike `SortOrder.satisfies`, this
+   * compares every spelling of both orders, such as a column and its alias.
+   */
+  private[sql] def sameOrder(a: SortOrder, b: SortOrder): Boolean =
+    a.direction == b.direction && a.nullOrdering == b.nullOrdering &&
+      a.children.exists(x => b.children.exists(x.semanticEquals))
+
+  /** Whether the ordering `p` is a prefix of the ordering `q`, comparing them by `sameOrder`. */
+  private[sql] def isOrderPrefix(p: Seq[SortOrder], q: Seq[SortOrder]): Boolean =
+    p.length <= q.length && p.zip(q).forall { case (x, y) => sameOrder(x, y) }
+
+  /**
+   * Whether `ordering`, which holds within each partition of rows laid out across partitions as
+   * `layout`, holds across the partitions: when there is one partition, when the ordering is a
+   * prefix of the range keys, or when it extends exact range keys, as the rows that are equal by
+   * the keys share a partition.
+   */
+  private[sql] def holdsAcross(
+      ordering: Seq[SortOrder],
+      layout: Option[PartitionLayout]): Boolean = {
+    ordering.nonEmpty && layout.exists {
+      case OnePartition => true
+      case RangeKeys(keys, exact) => keys.nonEmpty &&
+        (isOrderPrefix(ordering, keys) || (exact && isOrderPrefix(keys, ordering)))
+    }
+  }
+
+  /**
+   * Returns how the rows of `plan` are laid out across its partitions, if that is known. They are
+   * in one partition after a repartition or a coalesce into one partition, after an offset of a
+   * positive number of rows, which is planned to return one partition, and after an aggregate
+   * without grouping keys or a window without partition keys, which are planned to read all the
+   * rows of their child as one partition. An offset of 0 rows is planned as its child, so it has
+   * the layout of its child, and so has an offset whose number of rows is not a literal yet. The
+   * rows are range partitioned by the keys of a range repartition, which are exact, and by the keys
+   * of a global sort, which are not: the global sort can keep the partitions of a child that is
+   * range partitioned by longer keys, which satisfies its ordering, so the rows that are equal by
+   * its keys can be in several partitions. That holds also for a global sort directly under a local
+   * sort that it does not satisfy, until RemoveRedundantSorts turns it into a range repartition by
+   * exactly its keys. That rule does so before it removes the sorts that it finds redundant, so
+   * that it reads the exact keys. The layout is followed through local sorts, and through
+   * projections and generators, which keep the range keys up to the first one they do not output,
+   * and through the operators that keep the rows in their partitions and in their order: the
+   * order-preserving operators, samples and metric collections. It is not followed through such
+   * an operator whose expressions hold an IN or a correlated EXISTS subquery, as a filter by
+   * `a IN (SELECT ...)` does: a later optimizer batch than the one that removes redundant sorts
+   * turns the subquery into a join that replaces the operator or sits below it, and the planning
+   * of that join can move the rows between partitions again. The operators that lay out their own
+   * rows keep their layout when they or the operators below them hold such a subquery, as the
+   * join is placed below them. The one exception is an aggregate with an IN subquery of the result
+   * of an aggregate function, as in `sum(a) IN (SELECT ...)`, which gets the join above it, but
+   * without grouping keys it returns a single row. A leaf reports its own layout. The layout is
+   * not known after other operators, such as an aggregate with grouping keys or a window with
+   * partition keys, whose planning can move the rows between partitions. A global limit also
+   * returns one partition, but it is not treated as one: once a query stage below it shows that it
+   * keeps every row, adaptive execution removes it, and its shuffle with it.
+   */
+  private[sql] def layout(plan: LogicalPlan): Option[PartitionLayout] = plan match {
+    case r: Repartition if r.numPartitions == 1 => Some(OnePartition)
+    case r: RepartitionByExpression if r.optNumPartitions.contains(1) => Some(OnePartition)
+    // Planned as GlobalLimitExec, which reads its child as one partition, or at the root as
+    // CollectLimitExec, whose output is one partition.
+    case Offset(IntegerLiteral(offset), _) if offset > 0 => Some(OnePartition)
+    // Both require all the rows of their child in one partition, as AllTuples, and return it.
+    case a: Aggregate if a.groupingExpressions.isEmpty => Some(OnePartition)
+    // TODO: Once EliminateSorts removes the only local sorts that read the columns of such a
+    // window, ColumnPruning removes the window in the RewriteSubquery batch, after
+    // RemoveRedundantSorts and V1Writes have read the ordering of an offset above it, so the rows
+    // can come back out of the requested order. Keeping this case correct is left to a follow-up.
+    case w: Window if w.partitionSpec.isEmpty => Some(OnePartition)
+    case Sort(order, true, _, _) => Some(RangeKeys(order, exact = false))
+    case r: RepartitionByExpression if r.partitionExpressions.nonEmpty &&
+        r.partitionExpressions.forall(_.isInstanceOf[SortOrder]) =>
+      Some(RangeKeys(r.partitionExpressions.map(_.asInstanceOf[SortOrder]), exact = true))
+    // The operators above lay out their own rows, and the ones below follow the layout of their
+    // child. RewritePredicateSubquery, which runs after RemoveRedundantSorts, turns an IN or
+    // correlated EXISTS subquery of each of the operators below into a join that replaces the
+    // operator or sits below it.
+    // TODO: When the planner broadcasts the subquery side, the join keeps the rows in their
+    // partitions, but the sort above the offset stays, and the offset reads its child through a
+    // single-partition shuffle. InsertSortForLimitAndOffset sorts that read again when the join
+    // reports a range partitioning and an ordering that starts with its keys, as over a range, but
+    // not over a checkpoint, a cache or a foreachBatch DataFrame whose scan reports no range
+    // partitioning, so such an offset can skip other rows than at the root. Keeping the partition
+    // order on that read is part of the follow-up named in the TODO of the Offset scaladoc.
+    case u: UnaryNode if u.expressions.exists(SubqueryExpression.hasInOrCorrelatedExistsSubquery) =>
+      None
+    // An offset of 0 rows is planned as its child. An offset by a number of rows that is not a
+    // literal yet may return one partition instead, where every ordering that holds across the
+    // partitions of the child holds too.
+    case o: Offset => layout(o.child)
+    case Sort(_, false, child, _) => layout(child)
+    case p: Project => layout(p.child).flatMap(projectLayout(p.projectList, p.child, _))
+    // GenerateExec reads the partitions of its child and keeps the rows in their order, each
+    // followed by the rows it generates for it.
+    case g: Generate => layout(g.child).flatMap(projectLayout(g.requiredChildOutput, g.child, _))
+    case p: OrderPreservingUnaryNode => layout(p.child)
+    // SampleExec and CollectMetricsExec read the partitions of their child and keep the order of
+    // the rows they return.
+    case s: Sample => layout(s.child)
+    case c: CollectMetrics => layout(c.child)
+    case l: LeafNode => l.partitionLayout
+    case _ => None
+  }
+
+  // Maps the layout of `child` through an operator that outputs `outputs` from each of its rows,
+  // as the alias-aware output ordering of a Project of `outputs` maps the ordering of `child`:
+  // range keys up to the first one that it does not output, exact only if it outputs all of them.
+  private def projectLayout(
+      outputs: Seq[NamedExpression],
+      child: LogicalPlan,
+      layout: PartitionLayout): Option[PartitionLayout] = layout match {
+    case OnePartition => Some(OnePartition)
+    case RangeKeys(keys, exact) =>
+      val projected = Project(outputs, Sort(keys, global = false, child)).outputOrdering
+      if (projected.isEmpty) {
+        None
+      } else {
+        Some(RangeKeys(projected, exact && projected.length == keys.length))
+      }
+  }
 }
 
 /**
