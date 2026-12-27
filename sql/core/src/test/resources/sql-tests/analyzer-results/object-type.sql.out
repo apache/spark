@@ -292,6 +292,29 @@ Project [object_pick(object(s, s), s)#x]
 
 
 -- !query
+SELECT object_pick(object('n', object('x', id)), 'n') FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query analysis
+Project [object_pick(object(n, object(x, id)), n)#x]
++- Sort [id#xL ASC NULLS FIRST], true
+   +- Aggregate [id#xL, spark_grouping_id#xL], [object_pick(object(n, object(x, id#xL)), n) AS object_pick(object(n, object(x, id)), n)#x, id#xL]
+      +- Expand [[id#xL, id#xL, 0], [id#xL, null, 1]], [id#xL, id#xL, spark_grouping_id#xL]
+         +- Project [id#xL, id#xL AS id#xL]
+            +- Range (0, 2, step=1)
+
+
+-- !query
+SELECT object_pick(object('n', array(object('x', id))), 'n') FROM range(2) GROUP BY ROLLUP(id)
+  ORDER BY id
+-- !query analysis
+Project [object_pick(object(n, array(object(x, id))), n)#x]
++- Sort [id#xL ASC NULLS FIRST], true
+   +- Aggregate [id#xL, spark_grouping_id#xL], [object_pick(object(n, array(object(x, id#xL))), n) AS object_pick(object(n, array(object(x, id))), n)#x, id#xL]
+      +- Expand [[id#xL, id#xL, 0], [id#xL, null, 1]], [id#xL, id#xL, spark_grouping_id#xL]
+         +- Project [id#xL, id#xL AS id#xL]
+            +- Range (0, 2, step=1)
+
+
+-- !query
 SELECT object_pick(object('a', 1))
 -- !query analysis
 org.apache.spark.sql.AnalysisException
@@ -456,7 +479,7 @@ org.apache.spark.sql.AnalysisException
     "inputSql" : "\"named_struct(a, 1)\"",
     "inputType" : "\"STRUCT<a: INT NOT NULL>\"",
     "paramIndex" : "first",
-    "requiredType" : "\"OBJECT<>\""
+    "requiredType" : "\"OBJECT\""
   },
   "queryContext" : [ {
     "objectType" : "",

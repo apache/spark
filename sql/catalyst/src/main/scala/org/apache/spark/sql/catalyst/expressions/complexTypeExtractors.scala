@@ -193,7 +193,7 @@ object ExtractValue {
    * Find the ordinal of StructField, report error if no desired field or over one
    * desired fields are found.
    */
-  private def findField(
+  private[sql] def findField(
       fields: Array[StructField], fieldName: String, resolver: Resolver): Either[Int, Throwable] = {
     val checkField = (f: StructField) => resolver(f.name, fieldName)
     val ordinal = fields.indexWhere(checkField)

@@ -52,6 +52,10 @@ SELECT object_pick(CAST(NULL AS OBJECT<a INT, b STRING>), 'b');
 SELECT object_pick(object('x', id, 'y', 1), 'y', 'x') FROM range(2)
   GROUP BY ROLLUP(id) ORDER BY id;
 SELECT object_pick(object('s', s), 's') FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s;
+-- A nested OBJECT attribute that ROLLUP makes nullable.
+SELECT object_pick(object('n', object('x', id)), 'n') FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_pick(object('n', array(object('x', id))), 'n') FROM range(2) GROUP BY ROLLUP(id)
+  ORDER BY id;
 
 -- ASSERT ERROR: at least one key is required.
 SELECT object_pick(object('a', 1));

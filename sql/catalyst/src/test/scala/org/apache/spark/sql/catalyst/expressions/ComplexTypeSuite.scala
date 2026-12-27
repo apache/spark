@@ -1459,4 +1459,45 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62178: CreateObjectValue keeps declared types and widens nullability") {
+    val collated = StringType(CollationFactory.UTF8_LCASE_COLLATION_ID)
+    val hour = DayTimeIntervalType(DayTimeIntervalType.HOUR)
+    val nested = SqlObjectType(Array(StructField("x", LongType, nullable = false)))
+    val objectType = SqlObjectType(Array(
+      StructField("s", collated, nullable = false),
+      StructField("d", hour, nullable = false),
+      StructField("n", nested, nullable = false)))
+    // The child has the plain string, a day-time interval range and a nullable nested attribute.
+    val childNested = SqlObjectType(Array(StructField("x", LongType, nullable = true)))
+    val child = CreateNamedStruct(Seq(
+      Literal("s"), Literal.create("A", StringType),
+      Literal("d"), Literal.create(0L, DayTimeIntervalType(DayTimeIntervalType.DAY,
+        DayTimeIntervalType.SECOND)),
+      Literal("n"), Literal.create(null, childNested)))
+    val value = CreateObjectValue(child, objectType)
+    assert(value.dataType == SqlObjectType(Array(
+      StructField("s", collated, nullable = false),
+      StructField("d", hour, nullable = false),
+      StructField("n", SqlObjectType(Array(
+        StructField("x", LongType, nullable = true))), nullable = true))))
+  }
+
+  test("SPARK-62178: OBJECT_PICK reports the requested key when it matches two attributes") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      // Case-sensitive names that differ only in case can both match a key when it is not.
+      val objectType = SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = true),
+        StructField("a", IntegerType, nullable = true)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val e = intercept[AnalysisException] {
+        ObjectPickExpressionBuilder.build("object_pick", Seq(input, Literal("a")))
+      }
+      checkError(
+        exception = e,
+        condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+        parameters = Map("field" -> "`a`", "count" -> "2"))
+    }
+  }
+
 }

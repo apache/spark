@@ -26,7 +26,7 @@ import scala.util.Random
 import org.apache.spark.{QueryContextType, SparkArithmeticException, SparkArrayIndexOutOfBoundsException, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, Expression, Literal, UnaryExpression, UniformIntegralDraw}
+import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, CaseWhen, Expression, If, Literal, UnaryExpression, UniformIntegralDraw}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project, SerializeFromObject}
@@ -7359,6 +7359,61 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       .select(arrays_overlap($"a", $"b")).head().getBoolean(0)
 
     assert(r)
+  }
+
+  test("SPARK-62178: object_pick evaluates its input once per row") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_pick_calls")
+      // Nondeterministic, so the optimizer keeps a single call per row.
+      val counted = udf(() => { calls.add(1); 1 }).asNondeterministic()
+      spark.udf.register("counted", counted)
+      val rows = sql(
+        "SELECT object_pick(object('a', counted(), 'b', 2), 'a', 'b') FROM range(5)").collect()
+      assert(rows.length == 5)
+      assert(calls.value == 5L)
+    }
+  }
+
+  test("SPARK-62178: object_pick result nullability follows its input") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      def pickedFields(query: String): Array[StructField] =
+        sql(query).schema("p").dataType.asInstanceOf[SqlObjectType].fields
+
+      val flat = pickedFields(
+        "SELECT object_pick(object('x', id, 'y', 1), 'y', 'x') AS p FROM range(2) " +
+          "GROUP BY ROLLUP(id)")
+      assert(flat.map(f => f.name -> f.nullable).toSeq == Seq("y" -> false, "x" -> true))
+
+      val nested = pickedFields(
+        "SELECT object_pick(object('n', object('x', id)), 'n') AS p FROM range(2) " +
+          "GROUP BY ROLLUP(id)")
+      assert(nested.head.dataType.asInstanceOf[SqlObjectType].fields.head.nullable)
+
+      // The NULL guard is optimized away for an input that cannot be NULL.
+      val plan = sql("SELECT object_pick(object('a', id, 'b', 2), 'a') FROM range(3)")
+        .queryExecution.optimizedPlan
+      assert(!plan.expressions.exists(_.exists {
+        case _: CaseWhen | _: If => true
+        case _ => false
+      }))
+    }
+  }
+
+  test("SPARK-62178: Row-encoded OBJECT keeps its declared attribute types") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val objectType = SqlObjectType(Array(
+        StructField("s", StringType("UTF8_LCASE")),
+        StructField("d", DayTimeIntervalType(DayTimeIntervalType.HOUR))))
+      val schema = new StructType().add("o", objectType)
+      val ds = spark.createDataset(
+        Seq(Row(Row("a", java.time.Duration.ofHours(3)))))(Encoders.row(schema))
+      assert(ds.schema("o").dataType == objectType)
+      checkAnswer(
+        ds.selectExpr(
+          "o = object('s', 'A' COLLATE UTF8_LCASE, 'd', INTERVAL '3' HOUR)",
+          "CAST(o AS OBJECT<s STRING COLLATE UTF8_LCASE, d INTERVAL HOUR>) = o"),
+        Row(true, true))
+    }
   }
 }
 

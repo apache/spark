@@ -359,6 +359,27 @@ struct<object_pick(object(s, s), s):object<s:string>>
 
 
 -- !query
+SELECT object_pick(object('n', object('x', id)), 'n') FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query schema
+struct<object_pick(object(n, object(x, id)), n):object<n:object<x:bigint>>>
+-- !query output
+{"n":{"x":null}}
+{"n":{"x":0}}
+{"n":{"x":1}}
+
+
+-- !query
+SELECT object_pick(object('n', array(object('x', id))), 'n') FROM range(2) GROUP BY ROLLUP(id)
+  ORDER BY id
+-- !query schema
+struct<object_pick(object(n, array(object(x, id))), n):object<n:array<object<x:bigint>>>>
+-- !query output
+{"n":[{"x":null}]}
+{"n":[{"x":0}]}
+{"n":[{"x":1}]}
+
+
+-- !query
 SELECT object_pick(object('a', 1))
 -- !query schema
 struct<>
@@ -539,7 +560,7 @@ org.apache.spark.sql.AnalysisException
     "inputSql" : "\"named_struct(a, 1)\"",
     "inputType" : "\"STRUCT<a: INT NOT NULL>\"",
     "paramIndex" : "first",
-    "requiredType" : "\"OBJECT<>\""
+    "requiredType" : "\"OBJECT\""
   },
   "queryContext" : [ {
     "objectType" : "",

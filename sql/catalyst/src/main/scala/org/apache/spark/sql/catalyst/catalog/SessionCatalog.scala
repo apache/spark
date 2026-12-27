@@ -197,10 +197,11 @@ class SessionCatalog(
     }
 
   /**
-   * True if `name` is the OBJECT constructor and the type is disabled. Function lookups and
-   * listings then treat the builtin as absent, so that it does not hide a routine of that name that
-   * a user created before the builtin was added. A call that finds no such routine reports the
-   * disabled feature, see `FunctionResolution.checkObjectConstructorEnabled`.
+   * True if `name` is the OBJECT constructor or the `object_pick` function and the type is
+   * disabled. Function lookups and listings then treat the builtin as absent, so that it does not
+   * hide a routine of that name that a user created before the builtin was added. A call that
+   * finds no such routine reports the disabled feature, see
+   * `FunctionResolution.checkObjectConstructorEnabled`.
    */
   private[sql] def disabledObjectBuiltin(name: String): Boolean = {
     (name.equalsIgnoreCase("object") || name.equalsIgnoreCase("object_pick")) &&
