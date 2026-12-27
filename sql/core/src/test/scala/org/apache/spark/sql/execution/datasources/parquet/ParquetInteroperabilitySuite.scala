@@ -21,8 +21,11 @@ import java.io.File
 import java.time.ZoneOffset
 
 import org.apache.hadoop.fs.{Path, PathFilter}
+import org.apache.parquet.example.data.simple.SimpleGroupFactory
 import org.apache.parquet.format.converter.ParquetMetadataConverter.NO_FILTER
+import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.schema.MessageTypeParser
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName
 
 import org.apache.spark.SparkException
@@ -150,6 +153,53 @@ class ParquetInteroperabilitySuite extends ParquetCompatibilityTest with SharedS
               )
             }
           }
+        }
+      }
+    }
+  }
+
+  Seq(true, false).foreach { primitive =>
+    val child = if (primitive) "int32 a;" else "group a { required int32 x; }"
+    test(s"SPARK-63162: LIST with a single repeated child: $child") {
+      withTempPath { file =>
+        val schema = MessageTypeParser.parseMessageType(
+          s"""message root {
+             |  optional group l (LIST) {
+             |    repeated group list { repeated $child }
+             |  }
+             |}""".stripMargin)
+        val factory = new SimpleGroupFactory(schema)
+        val writer = ExampleParquetWriter.builder(new Path(file.toURI)).withType(schema).build()
+        try {
+          def writeList(elements: Seq[Int]*): Unit = {
+            val row = factory.newGroup()
+            val list = row.addGroup("l")
+            elements.foreach { values =>
+              val element = list.addGroup("list")
+              values.foreach { value =>
+                if (primitive) element.add("a", value) else element.addGroup("a").add("x", value)
+              }
+            }
+            writer.write(row)
+          }
+
+          writeList(Seq(1, 2), Seq.empty)
+          writeList()
+          writer.write(factory.newGroup())
+          writeList(Seq(3))
+        } finally {
+          writer.close()
+        }
+
+        val valueType = if (primitive) "INT" else "STRUCT<x: INT>"
+        def value(i: Int): Any = if (primitive) i else Row(i)
+        readParquetFile(file.getCanonicalPath) { df =>
+          assert(df.schema == StructType.fromDDL(s"l ARRAY<STRUCT<a: ARRAY<$valueType>>>"))
+          checkAnswer(df, Seq(
+            Row(Seq(Row(Seq(value(1), value(2))), Row(Seq.empty))),
+            Row(Seq.empty),
+            Row(null),
+            Row(Seq(Row(Seq(value(3)))))))
         }
       }
     }
