@@ -35,7 +35,7 @@ import org.apache.spark.connect.proto
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.{Expression, StructFieldsOperation, WindowFrame, WindowSpecDefinition}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith}
 import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connect.IllegalStateErrors
@@ -632,8 +632,10 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     lazy val isDataSourceRead = rel.hasRead && rel.getRead.hasDataSource
 
     // Skip insertion if the preview changed during resolution. If it changed and changed
-    // back, a projection or subquery may still hold UUID values. Only reuse such plans with
-    // the preview on. Other plans can be reused under the setting recorded at lookup.
+    // back, even an unresolved plan or a parsed WITH definition can hold a resolved UUID
+    // literal. Check resolved expressions on every node and outputs on resolved nodes only.
+    // If resolution or type inspection throws, require the preview for reuse as for a UUID.
+    // Other plans retain the preview setting recorded at lookup.
     def uuidEnabled: Boolean = Option(session).exists(_.sessionState.conf.isUuidTypeEnabled)
     lazy val enabledAtLookup = uuidEnabled
 
@@ -654,7 +656,9 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     def putPlanCache(rel: proto.Relation, plan: LogicalPlan): Unit =
       planCache match {
         case Some(cache) if planCacheEnabled && hasPlanId && enabledAtLookup == uuidEnabled =>
-          cache.put(rel, (enabledAtLookup || SessionHolder.containsUuid(plan), plan))
+          val requiresPreview =
+            enabledAtLookup || Try(SessionHolder.containsUuid(plan)).getOrElse(true)
+          cache.put(rel, (requiresPreview, plan))
         case _ =>
       }
 
@@ -683,13 +687,19 @@ object SessionHolder {
       case e => e.resolved && UuidTypeOps.containsUuid(e.dataType)
     }
 
-    plan.collectFirstWithSubqueries {
-      case node
-          if node.resolved &&
-            (node.output.exists(hasUuidValue) || node.expressions.exists(
-              _.exists(hasUuidValue))) =>
-        true
-    }.isDefined
+    // A parsed node can hold resolved expressions before its output is available. Inspect
+    // only resolved values. If a resolution or type check throws (e.g. a MERGE action), the
+    // caller conservatively treats the plan as holding a UUID instead of failing the request.
+    def hasUuid(node: LogicalPlan): Boolean =
+      node.expressions.exists(_.exists(hasUuidValue)) ||
+        (node.resolved && node.output.exists(hasUuidValue)) || (node match {
+          // Parsed WITH definitions are outside children and subqueries. Other inner
+          // children, such as the display plan of a CommandResult, are not query inputs.
+          case w: UnresolvedWith => w.cteRelations.exists(cte => containsUuid(cte.plan))
+          case _ => false
+        })
+
+    plan.collectFirstWithSubqueries { case node if hasUuid(node) => true }.isDefined
   }
 
   // The maximum number of distinct errors in the cache.
