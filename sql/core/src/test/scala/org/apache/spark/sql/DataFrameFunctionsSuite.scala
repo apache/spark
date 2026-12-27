@@ -32,6 +32,8 @@ import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project, SerializeFromObject}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, UTC}
 import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.connector.catalog.{BufferedRows, CatalogV2Util, Identifier, InMemoryBaseTable, InMemoryCatalog, TableInfo}
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.joins.{BroadcastNestedLoopJoinExec, CartesianProductExec}
@@ -7504,6 +7506,66 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         case _: CaseWhen | _: If => true
         case _ => false
       }))
+    }
+  }
+
+  test("SPARK-62178: object_pick reads an OBJECT column whole") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.testcat" -> classOf[InMemoryCatalog].getName) {
+      for {
+        nullable <- Seq(false, true)
+        schemaPruning <- Seq("true", "false")
+        serializerPruning <- Seq("true", "false")
+      } {
+        withSQLConf(
+            SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> schemaPruning,
+            SQLConf.SERIALIZER_NESTED_SCHEMA_PRUNING_ENABLED.key -> serializerPruning) {
+          withTable("testcat.picked") {
+            val objectType = SqlObjectType(Array(
+              StructField("a", IntegerType, nullable = false),
+              StructField("b", IntegerType, nullable = false)))
+            // The in-memory table reads its first column as an INT key.
+            val schema = new StructType().add("id", IntegerType).add("o", objectType, nullable)
+            // A nullable column also has a NULL.
+            val numRows = if (nullable) 4 else 3
+            val dataset = spark.range(numRows).map { id =>
+              val i = id.toInt
+              Row(i, if (i == 3) null else Row(i, 10 * i))
+            }(Encoders.row(schema))
+
+            val table = spark.sessionState.catalogManager.catalog("testcat").asTableCatalog
+              .createTable(
+                Identifier.of(Array.empty, "picked"),
+                new TableInfo.Builder()
+                  .withColumns(CatalogV2Util.structTypeToV2Columns(schema)).build())
+            val rows = new BufferedRows(Seq.empty, schema)
+            (0 until numRows).foreach { i =>
+              rows.withRow(InternalRow(i, if (i == 3) null else InternalRow(i, 10 * i)))
+            }
+            table.asInstanceOf[InMemoryBaseTable].withData(Array(rows))
+
+            Seq[(String, (Int, Int) => Row, Boolean)](
+              ("object_pick(o, 'b')", (a: Int, b: Int) => Row(b), false),
+              ("object_pick(o, 'b')", (a: Int, b: Int) => Row(b), true),
+              ("object_pick(o, 'b', 'a')", (a: Int, b: Int) => Row(b, a), false)
+            ).foreach { case (call, result, withColumn) =>
+              Seq(dataset.toDF(), spark.table("testcat.picked")).foreach { df =>
+                withClue(s"$call, nullable=$nullable, schemaPruning=$schemaPruning, " +
+                    s"serializerPruning=$serializerPruning: ") {
+                  val expected = (0 until numRows).map { i =>
+                    val value = if (i == 3) null else result(i, 10 * i)
+                    val column = if (i == 3) null else Row(i, 10 * i)
+                    if (withColumn) Row(value, column) else Row(value)
+                  }
+                  val columns = if (withColumn) Seq(call, "o") else Seq(call)
+                  checkAnswer(df.selectExpr(columns: _*), expected)
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 
