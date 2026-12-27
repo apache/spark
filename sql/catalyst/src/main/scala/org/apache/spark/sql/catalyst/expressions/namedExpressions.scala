@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, TreePattern}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types._
-import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharVarcharUtils, METADATA_COL_ATTR_KEY}
+import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharVarcharUtils, METADATA_COL_ATTR_KEY, WINDOW_INPUT_BELOW_HAVING}
 import org.apache.spark.sql.connector.catalog.MetadataColumn
 import org.apache.spark.sql.types._
 import org.apache.spark.util.collection.BitSet
@@ -145,6 +145,7 @@ abstract class Attribute extends LeafExpression with NamedExpression {
  * @param explicitMetadata Explicit metadata associated with this alias that overwrites child's.
  * @param nonInheritableMetadataKeys Keys of metadata entries that are supposed to be removed when
  *                                   inheriting the metadata from the child.
+ *                                   `WINDOW_INPUT_BELOW_HAVING` is always removed.
  */
 case class Alias(child: Expression, name: String)(
     val exprId: ExprId = NamedExpression.newExprId,
@@ -221,10 +222,12 @@ case class Alias(child: Expression, name: String)(
    * because it performs heavy operations on maps
    */
   private def removeNonInheritableMetadata(metadata: Metadata): Metadata = {
-    if (metadata.isEmpty || nonInheritableMetadataKeys.forall(!metadata.contains(_))) {
+    // `WINDOW_INPUT_BELOW_HAVING` marks only a generated column, never an alias of it.
+    if (metadata.isEmpty || (!metadata.contains(WINDOW_INPUT_BELOW_HAVING) &&
+        nonInheritableMetadataKeys.forall(!metadata.contains(_)))) {
       metadata
     } else {
-      val builder = new MetadataBuilder().withMetadata(metadata)
+      val builder = new MetadataBuilder().withMetadata(metadata).remove(WINDOW_INPUT_BELOW_HAVING)
       nonInheritableMetadataKeys.foreach(builder.remove)
       builder.build()
     }

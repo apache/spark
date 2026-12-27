@@ -1,0 +1,3 @@
+-- group-analytics.sql with the previous behavior of HAVING in queries with window functions
+--SET spark.sql.analyzer.havingBeforeWindowFunctions.enabled=false
+--IMPORT group-analytics.sql
