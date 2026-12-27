@@ -738,18 +738,21 @@ class InferFiltersFromConstraintsSuite extends PlanTest {
         } else {
           Seq(IsNotNull(k), IsNotNull(i), Literal(1) < i, k > 0)
         }).map(_.canonicalized))
-        // None over a struct that the projection builds over the UDF, also by updating a field,
-        // which `CollapseProject` in-lines into a filter on a cheap field of it with the check
-        // too, whichever field the filter reads.
+        // None over a struct or an OBJECT that the projection builds over the UDF, also by updating
+        // a field, which `CollapseProject` in-lines into a filter on a cheap field of it with the
+        // check too, whichever field the filter reads.
         val updated = LocalRelation($"s".string, $"t".struct($"x".int, $"y".int))
           .select(UpdateFields($"t", "x", udf($"s")).as("st"))
         val ut = updated.analyze.output.head
         assert(!conjunctsOver(updated, GetStructField(ut, 0) > 1, inOrder)
           .exists(_.isInstanceOf[IsNotNull]))
-        val structs = LocalRelation($"s".string, $"k".int)
-          .select(CreateNamedStruct(Seq(Literal("x"), udf($"s"), Literal("y"), $"k")).as("st"))
-        val st = structs.analyze.output.head
-        Seq(0, 1).foreach { field =>
+        val attributes = Seq(Literal("x"), udf($"s"), Literal("y"), $"k")
+        for {
+          struct <- Seq(CreateNamedStruct(attributes), CreateSqlObject(attributes))
+          structs = LocalRelation($"s".string, $"k".int).select(struct.as("st"))
+          st = structs.analyze.output.head
+          field <- Seq(0, 1)
+        } {
           withSQLConf(SQLConf.EVALUATE_NOT_NULL_CHECKS_IN_ORDER.key -> inOrder.toString) {
             val Filter(optimized, _) =
               InferFiltersFromConstraints(structs.where(GetStructField(st, field) > 1).analyze)
