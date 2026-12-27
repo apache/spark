@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.JoinSelectionHelper
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.UPDATE
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -232,12 +233,13 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
           splitMovable(rest, Nil, afterBarrier = first.throwable)._2
         case _ => splitMovable(predicates, Nil)._2
       }
-      def isObjectType(e: Expression): Boolean = e match {
-        case c: Cast => c.dataType.isInstanceOf[SqlObjectType]
-        case _ => e.resolved && e.dataType.isInstanceOf[SqlObjectType]
+      // OBJECT values are not join keys yet, also when nested in another type (SPARK-62163).
+      def hasObjectType(e: Expression): Boolean = e match {
+        case c: Cast => TypeUtils.hasObjectType(c.dataType)
+        case _ => e.resolved && TypeUtils.hasObjectType(e.dataType)
       }
       val joinKeys = predicates.filterNot(notMovable.contains).flatMap {
-        case Equality(l, r) if isObjectType(l) || isObjectType(r) => None
+        case Equality(l, r) if hasObjectType(l) || hasObjectType(r) => None
         case EqualTo(l, r) if l.references.isEmpty || r.references.isEmpty => None
         case EqualTo(l, r) if canEvaluate(l, left) && canEvaluate(r, right) => Some((l, r))
         case EqualTo(l, r) if canEvaluate(l, right) && canEvaluate(r, left) => Some((r, l))
@@ -258,7 +260,7 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
       }
       val (predicatesOfJoinKeys, otherPredicates) = predicates.partition {
         case p if notMovable.contains(p) => false
-        case Equality(l, r) if isObjectType(l) || isObjectType(r) => false
+        case Equality(l, r) if hasObjectType(l) || hasObjectType(r) => false
         case EqualTo(l, r) if l.references.isEmpty || r.references.isEmpty => false
         case Equality(l, r) =>
           canEvaluate(l, left) && canEvaluate(r, right) ||
@@ -518,8 +520,8 @@ object ExtractSingleColumnNullAwareAntiJoin extends JoinSelectionHelper with Pre
       Some(Or(e @ EqualTo(leftAttr: Expression, rightAttr: Expression),
         IsNull(e2 @ EqualTo(_, _)))), _)
         if SQLConf.get.optimizeNullAwareAntiJoin && leftAttr.resolved && rightAttr.resolved &&
-          !leftAttr.dataType.isInstanceOf[SqlObjectType] &&
-          !rightAttr.dataType.isInstanceOf[SqlObjectType] &&
+          !TypeUtils.hasObjectType(leftAttr.dataType) &&
+          !TypeUtils.hasObjectType(rightAttr.dataType) &&
           e.semanticEquals(e2) =>
       if (canEvaluate(leftAttr, left) && canEvaluate(rightAttr, right)) {
         Some(Seq(leftAttr), Seq(rightAttr))

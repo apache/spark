@@ -1332,6 +1332,22 @@ class AnalysisErrorSuite extends AnalysisTest with DataTypeErrorsBase {
       "expr" -> "\"_w0\"",
       "exprType" -> "\"MAP<STRING, STRING>\""))
 
+  test("SPARK-62161: OBJECT is orderable, but not supported in PARTITION BY") {
+    val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
+    Seq(objectType, ArrayType(objectType), new ExampleObjectUDT).foreach { dataType =>
+      val o = AttributeReference("o", dataType)()
+      def window(partition: Seq[Expression], order: Expression): LogicalPlan =
+        LocalRelation(o).select(WindowExpression(new Rank(), WindowSpecDefinition(
+          partition, SortOrder(order, Ascending) :: Nil, UnspecifiedFrame)).as("window"))
+      assertAnalysisSuccess(window(Nil, o))
+      assertAnalysisErrorCondition(
+        window(Seq(o), o),
+        expectedErrorCondition = "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+        expectedMessageParameters =
+          Map("expr" -> "\"o\"", "exprType" -> toSQLType(dataType)))
+    }
+  }
+
   test("MATERIALIZED CTE cannot reference the outer query") {
     val relation = LocalRelation($"a".int)
     val a = relation.output.head

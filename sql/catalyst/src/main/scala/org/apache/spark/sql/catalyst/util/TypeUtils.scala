@@ -42,6 +42,13 @@ object TypeUtils extends QueryErrorsBase {
     case _ => false
   }
 
+  /** Returns true if values of the type contain OBJECT values, also as the storage of a UDT. */
+  def hasObjectType(dt: DataType): Boolean = dt.existsRecursively {
+    case _: SqlObjectType => true
+    case udt: UserDefinedType[_] => hasObjectType(udt.sqlType)
+    case _ => false
+  }
+
   def checkForOrderingExpr(dt: DataType, caller: String): TypeCheckResult = {
     if (RowOrdering.isOrderable(dt)) {
       TypeCheckResult.TypeCheckSuccess
@@ -58,12 +65,16 @@ object TypeUtils extends QueryErrorsBase {
 
   def tryThrowNotOrderableExpression(expression: Expression): Unit = {
     if (!RowOrdering.isOrderable(expression.dataType)) {
-      expression.failAnalysis(
-        errorClass = "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
-        messageParameters =
-          Map("expr" -> toSQLExpr(expression), "exprType" -> toSQLType(expression.dataType))
-      )
+      throwNotOrderableExpression(expression)
     }
+  }
+
+  def throwNotOrderableExpression(expression: Expression): Nothing = {
+    expression.failAnalysis(
+      errorClass = "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+      messageParameters =
+        Map("expr" -> toSQLExpr(expression), "exprType" -> toSQLType(expression.dataType))
+    )
   }
 
   def checkForSameTypeInputExpr(types: Seq[DataType], caller: String): TypeCheckResult = {

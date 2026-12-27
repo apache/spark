@@ -1159,6 +1159,25 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
         assertNotOverSources("> 0"),
         CheckAnswer(Row("x")))
     }
+    // An OBJECT key has the rules of a struct key (SPARK-62161).
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq("int" -> Seq("GreaterThan(k.a,0)"), "double" -> Nil).foreach { case (dataType, pushed) =>
+        withTable(tbl) {
+          createTable(tbl, s"k object<a $dataType>, v string", filtering)
+          // `nullif` makes the attribute nullable, like the one of the column.
+          sql(s"INSERT INTO $tbl VALUES (object('a', CAST(nullif(1, 0) AS $dataType)), 'x'), " +
+            s"(object('a', CAST(nullif(-1, 0) AS $dataType)), 'y')")
+          val source = spark.readStream.table(tbl).where("k.a > 0")
+          val static = spark.range(0, 1)
+            .selectExpr(s"object('a', CAST(id + 1 AS $dataType)) AS sk")
+            .where(s"sk = object('a', CAST(1 AS $dataType))")
+          testStream(source.join(static, source("k") === static("sk")).select("v"))(
+            ProcessAllAvailable(),
+            assertPushedFilters(pushed: _*),
+            CheckAnswer(Row("x")))
+        }
+      }
+    }
     withTable(tbl) {
       createTable(tbl, "d double, v string", filtering)
       sql(s"INSERT INTO $tbl VALUES (0.0, 'a'), (CAST('-0.0' AS DOUBLE), 'b'), (1.0, 'c')")
