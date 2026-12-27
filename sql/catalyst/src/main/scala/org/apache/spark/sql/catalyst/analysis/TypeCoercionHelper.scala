@@ -839,8 +839,8 @@ abstract class TypeCoercionHelper {
      * corresponding attribute types field-wise like STRUCT. Returns the equality with both
      * operands cast to the common OBJECT type, or None to leave the comparison unchanged (the
      * type check then rejects a name/order mismatch). The inserted casts carry the
-     * [[Cast.OBJECT_EQUALITY]] tag so only this path validates them; user-facing CAST between
-     * OBJECT types (SPARK-62168) and OBJECT ordering (SPARK-62161) stay rejected.
+     * [[Cast.OBJECT_EQUALITY]] tag so only this path validates them; OBJECT ordering (SPARK-62161)
+     * stays rejected.
      */
     private def objectEqualityCasts(b: BinaryOperator): Option[Expression] = b match {
       case _: EqualTo | _: EqualNullSafe =>

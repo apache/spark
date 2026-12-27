@@ -92,9 +92,20 @@ SELECT object('a', 1) > object('a', 2);
 SELECT object('a', 1) >= object('a', 2);
 SELECT o FROM (SELECT object('a', 1) AS o) ORDER BY o;
 
--- ASSERT ERROR: explicit CAST between distinct OBJECT types stays rejected.
+-- Explicit CAST between OBJECT types with the same attribute names in the same order.
 SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>);
+SELECT object('a', '1', 'O', object('b', 2.5)) :: OBJECT<A INT, o OBJECT<b STRING>>;
+SELECT typeof(CAST(array(object('a', 1)) AS ARRAY<OBJECT<a STRING>>));
+-- ASSERT ERROR: other names, another order or number of attributes, or no cast of an attribute.
+SELECT CAST(object('a', 1) AS OBJECT<b INT>);
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>);
+SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT>);
+SELECT CAST(object('a', true) AS OBJECT<a DATE>);
+-- ASSERT ERROR: TRY_CAST between OBJECT types, and CAST between OBJECT and STRUCT.
+SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>);
+SELECT CAST(object('a', 1) AS STRUCT<a INT>);
+SELECT CAST(named_struct('a', 1) AS OBJECT<a INT>);
 
 -- Optimizer nullability changes on one side of an OBJECT equality keep the plan valid.
 SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))

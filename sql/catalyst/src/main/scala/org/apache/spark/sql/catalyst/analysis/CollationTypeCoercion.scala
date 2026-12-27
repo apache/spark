@@ -152,11 +152,7 @@ object CollationTypeCoercion extends SQLConfHelper {
           case cast: Cast if stringConstraintChanged(cast.dataType, newDataType) =>
             Cast(cast, newDataType, timeZoneId = Some(conf.sessionLocalTimeZone))
           case cast: Cast =>
-            val retargeted = cast.copy(dataType = newDataType)
-            if (cast.containsTag(Cast.USER_SPECIFIED_CAST)) {
-              retargeted.setTagValue(Cast.USER_SPECIFIED_CAST, ())
-            }
-            retargeted
+            Cast.copyUserCastTags(cast, cast.copy(dataType = newDataType))
           case subquery: SubqueryExpression =>
             changeTypeInSubquery(subquery, newType)
 
@@ -170,7 +166,7 @@ object CollationTypeCoercion extends SQLConfHelper {
 
   /**
    * True when `from` and `to` differ inside an OBJECT type at any depth of nesting.
-   * Cast does not yet convert between distinct OBJECT types, so collation coercion leaves
+   * An implicit cast does not convert between distinct OBJECT types, so collation coercion leaves
    * non-literal / non-null-cast OBJECT operands unchanged.
    */
   private def objectTypeChanged(from: DataType, to: DataType): Boolean = (from, to) match {

@@ -1,0 +1,143 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql
+
+import org.apache.spark.{SparkConf, SparkNumberFormatException}
+import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{DataType, IntegerType, LongType, SqlObjectType, StringType, StructField}
+
+class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
+
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+
+  private def assertCastFails(query: String): Unit = {
+    val e = intercept[AnalysisException](sql(query).collect())
+    assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", query)
+  }
+
+  test("SPARK-62168: CAST converts OBJECT values with the same names in the same order") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false", SQLConf.ANSI_ENABLED.key -> "true") {
+      val source = "(SELECT id, IF(id = 1, NULL, object('a', id, 'B', string(id))) AS o " +
+        "FROM range(3))"
+      val target = "OBJECT<a STRING, b INT>"
+      val expected = Seq(Row(Row("0", 0)), Row(null), Row(Row("2", 2)))
+      val df = sql(s"SELECT CAST(o AS $target) AS o FROM $source")
+      assert(df.schema.head.dataType === SqlObjectType(Array(
+        StructField("a", StringType), StructField("b", IntegerType))))
+      checkAnswer(df, expected)
+      checkAnswer(sql(s"SELECT o :: $target FROM $source"), expected)
+      checkAnswer(sql(s"SELECT * FROM $source").select(col("o").cast(target)), expected)
+      checkAnswer(
+        sql(s"SELECT CAST(o AS $target).b FROM $source"), Seq(Row(0), Row(null), Row(2)))
+
+      checkAnswer(
+        sql(s"SELECT CAST(array(o) AS ARRAY<$target>), CAST(map('k', o) AS MAP<STRING, $target>)," +
+          s" CAST(named_struct('x', o) AS STRUCT<y: $target>) FROM $source WHERE id = 2"),
+        Row(Seq(Row("2", 2)), Map("k" -> Row("2", 2)), Row(Row("2", 2))))
+    }
+  }
+
+  test("SPARK-62168: CAST between OBJECT types only relaxes nullability") {
+    checkAnswer(sql("SELECT CAST(object('a', 1) AS OBJECT<a INT>)"), Row(Row(1)))
+    checkAnswer(
+      sql("SELECT CAST(object('a', 1) AS OBJECT<a BIGINT NOT NULL>)"), Row(Row(1L)))
+    assertCastFails(
+      "SELECT CAST(object('a', nullif(id, 0)) AS OBJECT<a INT NOT NULL>) FROM range(2)")
+  }
+
+  test("SPARK-62168: CAST between OBJECT types reports a failed attribute by the ANSI mode") {
+    val query = "SELECT CAST(object('a', IF(id = 0, 'x', '1')) AS OBJECT<a INT>) FROM range(2)"
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val e = intercept[SparkNumberFormatException](sql(query).collect())
+      assert(e.getCondition === "CAST_INVALID_INPUT")
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      checkAnswer(sql(query), Seq(Row(Row(null)), Row(Row(1))))
+    }
+  }
+
+  test("SPARK-62168: other casts of OBJECT values stay rejected") {
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        Seq(
+          "CAST(object('a', 1) AS OBJECT<b INT>)",
+          "CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)",
+          "CAST(object('a', 1) AS OBJECT<a INT, b INT>)",
+          "CAST(object('o', object('a', 1)) AS OBJECT<o OBJECT<b INT>>)",
+          "CAST(array(object('a', 1)) AS ARRAY<OBJECT<b INT>>)",
+          "CAST(object('a', 1) AS STRUCT<a: INT>)",
+          "CAST(named_struct('a', 1) AS OBJECT<a INT>)",
+          "CAST(object('o', named_struct('a', 1)) AS OBJECT<o OBJECT<a INT>>)",
+          "TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>)").foreach { cast =>
+          assertCastFails(s"SELECT $cast")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62168: CAST between OBJECT types compares names by the case sensitivity setting") {
+    val upper = "SELECT CAST(object('A', id) AS OBJECT<a INT>) AS o FROM range(1)"
+    val lower = "SELECT CAST(object('a', id) AS OBJECT<a INT>) AS o FROM range(1)"
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkAnswer(sql(upper), Row(Row(0)))
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkAnswer(sql(lower), Row(Row(0)))
+      assertCastFails(upper)
+      val e = intercept[AnalysisException](
+        sql("SELECT object('A', id) AS o FROM range(1)").select(col("o").cast("OBJECT<a INT>")))
+      assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+    }
+  }
+
+  test("SPARK-62168: stored CASTs between OBJECT types keep their case sensitivity") {
+    withView("v") {
+      withTempView("tv") {
+        withUserDefinedFunction("f" -> false) {
+          val cast = "CAST(object('A', id) AS OBJECT<a INT>)"
+          withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+            sql(s"CREATE VIEW v AS SELECT $cast AS o FROM range(2)")
+            sql(s"CREATE TEMPORARY VIEW tv AS SELECT $cast AS o FROM range(2)")
+            sql(s"CREATE FUNCTION f(id BIGINT) RETURNS INT RETURN $cast.a")
+          }
+          withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+            Seq("v", "tv").foreach { view =>
+              checkAnswer(spark.table(view), Seq(Row(Row(0)), Row(Row(1))))
+            }
+            checkAnswer(sql("SELECT f(id) FROM range(2)"), Seq(Row(0), Row(1)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62168: implicit casts do not convert between OBJECT types") {
+    val objectType: DataType => SqlObjectType = dt => SqlObjectType(Array(StructField("a", dt)))
+    val df = sql("SELECT object('a', nullif(id, 0)) AS o FROM range(2)")
+    assert(df.schema.head.dataType === objectType(LongType))
+    Seq(
+      "SELECT coalesce(object('a', 1), object('a', 1L))",
+      "SELECT array(object('a', 1), object('a', 1L))",
+      "SELECT object('a', 1) UNION ALL SELECT object('a', 1L)").foreach { query =>
+      intercept[AnalysisException](sql(query).collect())
+    }
+  }
+}

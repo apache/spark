@@ -3835,6 +3835,38 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(sameInBothZones(IntegerType, LongType))
   }
 
+  test("SPARK-62168: a user CAST converts between OBJECT types with the same names in order") {
+    def objectType(fields: (String, DataType)*): SqlObjectType =
+      SqlObjectType(fields.map { case (name, dt) => StructField(name, dt) }.toArray)
+    def userCast(value: Any, from: DataType, to: DataType): Cast =
+      Cast.tagUserCast(cast(Literal.create(value, from), to), SQLConf.get)
+
+    val from = objectType("a" -> IntegerType, "o" -> objectType("b" -> StringType))
+    val to = objectType("a" -> LongType, "o" -> objectType("b" -> IntegerType))
+    if (evalMode == EvalMode.TRY) {
+      // TRY_CAST between OBJECT types is not supported yet (SPARK-62171).
+      assert(userCast(null, from, to).checkInputDataTypes().isFailure)
+    } else {
+      checkEvaluation(userCast(Row(1, Row("2")), from, to), Row(1L, Row(2)))
+      checkEvaluation(userCast(Row(null, null), from, to), Row(null, null))
+      checkEvaluation(userCast(null, from, to), null)
+      checkEvaluation(
+        userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(to)),
+        Seq(Row(1L, Row(2)), null))
+    }
+
+    // Only a user CAST or an assignment converts between OBJECT types.
+    assert(cast(Literal.create(null, from), to).checkInputDataTypes().isFailure)
+    Seq(
+      objectType("a" -> LongType),
+      objectType("o" -> objectType("b" -> StringType), "a" -> IntegerType),
+      objectType("a" -> LongType, "o" -> objectType("c" -> StringType)),
+      StructType(to.fields)).foreach { target =>
+      assert(userCast(null, from, target).checkInputDataTypes().isFailure, target.sql)
+      assert(userCast(null, target, from).checkInputDataTypes().isFailure, target.sql)
+    }
+  }
+
   test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {
     // Pins the formatting invariants UnwrapCastInBinaryComparison relies on: under default
     // policies years > 9999 print with '+', years < 0 with '-', and 0..9999 as 4 unsigned digits.

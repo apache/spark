@@ -1203,7 +1203,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       .checkInputDataTypes().asInstanceOf[DataTypeMismatch].errorSubClass ==
       "INVALID_ORDERING_TYPE")
 
-    // Explicit CAST between distinct OBJECT types stays rejected (SPARK-62168 owns it).
+    // A cast that neither the user nor an assignment added does not convert between OBJECT types.
     assert(Cast(lit(objectInt, Row(1)), objectRenamed).checkInputDataTypes().isFailure)
 
     // Regression: STRUCT equality stays positional and name-insensitive.

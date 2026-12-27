@@ -368,17 +368,34 @@ object Cast extends QueryErrorsBase {
   private[sql] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
 
   /**
-   * Whether an assignment compares the attribute names of an OBJECT case-sensitively. It records
-   * the setting that the assignment was analyzed under: a plan analyzed under one setting, such as
-   * the body of a view, must stay valid when the cast is checked again under another.
+   * Whether an assignment or a user CAST compares the attribute names of an OBJECT
+   * case-sensitively. It records the setting that the cast was created under: a plan analyzed under
+   * one setting, such as the body of a view, must stay valid when the cast is checked again under
+   * another.
    */
-  private val ASSIGNMENT_CASE_SENSITIVE = TreeNodeTag[Boolean]("assignment_case_sensitive")
+  private val OBJECT_CASE_SENSITIVE = TreeNodeTag[Boolean]("object_case_sensitive")
 
   /** Marks `cast` as an assignment, by `BY_TABLE_INSERTION` or `BY_VARIABLE_ASSIGNMENT`. */
   private[sql] def tagAssignment(cast: Cast, tag: TreeNodeTag[Unit], conf: SQLConf): Cast = {
     cast.setTagValue(tag, ())
-    cast.setTagValue(ASSIGNMENT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
+    cast.setTagValue(OBJECT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
     cast
+  }
+
+  /** Marks `cast` as written by the user, by `USER_SPECIFIED_CAST`. */
+  private[sql] def tagUserCast(cast: Cast, conf: SQLConf): Cast = {
+    cast.setTagValue(USER_SPECIFIED_CAST, ())
+    cast.setTagValue(OBJECT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
+    cast
+  }
+
+  /** Marks `to`, a rebuilt copy of `from`, as written by the user if `from` is. */
+  private[sql] def copyUserCastTags(from: Cast, to: Cast): Cast = {
+    if (from.containsTag(USER_SPECIFIED_CAST)) {
+      to.setTagValue(USER_SPECIFIED_CAST, ())
+      from.getTagValue(OBJECT_CASE_SENSITIVE).foreach(to.setTagValue(OBJECT_CASE_SENSITIVE, _))
+    }
+    to
   }
 
   /**
@@ -405,7 +422,7 @@ object Cast extends QueryErrorsBase {
    * A tag to identify an internal OBJECT equality coercion (SPARK-62160): a cast the analyzer
    * adds between OBJECTs with matching attribute names, in order, for `=`, `<=>`, and their
    * negations only. Unlike [[BY_TABLE_INSERTION]] it validates through
-   * `canCastForObjectEquality`, so user-facing CAST between OBJECT types stays rejected.
+   * `canCastForObjectEquality`.
    */
   val OBJECT_EQUALITY = TreeNodeTag[Unit]("object_equality")
 
@@ -415,8 +432,7 @@ object Cast extends QueryErrorsBase {
    * types. Names are compared case-insensitively whatever `spark.sql.caseSensitive` is set to:
    * the coercion already matched them under the session's setting, and a plan analyzed under one
    * setting, such as a view body, must stay valid when this check runs again under the other.
-   * User-facing CAST between OBJECT types remains unsupported (SPARK-62168), so this is not part
-   * of `canCast`.
+   * This is not part of `canCast`, which implicit casts also use.
    */
   private def canCastForObjectEquality(from: DataType, to: DataType): Boolean =
     (from, to) match {
@@ -466,12 +482,12 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
-   * Whether a cast that assigns a value of type `from` to a declared type `to` is valid. An
-   * assignment converts an OBJECT to another OBJECT whose attributes have the same names in the
-   * same order, if a STRUCT with these fields could be cast. An explicit cast does not. No
-   * assignment converts between OBJECT and STRUCT.
+   * Whether an assignment to a declared type `to`, or a user CAST to it, accepts a value of type
+   * `from`. Both convert an OBJECT to another OBJECT whose attributes have the same names in the
+   * same order, if a STRUCT with these fields could be cast. Neither converts between OBJECT and
+   * STRUCT.
    */
-  private def canCastForAssignment(
+  private def canCastMatchingObjects(
       from: DataType,
       to: DataType,
       caseSensitive: Boolean,
@@ -1406,12 +1422,14 @@ case class Cast(
         messageParameters = Map("other" -> other.toString))
     }
     // A cast without this tag, e.g. of a column default, had its names compared before.
-    lazy val caseSensitive = getTagValue(Cast.ASSIGNMENT_CASE_SENSITIVE).getOrElse(false)
+    lazy val caseSensitive = getTagValue(Cast.OBJECT_CASE_SENSITIVE).getOrElse(false)
     val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
-      Cast.canCastForAssignment(
+      Cast.canCastMatchingObjects(
         child.dataType, dataType, caseSensitive, Cast.canCastForTableInsertion(_, _, canCastFn))
-    } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
-      Cast.canCastForAssignment(child.dataType, dataType, caseSensitive, canCastFn)
+    } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT) ||
+        (containsTag(Cast.USER_SPECIFIED_CAST) && !isTryCast)) {
+      // TRY_CAST between OBJECT types is not supported yet (SPARK-62171).
+      Cast.canCastMatchingObjects(child.dataType, dataType, caseSensitive, canCastFn)
     } else if (containsTag(Cast.OBJECT_EQUALITY)) {
       Cast.canCastForObjectEquality(child.dataType, dataType)
     } else {

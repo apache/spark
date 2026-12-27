@@ -4279,14 +4279,11 @@ class AstBuilder extends DataTypeAstBuilder
     val dataType = CharVarcharUtils.replaceCharVarcharWithStringForCast(rawDataType)
     ctx.name.getType match {
       case SqlBaseParser.CAST =>
-        val cast = Cast(expression(ctx.expression), dataType)
-        cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
-        cast
+        Cast.tagUserCast(Cast(expression(ctx.expression), dataType), conf)
 
       case SqlBaseParser.TRY_CAST =>
-        val cast = Cast(expression(ctx.expression), dataType, evalMode = EvalMode.TRY)
-        cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
-        cast
+        Cast.tagUserCast(
+          Cast(expression(ctx.expression), dataType, evalMode = EvalMode.TRY), conf)
     }
   }
 
@@ -4296,9 +4293,7 @@ class AstBuilder extends DataTypeAstBuilder
   override def visitCastByColon(ctx: CastByColonContext): Expression = withOrigin(ctx) {
     val rawDataType = typedVisit[DataType](ctx.dataType())
     val dataType = CharVarcharUtils.replaceCharVarcharWithStringForCast(rawDataType)
-    val cast = Cast(expression(ctx.primaryExpression), dataType)
-    cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
-    cast
+    Cast.tagUserCast(Cast(expression(ctx.primaryExpression), dataType), conf)
   }
 
   /**

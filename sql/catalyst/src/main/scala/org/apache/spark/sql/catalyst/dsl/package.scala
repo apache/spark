@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.CollationFactory
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
 
@@ -135,9 +136,7 @@ package object dsl extends SQLConfHelper {
       if (expr.resolved && DataTypeUtils.sameType(expr.dataType, to)) {
         expr
       } else {
-        val cast = Cast(expr, to)
-        cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
-        cast
+        Cast.tagUserCast(Cast(expr, to), SQLConf.get)
       }
     }
 
