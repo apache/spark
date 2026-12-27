@@ -170,11 +170,12 @@ object UnsupportedOperationChecker extends Logging {
    * reintroduce a way to skip this check.
    */
   def checkStreamingQueryGlobalWatermarkLimit(plan: LogicalPlan, outputMode: OutputMode): Unit = {
-    plan.foreach { subPlan =>
-      if (isStatefulOperation(subPlan)) {
-        subPlan.find { p =>
-          (p ne subPlan) && unsafeUpstreamOperator(p, outputMode).isDefined
-        }.flatMap(unsafeUpstreamOperator(_, outputMode)).foreach { upstream =>
+    // For each referenced CTE, whether any reference has a stateful operator downstream.
+    val statefulConsumers = mutable.Map.empty[Long, Boolean]
+
+    def check(p: LogicalPlan, hasStatefulDownstream: Boolean): Unit = {
+      if (hasStatefulDownstream) {
+        unsafeUpstreamOperator(p, outputMode).foreach { upstream =>
           val errorMsg = "Detected chained stateful operators that can return wrong results. " +
             s"The query has a stateful operator after ${upstream.description}. " +
             s"${upstream.cause} To fix the query, ${upstream.fix}. For the other fixes and " +
@@ -183,7 +184,26 @@ object UnsupportedOperationChecker extends Logging {
           throwError(errorMsg)(plan)
         }
       }
+
+      p match {
+        case WithCTE(child, defs) =>
+          // CTESubstitution orders definitions before their consumers. Visit them in reverse
+          // to check each referenced definition once, after seeing all its consumers. An
+          // unused definition must not make a referenced CTE appear to feed another operator.
+          check(child, hasStatefulDownstream)
+          defs.reverseIterator.foreach { d =>
+            statefulConsumers.get(d.id).foreach(check(d.child, _))
+          }
+        case ref: CTERelationRef =>
+          statefulConsumers(ref.cteId) =
+            hasStatefulDownstream || statefulConsumers.getOrElse(ref.cteId, false)
+        case _ =>
+          val downstream = hasStatefulDownstream || isStatefulOperation(p)
+          p.children.foreach(check(_, downstream))
+      }
     }
+
+    check(plan, hasStatefulDownstream = false)
   }
 
   /**
