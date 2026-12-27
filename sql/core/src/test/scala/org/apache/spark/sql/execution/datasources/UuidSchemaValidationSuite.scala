@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
   CatalogUtils}
 import org.apache.spark.sql.catalyst.expressions.{ExprUtils, Literal, UuidAsStringTestUDT}
 import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
+import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat, ParquetUuidTestUDT}
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetTable
@@ -98,6 +99,24 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62609: V1 UUID write checks use the resolved file format") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val schema = new StructType().add("id", UuidType)
+      val json = new JsonFileFormat {
+        override def toString: String = "RenamedJson"
+      }
+      DataSource.validateSchema(json, schema, SQLConf.get)
+      DataSourceUtils.verifySchema(json, schema)
+      val csv = new CSVFileFormat {
+        override def toString: String = "JSON"
+      }
+      val error = intercept[AnalysisException] {
+        DataSource.validateSchema(csv, schema, SQLConf.get)
+      }
+      assert(error.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+    }
+  }
+
   test("SPARK-62609: JSON still rejects UUID map keys and disabled UUID columns") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val schema = new StructType().add("id", ArrayType(MapType(UuidType, LongType)))
@@ -146,6 +165,45 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
         val e = intercept[AnalysisException](df.write.mode("overwrite").json(path))
         assert(e.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
         checkAnswer(spark.read.json(path), spark.range(2).toDF())
+      }
+    }
+  }
+
+  test("SPARK-62609: JSON tables with UUIDs still check unsupported sibling fields") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.GEOSPATIAL_ENABLED.key -> "true") {
+      withTable("src", "dst") {
+        sql("CREATE TABLE src (v STRUCT<id: UUID, g: GEOMETRY(0)>) USING parquet")
+        val e = intercept[AnalysisException](sql("CREATE TABLE dst LIKE src USING json"))
+        assert(e.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+        assert(!spark.catalog.tableExists("dst"))
+      }
+    }
+  }
+
+  test("SPARK-62609: JSON tables must be able to read keys of maps containing UUID values") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        val e = intercept[AnalysisException] {
+          sql("CREATE TABLE t (m MAP<INT, UUID>) USING json")
+        }
+        assert(e.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+        assert(!spark.catalog.tableExists("t"))
+        val id = "00112233-4455-6677-8899-aabbccddeeff"
+        checkAnswer(sql(s"SELECT to_json(map(1, UUID '$id'))"), Row(s"""{"1":"$id"}"""))
+      }
+    }
+  }
+
+  test("SPARK-62609: V1 CREATE TABLE still rejects unsupported UUID data columns") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "csv") {
+      withTable("t") {
+        val e = intercept[AnalysisException](sql("CREATE TABLE t (u UUID) USING csv"))
+        assert(e.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+        assert(!spark.catalog.tableExists("t"))
       }
     }
   }

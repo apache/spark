@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
 import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.VariantVal
 
@@ -216,9 +217,13 @@ class JacksonGenerator(
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeBinary(row.getBinary(ordinal))
 
-    case UuidType =>
+    case UuidType if SQLConf.get.isUuidTypeEnabled =>
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeString(UuidUtils.fromBytes(row.getBinary(ordinal)).toString)
+
+    case UuidType =>
+      (_: SpecializedGetters, _: Int) =>
+        throw QueryExecutionErrors.unsupportedJsonValueTypeError(dataType)
 
     case dt: DecimalType =>
       (row: SpecializedGetters, ordinal: Int) =>

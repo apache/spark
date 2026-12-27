@@ -23,9 +23,9 @@ import org.apache.spark.annotation.Unstable
  * The data type representing a 128-bit UUID.
  *
  * The external JVM value is `java.util.UUID`. Internally, all 128 bits are stored as 16
- * big-endian bytes. Enable the preview with `spark.sql.uuidType.enabled` before using UUID
- * values in schemas or queries. See the SQL data source documentation for supported formats.
- * Use the singleton `DataTypes.UuidType`.
+ * big-endian bytes. Enable the preview with `spark.sql.uuidType.enabled` before using UUID values
+ * in schemas or queries. See the SQL data source documentation for supported formats. Use the
+ * singleton `DataTypes.UuidType`.
  *
  * @since 4.5.0
  */

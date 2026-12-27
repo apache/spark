@@ -49,6 +49,21 @@ class JacksonGeneratorSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-62609: direct JSON generation still checks the UUID preview") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      val schema = new StructType().add("id", UuidType)
+      val gen = new JacksonGenerator(schema, new CharArrayWriter(), option)
+      try {
+        val e = intercept[org.apache.spark.SparkRuntimeException] {
+          gen.write(InternalRow(new Array[Byte](16)))
+        }
+        assert(e.getCondition == "UNSUPPORTED_JSON_VALUE_TYPE")
+      } finally {
+        gen.close()
+      }
+    }
+  }
+
   test("initial with StructType and write out a row") {
     val dataType = StructType(StructField("a", IntegerType) :: Nil)
     val input = InternalRow(1)
