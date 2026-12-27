@@ -1986,6 +1986,55 @@ class DefaultCollationStringTestSuiteV1 extends DefaultCollationTestSuiteV1 {
       }
     }
   }
+
+  test("SPARK-62180: object_append has the default collation of a view") {
+    val fixedPoint = Seq(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")
+    val dualRun = fixedPoint.init ++ Seq(
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0")
+    withSQLConf(fixedPoint :+ (SQLConf.OBJECT_TYPE_ENABLED.key -> "true"): _*) {
+      // The default collation reaches the result of md5 after object_append is resolved. With
+      // spark.sql.runCollationTypeCastsBeforeAliasAssignment.enabled=false, the last case, that
+      // is the case for a literal too.
+      val md5 = "0cc175b9c0f1b6a831c399e269772661"
+      Seq(("md5(X'61')", md5, "true"), ("'x'", "x", "true"), ("'x'", "x", "false")).foreach {
+        case (value, result, castsBeforeAlias) =>
+          withSQLConf(
+              SQLConf.RUN_COLLATION_TYPE_CASTS_BEFORE_ALIAS_ASSIGNMENT.key -> castsBeforeAlias) {
+            withClue(s"$value, $castsBeforeAlias: ") {
+              withView(testView) {
+                // Appends an attribute, updates one with a value of its type, and updates one with
+                // a value that is cast to its type.
+                sql(s"""CREATE VIEW $testView DEFAULT COLLATION UTF8_LCASE AS SELECT
+                    |  object_append(object('b', $value), 'a', $value) AS o,
+                    |  object_append(object('b', 1, 'a', $value), 'a', $value, true) AS same,
+                    |  object_append(object('b', 1, 'a', $value), 'a', 1, true) AS casted,
+                    |  object_append(object(), 'a', $value) =
+                    |    object_append(object(), 'a', upper($value)) AS appended,
+                    |  object('a', $value) = object('a', upper($value)) AS constructed
+                    |""".stripMargin)
+                Seq("o", "same", "casted").foreach { column =>
+                  val attributes = spark.table(testView).schema(column).dataType
+                    .asInstanceOf[SqlObjectType].fields
+                  assert(attributes.find(_.name == "a").get.dataType ===
+                    StringType("UTF8_LCASE"), column)
+                }
+                val expected =
+                  Row(Row(result, result), Row(1, result), Row(1, "1"), true, true)
+                checkAnswer(sql(s"SELECT * FROM $testView"), expected)
+                // Both analyzers give the same plan.
+                withSQLConf(dualRun: _*) {
+                  checkAnswer(sql(s"SELECT * FROM $testView"), expected)
+                }
+              }
+            }
+          }
+      }
+    }
+  }
 }
 
 @DataSourceV2Test
