@@ -33,9 +33,9 @@ import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.PER_PARTITION_RUNTIME_FILTER_SUBQUERY
 import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryRowLevelOperationTableCatalog, SupportsRowLevelOperations, Table}
-import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, BucketFunction, LongDaysFunction, ScalarFunction, UnboundBucketFunction, UnboundFunction, UnboundIntBucketFunction, UnboundPhysicalDaysFunction}
+import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, BucketFunction, LongDaysFunction, PlainTagFunction, ScalarFunction, UnboundBucketFunction, UnboundFunction, UnboundIntBucketFunction, UnboundPhysicalDaysFunction}
 import org.apache.spark.sql.connector.distributions.Distributions
-import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference, NullOrdering, SortDirection, SortOrder, Transform}
+import org.apache.spark.sql.connector.expressions.{Expressions, FieldReference, NamedReference, NullOrdering, SortDirection, SortOrder, Transform}
 import org.apache.spark.sql.connector.expressions.Expressions.{bucket, days, identity, sort}
 import org.apache.spark.sql.connector.read.{Scan, SupportsStorageFilters}
 import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperationInfoImpl, RowLevelOperationTable}
@@ -1164,6 +1164,19 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
       checkAnswer(df, Seq(Row(1), Row(2), Row(3)))
       assert(storageFilterScans(df.queryExecution.executedPlan).isEmpty,
         df.queryExecution.executedPlan)
+    }
+  }
+
+  test("SPARK-63144: no placeholder for a transform whose result type the scan refuses") {
+    // `plain_tag(id)` returns a `VARIANT`, which the key ordering cannot compare, so the scans
+    // report no partitioning, and the join gets no per-partition bloom filter to plan and drop.
+    catalog.createFunction(Identifier.of(Array.empty, "plain_tag"), PlainTagFunction)
+    val plainTag = Array[Transform](Expressions.apply("plain_tag", Expressions.column("id")))
+    createTables(idType = IntegerType, factPartitioning = plainTag, dimPartitioning = plainTag)
+    withoutGlobalBloomFilter("dim") {
+      val df = join()
+      assert(perPartitionFilters(df).isEmpty, df.queryExecution.optimizedPlan)
+      checkAnswer(df, expectedRows)
     }
   }
 
