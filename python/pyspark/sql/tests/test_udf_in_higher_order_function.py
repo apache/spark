@@ -1775,7 +1775,98 @@ class UDFInHigherOrderFunctionTestsMixin:
 
 
 class UDFInHigherOrderFunctionTests(UDFInHigherOrderFunctionTestsMixin, ReusedSQLTestCase):
-    pass
+    def test_uuid_lambda_legacy_conversion_changes(self):
+        legacy = "spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled"
+        with (
+            self.sql_conf(
+                {
+                    "spark.sql.uuidType.enabled": True,
+                    "spark.sql.execution.pythonUDF.inHigherOrderFunction.enabled": True,
+                    # Build the row evaluator on each action so it reads the current setting.
+                    "spark.sql.execution.usePartitionEvaluator": False,
+                    "spark.sql.timestampType": "TIMESTAMP_LTZ",
+                    legacy: False,
+                }
+            ),
+            self.temp_func("element_type", "keep_string"),
+        ):
+            self.spark.udf.register(
+                "element_type", udf(lambda x: type(x).__name__, StringType(), useArrow=True)
+            )
+            self.spark.udf.register("keep_string", udf(lambda x: x, StringType(), useArrow=True))
+            ids = "array(UUID '00112233-4455-6677-8899-aabbccddeeff', NULL)"
+            query = f"SELECT transform({ids}, x -> element_type(x))"
+            chained = f"SELECT transform({ids}, x -> keep_string(element_type(x)))"
+            expected = [(["UUID", "NoneType"],)]
+            for sql, repeat in [(query, False), (query, True), (chained, True)]:
+                with self.subTest(query=sql, repeat=repeat):
+                    df = self.spark.sql(sql)
+                    if repeat:
+                        self.assertEqual(df.collect(), expected)
+                    with self.sql_conf({legacy: True}):
+                        with self.assertRaises(AnalysisException) as err:
+                            df.collect()
+                        self.assertEqual(
+                            err.exception.getCondition(),
+                            "UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF",
+                        )
+                        self.assertIn(
+                            "element_type", err.exception.getMessageParameters()["funcName"]
+                        )
+                    self.assertEqual(df.collect(), expected)
+
+            # An intermediate setting change must not prevent the optimizer from lifting the UDF.
+            df = self.spark.sql(query)
+            with self.sql_conf({legacy: True}):
+                df._jdf.queryExecution().executedPlan()
+            self.assertEqual(df.collect(), expected)
+
+            # Other input types still use the conversion selected at execution.
+            df = self.spark.sql(
+                "SELECT transform(array(TIMESTAMP '2025-01-01 00:00:00'), x -> element_type(x))"
+            )
+            self.assertEqual(df.collect(), [(["datetime"],)])
+            with self.sql_conf({legacy: True}):
+                self.assertEqual(df.collect(), [(["Timestamp"],)])
+
+    def test_uuid_lambda_columnar_runner_config(self):
+        import tempfile
+
+        legacy = "spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled"
+        with (
+            self.sql_conf(
+                {
+                    "spark.sql.uuidType.enabled": True,
+                    "spark.sql.execution.pythonUDF.inHigherOrderFunction.enabled": True,
+                    "spark.sql.execution.arrow.pythonUDF.columnarInput.enabled": True,
+                    "spark.sql.parquet.enableVectorizedReader": True,
+                    "spark.sql.parquet.enableNestedColumnVectorizedReader": True,
+                    "spark.sql.adaptive.enabled": False,
+                    legacy: False,
+                }
+            ),
+            tempfile.TemporaryDirectory() as directory,
+        ):
+            path = directory + "/ids"
+            self.spark.sql(
+                "SELECT array(UUID '00112233-4455-6677-8899-aabbccddeeff') AS ids"
+            ).write.parquet(path)
+            element_type = udf(lambda x: type(x).__name__, StringType(), useArrow=True)
+            df = self.spark.read.parquet(path).select(
+                sf.transform("ids", lambda x: element_type(x))
+            )
+            plan = df._jdf.queryExecution().executedPlan()
+            while plan.nodeName() != "ArrowEvalPython":
+                self.assertEqual(plan.children().size(), 1)
+                plan = plan.children().apply(0)
+            self.assertTrue(plan.supportsColumnar())
+            with self.sql_conf({legacy: True}):
+                with self.assertRaises(AnalysisException) as err:
+                    df.collect()
+                self.assertEqual(
+                    err.exception.getCondition(),
+                    "UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF",
+                )
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ import org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.vector.{VectorLoader, VectorSchemaRoot}
 import org.apache.arrow.vector.ipc.JsonFileReader
 import org.apache.arrow.vector.ipc.message.ArrowMessage
+import org.apache.arrow.vector.types.FloatingPointPrecision
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType, Schema}
 import org.apache.arrow.vector.util.{ByteArrayReadableSeekableByteChannel, Validator}
 
@@ -90,8 +91,9 @@ class ArrowConvertersSuite extends SharedSparkSession {
         tag: String = "a",
         batchTag: String = "first",
         dictionary: DictionaryEncoding = null,
+        valueType: ArrowType = integer,
         extra: Boolean = false): Schema = {
-      val fieldType = new FieldType(true, integer, dictionary, Map("tag" -> tag).asJava)
+      val fieldType = new FieldType(true, valueType, dictionary, Map("tag" -> tag).asJava)
       val value = new Field("value", fieldType, null)
       val children = if (extra) Seq(value, Field.nullable("n", integer)) else Seq(value)
       val group = new Field("s", FieldType.nullable(ArrowType.Struct.INSTANCE), children.asJava)
@@ -107,6 +109,7 @@ class ArrowConvertersSuite extends SharedSparkSession {
         schema(tag = "b"),
         schema(batchTag = "second"),
         schema(dictionary = new DictionaryEncoding(1L, false, integer)),
+        schema(valueType = new ArrowType.FloatingPoint(FloatingPointPrecision.SINGLE)),
         schema(extra = true))) {
       val ex = intercept[SparkException](readEmptyStreams(first, different))
       assert(ex.getMessage.contains("IPC Streams have different schemas."))

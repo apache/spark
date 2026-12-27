@@ -29,7 +29,6 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{PYTHON_UDF, TRANSPILED_P
   TRANSPILED_UDF_PARAMETER, TreePattern}
 import org.apache.spark.sql.catalyst.util.{toPrettySQL, TypeUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.util.Utils
 
@@ -98,14 +97,14 @@ object PythonUDF {
    *     UDF (only its value becomes an aligned array), so the runner still derives the kwargs map;
    *   - a UDF whose argument or return type involves a UDT. The lifted Arrow handler cannot
    *     fall back to pickle as `correctEvalType` does.
-   *   - UUID arguments to scalar pandas UDFs (including iterators) and to Arrow-optimized UDFs
-   *     with legacy pandas conversion. Their lifted handlers convert arguments through pandas,
-   *     which can turn UUIDs into bytes. Pickled, default Arrow-optimized and scalar Arrow UDFs
-   *     can still be lifted over UUIDs.
+   *   - UUID arguments to scalar pandas UDFs (including iterators). Their handlers convert
+   *     arguments through pandas, which can turn UUIDs into bytes.
    * All keep the previous behavior (an analysis error) rather than being rewritten.
    *
-   * This is shared with `CheckAnalysis` so that the shapes analysis accepts are exactly those the
-   * optimizer rule can rewrite.
+   * This predicate is independent of the session's legacy pandas conversion setting. For
+   * Arrow-optimized UDFs, CheckAnalysis checks that setting at analysis and ArrowEvalPythonExec
+   * checks the value sent to the worker at execution. An intermediate change must not prevent
+   * the optimizer from lifting a call that passed analysis.
    */
   def isElementwiseRewritableUDF(e: Expression): Boolean = e match {
     case udf: PythonUDF =>
@@ -117,18 +116,27 @@ object PythonUDF {
         !udf.children.exists { c =>
           val dt = c.dataType
           containsUDT(dt) ||
-            (TypeUtils.containsUuid(dt) && usesPandasForLiftedInput(udf.evalType))
+            (TypeUtils.containsUuid(dt) && isScalarPandasUDF(udf.evalType))
         }
     case _ => false
   }
 
-  private def usesPandasForLiftedInput(evalType: Int): Boolean = {
+  private def isScalarPandasUDF(evalType: Int): Boolean = {
     liftedElementwiseEvalType(evalType) match {
       case PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF |
            PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF => true
-      case PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF => SQLConf.get.legacyPandasConversionUDF
       case _ => false
     }
+  }
+
+  /** Find the affected call in a lambda at analysis or in a chain of lifted UDFs at execution. */
+  private[sql] def arrowUDFWithUuidInput(expressions: Seq[Expression]): Option[PythonUDF] = {
+    expressions.iterator.flatMap(_.collectFirst {
+      case udf: PythonUDF
+          if (udf.evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF ||
+            udf.evalType == PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF) &&
+            udf.children.exists(c => TypeUtils.containsUuid(c.dataType)) => udf
+    }).nextOption()
   }
 
   /**
