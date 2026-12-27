@@ -29,7 +29,8 @@ import sys
 import time
 import uuid
 from array import array
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import ItemsView, Iterable, KeysView, ValuesView
 from enum import Enum
 from functools import reduce
 from typing import (
@@ -3726,9 +3727,13 @@ def _merge_type(
         return GeometryType("ANY")
     elif isinstance(a, GeographyType) and isinstance(b, GeographyType) and a.srid != b.srid:
         return GeographyType("ANY")
-    elif isinstance(a, AtomicType) and isinstance(b, StringType) and not isinstance(a, UuidType):
+    elif (
+        isinstance(a, AtomicType)
+        and isinstance(b, StringType)
+        and (isinstance(a, StringType) or type(a) is not UuidType)
+    ):
         return b
-    elif isinstance(a, StringType) and isinstance(b, AtomicType) and not isinstance(b, UuidType):
+    elif isinstance(a, StringType) and isinstance(b, AtomicType) and type(b) is not UuidType:
         return a
     elif type(a) is not type(b):
         # TODO: type cast (such as int -> long)
@@ -3786,13 +3791,34 @@ def _need_converter(dataType: DataType) -> bool:
         return False
 
 
-def _contains_uuid(value: Any) -> bool:
-    """Check containers before coercing an unsampled value to a string."""
-    if isinstance(value, (list, tuple)):
-        return any(_contains_uuid(item) for item in value)
-    if isinstance(value, dict):
-        return any(_contains_uuid(k) or _contains_uuid(v) for k, v in value.items())
-    return isinstance(value, uuid.UUID)
+# Exact scalar types that cannot contain a UUID. Avoid scanning them on every row.
+_non_uuid_scalar_types = frozenset(_type_mappings) - {uuid.UUID}
+
+
+def _contains_uuid(value: Any, seen: Optional[Set[int]] = None) -> bool:
+    """Find UUIDs before a collection reaches a scalar or STRING column.
+
+    Check lists, tuples, sets, frozensets, deques, dict keys and values, and dict views.
+    """
+    if isinstance(value, uuid.UUID):
+        return True
+    if not isinstance(
+        value, (list, tuple, dict, set, frozenset, deque, KeysView, ValuesView, ItemsView)
+    ):
+        return False
+
+    # A collection can refer to itself. Only skip ancestors of the current value.
+    if seen is None:
+        seen = set()
+    if id(value) in seen:
+        return False
+    seen.add(id(value))
+    try:
+        if isinstance(value, dict):
+            return any(_contains_uuid(k, seen) or _contains_uuid(v, seen) for k, v in value.items())
+        return any(_contains_uuid(item, seen) for item in value)
+    finally:
+        seen.remove(id(value))
 
 
 def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callable:
@@ -3816,6 +3842,9 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
 
     if isinstance(dataType, ArrayType):
         conv = _create_converter(dataType.elementType, check_uuid=check_uuid)
+        # A typed array holds only numbers or characters. Only a UUID or nested
+        # element type can reject those values when no conversion is needed.
+        scan_typed = isinstance(dataType.elementType, (UuidType, ArrayType, MapType, StructType))
 
         def convert_array(row: Any) -> Any:
             if row is None:
@@ -3825,6 +3854,8 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
             if needs_conversion:
                 return [conv(v) for v in row]
             # Validation alone should not allocate a second collection.
+            if not scan_typed and isinstance(row, array):
+                return row
             for item in row:
                 conv(item)
             return row
@@ -3868,8 +3899,9 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
         return convert_string
 
     elif not isinstance(dataType, StructType):
-        # With the preview on, check every inferred value before pickling. Sampling
-        # can skip values and positional conversion can put them in a different field.
+        # A UUID in a list, tuple, dict, set, frozenset, deque or dict view must not
+        # become null or text in a scalar or STRING position, including array elements,
+        # map keys and values, and struct fields that inference skipped or misplaced.
         # UUID columns require exact UUIDs, but a UDT may use a UUID subclass.
         is_uuid = isinstance(dataType, UuidType)
         is_udt = isinstance(dataType, UserDefinedType)
@@ -3881,7 +3913,10 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
             if is_uuid:
                 if type(value) is not uuid.UUID:
                     raise unacceptable_value(value)
-            elif isinstance(value, uuid.UUID) and (not is_udt or type(value) is uuid.UUID):
+            elif is_udt:
+                if type(value) is uuid.UUID:
+                    raise unacceptable_value(value)
+            elif type(value) not in _non_uuid_scalar_types and _contains_uuid(value):
                 raise unacceptable_value(value)
             return None if is_null else value
 

@@ -60,9 +60,11 @@ from pyspark.sql.types import (
     FileRef,
     StringType,
     StructType,
+    UuidType,
     VariantVal,
     _create_converter,
     _has_nulltype,
+    _has_type,
     _infer_schema,
     _make_type_verifier,
     _merge_type,
@@ -1253,6 +1255,12 @@ class SparkSession(SparkConversionMixin):
             ).reduce(_merge_type)
         return schema
 
+    def _create_inferred_converter(self, schema: StructType) -> Callable:
+        # Sampling can miss a UUID even when the inferred schema has no UUID fields.
+        # With the preview off, check UUID fields before toInternal reads a value's bytes.
+        check_uuid = self._jconf.isUuidTypeEnabled() or _has_type(schema, UuidType)
+        return _create_converter(schema, check_uuid=check_uuid)
+
     def _createFromRDD(
         self,
         rdd: "RDD[Any]",
@@ -1264,7 +1272,7 @@ class SparkSession(SparkConversionMixin):
         """
         if schema is None or isinstance(schema, (list, tuple)):
             struct = self._inferSchema(rdd, samplingRatio, names=schema)
-            converter = _create_converter(struct, check_uuid=self._jconf.isUuidTypeEnabled())
+            converter = self._create_inferred_converter(struct)
             tupled_rdd = rdd.map(converter)
             if isinstance(schema, (list, tuple)):
                 for i, name in enumerate(schema):
@@ -1309,10 +1317,10 @@ class SparkSession(SparkConversionMixin):
         tupled_data: Iterable[Tuple]
         if schema is None or isinstance(schema, (list, tuple)):
             struct = self._inferSchemaFromList(data, names=schema)
-            # Check all inferred schemas when the UUID preview is on. Inference merges
-            # Rows and namedtuples by name, but conversion pairs values by position.
-            # The converter also rejects null keys in maps containing UUIDs.
-            converter = _create_converter(struct, check_uuid=self._jconf.isUuidTypeEnabled())
+            # Inference merges Rows and namedtuples by name, but conversion pairs values
+            # by position. Check for misplaced values when the preview is on or the schema
+            # contains UUIDs. This also rejects null keys in maps containing UUIDs.
+            converter = self._create_inferred_converter(struct)
             tupled_data = map(converter, data)
             if isinstance(schema, (list, tuple)):
                 for i, name in enumerate(schema):
