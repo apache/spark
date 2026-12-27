@@ -1457,9 +1457,8 @@ class ArrowEncoderSuite extends ConnectFunSuite {
         val encoder = toRowEncoder(schema)
         check(ArrowSerializer.serialize(Iterator(row), encoder, allocator, "UTC", false))
 
-        val root = VectorSchemaRoot.create(
-          ArrowUtils.toArrowSchema(schema, "UTC", true, false),
-          allocator)
+        val root =
+          VectorSchemaRoot.create(ArrowUtils.toArrowSchema(schema, "UTC", true, false), allocator)
         try {
           check(ArrowDeserializers.deserializerFor(encoder, root, "UTC"))
         } finally {

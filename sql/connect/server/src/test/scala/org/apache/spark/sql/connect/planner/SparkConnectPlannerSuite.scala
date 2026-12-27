@@ -1053,7 +1053,8 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
         val inputs = Seq(
           sqlRelation(s"SELECT $literal IS NULL"),
           sqlRelation(s"WITH c AS (SELECT $literal AS u) SELECT u IS NULL FROM c"),
-          sqlRelation(s"SELECT count(*) OVER w FROM range(3) WINDOW w AS (PARTITION BY $literal)"),
+          sqlRelation(
+            s"SELECT count(*) OVER w FROM range(3) WINDOW w AS (PARTITION BY $literal)"),
           sqlRelation(
             s"SELECT count(*) OVER w FROM range(3) WINDOW w AS (ORDER BY (SELECT $literal))"),
           sqlRelation(
@@ -1067,7 +1068,8 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
             withSQLConf(flag -> "true") { planner.transformRelation(r) }
           }
           withClue(s"Input $index: ") {
-            val err = intercept[AnalysisException](planner.transformRelation(rel, cachePlan = true))
+            val err =
+              intercept[AnalysisException](planner.transformRelation(rel, cachePlan = true))
             assert(err.getCondition === "UNSUPPORTED_TYPED_LITERAL")
           }
         }
