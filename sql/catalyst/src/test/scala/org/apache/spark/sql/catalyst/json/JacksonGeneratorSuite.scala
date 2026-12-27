@@ -33,6 +33,22 @@ class JacksonGeneratorSuite extends SparkFunSuite with SQLHelper {
   val utcId = DateTimeUtils.TimeZoneUTC.getID
   val option = new JSONOptions(Map.empty, utcId)
 
+  test("SPARK-62609: a UUID-backed UDT map key cannot be named by its byte array identity") {
+    val key = new PythonUserDefinedType(UuidType, "test.Id", "")
+    val schema = MapType(key, IntegerType)
+    val map = new ArrayBasedMapData(
+      new GenericArrayData(Array[Any](new Array[Byte](16))),
+      new GenericArrayData(Array(1)))
+    val json = new JacksonGenerator(schema, new CharArrayWriter(), option)
+    try {
+      val e = intercept[org.apache.spark.SparkRuntimeException](json.write(map))
+      assert(e.getCondition === "UNSUPPORTED_JSON_MAP_KEY_TYPE")
+      assert(!e.getMessage.contains("[B@"))
+    } finally {
+      json.close()
+    }
+  }
+
   test("initial with StructType and write out a row") {
     val dataType = StructType(StructField("a", IntegerType) :: Nil)
     val input = InternalRow(1)
