@@ -21,6 +21,7 @@ import math
 import re
 import tempfile
 import unittest
+import uuid
 from contextlib import redirect_stdout
 from enum import Enum
 from inspect import getmembers, isclass, isfunction
@@ -75,6 +76,17 @@ class FunctionsTestsMixin:
                 self.assertEqual(row[0], row[1])
                 self.assertEqual(row[0], row[2])
                 self.assertEqual(row[3:], ("string", "uuid", "uuid", 4, 7, None, True))
+
+    def test_uuid_generator_values(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": "true"}):
+            df = self.spark.range(1).select(F.uuidv4().alias("v4"), F.uuidv7().alias("v7"))
+            self.assertEqual(df.columns, ["v4", "v7"])
+            self.assertEqual(df.dtypes, [("v4", "uuid"), ("v7", "uuid")])
+            for field in df.schema:
+                self.assertEqual(field.dataType, types.UuidType())
+            for value, version in zip(df.first(), (4, 7)):
+                self.assertIsInstance(value, uuid.UUID)
+                self.assertEqual(value.version, version)
 
     def test_uuidv4_seed(self):
         from pyspark.errors import AnalysisException
