@@ -1371,6 +1371,34 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
     }
   }
 
+  test("getMapLocation preserves ordered host hints for a large shuffle") {
+    val localityConf = new SparkConf(false)
+      .set(SHUFFLE_REDUCE_LOCALITY_ENABLE, true)
+      .set(PUSH_BASED_SHUFFLE_ENABLED, false)
+      .set("spark.ui.enabled", "false")
+    sc = new SparkContext("local", "MapOutputTrackerSuite", localityConf)
+    val tracker = sc.env.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+    val numMaps = 1001
+    val numReducers = 2000
+    val dep = new ShuffleDependency[Int, Int, Int](
+      sc.parallelize(Seq(0 -> 0), numMaps), new HashPartitioner(numReducers))
+    tracker.registerShuffle(dep.shuffleId, numMaps, numReducers)
+    val blockSizes = Array.fill(numReducers)(1L)
+    for ((index, host) <- Seq((0, "hostB"), (997, "hostC"), (999, "hostA"), (1000, "hostC"))) {
+      val location = BlockManagerId(s"exec-$index", host, 1000)
+      tracker.registerMapOutput(dep.shuffleId, index, MapStatus(location, blockSizes, index))
+    }
+    assert(tracker.getMapLocation(dep, 997, 998) === Seq("hostC"))
+    assert(tracker.getMapLocation(dep, 998, 999) === Nil)
+    assert(tracker.getMapLocation(dep, 995, 997) === Nil)
+    assert(tracker.getMapLocation(dep, 997, 1001) === Seq("hostC", "hostA"))
+    for ((start, end) <- Seq((-1, 1), (1000, 1002), (997, 997), (998, 997))) {
+      assert(tracker.getMapLocation(dep, start, end) === Nil)
+    }
+    tracker.unregisterShuffle(dep.shuffleId)
+    assert(tracker.getMapLocation(dep, 997, 998) === Nil)
+  }
+
   test("SPARK-44109: Remove duplicate preferred locations of each RDD partition") {
     val rpcEnv = createRpcEnv("test")
     val tracker = newTrackerMaster()

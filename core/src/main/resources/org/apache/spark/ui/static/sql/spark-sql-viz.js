@@ -37,25 +37,90 @@ var currentPlanGraph = null;
 
 // Node search state. matches[] is in DOM (top-down) order, index is the active match.
 var planVizSearchState = { query: "", matches: [], index: -1 };
+var planVizSearchDebounceTimer = null;
+
+// Active visualization mode selected for this page, and the mode last rendered into the SVG.
+// Kept in memory rather than re-reading localStorage so changes in other tabs do not affect
+// this page, and mode clicks while collapsed can defer rendering until the section expands.
+var currentPlanVizMode = null;
+var renderedPlanVizMode = null;
+
+function safeStorageGet(key) {
+  try {
+    return window.localStorage.getItem(key);
+  } catch (_ignored_e) {
+    return null;
+  }
+}
+
+function safeStorageSet(key, value) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch (_ignored_e) {
+    // Ignore blocked or full storage; in-memory controls keep working.
+  }
+}
 
 function shouldRenderPlanViz() {
   return planVizContainer().selectAll("svg").empty();
 }
 
-function renderPlanViz() {
-  var svg = planVizContainer()
-    .append("svg")
-    .attr("width", "100%")
-    .attr("height", "70vh");
-  var metadata = d3.select("#plan-viz-metadata");
-  var dot = metadata.select(".dot-file").text().trim();
+function renderPlanViz(mode) {
+  mode = mode || currentPlanVizMode || getPlanVizMode();
+  currentPlanVizMode = mode;
+  renderedPlanVizMode = mode;
+  var classic = mode === "classic";
+  if (planVizSearchDebounceTimer) {
+    clearTimeout(planVizSearchDebounceTimer);
+    planVizSearchDebounceTimer = null;
+  }
+  applyPlanVizModeUI(mode);
+
+  var container = planVizContainer();
+  if (typeof bootstrap !== "undefined" && bootstrap.Tooltip) {
+    container.selectAll("svg [data-bs-toggle='tooltip']").each(function () {
+      var inst = bootstrap.Tooltip.getInstance(this);
+      if (inst) inst.dispose();
+    });
+  }
+  container.selectAll("svg").remove();
+
+  var svg = container.append("svg");
+  svg.classed("plan-viz-classic", classic);
+  if (!classic) {
+    svg.attr("width", "100%").attr("height", "70vh");
+  }
+  // Keep zoom-layer in all modes so downloadPlanBlob's SVG export handles them uniformly.
   var zoomLayer = svg.append("g").attr("class", "zoom-layer");
   var graph = zoomLayer.append("g");
 
+  var dot = d3.select("#plan-viz-metadata").select(".dot-file").text().trim();
   var g = graphlibDot.read(dot);
   currentPlanGraph = g;
-  preprocessGraphLayout(g);
+  planVizZoom = null;
+
+  var nodeDetails = getNodeDetails();
+  applyModeNodeLabels(g, mode, nodeDetails);
+  preprocessGraphLayout(g, classic);
+
   var renderer = new dagreD3.render();
+  if (classic) {
+    var clusterMinWidths = measureClusterLabelWidths(g, svg);
+    if (clusterMinWidths.size > 0) {
+      var savedNodeWidths = new Map();
+      var origCreateNodes = renderer.createNodes();
+      renderer.createNodes(function () {
+        var nodesSelection = origCreateNodes.apply(this, arguments);
+        savedNodeWidths = reserveClusterLabelWidths(g, clusterMinWidths);
+        return nodesSelection;
+      });
+      var origCreateEdgePaths = renderer.createEdgePaths();
+      renderer.createEdgePaths(function () {
+        restoreNodeWidths(g, savedNodeWidths);
+        return origCreateEdgePaths.apply(this, arguments);
+      });
+    }
+  }
   renderer(graph, g);
 
   // Round corners on rectangles
@@ -65,13 +130,16 @@ function renderPlanViz() {
     .attr("ry", "5");
 
   setupLayoutForSparkPlanCluster(g, svg);
-  setupSelectionForSparkPlanNode(g);
+  setupSelectionForSparkPlanNode(g, !classic, nodeDetails);
   setupTooltipForSparkPlanNode(g);
   resizeSvg(svg);
-  postprocessForAdditionalMetrics();
-  setupDetailedLabelsToggle();
-  setupZoomAndPan(svg, zoomLayer);
-  reapplyPlanVizSearch();
+  if (classic) {
+    var viewBox = svg.attr("viewBox").split(" ");
+    svg.attr("width", viewBox[2]).attr("height", viewBox[3]);
+  } else {
+    setupZoomAndPan(svg, zoomLayer);
+    reapplyPlanVizSearch();
+  }
 }
 
 /* -------------------- *
@@ -81,105 +149,193 @@ function renderPlanViz() {
 function planVizContainer() { return d3.select("#plan-viz-graph"); }
 
 /*
- * Set up the tooltip for a SparkPlan node using metadata. When the user moves the mouse on the
- * node, it will display the details of this SparkPlan node in the right.
+ * Annotate SparkPlan nodes and clusters for lazy Bootstrap tooltip initialization by
+ * initialize-tooltips.js on hover. Active instances are disposed before SVG removal in
+ * renderPlanViz() so Bootstrap's internal Data Map does not retain detached SVG subtrees.
  */
 function setupTooltipForSparkPlanNode(g) {
   g.nodes().forEach(function (v) {
-    const node = g.node(v);
-    d3.select("svg g #" + node.id).each(function () {
-      $(this).tooltip({
-        title: node.tooltip, trigger: "hover focus", container: "body", placement: "top"
-      });
-    });
+    var node = g.node(v);
+    if (!node || !node.id || !node.tooltip) return;
+    var el = document.getElementById(node.id);
+    if (el) {
+      el.setAttribute("data-bs-toggle", "tooltip");
+      el.setAttribute("data-bs-placement", "top");
+      el.setAttribute("title", node.tooltip);
+    }
   });
 }
 
 /*
- * Set up the layout for SparkPlan cluster.
- * By default, the label of a cluster is placed in the middle of the cluster. This function moves
- * the label to the right top corner of the cluster and expands the cluster to fit the label.
+ * Measure each cluster's rendered label width (+ 20px padding) inside `svg` so CSS rules
+ * (including `svg.plan-viz-classic`) match the final render. Returns Map<clusterId, minWidth>.
  */
-function setupLayoutForSparkPlanCluster(g, svg) {
-  g.nodes().filter((v) => g.node(v).isCluster).forEach((v) => {
-    const node = g.node(v);
-    const cluster = svg.select("#" + node.id);
-    const labelGroup = cluster.select(".label");
-    const bbox = labelGroup.node().getBBox();
-    const rect = cluster.select("rect");
-    const oldWidth = parseFloat(rect.attr("width"));
-    const newWidth = Math.max(oldWidth, bbox.width + 20);
-    const height = parseFloat(rect.attr("height"));
+function measureClusterLabelWidths(g, svg) {
+  var widths = new Map();
+  var probeGroup = svg.append("g")
+    .attr("class", "cluster")
+    .style("visibility", "hidden");
+  var labelGroup = probeGroup.append("g").attr("class", "label");
+  var probes = [];
 
-    // Expand width if label is wider than cluster
-    if (newWidth > oldWidth) {
-      rect
-        .attr("width", newWidth)
-        .attr("x", parseFloat(rect.attr("x")) - (newWidth - oldWidth) / 2);
+  g.nodes().forEach(function (v) {
+    var node = g.node(v);
+    if (!node || !node.isCluster || !node.label) return;
+    var text = labelGroup.append("g").append("text");
+    String(node.label).split("\n").forEach(function (line) {
+      text.append("tspan")
+        .attr("xml:space", "preserve")
+        .attr("dy", "1em")
+        .attr("x", "1")
+        .text(line);
+    });
+    probes.push({ v: v, el: text.node() });
+  });
+
+  probes.forEach(function (p) {
+    try {
+      if (p.el && typeof p.el.getBBox === "function") {
+        var bbox = p.el.getBBox();
+        if (bbox && bbox.width > 0) {
+          widths.set(p.v, bbox.width + 20);
+        }
+      }
+    } catch (_ignored_e) {
+      // Ignore measurement errors in environments without SVG layout (e.g. jsdom).
     }
+  });
 
-    // Move label to top-right corner
-    labelGroup
-      .select("g")
-      .attr("text-anchor", "end")
-      .attr("transform", "translate(" + (newWidth / 2 - 5) + "," + (-height / 2 + 5) + ")");
-  })
+  probeGroup.remove();
+  return widths;
 }
 
-// labelSeparator should be a non-graphical character in order not to affect the width of boxes.
-var labelSeparator = "\x01";
-var stageAndTaskMetricsPattern = "^(.*)(\\(stage.*task[^)]*\\))(.*)$";
+/*
+ * Temporarily widen one representative child of each cluster whose label exceeds its children's
+ * width so dagre.layout() reserves horizontal room for the label without colliding with sibling
+ * clusters. The rendered <rect> keeps its true visual width and restoreNodeWidths() restores
+ * node.width before edge intersections are computed.
+ */
+function reserveClusterLabelWidths(g, clusterMinWidths) {
+  var savedWidths = new Map();
+  clusterMinWidths.forEach(function (minWidth, clusterV) {
+    var children = (g.children(clusterV) || []).filter(function (childV) {
+      var childNode = g.node(childV);
+      return childNode && !childNode.isCluster;
+    });
+    if (children.length === 0) return;
+
+    var childSet = new Set(children);
+    var maxChildWidth = 0;
+    var widestChild = null;
+    var rootChild = null;
+    children.forEach(function (childV) {
+      var w = g.node(childV).width || 0;
+      if (w > maxChildWidth) {
+        maxChildWidth = w;
+        widestChild = childV;
+      }
+      var hasInternalOutEdge = typeof g.outEdges === "function" &&
+        (g.outEdges(childV) || []).some(function (e) { return childSet.has(e.w); });
+      if (!hasInternalOutEdge &&
+          (rootChild === null || w > (g.node(rootChild).width || 0))) {
+        rootChild = childV;
+      }
+    });
+
+    var targetId = rootChild !== null ? rootChild : widestChild;
+    if (targetId !== null && minWidth > maxChildWidth) {
+      var target = g.node(targetId);
+      savedWidths.set(targetId, target.width);
+      target.width = minWidth;
+    }
+  });
+  return savedWidths;
+}
+
+function restoreNodeWidths(g, savedWidths) {
+  savedWidths.forEach(function (origWidth, v) {
+    var node = g.node(v);
+    if (node) node.width = origWidth;
+  });
+}
+
+/*
+ * Set up the layout for SparkPlan clusters.
+ * Positions each cluster label at the top-right corner and expands the cluster vertically when a
+ * multi-line label would overlap its topmost child (and horizontally as a fallback if dagre layout
+ * did not already reserve the label width). Reads child tops from rendered SVG <rect> elements
+ * because dagre-d3 strips node.height after layout, avoiding DOM layout reflows.
+ */
+function setupLayoutForSparkPlanCluster(g, svg) {
+  g.nodes().forEach(function (v) {
+    var node = g.node(v);
+    if (!node.isCluster) return;
+    var cluster = svg.select("#" + node.id);
+    var labelGroup = cluster.select(".label");
+    var rect = cluster.select("rect");
+    if (labelGroup.empty() || rect.empty()) return;
+
+    var bbox = labelGroup.node().getBBox();
+    var x = parseFloat(rect.attr("x"));
+    var y = parseFloat(rect.attr("y"));
+    var oldWidth = parseFloat(rect.attr("width"));
+    var height = parseFloat(rect.attr("height"));
+
+    // Grow upward when a multi-line label would overlap the topmost child node.
+    var firstChildTop = (g.children(v) || []).reduce(function (minTop, childId) {
+      var child = g.node(childId);
+      var childRect = child && svg.select("#" + child.id + " rect");
+      return (childRect && !childRect.empty())
+        ? Math.min(minTop, child.y + parseFloat(childRect.attr("y")))
+        : minTop;
+    }, Infinity);
+    var extraTop = isFinite(firstChildTop)
+      ? Math.max(0, (bbox.height + 16) - (firstChildTop - (node.y + y)))
+      : 0;
+    if (extraTop > 0) {
+      y -= extraTop;
+      height += extraTop;
+      rect.attr("y", y).attr("height", height);
+    }
+
+    // Fallback horizontal expansion if the cluster is still narrower than its label.
+    var newWidth = Math.max(oldWidth, bbox.width + 20);
+    if (newWidth > oldWidth) {
+      x -= (newWidth - oldWidth) / 2;
+      rect.attr("x", x).attr("width", newWidth);
+    }
+
+    labelGroup.select("g")
+      .attr("text-anchor", "end")
+      .attr("transform", "translate(" + (x + newWidth - 10) + "," + (y + 5) + ")");
+  });
+}
 
 /*
  * Helper function to pre-process the graph layout.
  * This step is necessary for certain styles that affect the positioning
  * and sizes of graph elements, e.g. padding, font style, shape.
  */
-function preprocessGraphLayout(g) {
-  g.graph().ranksep = "35";
-  g.graph().nodesep = "15";
+function preprocessGraphLayout(g, classic) {
+  g.graph().ranksep = classic ? "70" : "35";
+  g.graph().nodesep = classic ? "50" : "15";
   g.nodes().forEach(function (v) {
     const node = g.node(v);
-    node.padding = "3";
+    node.padding = classic ? "5" : "3";
     if (node.isCluster) {
       node.clusterLabelPos = "top";
-      node.paddingTop = "35";
-      node.paddingBottom = "10";
-      node.paddingLeft = "10";
-      node.paddingRight = "10";
     }
-
-    var firstSeparator;
-    var secondSeparator;
-    var splitter;
-    if (node.isCluster) {
-      firstSeparator = secondSeparator = labelSeparator;
-      splitter = "\\n";
-    } else {
-      firstSeparator = "<span class='stageId-and-taskId-metrics'>";
-      secondSeparator = "</span>";
-      splitter = "<br>";
-    }
-
-    node.label.split(splitter).forEach(function(text, _ignored_i) {
-      var newTexts = text.match(stageAndTaskMetricsPattern);
-      if (newTexts) {
-        node.label = node.label.replace(
-          newTexts[0],
-          newTexts[1] + firstSeparator + newTexts[2] + secondSeparator + newTexts[3]);
-      }
-    });
   });
-  // Curve the edges and preserve labels from DOT
+  // Curve the edges and preserve row-count labels from DOT in non-classic modes
   g.edges().forEach(function (edge) {
     var edgeObj = g.edge(edge);
     g.setEdge(edge.v, edge.w, {
       curve: d3.curveBasis,
-      label: edgeObj.label || "",
+      label: classic ? "" : (edgeObj.label || ""),
       style: "fill: none",
       labelStyle: "font-size: 10px;"
-    })
-  })
+    });
+  });
 }
 
 /*
@@ -250,58 +406,30 @@ function getAbsolutePosition(d3selection) {
 }
 
 /*
- * Helper function for postprocess for additional metrics.
+ * Wire #stageId-and-taskId-checkbox and restore its saved state from localStorage.
  */
 function postprocessForAdditionalMetrics() {
-  // With dagre-d3, we can choose normal text (default) or HTML as a label type.
-  // HTML label for node works well but not for cluster so we need to choose the default label type
-  // and manipulate DOM.
-  $("g.cluster text tspan")
-    .each(function() {
-      var originalText = $(this).text();
-      if (originalText.indexOf(labelSeparator) > 0) {
-        var newTexts = originalText.split(labelSeparator);
-        var thisD3Node = d3.selectAll($(this));
-        thisD3Node.text(newTexts[0]);
-        thisD3Node.append("tspan").attr("class", "stageId-and-taskId-metrics").text(newTexts[1]);
-        $(this).append(newTexts[2]);
-      } else {
-        return originalText;
-      }
-    });
-
   var checkboxNode = $("#stageId-and-taskId-checkbox");
-  // This runs on every (re)render, so replace the click handler instead of adding another one.
+  // Idempotent: replace any existing listener instead of stacking another one.
   checkboxNode.off("click.planViz").on("click.planViz", function() {
-    onClickAdditionalMetricsCheckbox($(this), true);
+    onClickAdditionalMetricsCheckbox($(this));
   });
-  var isChecked = window.localStorage.getItem("stageId-and-taskId-checked") === "true";
+  var isChecked = safeStorageGet("stageId-and-taskId-checked") === "true";
   checkboxNode.prop("checked", isChecked);
-  onClickAdditionalMetricsCheckbox(checkboxNode);
 }
 
 /*
  * Helper function which defines the action on click the checkbox.
  */
-function onClickAdditionalMetricsCheckbox(checkboxNode, fromUserClick) {
-  var additionalMetrics = $(".stageId-and-taskId-metrics");
-  var isChecked = checkboxNode.prop("checked");
-  if (isChecked) {
-    additionalMetrics.show();
-  } else {
-    additionalMetrics.hide();
-  }
-  window.localStorage.setItem("stageId-and-taskId-checked", isChecked);
+function onClickAdditionalMetricsCheckbox(checkboxNode) {
+  safeStorageSet("stageId-and-taskId-checked", checkboxNode.prop("checked"));
   // Re-render the detail panel to update stage/task column visibility
   if (selectedNodeId && cachedNodeDetails) {
     updateDetailsPanel(selectedNodeId, cachedNodeDetails);
   }
-  // Re-render graph nodes if in detailed mode (only on user click, not init)
-  if (fromUserClick) {
-    var detailedCheckbox = document.getElementById("detailed-labels-checkbox");
-    if (detailedCheckbox && detailedCheckbox.checked) {
-      rerenderWithDetailedLabels();
-    }
+  // Re-render graph nodes when this page is rendering metrics inline (detailed or classic mode).
+  if (renderedPlanVizMode && renderedPlanVizMode !== "compact") {
+    renderPlanViz(renderedPlanVizMode);
   }
 }
 
@@ -312,6 +440,9 @@ function togglePlanViz() { // eslint-disable-line no-unused-vars
   });
   if (arrow.classed("arrow-open")) {
     d3.select("#plan-viz-content").style("display", "flex");
+    if (currentPlanVizMode && currentPlanVizMode !== renderedPlanVizMode) {
+      renderPlanViz(currentPlanVizMode);
+    }
   } else {
     d3.select("#plan-viz-content").style("display", "none");
   }
@@ -535,10 +666,12 @@ function buildMetricsTable(metrics, showStageTask, enableSort) {
  * Light up the selected node and its linked nodes and edges.
  * Also updates the detail side panel with the selected node's metrics.
  */
-function setupSelectionForSparkPlanNode(g) {
+function setupSelectionForSparkPlanNode(g, openDetailsPanel, nodeDetails) {
   const linkedNodes = new Map();
   const linkedEdges = new Map();
-  const nodeDetails = getNodeDetails();
+  if (openDetailsPanel && !nodeDetails) {
+    nodeDetails = getNodeDetails();
+  }
 
   g.edges().forEach(function (e) {
     const edge = g.edge(e);
@@ -565,9 +698,13 @@ function setupSelectionForSparkPlanNode(g) {
         const arrowShaft = $(arrowHead.node()).parents("g.edgePath").children("path");
         arrowShaft.addClass("linked");
       });
-      updateDetailsPanel(selectNode, nodeDetails);
+      if (openDetailsPanel) {
+        updateDetailsPanel(selectNode, nodeDetails);
+      }
     });
   });
+
+  if (!openDetailsPanel) return;
 
   // Add click handlers for clusters (WholeStageCodegen groups)
   planVizContainer().selectAll("g.cluster").each(function() {
@@ -604,7 +741,18 @@ document.getElementById("plan-viz-download-btn").addEventListener("click", async
   const format = document.getElementById("plan-viz-format-select").value;
   let blob;
   if (format === "svg") {
-    const svg = planVizContainer().select("svg").node().cloneNode(true);
+    // If a mode switch was deferred while collapsed, expand and render it before exporting so
+    // the downloaded SVG matches the currently selected mode with valid layout measurements.
+    if (currentPlanVizMode && currentPlanVizMode !== renderedPlanVizMode) {
+      if (isPlanVizCollapsed()) {
+        togglePlanViz();
+      } else {
+        renderPlanViz(currentPlanVizMode);
+      }
+    }
+    const svgSelection = planVizContainer().select("svg");
+    if (svgSelection.empty()) return;
+    const svg = svgSelection.node().cloneNode(true);
     let css = "";
     try {
       css = await fetch(uiRoot + "/static/sql/spark-sql-viz.css").then((resp) => resp.text());
@@ -643,87 +791,162 @@ function clickPhysicalPlanDetails() {
   $('#physical-plan-details-arrow').toggleClass('arrow-open').toggleClass('arrow-closed');
 }
 
-/*
- * Set up the toggle for detailed node labels (show metrics inside graph nodes).
- * Stores original compact labels so they can be restored on toggle-off.
- */
-/*
- * Set up the toggle for detailed node labels.
- * Re-renders the graph from the detailed DOT file instead of patching SVG in-place.
- */
-/*
- * Toggle between compact and detailed node labels.
- * Re-renders the graph with metrics injected into node labels from the JSON metadata.
- */
-function setupDetailedLabelsToggle() {
-  var checkbox = document.getElementById("detailed-labels-checkbox");
-  if (!checkbox) return;
+/* ---------------------- *
+ * | Visualization mode  | *
+ * ---------------------- */
 
-  var isChecked = window.localStorage.getItem("detailed-labels-checked") === "true";
-  checkbox.checked = isChecked;
-  if (isChecked) {
-    rerenderWithDetailedLabels();
+/*
+ * Supported plan visualization modes:
+ * - compact:  compact DOT labels, fixed 70vh viewport with pan/zoom, search and side panel.
+ * - detailed: compact viewport with structured metric tables inside leaf nodes.
+ * - classic:  full operator names and plain-text metrics in nodes, full WholeStageCodegen
+ *             duration labels, plain edges, and natural SVG sizing.
+ */
+var PLAN_VIZ_MODES = ["compact", "detailed", "classic"];
+
+/*
+ * Return the active visualization mode ("compact", "detailed", or "classic").
+ * Preserves compatibility with Spark 4.2's "detailed-labels-checked" localStorage key.
+ */
+function getPlanVizMode() {
+  var stored = safeStorageGet("plan-viz-mode");
+  if (PLAN_VIZ_MODES.indexOf(stored) >= 0) {
+    return stored;
   }
+  if (safeStorageGet("detailed-labels-checked") === "true") {
+    return "detailed";
+  }
+  return "compact";
+}
 
-  checkbox.addEventListener("click", function () {
-    window.localStorage.setItem("detailed-labels-checked", String(checkbox.checked));
-    rerenderWithDetailedLabels();
+function isPlanVizCollapsed() {
+  var arrow = document.getElementById("plan-viz-graph-arrow");
+  if (arrow && !arrow.classList.contains("arrow-open")) {
+    return true;
+  }
+  var content = document.getElementById("plan-viz-content");
+  return Boolean(content && content.style.display === "none");
+}
+
+function initPlanVizControls() {
+  postprocessForAdditionalMetrics();
+  currentPlanVizMode = getPlanVizMode();
+  var group = document.getElementById("plan-viz-mode-group");
+  if (!group) return;
+  group.querySelectorAll("button[data-viz-mode]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var nextMode = btn.getAttribute("data-viz-mode");
+      if (PLAN_VIZ_MODES.indexOf(nextMode) < 0 || nextMode === currentPlanVizMode) {
+        return;
+      }
+      currentPlanVizMode = nextMode;
+      safeStorageSet("plan-viz-mode", nextMode);
+      if (isPlanVizCollapsed()) {
+        updatePlanVizModeButtons(nextMode);
+      } else {
+        renderPlanViz(nextMode);
+      }
+    });
   });
 }
 
-function rerenderWithDetailedLabels() {
-  var metadata = d3.select("#plan-viz-metadata");
-  var dot = metadata.select(".dot-file").text().trim();
-  if (!dot) return;
+function updatePlanVizModeButtons(activeMode) {
+  var group = document.getElementById("plan-viz-mode-group");
+  if (!group) return;
+  group.querySelectorAll("button[data-viz-mode]").forEach(function (btn) {
+    var isActive = btn.getAttribute("data-viz-mode") === activeMode;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-pressed", String(isActive));
+  });
+}
 
-  var container = planVizContainer();
-  container.selectAll("svg").remove();
-
-  var svg = container
-    .append("svg")
-    .attr("width", "100%")
-    .attr("height", "70vh");
-  var zoomLayer = svg.append("g").attr("class", "zoom-layer");
-  var graph = zoomLayer.append("g");
-
-  var g = graphlibDot.read(dot);
-  currentPlanGraph = g;
-
-  // If detailed mode, inject HTML labels with metrics tables
-  var detailed = document.getElementById("detailed-labels-checkbox");
-  if (detailed && detailed.checked) {
-    var nodeDetails = getNodeDetails();
-    var showStageTask = document.getElementById("stageId-and-taskId-checkbox")
-      && document.getElementById("stageId-and-taskId-checkbox").checked;
-    g.nodes().forEach(function (v) {
-      var node = g.node(v);
-      if (!node.isCluster && nodeDetails[node.id]) {
-        var details = nodeDetails[node.id];
-        if (details.metrics && details.metrics.length > 0) {
-          var html = '<div style="padding:4px;text-align:left;font-size:10px;">';
-          html += '<strong>' + htmlEscape(details.name) + '</strong>';
-          html += buildMetricsTable(details.metrics, showStageTask, false);
-          html += '</div>';
-          node.labelType = "html";
-          node.label = html;
-        }
-      }
-    });
+function applyPlanVizModeUI(mode) {
+  updatePlanVizModeButtons(mode);
+  var content = document.getElementById("plan-viz-content");
+  if (content) {
+    content.setAttribute("data-viz-mode", mode);
   }
+  if (mode === "classic") {
+    hideDetailsPanel();
+    selectedNodeId = null;
+  }
+}
 
-  preprocessGraphLayout(g);
-  var renderer = new dagreD3.render();
-  renderer(graph, g);
+/*
+ * Remove Spark's "(stageId: taskId)" header and "(stage X.Y: task Z)" suffix when stage/task
+ * display is off, so dagre sizes each box to its actual visible text without affecting custom
+ * V2 metric text such as "(staged tasks: 5)".
+ */
+function stripStageAndTaskMetrics(text) {
+  return text.replace(
+    /[ \t]*\((?:stageId:[ \t]*taskId|stage[ \t]+\d+(?:\.\d+)?:[ \t]*task[ \t]+\d+)\)/g, "");
+}
 
-  svg.selectAll("rect").attr("rx", "5").attr("ry", "5");
+/*
+ * Format a leaf node label in the classic HTML style: bold full operator name followed by
+ * plain-text metrics (or vertical padding when a node has no metrics, per SPARK-30684).
+ */
+function formatClassicNodeLabel(details, showStageTask) {
+  var name = htmlEscape(details.name);
+  var metrics = details.metrics || [];
+  if (metrics.length === 0) {
+    return "<br><b>" + name + "</b><br><br>";
+  }
+  var lines = metrics.map(function (m) {
+    // Check ":" on the raw value so separator style stays consistent regardless of showStageTask.
+    var sep = m.value.indexOf(":") >= 0 ? " " : ": ";
+    var val = showStageTask ? m.value : stripStageAndTaskMetrics(m.value);
+    return htmlEscape(m.name) + sep + htmlEscape(val).replace(/\n/g, "<br>");
+  });
+  return "<b>" + name + "</b><br><br>" + lines.join("<br>");
+}
 
-  setupLayoutForSparkPlanCluster(g, svg);
-  setupSelectionForSparkPlanNode(g);
-  setupTooltipForSparkPlanNode(g);
-  resizeSvg(svg);
-  postprocessForAdditionalMetrics();
-  setupZoomAndPan(svg, zoomLayer);
-  reapplyPlanVizSearch();
+/*
+ * Format a WholeStageCodegen cluster label in the classic plain-text style: full cluster name
+ * and its pipeline duration metric when present.
+ */
+function formatClassicClusterLabel(details, showStageTask) {
+  var duration = (details.metrics || []).find(function (m) {
+    return m.name && m.name.indexOf("duration") === 0;
+  });
+  if (!duration) return details.name;
+  var val = showStageTask ? duration.value : stripStageAndTaskMetrics(duration.value);
+  return details.name + "\n" + duration.name + ": " + val;
+}
+
+/*
+ * Populate node and cluster labels according to the active mode, reading from the same
+ * node-details JSON used by the detail side panel (single source of truth).
+ */
+function applyModeNodeLabels(g, mode, nodeDetails) {
+  if (mode === "compact") return;
+
+  nodeDetails = nodeDetails || getNodeDetails();
+  var checkbox = document.getElementById("stageId-and-taskId-checkbox");
+  var showStageTask = checkbox
+    ? checkbox.checked
+    : safeStorageGet("stageId-and-taskId-checked") === "true";
+
+  g.nodes().forEach(function (v) {
+    var node = g.node(v);
+    var details = nodeDetails[node.id];
+    if (!details) return;
+    if (node.isCluster) {
+      if (mode === "classic") {
+        node.label = formatClassicClusterLabel(details, showStageTask);
+      }
+    } else if (mode === "classic") {
+      node.labelType = "html";
+      node.label = formatClassicNodeLabel(details, showStageTask);
+    } else if (details.metrics && details.metrics.length > 0) {
+      var html = '<div style="padding:4px;text-align:left;font-size:10px;">';
+      html += '<strong>' + htmlEscape(details.name) + '</strong>';
+      html += buildMetricsTable(details.metrics, showStageTask, false);
+      html += '</div>';
+      node.labelType = "html";
+      node.label = html;
+    }
+  });
 }
 
 /* ---------------------- *
@@ -740,6 +963,7 @@ function setupZoomAndPan(svg, zoomLayer) {
 
   planVizZoom = d3.zoom()
     .scaleExtent([PlanVizConstants.zoomMin, PlanVizConstants.zoomMax])
+    .clickDistance(4)
     .filter(function (event) {
       // Suppress pan/zoom when the user interacts with HTML labels
       // (foreignObject) so text inside metrics tables remains selectable.
@@ -859,10 +1083,11 @@ function setupPlanVizSearch() {
     collapsePlanVizSearch();
   });
 
-  var debounceTimer = null;
   input.addEventListener("input", function () {
-    if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(function () {
+    planVizSearchState.query = (input.value || "").trim();
+    if (planVizSearchDebounceTimer) clearTimeout(planVizSearchDebounceTimer);
+    planVizSearchDebounceTimer = setTimeout(function () {
+      planVizSearchDebounceTimer = null;
       runPlanVizSearch(input.value, true);
     }, 80);
   });
@@ -882,7 +1107,7 @@ function setupPlanVizSearch() {
 
   document.addEventListener("keydown", function (event) {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
-    if (event.key !== "/") return;
+    if (event.key !== "/" || renderedPlanVizMode === "classic") return;
     var tag = event.target && event.target.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || event.target.isContentEditable) {
       return;
@@ -907,6 +1132,10 @@ function expandPlanVizSearch() {
 }
 
 function collapsePlanVizSearch() {
+  if (planVizSearchDebounceTimer) {
+    clearTimeout(planVizSearchDebounceTimer);
+    planVizSearchDebounceTimer = null;
+  }
   var collapsed = document.getElementById("plan-viz-search-collapsed");
   var expanded = document.getElementById("plan-viz-search-expanded");
   var input = document.getElementById("plan-viz-search-input");
@@ -926,6 +1155,7 @@ function collapsePlanVizSearch() {
  * detailed-mode rerender), the viewport is left untouched.
  */
 function runPlanVizSearch(rawQuery, zoomToFirst) {
+  if (renderedPlanVizMode === "classic") return;
   var query = (rawQuery || "").trim();
   planVizSearchState.query = query;
   planVizSearchState.matches = [];
@@ -1077,17 +1307,17 @@ function zoomToNode(domId) {
 }
 
 /*
- * After a render or detailed-mode toggle, reapply the active query against the
- * fresh DOM so highlights survive re-layout. No-ops when no search is active.
+ * After a render or mode switch, reapply the active query against the fresh DOM so highlights
+ * survive re-layout, or clear stale highlights/counts when the query was cleared before switching.
  */
 function reapplyPlanVizSearch() {
-  if (!planVizSearchState.query) return;
   runPlanVizSearch(planVizSearchState.query, false);
 }
 
 document.addEventListener("DOMContentLoaded", function () {
   if (shouldRenderPlanViz()) {
-    renderPlanViz();
+    initPlanVizControls();
+    renderPlanViz(currentPlanVizMode);
   }
 
   var zoomInBtn = document.getElementById("plan-viz-zoom-in");
@@ -1111,7 +1341,9 @@ document.addEventListener("DOMContentLoaded", function () {
 
   // Keyboard shortcuts when the SVG is focused or the user hovers over it.
   document.addEventListener("keydown", function (event) {
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || renderedPlanVizMode === "classic") {
+      return;
+    }
     var tag = event.target && event.target.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || event.target.isContentEditable) return;
     var graphEl = document.getElementById("plan-viz-graph");
@@ -1158,10 +1390,19 @@ document.addEventListener("DOMContentLoaded", function () {
 // Panel show/hide
 $(function() {
   $("#plan-viz-panel-close").on("click", function() {
-    $("#plan-viz-details-col").addClass("d-none");
-    $("#plan-viz-graph-col").removeClass("col-8").addClass("col-12");
+    hideDetailsPanel();
   });
 });
+
+function hideDetailsPanel() {
+  var col = document.getElementById("plan-viz-details-col");
+  var graphCol = document.getElementById("plan-viz-graph-col");
+  if (col && graphCol) {
+    col.classList.add("d-none");
+    graphCol.classList.remove("col-8");
+    graphCol.classList.add("col-12");
+  }
+}
 
 function showDetailsPanel() {
   var col = document.getElementById("plan-viz-details-col");

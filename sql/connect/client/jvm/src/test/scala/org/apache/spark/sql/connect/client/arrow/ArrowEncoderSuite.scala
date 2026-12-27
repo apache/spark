@@ -51,8 +51,8 @@ import org.apache.spark.sql.connect.client.arrow.FooEnum.FooEnum
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
 import org.apache.spark.sql.connect.test.ConnectFunSuite
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, FileRef, FileRefInternals, FileType, FileTypeMode, Geography, Geometry, IntegerType, MapType, Metadata, SQLUserDefinedType, StringType, StructType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
-import org.apache.spark.sql.util.CloseableIterator
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, FileRef, FileRefInternals, FileType, FileTypeMode, Geography, Geometry, IntegerType, MapType, Metadata, SqlObjectType, SQLUserDefinedType, StringType, StructField, StructType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
+import org.apache.spark.sql.util.{ArrowUtils, CloseableIterator}
 import org.apache.spark.unsafe.types.VariantVal
 import org.apache.spark.util.{MaybeNull, SparkStringUtils}
 
@@ -1441,6 +1441,32 @@ class ArrowEncoderSuite extends ConnectFunSuite {
     // UDT
     val udtEncoder = UDTEncoder(new UDTNotSupported, classOf[UDTNotSupported])
     intercept[SparkUnsupportedOperationException](ArrowSerializer.serializerFor(udtEncoder, data))
+  }
+
+  test("SPARK-63310: OBJECT is not supported") {
+    val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
+    val objectEncoder = toRowEncoder(new StructType().add("o", objectType))
+    val structSchema = new StructType().add("o", new StructType().add("a", IntegerType))
+    def check(f: => Any): Unit = {
+      val e = intercept[SparkUnsupportedOperationException](f)
+      assert(e.getCondition == "UNSUPPORTED_DATATYPE")
+      assert(e.getMessageParameters.get("typeName") == "\"OBJECT<a: INT>\"")
+    }
+
+    withAllocator { allocator =>
+      check(ArrowSerializer.serialize(Iterator.empty, objectEncoder, allocator, "UTC", false))
+
+      // The vectors of a STRUCT column with the same name and fields.
+      val root = VectorSchemaRoot.create(
+        ArrowUtils.toArrowSchema(structSchema, "UTC", true, false),
+        allocator)
+      try {
+        check(ArrowSerializer.serializerFor(objectEncoder, root))
+        check(ArrowDeserializers.deserializerFor(objectEncoder, root, "UTC"))
+      } finally {
+        root.close()
+      }
+    }
   }
 
   test("unsupported encoder/vector combinations") {

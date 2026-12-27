@@ -1876,6 +1876,37 @@ case class DropFunction(
 }
 
 /**
+ * The logical plan of CREATE PROCEDURE. Parameter metadata contains mode, default, and comment;
+ * codeLiteral retains the original validated SQL body. Only invoker rights are supported.
+ */
+case class CreateProcedure(
+    child: LogicalPlan,
+    paramText: Option[String],
+    paramSchema: Option[StructType],
+    codeLiteral: Option[String],
+    comment: Option[String],
+    collation: Option[String],
+    isDeterministic: Option[Boolean],
+    language: RoutineLanguage,
+    ignoreIfExists: Boolean,
+    replace: Boolean) extends UnaryCommand {
+  override protected def withNewChildInternal(newChild: LogicalPlan): CreateProcedure =
+    copy(child = newChild)
+}
+
+/**
+ * The logical plan of the DROP PROCEDURE command.
+ *
+ * Note: analysis and execution of stored procedures are not implemented yet.
+ */
+case class DropProcedure(
+    child: LogicalPlan,
+    ifExists: Boolean) extends UnaryCommand {
+  override protected def withNewChildInternal(newChild: LogicalPlan): DropProcedure =
+    copy(child = newChild)
+}
+
+/**
  * The logical plan of the SHOW FUNCTIONS command.
  */
 case class ShowFunctions(

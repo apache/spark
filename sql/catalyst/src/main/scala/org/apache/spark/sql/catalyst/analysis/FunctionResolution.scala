@@ -56,7 +56,7 @@ object FunctionType {
 }
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
-import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
+import org.apache.spark.sql.errors.{DataTypeErrors, DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.V1Function
 import org.apache.spark.sql.types._
@@ -245,10 +245,22 @@ class FunctionResolution(
           case None =>
         }
       }
+      checkObjectConstructorEnabled(unresolvedFunc.nameParts)
       throw QueryCompilationErrors.unresolvedRoutineError(
         unresolvedFunc.nameParts,
         sqlResolutionPathEntriesForAnalysis.map(toSQLId),
         unresolvedFunc.origin)
+    }
+  }
+
+  /**
+   * Reports the disabled OBJECT type for a call that found no function, if it would reach the
+   * constructor with the type enabled: lookups treat that builtin as absent while it is disabled.
+   */
+  private[analysis] def checkObjectConstructorEnabled(nameParts: Seq[String]): Unit = {
+    if (v1SessionCatalog.disabledObjectBuiltin(nameParts.last) &&
+        resolutionCandidates(nameParts).exists(isSystemBuiltinCandidate)) {
+      throw DataTypeErrors.objectTypeNotEnabledError()
     }
   }
 
@@ -534,15 +546,17 @@ class FunctionResolution(
 
   // All routed SQL/JSON functions forbid a direct star argument (a bare `*` or a qualified
   // `t.*`). Derived from the single registry list so a newly routed function is covered without
-  // editing this file too.
-  private val starDisallowedSqlJsonFunctions = FunctionRegistry.routedSqlJsonFunctionNames
+  // editing this file too. The OBJECT constructor forbids it as well.
+  private val starDisallowedBuiltinFunctions =
+    FunctionRegistry.routedSqlJsonFunctionNames + "object"
 
   /**
-   * Resolves, once, who owns a routed SQL/JSON call (e.g. `json_array(*)`) that carries a direct
-   * star, so direct-star preprocessing and the later [[resolveFunction]] consume a single SQL PATH
-   * decision. Otherwise each phase probes ownership independently, and a temp/persistent shadow
-   * dropped between them lets preprocessing expand the star for the shadow while resolution falls
-   * through to the stock built-in, which no longer sees a [[Star]] and skips
+   * Resolves, once, who owns a routed SQL/JSON call (e.g. `json_array(*)`) or a call of the OBJECT
+   * constructor (`object(*)`) that carries a direct star, so direct-star preprocessing and the
+   * later [[resolveFunction]] consume a single SQL PATH decision. Otherwise each phase probes
+   * ownership independently, and a temp/persistent shadow dropped between them lets preprocessing
+   * expand the star for the shadow while resolution falls through to the stock built-in, which no
+   * longer sees a [[Star]] and skips
    * `INVALID_USAGE_OF_STAR_OR_REGEX`. See [[RoutedSqlJsonStarOwner]] for outcomes.
    */
   def selectRoutedSqlJsonDirectStarOwner(nameParts: Seq[String]): RoutedSqlJsonStarOwner = {
@@ -576,11 +590,16 @@ class FunctionResolution(
     RoutedSqlJsonStarOwner.NoBinding
   }
 
-  /** The routed SQL/JSON built-in name this unqualified/`builtin`-qualified call could refer to. */
+  /**
+   * The name of the routed SQL/JSON built-in or the OBJECT constructor that this unqualified or
+   * `builtin`-qualified call could refer to. `object` is left out only while
+   * `spark.sql.objectType.enabled` is off and the stock constructor holds its built-in slot, see
+   * `SessionCatalog.disabledObjectBuiltin`.
+   */
   private def routedSqlJsonBuiltinName(nameParts: Seq[String]): Option[String] =
-    starDisallowedSqlJsonFunctions.find { name =>
+    starDisallowedBuiltinFunctions.find { name =>
       FunctionResolution.isUnqualifiedOrBuiltinFunctionName(nameParts, name)
-    }
+    }.filterNot(v1SessionCatalog.disabledObjectBuiltin(_))
 
   /** Whether `candidate` is the stock `system.builtin.<name>` terminus of the PATH walk. */
   private def isSystemBuiltinCandidate(candidate: Seq[String]): Boolean =
@@ -1089,12 +1108,16 @@ object FunctionResolution {
 }
 
 /**
- * Who owns a routed SQL/JSON call carrying a direct star, resolved once during star preprocessing
- * (see [[FunctionResolution.selectRoutedSqlJsonDirectStarOwner]]) so later resolution reuses it.
+ * Who owns a call of a routed SQL/JSON function or the OBJECT constructor carrying a direct star,
+ * resolved once during star preprocessing (see
+ * [[FunctionResolution.selectRoutedSqlJsonDirectStarOwner]]) so later resolution reuses it.
  */
 sealed trait RoutedSqlJsonStarOwner
 object RoutedSqlJsonStarOwner {
-  /** Spark's stock routed SQL/JSON builder owns the call; reject the direct star. */
+  /**
+   * Spark's stock builder of the routed SQL/JSON function or the OBJECT constructor owns the call;
+   * reject the direct star.
+   */
   case object RejectStockBuiltin extends RoutedSqlJsonStarOwner
 
   /**
@@ -1104,6 +1127,11 @@ object RoutedSqlJsonStarOwner {
    */
   case class BindShadowOwner(candidate: Seq[String]) extends RoutedSqlJsonStarOwner
 
-  /** Not a routed built-in, or an injectFunction replacement owns the slot: expand the star. */
+  /**
+   * Expand the star without binding an owner. Either the call cannot refer to a routed SQL/JSON
+   * built-in or the enabled OBJECT constructor (`routedSqlJsonBuiltinName` returns None), or an
+   * `injectFunction` replacement holds the `system.builtin` slot, or no SQL PATH candidate owns the
+   * call.
+   */
   case object NoBinding extends RoutedSqlJsonStarOwner
 }

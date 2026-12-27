@@ -20,7 +20,7 @@ package org.apache.spark.sql.hive
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row, SaveMode}
 import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
-import org.apache.spark.sql.catalyst.catalog.CatalogTableType
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.SubqueryAlias
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelationWithTable}
@@ -28,6 +28,7 @@ import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.hive.orc.{OrcFileFormat => HiveOrcFileFormat}
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.{HiveSerDe, SQLConf}
+import org.apache.spark.sql.sources.SimpleInsertSource
 import org.apache.spark.sql.test.ExamplePointUDT
 import org.apache.spark.sql.types._
 
@@ -69,6 +70,71 @@ class HiveMetastoreCatalogSuite extends TestHiveSingleton with QueryTest {
         case x @ SubqueryAlias(AliasIdentifier("vw1", Seq("spark_catalog", "default")), _) => x
       }
       assert(aliases.size == 1)
+    }
+  }
+
+  test("SPARK-62978: restore VECTOR and ARRAY columns from Hive table and view properties") {
+    def checkStoredSchema(name: String, expected: StructType): Unit = {
+      withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+        val restored = spark.sharedState.externalCatalog.getTable("default", name).schema
+        assert(restored == expected)
+      }
+      val raw = hiveClient.getTable("default", name)
+      assert(raw.schema == HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+      val json = CatalogTable.readLargeTableProp(
+        raw.properties, HiveExternalCatalog.DATASOURCE_SCHEMA)
+      assert(json.map(DataType.fromJson) == Some(expected))
+      assert(spark.sessionState.catalog.getTableMetadata(TableIdentifier(name)).schema == expected)
+      assert(spark.table(name).schema == expected)
+    }
+
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      withTable("points") {
+        sql(
+          s"""CREATE TABLE points (
+             |  embedding VECTOR(3, FLOAT) NOT NULL,
+             |  samples ARRAY<FLOAT>,
+             |  payload STRUCT<point: VECTOR(7, DOUBLE)>,
+             |  history ARRAY<VECTOR(5, FLOAT)>,
+             |  lookup MAP<STRING, VECTOR(2, DOUBLE)>
+             |) USING ${classOf[SimpleInsertSource].getName}""".stripMargin)
+        val nested = new StructType()
+          .add("payload", new StructType().add("point", VectorDataType(DoubleType, 7)))
+          .add("history", ArrayType(VectorDataType(FloatType, 5)))
+          .add("lookup", MapType(StringType, VectorDataType(DoubleType, 2)))
+        val columns = new StructType()
+          .add("embedding", VectorDataType(FloatType, 3), nullable = false)
+          .add("samples", ArrayType(FloatType))
+        checkStoredSchema("points", StructType(columns ++ nested))
+        val nestedDescription = Seq(
+          Row("payload", "struct<point:vector(7,double)>", null),
+          Row("history", "array<vector(5,float)>", null),
+          Row("lookup", "map<string,vector(2,double)>", null))
+        val columnsDescription = Seq(
+          Row("embedding", "vector(3,float)", null),
+          Row("samples", "array<float>", null))
+        checkAnswer(sql("DESCRIBE TABLE points"), columnsDescription ++ nestedDescription)
+
+        withView("projected") {
+          sql(
+            """CREATE VIEW projected AS
+              |SELECT embedding, samples, reverse(samples) AS reversed FROM points""".stripMargin)
+          checkStoredSchema("projected", columns.add("reversed", ArrayType(FloatType)))
+          withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+            checkAnswer(sql("DESCRIBE TABLE projected"),
+              columnsDescription :+ Row("reversed", "array<float>", null))
+          }
+
+          sql("ALTER VIEW projected AS SELECT payload, history, lookup FROM points")
+          checkStoredSchema("projected", nested)
+          withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+            checkAnswer(sql("DESCRIBE TABLE projected"), nestedDescription)
+          }
+          val restored = spark.sharedState.externalCatalog.getTable("default", "projected")
+          assert(restored.schema.toDDL == "payload STRUCT<point: VECTOR(7, DOUBLE)>," +
+            "history ARRAY<VECTOR(5, FLOAT)>,lookup MAP<STRING, VECTOR(2, DOUBLE)>")
+        }
+      }
     }
   }
 
