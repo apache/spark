@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Expand, Generate, Join, Scri
 import org.apache.spark.sql.classic.{Dataset => DatasetImpl}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, count, explode, sum, year}
+import org.apache.spark.sql.functions.{col, count, explode, size, sum, year}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.test.SQLTestData.TestData
@@ -581,10 +581,35 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
         // `u` and `l` have different Dataset ids, so this is not a direct self join.
         assertAmbiguousSelfJoin(u.join(l, u("k") === 1))
       }
-      // `y.union(...)` flattens the Union below the `Deduplicate` of `y`, which removes `x`.
-      val x = u.distinct()
-      val y = x.union(three).distinct()
-      assertAmbiguousSelfJoin(x.join(y.union(Seq(4).toDF("k")), x("k") > 1))
+      // `y.union(...)` flattens the Union below the `Deduplicate` of `y`, which removes `x`. The
+      // root of `x` is a `Deduplicate` for `Dataset.distinct` and a `Distinct` for SQL `UNION`.
+      Seq(u.distinct(), sql("SELECT 1 AS k UNION SELECT 2 AS k")).foreach { x =>
+        val y = x.union(three).distinct()
+        assertAmbiguousSelfJoin(x.join(y.union(Seq(4).toDF("k")), x("k") > 1))
+      }
+    }
+  }
+
+  test("SPARK-63222: fail ambiguous self join - missing attributes added to the Dataset's plan") {
+    withSQLConf(
+      SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true",
+      SQLConf.CROSS_JOINS_ENABLED.key -> "true") {
+      // Each join condition has one Dataset column, so the join is ambiguous only if the rebuilt
+      // node on the other side keeps the Dataset id.
+      // The root of `g` is a Generate that doesn't output `list`.
+      val g = Seq((1, Seq(1, 2, 3))).toDF("a", "list").select($"a", explode($"list"))
+        .queryExecution.optimizedPlan.find(_.isInstanceOf[Generate]).get.toDF()
+      assert(g.columns === Array("a", "col"))
+      val filteredGenerate = g.filter(size($"list") > 0)
+      assertAmbiguousSelfJoin(g.join(filteredGenerate, g("a") > 0))
+      assertAmbiguousSelfJoin(g.join(filteredGenerate, g("col") > 1))
+
+      // The root of `agg` is an Aggregate that doesn't output the grouping column `k`.
+      withTempView("t") {
+        Seq((1, 2), (1, 3)).toDF("k", "v").createOrReplaceTempView("t")
+        val agg = sql("SELECT sum(v) AS s FROM t GROUP BY k")
+        assertAmbiguousSelfJoin(agg.join(agg.select($"s").filter($"k" > 0), agg("s") > 1))
+      }
     }
   }
 
