@@ -61,7 +61,11 @@ object DetectAmbiguousSelfJoin extends Rule[LogicalPlan] {
 
   object LogicalPlanWithDatasetId {
     def unapply(p: LogicalPlan): Option[(LogicalPlan, mutable.HashSet[Long])] = {
-      p.getTagValue(Dataset.DATASET_ID_TAG).map(ids => p -> ids)
+      val ids = p.getTagValue(Dataset.DATASET_ID_TAG)
+      p.getTagValue(Dataset.FLATTENED_DATASET_IDS_TAG) match {
+        case Some(flattenedIds) => Some(p -> mutable.HashSet.from((ids ++ flattenedIds).flatten))
+        case None => ids.map(p -> _)
+      }
     }
   }
 

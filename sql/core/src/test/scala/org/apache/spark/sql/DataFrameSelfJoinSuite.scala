@@ -21,9 +21,10 @@ import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, EqualTo, NamedExpression, PythonUDF, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{Expand, Generate, Join, ScriptInputOutputSchema, ScriptTransformation, Union, Window => WindowPlan}
 import org.apache.spark.sql.classic.{Dataset => DatasetImpl}
+import org.apache.spark.sql.execution.analysis.DetectAmbiguousSelfJoin.LogicalPlanWithDatasetId
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, count, explode, size, sum, year}
+import org.apache.spark.sql.functions.{array, col, count, explode, size, sum, year}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.test.SQLTestData.TestData
@@ -580,6 +581,7 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
         assertAmbiguousSelfJoin(u.join(l, u("k") > 1))
         // `u` and `l` have different Dataset ids, so this is not a direct self join.
         assertAmbiguousSelfJoin(u.join(l, u("k") === 1))
+        assertAmbiguousSelfJoin(u.join(l, u("k") === l("k")).select(u("k")))
       }
       // `y.union(...)` flattens the Union below the `Deduplicate` of `y`, which removes `x`. The
       // root of `x` is a `Deduplicate` for `Dataset.distinct` and a `Distinct` for SQL `UNION`.
@@ -587,6 +589,13 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
         val y = x.union(three).distinct()
         assertAmbiguousSelfJoin(x.join(y.union(Seq(4).toDF("k")), x("k") > 1))
       }
+      // This also removes the Union of `u` below the `Deduplicate`.
+      assertAmbiguousSelfJoin(u.join(u.distinct().union(three).distinct(), u("k") > 1))
+
+      // `v.union(...)` moves the Dataset id of `v` to the `Deduplicate` of `u.distinct()`, and the
+      // second `distinct()` removes that node too.
+      val v = u.distinct().union(three)
+      assertAmbiguousSelfJoin(v.join(v.union(Seq(4).toDF("k")).distinct(), v("k") > 1))
     }
   }
 
@@ -610,6 +619,19 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
         val agg = sql("SELECT sum(v) AS s FROM t GROUP BY k")
         assertAmbiguousSelfJoin(agg.join(agg.select($"s").filter($"k" > 0), agg("s") > 1))
       }
+    }
+  }
+
+  test("SPARK-63222: a rebuilt Generate keeps its column positions when a hidden key is added") {
+    withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true") {
+      val left = Seq((1, 10)).toDF("k", "a").as("l")
+      val right = Seq(1).toDF("k").as("r")
+      val generate = left.join(right, "k").select($"k", $"a", explode(array($"a")).as("v"))
+        .queryExecution.analyzed.find(_.isInstanceOf[Generate]).get.toDF()
+      assert(generate.columns === Array("k", "a", "v"))
+      // The filter adds `a` to the Project and rebuilds the Generate, then `r.k` is added below it.
+      val df = generate.select("v").filter($"a" > 0)
+      checkAnswer(df.select(generate("v"), $"r.k"), Row(10, 1))
     }
   }
 
@@ -658,7 +680,12 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
       val lazyDf = spark.range(1).select(($"id".outer() + 1).as("x"))
       val five = Seq(5L).toDF("x")
       val six = Seq(6L).toDF("x")
-      checkAnswer(lazyDf.union(five).union(six), Seq(Row(1L), Row(5L), Row(6L)))
+      val lazyFirst = lazyDf.union(five).union(six)
+      checkAnswer(lazyFirst, Seq(Row(1L), Row(5L), Row(6L)))
+      assert(!lazyFirst.queryExecution.analyzed.exists {
+        case LogicalPlanWithDatasetId(_, ids) => ids.isEmpty
+        case _ => false
+      })
       checkAnswer(five.union(lazyDf).union(six), Seq(Row(1L), Row(5L), Row(6L)))
 
       // A lazy plan has no Dataset id, so the unions above have no id to keep. `u` has one.
@@ -666,7 +693,7 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
       Seq(u.union(lazyDf), u.unionByName(lazyDf)).foreach { flattened =>
         val unions = flattened.queryExecution.analyzed.collect { case union: Union => union }
         assert(unions.map(_.children.length) == Seq(3))
-        val ids = unions.head.children.head.getTagValue(DatasetImpl.DATASET_ID_TAG)
+        val ids = LogicalPlanWithDatasetId.unapply(unions.head.children.head).map(_._2)
         assert(ids.exists(_.contains(u.asInstanceOf[DatasetImpl[_]].id)))
         checkAnswer(flattened, Seq(Row(1L), Row(5L), Row(6L)))
       }
@@ -681,6 +708,21 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
       val u = a.union(Seq(2).toDF("k"))
       val l = a.union(u)
       checkAnswer(u.join(l, u("k") > 1), Seq(Row(2, 1), Row(2, 1), Row(2, 2)))
+    }
+  }
+
+  test("SPARK-63222: fail ambiguous self join - Dataset converted after a union is flattened") {
+    withSQLConf(
+      SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "true",
+      SQLConf.CROSS_JOINS_ENABLED.key -> "true") {
+      val a = spark.range(3)
+      val u = a.union(spark.range(3, 4))
+      val flattened = u.union(spark.range(4, 5))
+      // These Datasets share the analyzed plan of `a` or `u`, so they add their IDs to its tag.
+      Seq[Dataset[_]](a.toDF(), a.as[Long], u.toDF(), u.as[Long]).foreach { df =>
+        assertAmbiguousSelfJoin(df.join(flattened, df("id") > 1))
+        assertAmbiguousSelfJoin(flattened.join(df, df("id") > 1))
+      }
     }
   }
 

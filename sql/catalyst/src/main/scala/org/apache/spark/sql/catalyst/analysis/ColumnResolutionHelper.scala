@@ -86,15 +86,14 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
 
             case g: Generate =>
               // The new Generate outputs every child column before the generator output, so a
-              // column of `g` can move. If it does and `g` has tags, keep the output of `g` first
-              // with a Project, so that the tags of `g` (for example the Dataset id, used with
-              // column positions) still match.
+              // column of `g` can move, here or when a metadata column is added to the child later.
+              // If `g` has tags, keep the output of `g` first with a Project, so that the tags (for
+              // example the Dataset id, used with column positions) still match.
               val newGenerate = g.copy(unrequiredChildIndex = Nil, child = newChild)
-              val newOutput = g.output ++ missingAttrs
-              val newPlan = if (g.isTagsEmpty || newGenerate.output == newOutput) {
+              val newPlan = if (g.isTagsEmpty) {
                 newGenerate
               } else {
-                Project(newOutput, newGenerate)
+                Project(g.output ++ missingAttrs, newGenerate)
               }
               newPlan.copyTagsFrom(g)
               (newExprs, newPlan)
