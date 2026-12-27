@@ -186,6 +186,20 @@ private[spark] trait BasicTestsSuite { k8sSuite: KubernetesSuite =>
       })
   }
 
+  test("Executor pods get SPARK_EXECUTOR_NODE_NAME from spec.nodeName", k8sTestTag) {
+    runSparkPiAndVerifyCompletion(
+      executorPodChecker = (executorPod: Pod) => {
+        doBasicExecutorPodCheck(executorPod)
+        val nodeVars = executorPod.getSpec.getContainers.get(0).getEnv.asScala
+          .filter(_.getName == "SPARK_EXECUTOR_NODE_NAME")
+        assert(nodeVars.size === 1)
+        val fieldPath = Option(nodeVars.head.getValueFrom)
+          .flatMap(source => Option(source.getFieldRef))
+          .map(_.getFieldPath)
+        assert(fieldPath === Some("spec.nodeName"))
+      })
+  }
+
   test("SPARK-59798: Support spark.executor.extraLibraryPath", k8sTestTag) {
     sparkAppConf
       .set("spark.executor.extraLibraryPath", "/opt/lib1:/opt/lib2")
