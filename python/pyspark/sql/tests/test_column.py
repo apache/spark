@@ -175,6 +175,27 @@ class ColumnTestsMixin:
                 result = [row[0] for row in df.select(col).collect()]
                 self.assertEqual(result, expected)
 
+    def test_binary_and_interval_operands(self):
+        # SPARK-61562: bytes, bytearray and timedelta are literals in Column operators,
+        # also in Spark Connect
+        df = self.spark.sql("SELECT X'61' AS b, INTERVAL '1' DAY AS d")
+        b, d = sf.col("b"), sf.col("d")
+        day = datetime.timedelta(days=1)
+        cases = [
+            ("b == b'a'", b == b"a", True),
+            ("b'a' == b", b"a" == b, True),
+            ("b != b'a'", b != b"a", False),
+            ("b < b'b'", b < b"b", True),
+            ("b == bytearray(b'a')", b == bytearray(b"a"), True),
+            ("b.eqNullSafe(b'a')", b.eqNullSafe(b"a"), True),
+            ("d == timedelta(days=1)", d == day, True),
+            ("d != timedelta(days=1)", d != day, False),
+            ("d > timedelta(hours=1)", d > datetime.timedelta(hours=1), True),
+        ]
+        for name, col, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(df.select(col).first()[0], expected)
+
     def test_column_date_time_op(self):
         query = """
             SELECT * FROM VALUES

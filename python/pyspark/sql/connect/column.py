@@ -62,6 +62,23 @@ if TYPE_CHECKING:
     from pyspark.sql.connect.window import WindowSpec
 
 
+# Python values that Column operators turn into literals, like classic PySpark does.
+_LITERAL_TYPES = (
+    bool,
+    float,
+    int,
+    str,
+    bytes,
+    bytearray,
+    datetime.date,
+    datetime.time,
+    datetime.datetime,
+    datetime.timedelta,
+    decimal.Decimal,
+    np.generic,
+)
+
+
 def _func_op(name: str, self: ParentColumn) -> ParentColumn:
     return Column(UnresolvedFunction(name, [self._expr]))  # type: ignore[list-item]
 
@@ -73,21 +90,7 @@ def _bin_op(
     reverse: bool = False,
 ) -> ParentColumn:
     other = enum_to_value(other)
-    if other is None or isinstance(
-        other,
-        (
-            bool,
-            float,
-            int,
-            str,
-            datetime.date,
-            datetime.time,
-            datetime.datetime,
-            datetime.timedelta,
-            decimal.Decimal,
-            np.generic,
-        ),
-    ):
+    if other is None or isinstance(other, _LITERAL_TYPES):
         other_expr = LiteralExpression._from_value(other)
     else:
         other_expr = other._expr  # type: ignore[assignment]
@@ -393,20 +396,7 @@ class Column(ParentColumn):
 
     def __eq__(self, other: Any) -> ParentColumn:  # type: ignore[override]
         other = enum_to_value(other)
-        if other is None or isinstance(
-            other,
-            (
-                bool,
-                float,
-                int,
-                str,
-                datetime.date,
-                datetime.time,
-                datetime.datetime,
-                decimal.Decimal,
-                np.generic,
-            ),
-        ):
+        if other is None or isinstance(other, _LITERAL_TYPES):
             other_expr = LiteralExpression._from_value(other)
         else:
             other_expr = other._expr
