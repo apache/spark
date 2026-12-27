@@ -1447,7 +1447,6 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       val appendFields = append.dataType.asInstanceOf[SqlObjectType].fields
 
       assert(appendFields.take(3).sameElements(objectType.fields))
-      assert(appendFields.indices.take(3).forall(i => appendFields(i) eq objectType.fields(i)))
       assert(appendFields.last == StructField("tail", LongType, nullable = false))
       assert(append.nullable)
       assert(GenerateUnsafeProjection.canSupport(append.dataType))
@@ -1460,9 +1459,9 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       val update = ObjectAppendExpressionBuilder.build(
         "object_append", Seq(input, Literal("A"), Literal(9L), Literal(true)))
       val updateFields = update.dataType.asInstanceOf[SqlObjectType].fields
-      assert(updateFields(0) eq objectType.fields(0))
-      assert(updateFields(1) eq objectType.fields(1))
-      assert(updateFields(2) eq objectType.fields(2))
+      assert(updateFields(0) == objectType.fields(0))
+      assert(updateFields(1) == objectType.fields(1))
+      assert(updateFields(2) == objectType.fields(2))
       assert(updateFields(0).metadata == metadata)
       checkEvaluation(
         update,
@@ -1476,8 +1475,8 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       val nullableFields = nullableUpdate.dataType.asInstanceOf[SqlObjectType].fields
       assert(nullableFields(0) == objectType.fields(0).copy(nullable = true))
       assert(nullableFields(0).metadata == metadata)
-      assert(nullableFields(1) eq objectType.fields(1))
-      assert(nullableFields(2) eq objectType.fields(2))
+      assert(nullableFields(1) == objectType.fields(1))
+      assert(nullableFields(2) == objectType.fields(2))
       checkEvaluation(
         nullableUpdate,
         create_row(null, null, create_row(3)),
@@ -1490,18 +1489,23 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  test("SPARK-62180: CreateObjectValue widens nested nullability and keeps declared types") {
-    val metadata = new MetadataBuilder().putString("source", "n").build()
-    val declared = SqlObjectType(Array(
-      StructField("n", ArrayType(LongType, containsNull = false), nullable = false, metadata)))
-    val child = CreateNamedStruct(Seq(
-      Literal("n"),
-      Literal.create(null, ArrayType(LongType, containsNull = true))))
-    val value = CreateObjectValue(child, declared)
-    val resultType = value.dataType.asInstanceOf[SqlObjectType]
-    assert(resultType == SqlObjectType(Array(
-      StructField("n", ArrayType(LongType, containsNull = true), nullable = true, metadata))))
-    assert(resultType.fields(0).metadata == metadata)
+  test("SPARK-62180: the type of StructToObject follows its child") {
+    val metadata = new MetadataBuilder().putString("source", "s").build()
+    val collated = StringType(CollationFactory.UTF8_LCASE_COLLATION_ID)
+    val s = AttributeReference("s", StringType, nullable = false)()
+    val n = AttributeReference("n", ArrayType(LongType, containsNull = false), nullable = false)()
+    def fields(string: DataType, containsNull: Boolean, nullable: Boolean): SqlObjectType =
+      SqlObjectType(Array(
+        StructField("a", string, nullable = false, metadata),
+        StructField("b", ArrayType(LongType, containsNull), nullable)))
+    val value = StructToObject(
+      CreateNamedStruct(Seq(Literal("a"), s, Literal("b"), n)), Seq(metadata, Metadata.empty))
+    assert(value.dataType == fields(StringType, containsNull = false, nullable = false))
+    val changed = value.transform {
+      case `s` => s.withDataType(collated)
+      case `n` => n.withDataType(ArrayType(LongType, containsNull = true)).withNullability(true)
+    }
+    assert(changed.dataType == fields(collated, containsNull = true, nullable = true))
   }
 
   test("SPARK-62180: OBJECT_APPEND reports ambiguous key when two attributes differ only in case") {
