@@ -21,6 +21,7 @@ import java.time.{LocalDate, LocalDateTime, LocalTime, ZoneId}
 
 import scala.collection.immutable.HashSet
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans.DslLogicalPlan
 import org.apache.spark.sql.catalyst.expressions._
@@ -30,8 +31,8 @@ import org.apache.spark.sql.catalyst.optimizer.UnwrapCastInBinaryComparison._
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.catalyst.util.{DateTimeTestUtils, SparkDateTimeUtils}
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
 
 class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelper {
@@ -444,6 +445,103 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     doTest(tsLit2, timePartsAllZero = false)
     val tsNTZLit2 = Literal.create(tsNTZ.withSecond(30), TimestampNTZType)
     doTest(tsNTZLit2, timePartsAllZero = false)
+  }
+
+  test("SPARK-62378: Support unwrap string type to date type") {
+    val maxDateLit = Literal.create(LocalDate.of(9999, 12, 31), DateType)
+    val dateToStrCast = Cast(f7, StringType)
+    val dateLit = Literal.create(LocalDate.of(2023, 1, 1), DateType)
+
+    assertEquivalent(dateToStrCast > "2023-01-01",
+      And(f7 > dateLit, LessThanOrEqual(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast >= "2023-01-01",
+      And(f7 >= dateLit, LessThanOrEqual(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast < "2023-01-01",
+      Or(f7 < dateLit, GreaterThan(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast <= "2023-01-01",
+      Or(f7 <= dateLit, GreaterThan(f7, maxDateLit)))
+    assertEquivalent("2023-01-01" >= dateToStrCast,
+      Or(f7 <= dateLit, GreaterThan(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast === "2023-01-01", f7 === dateLit)
+    assertEquivalent(dateToStrCast <=> "2023-01-01", f7 <=> dateLit)
+
+    // Non-canonical, unparseable, and null literals must stay untouched.
+    for (lit <- Seq(Literal("2023-1-1"), Literal("foobar"), Literal.create(null, StringType))) {
+      for (original <- Seq(dateToStrCast <= lit, dateToStrCast === lit)) {
+        assertEquivalent(original, original)
+      }
+    }
+
+    // Expensive or nondeterministic fromExp: decline range predicates, still rewrite `=`/`<=>`.
+    val nondeterministicDate = PythonUDF(
+      "udf", null, DateType, Seq(f7), PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = false)
+    for ((expr, evaluate) <- Seq((DateAdd(f7, Literal(1)), true), (nondeterministicDate, false))) {
+      val castExpr = Cast(expr, StringType)
+      assertEquivalent(castExpr > "2023-01-01", castExpr > "2023-01-01", evaluate = evaluate)
+      assertEquivalent(castExpr <= "2023-01-01", castExpr <= "2023-01-01", evaluate = evaluate)
+      assertEquivalent(castExpr === "2023-01-01", expr === dateLit, evaluate = evaluate)
+      assertEquivalent(castExpr <=> "2023-01-01", expr <=> dateLit, evaluate = evaluate)
+    }
+
+    // Runtime evaluation on out-of-range (> 9999 and < 0), in-range, and null column values.
+    val rows = Seq(
+      LocalDate.of(9999, 12, 31).plusDays(100).toEpochDay.toInt,
+      LocalDate.of(-10, 1, 1).toEpochDay.toInt,
+      LocalDate.of(2023, 1, 1).toEpochDay.toInt,
+      null
+    ).map(d => create_row(null, null, null, null, null, null, d, null))
+    for (original <- Seq(
+        dateToStrCast <= "2024-01-01",
+        dateToStrCast > "2024-01-01",
+        dateToStrCast === "2024-01-01",
+        dateToStrCast <=> "2024-01-01")) {
+      val optimized = Optimize.execute(testRelation.where(original).analyze)
+        .asInstanceOf[Filter].condition
+      rows.foreach(r => checkEvaluation(optimized, original.eval(r), r))
+    }
+  }
+
+  test("SPARK-62378: unwrap string to date fallback guards") {
+    val g = testRelation.output(6).asInstanceOf[AttributeReference]
+    val dateToStrCast = Cast(g, StringType)
+
+    def assertNotRewritten(lit: String): Unit = {
+      for (original <- Seq(
+          dateToStrCast < lit,
+          dateToStrCast <= lit,
+          dateToStrCast > lit,
+          dateToStrCast >= lit,
+          dateToStrCast === lit,
+          dateToStrCast <=> lit)) {
+        assertEquivalent(original, original, evaluate = false)
+      }
+    }
+
+    // Out-of-range literals (including Int.MinValue days, where toJavaDate overflows).
+    assert(Cast(Literal("-5877641-06-23"), DateType, ansiEnabled = false).eval() == Int.MinValue)
+    Seq("+10000-04-09", "0000-01-01", "-0005-01-01", "-5877641-06-23").foreach(assertNotRewritten)
+
+    // 1582-10-05..1582-10-14 Julian/Gregorian cutover gap (adjacent days still rewrite).
+    (5 to 14).map(d => f"1582-10-$d%02d").foreach(assertNotRewritten)
+    assertEquivalent(Cast(f7, StringType) === "1582-10-04",
+      f7 === Literal.create(LocalDate.of(1582, 10, 4), DateType))
+    assertEquivalent(Cast(f7, StringType) === "1582-10-15",
+      f7 === Literal.create(LocalDate.of(1582, 10, 15), DateType))
+
+    // Day skipped by the JVM default time zone (Pacific/Apia skipped 2011-12-30).
+    DateTimeTestUtils.withDefaultTimeZone(ZoneId.of("Pacific/Apia")) {
+      assertNotRewritten("2011-12-30")
+      assertEquivalent(Cast(f7, StringType) === "2011-12-29",
+        f7 === Literal.create(LocalDate.of(2011, 12, 29), DateType))
+      assertEquivalent(Cast(f7, StringType) === "2011-12-31",
+        f7 === Literal.create(LocalDate.of(2011, 12, 31), DateType))
+    }
+
+    // LEGACY timeParserPolicy breaks both ordering and injectivity, so skip every operator.
+    withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> LegacyBehaviorPolicy.LEGACY.toString) {
+      assertNotRewritten("2024-01-01")
+      assertNotRewritten("1582-10-15")
+    }
   }
 
   test("SPARK-46502: Support unwrap timestamp_ntz to timestamp type") {

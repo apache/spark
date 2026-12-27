@@ -163,12 +163,23 @@ object PerPartitionRuntimeFilterSubquery extends PredicateHelper {
 /**
  * The sizing of a per-partition runtime bloom filter, for its whole creation side:
  *  - `numItems`, the expected number of items;
- *  - `numBits`, the number of bits, when the creation side has no row count. With one, each bloom
- *    filter gets the number of bits its expected items need;
+ *  - `numBits`, the number of bits, when the creation side has no row count;
+ *  - `fpp`, the expected false positive probability of each bloom filter. Each then gets the
+ *    number of bits its expected items need for it, up to the max number of bits, in place of
+ *    `numBits`. Without `fpp` and `numBits`, each gets the number of bits its expected items need,
+ *    as a bloom filter of a whole creation side with a row count does;
  *  - `minPartitionKeys`, the number of partition keys it needs at least, so that an even share of
- *    it is within the size threshold of a bloom filter's input.
+ *    it is within the size threshold of a bloom filter's input;
+ *  - `folds`, whether each bloom filter with `fpp` folds to it once it holds all the items of its
+ *    partition key. Each then gets the bits that `numItems` need for it instead, up to the max
+ *    number of bits.
  */
-case class PerPartitionSizing(numItems: Long, numBits: Option[Long], minPartitionKeys: Long)
+case class PerPartitionSizing(
+    numItems: Long,
+    numBits: Option[Long],
+    fpp: Option[Double],
+    minPartitionKeys: Long,
+    folds: Boolean = false)
 
 /**
  * Keeps a [[PerPartitionRuntimeFilterSubquery]] only where predicate pushdown left it in a `Filter`

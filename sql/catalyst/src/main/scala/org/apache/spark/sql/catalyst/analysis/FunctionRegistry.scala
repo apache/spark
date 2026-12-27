@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.variant._
 import org.apache.spark.sql.catalyst.expressions.xml._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionBuilderBase, Generate, LogicalPlan, OneRowRelation, PythonWorkerLogs, Range}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -787,6 +788,8 @@ object FunctionRegistry {
   private def structExpressions: Seq[FunctionRegistryEntry] = Seq(
     // struct functions
     expression[CreateNamedStruct]("named_struct"),
+    expressionBuilder("object", CreateSqlObjectExpressionBuilder),
+    expressionBuilder("object_pick", ObjectPickExpressionBuilder),
     CreateStruct.registryEntry
   )
 
@@ -906,7 +909,10 @@ object FunctionRegistry {
     expression[Rank]("rank"),
     expression[DenseRank]("dense_rank"),
     expression[PercentRank]("percent_rank"),
-    expressionBuilder("counter_diff", CounterDiffExpressionBuilder)
+    expressionBuilder("counter_diff", CounterDiffExpressionBuilder),
+    expressionBuilder("interpolate_ffill", InterpolateFFillExpressionBuilder),
+    expressionBuilder("interpolate_bfill", InterpolateBFillExpressionBuilder),
+    expressionBuilder("interpolate_linear", InterpolateLinearExpressionBuilder)
   )
 
   private def generatorExpressions: Seq[FunctionRegistryEntry] = Seq(
@@ -974,9 +980,9 @@ object FunctionRegistry {
    * Names of the clause-free SQL/JSON functions that `AstBuilder` routes through
    * function resolution. This is the shared list backing the star owner check in
    * [[FunctionResolution.selectRoutedSqlJsonDirectStarOwner]], which derives its set from here
-   * so a newly routed function is covered automatically. It is NOT a single source of truth for
-   * the whole feature: two sibling lists still need a matching manual entry when a function is
-   * added or removed --
+   * so a newly routed function is covered automatically, and adds the OBJECT constructor.
+   * It is NOT a single source of truth for the whole feature: two sibling lists still need a
+   * matching manual entry when a function is added or removed --
    *   1. the routed grammar branches in `AstBuilder`, and
    *   2. the `ResolverGuard.isGenerallySupportedExpression` allowlist (keyed on the concrete
    *      expression classes), so the single-pass resolver accepts the routed expression.
@@ -1040,6 +1046,10 @@ object FunctionRegistry {
     expression[AssertTrue]("assert_true"),
     expressionBuilder("raise_error", RaiseErrorExpressionBuilder),
     expression[Uuid]("uuid"),
+    uuidExpression[UuidV4]("uuidv4"),
+    uuidExpression[UuidV7]("uuidv7"),
+    uuidExpression[UuidExtractVersion]("uuid_extract_version"),
+    uuidExpression[UuidExtractTimestamp]("uuid_extract_timestamp"),
     expression[AesEncrypt]("aes_encrypt"),
     expression[AesDecrypt]("aes_decrypt"),
     expression[Hmac]("hmac"),
@@ -1234,7 +1244,12 @@ object FunctionRegistry {
 
   private def registerInternalExpressions(): Unit = {
     registerInternalExpression[Product]("product")
-    registerInternalExpression[BloomFilterAggregate]("bloom_filter_agg")
+    // `DataFrameStatFunctions.bloomFilter` gets the bloom filter of the size it asks for. The max
+    // numbers of items and bits of runtime bloom filters do not cap it.
+    val (bloomFilterInfo, bloomFilterBuilder) =
+      FunctionRegistryBase.build[BloomFilterAggregate]("bloom_filter_agg", None)
+    internal.registerFunction(FunctionIdentifier("bloom_filter_agg"), bloomFilterInfo,
+      bloomFilterBuilder.andThen(_.copy(capped = false)))
     registerInternalExpression[CollectTopK]("collect_top_k")
     registerInternalExpression[TimestampAdd]("timestampadd")
     registerInternalExpression[TimestampDiff]("timestampdiff")
@@ -1262,6 +1277,46 @@ object FunctionRegistry {
     registerInternalExpression[VectorScaleShift]("ml_vector_scale_shift")
     registerInternalExpression[VectorDotProduct]("ml_vector_dot_product")
     registerInternalExpression[VectorPosExplode]("ml_vector_posexplode")
+    registerInternalExpression[VectorToArray]("vector_to_array")
+    registerRowValueComparisons()
+  }
+
+  /**
+   * The parser compares and null-tests row value constructors with these, e.g. `(a, b) < (x, y)`
+   * is `row_value_lt(a, b, x, y)`, `(a, b) = (x, y)` is `row_value_eq(a, b, x, y)`,
+   * `(a, b) IS NULL` is `row_value_fields_is_null(a, b)`, and `(t.*, c) = (x, y, z)` is
+   * `row_values_compare('=', (t.*, c), (x, y, z))` once the star is expanded.
+   */
+  private def registerRowValueComparisons(): Unit = {
+    def register(name: String, builder: Seq[Expression] => Expression): Unit = {
+      internal.registerFunction(
+        FunctionIdentifier(name),
+        new ExpressionInfo(classOf[RowValueComparison].getCanonicalName, name),
+        builder)
+    }
+    import RowValueComparison._
+    comparisonFunctionNames.foreach { case (symbol, name) =>
+      register(name, fields => fromFunctionArguments(symbol, fields))
+    }
+    Seq(fieldsIsNullFunctionName -> true, fieldsIsNotNullFunctionName -> false).foreach {
+      case (name, isNull) => register(name, fields => fromNullTestArguments(isNull, fields))
+    }
+    register(compareRowsFunctionName, {
+      case Seq(Literal(symbol, _: StringType), left, right)
+          if symbol != null && symbols.contains(symbol.toString) =>
+        compareRows(symbol.toString, left, right)
+      case arguments =>
+        throw QueryCompilationErrors.wrongNumArgsError(
+          compareRowsFunctionName, Seq(3), arguments.length)
+    })
+    Seq(isNullFunctionName -> true, isNotNullFunctionName -> false).foreach {
+      case (name, isNull) =>
+        register(name, {
+          case Seq(row) => nullTest(isNull, row)
+          case arguments => throw QueryCompilationErrors.wrongNumArgsError(
+            name, Seq(1), arguments.length)
+        })
+    }
   }
 
   registerInternalExpressions()
@@ -1293,6 +1348,17 @@ object FunctionRegistry {
     "||" -> makeExprInfoForVirtualOperator("||",
       "expr1 || expr2 - Returns the concatenation of `expr1` and `expr2`.")
   )
+
+  // Check at lookup, not when initializing the shared registry. The extractors do not
+  // return UUID, so checking just the result type would miss them.
+  private def uuidExpression[T <: Expression : ClassTag](name: String): FunctionRegistryEntry = {
+    val (_, (info, builder)) = expression[T](name)
+    val checked: FunctionBuilder = args => {
+      UuidTypeOps.checkEnabled()
+      builder(args)
+    }
+    (name, (info, checked))
+  }
 
   /**
    * Create a SQL function builder and corresponding `ExpressionInfo`.
@@ -1381,7 +1447,9 @@ object FunctionRegistry {
       if (argSize != 1) {
         throw QueryCompilationErrors.wrongNumArgsError(name, Seq(1), argSize)
       }
-      Cast(args.head, dataType)
+      val cast = Cast(args.head, dataType)
+      cast.setTagValue(Cast.FUNCTION_CAST, ())
+      cast
     }
     val clazz = scala.reflect.classTag[Cast].runtimeClass
     val usage = "_FUNC_(expr) - Casts the value `expr` to the target data type `_FUNC_`."

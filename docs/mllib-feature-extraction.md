@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Feature Extraction and Transformation - RDD-based API
-displayTitle: Feature Extraction and Transformation - RDD-based API
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

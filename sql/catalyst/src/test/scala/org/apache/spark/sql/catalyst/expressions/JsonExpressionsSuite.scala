@@ -1139,6 +1139,21 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62609: a JSON schema argument cannot bring in the UUID type when it is disabled") {
+    val schema = new StructType().add("ids", ArrayType(UuidType))
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException] {
+          new JsonToStructs(Literal("{}"), Literal(schema.json))
+        },
+        condition = "UNSUPPORTED_UUID_TYPE",
+        parameters = Map.empty)
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      assert(new JsonToStructs(Literal("{}"), Literal(schema.json)).schema === schema)
+    }
+  }
+
   test("SPARK-61552: get_json_object with a foldable path that fails to evaluate") {
     // `ConstantFolding` leaves such a path in a conditional branch. Only a row that evaluates
     // the path should fail, also in generated code.

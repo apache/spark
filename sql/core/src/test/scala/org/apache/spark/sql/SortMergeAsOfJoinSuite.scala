@@ -17,15 +17,14 @@
 
 package org.apache.spark.sql
 
-import java.lang.management.ManagementFactory
+import java.io.File
+import java.nio.file.Files
 import java.sql.Timestamp
 import java.time.{Duration, Instant, LocalDateTime}
 import java.util.concurrent.atomic.AtomicLong
 
 import scala.jdk.CollectionConverters._
-import scala.util.Random
-
-import com.sun.management.UnixOperatingSystemMXBean
+import scala.util.{Random, Try}
 
 import org.apache.spark.{SparkException, SparkThrowable, TaskContext}
 import org.apache.spark.sql.catalyst.expressions.{And, BinaryComparison, Expression, GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual}
@@ -40,7 +39,9 @@ import org.apache.spark.sql.execution.joins.SortMergeAsOfJoinExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.tags.SlowSQLTest
 
+@SlowSQLTest
 class SortMergeAsOfJoinSuite extends QueryTest
   with SharedSparkSession
   with AdaptiveSparkPlanHelper {
@@ -300,6 +301,34 @@ class SortMergeAsOfJoinSuite extends QueryTest
       val join = collectFirst(plan) { case j: SortMergeAsOfJoinExec => j }.get
       assert(!isGenerated(plan, join), plan)
       assert(memory.forall(_ == 0L), s"$memory, $plan")
+    }
+  }
+
+  test("SPARK-62160: OBJECT equality is a residual AS-OF predicate") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+        SQLConf.SORT_MERGE_AS_OF_JOIN_ENABLED.key -> "true",
+        SQLConf.SORT_MERGE_AS_OF_JOIN_CURSOR_SCAN_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      Seq("=", "<=>").foreach { op =>
+        withAsOfJoinCodegenOffAndOn { codegen =>
+          val df = sql(s"""
+            |SELECT l.ts, r.ts FROM
+            |  (SELECT id + 2 AS ts, object('f', -(id * 0D)) AS o FROM range(1)) l
+            |LEFT ASOF JOIN
+            |  (SELECT id + 1 AS ts, object('f', IF(id = 0, 0D, 1D)) AS o FROM range(2)) r
+            |MATCH_CONDITION (l.ts >= r.ts) ON l.o $op r.o
+            |""".stripMargin)
+          checkAnswer(df, Row(2L, 1L))
+          val join = assertAsOfJoinCodegen(df, codegen)
+          assert(join.leftKeys.isEmpty && join.rightKeys.isEmpty)
+          assert(join.condition.nonEmpty)
+          assert(join.metrics("numAsOfCursorTasks").value == 0)
+        }
+      }
     }
   }
 
@@ -3581,8 +3610,7 @@ class SortMergeAsOfJoinSuite extends QueryTest
 
   Seq("backward", "forward").foreach { direction =>
     test(s"generated $direction scan closes the spill readers of a group it leaves early") {
-      assume(ManagementFactory.getOperatingSystemMXBean.isInstanceOf[UnixOperatingSystemMXBean],
-        "needs a JVM that counts its open files")
+      assume(new File("/proc/self/fd").isDirectory, "needs /proc/self/fd to list the open files")
       withSQLConf(
           SQLConf.ENABLE_SORT_MERGE_AS_OF_JOIN_CODEGEN.key -> "true",
           SQLConf.SORT_MERGE_JOIN_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "1",
@@ -3599,11 +3627,15 @@ class SortMergeAsOfJoinSuite extends QueryTest
           allowExactMatches = true, direction = direction)
         // Counts inside the task, since the task closes every spill reader when it ends.
         val results = df.queryExecution.toRdd.mapPartitions { rows =>
-          val bean = ManagementFactory.getOperatingSystemMXBean
-            .asInstanceOf[UnixOperatingSystemMXBean]
-          val before = bean.getOpenFileDescriptorCount
+          // Counts only spill files (temp_local_ blocks), since other threads open files too.
+          def openSpillFiles(): Int = new File("/proc/self/fd").listFiles().count { fd =>
+            // A file closed after the listing has no link left to read.
+            Try(Files.readSymbolicLink(fd.toPath).toString).toOption
+              .exists(_.contains("temp_local_"))
+          }
+          val before = openSpillFiles()
           val matches = rows.map(row => (row.getInt(0), row.getInt(1))).toList
-          Iterator.single((matches, bean.getOpenFileDescriptorCount - before))
+          Iterator.single((matches, openSpillFiles() - before))
         }.collect()
         val plan = df.queryExecution.executedPlan
         val join = collectFirst(plan) { case j: SortMergeAsOfJoinExec => j }
@@ -3612,7 +3644,7 @@ class SortMergeAsOfJoinSuite extends QueryTest
         assert(results.length == 1, "Expected one task, since there is no ON key")
         val (matches, openedFiles) = results.head
         assert(matches == (1 to 16).map(k => (k, k)).toList)
-        assert(openedFiles < 8, s"the scan left $openedFiles more files open")
+        assert(openedFiles <= 0, s"the scan left $openedFiles more spill files open")
       }
     }
   }

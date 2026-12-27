@@ -17,30 +17,43 @@
 
 package org.apache.spark.sql.connect.planner
 
+import java.io.{ByteArrayInputStream, File}
+import java.net.URI
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.jdk.CollectionConverters._
 
 import com.google.protobuf.{Any, ByteString, StringValue}
+import org.apache.arrow.vector.ipc.ArrowStreamReader
+import org.apache.arrow.vector.types.pojo.ArrowType
 
-import org.apache.spark.{SparkException, SparkFunSuite}
+import org.apache.spark.{SparkException, SparkFunSuite, TestUtils}
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.Expression.{Alias, ExpressionString, UnresolvedStar}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{NamedStreamingRelation, NameStreamingSources, RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, UnsafeProjection}
+import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, ExpressionEncoder}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.logical
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
 import org.apache.spark.sql.catalyst.streaming.{Unassigned, UserProvided}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.common.LiteralValueProtoConverter.toLiteralProto
+import org.apache.spark.sql.connect.service.SessionHolder
 import org.apache.spark.sql.execution.arrow.ArrowConverters
+import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -775,6 +788,150 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     }
   }
 
+  private val fileRows = Seq(
+    new FileRef("s3://bucket/dir/doc.pdf", 10L, 2048L, "application/pdf", "MD5:abc"),
+    new FileRef("/data/b.txt", null, null, null, null),
+    null)
+
+  private def fileInternalRows(schema: StructType): Seq[InternalRow] = {
+    val toInternal = ExpressionEncoder(AgnosticEncoders.FileRefEncoder()).createSerializer()
+    fileRows.map(f => UnsafeProjection.create(schema)(toInternal(f)).copy())
+  }
+
+  test("transform LocalRelation with FILE values") {
+    Seq(FileType(), FileType.external).foreach { ft =>
+      val schema = StructType(Seq(StructField("f", ft)))
+      val localRelation = createLocalRelationProto(schema, fileInternalRows(schema))
+      val df = Dataset.ofRows(spark, transform(localRelation))
+      assert(df.schema === schema)
+      assert(df.collect().map(_.getFile(0)).toSeq === fileRows)
+
+      // The requested schema may carry the same mode.
+      val withSchema = createLocalRelationProto(
+        DataTypeUtils.toAttributes(schema),
+        fileInternalRows(schema),
+        schema = Some(schema))
+      val df2 = Dataset.ofRows(spark, transform(withSchema))
+      assert(df2.schema === schema)
+      assert(df2.collect().map(_.getFile(0)).toSeq === fileRows)
+    }
+  }
+
+  test("type-name functions read a FILE from a Connect expression") {
+    val bytes = "contents".getBytes(StandardCharsets.UTF_8)
+    val file = FileRefInternals.create(null, null, null, null, null, bytes)
+    val schema = StructType(Seq(StructField("f", FileType.external)))
+    val serialize = ExpressionEncoder(AgnosticEncoders.FileRefEncoder()).createSerializer()
+    val row = UnsafeProjection.create(schema)(serialize(file)).copy()
+    val input = createLocalRelationProto(schema, Seq(row))
+    val argument = proto.Expression
+      .newBuilder()
+      .setUnresolvedAttribute(
+        proto.Expression.UnresolvedAttribute.newBuilder().setUnparsedIdentifier("f"))
+      .build()
+    val project = proto.Project.newBuilder().setInput(input)
+    Seq("string", "binary").foreach { name =>
+      val function = proto.Expression.UnresolvedFunction
+        .newBuilder()
+        .setFunctionName(name)
+        .addArguments(argument)
+      project.addExpressions(proto.Expression.newBuilder().setUnresolvedFunction(function))
+    }
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true", SQLConf.ANSI_ENABLED.key -> "true") {
+      val df =
+        Dataset.ofRows(spark, transform(proto.Relation.newBuilder().setProject(project).build()))
+      assert(df.columns.toSeq === Seq("f", "f"))
+      val result = df.collect().head
+      assert(result.getString(0) === "contents")
+      assert(result.getAs[Array[Byte]](1) === bytes)
+    }
+  }
+
+  test("the FILE mode of a LocalRelation comes from the Arrow data") {
+    // The Arrow layout carries the mode, so the schema read from it matches the schema the
+    // client requests. Without the mode in the Arrow data, a FILE of unknown mode would have to be
+    // converted to a FILE EXTERNAL, which analysis rejects.
+    val unknown = StructType(Seq(StructField("f", FileType())))
+    val external = StructType(Seq(StructField("f", FileType.external)))
+    val relation = createLocalRelationProto(
+      DataTypeUtils.toAttributes(unknown),
+      fileInternalRows(unknown),
+      schema = Some(external))
+    val e = intercept[AnalysisException](Dataset.ofRows(spark, transform(relation)))
+    assert(e.getCondition === "INVALID_COLUMN_OR_FIELD_DATA_TYPE")
+  }
+
+  test("a LocalRelation with FILE values needs the FILE type flag") {
+    // A FILE at the top level and nested in a struct field, an array element and a map value.
+    val file = FileType.external
+    val schemas = Seq(
+      StructType(Seq(StructField("f", file))),
+      StructType(Seq(StructField("s", StructType(Seq(StructField("f", file)))))),
+      StructType(Seq(StructField("a", ArrayType(file)))),
+      StructType(Seq(StructField("m", MapType(StringType, file)))))
+    def nestedRows(schema: StructType): Seq[InternalRow] = {
+      val toInternal = ExpressionEncoder(AgnosticEncoders.FileRefEncoder()).createSerializer()
+      val f = toInternal(fileRows.head).copy().getStruct(0, FileType.FIELDS.length)
+      val value: scala.Any = schema.head.dataType match {
+        case _: FileType => f
+        case _: StructType => new GenericInternalRow(Array[scala.Any](f))
+        case _: ArrayType => new GenericArrayData(Array[scala.Any](f, null))
+        case _: MapType =>
+          new ArrayBasedMapData(
+            new GenericArrayData(Array[scala.Any](UTF8String.fromString("k"))),
+            new GenericArrayData(Array[scala.Any](f)))
+      }
+      Seq(UnsafeProjection.create(schema)(new GenericInternalRow(Array[scala.Any](value))).copy())
+    }
+    schemas.foreach { schema =>
+      val relations = Seq(
+        createLocalRelationProto(schema, nestedRows(schema)),
+        createLocalRelationProto(
+          DataTypeUtils.toAttributes(schema),
+          nestedRows(schema),
+          schema = Some(schema)),
+        proto.Relation
+          .newBuilder()
+          .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(schema.json))
+          .build())
+      relations.foreach { relation =>
+        withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+          checkError(
+            exception = intercept[AnalysisException](transform(relation)),
+            condition = "UNSUPPORTED_FILE_TYPE")
+        }
+        assert(Dataset.ofRows(spark, transform(relation)).schema === schema)
+      }
+    }
+  }
+
+  test("the Arrow batches of FILE values carry the FILE tags") {
+    val schema = StructType(Seq(StructField("f", FileType.external)))
+    val bytes = ArrowConverters
+      .toBatchWithSchemaIterator(
+        fileInternalRows(schema).iterator,
+        schema,
+        Long.MaxValue,
+        Long.MaxValue,
+        "UTC",
+        true,
+        false)
+      .next()
+    val reader = new ArrowStreamReader(new ByteArrayInputStream(bytes), ArrowUtils.rootAllocator)
+    try {
+      val field = reader.getVectorSchemaRoot.getSchema.findField("f")
+      assert(field.getType === ArrowType.Struct.INSTANCE)
+      assert(
+        field.getChildren.asScala.map(_.getName) ===
+          Seq("uri", "offset", "size", "content_type", "checksum", "inline"))
+      assert(
+        field.getChildren.get(0).getMetadata.asScala ===
+          Map("file" -> "true", "file_mode" -> "external"))
+    } finally {
+      reader.close()
+    }
+  }
+
   test("SPARK-59276: restore an ordinary requested UDT in a local relation") {
     val ordinaryUdt = new PythonUserDefinedType(
       ArrayType(DoubleType, containsNull = false),
@@ -1402,4 +1559,165 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
       intercepted.getMessage.contains("No handler found for extension type: " +
         "type.googleapis.com/google.protobuf.StringValue"))
   }
+
+  test("SPARK-62683: a Python data source keeps the lookup support that the client sends") {
+    def register(name: String, setFields: proto.PythonDataSource.Builder => Unit): Unit = {
+      val dataSource = proto.PythonDataSource
+        .newBuilder()
+        .setCommand(ByteString.EMPTY)
+        .setPythonVer("3")
+      setFields(dataSource)
+      transform(
+        proto.Command
+          .newBuilder()
+          .setRegisterDataSource(
+            proto.CommonInlineUserDefinedDataSource
+              .newBuilder()
+              .setName(name)
+              .setPythonDataSource(dataSource))
+          .build())
+    }
+    val manager = spark.sessionState.dataSourceManager
+
+    // A client that predates the lookup fields sets neither.
+    register("no_lookup_fields", _ => ())
+    val withoutFields = manager.lookupDataSource("no_lookup_fields")
+    assert(!withoutFields.implementsLookupReader && !withoutFields.implementsReader)
+
+    register("lookup_only", _.setImplementsLookupReader(true))
+    val lookupOnly = manager.lookupDataSource("lookup_only")
+    assert(lookupOnly.implementsLookupReader && !lookupOnly.implementsReader)
+
+    register("hint_mode", _.setImplementsLookupReader(true).setImplementsReader(true))
+    val hintMode = manager.lookupDataSource("hint_mode")
+    assert(hintMode.implementsLookupReader && hintMode.implementsReader)
+  }
+
+  private def runCheckpoint(
+      sessionHolder: SessionHolder,
+      relation: proto.Relation,
+      relationId: String,
+      local: Boolean): Unit = {
+    val command = proto.Command
+      .newBuilder()
+      .setCheckpointCommand(
+        proto.CheckpointCommand
+          .newBuilder()
+          .setRelation(relation)
+          .setLocal(local)
+          .setEager(true)
+          .setRelationId(relationId))
+      .build()
+    val executeHolder = SparkConnectTestUtils.createDummyExecuteHolder(sessionHolder, command)
+    new SparkConnectPlanner(executeHolder).processWithoutResponseObserverForTesting(command)
+  }
+
+  private def checkDuplicateCheckpointId(
+      sessionHolder: SessionHolder,
+      relation: proto.Relation,
+      relationId: String,
+      local: Boolean): Unit = {
+    checkError(
+      exception = intercept[InvalidPlanInput] {
+        runCheckpoint(sessionHolder, relation, relationId, local)
+      },
+      condition = "CONNECT_INVALID_PLAN.DATAFRAME_ALREADY_EXISTS",
+      parameters = Map("dfId" -> relationId, "sessionId" -> sessionHolder.sessionId))
+  }
+
+  private def withCheckpointDir(f: File => Unit): Unit = {
+    val sc = spark.sparkContext
+    val previous = sc.checkpointDir
+    withTempDir { dir =>
+      try {
+        sc.setCheckpointDir(dir.getCanonicalPath)
+        f(new File(new URI(sc.getCheckpointDir.get).getPath))
+      } finally {
+        sc.checkpointDir = previous
+      }
+    }
+  }
+
+  Seq(true, false).foreach { local =>
+    val kind = if (local) "local" else "reliable"
+
+    test(s"SPARK-63158: $kind checkpoint with an ID in use fails without running a job") {
+      withCheckpointDir { checkpointDir =>
+        val sc = spark.sparkContext
+        val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+        val relation = proto.Relation
+          .newBuilder()
+          .setRange(proto.Range.newBuilder().setStart(0).setEnd(10).setStep(1))
+          .build()
+
+        val jobs = new AtomicInteger()
+        val listener = new SparkListener {
+          override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+            jobs.incrementAndGet()
+          }
+        }
+        def numJobs: Int = {
+          sc.listenerBus.waitUntilEmpty()
+          jobs.get()
+        }
+
+        TestUtils.withListener(sc, listener) { _ =>
+          runCheckpoint(sessionHolder, relation, "id", local)
+          val checkpointed = sessionHolder.getDataFrameOrThrow("id")
+          val jobsBefore = numJobs
+          assert(jobsBefore > 0)
+          val filesBefore = checkpointDir.list().toSet
+          assert(filesBefore.isEmpty == local)
+
+          checkDuplicateCheckpointId(sessionHolder, relation, "id", local)
+          assert(numJobs == jobsBefore)
+          assert(checkpointDir.list().toSet == filesBefore)
+          assert(sessionHolder.getDataFrameOrThrow("id") eq checkpointed)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63158: checkpoint with an ID in use fails before transforming the relation") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val cached = spark.range(1).toDF()
+    sessionHolder.cacheDataFrameById("id", cached)
+    // Transforming this relation fails with CONNECT_INVALID_PLAN.DATAFRAME_NOT_FOUND.
+    val relation = proto.Relation
+      .newBuilder()
+      .setCachedRemoteRelation(proto.CachedRemoteRelation.newBuilder().setRelationId("missing"))
+      .build()
+
+    checkDuplicateCheckpointId(sessionHolder, relation, "id", local = true)
+    assert(sessionHolder.getDataFrameOrThrow("id") eq cached)
+  }
+
+  test("SPARK-63158: checkpoint does not replace a DataFrame cached while it runs") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val winner = spark.range(1).toDF()
+    // The task runs in this JVM, so it can cache the ID after the checkpoint has started.
+    SparkConnectPlannerSuite.taskHook = () => sessionHolder.cacheDataFrameById("id", winner)
+    try {
+      val callHook = udf { (i: Long) =>
+        SparkConnectPlannerSuite.taskHook()
+        i
+      }
+      val input = spark.range(0, 1, 1, 1).select(callHook(col("id")))
+      sessionHolder.cacheDataFrameById("input", input)
+      val relation = proto.Relation
+        .newBuilder()
+        .setCachedRemoteRelation(proto.CachedRemoteRelation.newBuilder().setRelationId("input"))
+        .build()
+
+      checkDuplicateCheckpointId(sessionHolder, relation, "id", local = true)
+      assert(sessionHolder.getDataFrameOrThrow("id") eq winner)
+    } finally {
+      SparkConnectPlannerSuite.taskHook = () => ()
+    }
+  }
+}
+
+object SparkConnectPlannerSuite {
+  // Called from a task, which can not capture non-serializable state in its closure.
+  @volatile private var taskHook: () => Unit = () => ()
 }

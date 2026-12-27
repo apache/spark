@@ -1,0 +1,89 @@
+SET spark.sql.objectType.enabled = true;
+
+DROP TABLE IF EXISTS streaming_sql_golden_object_enabled_source;
+DROP TABLE IF EXISTS streaming_sql_golden_object_enabled_sink;
+
+CREATE TABLE streaming_sql_golden_object_enabled_source (v INT) USING parquet;
+INSERT INTO streaming_sql_golden_object_enabled_source VALUES (1), (2);
+
+CREATE TABLE streaming_sql_golden_object_enabled_sink (v INT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_enabled_flow AS
+INSERT INTO streaming_sql_golden_object_enabled_sink BY NAME
+SELECT CAST(v AS OBJECT<a INT>) AS v
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_enabled_flow;
+
+DROP TABLE IF EXISTS streaming_sql_golden_object_eq_sink;
+CREATE TABLE streaming_sql_golden_object_eq_sink (v INT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_eq_flow AS
+INSERT INTO streaming_sql_golden_object_eq_sink BY NAME
+SELECT v
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+WHERE object('a', v) = object('a', 1);
+
+REFRESH FLOW streaming_sql_golden_object_eq_flow;
+SELECT v FROM streaming_sql_golden_object_eq_sink ORDER BY v;
+
+DROP TABLE IF EXISTS streaming_sql_golden_object_eqns_sink;
+CREATE TABLE streaming_sql_golden_object_eqns_sink (v INT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_eqns_flow AS
+INSERT INTO streaming_sql_golden_object_eqns_sink BY NAME
+SELECT v
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+WHERE object('a', v) <=> object('a', 2);
+
+REFRESH FLOW streaming_sql_golden_object_eqns_flow;
+SELECT v FROM streaming_sql_golden_object_eqns_sink ORDER BY v;
+
+DROP TABLE IF EXISTS streaming_sql_golden_object_pick_sink;
+CREATE TABLE streaming_sql_golden_object_pick_sink (v INT, b BOOLEAN) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_pick_flow AS
+INSERT INTO streaming_sql_golden_object_pick_sink BY NAME
+SELECT v, object_pick(object('a', v, 'b', v * 10), 'b') = object('b', 10) AS b
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_pick_flow;
+SELECT v, b FROM streaming_sql_golden_object_pick_sink ORDER BY v;
+
+DROP TABLE streaming_sql_golden_object_pick_sink;
+
+DROP TABLE streaming_sql_golden_object_eq_sink;
+DROP TABLE streaming_sql_golden_object_eqns_sink;
+
+DROP TABLE IF EXISTS streaming_sql_golden_object_field_sink;
+CREATE TABLE streaming_sql_golden_object_field_sink (a INT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_field_flow AS
+INSERT INTO streaming_sql_golden_object_field_sink BY NAME
+SELECT object('a', v).a AS a
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_field_flow;
+SELECT a FROM streaming_sql_golden_object_field_sink ORDER BY a;
+
+DROP TABLE streaming_sql_golden_object_field_sink;
+DROP TABLE streaming_sql_golden_object_enabled_source;
+DROP TABLE streaming_sql_golden_object_enabled_sink;
+
+SET spark.sql.objectType.enabled = false;
+
+DROP TABLE IF EXISTS streaming_sql_golden_object_disabled_source;
+DROP TABLE IF EXISTS streaming_sql_golden_object_disabled_sink;
+
+CREATE TABLE streaming_sql_golden_object_disabled_source (v INT) USING parquet;
+INSERT INTO streaming_sql_golden_object_disabled_source VALUES (1), (2);
+
+CREATE TABLE streaming_sql_golden_object_disabled_sink (v INT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_disabled_flow AS
+INSERT INTO streaming_sql_golden_object_disabled_sink BY NAME
+SELECT CAST(v AS OBJECT<a INT>) AS v
+FROM STREAM(streaming_sql_golden_object_disabled_source);
+
+DROP TABLE streaming_sql_golden_object_disabled_source;
+DROP TABLE streaming_sql_golden_object_disabled_sink;

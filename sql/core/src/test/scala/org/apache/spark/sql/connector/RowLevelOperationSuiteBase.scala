@@ -29,7 +29,8 @@ import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{DynamicPruningExpression, Expression, GenericRowWithSchema}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceData, RowLevelWrite, WriteDelta}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.METADATA_COL_ATTR_KEY
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, METADATA_COL_ATTR_KEY}
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Delete, Identifier, InMemoryRowLevelOperationTable, InMemoryRowLevelOperationTableCatalog, Insert, MetadataColumn, Operation, Reinsert, RowLevelOperationWithOptions, Table, TableInfo, Txn, TxnTable, Update, Write, WriteColumnUpdate}
 import org.apache.spark.sql.connector.expressions.LogicalExpressions.{identity, reference}
 import org.apache.spark.sql.connector.expressions.Transform
@@ -192,8 +193,9 @@ abstract class RowLevelOperationSuiteBase
   protected def executeTransaction(func: => Unit): (Txn, Map[String, TxnTable]) = {
     val tables = withQueryExecutionsCaptured(spark)(func).flatMap { qe =>
       collectWithSubqueries(qe.executedPlan) {
-        case BatchScanExec(_, _, _, _, table: TxnTable, _, _, _, _, _) => table
-        case BatchScanExec(_, _, _, _, RowLevelOperationTable(table: TxnTable, _), _, _, _, _, _) =>
+        case BatchScanExec(_, _, _, _, table: TxnTable, _, _, _, _, _, _) => table
+        case BatchScanExec(_, _, _, _, RowLevelOperationTable(table: TxnTable, _),
+            _, _, _, _, _, _) =>
           table
       }
     }
@@ -223,6 +225,36 @@ abstract class RowLevelOperationSuiteBase
     qe.analyzed.collectFirst {
       case w: RowLevelWrite => w
     }.getOrElse(fail("couldn't find row-level operation in analyzed plan"))
+  }
+
+  protected def withCharReadPadding(inScan: Boolean)(f: => Unit): Unit = {
+    withSQLConf(
+      SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan.toString,
+      SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "",
+      SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+      SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+      SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+      SQLConf.READ_SIDE_CHAR_PADDING.key -> "true")(f)
+  }
+
+  protected def executeAndCheckTargetReadMode(
+      query: String,
+      expected: Option[CharVarcharReadMode],
+      executionConfs: (String, String)*): DataFrame = {
+    val state = spark.sessionState
+    val qe = state.executePlan(state.sqlParser.parsePlan(query))
+    val write = qe.analyzed.collectFirst { case w: RowLevelWrite => w }.getOrElse {
+      fail(s"expected a row-level write in ${qe.analyzed}")
+    }
+    // Neither the write relation nor a MERGE source is the read of the operation table.
+    val modes = write.query.collect {
+      case r: DataSourceV2Relation if r.table.isInstanceOf[RowLevelOperationTable] =>
+        r.charVarcharReadMode
+    }
+    assert(modes.nonEmpty && modes.forall(_ == expected), s"target modes: $modes\n${write.query}")
+    withSQLConf(executionConfs: _*) {
+      Dataset.ofRows(spark, qe.commandExecuted)
+    }
   }
 
   // checks that a column-update write narrows only the write relation to the declared columns
@@ -290,36 +322,41 @@ abstract class RowLevelOperationSuiteBase
   }
 
   // the schemas of the scans of the target table, directly or through a row-level operation, in
-  // the main plan of the query, not in its subqueries such as the runtime group filter
-  private def executeAndCollectScanSchemas(query: String): Seq[StructType] = {
+  // the main plan of the query, not in its subqueries such as the runtime group filter, and the
+  // result of the query
+  private def executeAndCollectScanSchemas(query: String): (Seq[StructType], DataFrame) = {
+    var result: DataFrame = null
     val executedPlan = executeAndKeepPlan {
-      sql(query)
+      result = sql(query)
     }
     val targetName = table.name
     val schemas = collect(executedPlan) {
       case scan: BatchScanExec if scan.table.name == targetName => scan.schema
     }
     assert(schemas.nonEmpty, s"no scan of the target table for: $query")
-    schemas
+    (schemas, result)
   }
 
   /**
    * Executes the query and asserts the exact schema of its scans of the target table in the main
    * plan, not the scan of the runtime group filter, including the spelling of field names but
-   * ignoring nullability.
+   * ignoring nullability. Returns the result of the query.
    */
   protected def executeAndCheckScan(
       query: String,
-      expectedScanSchema: String): Unit = {
-    executeAndCollectScanSchemas(query).foreach { schema =>
+      expectedScanSchema: String): DataFrame = {
+    val (schemas, result) = executeAndCollectScanSchemas(query)
+    schemas.foreach { schema =>
       assert(DataTypeUtils.equalsIgnoreNullability(schema, StructType.fromDDL(expectedScanSchema)),
         s"scan read ${schema.toDDL} but expected $expectedScanSchema")
     }
+    result
   }
 
   /** Executes the query and asserts that its table scans read all of the given columns. */
   protected def executeAndCheckScanIncludes(query: String, includedNames: String*): Unit = {
-    executeAndCollectScanSchemas(query).foreach { schema =>
+    val (schemas, _) = executeAndCollectScanSchemas(query)
+    schemas.foreach { schema =>
       val missing = includedNames.toSet.diff(schema.fieldNames.toSet)
       assert(missing.isEmpty,
         s"scan must include ${missing.mkString("[", ", ", "]")} " +
@@ -330,10 +367,11 @@ abstract class RowLevelOperationSuiteBase
   protected def executeAndCheckScans(
       query: String,
       primaryScanSchema: String,
-      groupFilterScanSchema: Option[String]): Unit = {
+      groupFilterScanSchema: Option[String]): DataFrame = {
 
+    var result: DataFrame = null
     val executedPlan = executeAndKeepPlan {
-      sql(query)
+      result = sql(query)
     }
 
     val primaryScan = collect(executedPlan) {
@@ -361,6 +399,8 @@ abstract class RowLevelOperationSuiteBase
       case None =>
         assert(groupFilterScan.isEmpty, "should not be any group filter scans")
     }
+
+    result
   }
 
   protected def checkReplacedPartitions(expectedPartitions: Seq[Any]): Unit = {

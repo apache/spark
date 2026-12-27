@@ -1,7 +1,6 @@
 ---
 layout: global
-displayTitle: Spark SQL, DataFrames and Datasets Guide
-title: Spark SQL and DataFrames
+title: Spark SQL, DataFrames and Datasets Guide
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

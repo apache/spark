@@ -75,24 +75,41 @@ object ExtractValue {
    * Returns the resolved `ExtractValue`. It will return one kind of concrete `ExtractValue`,
    * depend on the type of `child` and `extraction`.
    *
-   *   `child`      |    `extraction`    |    concrete `ExtractValue`
-   * ----------------------------------------------------------------
-   *    Struct      |   Literal String   |        GetStructField
-   * Array[Struct]  |   Literal String   |     GetArrayStructFields
-   *    Array       |   Integral type    |         GetArrayItem
-   *     Map        |   map key type     |         GetMapValue
+   *       `child`      |    `extraction`    |    concrete `ExtractValue`
+   * --------------------------------------------------------------------
+   * Struct/Object/File |   Literal String   |        GetStructField
+   *   Array[Struct]    |   Literal String   |     GetArrayStructFields
+   *       Array        |   Integral type    |         GetArrayItem
+   *        Map         |   map key type     |         GetMapValue
+   *
+   * A FILE or OBJECT shares the GetStructField row because it is physically a struct, of
+   * `FileType.FIELDS` or of the OBJECT's attributes: `GetStructField.childSchema` unwraps it, so
+   * evaluation and code generation handle it as a struct. Neither is pruned to the fields that are
+   * read, so code that walks GetStructField chains and assumes or builds a struct child, such as
+   * schema pruning, nested column aliasing and star EXCEPT, needs a FileType case and a
+   * SqlObjectType case that keep the FILE or OBJECT whole.
    */
   def extractValue(
       child: Expression,
       extraction: Expression,
       resolver: Resolver): Either[Expression, Throwable] = {
+    def extractStructField(
+        fields: Array[StructField],
+        fieldName: String): Either[Expression, Throwable] = {
+      findField(fields, fieldName, resolver) match {
+        case Left(ordinal) => Left(GetStructField(child, ordinal, Some(fieldName)))
+        case Right(throwable) => Right(throwable)
+      }
+    }
+
     (child.dataType, extraction) match {
-      case (StructType(fields), NonNullLiteral(v, _: StringType)) =>
-        val fieldName = v.toString
-        findField(fields, fieldName, resolver) match {
-          case Left(ordinal) => Left(GetStructField(child, ordinal, Some(fieldName)))
-          case Right(throwable) => Right(throwable)
-        }
+      // An OBJECT shares the STRUCT row layout, so its fields are read as struct fields.
+      case (StructLike(fields), NonNullLiteral(v, _: StringType)) =>
+        extractStructField(fields, v.toString)
+
+      // The inline field is internal, so it cannot be accessed by name.
+      case (_: FileType, NonNullLiteral(v, _: StringType)) =>
+        extractStructField(FileType.PUBLIC_FIELDS, v.toString)
 
       case (ArrayType(StructType(fields), containsNull), NonNullLiteral(v, _: StringType)) =>
         val fieldName = v.toString
@@ -177,7 +194,7 @@ object ExtractValue {
    * Find the ordinal of StructField, report error if no desired field or over one
    * desired fields are found.
    */
-  private def findField(
+  private[sql] def findField(
       fields: Array[StructField], fieldName: String, resolver: Resolver): Either[Int, Throwable] = {
     val checkField = (f: StructField) => resolver(f.name, fieldName)
     val ordinal = fields.indexWhere(checkField)
@@ -209,14 +226,25 @@ trait ExtractValue extends Expression with QueryErrorsBase {
 case class GetStructField(child: Expression, ordinal: Int, name: Option[String] = None)
   extends UnaryExpression with ExtractValue with ExpectsInputTypes with NoThrow {
 
-  override def inputTypes: Seq[AbstractDataType] = Seq(StructType, IntegralType)
+  override def inputTypes: Seq[AbstractDataType] =
+    Seq(TypeCollection(StructType, FileType()), IntegralType)
+
+  // The child can also be an OBJECT, which has the row layout of a STRUCT. `inputTypes` does not
+  // list it, so that the error messages do not change.
+  override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
+    case _: SqlObjectType => TypeCheckResult.TypeCheckSuccess
+    case _ => super.checkInputDataTypes()
+  }
 
   lazy val childSchema = child.dataType match {
     case st: StructType => st
+    case o: SqlObjectType => StructType(o.fields)
+    // A FILE is physically a struct of FileType.FIELDS.
+    case _: FileType => FileType.asStruct
     case other =>
       throw SparkException.internalError(
-        s"GetStructField requires a StructType child, but got ${other.catalogString}. " +
-        s"The child type may have been changed by a plan transformation.")
+        s"GetStructField requires a StructType, SqlObjectType or FileType child, but got " +
+        s"${other.catalogString}. The child type may have been changed by a plan transformation.")
   }
 
   override lazy val canonicalized: Expression = {
@@ -382,16 +410,21 @@ case class GetArrayItem(
 
   protected override def nullSafeEval(value: Any, ordinal: Any): Any = {
     val baseValue = value.asInstanceOf[ArrayData]
-    val index = ordinal.asInstanceOf[Number].intValue()
     if (failOnError) {
-      ArrayExpressionUtils.checkArrayIndex(baseValue.numElements(), index, getContextOrNull())
+      // Check the bounds on the ordinal itself, before narrowing it to an Int: narrowed first, a
+      // BIGINT ordinal outside the INT range could wrap around into a valid position.
+      val index = ArrayExpressionUtils.checkArrayIndex(
+        baseValue.numElements(), ordinal.asInstanceOf[Number].longValue(), getContextOrNull())
       if (baseValue.isNullAt(index)) null else baseValue.get(index, dataType)
-    } else if (index >= baseValue.numElements() || index < 0) {
-      null
-    } else if (baseValue.isNullAt(index)) {
-      null
     } else {
-      baseValue.get(index, dataType)
+      val index = ordinal.asInstanceOf[Number].intValue()
+      if (index >= baseValue.numElements() || index < 0) {
+        null
+      } else if (baseValue.isNullAt(index)) {
+        null
+      } else {
+        baseValue.get(index, dataType)
+      }
     }
   }
 
@@ -418,7 +451,7 @@ case class GetArrayItem(
           assignment
         }
         s"""
-           |int $index = $utils.checkArrayIndex($eval1.numElements(), (int) $eval2, $errorContext);
+           |int $index = $utils.checkArrayIndex($eval1.numElements(), $eval2, $errorContext);
            |$body
          """.stripMargin
       })

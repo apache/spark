@@ -33,16 +33,20 @@ object ResolveAsOfJoin extends Rule[LogicalPlan] with SQLConfHelper {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsUpWithPruning(
     _.containsPattern(AS_OF_JOIN), ruleId) {
+    // Safety wait: skip the join while its sides share column IDs, or the USING key would be
+    // compared with itself. Two references to one CTE start that way. The wait for the ASOF keys
+    // below also holds such joins back; this one does not depend on it.
     case j: AsOfJoin
-        if j.left.resolved && j.right.resolved && j.condition.forall(_.resolved) =>
+        if j.left.resolved && j.right.resolved && j.condition.forall(_.resolved) &&
+          j.duplicateResolved =>
       val left = j.left
       val right = j.right
       val condition = j.condition
       val (matchLeft, matchOp, matchRight) =
         (j.matchLeftOperand, j.matchOperator, j.matchRightOperand)
       val (joinBase, usingProjection) = j.usingColumns match {
-        case Some(cols) if condition.isEmpty =>
-          val (projectList, hiddenList, newCondition) =
+        case Some(cols) =>
+          val (projectList, hiddenList, usingCondition) =
             NaturalAndUsingJoinResolution.computeJoinOutputsAndNewCondition(
               left = left,
               leftOutput = left.output,
@@ -53,8 +57,10 @@ object ResolveAsOfJoin extends Rule[LogicalPlan] with SQLConfHelper {
               condition = None,
               resolveName = conf.resolver
             )
-          (j.copy(condition = newCondition, usingColumns = None), Some((projectList, hiddenList)))
-        case _ => (j, None)
+          // A condition here is the USING condition of an earlier pass, which can hold a cast.
+          (j.copy(condition = condition.orElse(usingCondition), usingColumns = None),
+            Some((projectList, hiddenList)))
+        case None => (j, None)
       }
       val resolvedJoin = (matchLeft, matchOp, matchRight) match {
         case (Some(leftExpr), Some(operator), Some(rightExpr)) =>
@@ -88,6 +94,10 @@ object ResolveAsOfJoin extends Rule[LogicalPlan] with SQLConfHelper {
         case _ => joinBase
       }
       usingProjection match {
+        // Either side can get new IDs a pass later, and a Project above an unresolved join keeps
+        // the old ones. So build it once the join resolves, keeping the USING list until then.
+        case Some(_) if resolvedJoin.matchLeftOperand.isDefined => j
+        case Some(_) if !resolvedJoin.resolved => resolvedJoin.copy(usingColumns = j.usingColumns)
         case Some((projectList, hiddenList)) =>
           NaturalAndUsingJoinResolution.buildUsingJoinProject(
             projectList = projectList,

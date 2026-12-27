@@ -17,7 +17,10 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.sql.{AnalysisException, QueryTest}
+import java.util.Locale
+
+import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -166,6 +169,254 @@ abstract class MetricViewSuite extends QueryTest {
           sql("SELECT sum(count), avg(price) FROM test_table WHERE upper(region) = 'REGION_1'")
         )
       }
+    }
+  }
+
+  test("metric view resolves its source in the namespace it was created in") {
+    val assetSource = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    val sqlSource = MetricView(
+      "0.1", SQLSource(s"SELECT * FROM $testTableName"), None, testMetricViewColumns)
+    withMetricView("mv_asset_source", assetSource) {
+      withMetricView("mv_sql_source", sqlSource) {
+        withDatabase("other_db", "empty_db") {
+          sql("CREATE DATABASE other_db")
+          sql("CREATE DATABASE empty_db")
+          sql(s"CREATE TABLE other_db.$testTableName USING parquet AS " +
+            "SELECT 'region_9' AS region, 'product_9' AS product, 1000 AS count, 1.0 AS price")
+          val expected = sql(s"SELECT sum(count) FROM default.$testTableName")
+          // A table with the same name in the current namespace, and no such table at all.
+          Seq("other_db", "empty_db").foreach { db =>
+            activateDatabase(db) {
+              checkAnswer(sql("SELECT measure(count_sum) FROM default.mv_asset_source"), expected)
+              checkAnswer(sql("SELECT measure(count_sum) FROM default.mv_sql_source"), expected)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("metric view source does not resolve to a temporary view") {
+    val metricView = MetricView("0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      withTempView(testTableName) {
+        sql(s"CREATE TEMPORARY VIEW $testTableName AS " +
+          "SELECT 'region_9' AS region, 'product_9' AS product, 1000 AS count, 1.0 AS price")
+        checkAnswer(
+          sql(s"SELECT measure(count_sum) FROM $testMetricViewName"),
+          sql(s"SELECT sum(count) FROM default.$testTableName"))
+      }
+    }
+  }
+
+  test("metric view source is analyzed with the configs captured at creation") {
+    // `PRODUCT` only resolves case-insensitively, the default at creation, and the hour is 0 only
+    // in the UTC session time zone captured at creation.
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName),
+      Some("PRODUCT = 'product_1' AND hour(TIMESTAMP '2024-01-01 00:00:00 UTC') = 0"),
+      testMetricViewColumns)
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      createMetricView(testMetricViewName, metricView)
+    }
+    withView(testMetricViewName) {
+      val query = s"SELECT measure(count_sum) FROM $testMetricViewName"
+      val expected = sql(s"SELECT sum(count) FROM $testTableName WHERE product = 'product_1'")
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+          checkAnswer(sql(query), expected)
+          withSQLConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "true") {
+            val e = intercept[AnalysisException](sql(query))
+            assert(e.getCondition === "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+          }
+        }
+        withSQLConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "true") {
+          checkAnswer(sql(query), Row(null))
+        }
+      }
+    }
+  }
+
+  test("metric view source cannot reference a temporary function") {
+    withUserDefinedFunction("norm" -> true) {
+      spark.udf.register("norm", (s: String) => s.toLowerCase(Locale.ROOT))
+      Seq(
+        MetricView("0.1", AssetSource(testTableName),
+          Some("norm(product) = 'product_1'"), testMetricViewColumns),
+        MetricView("0.1", AssetSource(testTableName),
+          Some(s"product IN (SELECT norm(product) FROM $testTableName)"), testMetricViewColumns),
+        MetricView("0.1",
+          SQLSource(s"SELECT * FROM $testTableName WHERE norm(product) = 'product_1'"),
+          None, testMetricViewColumns)
+      ).foreach { metricView =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            createMetricView(testMetricViewName, metricView)
+          },
+          condition = "INVALID_TEMP_OBJ_REFERENCE",
+          parameters = Map(
+            "obj" -> "VIEW",
+            "objName" -> s"`default`.`$testMetricViewName`",
+            "tempObj" -> "FUNCTION",
+            "tempObjName" -> "`norm`"))
+      }
+    }
+  }
+
+  test("metric view dimensions and measures can use a temporary function") {
+    withUserDefinedFunction("norm" -> true) {
+      spark.udf.register("norm", (s: String) => s.toUpperCase(Locale.ROOT))
+      val metricView = MetricView("0.1", AssetSource(testTableName), None, Seq(
+        Column("region_norm", DimensionExpression("norm(region)"), 0),
+        Column("product_len", MeasureExpression("sum(length(norm(product)))"), 1)))
+      withMetricView(testMetricViewName, metricView) {
+        checkAnswer(
+          sql(s"SELECT region_norm, measure(product_len) FROM $testMetricViewName " +
+            "GROUP BY region_norm"),
+          sql(s"SELECT upper(region), sum(length(product)) FROM $testTableName " +
+            "GROUP BY upper(region)"))
+      }
+    }
+  }
+
+  test("metric view counts toward the nested view depth") {
+    withView("v") {
+      sql(s"CREATE VIEW v AS SELECT * FROM $testTableName")
+      val metricView = MetricView("0.1", AssetSource("v"), None, testMetricViewColumns)
+      withMetricView(testMetricViewName, metricView) {
+        withSQLConf(SQLConf.MAX_NESTED_VIEW_DEPTH.key -> "1") {
+          checkAnswer(sql("SELECT count(*) FROM v"), Row(testTableData.length))
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql(s"SELECT measure(count_sum) FROM $testMetricViewName")
+            },
+            condition = "VIEW_EXCEED_MAX_NESTED_DEPTH",
+            parameters = Map(
+              "viewName" -> s"`$SESSION_CATALOG_NAME`.`default`.`v`",
+              "maxNestedDepth" -> "1"),
+            context = ExpectedContext(
+              "METRIC VIEW",
+              s"$SESSION_CATALOG_NAME.default.$testMetricViewName",
+              31,
+              30 + testMetricViewName.length,
+              testMetricViewName))
+        }
+      }
+    }
+  }
+
+  test("CREATE OR REPLACE VIEW ... WITH METRICS replaces an existing metric view") {
+    val original = MetricView("0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, original) {
+      val replacement = MetricView(
+        "0.1", AssetSource(testTableName),
+        Some("product = 'product_1'"), testMetricViewColumns)
+      sql(s"""
+          |CREATE OR REPLACE VIEW $testMetricViewName
+          |WITH METRICS
+          |LANGUAGE YAML
+          |AS
+          |$$$$
+          |${MetricViewFactory.toYAML(replacement)}
+          |$$$$
+          |""".stripMargin)
+      checkAnswer(
+        sql(s"SELECT measure(count_sum) FROM $testMetricViewName"),
+        sql(s"SELECT sum(count) FROM $testTableName WHERE product = 'product_1'"))
+    }
+  }
+
+  test("CREATE OR REPLACE VIEW ... WITH METRICS does not replace a table") {
+    val metricView = MetricView("0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql(s"""
+            |CREATE OR REPLACE VIEW $testTableName
+            |WITH METRICS
+            |LANGUAGE YAML
+            |AS
+            |$$$$
+            |${MetricViewFactory.toYAML(metricView)}
+            |$$$$
+            |""".stripMargin)
+      },
+      condition = "EXPECT_VIEW_NOT_TABLE.NO_ALTERNATIVE",
+      parameters = Map(
+        "tableName" -> s"`default`.`$testTableName`",
+        "operation" -> "CREATE OR REPLACE VIEW"))
+    checkAnswer(sql(s"SELECT count(*) FROM $testTableName"), Row(testTableData.length))
+  }
+
+  test("CREATE OR REPLACE VIEW ... WITH METRICS keeps the existing metric view if rejected") {
+    val metricView = MetricView("0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"""
+              |CREATE OR REPLACE VIEW $testMetricViewName (a, a, b, c, d)
+              |WITH METRICS
+              |LANGUAGE YAML
+              |AS
+              |$$$$
+              |${MetricViewFactory.toYAML(metricView)}
+              |$$$$
+              |""".stripMargin)
+        },
+        condition = "COLUMN_ALREADY_EXISTS",
+        parameters = Map("columnName" -> "`a`"))
+      checkAnswer(
+        sql(s"SELECT measure(count_sum) FROM $testMetricViewName"),
+        sql(s"SELECT sum(count) FROM $testTableName"))
+    }
+  }
+
+  test("CREATE OR REPLACE VIEW ... WITH METRICS detects a metric view referencing itself") {
+    def replaceMetricView(name: String, metricView: MetricView): Unit = {
+      sql(s"""
+          |CREATE OR REPLACE VIEW $name
+          |WITH METRICS
+          |LANGUAGE YAML
+          |AS
+          |$$$$
+          |${MetricViewFactory.toYAML(metricView)}
+          |$$$$
+          |""".stripMargin)
+    }
+    val original = MetricView("0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    val onOriginal = MetricView("0.1", AssetSource(testMetricViewName), None,
+      Seq(Column("region", DimensionExpression("region"), 0),
+        Column("row_count", MeasureExpression("count(1)"), 1)))
+    val viewIdent = s"`$SESSION_CATALOG_NAME`.`default`.`$testMetricViewName`"
+    withMetricView(testMetricViewName, original) {
+      // A metric view whose source is a metric view with the same name.
+      checkError(
+        exception = intercept[AnalysisException] {
+          replaceMetricView(testMetricViewName, onOriginal)
+        },
+        condition = "RECURSIVE_VIEW",
+        parameters = Map(
+          "viewIdent" -> viewIdent,
+          "newPath" -> s"$viewIdent -> $viewIdent"))
+
+      // A cycle through another metric view.
+      withMetricView("other_metric_view", onOriginal) {
+        val otherIdent = s"`$SESSION_CATALOG_NAME`.`default`.`other_metric_view`"
+        checkError(
+          exception = intercept[AnalysisException] {
+            replaceMetricView(testMetricViewName,
+              MetricView("0.1", AssetSource("other_metric_view"), None, onOriginal.select))
+          },
+          condition = "RECURSIVE_VIEW",
+          parameters = Map(
+            "viewIdent" -> viewIdent,
+            "newPath" -> s"$viewIdent -> $otherIdent -> $viewIdent"))
+      }
+
+      // The original definition is untouched.
+      checkAnswer(
+        sql(s"SELECT measure(count_sum) FROM $testMetricViewName"),
+        sql(s"SELECT sum(count) FROM $testTableName"))
     }
   }
 
@@ -464,6 +715,32 @@ abstract class MetricViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62597: reject DISTINCT and FILTER of measure() instead of ignoring them") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT measure(DISTINCT count_sum) FROM test_metric_view").collect()
+        },
+        condition = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+        parameters = Map("prettyName" -> "`measure`", "syntax" -> "DISTINCT"),
+        queryContext = Array(ExpectedContext(
+          fragment = "measure(DISTINCT count_sum)", start = 7, stop = 33)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT measure(count_sum) FILTER (WHERE region = 'region_1') " +
+            "FROM test_metric_view").collect()
+        },
+        condition = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+        parameters = Map("prettyName" -> "`measure`", "syntax" -> "FILTER CLAUSE"),
+        queryContext = Array(ExpectedContext(
+          fragment = "measure(count_sum) FILTER (WHERE region = 'region_1')",
+          start = 7,
+          stop = 59)))
+    }
+  }
+
   test("test union of same aggregated metric view dataframe") {
     val metricView = MetricView(
       "0.1", AssetSource(testTableName), None, testMetricViewColumns)
@@ -498,6 +775,42 @@ abstract class MetricViewSuite extends QueryTest {
 
       // Verify that distinct values are the same as the original
       checkAnswer(unionDf.distinct(), df)
+    }
+  }
+
+  test("SPARK-62595: measure() fails analysis unless it reads a measure of a metric view") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT measure(count) FROM $testTableName").collect()
+        },
+        condition = "INVALID_MEASURE_FUNCTION_USAGE",
+        parameters = Map("sqlExpr" -> "\"measure(count)\""),
+        queryContext = Array(ExpectedContext(fragment = "measure(count)", start = 7, stop = 20)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT measure(count_sum + 1) FROM $testMetricViewName").collect()
+        },
+        condition = "INVALID_MEASURE_FUNCTION_USAGE",
+        parameters = Map("sqlExpr" -> "\"measure((count_sum + 1))\""),
+        queryContext = Array(
+          ExpectedContext(fragment = "measure(count_sum + 1)", start = 7, stop = 28)))
+    }
+  }
+
+  test("SPARK-62649: measure() of a dimension column of a metric view fails analysis") {
+    val metricView = MetricView(
+      "0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT measure(region) FROM $testMetricViewName").collect()
+        },
+        condition = "INVALID_MEASURE_FUNCTION_USAGE",
+        parameters = Map("sqlExpr" -> "\"measure(region)\""),
+        queryContext = Array(ExpectedContext(fragment = "measure(region)", start = 7, stop = 21)))
     }
   }
 }

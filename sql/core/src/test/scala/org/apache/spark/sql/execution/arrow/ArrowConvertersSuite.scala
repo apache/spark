@@ -32,11 +32,11 @@ import org.apache.spark.TaskContext
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.UnsafeProjection
-import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.catalyst.util.{DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, Decimal, IntegerType, NullType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, Decimal, FileType, IntegerType, NullType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType}
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 import org.apache.spark.util.Utils
@@ -1575,6 +1575,61 @@ class ArrowConvertersSuite extends SharedSparkSession {
 
     assert(count == inputRows.length)
     assert(schema == outputType)
+  }
+
+  test("roundtrip arrow batches with FILE columns") {
+    val schema = StructType(
+      Seq(
+        StructField("id", IntegerType),
+        StructField("f", FileType.external),
+        StructField("g", FileType()),
+        StructField("a", ArrayType(FileType.external))))
+    def file(i: Int): InternalRow = InternalRow(
+      UTF8String.fromString(s"s3://bucket/$i"),
+      i.toLong,
+      null,
+      UTF8String.fromString("text/plain"),
+      null,
+      Array[Byte](i.toByte))
+    val inputRows = (0 until 9).map { i =>
+      val row = InternalRow(
+        i,
+        if (i % 3 == 0) null else file(i),
+        file(i),
+        new GenericArrayData(Array[Any](file(i), null)))
+      UnsafeProjection.create(schema)(row).copy()
+    }
+    val ctx = TaskContext.empty()
+    Seq(false, true).foreach { largeVarTypes =>
+      val batchIter = ArrowConverters.toBatchWithSchemaIterator(
+        inputRows.iterator,
+        schema,
+        4,
+        1024 * 1024,
+        null,
+        true,
+        largeVarTypes)
+      val (outputRowIter, outputType) =
+        ArrowConverters.fromBatchWithSchemaIterator(batchIter, ctx)
+      assert(outputType === schema)
+      val projection = UnsafeProjection.create(schema)
+      val output = outputRowIter.map(r => projection(r).copy()).toSeq
+      assert(output === inputRows)
+      output.zipWithIndex.foreach { case (row, i) =>
+        assert(row.isNullAt(1) === (i % 3 == 0))
+        assert(row.getStruct(2, 6).getUTF8String(0) === UTF8String.fromString(s"s3://bucket/$i"))
+        assert(row.getStruct(2, 6).getBinary(5) === Array[Byte](i.toByte))
+      }
+    }
+  }
+
+  test("empty arrow batch with a FILE column") {
+    val schema = StructType(Seq(StructField("f", FileType.external)))
+    val batch = ArrowConverters.createEmptyArrowBatch(schema, null, true, false)
+    val (rows, outputType) =
+      ArrowConverters.fromBatchWithSchemaIterator(Iterator(batch), TaskContext.empty())
+    assert(rows.isEmpty)
+    assert(outputType === schema)
   }
 
   test("roundtrip empty arrow batches") {

@@ -17,12 +17,14 @@
 
 package org.apache.spark.sql.catalyst.parser
 
-import org.antlr.v4.runtime.{CommonToken, ParserRuleContext}
+import org.antlr.v4.runtime.{CharStreams, CommonToken, CommonTokenStream, ParserRuleContext}
 import org.antlr.v4.runtime.tree.TerminalNodeImpl
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkIllegalArgumentException}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.TimestampTypes
 import org.apache.spark.sql.types._
@@ -164,6 +166,200 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
   unsupported("it is not a data type")
   unsupported("struct<x+y: int, 1.1:timestamp>")
   unsupported("struct<x: int")
+
+  test("SPARK-62155: parse OBJECT types") {
+    val ab = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", StringType)))
+    val y = SqlObjectType(Array(StructField("y", IntegerType)))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      // Colon, colon-free, mixed and whitespace forms are equivalent.
+      Seq(
+        "object<a int, b string>",
+        "OBJECT<a: INT, b: STRING>",
+        "Object<a: int, b string>",
+        "object<a int, b: string>",
+        "object<a : int, b :string>",
+        "object < a int , b string >",
+        "object /* c */ <a int, -- c\n b string>").foreach { s =>
+        assert(parse(s) === ab, s)
+      }
+      assert(parse("object<>") === SqlObjectType(Array.empty))
+      assert(parse("OBJECT< >") === SqlObjectType(Array.empty))
+      assert(parse("object<`x y`: int not null comment 'c', `a``b` string>") ===
+        SqlObjectType(Array(
+          StructField("x y", IntegerType, nullable = false).withComment("c"),
+          StructField("a`b", StringType))))
+      // Nesting in OBJECT, STRUCT, ARRAY and MAP keys and values, including '>>' and '>>>'.
+      assert(parse("object<o object<y int>>") === SqlObjectType(Array(StructField("o", y))))
+      assert(parse("object<o: object<e: object<>>>") === SqlObjectType(Array(
+        StructField("o", SqlObjectType(Array(StructField("e", SqlObjectType(Array.empty))))))))
+      assert(parse("struct<o: object<y int>>") === StructType(Seq(StructField("o", y))))
+      assert(parse("array<object<y int>>") === ArrayType(y))
+      assert(parse("map<object<y int>, object<y int>>") === MapType(y, y))
+      assert(parse("object<a array<array<object<y int>>>>") ===
+        SqlObjectType(Array(StructField("a", ArrayType(ArrayType(y))))))
+      // Whatever the lexer hides between OBJECT and '<' does not affect closing nested types.
+      // scalastyle:off nonascii
+      val separators = Seq("\u00A0", "\u2007", "\u202F", "/* x /* y */ */", "-- c\r")
+      // scalastyle:on nonascii
+      separators.foreach { sep =>
+        assert(parse(s"object$sep<o object$sep<y int>>") ===
+          SqlObjectType(Array(StructField("o", y))), sep)
+        assert(parse(s"array<object$sep<o object$sep<y int>>>") ===
+          ArrayType(SqlObjectType(Array(StructField("o", y)))), sep)
+      }
+      // `sql` round trip.
+      val t = parse(
+        "object<`a b`: int not null comment 'c', o: object<y: array<int>>, e: object<>>")
+      assert(parse(t.sql) === t)
+      // STRUCT is unchanged.
+      assert(parse("struct<a int, b: string>") ===
+        StructType(Seq(StructField("a", IntegerType), StructField("b", StringType))))
+      // DataType.fromDDL and StructType.fromDDL.
+      assert(DataType.fromDDL("object<a int, b string>") === ab)
+      assert(StructType.fromDDL("o object<a: int, b: string>") ===
+        StructType(Seq(StructField("o", ab))))
+    }
+  }
+
+  test("SPARK-62155: malformed OBJECT types") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq(
+        "object<a:>",
+        "object<: int>",
+        "object<a::int>",
+        "object<a: : int>",
+        "object<a int b string>",
+        "object<a int,>",
+        "object<a int").foreach { s =>
+        // Rejected by the parser; the exact error class is not part of the contract.
+        intercept(s)
+      }
+      // A bare OBJECT, like a bare STRUCT, is not a valid type: a bare STRUCT is rejected as an
+      // incomplete type, and a bare OBJECT as an unsupported type.
+      intercept("object")
+      intercept[Exception](DataType.fromDDL("object"))
+    }
+  }
+
+  test("SPARK-62155: OBJECT types are gated by SQL conf") {
+    assert(SQLConf.OBJECT_TYPE_ENABLED.defaultValue === Some(false))
+    def checkDisabled(f: => Any): Unit = checkError(
+      exception = intercept[SparkException](f),
+      condition = "FEATURE_NOT_ENABLED",
+      parameters = Map(
+        "featureName" -> "OBJECT type",
+        "configKey" -> "spark.sql.objectType.enabled",
+        "configValue" -> "true"))
+    val gated = Seq(
+      "object<a: int>", "object<>", "array<object<a int>>", "struct<o: object<a int>>",
+      "map<string, object<a int>>")
+    // Explicitly disabled, then the default.
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      gated.foreach(s => checkDisabled(CatalystSqlParser.parseDataType(s)))
+      checkDisabled(DataType.fromDDL("object<a int>"))
+      checkDisabled(StructType.fromDDL("o object<a int>"))
+      assert(parse("struct<a: int>") === StructType(Seq(StructField("a", IntegerType))))
+    }
+    assert(!SQLConf.get.contains(SQLConf.OBJECT_TYPE_ENABLED.key))
+    gated.foreach(s => checkDisabled(CatalystSqlParser.parseDataType(s)))
+    checkDisabled(DataType.fromDDL("object<a int>"))
+  }
+
+  test("SPARK-62156: OBJECT attribute names must be non-empty and unique") {
+    // `fragment` is the OBJECT that the error points at, by default the whole input.
+    def checkInvalid(
+        sql: String,
+        fragment: String,
+        condition: String,
+        sqlState: String,
+        parameters: Map[String, String],
+        parser: String => DataType): Unit = {
+      val expected = Option(fragment).getOrElse(sql)
+      val start = sql.indexOf(expected)
+      checkError(
+        exception = intercept[AnalysisException](parser(sql)),
+        condition = condition,
+        sqlState = sqlState,
+        parameters = parameters,
+        context = ExpectedContext(
+          fragment = expected, start = start, stop = start + expected.length - 1))
+    }
+    def checkDuplicate(
+        sql: String,
+        name: String,
+        objectType: String,
+        fragment: String = null,
+        parser: String => DataType = parse): Unit = checkInvalid(
+      sql, fragment, "OBJECT_DUPLICATE_ATTRIBUTE", "42711",
+      Map("attributeName" -> s"`$name`", "objectType" -> ("\"" + objectType + "\"")), parser)
+    def checkEmpty(
+        sql: String,
+        position: Int,
+        objectType: String,
+        fragment: String = null,
+        parser: String => DataType = parse): Unit = checkInvalid(
+      sql, fragment, "OBJECT_EMPTY_ATTRIBUTE_NAME", "42602",
+      Map("attributePosition" -> position.toString, "objectType" -> ("\"" + objectType + "\"")),
+      parser)
+    val dupType = "OBJECT<a: INT, A: STRING>"
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      // Both spellings, nested OBJECTs and OBJECTs nested in other types.
+      checkDuplicate("object<a int, A string>", "A", dupType)
+      checkDuplicate("OBJECT<a: INT, A: STRING>", "A", dupType)
+      checkDuplicate("object<a int, b int, a: int>", "a", "OBJECT<a: INT, b: INT, a: INT>")
+      checkDuplicate("object<o: object<a int, A string>>", "A", dupType,
+        fragment = "object<a int, A string>")
+      checkDuplicate("object<o object<x int>, O object<y int>>", "O",
+        "OBJECT<o: OBJECT<x: INT>, O: OBJECT<y: INT>>")
+      checkDuplicate("struct<s: array<object<a int, A string>>>", "A", dupType,
+        fragment = "object<a int, A string>")
+      checkDuplicate("map<string, object<a: int, A: string>>", "A", dupType,
+        fragment = "object<a: int, A: string>")
+      checkDuplicate("object<a int, A string>", "A", dupType, parser = DataType.fromDDL)
+      checkDuplicate("o object<a: int, A: string>", "A", dupType,
+        fragment = "object<a: int, A: string>", parser = StructType.fromDDL)
+      // Quoted empty identifiers, in both spellings.
+      checkEmpty("object<`` int>", 1, "OBJECT<``: INT>")
+      checkEmpty("object<a: int, ``: string>", 2, "OBJECT<a: INT, ``: STRING>")
+      checkEmpty("object<o: object<``: int>>", 1, "OBJECT<``: INT>",
+        fragment = "object<``: int>")
+      checkEmpty("object<a int, `` int>", 2, "OBJECT<a: INT, ``: INT>",
+        parser = DataType.fromDDL)
+      // OBJECT<> is allowed.
+      assert(parse("object<>") === SqlObjectType(Array.empty))
+      assert(parse("object<o: object<>, p object<>>") === SqlObjectType(Array(
+        StructField("o", SqlObjectType(Array.empty)),
+        StructField("p", SqlObjectType(Array.empty)))))
+      // STRUCT is unchanged.
+      assert(parse("struct<a int, A string, a: int, ``: int>").asInstanceOf[StructType]
+        .fieldNames.toSeq === Seq("a", "A", "a", ""))
+    }
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "true") {
+      assert(parse("object<a int, A: string>") === SqlObjectType(Array(
+        StructField("a", IntegerType), StructField("A", StringType))))
+      assert(DataType.fromDDL("object<o: object<a int, A int>>").isInstanceOf[SqlObjectType])
+      checkDuplicate("object<A: int, A string>", "A", "OBJECT<A: INT, A: STRING>")
+      checkEmpty("object<``: int>", 1, "OBJECT<``: INT>")
+    }
+    // The feature flag is checked before the attribute names.
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      Seq("object<a int, A int>", "object<`` int>").foreach { s =>
+        checkError(
+          exception = intercept[SparkException](parse(s)),
+          condition = "FEATURE_NOT_ENABLED",
+          parameters = Map(
+            "featureName" -> "OBJECT type",
+            "configKey" -> "spark.sql.objectType.enabled",
+            "configValue" -> "true"))
+      }
+    }
+  }
 
   test("Do not print empty parentheses for no params") {
     checkError(
@@ -680,6 +876,183 @@ class DataTypeParserSuite extends SparkFunSuite with SQLHelper {
       if (!thrown.isInstanceOf[StackOverflowError]) {
         fail(s"attempt $attempt: expected the StackOverflowError itself, got $thrown", thrown)
       }
+    }
+  }
+
+  test("enabled VECTOR DDL accepts aliases and nesting and round-trips through SQL") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq(
+        "VECTOR(768, FLOAT)" -> VectorDataType(FloatType, 768),
+        "VECTOR(1, FLOAT)" -> VectorDataType(FloatType, 1),
+        "VECTOR(16384, DOUBLE)" -> VectorDataType(DoubleType, 16384),
+        "vector(4, real)" -> VectorDataType(FloatType, 4),
+        "Vector(3, Double)" -> VectorDataType(DoubleType, 3),
+        "VECTOR(4, DOUBLE)" -> VectorDataType(DoubleType, 4),
+        "STRUCT<v: VECTOR(3, FLOAT)>" -> new StructType().add("v", VectorDataType(FloatType, 3)),
+        "ARRAY<VECTOR(3, FLOAT)>" -> ArrayType(VectorDataType(FloatType, 3)),
+        "MAP<STRING, VECTOR(3, FLOAT)>" -> MapType(StringType, VectorDataType(FloatType, 3))
+      ).foreach { case (ddl, expected) =>
+        assert(CatalystSqlParser.parseDataType(ddl) === expected, ddl)
+      }
+      VectorDataType.SUPPORTED_ELEMENT_TYPES.foreach { elementType =>
+        val vector = VectorDataType(elementType, 5)
+        assert(DataType.fromDDL(vector.sql) === vector)
+      }
+    }
+  }
+
+  test("VECTOR DDL with a zero or an out-of-range dimension fails with DIMENSION") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq("0", "16385", "99999999999").foreach { dimension =>
+        val declaration = s"VECTOR($dimension, FLOAT)"
+        val ddl = s"STRUCT<first: VECTOR(1, DOUBLE), second: ARRAY<$declaration>>"
+        val start = ddl.indexOf(declaration)
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            CatalystSqlParser.parseDataType(ddl)
+          },
+          condition = "INVALID_VECTOR_TYPE.DIMENSION",
+          sqlState = "22023",
+          parameters = Map("dimension" -> dimension, "maxDimension" -> "16384"),
+          context = ExpectedContext(fragment = declaration, start = start,
+            stop = start + declaration.length - 1))
+      }
+    }
+  }
+
+  test("VECTOR DDL with a parameter marker as the dimension fails with DIMENSION") {
+    withSQLConf(
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false") {
+      Seq("?", ":d").foreach { marker =>
+        val declaration = s"VECTOR($marker, FLOAT)"
+        val ddl = s"STRUCT<v: $declaration>"
+        val start = ddl.indexOf(declaration)
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            CatalystSqlParser.parseDataType(ddl)
+          },
+          condition = "INVALID_VECTOR_TYPE.DIMENSION",
+          sqlState = "22023",
+          parameters = Map("dimension" -> marker, "maxDimension" -> "16384"),
+          context = ExpectedContext(fragment = declaration, start = start,
+            stop = start + declaration.length - 1))
+      }
+    }
+  }
+
+  test("VECTOR DDL with an unsupported coordinate type fails with COORDINATE_TYPE") {
+    val supportedTypes =
+      VectorDataType.SUPPORTED_ELEMENT_TYPES.map(t => DataTypeErrors.toSQLType(t)).mkString(", ")
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      Seq(
+        "INT" -> IntegerType,
+        "INTEGER" -> IntegerType,
+        "BIGINT" -> LongType,
+        "LONG" -> LongType,
+        "STRING" -> StringType,
+        "VECTOR(2, FLOAT)" -> VectorDataType(FloatType, 2)).foreach {
+        case (ddl, elementType) =>
+          checkError(
+            exception = intercept[SparkIllegalArgumentException] {
+              CatalystSqlParser.parseDataType(s"VECTOR(3, $ddl)")
+            },
+            condition = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+            sqlState = "22023",
+            parameters = Map(
+              "coordinateType" -> DataTypeErrors.toSQLType(elementType),
+              "supportedTypes" -> supportedTypes))
+      }
+    }
+  }
+
+  test("VECTOR DDL with misplaced or missing parameters is a syntax error") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      // The dimension precedes the coordinate type. It can be an unsigned integer literal
+      // or a parameter marker unless spark.sql.legacy.parameterSubstitution.constantsOnly is true.
+      Seq("VECTOR(-1, FLOAT)", "VECTOR(FLOAT, 3)", "VECTOR()").foreach { ddl =>
+        checkVectorSyntaxError(ddl, "'('")
+      }
+    }
+  }
+
+  test("VECTOR without both parameters is an unsupported type name") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      // Without both parameters, VECTOR is not the vector type, so it is an unknown type name.
+      Seq("VECTOR(3)", "VECTOR").foreach { ddl =>
+        checkError(
+          exception = intercept(ddl),
+          condition = "UNSUPPORTED_DATATYPE",
+          sqlState = "0A000",
+          parameters = Map("typeName" -> DataTypeErrors.toSQLType(ddl)))
+      }
+    }
+  }
+
+  test("the grammar rejects VECTOR declarations when disabled, before checking dimensions") {
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      val declarations = Seq("VECTOR(3, FLOAT)", "VECTOR(0, DOUBLE)", "VECTOR(16385, FLOAT)",
+        "VECTOR(99999999999, FLOAT)", "ARRAY<VECTOR(3, FLOAT)>", "STRUCT<v: VECTOR(3, FLOAT)>")
+      declarations.foreach { ddl =>
+        checkError(
+          exception = intercept[ParseException](DataType.fromDDL(ddl)),
+          condition = "PARSE_SYNTAX_ERROR",
+          sqlState = "42601",
+          parameters = Map("error" -> "'VECTOR'", "hint" -> ""))
+      }
+    }
+  }
+
+  test("a configured parser keeps its VECTOR setting when the session setting changes") {
+    val ddl = "VECTOR(3, FLOAT)"
+    val tokens = new CommonTokenStream(new SqlBaseLexer(CharStreams.fromString(ddl)))
+    val parser = new SqlBaseParser(tokens)
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      AbstractParser.configureParser(parser, ddl, tokens, SQLConf.get)
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      val parsed = CatalystSqlParser.astBuilder.visitSingleDataType(parser.singleDataType())
+      assert(parsed === VectorDataType(FloatType, 3))
+    }
+  }
+
+  test("each parse reads the current VECTOR setting") {
+    Seq(false, true, false).foreach { enabled =>
+      withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> enabled.toString) {
+        if (enabled) {
+          assert(DataType.fromDDL("VECTOR(3, FLOAT)") === VectorDataType(FloatType, 3))
+        } else {
+          checkError(
+            exception = intercept[ParseException](DataType.fromDDL("VECTOR(3, FLOAT)")),
+            condition = "PARSE_SYNTAX_ERROR",
+            sqlState = "42601",
+            parameters = Map("error" -> "'VECTOR'", "hint" -> ""))
+        }
+      }
+    }
+  }
+
+  private def checkVectorSyntaxError(ddl: String, error: String): Unit = {
+    checkError(
+      exception = intercept(ddl),
+      condition = "PARSE_SYNTAX_ERROR",
+      sqlState = "42601",
+      parameters = Map("error" -> error, "hint" -> ""))
+  }
+
+  test("vector is still a valid identifier") {
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> enabled) {
+        assert(CatalystSqlParser.parseTableSchema("vector INT, v2 ARRAY<FLOAT>") ===
+          StructType(Seq(
+            StructField("vector", IntegerType),
+            StructField("v2", ArrayType(FloatType)))))
+        CatalystSqlParser.parsePlan("SELECT vector, vector(1, col) FROM vector")
+      }
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      assert(CatalystSqlParser.parseTableSchema("vector VECTOR(3, FLOAT)") ===
+        StructType(Seq(StructField("vector", VectorDataType(FloatType, 3)))))
     }
   }
 

@@ -161,8 +161,9 @@ class AggregateMessages private[graph] (private val graph: GraphFrame) {
     sendToDst(expr(value), values.map(expr): _*)
 
   /**
-   * Runs the aggregation, returning the resulting DataFrame of aggregated messages. This is a lazy
-   * operation: it runs no Spark job and persists nothing, so persist the result if you reuse it.
+   * Runs the aggregation, returning the resulting DataFrame of aggregated messages. This is a
+   * lazy operation: it runs no Spark job and persists nothing, so persist the result if you reuse
+   * it.
    *
    * When messages are sent in both directions, they must have the same structure: messages with
    * several columns are matched by field name, not by position, so the fields may come in a
@@ -266,8 +267,8 @@ class AggregateMessages private[graph] (private val graph: GraphFrame) {
     val edgeColumns = Seq(col(SRC).as(SRC_ID), col(DST).as(DST_ID)) ++
       (if (edgeFields.isEmpty) Nil else Seq(nest(edges, edgeFields).as(EDGE)))
 
-    Seq(SRC -> SRC_ID, DST -> DST_ID).foldLeft(edges.select(edgeColumns: _*)) {
-      case (df, (side, idColumn)) =>
+    Seq(SRC -> SRC_ID, DST -> DST_ID)
+      .foldLeft(edges.select(edgeColumns: _*)) { case (df, (side, idColumn)) =>
         val fields = refs.getOrElse(side, Set.empty)
         if (fields.subsetOf(Set(ID))) {
           df.withColumn(side, struct(col(idColumn).as(ID)))
@@ -276,7 +277,8 @@ class AggregateMessages private[graph] (private val graph: GraphFrame) {
             vertices.select(col(ID).as(idColumn), nest(vertices, fields + ID).as(side)),
             idColumn)
         }
-    }.select((Seq(SRC) ++ (if (edgeFields.isEmpty) Nil else Seq(EDGE)) :+ DST).map(col): _*)
+      }
+      .select((Seq(SRC) ++ (if (edgeFields.isEmpty) Nil else Seq(EDGE)) :+ DST).map(col): _*)
   }
 }
 

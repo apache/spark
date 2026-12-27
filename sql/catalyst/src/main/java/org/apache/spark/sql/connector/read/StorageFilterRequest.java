@@ -26,7 +26,7 @@ import org.apache.spark.annotation.Evolving;
  * {@link PartitionReaderFactory#createReader(InputPartition, StorageFilterRequest)} or
  * {@link PartitionReaderFactory#createColumnarReader(InputPartition, StorageFilterRequest)}.
  *
- * @since 5.0.0
+ * @since 4.5.0
  */
 @Evolving
 public interface StorageFilterRequest extends Serializable {

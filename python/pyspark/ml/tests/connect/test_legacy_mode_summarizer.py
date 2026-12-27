@@ -27,6 +27,7 @@ if should_test_connect:
     from pyspark.ml.connect.summarizer import summarize_dataframe
 
 
+@unittest.skip("pyspark.ml.connect is deprecated.")
 class SummarizerTestsMixin:
     def test_summarize_dataframe(self):
         df1 = self.spark.createDataFrame(

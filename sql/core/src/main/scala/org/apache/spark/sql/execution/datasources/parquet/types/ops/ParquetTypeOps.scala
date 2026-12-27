@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.execution.datasources.parquet.{HasParentContainerUpdater, ParentContainerUpdater, ParquetToSparkSchemaConverter, ParquetVectorUpdater}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimeType}
+import org.apache.spark.sql.types.{DataType, FileType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimeType, UuidType}
 
 /**
  * Optional trait for Parquet storage format integration in the Types Framework.
@@ -195,9 +195,14 @@ private[parquet] trait ParquetTypeOps extends Serializable {
    * by overriding to true. When false, Spark uses the row-based read path (newConverter)
    * which is always available.
    *
-   * A type that returns true must also supply a batch decoder via [[getVectorUpdater]]
-   * (dispatched from ParquetVectorUpdaterFactory.getUpdater); otherwise the vectorized factory
-   * would not recognize it. TimeType returns true and overrides getVectorUpdater accordingly.
+   * A type whose values reach ParquetVectorUpdaterFactory, that is a type stored as a single
+   * Parquet column, must also supply a batch decoder via [[getVectorUpdater]] when it returns
+   * true; otherwise the vectorized factory would not recognize it. TimeType returns true and
+   * overrides getVectorUpdater accordingly. A struct-backed type ([[parquetStructSchema]]) needs
+   * no updater when ParquetToSparkSchemaConverter.convertField reads its group as a struct of its
+   * fields through a case for that type, as for FILE, and ParquetColumnVector assembles it as a
+   * struct because its row representation is a struct; a new struct-backed type needs both
+   * before it returns true from this method.
    *
    * @param sqlConf the active SQL configuration
    */
@@ -212,7 +217,9 @@ private[parquet] trait ParquetTypeOps extends Serializable {
    * returning true from isBatchReadSupported leaves the vectorized path unreachable (the row path
    * is used), while returning true from isBatchReadSupported without supplying an updater here
    * (and without legacy factory support for the type) routes into a factory that does not
-   * recognize the type. A framework type that opts into vectorized reads must do both.
+   * recognize the type. A framework type stored as a single Parquet column that opts into
+   * vectorized reads must do both; a struct-backed type supplies no updater (see
+   * [[isBatchReadSupported]]).
    *
    * @param descriptor the Parquet column descriptor being read
    */
@@ -258,6 +265,8 @@ private[parquet] object ParquetTypeOps {
       case tt: TimeType => Some(TimeTypeParquetOps(tt))
       case t: TimestampLTZNanosType => Some(TimestampLTZNanosParquetOps(t))
       case t: TimestampNTZNanosType => Some(TimestampNTZNanosParquetOps(t))
+      case ft: FileType => Some(FileTypeParquetOps(ft))
+      case UuidType => Some(UuidTypeParquetOps)
       // Add new types here - single registration point
       case _ => None
     }
@@ -283,21 +292,17 @@ private[parquet] object ParquetTypeOps {
       .orNull
 
   /**
-   * Reverse lookup for filter pushdown: given a Parquet field's logical annotation and
-   * primitive type (from the file schema), returns the framework filter ops that owns that
-   * encoding, if any. Used by `ParquetFilters` (via its FrameworkFilterOps extractor) so
-   * framework types participate in predicate pushdown with no per-type changes there.
-   *
-   * Only the primitive name + logical annotation are matched, not the type length. That is
-   * sufficient today because every registered ops is a fixed-width primitive (getTypeLength == 0),
-   * so length carries no information. A future FIXED_LEN_BYTE_ARRAY-backed ops would need length
-   * added to the key to disambiguate widths.
+   * Reverse lookup for the FrameworkFilterOps extractor in `ParquetFilters`. Returns the
+   * registered filter ops whose logical annotation, primitive type and width all match the
+   * Parquet field. Primitives other than FIXED_LEN_BYTE_ARRAY use width 0.
    */
   private[parquet] def filterOpsFor(
       logicalTypeAnnotation: LogicalTypeAnnotation,
-      primitiveTypeName: PrimitiveTypeName): Option[ParquetFilterOps] =
+      primitiveTypeName: PrimitiveTypeName,
+      typeLength: Int): Option[ParquetFilterOps] =
     filterOpsList.find { ops =>
       ops.primitiveTypeName == primitiveTypeName &&
+        ops.typeLength == typeLength &&
         ops.logicalTypeAnnotation == logicalTypeAnnotation
     }
 
@@ -310,5 +315,6 @@ private[parquet] object ParquetTypeOps {
     TimeTypeParquetOps.filterOps,
     TimeTypeParquetOps.filterOpsAdjustedToUtc,
     TimestampNanosParquetOps.ltzFilterOps,
-    TimestampNanosParquetOps.ntzFilterOps)
+    TimestampNanosParquetOps.ntzFilterOps,
+    UuidTypeParquetOps.filterOps)
 }

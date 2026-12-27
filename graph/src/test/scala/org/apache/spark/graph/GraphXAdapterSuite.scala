@@ -43,9 +43,8 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
   private val names = Seq("a", "b", "c", "d", "e", "f")
   private val links = Seq(("a", "b", 1.0), ("b", "c", 2.0), ("c", "a", 3.0), ("d", "e", 4.0))
 
-  private def stringGraph: GraphFrame = GraphFrame(
-    names.zipWithIndex.toDF(ID, "x"),
-    links.toDF(SRC, DST, "w"))
+  private def stringGraph: GraphFrame =
+    GraphFrame(names.zipWithIndex.toDF(ID, "x"), links.toDF(SRC, DST, "w"))
 
   // The same graph with the IDs 1 to 6.
   private def integralGraph: GraphFrame = {
@@ -78,10 +77,11 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
   test("the result is keyed by the original IDs") {
     graphs.foreach { case (kind, g) =>
       withCheckpointer { checkpointer =>
-        val result = GraphXAdapter.run(
-          g, checkpointer, Attr.unit, Attr.unit, "degree", Encoders.scalaInt) { gx =>
-          outDegrees(gx)
-        }
+        val result =
+          GraphXAdapter.run(g, checkpointer, Attr.unit, Attr.unit, "degree", Encoders.scalaInt) {
+            gx =>
+              outDegrees(gx)
+          }
         assert(result.columns.toSeq == Seq(ID, "degree"), kind)
         checkColumnType(result.schema, ID, g.vertices.schema(ID).dataType)
         assert(
@@ -100,7 +100,12 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
         g.edges.select(col(SRC).cast(idType).as(SRC), col(DST).cast(idType).as(DST)))
       withCheckpointer { checkpointer =>
         val result = GraphXAdapter.run(
-          typed, checkpointer, Attr.unit, Attr.unit, "degree", Encoders.scalaInt) { gx =>
+          typed,
+          checkpointer,
+          Attr.unit,
+          Attr.unit,
+          "degree",
+          Encoders.scalaInt) { gx =>
           outDegrees(gx)
         }
         checkColumnType(result.schema, ID, idType)
@@ -117,20 +122,18 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
       withCheckpointer { checkpointer =>
         val vertices = Attr(Seq("x.y"), _.getInt(0))
         val edges = Attr(Seq("w"), r => (r.length, r.getDouble(0)))
-        val result = GraphXAdapter.run(
-          g, checkpointer, vertices, edges, "sum", Encoders.scalaDouble) { gx =>
-          // The weight of the incoming edges plus the attribute of their sources.
-          gx.aggregateMessages[Double](
-            ctx => {
-              assert(ctx.attr._1 == 1)
-              ctx.sendToDst(ctx.attr._2 + ctx.srcAttr)
-            },
-            _ + _)
-        }
+        val result =
+          GraphXAdapter.run(g, checkpointer, vertices, edges, "sum", Encoders.scalaDouble) { gx =>
+            // The weight of the incoming edges plus the attribute of their sources.
+            gx.aggregateMessages[Double](
+              ctx => {
+                assert(ctx.attr._1 == 1)
+                ctx.sendToDst(ctx.attr._2 + ctx.srcAttr)
+              },
+              _ + _)
+          }
         // x is the position of the name: a = 0, b = 1, c = 2, d = 3.
-        assert(
-          byName(g, result) == Map("a" -> 5.0, "b" -> 1.0, "c" -> 3.0, "e" -> 7.0),
-          kind)
+        assert(byName(g, result) == Map("a" -> 5.0, "b" -> 1.0, "c" -> 3.0, "e" -> 7.0), kind)
       }
     }
   }
@@ -155,8 +158,13 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
       checkError(
         exception = intercept[AnalysisException] {
           GraphXAdapter.run(
-            stringGraph, checkpointer, Attr.unit, Attr.unit, "ID", Encoders.scalaInt) {
-            gx => outDegrees(gx)
+            stringGraph,
+            checkpointer,
+            Attr.unit,
+            Attr.unit,
+            "ID",
+            Encoders.scalaInt) { gx =>
+            outDegrees(gx)
           }
         },
         condition = "COLUMN_ALREADY_EXISTS",
@@ -165,12 +173,10 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
   }
 
   test("null IDs") {
-    val nullVertex = GraphFrame(
-      Seq(Some(1L), None).toDF(ID),
-      Seq.empty[(Long, Long)].toDF(SRC, DST))
-    val nullEdge = GraphFrame(
-      Seq(1L, 2L).toDF(ID),
-      Seq((Some(1L), Some(2L)), (Some(1L), None)).toDF(SRC, DST))
+    val nullVertex =
+      GraphFrame(Seq(Some(1L), None).toDF(ID), Seq.empty[(Long, Long)].toDF(SRC, DST))
+    val nullEdge =
+      GraphFrame(Seq(1L, 2L).toDF(ID), Seq((Some(1L), Some(2L)), (Some(1L), None)).toDF(SRC, DST))
     Seq(
       nullVertex -> Map("dataFrameKind" -> "vertices", "columns" -> s"`$ID`"),
       nullEdge -> Map("dataFrameKind" -> "edges", "columns" -> s"`$SRC`, `$DST`")).foreach {
@@ -179,10 +185,11 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
           withCheckpointer { checkpointer =>
             checkError(
               exception = intercept[SparkRuntimeException] {
-                GraphXAdapter.run(
-                  g, checkpointer, Attr.unit, Attr.unit, "r", Encoders.scalaInt) {
-                  gx => outDegrees(gx)
-                }.collect()
+                GraphXAdapter
+                  .run(g, checkpointer, Attr.unit, Attr.unit, "r", Encoders.scalaInt) { gx =>
+                    outDegrees(gx)
+                  }
+                  .collect()
               },
               condition = "GRAPH_INVALID.NULL_IDS",
               parameters = parameters)
@@ -271,7 +278,12 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
       (1 to 30).foreach { batch =>
         withCheckpointer { checkpointer =>
           val result = GraphXAdapter.run(
-            g, checkpointer, Attr.unit, Attr.unit, "label", Encoders.scalaLong) { gx =>
+            g,
+            checkpointer,
+            Attr.unit,
+            Attr.unit,
+            "label",
+            Encoders.scalaLong) { gx =>
             LabelPropagation.run(gx, 5).vertices
           }
           assert(result.count() == names.size)
@@ -293,14 +305,15 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
     try {
       val beforeIds = sc.getPersistentRDDs.keySet
       withCheckpointer { checkpointer =>
-        GraphXAdapter.run(
-          stringGraph, checkpointer, Attr.unit, Attr.unit, "label", Encoders.scalaLong) {
-          gx =>
-            // Created during the run, but not from the graph of the run.
-            during = otherGraph()
-            during.vertices.count()
-            LabelPropagation.run(gx, 5).vertices
-        }.collect()
+        GraphXAdapter
+          .run(stringGraph, checkpointer, Attr.unit, Attr.unit, "label", Encoders.scalaLong) {
+            gx =>
+              // Created during the run, but not from the graph of the run.
+              during = otherGraph()
+              during.vertices.count()
+              LabelPropagation.run(gx, 5).vertices
+          }
+          .collect()
       }
       assert(beforeIds.subsetOf(sc.getPersistentRDDs.keySet))
       Seq(before, during).foreach { other =>
@@ -321,10 +334,14 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
       withCheckpointer { checkpointer =>
         val e = intercept[IllegalStateException] {
           GraphXAdapter.run(
-            stringGraph, checkpointer, Attr.unit, Attr.unit, "r", Encoders.scalaInt) {
-            gx =>
-              gx.mapVertices((_, _) => 1).cache().vertices.count()
-              throw new IllegalStateException("boom")
+            stringGraph,
+            checkpointer,
+            Attr.unit,
+            Attr.unit,
+            "r",
+            Encoders.scalaInt) { gx =>
+            gx.mapVertices((_, _) => 1).cache().vertices.count()
+            throw new IllegalStateException("boom")
           }
         }
         assert(e.getMessage == "boom")
@@ -336,10 +353,11 @@ class GraphXAdapterSuite extends QueryTest with GraphFrameTestBase {
     val conf = spark.sparkContext.conf
     val key = "spark.graphx.pregel.checkpointInterval"
     def runOnce(): Unit = withCheckpointer { checkpointer =>
-      GraphXAdapter.run(
-        stringGraph, checkpointer, Attr.unit, Attr.unit, "degree", Encoders.scalaInt) {
-        gx => outDegrees(gx)
-      }.collect()
+      GraphXAdapter
+        .run(stringGraph, checkpointer, Attr.unit, Attr.unit, "degree", Encoders.scalaInt) { gx =>
+          outDegrees(gx)
+        }
+        .collect()
     }
     def warnings(): Seq[String] = {
       val appender = new LogAppender("pregel checkpoints")

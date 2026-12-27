@@ -29,7 +29,7 @@ import org.apache.spark.internal.LogKeys.{COUNT, DATABASE_NAME, ERROR, TABLE_NAM
 import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.analysis.ResolvedIdentifier
-import org.apache.spark.sql.catalyst.catalog.{CatalogStatistics, CatalogTable, CatalogTablePartition, ExternalCatalogUtils}
+import org.apache.spark.sql.catalyst.catalog.{CatalogStatistics, CatalogTable, CatalogTablePartition, ExternalCatalogUtils, HiveTableRelation}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
@@ -39,7 +39,8 @@ import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{QueryExecution, RemoveShuffleFiles}
-import org.apache.spark.sql.execution.datasources.{DataSourceUtils, InMemoryFileIndex}
+import org.apache.spark.sql.execution.datasources.{DataSourceUtils, InMemoryFileIndex,
+  LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.v2.ExtractV2CatalogAndIdentifier
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.internal.{SessionState, SQLConf}
@@ -489,6 +490,10 @@ object CommandUtils extends Logging {
   // uncaches plans that reference the provided table/view by plan
   // if the passed relation is a DSv2 relation without time travel,
   // this method invalidates all cache entries for the given table by name (including time travel)
+  // if the passed relation is a direct read of a table's LogicalRelation or HiveTableRelation, as
+  // for a V1 data source table or a Hive table, not a view, and `cascade` is true, this method also
+  // uncaches the plans that read the same catalog table, such as plans analyzed with other
+  // CHAR/VARCHAR typing, which do not match by plan
   def uncacheTableOrView(
       sparkSession: SparkSession,
       relation: LogicalPlan,
@@ -497,6 +502,8 @@ object CommandUtils extends Logging {
       case r @ ExtractV2CatalogAndIdentifier(catalog, ident) if r.timeTravelSpec.isEmpty =>
         val nameParts = ident.toQualifiedNameParts(catalog)
         uncacheTableOrView(sparkSession, nameParts, cascade)
+      case CatalogTableRead(r) if cascade =>
+        sparkSession.sharedState.cacheManager.uncacheByTableRelation(sparkSession, r)
       case _ =>
         uncacheQuery(sparkSession, relation, cascade)
     }
@@ -519,13 +526,43 @@ object CommandUtils extends Logging {
   // recaches all plans that reference the provided table/view by plan
   // if the passed relation is a DSv2 relation without time travel,
   // this method recaches all cache entries for the given table by name (including time travel)
+  // if the passed relation is a direct read of a table's LogicalRelation or HiveTableRelation, as
+  // for a V1 data source table or a Hive table, not a view, this method also recaches the plans
+  // that read the same catalog table, such as plans analyzed with other CHAR/VARCHAR typing, which
+  // do not match by plan, and first refreshes the file indexes of the table that they read
   def recacheTableOrView(sparkSession: SparkSession, relation: LogicalPlan): Unit = {
     EliminateSubqueryAliases(relation) match {
       case r @ ExtractV2CatalogAndIdentifier(catalog, ident) if r.timeTravelSpec.isEmpty =>
         val nameParts = ident.toQualifiedNameParts(catalog)
         sparkSession.sharedState.cacheManager.recacheTableOrView(sparkSession, nameParts)
+      case CatalogTableRead(r) =>
+        sparkSession.sharedState.cacheManager.recacheByTableRelation(sparkSession, r)
       case _ =>
         sparkSession.sharedState.cacheManager.recacheByPlan(sparkSession, relation)
+    }
+  }
+
+  /**
+   * Extracts the relation of a catalog table, the `LogicalRelation` of a V1 data source table or
+   * a converted Hive table, or the [[HiveTableRelation]] of a Hive table, from a resolved read
+   * of the table without its subquery aliases: the relation itself, or the relation under the
+   * read-side CHAR/VARCHAR padding projection that ApplyCharTypePadding adds, which keeps one
+   * column per column of the relation. A view, or any other plan, does not match.
+   */
+  private object CatalogTableRead {
+    def unapply(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+      case TableRelation(r) => Some(r)
+      case Project(projectList, TableRelation(r))
+          if projectList.map(_.name) == r.output.map(_.name) => Some(r)
+      case _ => None
+    }
+
+    private object TableRelation {
+      def unapply(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+        case r @ LogicalRelationWithTable(_, Some(_)) => Some(r)
+        case r: HiveTableRelation => Some(r)
+        case _ => None
+      }
     }
   }
 

@@ -717,6 +717,27 @@ class SparkConnectClientSuite extends ConnectFunSuite {
     assert(reattachableIter.resultComplete)
   }
 
+  Seq(false, true).foreach { reattachable =>
+    test(
+      s"ExecutePlan hasNext invalidates a server-closed session (reattachable=$reattachable)") {
+      startDummyServer(0)
+      val builder = SparkConnectClient
+        .builder()
+        .connectionString(s"sc://localhost:${server.getPort}")
+      if (reattachable) builder.enableReattachableExecute()
+      else builder.disableReattachableExecute()
+      client = builder.build()
+      val description = "Session was closed."
+      service.errorToThrowOnExecute = Some(
+        SparkConnectSessionValidationSuite.rpcError("INVALID_HANDLE.SESSION_CLOSED", description))
+
+      val iter = client.execute(buildPlan("select 1"))
+      val error = intercept[SparkException](iter.hasNext)
+      assert(error.getMessage.contains(description))
+      assert(!client.isSessionValid)
+    }
+  }
+
   private val INVALID_HOST = "host.invalid"
 
   private def createUnresolvableHostChannel = {

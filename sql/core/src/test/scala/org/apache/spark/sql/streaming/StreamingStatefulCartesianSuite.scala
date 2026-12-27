@@ -21,11 +21,15 @@ import scala.collection.mutable
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
-import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, RoundRobinPartitioning}
+import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, PartitioningCollection,
+  RoundRobinPartitioning, UnknownPartitioning}
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.exchange.{REQUIRED_BY_STATEFUL_OPERATOR, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.CartesianProductExec
-import org.apache.spark.sql.execution.streaming.operators.stateful.StreamingGlobalLimitExec
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StreamingDeduplicateExec,
+  StreamingGlobalLimitExec}
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
+import org.apache.spark.sql.execution.streaming.runtime.InsertShuffleBeforeStatefulCartesianProduct
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions.{array, explode, lit, udf}
@@ -139,7 +143,24 @@ class StreamingStatefulCartesianSuite extends StreamTest with StatefulCartesianE
       case c: CartesianProductExec => c.children.collectFirst { case s: ShuffleExchangeExec => s }
     }.flatten
 
-  /** Asserts the inserted shuffle keeps the stateful side's 2 partitions. */
+  /** Asserts the side the rule shuffled declares no partition count, so the fallback ran. */
+  private val assertShuffledSideDeclaresNoCount: AssertOnQuery = AssertOnQuery { q =>
+    val plan = q.lastExecution.executedPlan
+    val shuffle = shuffleUnderCartesian(plan)
+      .getOrElse(fail(s"no shuffle under the Cartesian product:\n$plan"))
+    assert(shuffle.child.outputPartitioning == UnknownPartitioning(0), s"plan:\n$plan")
+    true
+  }
+
+  /** The plan without the shuffle the rule put under the Cartesian product, to apply it again. */
+  private def withoutInsertedShuffle(plan: SparkPlan): SparkPlan = plan.transformUp {
+    case c: CartesianProductExec => c.withNewChildren(c.children.map {
+      case s: ShuffleExchangeExec => s.child
+      case other => other
+    })
+  }
+
+  /** Asserts the inserted shuffle has one partition per state partition (2 in these tests). */
   private def assertInsertedShuffle(keepsHashPartitioning: Boolean): AssertOnQuery =
     AssertOnQuery { q =>
       val plan = q.lastExecution.executedPlan
@@ -251,6 +272,127 @@ class StreamingStatefulCartesianSuite extends StreamTest with StatefulCartesianE
           assert(shuffle.outputPartitioning.numPartitions == 1, s"plan:\n$plan")
           true
         })
+    }
+  }
+
+  test("shuffle: stateful side with no declared partitioning keeps every row and its state") {
+    withSQLConf(
+        SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        shuffleEnabledKey -> "true") {
+      val input = MemoryStream[Int]
+      // flatMapGroupsWithState reports Spark's default UnknownPartitioning(0).
+      val runningCount = (key: Int, values: Iterator[Int], state: GroupState[Long]) => {
+        val count = state.getOption.getOrElse(0L) + values.size
+        state.update(count)
+        Iterator((key, count))
+      }
+      val counts = input.toDS().groupByKey(identity)
+        .flatMapGroupsWithState(OutputMode.Append(), GroupStateTimeout.NoTimeout())(runningCount)
+      val static = spark.range(0, 2, 1, numPartitions = 3)
+      testStream(counts.crossJoin(static), OutputMode.Append())(
+        AddData(input, 1, 1, 2),
+        CheckNewAnswer((1, 2L, 0L), (1, 2L, 1L), (2, 1L, 0L), (2, 1L, 1L)),
+        assertShuffledSideDeclaresNoCount,
+        assertInsertedShuffle(keepsHashPartitioning = false),
+        AssertOnQuery { q =>
+          // The state partition count sizes the fallback, not spark.sql.shuffle.partitions.
+          val plan = withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "5") {
+            InsertShuffleBeforeStatefulCartesianProduct(
+              withoutInsertedShuffle(q.lastExecution.executedPlan))
+          }
+          val partitioning = shuffleUnderCartesian(plan)
+            .getOrElse(fail(s"no shuffle under the Cartesian product:\n$plan")).outputPartitioning
+          assert(partitioning.numPartitions == 2, s"partitioning: $partitioning")
+          true
+        },
+        AddData(input, 1),
+        CheckNewAnswer((1, 3L, 0L), (1, 3L, 1L)))
+    }
+  }
+
+  test("shuffle: union over a stateful side keeps every row") {
+    withSQLConf(
+        SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        shuffleEnabledKey -> "true") {
+      val deduped = MemoryStream[Int]
+      val plain = MemoryStream[Int]
+      // The union reports UnknownPartitioning(0) whatever spark.sql.unionOutputPartitioning is
+      // set to: its deduplicated and plain branches share no partitioning.
+      val unioned = deduped.toDS().dropDuplicates().union(plain.toDS())
+      val static = spark.range(0, 2, 1, numPartitions = 3)
+      testStream(unioned.crossJoin(static))(
+        AddData(deduped, 1, 1, 2),
+        AddData(plain, 3),
+        CheckAnswer((1, 0L), (1, 1L), (2, 0L), (2, 1L), (3, 0L), (3, 1L)),
+        assertShuffledSideDeclaresNoCount,
+        assertInsertedShuffle(keepsHashPartitioning = false))
+    }
+  }
+
+  test("shuffle: keeps a hash partitioning whose count differs from the state partition count") {
+    withSQLConf(
+        SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        shuffleEnabledKey -> "true") {
+      val input = MemoryStream[Int]
+      val static = spark.range(0, 2, 1, numPartitions = 2)
+      testStream(input.toDS().dropDuplicates().crossJoin(static))(
+        AddData(input, 1, 2),
+        CheckAnswer((1, 0L), (1, 1L), (2, 0L), (2, 1L)),
+        AssertOnQuery { q =>
+          // No real query produces a hash partitioning whose count differs from the state
+          // partition count: a stateful operator that hash-partitions its input requires one
+          // partition per state partition.
+          // So take the planned query, drop the shuffle the rule inserted, give the dedup's input
+          // 3 hash partitions while its state keeps 2, and apply the rule again.
+          val rewritten = withoutInsertedShuffle(q.lastExecution.executedPlan).transformUp {
+            case e: ShuffleExchangeExec if e.shuffleOrigin == REQUIRED_BY_STATEFUL_OPERATOR =>
+              val h = e.outputPartitioning.asInstanceOf[HashPartitioning]
+              ShuffleExchangeExec(HashPartitioning(h.expressions, 3), e.child,
+                REQUIRED_BY_STATEFUL_OPERATOR)
+          }
+          val dedup = rewritten.collectFirst { case d: StreamingDeduplicateExec => d }
+            .getOrElse(fail(s"no StreamingDeduplicateExec in the rewritten plan:\n$rewritten"))
+          assert(dedup.outputPartitioning.numPartitions == 3, s"plan:\n$rewritten")
+          assert(dedup.stateInfo.get.numPartitions == 2, s"plan:\n$rewritten")
+          val plan = InsertShuffleBeforeStatefulCartesianProduct(rewritten)
+          val partitioning = shuffleUnderCartesian(plan)
+            .getOrElse(fail(s"no shuffle under the Cartesian product:\n$plan")).outputPartitioning
+          assert(partitioning.isInstanceOf[HashPartitioning], s"partitioning: $partitioning")
+          assert(partitioning.numPartitions == 3, s"partitioning: $partitioning")
+          true
+        })
+    }
+  }
+
+  test("shuffle: round-robin over the partitioning collection of a stream-stream inner join") {
+    withSQLConf(
+        SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        shuffleEnabledKey -> "true") {
+      val left = MemoryStream[Int]
+      val right = MemoryStream[Int]
+      // Keep both join keys in the output: a projection that drops one would narrow the
+      // collection to a single reusable hash partitioning.
+      val joined = left.toDF().join(right.toDF().toDF("r"), $"value" === $"r")
+      val static = spark.range(0, 2, 1, numPartitions = 3)
+      testStream(joined.crossJoin(static))(
+        MultiAddData(left, 1, 2)(right, 2, 3),
+        CheckAnswer((2, 2, 0L), (2, 2, 1L)),
+        AssertOnQuery { q =>
+          val plan = q.lastExecution.executedPlan
+          val join = plan.collectFirst { case j: StreamingSymmetricHashJoinExec => j }
+            .getOrElse(fail(s"no stream-stream join:\n$plan"))
+          assert(join.outputPartitioning.isInstanceOf[PartitioningCollection], s"plan:\n$plan")
+          true
+        },
+        assertInsertedShuffle(keepsHashPartitioning = false))
     }
   }
 }

@@ -47,14 +47,14 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
   import DataSourceV2Implicits._
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan transformDown {
-    case a @ AppendData(r: DataSourceV2Relation, query, options, _, _, None, _) =>
+    case a @ AppendData(r: DataSourceV2Relation, query, options, _, _, None, _, _) =>
       val writeOptions = mergeOptions(options, r.options.asCaseSensitiveMap.asScala.toMap)
       val writeBuilder = newWriteBuilder(r.table, writeOptions, query.schema)
       val write = writeBuilder.build()
       val newQuery = DistributionAndOrderingUtils.prepareQuery(write, query, r.funCatalog)
       a.copy(write = Some(write), query = newQuery)
 
-    case m @ InsertOnlyMerge(r: DataSourceV2Relation, query, None, _) =>
+    case m @ InsertOnlyMerge(r: DataSourceV2Relation, query, _, None, _) =>
       val writeOptions = r.options.asCaseSensitiveMap.asScala.toMap
       val writeBuilder = newWriteBuilder(r.table, writeOptions, query.schema)
       val write = writeBuilder.build()
@@ -62,7 +62,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       m.copy(write = Some(write), query = newQuery)
 
     case o @ OverwriteByExpression(
-        r: DataSourceV2Relation, deleteExpr, query, options, _, _, None, _) =>
+        r: DataSourceV2Relation, deleteExpr, query, options, _, _, None, _, _) =>
       // fail if any filter cannot be converted. correctness depends on removing all matching data.
       val predicates = splitConjunctivePredicates(deleteExpr).flatMap { pred =>
         val predicate = DataSourceV2Strategy.translateFilterV2(pred)
@@ -87,7 +87,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       val newQuery = DistributionAndOrderingUtils.prepareQuery(write, query, r.funCatalog)
       o.copy(write = Some(write), query = newQuery)
 
-    case o @ OverwritePartitionsDynamic(r: DataSourceV2Relation, query, options, _, _, None) =>
+    case o @ OverwritePartitionsDynamic(r: DataSourceV2Relation, query, options, _, _, None, _) =>
       val table = r.table
       val writeOptions = mergeOptions(options, r.options.asCaseSensitiveMap.asScala.toMap)
       val writeBuilder = newWriteBuilder(table, writeOptions, query.schema)
@@ -112,7 +112,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       val newQuery = DistributionAndOrderingUtils.prepareQuery(write, query, r.funCatalog)
       WriteToDataSourceV2(Some(r), microBatchWrite, newQuery, customMetrics)
 
-    case rd @ ReplaceData(r: DataSourceV2Relation, _, query, _, projections, _, None) =>
+    case rd @ ReplaceData(r: DataSourceV2Relation, _, query, _, projections, _, _, None) =>
       val narrowRows = hasNarrowRows(rd)
       validateWriteRelation(rd, narrowRows)
       val (rowSchema, columnUpdateSchema) =
@@ -126,7 +126,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       val newQuery = DistributionAndOrderingUtils.prepareQuery(write, query, r.funCatalog)
       rd.copy(write = Some(write), query = newQuery)
 
-    case wd @ WriteDelta(r: DataSourceV2Relation, _, query, _, projections, _, None) =>
+    case wd @ WriteDelta(r: DataSourceV2Relation, _, query, _, projections, _, _, None) =>
       val narrowRows = hasNarrowRows(wd)
       validateWriteRelation(wd, narrowRows)
       val writeOptions = mergeOptions(Map.empty, r.options.asCaseSensitiveMap.asScala.toMap)

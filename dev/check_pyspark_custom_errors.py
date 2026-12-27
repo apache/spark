@@ -167,7 +167,7 @@ if __name__ == "__main__":
         "StreamingQueryException",
         "UnsupportedOperationException",
     ]
-    internal_error_list = ["RetryException", "StopIteration"]
+    internal_error_list = ["RetryException", "StopIteration", "LookupContractViolation"]
     pyspark_error_list += connect_error_list
     pyspark_error_list += internal_error_list
 

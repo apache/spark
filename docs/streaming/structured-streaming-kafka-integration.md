@@ -522,7 +522,10 @@ The following configurations are optional:
   <td>Minimum number of offsets to be processed per trigger interval. The specified total number of
   offsets will be proportionally split across topicPartitions of different volume. Note, if the
   maxTriggerDelay is exceeded, a trigger will be fired even if the number of available offsets
-  doesn't reach minOffsetsPerTrigger.</td>
+  doesn't reach minOffsetsPerTrigger. This option is ignored when Trigger.AvailableNow is used:
+  such a query processes all data available when it starts, so its last batch can have fewer
+  offsets than minOffsetsPerTrigger, while maxOffsetsPerTrigger, if set, still limits each
+  batch.</td>
 </tr>
 <tr>
   <td>maxTriggerDelay</td>
@@ -530,7 +533,8 @@ The following configurations are optional:
   <td>15m</td>
   <td>streaming query</td>
   <td>Maximum amount of time for which trigger can be delayed between two triggers provided some
-  data is available from the source. This option is only applicable if minOffsetsPerTrigger is set.</td>
+  data is available from the source. This option is only applicable if minOffsetsPerTrigger is set.
+  This option is ignored when Trigger.AvailableNow is used.</td>
 </tr>
 <tr>
   <td>minPartitions</td>

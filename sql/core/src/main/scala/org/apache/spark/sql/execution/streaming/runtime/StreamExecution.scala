@@ -215,9 +215,6 @@ abstract class StreamExecution(
   /* Get the call site in the caller thread; will pass this into the micro batch thread */
   private val callSite = Utils.getCallSite()
 
-  /* Make sure we propagate the ArtifactSet to the micro batch thread. */
-  private val jobArtifactState = JobArtifactSet.getCurrentJobArtifactState.orNull
-
   /** Used to report metrics to coda-hale. This uses id for easier tracking across restarts. */
   lazy val streamMetrics = new MetricsReporter(
     this, s"spark.streaming.${Option(name).getOrElse(id)}")
@@ -233,7 +230,22 @@ abstract class StreamExecution(
         // To fix call site like "run at <unknown>:0", we bridge the call site from the caller
         // thread to this micro batch thread
         sparkSession.sparkContext.setCallSite(callSite)
-        runStream()
+        // The batches run in `sparkSessionForStream`, a clone of the session with its own copy
+        // of the artifacts. `SQLExecution` applies its artifact state only to run the jobs, but
+        // the batches are planned before that, and some plan nodes keep the state they are built
+        // with, for example the Python UDFs. Only the state is set here; the jobs get the
+        // session's class loader in `SQLExecution`.
+        // TODO(SPARK-61998): With artifact isolation on, each run gives its Python workers its
+        //  own artifact UUID, so each executor that runs its Python tasks keeps one more Python
+        //  worker pool until it stops.
+        if (sparkSessionForStream.sessionState.conf.getConf(
+            SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED)) {
+          JobArtifactSet.withActiveJobArtifactState(sparkSessionForStream.artifactManager.state) {
+            runStream()
+          }
+        } else {
+          runStream()
+        }
       }
     }
 
@@ -366,15 +378,7 @@ abstract class StreamExecution(
         getLatestExecutionContext().updateStatusMessage("Stopped")
       case e: Throwable =>
         val message = if (e.getMessage == null) "" else e.getMessage
-        val cause = if (e.isInstanceOf[ForeachBatchUserFuncException] ||
-          e.isInstanceOf[ForeachUserFuncException]) {
-          // We want to maintain the current way users get the causing exception
-          // from the StreamingQueryException.
-          // Hence the ForeachBatch/Foreach exception is unwrapped here.
-          e.getCause
-        } else {
-          e
-        }
+        val cause = StreamExecution.queryFailureCause(e)
 
         try {
           streamDeathCause = new StreamingQueryException(
@@ -559,7 +563,7 @@ abstract class StreamExecution(
     }
   }
 
-  private def isInterruptedByStop(e: Throwable, sc: SparkContext): Boolean = {
+  protected def isInterruptedByStop(e: Throwable, sc: SparkContext): Boolean = {
     if (state.get == TERMINATED) {
       StreamExecution.isInterruptionException(e, sc)
     } else {
@@ -859,8 +863,14 @@ object StreamExecution {
     classOf[InterruptedIOException].getName,
     classOf[ClosedByInterruptException].getName)
   val PROXY_ERROR = (
-    "py4j.protocol.Py4JJavaError: An error occurred while calling" +
-      s"((.|\\r\\n|\\r|\\n)*)(${IO_EXCEPTION_NAMES.mkString("|")})").r
+    "(?s)py4j.protocol.Py4JJavaError: An error occurred while calling" +
+      s"(.*)(${IO_EXCEPTION_NAMES.mkString("|")})").r
+
+  def queryFailureCause(e: Throwable): Throwable = e match {
+    // Unwrapped so that users keep getting the exception their foreach function threw.
+    case _: ForeachBatchUserFuncException | _: ForeachUserFuncException => e.getCause
+    case _ => e
+  }
 
   @scala.annotation.tailrec
   def isInterruptionException(e: Throwable, sc: SparkContext): Boolean = {

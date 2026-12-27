@@ -19,12 +19,14 @@ package org.apache.spark.sql.catalyst.analysis
 
 import scala.jdk.CollectionConverters._
 
+import org.apache.logging.log4j.Level
+
 import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Rand, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.{Literal, Rand, ScalarSubquery}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Distinct,
@@ -37,11 +39,26 @@ import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
 import org.apache.spark.sql.connector.catalog.TableCapability.{BATCH_READ, EXTERNAL_LOOKUP}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation,
   ExternalLookupRelation}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.OutputMode
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class FormExternalLookupJoinSuite extends AnalysisTest {
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    SQLConf.get.setConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED, true)
+  }
+
+  override def afterAll(): Unit = {
+    try {
+      SQLConf.get.unsetConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED)
+    } finally {
+      super.afterAll()
+    }
+  }
+
   // The stream side of a stream-static join.
   private val stream = LocalRelation(Seq($"streamTenant".int, $"streamId".int), isStreaming = true)
   // A lookup-only table has no batch scan, so it reaches the join as this placeholder.
@@ -383,6 +400,90 @@ class FormExternalLookupJoinSuite extends AnalysisTest {
         JoinHint.NONE)).foreach { join =>
       assert(!join.resolved)
       CheckExternalLookupJoin(join)
+    }
+  }
+
+  // The levels and messages of the events that `rule` logged while `f` ran, at `level` or above,
+  // that the EXTERNAL_LOOKUP hint is ignored because external lookup joins are disabled.
+  private def disabledHintEvents(rule: AnyRef, level: Level)(f: => Unit): Seq[(Level, String)] = {
+    val appender = new LogAppender("the EXTERNAL_LOOKUP hint ignored while disabled")
+    appender.setThreshold(level)
+    withLogAppender(appender,
+        loggerNames = Seq(rule.getClass.getName.stripSuffix("$")),
+        level = Some(level)) {
+      f
+    }
+    appender.loggingEvents.map(e => (e.getLevel, e.getMessage.getFormattedMessage))
+      .filter(_._2.contains(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key))
+      .toSeq
+  }
+
+  test("with external lookup joins disabled, the hint is removed with a warning") {
+    val dual = tableWith(BATCH_READ, EXTERNAL_LOOKUP)
+    val other = LocalRelation($"k".int, $"k2".int)
+    Seq(
+      // A hint that would make the join an external lookup join.
+      stream.join(dual.hint("external_lookup"), Inner, Some(stream.output(1) === dual.output(1))),
+      // Its parameters are not checked: an unsupported option, and a relation that is not found.
+      stream.join(dual.hint("external_lookup", Literal("unknown_option=1"), $"missing"), Inner,
+        Some(stream.output(1) === dual.output(1))),
+      // A hint that would fail validation as on the lookup side of no join.
+      stream.join(other, Inner, Some(stream.output(1) === other.output(0)))
+        .select(other.output(1)).hint("external_lookup")).foreach { plan =>
+      withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+        val warnings = disabledHintEvents(ResolveExternalLookupHint, Level.WARN) {
+          val analyzed = analyze(plan)
+          assert(!analyzed.exists(_.isInstanceOf[ExternalLookupHint]), analyzed)
+          CheckExternalLookupJoin(analyzed)
+          assert(FormExternalLookupJoin(analyzed) == analyzed)
+        }
+        assert(warnings == Seq(Level.WARN -> ("The EXTERNAL_LOOKUP hint is ignored because " +
+          s"${SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key} is false.")))
+      }
+    }
+  }
+
+  test("with external lookup joins disabled, every join stays an ordinary join, also in a plan " +
+      "analyzed while they were enabled") {
+    val dual = tableWith(BATCH_READ, EXTERNAL_LOOKUP)
+    val other = LocalRelation($"k".int, $"k2".int)
+    val (cteDef, ref) = cteOf(lookupOnly, "lk", materialized = Some(true))
+    // Each plan is analyzed while external lookup joins are enabled.
+    val eligible = Seq(innerJoinOnId(lookupOnly), innerJoinOnId(lookupHint(dual)))
+    val ineligible = Seq(
+      Join(lookupOnly, stream, Inner, Some(idsEqual), JoinHint.NONE),
+      Join(stream, lookupOnly, FullOuter, Some(idsEqual), JoinHint.NONE),
+      stream.join(other, Inner, Some(stream.output(1) === other.output(0)))
+        .select(other.output(1)).hint("external_lookup"),
+      WithCTE(innerJoinOnId(ref), Seq(cteDef)))
+    ineligible.foreach { plan =>
+      intercept[AnalysisException] {
+        CheckExternalLookupJoin(ResolveExternalLookupHint(plan))
+        CheckExternalLookupJoin.checkKeptCTEs(plan)
+      }
+    }
+    val plans = eligible ++ ineligible.map(ResolveExternalLookupHint(_))
+    withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+      plans.foreach { plan =>
+        CheckExternalLookupJoin(plan)
+        CheckExternalLookupJoin.checkKeptCTEs(plan)
+        assert(ExternalLookupJoinEligibility.lookupSidePlans(plan).isEmpty)
+        plan.foreach {
+          case join: Join =>
+            assert(ExternalLookupJoinEligibility(join) ==
+              ExternalLookupJoinEligibility.NotLookupJoin)
+          case _ =>
+        }
+        // The optimizer removes a hint left in such a plan in every micro-batch of a stream, so
+        // it logs that at debug level only.
+        val events = disabledHintEvents(FormExternalLookupJoin, Level.DEBUG) {
+          val formed = FormExternalLookupJoin(plan)
+          assert(!formed.exists(_.isInstanceOf[ExternalLookupJoin]), formed)
+          assert(!formed.exists(_.isInstanceOf[ExternalLookupHint]), formed)
+        }
+        assert(events.map(_._1) ==
+          plan.collect { case hint: ExternalLookupHint => Level.DEBUG })
+      }
     }
   }
 
