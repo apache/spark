@@ -19,8 +19,9 @@ package org.apache.spark.sql
 
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.encoders.{ExamplePoint, ExamplePointUDT}
-import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryCatalog, InMemoryRowLevelOperationTableCatalog, TableCatalog, TableInfo}
+import org.apache.spark.sql.catalyst.expressions.{ArrayTransform, CodegenObjectFactoryMode, CreateObjectValue, Expression, UnwrapUDT}
+import org.apache.spark.sql.catalyst.plans.logical.V2WriteCommand
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, DefaultValue, Identifier, InMemoryCatalog, InMemoryRowLevelOperationTableCatalog, TableCatalog, TableInfo}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation, SchemaRelationProvider, SimpleInsertSource}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -510,6 +511,85 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62167: SET VARIABLE and SQL functions do not convert a STRING attribute to UUID") {
+    withObjectAssignmentConf() {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        withUserDefinedFunction("object_uuid" -> false) {
+          val text = "'00000000-0000-0000-0000-000000000001'"
+          val uuid = s"CAST($text AS UUID)"
+          sql("CREATE FUNCTION object_uuid(o OBJECT<u UUID>) RETURNS STRING RETURN o.u::STRING")
+          sql("DECLARE OR REPLACE VARIABLE object_var OBJECT<u UUID>")
+          try {
+            assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION") {
+              sql(s"SET VARIABLE object_var = object('u', $text)")
+            }
+            assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION") {
+              sql(s"SELECT object_uuid(object('u', $text))")
+            }
+            sql(s"SET VARIABLE object_var = object('u', $uuid)")
+            checkAnswer(sql(s"SELECT object_var = object('u', $uuid)"), Row(true))
+            checkAnswer(
+              sql(s"SELECT object_uuid(object('u', $uuid)) = $text"), Row(true))
+          } finally {
+            sql("DROP TEMPORARY VARIABLE object_var")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62167: OBJECT column defaults of a DSv2 table") {
+    def defaults(table: String): Map[String, DefaultValue] =
+      spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[TableCatalog]
+        .loadTable(Identifier.of(Array.empty, table)).columns()
+        .map(c => c.name -> c.defaultValue).toMap
+    def ts(s: String): java.sql.Timestamp = java.sql.Timestamp.from(java.time.Instant.parse(s))
+    withObjectAssignmentConf() {
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+        withTable("testcat.d", "testcat.n") {
+          // The conversion to TIMESTAMP depends on the time zone, so it does not fold.
+          sql("""CREATE TABLE testcat.d (
+                |  id INT,
+                |  o OBJECT<d TIMESTAMP> DEFAULT object('d', DATE'2020-01-01'),
+                |  l OBJECT<l ARRAY<TIMESTAMP>> DEFAULT object('l', array(DATE'2020-01-01')),
+                |  a OBJECT<a BIGINT> DEFAULT object('A', 1),
+                |  s STRUCT<d: TIMESTAMP> DEFAULT named_struct('d', DATE'2020-01-01'))
+                |""".stripMargin)
+          val columns = defaults("d")
+          Seq("o", "l").foreach(c => assert(columns(c).getExpression == null, c))
+          assert(columns("o").getSql === "object('d', DATE'2020-01-01')")
+          Seq("a", "s").foreach(c => assert(columns(c).getExpression != null, c))
+          sql("INSERT INTO testcat.d (id) VALUES (1)")
+          sql("INSERT INTO testcat.d VALUES (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT)")
+          val t = ts("2020-01-01T08:00:00Z")
+          checkAnswer(
+            spark.table("testcat.d"),
+            Seq(1, 2).map(id => Row(id, Row(t), Row(Seq(t)), Row(1L), Row(t))))
+
+          withSQLConf("spark.sql.optimizer.datasourceV2ExprFolding" -> "false") {
+            sql("CREATE TABLE testcat.n " +
+              "(id INT, o OBJECT<a BIGINT> DEFAULT CAST(NULL AS OBJECT<a INT>))")
+            sql("INSERT INTO testcat.n VALUES (1, DEFAULT)")
+            checkAnswer(spark.table("testcat.n"), Row(1, null))
+          }
+        }
+        withTable("rowcat.d") {
+          // ALTER TABLE, UPDATE and MERGE.
+          sql("CREATE TABLE rowcat.d (id INT NOT NULL, o OBJECT<d TIMESTAMP>)")
+          sql("ALTER TABLE rowcat.d ALTER COLUMN o SET DEFAULT object('d', DATE'2020-01-01')")
+          sql("INSERT INTO rowcat.d VALUES (1, NULL)")
+          sql("UPDATE rowcat.d SET o = DEFAULT WHERE id = 1")
+          sql("MERGE INTO rowcat.d t USING (SELECT 2 AS id) s ON t.id = s.id " +
+            "WHEN NOT MATCHED THEN INSERT (id, o) VALUES (s.id, DEFAULT)")
+          val t = ts("2020-01-01T08:00:00Z")
+          checkAnswer(spark.table("rowcat.d"), Seq(Row(1, Row(t)), Row(2, Row(t))))
+        }
+      }
+    }
+  }
+
   test("SPARK-62167: named and positional calls bind an OBJECT default alike") {
     withObjectAssignmentConf() {
       withUserDefinedFunction("object_scalar" -> false, "object_table" -> false) {
@@ -553,6 +633,49 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             new TableInfo.Builder().withColumns(columns).build())
         source.writeTo("testcat.p").append()
         checkAnswer(spark.table("testcat.p"), Seq(points(3L), nullStruct(4L), Row(null)))
+      }
+    }
+  }
+
+  test("SPARK-62167: assignment rebuilds only the attributes with a UDT to unwrap") {
+    withObjectAssignmentConf() {
+      withTable("testcat.kept", "testcat.mixed") {
+        val udt = new ExamplePointUDT
+        def objectType(q: DataType, n: DataType): SqlObjectType = SqlObjectType(Array(
+          StructField("p", udt),
+          StructField("tags", ArrayType(StringType)),
+          StructField("q", q),
+          StructField("n", n)))
+        val (p, q) = (new ExamplePoint(1.0, 2.0), new ExamplePoint(3.0, 4.0))
+        val source = spark.createDataFrame(
+          java.util.Arrays.asList(Row(Row(p, Seq("x", null), q, 5)), Row(null)),
+          new StructType().add("o", objectType(udt, IntegerType)))
+        def append(table: String, column: SqlObjectType): Seq[Expression] = {
+          // SQL has no syntax for a UDT column.
+          spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[TableCatalog]
+            .createTable(
+              Identifier.of(Array.empty, table),
+              new TableInfo.Builder().withColumns(CatalogV2Util.structTypeToV2Columns(
+                new StructType().add("o", column))).build())
+          val executions = QueryTest.withQueryExecutionsCaptured(spark) {
+            source.writeTo(s"testcat.$table").append()
+          }
+          executions.flatMap(_.analyzed.collect { case w: V2WriteCommand => w.query })
+            .flatMap(_.flatMap(_.expressions)).flatMap(_.collect {
+              case e @ (_: ArrayTransform | _: CreateObjectValue | _: UnwrapUDT) => e
+            })
+        }
+
+        assert(append("kept", objectType(udt, LongType)).isEmpty)
+        checkAnswer(
+          spark.table("testcat.kept"), Seq(Row(Row(p, Seq("x", null), q, 5L)), Row(null)))
+
+        val rebuilt = append("mixed", objectType(ArrayType(DoubleType), LongType))
+        assert(rebuilt.map(_.getClass.getSimpleName).sorted ===
+          Seq("CreateObjectValue", "UnwrapUDT"))
+        checkAnswer(
+          spark.table("testcat.mixed"),
+          Seq(Row(Row(p, Seq("x", null), Seq(3.0, 4.0), 5L)), Row(null)))
       }
     }
   }
