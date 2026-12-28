@@ -58,7 +58,7 @@ import org.apache.spark.sql.execution.datasources.v2.CallExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.CASE_SENSITIVE
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DataType, DataTypes, IntegerType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, DataTypes, IntegerType, SqlObjectType, StructField, StructType}
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
@@ -803,6 +803,19 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
         "inputType" -> toSQLType(actualType),
         "requiredType" -> toSQLType(expectedType)),
       context = ExpectedContext(fragment = call, start = 0, stop = call.length - 1))
+  }
+
+  test("SPARK-62183: an OBJECT argument with an attribute that is NOT NULL") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      catalog.createProcedure(Identifier.of(Array("ns"), "proc"), SimpleObjectProcedure)
+      checkAnswer(sql("CALL cat.ns.proc(object('a', 1))"), Row(1))
+      checkAnswer(sql("CALL cat.ns.proc(object('a', nullif(1, 2)))"), Row(1))
+      Seq("object('b', 1)", "object('A', 1)", "object('a', 1L)", "named_struct('a', 1)")
+        .foreach { arg =>
+          val e = intercept[AnalysisException](sql(s"CALL cat.ns.proc($arg)"))
+          assert(e.getCondition === "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", arg)
+        }
+    }
   }
 
   test("save execution summary") {
@@ -2339,6 +2352,23 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     override def parameters: Array[ProcedureParameter] = Array(
       ProcedureParameter.in("d", DataTypes.DateType).build())
     override def call(input: InternalRow): java.util.Iterator[Scan] = Collections.emptyIterator
+  }
+
+  object SimpleObjectProcedure extends SimpleProcedure {
+    override def name: String = "object_input"
+    override def description: String = "returns the attribute of an OBJECT"
+    override def isDeterministic: Boolean = true
+    override def parameters: Array[ProcedureParameter] = Array(
+      ProcedureParameter
+        .in("in", SqlObjectType(Array(StructField("a", DataTypes.IntegerType))))
+        .build())
+
+    override def call(input: InternalRow): java.util.Iterator[Scan] = {
+      val result = Result(
+        new StructType().add("out", DataTypes.IntegerType),
+        Array(InternalRow(input.getStruct(0, 1).getInt(0))))
+      Collections.singleton[Scan](result).iterator()
+    }
   }
 
   object SimpleZeroParameterProcedure extends SimpleProcedure {

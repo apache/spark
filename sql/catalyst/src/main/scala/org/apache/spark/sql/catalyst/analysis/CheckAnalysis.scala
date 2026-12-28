@@ -287,6 +287,27 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     )
   }
 
+  private object UnsupportedPythonUDFInLambda {
+    def unapply(expression: Expression): Option[(HigherOrderFunction, PythonUDF)] = {
+      expression match {
+        case hof: HigherOrderFunction if hof.resolved &&
+            hof.functions.exists(_.exists(_.isInstanceOf[PythonUDF])) &&
+            !PythonUDF.hasFreeLambdaVariable(hof) =>
+          val unsupported = if (!conf.pythonUDFInHigherOrderFunctionEnabled ||
+              !PythonUDF.canRewritePythonUDFInLambda(hof)) {
+            val udfs = hof.functions.flatMap(_.collect { case u: PythonUDF => u })
+            Some(udfs.find(!PythonUDF.isElementwiseRewritableUDF(_)).getOrElse(udfs.head))
+          } else if (conf.legacyPandasConversionUDF) {
+            PythonUDF.arrowUDFWithUuidInput(hof.functions)
+          } else {
+            None
+          }
+          unsupported.map(hof -> _)
+        case _ => None
+      }
+    }
+  }
+
   private object ResolvedHigherOrderFunctionWithExternalUDF {
     def unapply(expression: Expression): Option[(HigherOrderFunction, Expression)] = {
       expression match {
@@ -639,19 +660,13 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           // (a UDF in a nested lambda is lifted out one level at a time), and a root's
           // `functions.exists` sees UDFs at every depth, so firing on inner HOFs too would
           // double-report and reject nests the rule actually handles.
-          case hof: HigherOrderFunction
-              if hof.resolved && hof.functions
-                .exists(_.exists(_.isInstanceOf[PythonUDF])) &&
-                !PythonUDF.hasFreeLambdaVariable(hof) &&
-                !(conf.pythonUDFInHigherOrderFunctionEnabled &&
-                  PythonUDF.canRewritePythonUDFInLambda(hof)) =>
-            // Name the offending UDF: the first one of an unsupported eval type if any (e.g. a
-            // pandas UDF), otherwise the first Python UDF in the lambdas.
-            val udfs = hof.functions.flatMap(_.collect { case u: PythonUDF => u })
-            val u = udfs.find(!PythonUDF.isElementwiseRewritableUDF(_)).getOrElse(udfs.head)
-            hof.failAnalysis(
-              errorClass = "UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF",
-              messageParameters = Map("funcName" -> toSQLExpr(u)))
+          //
+          // When spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled is on, analysis
+          // also rejects Arrow-optimized UDFs with UUID arguments even though the rule can lift
+          // them. The legacy pandas conversion can turn UUIDs into bytes. ArrowEvalPythonExec
+          // checks the setting again in the configuration it sends to the Python worker.
+          case UnsupportedPythonUDFInLambda(hof, udf) =>
+            throw QueryCompilationErrors.pythonUDFInLambdaError(udf, hof.origin)
 
           case ResolvedHigherOrderFunctionWithExternalUDF(hof, udf) =>
             hof.failAnalysis(

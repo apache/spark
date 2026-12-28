@@ -41,7 +41,7 @@ import org.apache.spark.sql.errors.DataTypeErrors.toSQLType
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructType, UpCastRule}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -163,9 +163,10 @@ trait V2WriteCommand
         val inType = CharVarcharUtils.getRawTypeWithNullability(inAttr).getOrElse(inAttr.dataType)
         val outType =
           CharVarcharUtils.getRawTypeWithNullability(outAttr).getOrElse(outAttr.dataType)
-        // names and types must match, nullability must be compatible
+        // names and types must match, nullability must be compatible, also in an OBJECT, where the
+        // optimizer can make an attribute NOT NULL
         inAttr.name == outAttr.name &&
-          DataType.equalsIgnoreCompatibleNullability(inType, outType) &&
+          UpCastRule.onlyWidensNullability(inType, outType) &&
           (outAttr.nullable || !inAttr.nullable)
     }
   }
@@ -2597,7 +2598,7 @@ case class Call(
 
     args.zip(params).zipWithIndex.collectFirst {
       case ((arg, param), idx)
-          if !DataType.equalsIgnoreCompatibleNullability(arg.dataType, param.dataType) =>
+          if !UpCastRule.onlyWidensNullability(arg.dataType, param.dataType) =>
         DataTypeMismatch(
           errorSubClass = "UNEXPECTED_INPUT_TYPE",
           messageParameters = Map(

@@ -170,7 +170,8 @@ object CollationTypeCoercion extends SQLConfHelper {
 
   /**
    * True when `from` and `to` differ inside an OBJECT type at any depth of nesting.
-   * Cast does not yet convert between distinct OBJECT types, so collation coercion leaves
+   * Cast does not yet convert between distinct OBJECT types, unless they differ only in field
+   * metadata and in values that become nullable, also nested ones, so collation coercion leaves
    * non-literal / non-null-cast OBJECT operands unchanged.
    */
   private def objectTypeChanged(from: DataType, to: DataType): Boolean = (from, to) match {

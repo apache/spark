@@ -4146,6 +4146,18 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
         self.assertEqual(list(r), [1, 2, 3])
         self.assertEqual([v for v in r], [1, 2, 3])
 
+    def test_variant_uuid(self):
+        metadata = bytes([1, 0, 0])
+        values = [uuid.UUID(int=0), uuid.UUID(int=2**128 - 1), uuid.UUID(bytes=bytes(range(16)))]
+        for value in values:
+            raw = bytes([20 << 2]) + value.bytes
+            variant = VariantVal(raw, metadata)
+            self.assertEqual(variant.toPython(), value)
+            self.assertEqual(variant.toJson(), f'"{value}"')
+            with self.assertRaises(PySparkValueError) as error:
+                VariantVal(raw[:-1], metadata).toPython()
+            self.assertEqual(error.exception.getCondition(), "MALFORMED_VARIANT")
+
     def test_variant_builder_size_limit(self):
         from pyspark.sql.variant_utils import VariantBuilder
 
@@ -4412,6 +4424,15 @@ class _IdsType(_IdStorage):
 
 
 class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
+    def test_variant_uuid_from_sql(self):
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            (row,) = self.spark.sql(
+                f"SELECT to_variant_object(named_struct('a', array(UUID '{value}', NULL)))"
+            ).collect()
+            self.assertEqual(row[0].toPython(), {"a": [value, None]})
+            self.assertEqual(row[0].toJson(), f'{{"a":["{value}",null]}}')
+
     def test_uuid_inference_with_column_names(self):
         value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
         rows = [(value,), (None,)]

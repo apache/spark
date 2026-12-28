@@ -15,6 +15,21 @@ FROM STREAM(streaming_sql_golden_object_enabled_source);
 
 REFRESH FLOW streaming_sql_golden_object_enabled_flow;
 
+DROP TABLE IF EXISTS streaming_sql_golden_object_append_sink;
+CREATE TABLE streaming_sql_golden_object_append_sink (v INT, shape STRING) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_append_flow AS
+INSERT INTO streaming_sql_golden_object_append_sink BY NAME
+SELECT v, typeof(object_append(object('v', v), 'b', 1)) AS shape
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+WHERE object_append(object('v', v), 'b', 1) = object('v', 2, 'b', 1);
+
+REFRESH FLOW streaming_sql_golden_object_append_flow;
+
+SELECT v, shape FROM streaming_sql_golden_object_append_sink ORDER BY v;
+
+DROP TABLE streaming_sql_golden_object_append_sink;
+
 DROP TABLE IF EXISTS streaming_sql_golden_object_eq_sink;
 CREATE TABLE streaming_sql_golden_object_eq_sink (v INT) USING parquet;
 
@@ -39,6 +54,33 @@ WHERE object('a', v) <=> object('a', 2);
 REFRESH FLOW streaming_sql_golden_object_eqns_flow;
 SELECT v FROM streaming_sql_golden_object_eqns_sink ORDER BY v;
 
+DROP TABLE IF EXISTS streaming_sql_golden_object_pick_sink;
+CREATE TABLE streaming_sql_golden_object_pick_sink (v INT, b BOOLEAN) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_pick_flow AS
+INSERT INTO streaming_sql_golden_object_pick_sink BY NAME
+SELECT v, object_pick(object('a', v, 'b', v * 10), 'b') = object('b', 10) AS b
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_pick_flow;
+SELECT v, b FROM streaming_sql_golden_object_pick_sink ORDER BY v;
+
+DROP TABLE streaming_sql_golden_object_pick_sink;
+
+-- A CAST that only makes an attribute nullable.
+DROP TABLE IF EXISTS streaming_sql_golden_object_cast_sink;
+CREATE TABLE streaming_sql_golden_object_cast_sink (v INT, a INT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_cast_flow AS
+INSERT INTO streaming_sql_golden_object_cast_sink BY NAME
+SELECT v, CAST(object('a', coalesce(v, 0)) AS OBJECT<a INT>).a AS a
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_cast_flow;
+SELECT v, a FROM streaming_sql_golden_object_cast_sink ORDER BY v;
+
+DROP TABLE streaming_sql_golden_object_cast_sink;
+
 DROP TABLE streaming_sql_golden_object_eq_sink;
 DROP TABLE streaming_sql_golden_object_eqns_sink;
 
@@ -54,6 +96,37 @@ REFRESH FLOW streaming_sql_golden_object_field_flow;
 SELECT a FROM streaming_sql_golden_object_field_sink ORDER BY a;
 
 DROP TABLE streaming_sql_golden_object_field_sink;
+
+-- GROUP BY an OBJECT (SPARK-62162). The second refresh reads the groups back from the state store.
+DROP TABLE IF EXISTS streaming_sql_golden_object_group_source;
+DROP TABLE IF EXISTS streaming_sql_golden_object_group_sink;
+CREATE TABLE streaming_sql_golden_object_group_source (
+  event_time TIMESTAMP, a INT, d DOUBLE) USING parquet;
+INSERT INTO streaming_sql_golden_object_group_source VALUES
+  (TIMESTAMP '2024-01-01 00:00:01', 1, 0.0D),
+  (TIMESTAMP '2024-01-01 00:00:02', 1, -0.0D),
+  (TIMESTAMP '2024-01-01 00:00:03', NULL, 0.0D);
+CREATE TABLE streaming_sql_golden_object_group_sink (
+  a INT, d DOUBLE, event_count BIGINT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_group_flow AS
+INSERT INTO streaming_sql_golden_object_group_sink BY NAME
+SELECT object('a', a, 'd', d).a AS a, object('a', a, 'd', d).d AS d, count(*) AS event_count
+FROM STREAM(streaming_sql_golden_object_group_source)
+  WATERMARK event_time DELAY OF INTERVAL 10 SECONDS
+GROUP BY window(event_time, '1 minute'), object('a', a, 'd', d);
+
+REFRESH FLOW streaming_sql_golden_object_group_flow;
+SELECT * FROM streaming_sql_golden_object_group_sink ORDER BY a;
+
+INSERT INTO streaming_sql_golden_object_group_source VALUES
+  (TIMESTAMP '2024-01-01 00:00:04', 1, 0.0D),
+  (TIMESTAMP '2024-01-01 00:10:00', 0, 0.0D);
+REFRESH FLOW streaming_sql_golden_object_group_flow;
+SELECT * FROM streaming_sql_golden_object_group_sink ORDER BY a;
+
+DROP TABLE streaming_sql_golden_object_group_source;
+DROP TABLE streaming_sql_golden_object_group_sink;
 DROP TABLE streaming_sql_golden_object_enabled_source;
 DROP TABLE streaming_sql_golden_object_enabled_sink;
 

@@ -484,7 +484,7 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
           assert(!Cast.canANSIStoreAssign(other, UuidType))
           assert(!Cast.canUpCast(UuidType, other))
           for ((from, to) <- Seq((other, UuidType), (UuidType, other))) {
-            val supported = other.isInstanceOf[StringType]
+            val supported = other.isInstanceOf[StringType] || other == VariantType
             assert(Cast.canCast(from, to) == supported)
             assert(Cast.canAnsiCast(from, to) == supported)
             assert(Cast.canTryCast(from, to) == supported)
@@ -502,13 +502,16 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val pairs = Seq(
         (UuidType, StringType),
+        (UuidType, VariantType),
+        (ArrayType(UuidType), VariantType),
+        (ArrayType(UuidType), ArrayType(VariantType)),
         (UuidType, CharType(40)),
         (UuidType, VarcharType(36)),
         (ArrayType(UuidType), ArrayType(StringType)),
         (MapType(StringType, UuidType), MapType(StringType, StringType)),
         (MapType(UuidType, IntegerType), MapType(StringType, IntegerType)),
         (new StructType().add("id", UuidType), new StructType().add("id", StringType)))
-      for ((uuid, string) <- pairs; (from, to) <- Seq((uuid, string), (string, uuid))) {
+      for ((uuid, other) <- pairs; (from, to) <- Seq((uuid, other), (other, uuid))) {
         val input = BoundReference(0, from, nullable = true)
         assert(TypeCoercion.implicitCast(input, to).isEmpty)
         assert(AnsiTypeCoercion.implicitCast(input, to).isEmpty)
@@ -589,10 +592,9 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
 
       def toJson(dt: DataType): TypeCheckResult =
         StructsToJson(Map.empty, Literal.create(null, dt), tz).checkInputDataTypes()
-      assert(toJson(struct) == cannotConvertToJson("id", UuidType))
-      assert(toJson(nested) == cannotConvertToJson("id", UuidType))
-      assert(toJson(array) == cannotConvertToJson("ids", UuidType))
-      assert(toJson(ArrayType(UuidType)) == cannotConvertToJson("to_json", UuidType))
+      Seq(struct, nested, array, ArrayType(UuidType)).foreach { dt =>
+        assert(toJson(dt).isSuccess)
+      }
       assert(toJson(mapKey) == cannotConvertToJson("m", MapType(UuidType, IntegerType)))
       assert(toJson(structKey) == cannotConvertToJson("m", MapType(struct, IntegerType)))
       assert(toJson(MapType(UuidType, IntegerType)) ==

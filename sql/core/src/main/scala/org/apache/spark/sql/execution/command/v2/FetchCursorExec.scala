@@ -23,12 +23,13 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{InternalRow, SqlScriptingContextManager}
 import org.apache.spark.sql.catalyst.analysis.{AnalysisErrorAt, FakeLocalCatalog, FakeSystemCatalog}
+import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, CursorReference, Expression, GenericInternalRow, Literal, VariableReference}
 import org.apache.spark.sql.errors.DataTypeErrorsBase
 import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
 import org.apache.spark.sql.execution.datasources.v2.LeafV2CommandExec
 import org.apache.spark.sql.scripting.{CursorFetching, CursorOpened}
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, SqlObjectType}
 
 /**
  * Physical plan node for fetching from cursors.
@@ -167,6 +168,14 @@ case class FetchCursorExec(
       // FETCH evaluates casts directly, bypassing the analyzer's assignment checks.
       if (Cast.convertsUuid(source.dataType, targetType)) {
         source.dataTypeMismatch(source, cast.castWithoutSuggestion)
+      }
+      if (Seq(source.dataType, targetType).exists(
+          _.existsRecursively(_.isInstanceOf[SqlObjectType]))) {
+        Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, session.sessionState.conf)
+        cast.checkInputDataTypes() match {
+          case mismatch: DataTypeMismatch => source.dataTypeMismatch(source, mismatch)
+          case _ =>
+        }
       }
       cast.eval(InternalRow.empty)
     }
