@@ -231,5 +231,12 @@ object ArrayBasedMapBuilder {
    * fails for keys that are not orderable, e.g. a struct with a CALENDAR INTERVAL.
    */
   private[sql] def supportsKeyType(keyType: DataType): Boolean =
-    hashesKeys(keyType) || OrderUtils.isOrderable(keyType)
+    hashesKeys(keyType) || isOrderableKey(keyType)
+
+  // An OBJECT is not orderable in SQL, but the builder orders it like a STRUCT.
+  private def isOrderableKey(keyType: DataType): Boolean = keyType match {
+    case StructLike(fields) => fields.forall(f => isOrderableKey(f.dataType))
+    case ArrayType(elementType, _) => isOrderableKey(elementType)
+    case other => OrderUtils.isOrderable(other)
+  }
 }

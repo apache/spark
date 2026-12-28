@@ -1483,7 +1483,11 @@ case class Cast(
   override lazy val canonicalized: Expression = {
     val basic = withNewChildren(Seq(child.canonicalized)).asInstanceOf[Cast]
     if (timeZoneId.isDefined && !needsTimeZone) {
-      basic.withTimeZone(null)
+      // The tags must stay, as a cast between OBJECT types is only valid with them, and
+      // canonicalized plans need resolved casts.
+      val withoutTimeZone = basic.withTimeZone(null)
+      withoutTimeZone.copyTagsFrom(basic)
+      withoutTimeZone
     } else {
       basic
     }

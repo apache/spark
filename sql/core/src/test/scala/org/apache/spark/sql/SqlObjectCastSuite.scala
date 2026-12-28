@@ -76,6 +76,61 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62168: a CAST of OBJECT map keys applies the policy for duplicate keys") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      def query(target: String, key: String => String): String =
+        s"SELECT map_entries(CAST(map(${key("id + 0.2D")}, 1, ${key("id + 0.7D")}, 2) " +
+          s"AS MAP<$target, INT>)) FROM range(1)"
+      val queries = Seq(
+        query("OBJECT<a INT>", v => s"object('a', $v)") -> Row(0),
+        query("OBJECT<o OBJECT<a INT>>", v => s"object('o', object('a', $v))") -> Row(Row(0)),
+        query("STRUCT<o: OBJECT<a INT>>", v => s"named_struct('o', object('a', $v))") ->
+          Row(Row(0)),
+        query("ARRAY<OBJECT<a INT>>", v => s"array(object('a', $v))") -> Seq(Row(0)))
+      queries.foreach { case (query, key) =>
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+          val e = intercept[SparkRuntimeException](sql(query).collect())
+          assert(e.getCondition === "DUPLICATED_MAP_KEY", query)
+        }
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+          checkAnswer(sql(query), Row(Seq(Row(key, 2))))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62168: a CAST between OBJECT types stays valid when type coercion rebuilds it") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      // The collation of `s` rebuilds the first CAST with another type.
+      checkAnswer(
+        sql(
+          """SELECT coalesce(
+            |  CAST(named_struct('o', object('A', id), 's', 'x')
+            |    AS STRUCT<o: OBJECT<a INT>, s: STRING>),
+            |  named_struct('o', CAST(object('A', id) AS OBJECT<a INT>),
+            |    's', 'X' COLLATE UTF8_LCASE))
+            |FROM range(1)""".stripMargin),
+        Row(Row(Row(0), "x")))
+    }
+  }
+
+  test("SPARK-62168: DISTINCT aggregates over casts between OBJECT types") {
+    val cast = "CAST(object('a', id % 2) AS OBJECT<a STRING>)"
+    Seq("true", "false").foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe) {
+        checkAnswer(sql(s"SELECT count(DISTINCT $cast.a) FROM range(4)"), Row(2))
+        checkAnswer(sql(s"SELECT count(DISTINCT $cast) FROM range(4)"), Row(2))
+        checkAnswer(
+          sql(s"SELECT count(DISTINCT $cast), sum(DISTINCT id % 2), count(id) FROM range(4)"),
+          Row(2, 1, 4))
+        // The analyzer adds a cast between OBJECT types to compare them.
+        checkAnswer(
+          sql("SELECT count(DISTINCT object('a', id % 2) = object('a', 1)) FROM range(4)"),
+          Row(2))
+      }
+    }
+  }
+
   test("SPARK-62168: other casts of OBJECT values stay rejected") {
     Seq("true", "false").foreach { ansi =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
@@ -230,7 +285,7 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62168: implicit casts do not convert between OBJECT types") {
+  test("SPARK-62168: type coercion does not convert between OBJECT types") {
     val implicitErrors = Set("DATATYPE_MISMATCH.DATA_DIFF_TYPES", "INCOMPATIBLE_COLUMN_TYPE")
     val objectType: DataType => SqlObjectType = dt => SqlObjectType(Array(StructField("a", dt)))
     val df = sql("SELECT object('a', nullif(id, 0)) AS o FROM range(2)")

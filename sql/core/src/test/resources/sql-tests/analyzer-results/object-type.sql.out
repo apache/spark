@@ -2245,23 +2245,24 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 -- !query
 SELECT CAST(parse_json('{"c":"ab"}') AS OBJECT<c CHAR(4)>)
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"CAST(parse_json({\"c\":\"ab\"}) AS OBJECT<c: CHAR(4)>)\"",
-    "srcType" : "\"VARIANT\"",
-    "targetType" : "\"OBJECT<c: CHAR(4)>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 58,
-    "fragment" : "CAST(parse_json('{\"c\":\"ab\"}') AS OBJECT<c CHAR(4)>)"
-  } ]
-}
+Project [cast(parse_json({"c":"ab"}, true) as object<c:string>) AS CAST(parse_json({"c":"ab"}) AS OBJECT<c: STRING>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST(object('c', concat('abc', id)) AS OBJECT<c CHAR(2)>),
+  CAST(named_struct('c', concat('abc', id)) AS STRUCT<c: CHAR(2)>) FROM range(1)
+-- !query analysis
+Project [cast(object(c, concat(abc, cast(id#xL as string))) as object<c:string>) AS CAST(object(c, concat(abc, id)) AS OBJECT<c: STRING>)#x, cast(named_struct(c, concat(abc, cast(id#xL as string))) as struct<c:string>) AS named_struct(c, concat(abc, id))#x]
++- Range (0, 1, step=1)
+
+
+-- !query
+SELECT length(CAST(object('c', concat('abc', id)) AS OBJECT<c VARCHAR(9)>).c),
+  length((array(object('c', concat('abc', id))) :: ARRAY<OBJECT<c CHAR(9)>>)[0].c) FROM range(1)
+-- !query analysis
+Project [length(cast(object(c, concat(abc, cast(id#xL as string))) as object<c:string>).c) AS length(CAST(object(c, concat(abc, id)) AS OBJECT<c: STRING>).c)#x, length(cast(array(object(c, concat(abc, cast(id#xL as string)))) as array<object<c:string>>)[0].c) AS length(array(object(c, concat(abc, id)))[0].c)#x]
++- Range (0, 1, step=1)
 
 
 -- !query

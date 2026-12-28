@@ -307,8 +307,12 @@ SELECT CAST(parse_json('{"a":"bad"}') AS OBJECT<a INT>);
 -- ASSERT ERROR: a missing attribute cannot fill a NOT NULL attribute.
 SELECT CAST(parse_json('{}') AS OBJECT<a INT NOT NULL>);
 
--- ASSERT ERROR: CHAR and VARCHAR attributes are not supported as cast targets yet.
+-- ASSERT: like in a STRUCT, CHAR and VARCHAR attributes of a cast target are STRING attributes.
 SELECT CAST(parse_json('{"c":"ab"}') AS OBJECT<c CHAR(4)>);
+SELECT CAST(object('c', concat('abc', id)) AS OBJECT<c CHAR(2)>),
+  CAST(named_struct('c', concat('abc', id)) AS STRUCT<c: CHAR(2)>) FROM range(1);
+SELECT length(CAST(object('c', concat('abc', id)) AS OBJECT<c VARCHAR(9)>).c),
+  length((array(object('c', concat('abc', id))) :: ARRAY<OBJECT<c CHAR(9)>>)[0].c) FROM range(1);
 
 -- ASSERT ERROR: like a STRUCT, an OBJECT does not cast to VARIANT.
 SELECT CAST(object('a', 1) AS VARIANT);
