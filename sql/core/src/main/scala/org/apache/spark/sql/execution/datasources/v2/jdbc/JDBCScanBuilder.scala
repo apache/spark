@@ -293,8 +293,8 @@ case class JDBCScanBuilder(
             JDBCRDD.getQueryOutputSchema(validationQuery, newJdbcOptions, dialect)
           } catch {
             case NonFatal(e) =>
-              logWarning(log"Remote database rejected the pushed-down join; running it in Spark. " +
-                log"Join query: ${MDC(SQL_TEXT, validationQuery)}", e)
+              logWarning(log"Validation of the pushed-down join failed; running it in Spark. " +
+                log"Validation query: ${MDC(SQL_TEXT, validationQuery)}", e)
               return false
           }
         case None =>
