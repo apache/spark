@@ -1845,4 +1845,16 @@ abstract class SQLViewSuite extends QueryTest {
       }
     }
   }
+
+  test("SPARK-62183: a view over a DataFrame view whose OBJECT attribute becomes NOT NULL") {
+    withSQLConf(OBJECT_TYPE_ENABLED.key -> "true") {
+      withTempView("d", "w") {
+        spark.range(3).selectExpr("object('a', nullif(id, 1)) AS o").createOrReplaceTempView("d")
+        sql("CREATE TEMPORARY VIEW w AS SELECT o FROM d")
+        checkAnswer(sql("SELECT o.a FROM w"), Seq(Row(0), Row(null), Row(2)))
+        spark.range(3).selectExpr("object('a', id) AS o").createOrReplaceTempView("d")
+        checkAnswer(sql("SELECT o.a FROM w"), Seq(Row(0), Row(1), Row(2)))
+      }
+    }
+  }
 }
