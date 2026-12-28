@@ -150,7 +150,7 @@ class JsonProtocolSuite extends SparkFunSuite {
     val blockUpdated =
       SparkListenerBlockUpdated(BlockUpdatedInfo(BlockManagerId("Stars",
         "In your multitude...", 300), RDDBlockId(0, 0), StorageLevel.MEMORY_ONLY, 100L, 0L,
-        Some(100L), Some(0L)))
+        Some(50L), Some(-50L)))
     val stageExecutorMetrics =
       SparkListenerStageExecutorMetrics("1", 2, 3,
         new ExecutorMetrics(Array(543L, 123456L, 12345L, 1234L, 123L, 12L, 432L,
@@ -3186,8 +3186,8 @@ private[spark] object JsonProtocolSuite extends Assertions {
       |    },
       |    "Memory Size": 100,
       |    "Disk Size": 0,
-      |    "Memory Size Delta": 100,
-      |    "Disk Size Delta": 0
+      |    "Memory Size Delta": 50,
+      |    "Disk Size Delta": -50
       |  }
       |}
     """.stripMargin
