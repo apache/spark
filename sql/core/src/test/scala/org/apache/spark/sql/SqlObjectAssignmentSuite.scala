@@ -59,6 +59,48 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62184: INSERT assigns OBJECT values that differ only in field metadata") {
+    withObjectAssignmentConf() {
+      withTable("testcat.src", "testcat.plain", "testcat.commented") {
+        sql("CREATE TABLE testcat.src (id INT COMMENT 'c', n INT)")
+        sql("INSERT INTO testcat.src VALUES (1, 2)")
+        def columns(o: String): String =
+          s"o $o, l ARRAY<$o>, m MAP<STRING, $o>, s STRUCT<o: $o>"
+        def values(id: String): String = s"object('a', $id) AS o, array(object('a', $id)) AS l, " +
+          s"map('k', object('a', $id)) AS m, named_struct('o', object('a', $id)) AS s"
+        def row(i: Int): Row = Row(Row(i), Seq(Row(i)), Map("k" -> Row(i)), Row(Row(i)))
+        Seq("testcat.plain" -> "OBJECT<a: INT>",
+            "testcat.commented" -> "OBJECT<a: INT COMMENT 'x'>").foreach { case (table, o) =>
+          sql(s"CREATE TABLE $table (${columns(o)})")
+          sql(s"INSERT INTO $table SELECT ${values("id")} FROM testcat.src")
+          sql(s"INSERT INTO $table SELECT ${values("n")} FROM testcat.src")
+          sql(s"INSERT INTO $table BY NAME SELECT ${values("id")} FROM testcat.src")
+          sql(s"SELECT ${values("id")} FROM testcat.src").writeTo(table).append()
+          checkAnswer(spark.table(table), Seq(row(1), row(2), row(1), row(1)))
+          sql(s"INSERT OVERWRITE $table SELECT ${values("id")} FROM testcat.src")
+          checkAnswer(spark.table(table), row(1))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62184: INSERT assigns a CHAR value to a CHAR attribute") {
+    Seq(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key,
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key).foreach { conf =>
+      withObjectAssignmentConf() {
+        withSQLConf(conf -> "true") {
+          withTable("testcat.src", "testcat.t") {
+            sql("CREATE TABLE testcat.src (c CHAR(5) COMMENT 'c')")
+            sql("INSERT INTO testcat.src VALUES ('ab')")
+            sql("CREATE TABLE testcat.t (o OBJECT<c CHAR(5)>)")
+            sql("INSERT INTO testcat.t SELECT object('c', c) FROM testcat.src")
+            checkAnswer(spark.table("testcat.t"), Row(Row("ab   ")))
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-62167: INSERT rejects incompatible OBJECT assignments") {
     withObjectAssignmentConf() {
       withTable("testcat.objects", "testcat.structs") {

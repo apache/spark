@@ -423,6 +423,155 @@ struct<object(A, 1, a, 2):object<A:int,a:int>>
 
 
 -- !query
+CREATE TABLE object_char (c CHAR(5) COMMENT 'padded', s STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+INSERT INTO object_char VALUES ('ab', 'x')
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT count(*) FROM (SELECT object('c', c).c AS d FROM object_char) WHERE d = 'ab'
+-- !query schema
+struct<count(1):bigint>
+-- !query output
+1
+
+
+-- !query
+SELECT count(*) FROM (SELECT named_struct('c', c).c AS d FROM object_char) WHERE d = 'ab'
+-- !query schema
+struct<count(1):bigint>
+-- !query output
+1
+
+
+-- !query
+CREATE TABLE object_char_copy USING parquet AS SELECT object('c', c).c AS d FROM object_char
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DESCRIBE object_char_copy
+-- !query schema
+struct<col_name:string,data_type:string,comment:string>
+-- !query output
+d                   	char(5)             	padded
+
+
+-- !query
+DROP TABLE object_char_copy
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT array(object('c', c), object('c', s)) FROM object_char
+-- !query schema
+struct<array(object(c, c), object(c, s)):array<object<c:string>>>
+-- !query output
+[{"c":"ab   "},{"c":"x"}]
+
+
+-- !query
+SELECT if(s = 'x', object('s', named_struct('c', c)), object('s', named_struct('c', s)))
+  FROM object_char
+-- !query schema
+struct<(IF((s = x), object(s, named_struct(c, c)), object(s, named_struct(c, s)))):object<s:struct<c:string>>>
+-- !query output
+{"s":{"c":"ab   "}}
+
+
+-- !query
+SELECT object('s', named_struct('c', c)) AS o FROM object_char
+  UNION ALL SELECT object('s', named_struct('c', s)) FROM object_char
+-- !query schema
+struct<o:object<s:struct<c:string>>>
+-- !query output
+{"s":{"c":"ab   "}}
+{"s":{"c":"x"}}
+
+
+-- !query
+SELECT CASE WHEN s = 'y' THEN object('c', c) WHEN s = 'x' THEN object('c', s) ELSE NULL END,
+  coalesce(NULL, object('c', c), object('c', s)), array(object('c', c), NULL, object('c', s))
+  FROM object_char
+-- !query schema
+struct<CASE WHEN (s = y) THEN object(c, c) WHEN (s = x) THEN object(c, s) ELSE NULL END:object<c:string>,coalesce(NULL, object(c, c), object(c, s)):object<c:string>,array(object(c, c), NULL, object(c, s)):array<object<c:string>>>
+-- !query output
+{"c":"x"}	{"c":"ab   "}	[{"c":"ab   "},null,{"c":"x"}]
+
+
+-- !query
+SELECT arrays_overlap(array(object('c', c)), array(object('c', s))) FROM object_char
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "\"OBJECT<c: STRING>\"",
+    "functionName" : "`arrays_overlap`",
+    "sqlExpr" : "\"arrays_overlap(array(object(c, c)), array(object(c, s)))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 67,
+    "fragment" : "arrays_overlap(array(object('c', c)), array(object('c', s)))"
+  } ]
+}
+
+
+-- !query
+SELECT array(object('c', c), object('c', 'x')) FROM object_char
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "(\"OBJECT<c: STRING COMMENT 'padded'>\" or \"OBJECT<c: STRING NOT NULL>\")",
+    "functionName" : "`array`",
+    "sqlExpr" : "\"array(object(c, c), object(c, x))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 46,
+    "fragment" : "array(object('c', c), object('c', 'x'))"
+  } ]
+}
+
+
+-- !query
+DROP TABLE object_char
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SET spark.sql.objectType.enabled=false
 -- !query schema
 struct<key:string,value:string>
