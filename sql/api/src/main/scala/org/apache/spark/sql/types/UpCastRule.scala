@@ -100,8 +100,8 @@ private[sql] object UpCastRule {
    * of the view is nullable.
    *
    * `DataType.equalsIgnoreCompatibleNullability` is the same check without OBJECT. Its callers
-   * expect that two OBJECT types match only if they are equal, so it stays separate until UNION
-   * supports OBJECT types that differ in nullability (SPARK-62176).
+   * expect that two OBJECT types match only if they are equal, so it stays separate until UNION,
+   * IF and CASE support OBJECT types that differ in nullability (SPARK-62176).
    */
   def onlyWidensNullability(from: DataType, to: DataType): Boolean = {
     def fieldsMatch(fromFields: Array[StructField], toFields: Array[StructField]): Boolean =

@@ -118,13 +118,16 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         checkAnswer(spark.table("testcat.t"), row(3, 3))
       }
 
+      // These never failed, unlike an UPDATE with a WHERE, which puts the old and the new value into
+      // an IF and still fails for OBJECT types that differ in nullability (SPARK-62176).
       withTable("rowcat.ns.t") {
         sql(s"CREATE TABLE rowcat.ns.t $columns")
-        sql(s"INSERT INTO rowcat.ns.t SELECT id, $values FROM range(2)")
-        sql("UPDATE rowcat.ns.t SET o = object('a', nullif(5L, NULL)) WHERE id = 1")
+        sql("INSERT INTO rowcat.ns.t " +
+          "SELECT id, object('a', id), array(object('a', id)) FROM range(2)")
+        sql("UPDATE rowcat.ns.t SET o = object('a', nullif(coalesce(id, 0L) + 5L, NULL))")
         checkAnswer(
           spark.table("rowcat.ns.t"),
-          Seq(row(0, 0), Row(1L, Row(5L), Seq(Row(1L)))))
+          Seq(Row(0L, Row(5L), Seq(Row(0L))), Row(1L, Row(6L), Seq(Row(1L)))))
         sql(
           s"""MERGE INTO rowcat.ns.t t
              |USING (SELECT id, $values FROM range(1, 3)) s
@@ -132,7 +135,7 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
              |WHEN MATCHED THEN UPDATE SET o = s.o
              |WHEN NOT MATCHED THEN INSERT *
              |""".stripMargin)
-        checkAnswer(spark.table("rowcat.ns.t"), Seq(row(0, 0), row(1, 1), row(2, 2)))
+        checkAnswer(spark.table("rowcat.ns.t"), Seq(Row(0L, Row(5L), Seq(Row(0L))), row(1, 1), row(2, 2)))
       }
     }
   }

@@ -2596,7 +2596,7 @@ case class Call(
 
     args.zip(params).zipWithIndex.collectFirst {
       case ((arg, param), idx)
-          if !DataType.equalsIgnoreCompatibleNullability(arg.dataType, param.dataType) =>
+          if !UpCastRule.onlyWidensNullability(arg.dataType, param.dataType) =>
         DataTypeMismatch(
           errorSubClass = "UNEXPECTED_INPUT_TYPE",
           messageParameters = Map(
