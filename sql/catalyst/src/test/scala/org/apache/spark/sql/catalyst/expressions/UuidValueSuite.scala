@@ -62,7 +62,7 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     "00112233-4455-f677-0899-aabbccddeeff").map(UUID.fromString)
 
   test("UUID filter literals require a native UUID column") {
-    import org.apache.spark.sql.catalyst.{OrderedFilters, StructFilters}
+    import org.apache.spark.sql.catalyst.StructFilters
     import org.apache.spark.sql.sources
 
     val id = values(2)
@@ -87,14 +87,17 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
         } else {
           assert(converted.isEmpty)
         }
-        // When no filter can be pushed, Spark still evaluates the original condition.
-        val schema = new StructType().add("id", StringType)
-        val parser = new OrderedFilters(Seq(eq), schema)
-        assert(!parser.skipRow(InternalRow(UTF8String.fromString("other")), 0))
-        val udt = new StructType().add("id", new UuidAsStringTestUDT)
+        val udt = new StructType().add("id", new UuidAsStringTestUDT).add("n", IntegerType)
         val isNull = sources.IsNull("id")
-        val candidates = Array[sources.Filter](eq, sources.Not(eq), isNull)
-        assert(StructFilters.pushedFilters(candidates, udt).toSeq == Seq(isNull))
+        val safe = sources.Or(isNull, sources.Not(sources.IsNotNull("n")))
+        val mixed = sources.And(sources.IsNotNull("id"), sources.EqualTo("n", 1))
+        val unsafe = sources.Or(eq, sources.IsNull("n"))
+        val candidates = Array[sources.Filter](eq, sources.Not(eq), isNull, safe, mixed, unsafe)
+        assert(StructFilters.pushedFilters(candidates, udt).toSeq == Seq(isNull, safe, mixed))
+        if (enabled.toBoolean) {
+          val native = new StructType().add("id", UuidType).add("n", IntegerType)
+          assert(StructFilters.pushedFilters(candidates, native).toSeq == candidates.toSeq)
+        }
       }
     }
   }

@@ -62,36 +62,21 @@ abstract class StructFilters(pushedFilters: Seq[sources.Filter], schema: StructT
   def toPredicate(filters: Seq[sources.Filter]): BasePredicate = {
     val reducedExpr = filters
       .sortBy(_.references.length)
-      .flatMap(filterToExpression(_, toRef))
+      .flatMap(filterToExpression(_, name => toRef(schema, name)))
       // If no predicate can run in the parser, let Spark evaluate the original filter.
       .reduceOption(And)
       .getOrElse(Literal.TrueLiteral)
     Predicate.create(reducedExpr)
   }
+}
 
+object StructFilters {
   // Finds a filter attribute in the schema and converts it to a `BoundReference`
-  private def toRef(attr: String): Option[BoundReference] = {
+  private def toRef(schema: StructType, attr: String): Option[BoundReference] = {
     // The names have been normalized and case sensitivity is not a concern here.
     schema.getFieldIndex(attr).map { index =>
       val field = schema(index)
       BoundReference(index, field.dataType, field.nullable)
-    }
-  }
-}
-
-object StructFilters {
-  private def checkFilterRefs(filter: sources.Filter, schema: StructType): Boolean = {
-    // The names have been normalized and case sensitivity is not a concern here.
-    filter.references.forall { name =>
-      schema.getFieldIndex(name).exists { index =>
-        schema(index).dataType match {
-          // FileScanBuilder also converts pushed filters to V2 predicates on the driver.
-          // Reconstructing a UDT value as a native UUID there can fail before the scan.
-          case udt: UserDefinedType[_] if udt.userClass == classOf[java.util.UUID] =>
-            filter.isInstanceOf[sources.IsNull] || filter.isInstanceOf[sources.IsNotNull]
-          case _ => true
-        }
-      }
     }
   }
 
@@ -102,7 +87,16 @@ object StructFilters {
    * @return a sub-set of `filters` that can be handled by the datasource.
    */
   def pushedFilters(filters: Array[sources.Filter], schema: StructType): Array[sources.Filter] = {
-    filters.filter(checkFilterRefs(_, schema))
+    val fieldNames = schema.fieldNames.toSet
+    filters.filter { filter =>
+      val refs = filter.references
+      // FileScanBuilder converts pushed filters to V2 before the parser runs. A UDT's
+      // declared class need not reveal that its values are UUIDs. Check the actual literals
+      // with the same translation as the parser, preserving compound null checks.
+      refs.forall(fieldNames.contains) &&
+        (!refs.exists(name => schema(name).dataType.isInstanceOf[UserDefinedType[_]]) ||
+          filterToExpression(filter, name => toRef(schema, name)).isDefined)
+    }
   }
 
   private def zip[A, B](a: Option[A], b: Option[B]): Option[(A, B)] = {

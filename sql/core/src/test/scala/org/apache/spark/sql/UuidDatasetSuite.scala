@@ -31,6 +31,7 @@ import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamTest
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 case class UuidRecord(id: UUID, optional: Option[UUID], ids: Seq[UUID])
 
@@ -46,6 +47,14 @@ class LittleEndianUuidTestUDT extends UserDefinedType[UUID] {
     val data = ByteBuffer.wrap(datum.asInstanceOf[Array[Byte]]).order(ByteOrder.LITTLE_ENDIAN)
     new UUID(data.getLong(), data.getLong())
   }
+}
+
+// A UDT's declared class may be wider than the external values it returns.
+class SerializableIdTestUDT extends UserDefinedType[java.io.Serializable] {
+  override def sqlType: DataType = StringType
+  override def userClass: Class[java.io.Serializable] = classOf[java.io.Serializable]
+  override def serialize(id: java.io.Serializable): Any = UTF8String.fromString(id.toString)
+  override def deserialize(datum: Any): UUID = UUID.fromString(datum.toString)
 }
 
 class UuidDatasetSuite extends StreamTest {
@@ -90,6 +99,43 @@ class UuidDatasetSuite extends StreamTest {
           }
         }
       }
+  }
+
+  test("UUID filter literals use the external value even for a wider declared UDT class") {
+    import org.apache.spark.sql.catalyst.expressions.Literal
+    import org.apache.spark.sql.classic.ClassicConversions.column
+
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "false",
+        SQLConf.JSON_FILTER_PUSHDOWN_ENABLED.key -> "true",
+        SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+      withTempPath { path =>
+        Seq(s"""{"id":"$value"}""").toDS().write.text(path.getCanonicalPath)
+        val udt = new SerializableIdTestUDT
+        val df = spark.read.schema(new StructType().add("id", udt)).json(path.getCanonicalPath)
+        val key = column(Literal(udt.serialize(value), udt))
+        val other = column(Literal(udt.serialize(max), udt))
+        checkAnswer(df.filter($"id" === key), Row(value))
+        checkAnswer(df.filter($"id".isin(key, other)), Row(value))
+      }
+    }
+  }
+
+  test("UUID filter literals keep compound null checks ahead of malformed JSON fields") {
+    withTempPath { path =>
+      Seq(s"""{"id":"$value","n":1,"payload":"bad"}""").toDS().write.text(path.getCanonicalPath)
+      val schema = new StructType().add("id", new UuidAsStringTestUDT)
+        .add("n", IntegerType).add("payload", IntegerType)
+      for (v1 <- Seq("json", "")) {
+        withSQLConf(
+            SQLConf.UUID_TYPE_ENABLED.key -> "false",
+            SQLConf.JSON_FILTER_PUSHDOWN_ENABLED.key -> "true",
+            SQLConf.USE_V1_SOURCE_LIST.key -> v1) {
+          val df = spark.read.schema(schema).option("mode", "FAILFAST").json(path.getCanonicalPath)
+          checkAnswer(df.filter($"id".isNull || $"n".isNull).select("payload"), Nil)
+        }
+      }
+    }
   }
 
   test("typed UDFs use the column's UUID UDT when the preview is off") {
