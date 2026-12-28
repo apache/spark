@@ -1049,7 +1049,11 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               TypeUtils.tryThrowNotOrderableExpression(p)
               // OBJECT is orderable, but not supported as a partition key yet (SPARK-62164).
               if (TypeUtils.hasObjectType(p.dataType)) {
-                TypeUtils.throwNotOrderableExpression(p)
+                p.failAnalysis(
+                  errorClass = "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
+                  messageParameters = Map(
+                    "expr" -> toSQLExpr(p),
+                    "dataType" -> toSQLType(p.dataType)))
               }
             }
 

@@ -232,22 +232,13 @@ class SqlObjectOrderingSuite
     }
   }
 
-  test("SPARK-62161: PIVOT and CLUSTER BY on OBJECT values") {
+  test("SPARK-62161: PIVOT on OBJECT values") {
     withObjects("object('a', 2)", "object('a', 1)", "object('a', 2)", "NULL") {
       withAndWithoutCodegen {
         // The values of the PIVOT have exactly the type of the column.
         checkAnswer(
           sql("SELECT * FROM t PIVOT (count(id) FOR o IN (object('a', 1), object('a', 2) AS two))"),
           Row(1, 2))
-        // Equal values are in one partition, next to each other.
-        val rows = sql("SELECT spark_partition_id(), o FROM (SELECT o FROM t CLUSTER BY o)")
-          .collect().toSeq
-        assert(rows.map(_.get(1)).toSet === Set(null, Row(1), Row(2)))
-        assert(rows.filter(_.get(1) == Row(2)).map(_.getInt(0)).distinct.length === 1)
-        rows.groupBy(_.getInt(0)).values.foreach { partition =>
-          val keys = partition.map(r => Option(r.getStruct(1)).map(_.getInt(0)))
-          assert(keys === keys.sorted)
-        }
       }
     }
     // The attribute of the column is nullable, the attributes of the listed values are not.
@@ -256,6 +247,27 @@ class SqlObjectOrderingSuite
         checkAnswer(
           sql("SELECT * FROM t PIVOT (count(id) FOR o IN (object('a', 1), object('a', 2) AS two))"),
           Row(1, 2))
+      }
+    }
+  }
+
+  test("SPARK-62161: CLUSTER BY on OBJECT values") {
+    val values = (0 until 20).map(i => s"object('a', ${i % 10})") ++ Seq("NULL", "NULL")
+    withObjects(values: _*) {
+      withAndWithoutCodegen {
+        // Adaptive execution would merge the small partitions into one.
+        withSQLConf(SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false") {
+          val rows = sql("SELECT spark_partition_id(), o FROM (SELECT o FROM t CLUSTER BY o)")
+            .collect().toSeq.map(r => (r.getInt(0), Option(r.getStruct(1)).map(_.getInt(0))))
+          assert(rows.map(_._2).sorted === (Seq(None, None) ++ (0 until 20).map(i => Some(i / 2))))
+          assert(rows.map(_._1).distinct.length > 1)
+          rows.groupBy(_._2).foreach { case (key, equal) =>
+            assert(equal.map(_._1).distinct.length === 1, key)
+          }
+          rows.groupBy(_._1).values.foreach { partition =>
+            assert(partition.map(_._2) === partition.map(_._2).sorted)
+          }
+        }
       }
     }
   }

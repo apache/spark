@@ -1713,11 +1713,11 @@ SELECT rank() OVER (PARTITION BY o ORDER BY o) FROM (SELECT object('a', 1) AS o)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
-  "sqlState" : "42822",
+  "errorClass" : "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "expr" : "\"o\"",
-    "exprType" : "\"OBJECT<a: INT NOT NULL>\""
+    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "expr" : "\"o\""
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -2042,11 +2042,11 @@ SELECT count(*) OVER (PARTITION BY o) FROM object_groups
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
-  "sqlState" : "42822",
+  "errorClass" : "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "expr" : "\"o\"",
-    "exprType" : "\"OBJECT<a: INT NOT NULL, s: STRING>\""
+    "dataType" : "\"OBJECT<a: INT NOT NULL, s: STRING>\"",
+    "expr" : "\"o\""
   },
   "queryContext" : [ {
     "objectType" : "",
