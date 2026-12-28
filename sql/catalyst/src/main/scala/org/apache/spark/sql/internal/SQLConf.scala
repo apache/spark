@@ -1023,9 +1023,16 @@ object SQLConf {
     buildConf("spark.sql.uuidType.enabled")
       .internal()
       .doc("When true, enables the SQL functions uuidv4, uuidv7, uuid_extract_version and " +
-        "uuid_extract_timestamp, as well as preview UUID schemas, JVM values, SQL typed literals " +
+        "uuid_extract_timestamp. The preview supports explicit casts between UUID and VARIANT, " +
+        "UUID extraction with variant_get and try_variant_get, and UUID values in " +
+        "to_variant_object, variant_from_arrays, variant_from_entries, variant_insert, " +
+        "variant_set, variant_array_append, try_variant_insert, try_variant_set and " +
+        "try_variant_array_append. A stored existence default containing native VARIANT UUIDs " +
+        "can be decoded regardless of this setting if the column type contains VARIANT " +
+        "and declares no UUID. It also enables UUID schemas, JVM values, SQL typed literals " +
         "and explicit character casts. Only Parquet and JSON support UUID data columns. " +
-        "UUID partition columns are unsupported. " +
+        "Spark file tables support UUID directory partitions regardless of file format. " +
+        "Hive SerDe tables do not support UUID partition columns. " +
         "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)

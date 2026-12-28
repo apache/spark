@@ -264,7 +264,10 @@ SELECT object('a', 1) > object('a', 2);
 SELECT object('a', 1) >= object('a', 2);
 SELECT o FROM (SELECT object('a', 1) AS o) ORDER BY o;
 
--- ASSERT ERROR: explicit CAST between distinct OBJECT types stays rejected.
+-- A CAST can make attributes nullable.
+SELECT CAST(object('a', 1) AS OBJECT<a INT>) AS o;
+SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT>>) AS l;
+-- ASSERT ERROR: explicit CAST between OBJECT types with other differences stays rejected.
 SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>);
 

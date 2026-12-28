@@ -2023,6 +2023,20 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT CAST(object('a', 1) AS OBJECT<a INT>) AS o
+-- !query analysis
+Project [cast(object(a, 1) as object<a:int>) AS o#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT>>) AS l
+-- !query analysis
+Project [cast(array(object(a, 1)) as array<object<a:int>>) AS l#x]
++- OneRowRelation
+
+
+-- !query
 SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException

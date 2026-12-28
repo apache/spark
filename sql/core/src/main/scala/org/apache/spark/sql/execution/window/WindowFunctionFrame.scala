@@ -880,8 +880,8 @@ final class InterpolateWindowFunctionFrame(
     val fields = Seq(function.child, IsNull(function.order.head))
     if (function.isInstanceOf[InterpolateLinear]) fields :+ function.order.head else fields
   }
-  // The first field of each function in the row projection. An ahead projection holds one
-  // function, whose fields start at 0.
+  // The first field of each function in the row projection. The projection of each
+  // `ForwardSourceScan` holds one function, whose fields start at 0.
   private[this] val rowStart = functions.map(inputsOf(_).length).scanLeft(0)(_ + _).init
   /** The field that holds the value of the function whose fields start at `start`. */
   private[this] def valueField(start: Int): Int = start

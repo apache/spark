@@ -3477,6 +3477,23 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new NoSuchPartitionException(db, table, partition)
   }
 
+  def duplicatePartitionDirectoriesError(
+      tableName: String,
+      spec: TablePartitionSpec,
+      firstPath: Path,
+      secondPath: Path): Throwable = {
+    val partitionSpec = spec.toSeq.sortBy(_._1).map { case (name, value) =>
+      s"${toSQLId(Seq(name))} = ${toSQLValue(value, StringType)}"
+    }.mkString("(", ", ", ")")
+    new AnalysisException(
+      errorClass = "DUPLICATE_PARTITION_DIRECTORIES",
+      messageParameters = Map(
+        "tableName" -> tableName,
+        "partitionSpec" -> partitionSpec,
+        "firstPath" -> firstPath.toString,
+        "secondPath" -> secondPath.toString))
+  }
+
   def notExistPartitionError(
       table: Identifier,
       partitionIdent: InternalRow,
