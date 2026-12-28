@@ -1091,7 +1091,7 @@ object ParseSqlResult {
         if (!seen.add(name)) reject("DUPLICATE_VARIABLE_NAME_INSIDE_DECLARE", name)
         if (!c.replace && exists(name)) reject("VARIABLE_ALREADY_EXISTS", name)
       }
-      val dataType = c.defaultExpr.child.dataType
+      val dataType = c.variableType
       scope match {
         case Some(local) => names.foreach(local.declare(_, dataType))
         case None =>

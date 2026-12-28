@@ -62,7 +62,8 @@ DECLARE [ OR REPLACE ] [ VAR | VARIABLE ]
     [SET VAR](sql-ref-syntax-aux-set-var.html).
     If `data_type` is specified `default_expr` must be castable to the variable type.
     If `data_type` is not specified you must specify a default and its type will become the type of
-    the variable.
+    the variable. All fields, array elements and map values of such a type can be `NULL`, even if
+    those of the default cannot.
     If no default expression is given, the variable is initialized with `NULL`.
 
 ### Examples

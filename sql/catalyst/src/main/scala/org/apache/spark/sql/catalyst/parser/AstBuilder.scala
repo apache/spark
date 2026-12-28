@@ -8468,7 +8468,8 @@ class AstBuilder extends DataTypeAstBuilder
           withOrigin(identifierReference) { UnresolvedIdentifier(parts) })
       }.toSeq,
       defaultExpression,
-      ctx.REPLACE() != null
+      ctx.REPLACE() != null,
+      isTypeInferred = dataTypeOpt.isEmpty
     )
   }
 

@@ -389,6 +389,39 @@ DROP TEMPORARY VARIABLE var1;
 DROP TEMPORARY VARIABLE var2;
 DROP TEMPORARY VARIABLE var3;
 
+SET VARIABLE title = 'NULL in nested values -- type of the variable is inferred';
+
+DECLARE OR REPLACE VARIABLE var1 = named_struct('a', 1, 'b', named_struct('c', 1));
+SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', named_struct('c', CAST(NULL AS INT)));
+SELECT var1.a, var1.a IS NULL, coalesce(var1.a, -1), var1.b.c, var1.b.c IS NULL;
+SET VARIABLE var1 = DEFAULT;
+SELECT var1;
+
+DECLARE OR REPLACE VARIABLE var1 = named_struct('a', 1);
+EXECUTE IMMEDIATE 'SELECT named_struct(\'a\', CAST(NULL AS INT))' INTO var1;
+SELECT var1.a IS NULL;
+
+SET VARIABLE title = 'NULL in nested values -- type of the variable is declared';
+
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL, b: INT> = named_struct('a', 1, 'b', 1);
+SET VARIABLE var1 = named_struct('a', 2, 'b', CAST(NULL AS INT));
+SELECT var1;
+SET VARIABLE var1 = named_struct('x', 3, 'y', 3);
+SELECT var1;
+SET VARIABLE var1 = NULL;
+SELECT var1;
+
+-- The value can be NULL in a field that is declared as NOT NULL
+SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', 1);
+SET VARIABLE var1 = (SELECT named_struct('a', a, 'b', 1) FROM VALUES (1), (NULL) AS t(a) LIMIT 1);
+EXECUTE IMMEDIATE 'SELECT named_struct(\'a\', CAST(NULL AS INT), \'b\', 1)' INTO var1;
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', CAST(NULL AS INT));
+DECLARE OR REPLACE VARIABLE var1 ARRAY<STRUCT<a: INT NOT NULL>>;
+SET VARIABLE var1 = array(named_struct('a', CAST(NULL AS INT)));
+SET VARIABLE var1 = array(named_struct('a', 1), NULL);
+
+DROP TEMPORARY VARIABLE var1;
+
 SET VARIABLE title = 'SET command';
 
 DECLARE OR REPLACE VARIABLE var1 INT DEFAULT 1;

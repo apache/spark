@@ -2469,12 +2469,25 @@ case class TableSpec(
 
 /**
  * The logical plan of the DECLARE [OR REPLACE] TEMPORARY VARIABLE command.
+ *
+ * @param isTypeInferred whether the variable has no declared type, but gets the one of its default
  */
 case class CreateVariable(
     names: Seq[LogicalPlan],
     defaultExpr: DefaultValueExpression,
-    replace: Boolean) extends Command with SupportsSubquery {
+    replace: Boolean,
+    isTypeInferred: Boolean = false) extends Command with SupportsSubquery {
   override def children: Seq[LogicalPlan] = names
+  override protected def stringArgs: Iterator[Any] = Iterator(names, defaultExpr, replace)
+
+  /**
+   * The type of the variables. A declared type is used as it is. In an inferred type, all fields,
+   * array elements and map values are nullable: that the default has no NULL there does not mean
+   * that a value assigned later has none.
+   */
+  def variableType: DataType =
+    if (isTypeInferred) defaultExpr.dataType.asNullable else defaultExpr.dataType
+
   override def withNewChildrenInternal(newChildren: IndexedSeq[LogicalPlan]): LogicalPlan = {
     assert(newChildren.size == names.size, "Incorrect number of children")
     copy(names = newChildren)

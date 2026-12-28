@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, CursorReference, Expression, GenericInternalRow, Literal, VariableReference}
 import org.apache.spark.sql.errors.DataTypeErrorsBase
 import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.LeafV2CommandExec
 import org.apache.spark.sql.scripting.{CursorFetching, CursorOpened}
 import org.apache.spark.sql.types.{DataType, SqlObjectType}
@@ -169,7 +170,9 @@ case class FetchCursorExec(
       if (Cast.convertsUuid(source.dataType, targetType)) {
         source.dataTypeMismatch(source, cast.castWithoutSuggestion)
       }
-      if (Seq(source.dataType, targetType).exists(
+      // Without the check, a NULL would get into a nested field that is declared as NOT NULL.
+      val hasNotNullField = targetType != targetType.asNullable
+      if (hasNotNullField || Seq(source.dataType, targetType).exists(
           _.existsRecursively(_.isInstanceOf[SqlObjectType]))) {
         Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, session.sessionState.conf)
         cast.checkInputDataTypes() match {
@@ -260,7 +263,12 @@ case class FetchCursorExec(
 
     val fields = structType.fields.zipWithIndex.map { case (field, idx) =>
       val sourceValue = currentRow.get(idx, outputSchema(idx).dataType)
-      applyCastIfNeeded(sourceValue, outputSchema(idx), field.dataType)
+      val castedValue = applyCastIfNeeded(sourceValue, outputSchema(idx), field.dataType)
+      if (castedValue == null && !field.nullable) {
+        val path = Seq(targetVar.identifier.name, field.name)
+        throw QueryExecutionErrors.notNullAssertViolation(path.mkString("\n", "\n", "\n"))
+      }
+      castedValue
     }
     prepareAssignment(targetVar, new GenericInternalRow(fields))
   }

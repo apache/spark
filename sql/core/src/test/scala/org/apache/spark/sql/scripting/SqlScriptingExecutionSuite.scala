@@ -5199,6 +5199,45 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
     verifySqlScriptResult(sqlScript, expected = expected)
   }
 
+  test("SPARK-63364: SET keeps a NULL in array elements and map values") {
+    // The type of the variables comes from their defaults, which have no NULL.
+    val script =
+      """
+        |BEGIN
+        |  DECLARE r, r2 = array(1);
+        |  DECLARE m = map('k', 1);
+        |  DECLARE n = array(named_struct('a', map('k', array(1))));
+        |  SET (r, r2) = (SELECT array(CAST(NULL AS INT)), array(2));
+        |  SET m = map('k', CAST(NULL AS INT));
+        |  SET n = array(named_struct('a', map('k', array(CAST(NULL AS INT)))));
+        |  SELECT c, c IS NULL, coalesce(c, -1), r2 FROM (SELECT explode(r) AS c);
+        |  SELECT value, value IS NULL, coalesce(value, -1) FROM (SELECT explode(m));
+        |  SELECT c, c IS NULL, coalesce(c, -1) FROM (SELECT explode(n[0].a['k']) AS c);
+        |  SET r = DEFAULT;
+        |  SELECT r;
+        |END
+        |""".stripMargin
+    verifySqlScriptResult(script, Seq(
+      Seq(Row(null, true, -1, Seq(2))),
+      Seq(Row(null, true, -1)),
+      Seq(Row(null, true, -1)),
+      Seq(Row(Seq(1)))))
+  }
+
+  test("SPARK-63364: SET of a FOR variable keeps a NULL in a nested value") {
+    val script =
+      """
+        |BEGIN
+        |  FOR SELECT named_struct('a', 1) AS s, array(1) AS r DO
+        |    SET s = named_struct('a', CAST(NULL AS INT));
+        |    SET r = array(CAST(NULL AS INT));
+        |    SELECT coalesce(s.a, -1), exists(r, x -> x IS NULL);
+        |  END FOR;
+        |END
+        |""".stripMargin
+    verifySqlScriptResult(script, Seq(Seq(Row(-1, true))))
+  }
+
   test("Integer literal column in FOR query") {
     val sqlScript1 =
       """

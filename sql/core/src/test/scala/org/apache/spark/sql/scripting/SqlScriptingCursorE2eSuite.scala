@@ -18,8 +18,8 @@
 // scalastyle:off line.size.limit
 package org.apache.spark.sql.scripting
 
-import org.apache.spark.{SparkArithmeticException, SparkConf}
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.internal.SQLConf
@@ -1267,6 +1267,63 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
       condition = "ASSIGNMENT_ARITY_MISMATCH",
       parameters = Map("numExpr" -> "3", "numTarget" -> "2")
     )
+  }
+
+  test("SPARK-63364: FETCH INTO keeps a NULL in a variable whose type is inferred") {
+    Seq(
+      ("named_struct('a', 1)", "named_struct('a', CAST(NULL AS INT))", "v.a"),
+      ("named_struct('a', 1, 'b', 1)", "CAST(NULL AS INT), 2", "v.a"),
+      ("array(1)", "array(CAST(NULL AS INT))", "transform(v, x -> coalesce(x, -1))[0]"),
+      ("map('k', 1)", "map('k', CAST(NULL AS INT))",
+        "transform(map_values(v), x -> coalesce(x, -1))[0]")
+    ).foreach { case (default, query, result) =>
+      withClue(s"$default, $query: ") {
+        checkAnswer(
+          sql(
+            s"""
+               |BEGIN
+               |  DECLARE v = $default;
+               |  DECLARE cur CURSOR FOR SELECT $query;
+               |  OPEN cur;
+               |  FETCH cur INTO v;
+               |  SELECT coalesce($result, -1);
+               |END;""".stripMargin),
+          Row(-1))
+      }
+    }
+  }
+
+  test("SPARK-63364: FETCH INTO rejects a NULL in a field that is declared as NOT NULL") {
+    def fetch(varType: String, query: String): DataFrame = sql(
+      s"""
+         |BEGIN
+         |  DECLARE v $varType;
+         |  DECLARE cur CURSOR FOR SELECT $query;
+         |  OPEN cur;
+         |  FETCH cur INTO v;
+         |  SELECT v;
+         |END;""".stripMargin)
+
+    val struct = "STRUCT<a: INT NOT NULL, b: INT>"
+    // One column of the type of the variable: the type of the column must not allow the NULL.
+    checkAnswer(fetch(struct, "named_struct('a', 1, 'b', CAST(NULL AS INT))"), Row(Row(1, null)))
+    checkAnswer(fetch(struct, s"CAST(NULL AS $struct)"), Row(null))
+    val e = intercept[AnalysisException] {
+      fetch(struct, "named_struct('a', CAST(NULL AS INT), 'b', 1) AS c")
+    }
+    assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+    assert(e.getMessageParameters.get("srcType") === "\"STRUCT<a: INT, b: INT NOT NULL>\"")
+    assert(e.getMessageParameters.get("targetType") === "\"STRUCT<a: INT NOT NULL, b: INT>\"")
+
+    // One column per field: only an actual NULL is rejected, like for the columns of an INSERT.
+    checkAnswer(fetch(struct, "id, NULL FROM (SELECT IF(id = 0, 7, NULL) AS id FROM range(1))"),
+      Row(Row(7, null)))
+    checkError(
+      exception = intercept[SparkRuntimeException] {
+        fetch(struct, "CAST(NULL AS INT), 1")
+      },
+      condition = "NOT_NULL_ASSERT_VIOLATION",
+      parameters = Map("walkedTypePath" -> "\nv\na\n"))
   }
 
   test("Test 54: FETCH INTO non-STRUCT single variable with multiple columns") {

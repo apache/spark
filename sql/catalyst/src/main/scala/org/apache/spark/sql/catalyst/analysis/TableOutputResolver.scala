@@ -87,7 +87,11 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
     val resolved: Seq[NamedExpression] = {
       outputColumns.zip(expected).map { case (inputColumn, expectedVariable) =>
-        if (DataTypeUtils.sameType(inputColumn.dataType, expectedVariable.dataType)) {
+        // `sameType` ignores nullability, but a value that can have a NULL in a field that is
+        // declared as NOT NULL needs the cast, which rejects it.
+        if (DataTypeUtils.sameType(inputColumn.dataType, expectedVariable.dataType) &&
+            DataType.equalsIgnoreNameAndCompatibleNullability(
+              inputColumn.dataType, expectedVariable.dataType)) {
           inputColumn
         } else {
           // SET VAR always uses the ANSI store assignment policy
