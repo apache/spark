@@ -1426,6 +1426,12 @@ class JDBCSuite extends SharedSparkSession {
     assert(msSqlServer.compileExpression(caseWhen(new AlwaysTrue)) ===
       Some("CASE WHEN (\"f\" IN (1, 0)) THEN 1 ELSE 0 END = 1"))
 
+    withSQLConf(SQLConf.LEGACY_MSSQLSERVER_BOOLEAN_IN_PUSHDOWN_ENABLED.key -> "true") {
+      assert(msSqlServer.compileExpression(bitIn) === Some("\"f\" IN ((1 = 1), (1 = 0))"))
+    }
+    withSQLConf(SQLConf.LEGACY_MSSQLSERVER_BOOLEAN_IN_PUSHDOWN_ENABLED.key -> "false") {
+      assert(msSqlServer.compileExpression(bitIn) === Some("\"f\" IN (1, 0)"))
+    }
     assert(JdbcDialects.get("jdbc:").compileExpression(bitIn) ===
       Some("\"f\" IN ((1 = 1), (1 = 0))"))
   }

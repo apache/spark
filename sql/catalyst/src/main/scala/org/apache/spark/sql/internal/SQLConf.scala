@@ -8876,6 +8876,15 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_MSSQLSERVER_BOOLEAN_IN_PUSHDOWN_ENABLED =
+    buildConf("spark.sql.legacy.mssqlserver.booleanInPushdown.enabled")
+      .internal()
+      .doc("When true, boolean literals in IN are pushed down to MsSqlServer as (1 = 1) and " +
+        "(1 = 0), which MsSqlServer rejects; otherwise, they are pushed down as 1 and 0.")
+      .version("4.5.0")
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_MYSQL_BIT_ARRAY_MAPPING_ENABLED =
     buildConf("spark.sql.legacy.mysql.bitArrayMapping.enabled")
       .internal()
@@ -11929,6 +11938,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def legacyMsSqlServerDatetimeOffsetMappingEnabled: Boolean =
     getConf(LEGACY_MSSQLSERVER_DATETIMEOFFSET_MAPPING_ENABLED)
+
+  def legacyMsSqlServerBooleanInPushdownEnabled: Boolean =
+    getConf(LEGACY_MSSQLSERVER_BOOLEAN_IN_PUSHDOWN_ENABLED)
 
   def legacyMySqlBitArrayMappingEnabled: Boolean =
     getConf(LEGACY_MYSQL_BIT_ARRAY_MAPPING_ENABLED)

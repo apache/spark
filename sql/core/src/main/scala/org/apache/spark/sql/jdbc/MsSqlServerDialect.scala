@@ -86,9 +86,11 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
     // IIF(p, 1, 0) turns an UNKNOWN p into 0, so a value that holds an IN with a predicate operand,
     // such as the boolean literals in `(f IN (true, false)) <=> false`, is left to Spark.
     override protected def inputToSQLNoBool(input: Expression): String = input match {
-      case p: Predicate if hasInWithPredicateOperand(p) => visitUnexpectedExpr(p)
+      case p: Predicate if booleanInAsBit && hasInWithPredicateOperand(p) => visitUnexpectedExpr(p)
       case _ => super.inputToSQLNoBool(input)
     }
+
+    private def booleanInAsBit: Boolean = !SQLConf.get.legacyMsSqlServerBooleanInPushdownEnabled
 
     // Matches an IN with any predicate operand, boolean literals included (they are predicates).
     private def hasInWithPredicateOperand(e: Expression): Boolean = e match {
@@ -180,7 +182,7 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
             visitUnexpectedExpr(expr)
           // SQL Server rejects `f IN ((1 = 1), (1 = 0))`, so boolean literals compile as 1 and 0.
           // An IN that also has an operand other than a column or literal is left to Spark.
-          case "IN" if e.children().exists(_.isInstanceOf[Predicate]) =>
+          case "IN" if booleanInAsBit && e.children().exists(_.isInstanceOf[Predicate]) =>
             def operand(o: Expression, compile: Expression => String): String = o match {
               case _: AlwaysTrue => "1"
               case _: AlwaysFalse => "0"
@@ -194,8 +196,8 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
             visitBinaryComparison(e.name(), l, r)
           // A predicate result becomes IIF(p, 1, 0), which turns UNKNOWN into 0, so a CASE that
           // holds an IN with a predicate operand and has such a result is left to Spark.
-          case "CASE_WHEN" if hasInWithPredicateOperand(e) && e.children().grouped(2).map(_.last)
-              .exists(r => r.isInstanceOf[Predicate] &&
+          case "CASE_WHEN" if booleanInAsBit && hasInWithPredicateOperand(e) &&
+              e.children().grouped(2).map(_.last).exists(r => r.isInstanceOf[Predicate] &&
                 !r.isInstanceOf[AlwaysTrue] && !r.isInstanceOf[AlwaysFalse]) =>
             visitUnexpectedExpr(expr)
           case "CASE_WHEN" =>
