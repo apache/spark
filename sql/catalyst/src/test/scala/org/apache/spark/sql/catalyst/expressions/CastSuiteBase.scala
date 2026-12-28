@@ -3697,7 +3697,12 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   test("cast variant to FILE: a FILE in a slot that is not nullable is rejected") {
     // A missing key, or under TRY an invalid FILE object, gives a NULL FILE, which the slot
     // cannot hold.
+    val objectWithRequiredFile =
+      SqlObjectType(Array(StructField("f", FileType(), nullable = false)))
     val rejected = Seq(
+      objectWithRequiredFile,
+      ArrayType(objectWithRequiredFile),
+      new StructType().add("o", objectWithRequiredFile),
       new StructType().add("f", FileType(), nullable = false),
       ArrayType(FileType(), containsNull = false),
       MapType(StringType, FileType(), valueContainsNull = false),
@@ -3708,6 +3713,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       assert(result.isFailure, s"VARIANT -> $to: $result")
     }
     val accepted = Seq(
+      SqlObjectType(Array(StructField("f", FileType()))),
       new StructType().add("f", FileType()),
       ArrayType(FileType()),
       MapType(StringType, FileType()))

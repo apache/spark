@@ -54,6 +54,11 @@ case class SqlObjectType(fields: Array[StructField]) extends DataType {
     }
   }
 
+  private lazy val nameToIndex: Map[String, Int] = fields.map(_.name).zipWithIndex.toMap
+
+  /** Returns the index of the attribute with exactly the given name, if there is one. */
+  private[sql] def getFieldIndex(name: String): Option[Int] = nameToIndex.get(name)
+
   /**
    * Checks that the attribute names are unique under the given case sensitivity. Call this where
    * a type is introduced or a data source schema is validated, as
