@@ -79,7 +79,11 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
       values.append(value)
     } else {
       if (mapKeyDedupPolicy == SQLConf.MapKeyDedupPolicy.EXCEPTION) {
-        throw QueryExecutionErrors.duplicateMapKeyFoundError(key)
+        val displayKey = keyType match {
+          case UuidType => UuidUtils.fromBytes(key.asInstanceOf[Array[Byte]])
+          case _ => key
+        }
+        throw QueryExecutionErrors.duplicateMapKeyFoundError(displayKey)
       } else if (mapKeyDedupPolicy == SQLConf.MapKeyDedupPolicy.LAST_WIN) {
         // Overwrite the previous value, as the policy is last wins.
         values(index.intValue()) = value

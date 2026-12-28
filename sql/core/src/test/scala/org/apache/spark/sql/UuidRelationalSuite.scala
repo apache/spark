@@ -20,6 +20,7 @@ package org.apache.spark.sql
 import java.nio.ByteBuffer
 import java.util.UUID
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.execution.FilterExec
 import org.apache.spark.sql.execution.joins._
 import org.apache.spark.sql.execution.window.WindowExec
@@ -63,7 +64,6 @@ class UuidRelationalSuite extends QueryTest with SharedSparkSession {
   }
 
   testUuidExpressions("UUID array operations and map lookups compare independent values") {
-    // lowBit and highBit have the same Java hash code but different bits in both words.
     val copy = new UUID(0L, Long.MinValue)
     // Supply the map as data so the optimizer cannot rewrite m[probe] as a CASE expression.
     val rows = Seq(copy, nil, null).map { probe =>
@@ -78,15 +78,45 @@ class UuidRelationalSuite extends QueryTest with SharedSparkSession {
       Row(nil, null, 0L, null, null, false),
       Row(null, null, null, null, null, null)))
 
+    // A singleton distinguishes a hit from a probe with swapped words or one changed word.
+    val sameHigh = new UUID(Long.MinValue, 1L)
+    val singletons = Seq(new UUID(Long.MinValue, 0L), lowBit, sameHigh, nil).map { probe =>
+      (Seq(highBit), Map(highBit -> 1), probe)
+    }
+    val probes = spark.createDataFrame(spark.sparkContext.parallelize(singletons, 2))
+      .toDF("ids", "m", "probe")
+    checkAnswer(probes.selectExpr("probe", "array_contains(ids, probe)",
+      "map_contains_key(m, probe)", "array_intersect(ids, array(probe))",
+      "array_except(array(probe), ids)"), Seq(
+      Row(highBit, true, true, Seq(highBit), Seq.empty),
+      Row(lowBit, false, false, Seq.empty, Seq(lowBit)),
+      Row(sameHigh, false, false, Seq.empty, Seq(sameHigh)),
+      Row(nil, false, false, Seq.empty, Seq(nil))))
+
     val matching = input.where($"probe" === lowBit)
-    val arrays = matching.selectExpr("ids", s"array(probe, null, ids[2], UUID '$nil') AS other")
+    // nil shares one word with each key in ids, but neither is a match.
+    val arrays = matching.selectExpr("ids", s"array(UUID '$nil', probe, null, ids[2]) AS other")
     checkAnswer(arrays.selectExpr(
-      "array_distinct(other)", "array_union(ids, other)",
-      "array_intersect(ids, other)", "array_except(ids, other)"),
-      Row(Seq(lowBit, null, nil), Seq(highBit, null, lowBit, nil),
-        Seq(null, lowBit), Seq(highBit)))
+      "sort_array(array_distinct(concat(ids, other)))", "sort_array(array_union(ids, other))",
+      "sort_array(array_intersect(other, ids))", "sort_array(array_except(other, ids))"),
+      Row(Seq(null, nil, lowBit, highBit), Seq(null, nil, lowBit, highBit),
+        Seq(null, lowBit), Seq(nil)))
     checkAnswer(matching.selectExpr("explode(map(ids[0], ids[1], probe, ids[0]))"),
       Seq(Row(highBit, null), Row(lowBit, highBit)))
+    val duplicate = "map(ids[2], 1, probe, 2)"
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkError(
+        exception = intercept[SparkRuntimeException] {
+          matching.selectExpr(duplicate).collect()
+        },
+        condition = "DUPLICATED_MAP_KEY",
+        parameters = Map(
+          "key" -> lowBit.toString,
+          "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      checkAnswer(matching.selectExpr(s"explode($duplicate)"), Row(lowBit, 2))
+    }
   }
 
   testUuidExpressions("UUID array ordering crosses both signed boundaries") {

@@ -210,19 +210,28 @@ class UuidDatasetSuite extends StreamTest {
 
   testUuidUdf("registered Scala and Java scalar UDFs accept and return nullable UUIDs") {
     withUserDefinedFunction("scala_high" -> true, "java_low" -> true) {
-      spark.udf.register("scala_high", (id: UUID) =>
-        if (id == null) null else new UUID(id.getMostSignificantBits, 0L))
+      // Returning a UUID for null input distinguishes invocation from null propagation.
+      val nullResultInput = max
+      spark.udf.register("scala_high", (id: UUID) => {
+        if (id == null) new UUID(1L, 0L)
+        else if (id == nullResultInput) null
+        else new UUID(id.getMostSignificantBits, 0L)
+      })
       spark.udf.register("java_low", new UDF1[UUID, UUID] {
-        override def call(id: UUID): UUID =
-          if (id == null) null else new UUID(0L, id.getLeastSignificantBits)
+        override def call(id: UUID): UUID = {
+          if (id == null) new UUID(0L, 1L)
+          else if (id == nullResultInput) null
+          else new UUID(0L, id.getLeastSignificantBits)
+        }
       }, UuidType)
-      val input = spark.createDataset(spark.sparkContext.parallelize(Seq(value, null)))
-      val result = input.selectExpr("scala_high(value)", "java_low(value)")
-      assert(result.schema.map(_.dataType) == Seq(UuidType, UuidType))
+      val input = spark.createDataset(spark.sparkContext.parallelize(Seq(value, max, null)))
+      val result = input.selectExpr("value", "scala_high(value)", "java_low(value)")
+      assert(result.schema.map(_.dataType) == Seq(UuidType, UuidType, UuidType))
       checkAnswer(result, Seq(
-        Row(UUID.fromString("00112233-4455-6677-0000-000000000000"),
+        Row(value, UUID.fromString("00112233-4455-6677-0000-000000000000"),
           UUID.fromString("00000000-0000-0000-8899-aabbccddeeff")),
-        Row(null, null)))
+        Row(max, null, null),
+        Row(null, new UUID(1L, 0L), new UUID(0L, 1L))))
     }
   }
 
@@ -231,7 +240,7 @@ class UuidDatasetSuite extends StreamTest {
       if (id == null) null else UuidRecord(id, None, Seq(null, id)))
     val swap = functions.udf(new UDF1[Row, UUID] {
       override def call(record: Row): UUID = {
-        if (record == null) return null
+        if (record == null) return new UUID(0L, 0L)
         val id = record.getList[UUID](2).get(1)
         new UUID(id.getLeastSignificantBits, id.getMostSignificantBits)
       }
@@ -246,7 +255,7 @@ class UuidDatasetSuite extends StreamTest {
     checkAnswer(result, Seq(
       Row(Row(high, null, Seq(null, high)), low),
       Row(Row(low, null, Seq(null, low)), high),
-      Row(null, null)))
+      Row(null, new UUID(0L, 0L))))
   }
 
   test("a nested UUID UDF result requires the preview even for non-UUID inputs") {
