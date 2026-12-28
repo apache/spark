@@ -939,6 +939,7 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
   }
 
   private[scheduler] def maxNumConcurrentTasksForPipelinedGroup(rp: ResourceProfile): Int =
+    // The exclusion check requires the task scheduler lock as well as the backend lock.
     withLock {
       countConcurrentTasks(rp, (id, host) => !scheduler.isExecutorExcludedForApplication(id, host))
     }
