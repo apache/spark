@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   TimeZoneAwareExpression
 }
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StringType
 
 /**
@@ -159,6 +160,7 @@ object TimezoneAwareExpressionResolver {
           .asInstanceOf[TimeZoneAwareExpression]
         val withTimezone = withNewChildren.withTimeZone(timeZoneId)
         withTimezone.copyTagsFrom(timezoneExpression)
+        Cast.recordCaseSensitivity(withTimezone, SQLConf.get)
         withTimezone
       case other => other
     }

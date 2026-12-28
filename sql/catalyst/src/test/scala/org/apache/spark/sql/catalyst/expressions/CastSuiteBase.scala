@@ -3821,6 +3821,20 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast(array, ArrayType(FileType.external)).checkInputDataTypes().isFailure)
   }
 
+  test("SPARK-62167: an OBJECT cast depends on the time zone as its attributes do") {
+    def objectType(dataType: DataType): SqlObjectType =
+      SqlObjectType(Array(StructField("v", dataType)))
+    def sameInBothZones(from: DataType, to: DataType): Boolean = {
+      val child = AttributeReference("o", objectType(from))()
+      Cast(child, objectType(to), Some("UTC"))
+        .semanticEquals(Cast(child, objectType(to), Some("America/Los_Angeles")))
+    }
+    assert(Cast.needsTimeZone(objectType(TimestampNTZType), objectType(TimestampType)))
+    assert(!sameInBothZones(TimestampNTZType, TimestampType))
+    assert(!Cast.needsTimeZone(objectType(IntegerType), objectType(LongType)))
+    assert(sameInBothZones(IntegerType, LongType))
+  }
+
   test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {
     // Pins the formatting invariants UnwrapCastInBinaryComparison relies on: under default
     // policies years > 9999 print with '+', years < 0 with '-', and 0..9999 as 4 unsigned digits.

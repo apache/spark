@@ -17,6 +17,25 @@ FROM STREAM(streaming_sql_object_constructor_source);
 REFRESH FLOW streaming_sql_object_constructor_flow;
 SELECT * FROM streaming_sql_object_constructor_sink ORDER BY id;
 
+-- An OBJECT argument and an OBJECT result are assigned to their declared types.
+DROP TABLE IF EXISTS streaming_sql_object_assignment_sink;
+CREATE TABLE streaming_sql_object_assignment_sink (id INT, shape STRING, value STRING)
+USING parquet;
+CREATE TEMPORARY FUNCTION streaming_sql_object_assign(o OBJECT<id BIGINT>)
+  RETURNS OBJECT<id DOUBLE> RETURN o;
+
+CREATE FLOW streaming_sql_object_assignment_flow AS
+INSERT INTO streaming_sql_object_assignment_sink BY NAME
+SELECT
+  id,
+  typeof(streaming_sql_object_assign(object('id', id))) AS shape,
+  CAST(streaming_sql_object_assign(object('id', id)) AS STRING) AS value
+FROM STREAM(streaming_sql_object_constructor_source);
+REFRESH FLOW streaming_sql_object_assignment_flow;
+SELECT * FROM streaming_sql_object_assignment_sink ORDER BY id;
+
+DROP TEMPORARY FUNCTION streaming_sql_object_assign;
+DROP TABLE streaming_sql_object_assignment_sink;
 DROP TABLE streaming_sql_object_constructor_source;
 DROP TABLE streaming_sql_object_constructor_sink;
 
