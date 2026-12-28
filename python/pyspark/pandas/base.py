@@ -58,6 +58,8 @@ from pyspark.sql.types import (
     DataType,
     DateType,
     DayTimeIntervalType,
+    DoubleType,
+    FloatType,
     LongType,
     NumericType,
     StringType,
@@ -1292,7 +1294,13 @@ class IndexOpsMixin(object, metaclass=ABCMeta):
             .rowsBetween(-periods, -periods)
         )
         lag_col = F.lag(col, periods).over(window)
-        col = F.when(lag_col.isNull() | F.isnan(lag_col), fill_value).otherwise(lag_col)
+        if isinstance(self.spark.data_type, (FloatType, DoubleType)):
+            # Keep missing values as null, so that they are skipped by aggregations.
+            lag_col = F.when(~F.isnan(lag_col), lag_col)
+        # `lag_col` is also null for a missing value, but the lag of a non-null literal is null
+        # only when there is no such row.
+        no_row = F.lag(F.lit(True), periods).over(window).isNull()
+        col = F.when(no_row, fill_value).otherwise(lag_col)
         return self._with_new_scol(col, field=self._internal.data_fields[0].copy(nullable=True))
 
     # TODO: Update Documentation for Bins Parameter when its supported

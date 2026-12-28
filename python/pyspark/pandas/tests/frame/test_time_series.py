@@ -59,6 +59,26 @@ class FrameTimeSeriesMixin:
         self.assert_eq(pdf.shift().shift(-1), psdf.shift().shift(-1))
         self.assert_eq(pdf.shift(0), psdf.shift(0))
 
+    def test_shift_missing_values(self):
+        # SPARK-63355: fill_value is only for the rows introduced by the shift.
+        pdf = pd.DataFrame({"a": [1.0, np.nan, 3.0, 4.0], "b": [1, 2, 3, 4]})
+        psdf = ps.from_pandas(pdf)
+        self.assert_eq(psdf.shift(1, fill_value=0), pdf.shift(1, fill_value=0))
+        self.assert_eq(psdf.shift(-2, fill_value=0), pdf.shift(-2, fill_value=0))
+
+    def test_shift_mixed_types(self):
+        # SPARK-63280: isnan does not accept timestamps.
+        pdf = pd.DataFrame(
+            {
+                "a": [datetime(2024, 1, 1), None, datetime(2024, 1, 3)],
+                "b": ["x", None, "z"],
+                "c": [1.0, np.nan, 3.0],
+            }
+        )
+        psdf = ps.from_pandas(pdf)
+        self.assert_eq(psdf.shift(1), pdf.shift(1))
+        self.assert_eq(psdf.shift(-1), pdf.shift(-1))
+
     def test_first_valid_index(self):
         pdf = pd.DataFrame(
             {"a": [None, 2, 3, 2], "b": [None, 2.0, 3.0, 1.0], "c": [None, 200, 400, 200]},
