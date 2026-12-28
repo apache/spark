@@ -826,6 +826,8 @@ private[spark] object JsonProtocol extends JsonUtils {
     storageLevelToJson(blockUpdatedInfo.storageLevel, g)
     g.writeNumberField("Memory Size", blockUpdatedInfo.memSize)
     g.writeNumberField("Disk Size", blockUpdatedInfo.diskSize)
+    // Delta values are written so that the HistoryServer through the AppStatusListener is able to
+    // compute aggregated storage usage without needing to track each block state.
     blockUpdatedInfo.memDelta.foreach(g.writeNumberField("Memory Size Delta", _))
     blockUpdatedInfo.diskDelta.foreach(g.writeNumberField("Disk Size Delta", _))
     g.writeEndObject()
