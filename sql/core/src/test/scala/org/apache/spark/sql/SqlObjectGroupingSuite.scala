@@ -19,7 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.window.WindowGroupLimitExec
+import org.apache.spark.sql.execution.window.{WindowExec, WindowGroupLimitExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StringType, StructField}
@@ -54,6 +54,14 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession
 
   private def onEachPath(f: => Unit): Unit = aggregatePaths.foreach { case (name, conf) =>
     withClue(s"$name: ")(withObjectConf(conf: _*)(f))
+  }
+
+  private def onEachWindowPath(f: => Unit): Unit = {
+    for ((name, conf) <- aggregatePaths.take(2); adaptive <- Seq("true", "false")) {
+      withClue(s"$name, adaptive execution $adaptive: ") {
+        withObjectConf(conf :+ (SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive): _*)(f)
+      }
+    }
   }
 
   /** Creates a view with the columns `id` and `o`, where `o` is `expr` over `id`. */
@@ -130,7 +138,7 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession
           spark.createDataFrame(spark.sparkContext.parallelize(rows, 4)).toDF("id", "a", "d", "s")
             .selectExpr("id", s"IF(s = 'null', NULL, $expr) AS o").createOrReplaceTempView("t")
         }
-        onEachPath {
+        onEachWindowPath {
           withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "3",
               SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false") {
             val ids = rows.map(_._1)
@@ -158,7 +166,7 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession
 
   test("SPARK-62164: aggregates over a window with an OBJECT as key and as value") {
     withObjects(6, "object('a', id % 2, 'b', object('c', id))") {
-      onEachPath {
+      onEachWindowPath {
         checkAnswer(
           sql("SELECT id, min(o) OVER w, max(o) OVER w FROM t " +
             "WINDOW w AS (PARTITION BY object('a', o.a) ORDER BY o " +
@@ -167,6 +175,20 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession
             val start = if (id < 2) id else id - 2
             Row(id, Row(id % 2, Row(start)), Row(id % 2, Row(id)))
           })
+      }
+    }
+  }
+
+  test("SPARK-62164: the first row of a partition without a window") {
+    withObjects(6, "object('d', IF(id % 2 = 0, 0.0D, -0.0D), 's', CAST(id DIV 4 AS STRING))") {
+      onEachWindowPath {
+        val first = sql("SELECT id FROM (SELECT id, " +
+          "row_number() OVER (PARTITION BY o ORDER BY id) AS rn FROM t) WHERE rn = 1")
+        checkAnswer(first, Seq(Row(0), Row(4)))
+        // WindowGroupLimitExec alone gives the result, so it must not split a partition.
+        val plan = first.queryExecution.executedPlan
+        assert(collect(plan) { case limit: WindowGroupLimitExec => limit }.nonEmpty)
+        assert(collect(plan) { case window: WindowExec => window }.isEmpty)
       }
     }
   }
