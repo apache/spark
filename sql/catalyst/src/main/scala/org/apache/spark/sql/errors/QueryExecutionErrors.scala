@@ -108,15 +108,17 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     )
   }
 
-  def invalidInputSyntaxForBooleanError(
+  def invalidInputSyntaxForCastError(
       s: UTF8String,
+      from: DataType,
+      to: DataType,
       context: QueryContext): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "CAST_INVALID_INPUT",
       messageParameters = Map(
         "expression" -> toSQLValue(s, StringType),
-        "sourceType" -> toSQLType(StringType),
-        "targetType" -> toSQLType(BooleanType),
+        "sourceType" -> toSQLType(from),
+        "targetType" -> toSQLType(to),
         "ansiConfig" -> toSQLConf("spark.sql.ansi.enabled")),
       context = getQueryContext(context),
       summary = getSummary(context))
@@ -3038,6 +3040,21 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "dataType" -> toSQLType(dataType)))
   }
 
+  // A map key whose type contains UUID cannot be written as a JSON object name yet: its value
+  // is a byte array, whose `toString` is the array's JVM identity, so the message names only the
+  // key type and never renders the key.
+  def unsupportedJsonMapKeyTypeError(keyType: DataType): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_MAP_KEY_TYPE",
+      messageParameters = Map("keyType" -> toSQLType(keyType)))
+  }
+
+  def unsupportedJsonValueTypeError(dataType: DataType): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_VALUE_TYPE",
+      messageParameters = Map("dataType" -> toSQLType(dataType)))
+  }
+
   /**
    * Restricting CHAR/VARCHAR XML map keys is a parser limitation (SQLSTATE 0A000),
    * but this is a SparkRuntimeException so XML parse modes can handle it: PERMISSIVE
@@ -4075,8 +4092,8 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
 
   def gapFillOverflowError(context: QueryContext): SparkArithmeticException = {
     new SparkArithmeticException(
-      errorClass = "DATETIME_OVERFLOW",
-      messageParameters = Map("operation" -> "compute GAP FILL bin starts"),
+      errorClass = "GAP_FILL_DATETIME_OVERFLOW",
+      messageParameters = Map.empty,
       context = getQueryContext(context),
       summary = getSummary(context))
   }

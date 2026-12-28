@@ -48,7 +48,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DateType, DoubleType, FloatType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructField, StructType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructField, StructType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VariantType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.udf.worker.UDFWorkerSpecification
@@ -1241,6 +1241,45 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     Seq("false", "true").foreach { legacy =>
       withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> legacy) {
         assert(new V2ExpressionBuilder(gt, isPredicate = true).build().contains(v2Gt))
+      }
+    }
+  }
+
+  test("SPARK-62936: decimal arithmetic that Spark rounds to its result scale is not translated") {
+    // The result types below, and so which cases Spark rounds, assume precision loss is allowed.
+    withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+      val d = AttributeReference("d", DecimalType(10, 2))()
+      val big = AttributeReference("big", DecimalType(38, 18))()
+      val three = Literal(BigDecimal("3"))
+      val tiny = Literal(BigDecimal("0.000000000000000004"))
+      // Spark rounds these to DECIMAL(14, 6), DECIMAL(38, 6) and DECIMAL(38, 17).
+      val rounded = Seq(
+        Divide(d, three, EvalMode.ANSI),
+        Multiply(big, big, EvalMode.ANSI),
+        Add(big, tiny, EvalMode.ANSI),
+        Subtract(big, tiny, EvalMode.ANSI))
+      val exact = Seq(
+        Add(d, d, EvalMode.ANSI),
+        Subtract(d, three, EvalMode.ANSI),
+        Multiply(d, three, EvalMode.ANSI),
+        Remainder(d, three, EvalMode.ANSI),
+        Divide(AttributeReference("x", DoubleType)(), Literal(2.0), EvalMode.ANSI))
+      rounded.foreach { e =>
+        assert(new V2ExpressionBuilder(e).build().isEmpty, e)
+        assert(new V2ExpressionBuilder(EqualTo(e, d), isPredicate = true).build().isEmpty, e)
+        // DDL metadata is converted back to catalyst expressions, which apply Spark's types.
+        assert(new V2ExpressionBuilder(e, checkResultScale = false).build().isDefined, e)
+      }
+      exact.foreach { e => assert(new V2ExpressionBuilder(e).build().isDefined, e) }
+      // The scale of an addition is not reduced without precision loss, but a multiplication whose
+      // exact scale exceeds 38 is still rounded.
+      withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "false") {
+        assert(new V2ExpressionBuilder(Add(big, tiny, EvalMode.ANSI)).build().isDefined)
+        val wide = AttributeReference("wide", DecimalType(38, 20))()
+        assert(new V2ExpressionBuilder(Multiply(wide, wide, EvalMode.ANSI)).build().isEmpty)
+      }
+      withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE.key -> "true") {
+        rounded.foreach { e => assert(new V2ExpressionBuilder(e).build().isDefined, e) }
       }
     }
   }

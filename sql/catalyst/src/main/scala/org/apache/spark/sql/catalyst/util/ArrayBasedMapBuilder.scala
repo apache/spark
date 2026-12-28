@@ -187,8 +187,8 @@ object ArrayBasedMapBuilder {
   private def hashesKeys(keyType: DataType): Boolean = keyType match {
     // StringType binary equality support implies hashing support
     case s: StringType => s.supportsBinaryEquality
-    // Binary type data is `byte[]`, which can't use `==` to check equality.
-    case _: BinaryType => false
+    // Binary-backed values use byte arrays, which have reference-based equality.
+    case _: BinaryType | _: UuidType => false
     case _: AtomicType | _: CalendarIntervalType | _: NullType => true
     // for complex types, use interpreted ordering to be able to compare unsafe data with safe
     // data, e.g. UnsafeRow vs GenericInternalRow.

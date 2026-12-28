@@ -19,14 +19,16 @@ package org.apache.spark.ml.fpm
 
 import org.apache.spark.annotation.Since
 import org.apache.spark.ml.param._
+import org.apache.spark.ml.param.shared.HasIntermediateStorageLevel
 import org.apache.spark.ml.util.Identifiable
 import org.apache.spark.ml.util.Instrumentation.instrumented
 import org.apache.spark.mllib.fpm.{PrefixSpan => mllibPrefixSpan}
 import org.apache.spark.sql.{DataFrame, Dataset, Row}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.{ArrayType, LongType, StructField, StructType}
+import org.apache.spark.storage.StorageLevel
 
-private[fpm] trait PrefixSpanParams extends Params {
+private[fpm] trait PrefixSpanParams extends Params with HasIntermediateStorageLevel {
   /**
    * Param for the minimal support level (default: `0.1`).
    * Sequential patterns that appear more than (minSupport * size-of-the-dataset) times are
@@ -124,6 +126,11 @@ final class PrefixSpan(@Since("2.4.0") override val uid: String) extends PrefixS
   @Since("2.4.0")
   def setSequenceCol(value: String): this.type = set(sequenceCol, value)
 
+  /** @group expertSetParam */
+  @Since("4.5.0")
+  def setIntermediateStorageLevel(value: String): this.type =
+    set(intermediateStorageLevel, value)
+
   /**
    * Finds the complete set of frequent sequential patterns in the input sequences of itemsets.
    *
@@ -156,7 +163,9 @@ final class PrefixSpan(@Since("2.4.0") override val uid: String) extends PrefixS
       .setMaxPatternLength($(maxPatternLength))
       .setMaxLocalProjDBSize($(maxLocalProjDBSize))
 
-    val rows = mllibPrefixSpan.run(sequences).freqSequences.map(f => Row(f.sequence, f.freq))
+    val model = mllibPrefixSpan.run(sequences,
+      StorageLevel.fromString($(intermediateStorageLevel)))
+    val rows = model.freqSequences.map(f => Row(f.sequence, f.freq))
     val schema = StructType(Array(
       StructField("sequence", dataset.schema(sequenceColParam).dataType, nullable = false),
       StructField("freq", LongType, nullable = false)))

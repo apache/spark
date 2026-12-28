@@ -85,6 +85,47 @@ private class TestStructWrapperUDT extends UserDefinedType[TestStructWrapper] {
 @ExtendedSQLTest
 class ColumnarBatchSuite extends SparkFunSuite {
 
+  test("OBJECT writable and constant vectors") {
+    val nested = SqlObjectType(Array(StructField("value", IntegerType)))
+    val objectType = SqlObjectType(Array(StructField("nested", nested)))
+    Seq(MemoryMode.ON_HEAP, MemoryMode.OFF_HEAP).foreach { mode =>
+      val vector = allocate(3, objectType, mode)
+      try {
+        vector.appendObjects(1, InternalRow(InternalRow(42)))
+        vector.appendObjects(1, InternalRow(InternalRow(null)))
+        vector.appendObjects(1, null)
+        val row = new MutableColumnarRow(Array(vector))
+        row.rowId = 0
+        assert(row.get(0, objectType).asInstanceOf[InternalRow].getStruct(0, 1).getInt(0) == 42)
+        assert(row.copy().getStruct(0, 1).getStruct(0, 1).getInt(0) == 42)
+        row.rowId = 1
+        assert(row.getStruct(0, 1).getStruct(0, 1).isNullAt(0))
+        row.rowId = 2
+        assert(row.copy().isNullAt(0))
+      } finally {
+        vector.close()
+      }
+      val schema = StructType(Seq(StructField("object", objectType)))
+      val input = Seq(Row(Row(Row(42))), Row(Row(null)), Row(null)).iterator.asJava
+      val batch = ColumnVectorUtils.toBatch(schema, mode, input)
+      try {
+        assert(batch.column(0).getStruct(0).getStruct(0, 1).getInt(0) == 42)
+        assert(!batch.column(0).isNullAt(1))
+        assert(batch.column(0).getStruct(1).isNullAt(0))
+        assert(batch.column(0).isNullAt(2))
+      } finally {
+        batch.close()
+      }
+    }
+    val constant = new ConstantColumnVector(1, objectType)
+    try {
+      ColumnVectorUtils.populate(constant, InternalRow(InternalRow(InternalRow(42))), 0)
+      assert(constant.getStruct(0).getStruct(0, 1).getInt(0) == 42)
+    } finally {
+      constant.close()
+    }
+  }
+
   private def allocate(capacity: Int, dt: DataType, memMode: MemoryMode): WritableColumnVector = {
     if (memMode == MemoryMode.OFF_HEAP) {
       new OffHeapColumnVector(capacity, dt)

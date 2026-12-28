@@ -19,10 +19,13 @@ package org.apache.spark.sql.scripting
 
 import org.apache.spark.{SparkException, SparkNumberFormatException}
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.apache.spark.sql.catalyst.QueryPlanningTracker
-import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.{QueryPlanningTracker, SqlScriptingContextManager}
+import org.apache.spark.sql.catalyst.catalog.{SQLStoredProcedureVariableDefinition, VariableDefinition}
+import org.apache.spark.sql.catalyst.expressions.{CursorDefinition, Expression, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.CompoundBody
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
+import org.apache.spark.sql.connector.catalog.Identifier
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
 import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -3494,6 +3497,134 @@ class SqlScriptingInterpreterSuite
         Seq(Row(Seq(Row(1, null, Seq(10)), Row(2, "name", Seq.empty))))
       )
       verifySqlScriptResult(sqlScript, expected)
+    }
+  }
+
+  test("SET and FETCH retain procedure parameter modes") {
+    withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+      Seq(Mode.OUT, Mode.INOUT).foreach { mode =>
+        val script = """
+          |BEGIN
+          |  DECLARE c CURSOR FOR SELECT 42;
+          |  SET p = 7;
+          |  OPEN c;
+          |  FETCH c INTO p;
+          |  CLOSE c;
+          |END
+          |""".stripMargin
+        val body = spark.sessionState.sqlParser.parsePlan(script).asInstanceOf[CompoundBody]
+        withSqlScriptingContextManager(spark, body) { plan =>
+          val manager = SqlScriptingContextManager.get().get.getVariableManager.get
+          val identifier = manager.qualify("p").identifier
+          val param = SQLStoredProcedureVariableDefinition(identifier, "0", Literal(0), mode)
+          manager.create(Seq("p"), param, overrideIfExists = false)
+          val values = scala.collection.mutable.ArrayBuffer.empty[Int]
+          plan.getTreeIterator.foreach {
+            case statement: SingleStatementExec if !statement.isExecuted =>
+              statement.buildDataFrame(spark).collect()
+              val updated = manager.get(Seq("p")).get
+                .asInstanceOf[SQLStoredProcedureVariableDefinition]
+              assert(updated.paramType == mode)
+              values += updated.currentValue.value.asInstanceOf[Int]
+            case _ =>
+          }
+          assert(values.contains(7))
+          assert(values.contains(42))
+        }
+      }
+    }
+  }
+
+  test("procedure frames bound variable and cursor lookup") {
+    val body = spark.sessionState.sqlParser.parsePlan("BEGIN SELECT 1; END")
+      .asInstanceOf[CompoundBody]
+    val context = new SqlScriptingExecutionContext
+    val plan = SqlScriptingInterpreter(spark).buildExecutionPlan(body, Map.empty, context)
+    val noHandlers = TriggerToExceptionHandlerMap.createEmptyMap()
+    val caller = new SqlScriptingExecutionFrame(plan, SqlScriptingFrameType.SQL_SCRIPT)
+    caller.enterScope("same", noHandlers)
+    context.frames.append(caller)
+    val callerCursor = CursorDefinition("outside", "SELECT 1")
+    caller.currentScope.cursors.put("outside", callerCursor)
+    caller.currentScope.cursorStates.put("outside", CursorDeclared)
+    val callerVar = VariableDefinition(Identifier.of(Array("same"), "outside"), "1", Literal(1))
+    caller.currentScope.variables.put("outside", callerVar)
+
+    val procedure = new SqlScriptingExecutionFrame(
+      plan, SqlScriptingFrameType.SQL_STORED_PROCEDURE, Some("same"))
+    procedure.enterScope("same", noHandlers)
+    context.frames.append(procedure)
+    val innerCursor = CursorDefinition("inside", "SELECT 2")
+    procedure.currentScope.cursors.put("inside", innerCursor)
+    procedure.currentScope.cursorStates.put("inside", CursorDeclared)
+    val innerVar = VariableDefinition(Identifier.of(Array("same"), "inside"), "2", Literal(2))
+    procedure.currentScope.variables.put("inside", innerVar)
+    val variables = new SqlScriptingLocalVariableManager(context)
+
+    def checkBoundary(): Unit = {
+      assert(variables.get(Seq("inside")).contains(innerVar))
+      assert(variables.get(Seq("same", "inside")).contains(innerVar))
+      assert(variables.get(Seq("outside")).isEmpty)
+      assert(variables.get(Seq("same", "outside")).isEmpty)
+      assert(context.findCursorByName("inside").contains(innerCursor))
+      assert(context.findCursorInScope("same", "inside").contains(innerCursor))
+      assert(context.findCursorByName("outside").isEmpty)
+      assert(context.findCursorInScope("same", "outside").isEmpty)
+      assert(context.getCursorState("outside", Some("same")).isEmpty)
+      intercept[SparkException] {
+        context.updateCursorState("outside", Some("same"), CursorClosed)
+      }
+      assert(caller.currentScope.cursorStates("outside") == CursorDeclared)
+      context.updateCursorState("inside", Some("same"), CursorClosed)
+      assert(procedure.currentScope.cursorStates("inside") == CursorClosed)
+    }
+
+    checkBoundary()
+    procedure.currentScope.cursorStates.put("inside", CursorDeclared)
+    val handler = new SqlScriptingExecutionFrame(
+      plan, SqlScriptingFrameType.CONTINUE_HANDLER, Some("same"))
+    handler.enterScope("handler", noHandlers)
+    handler.invokedFrom = Some(procedure)
+    context.frames.append(handler)
+    checkBoundary()
+  }
+
+  test("generic handlers survive declarations for other conditions") {
+    val declarations = Seq(
+      "DECLARE EXIT HANDLER FOR NOT FOUND BEGIN END;",
+      "DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN END;",
+      "DECLARE EXIT HANDLER FOR SQLSTATE '22012' BEGIN END;")
+
+    Seq(declarations, declarations.reverse).foreach { handlers =>
+      val sqlText = s"BEGIN ${handlers.mkString(" ")} SELECT 1; END"
+      val body = spark.sessionState.sqlParser.parsePlan(sqlText).asInstanceOf[CompoundBody]
+      val context = new SqlScriptingExecutionContext
+      val plan = SqlScriptingInterpreter(spark).buildExecutionPlan(body, Map.empty, context)
+      context.frames.append(new SqlScriptingExecutionFrame(plan, SqlScriptingFrameType.SQL_SCRIPT))
+      plan.enterScope()
+
+      val notFound = context.currentScope.findHandler("NO_DATA", "02000")
+      val sqlException = context.currentScope.findHandler("OTHER_ERROR", "22000")
+      val specific = context.currentScope.findHandler("OTHER_ERROR", "22012")
+      assert(notFound.isDefined && sqlException.isDefined && specific.isDefined)
+      assert(notFound != sqlException && sqlException != specific)
+    }
+  }
+
+  test("duplicate generic handlers are detected across other handler declarations") {
+    Seq("NOT FOUND", "SQLEXCEPTION").foreach { condition =>
+      val sqlText = s"""
+        |BEGIN
+        |  DECLARE EXIT HANDLER FOR $condition BEGIN END;
+        |  DECLARE EXIT HANDLER FOR SQLSTATE '22012' BEGIN END;
+        |  DECLARE EXIT HANDLER FOR $condition BEGIN END;
+        |  SELECT 1;
+        |END
+        |""".stripMargin
+      checkError(
+        exception = intercept[SqlScriptingException] { runSqlScript(sqlText) },
+        condition = "DUPLICATE_EXCEPTION_HANDLER.CONDITION",
+        parameters = Map("condition" -> condition))
     }
   }
 

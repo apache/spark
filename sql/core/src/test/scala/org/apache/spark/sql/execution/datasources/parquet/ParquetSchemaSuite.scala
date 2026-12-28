@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.datasources.parquet
 import scala.reflect.ClassTag
 import scala.reflect.runtime.universe.TypeTag
 
+import org.apache.hadoop.fs.Path
 import org.apache.parquet.column.ColumnDescriptor
 import org.apache.parquet.io.ParquetDecodingException
 import org.apache.parquet.schema._
@@ -960,6 +961,201 @@ class ParquetSchemaInferenceSuite extends ParquetSchemaTest {
 }
 
 class ParquetSchemaSuite extends ParquetSchemaTest {
+  test("OBJECT requested schema survives Parquet conversion and clipping") {
+    val innerObject = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val outerObject = SqlObjectType(Array(StructField("nested", innerObject)))
+    val requestedSchema = StructType(Seq(StructField("outer", outerObject)))
+    val parquetFileSchema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional group outer {
+        |    optional int32 ignored_outer;
+        |    optional group nested {
+        |      optional int32 leaf;
+        |      optional binary ignored_inner (STRING);
+        |    }
+        |  }
+        |  optional int32 ignored_root;
+        |}
+        |""".stripMargin)
+    val expectedSchema = MessageTypeParser.parseMessageType(
+      """message spark_schema {
+        |  optional group outer {
+        |    optional group nested {
+        |      optional int32 leaf;
+        |    }
+        |  }
+        |}
+        |""".stripMargin)
+
+    val convertedForWrite = new SparkToParquetSchemaConverter(
+      writeLegacyParquetFormat = false,
+      useFieldId = false).convert(requestedSchema)
+    expectedSchema.checkContains(convertedForWrite)
+    convertedForWrite.checkContains(expectedSchema)
+
+    val clipped = ParquetReadSupport.clipParquetSchema(
+      parquetFileSchema,
+      requestedSchema,
+      caseSensitive = true,
+      useFieldId = false,
+      returnNullStructIfAllFieldsMissing = false)
+    expectedSchema.checkContains(clipped)
+    clipped.checkContains(expectedSchema)
+
+    val expanded = ParquetReadSupport.expandUDT(requestedSchema)
+    assert(expanded === requestedSchema)
+    val expandedOuter = expanded("outer").dataType.asInstanceOf[SqlObjectType]
+    assert(expandedOuter.fields.head.dataType.isInstanceOf[SqlObjectType])
+
+    val convertedForRead = new ParquetToSparkSchemaConverter()
+      .convertParquetColumn(clipped, Some(requestedSchema))
+      .sparkType
+    assert(convertedForRead === requestedSchema)
+    val convertedOuter = convertedForRead.asInstanceOf[StructType]
+      .apply("outer").dataType.asInstanceOf[SqlObjectType]
+    assert(convertedOuter.fields.head.dataType.isInstanceOf[SqlObjectType])
+  }
+
+  test("OBJECT list elements and map values clip unrequested fields") {
+    val leafObject = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val requestedSchema = StructType(Seq(
+      StructField("arr", ArrayType(leafObject)),
+      StructField("mp", MapType(StringType, leafObject))))
+    val parquetFileSchema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional group arr (LIST) {
+        |    repeated group list {
+        |      optional group element {
+        |        optional int32 ignored;
+        |        optional int32 leaf;
+        |      }
+        |    }
+        |  }
+        |  optional group mp (MAP) {
+        |    repeated group key_value {
+        |      required binary key (STRING);
+        |      optional group value {
+        |        optional int32 ignored;
+        |        optional int32 leaf;
+        |      }
+        |    }
+        |  }
+        |}
+        |""".stripMargin)
+    val expectedSchema = MessageTypeParser.parseMessageType(
+      """message spark_schema {
+        |  optional group arr (LIST) {
+        |    repeated group list {
+        |      optional group element {
+        |        optional int32 leaf;
+        |      }
+        |    }
+        |  }
+        |  optional group mp (MAP) {
+        |    repeated group key_value {
+        |      required binary key (STRING);
+        |      optional group value {
+        |        optional int32 leaf;
+        |      }
+        |    }
+        |  }
+        |}
+        |""".stripMargin)
+
+    val clipped = ParquetReadSupport.clipParquetSchema(
+      parquetFileSchema,
+      requestedSchema,
+      caseSensitive = true,
+      useFieldId = false,
+      returnNullStructIfAllFieldsMissing = false)
+    expectedSchema.checkContains(clipped)
+    clipped.checkContains(expectedSchema)
+  }
+
+  test("ParquetUtils.hasFieldIds and isBatchReadSupported handle OBJECT") {
+    val idMeta = new MetadataBuilder().putLong(ParquetUtils.FIELD_ID_METADATA_KEY, 1L).build()
+    val leafWithId = StructField("leaf", IntegerType, nullable = true, metadata = idMeta)
+    val leafWithoutId = StructField("leaf", IntegerType)
+
+    val directObject = StructType(Seq(StructField("o", SqlObjectType(Array(leafWithId)))))
+    val nestedObject = StructType(Seq(StructField(
+      "outer", SqlObjectType(Array(StructField("inner", SqlObjectType(Array(leafWithId))))))))
+    val noIdObject = StructType(Seq(StructField("o", SqlObjectType(Array(leafWithoutId)))))
+
+    assert(ParquetUtils.hasFieldIds(directObject))
+    assert(ParquetUtils.hasFieldIds(nestedObject))
+    assert(!ParquetUtils.hasFieldIds(noIdObject))
+
+    val atomicObject = SqlObjectType(Array(StructField("a", IntegerType)))
+    val objectSchema = StructType(Seq(StructField("o", atomicObject)))
+    val arrayObjectSchema = StructType(Seq(StructField("arr", ArrayType(atomicObject))))
+
+    withSQLConf(
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
+      assert(ParquetUtils.isBatchReadSupported(spark.sessionState.conf, objectSchema))
+      assert(ParquetUtils.isBatchReadSupported(spark.sessionState.conf, arrayObjectSchema))
+    }
+    withSQLConf(
+      SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+      SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "false") {
+      assert(!ParquetUtils.isBatchReadSupported(spark.sessionState.conf, objectSchema))
+      assert(!ParquetUtils.isBatchReadSupported(spark.sessionState.conf, arrayObjectSchema))
+    }
+  }
+
+  test("ParquetToSparkSchemaConverter rejects non-struct read type for group column") {
+    val parquetSchema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional group g {
+        |    optional int32 a;
+        |  }
+        |}
+        |""".stripMargin)
+    val nonStructReadSchema = StructType(Seq(StructField("g", StringType)))
+    intercept[ClassCastException] {
+      new ParquetToSparkSchemaConverter()
+        .convertParquetColumn(parquetSchema, Some(nonStructReadSchema))
+    }
+  }
+
+  test("SPARK-62156: Parquet footer with case-sensitive OBJECT attributes") {
+    val parquetSchema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  optional group o {
+        |    optional int32 a;
+        |    optional int32 A;
+        |  }
+        |}
+        |""".stripMargin)
+    val sparkSchema = StructType(Seq(StructField("o", SqlObjectType(Array(
+      StructField("a", IntegerType), StructField("A", IntegerType))))))
+
+    withTempPath { location =>
+      val path = new Path(location.getCanonicalPath)
+      val hadoopConf = spark.sessionState.newHadoopConf()
+      writeMetadata(parquetSchema, path, hadoopConf,
+        Map(ParquetReadSupport.SPARK_METADATA_KEY -> sparkSchema.json))
+      val footers = path.getFileSystem(hadoopConf).listStatus(path)
+        .filter(_.getPath.getName.endsWith("metadata")).toSeq
+
+      Seq("true", "false").foreach { caseSensitive =>
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+          // The footer schema is decoded, not replaced by the schema of the Parquet file.
+          assert(ParquetFileFormat.mergeSchemasInParallel(Map.empty, footers, spark) ===
+            Some(sparkSchema))
+        }
+      }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        checkError(
+          exception = intercept[AnalysisException](spark.read.parquet(path.toString)),
+          condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+          parameters = Map(
+            "attributeName" -> "`A`", "objectType" -> "\"OBJECT<a: INT, A: INT>\""))
+      }
+    }
+  }
+
   test("DataType string parser compatibility") {
     // This is the generated string from previous versions of the Spark SQL, using the following:
     // val schema = StructType(List(

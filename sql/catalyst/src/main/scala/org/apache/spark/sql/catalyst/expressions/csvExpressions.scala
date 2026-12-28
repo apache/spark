@@ -288,6 +288,8 @@ case class StructsToCsv(
 
   private def isSupportedDataType(dataType: DataType): Boolean = dataType match {
     case _: VariantType => false
+    // The CSV writer cannot render a UUID value yet: it would print a byte array's JVM identity.
+    case _: UuidType => false
     case array: ArrayType => isSupportedDataType(array.elementType)
     case map: MapType => isSupportedDataType(map.keyType) && isSupportedDataType(map.valueType)
     case st: StructType => st.map(_.dataType).forall(dt => isSupportedDataType(dt))

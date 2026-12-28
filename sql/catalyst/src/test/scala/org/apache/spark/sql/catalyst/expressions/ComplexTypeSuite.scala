@@ -21,10 +21,10 @@ import org.apache.spark.{SparkArrayIndexOutOfBoundsException, SparkFunSuite, Spa
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{caseSensitiveResolution, Resolver, TypeCheckResult, UnresolvedExtractValue}
+import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver, TypeCheckResult, UnresolvedExtractValue}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GenerateUnsafeProjection}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -654,6 +654,78 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(accessWithHint.canonicalized == accessWithoutHint.canonicalized)
   }
 
+  test("SPARK-63310: GetStructField over OBJECT") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true)))
+    val objectAttr = AttributeReference("o", objectType)()
+    val access = GetStructField(objectAttr, 0, Some("a"))
+    assert(access.childSchema == StructType(objectType.fields))
+    assert(access.dataType == IntegerType)
+    assert(access.checkInputDataTypes().isSuccess)
+
+    val value = CreateObjectValue(
+      CreateNamedStruct(Seq(
+        Literal("a"), Literal(7),
+        Literal("b"), Literal.create(null, StringType))),
+      objectType)
+    assert(value.dataType == objectType)
+    assert(!value.nullable)
+    checkEvaluation(GetStructField(value, 0, Some("a")), 7)
+    checkEvaluation(GetStructField(value, 1, Some("b")), null)
+  }
+
+  test("SPARK-62158: ExtractValue over OBJECT reads fields as STRUCT fields") {
+    val innerType = SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true),
+      StructField("inner", innerType, nullable = true)))
+    val obj = Literal.create(Row(7, null, Row(3)), objectType)
+    def extract(
+        child: Expression,
+        name: String,
+        resolver: Resolver = SQLConf.get.resolver): Expression =
+      ExtractValue(child, Literal(name), resolver)
+
+    val a = extract(obj, "a")
+    assert(a == GetStructField(obj, 0, Some("a")))
+    assert(a.dataType == IntegerType)
+    checkEvaluation(a, 7)
+    checkEvaluation(extract(obj, "A", caseInsensitiveResolution), 7)
+    checkEvaluation(extract(obj, "b"), null)
+    checkEvaluation(extract(extract(obj, "inner"), "x"), 3)
+    // A NULL OBJECT yields NULL fields.
+    checkEvaluation(extract(Literal.create(null, objectType), "a"), null)
+
+    checkError(
+      exception = intercept[AnalysisException](extract(obj, "A", caseSensitiveResolution)),
+      condition = "FIELD_NOT_FOUND",
+      parameters = Map("fieldName" -> "`A`", "fields" -> "`a`, `b`, `inner`"))
+    checkError(
+      exception = intercept[AnalysisException](extract(obj, "missing")),
+      condition = "FIELD_NOT_FOUND",
+      parameters = Map("fieldName" -> "`missing`", "fields" -> "`a`, `b`, `inner`"))
+    checkError(
+      exception = intercept[AnalysisException](ExtractValue(obj, Literal(1), _ == _)),
+      condition = "INVALID_EXTRACT_FIELD_TYPE",
+      parameters = Map("extraction" -> "\"1\""))
+
+    // Fields that differ only by case stay ambiguous under a case-insensitive resolver.
+    val casedType = withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = false),
+        StructField("a", IntegerType, nullable = false)))
+    }
+    val cased = Literal.create(Row(1, 2), casedType)
+    checkEvaluation(extract(cased, "A", caseSensitiveResolution), 1)
+    checkEvaluation(extract(cased, "a", caseSensitiveResolution), 2)
+    checkError(
+      exception = intercept[AnalysisException](extract(cased, "a", caseInsensitiveResolution)),
+      condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+      parameters = Map("field" -> "`a`", "count" -> "2"))
+  }
+
   test("ExtractValue over FileType: the public fields by name") {
     val file = Literal.create(
       InternalRow(UTF8String.fromString("s3://bucket/a.pdf"), 10L, null,
@@ -1007,6 +1079,198 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     )
   }
 
+  test("SPARK-62157: OBJECT construction uses struct layout and preserves field types") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val row = create_row(12, null)
+      val value = BoundReference(0, IntegerType, nullable = false)
+      val nullableValue = BoundReference(1, StringType, nullable = true)
+      val obj = CreateSqlObject(Seq(Literal("Count"), value, Literal("label"), nullableValue))
+      assert(obj.dataType.fields.toSeq == Seq(
+        StructField("Count", IntegerType, nullable = false),
+        StructField("label", StringType, nullable = true)))
+      assert(!obj.nullable)
+      assert(GenerateUnsafeProjection.canSupport(obj.dataType))
+      checkEvaluation(obj, create_row(12, null), row)
+      val nested = CreateSqlObject(Seq(
+        Literal("o"), CreateSqlObject(Seq(Literal("x"), value)),
+        Literal("a"), CreateArray(Seq(value, Literal(3))),
+        Literal("s"), CreateNamedStruct(Seq(Literal("x"), value))))
+      assert(GenerateUnsafeProjection.canSupport(nested.dataType))
+      checkEvaluation(nested, create_row(create_row(12), Seq(12, 3), create_row(12)), row)
+      checkEvaluation(CreateSqlObject(Nil), create_row())
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          CreateSqlObject(Seq(Literal("a"))).checkInputDataTypes()
+        },
+        condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+        sqlState = "42605",
+        parameters = Map(
+          "functionName" -> "`object`",
+          "expectedNum" -> "2n (n >= 0)",
+          "actualNum" -> "1",
+          "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot))
+      assert(CreateSqlObject(Seq(Literal(1), Literal(2))).checkInputDataTypes().isFailure)
+      assert(CreateSqlObject(Seq(Literal.create(null, StringType), Literal(2)))
+        .checkInputDataTypes().isFailure)
+      val mixedCase = Seq(Literal("A"), Literal(1), Literal("a"), Literal(2))
+      Seq(
+        CreateSqlObject(mixedCase) -> "OBJECT_DUPLICATE_ATTRIBUTE",
+        CreateSqlObject(Seq(Literal("a"), Literal(1), Literal("a"), Literal(2)),
+          caseSensitive = true) -> "OBJECT_DUPLICATE_ATTRIBUTE",
+        CreateSqlObject(Seq(Literal(""), Literal(1))) -> "OBJECT_EMPTY_ATTRIBUTE_NAME"
+      ).foreach { case (expr, condition) =>
+        assert(intercept[AnalysisException](expr.checkInputDataTypes()).getCondition == condition)
+        expr.dataType // Does not throw.
+      }
+      // Copies keep the case sensitivity that the expression was built with.
+      val caseSensitive = CreateSqlObject(mixedCase, caseSensitive = true)
+      val copied = caseSensitive.withNewChildren(
+        Seq(Literal("A"), Literal(3), Literal("a"), Literal(4)))
+      assert(copied.resolved)
+      assert(copied.toString == "object(A, 3, a, 4)")
+      val args = Seq(Literal("a"), Literal(1))
+      assert(CreateSqlObject(args, caseSensitive = true)
+        .semanticEquals(CreateSqlObject(args, caseSensitive = false)))
+      val displayed = CreateSqlObject(Seq(Literal("a"), Literal(1), Literal("b"),
+        Literal.create(null, IntegerType), Literal("o"), CreateSqlObject(args)))
+      checkEvaluation(Cast(displayed, StringType), "{1, null, {1}}")
+      checkEvaluation(ToPrettyString(displayed), "{1, NULL, {1}}")
+      checkEvaluation(Cast(CreateSqlObject(Nil), StringType), "{}")
+      // The SQL text of a folded constructor builds the same value again.
+      val folded = Literal.create(InternalRow(1, UTF8String.fromString("x")), SqlObjectType(Array(
+        StructField("it's", IntegerType), StructField("b", StringType))))
+      assert(folded.sql == "OBJECT('it\\'s', 1, 'b', 'x')")
+    }
+  }
+
+  test("SPARK-62160: OBJECT equality compares matching attributes positionally") {
+    def objectType(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+    val objectInt = objectType(StructField("a", IntegerType, nullable = false))
+    val objectNullable = objectType(StructField("a", IntegerType, nullable = true))
+    val objectRenamed = objectType(StructField("b", IntegerType, nullable = false))
+    val objectTwo = objectType(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true))
+    val objectReordered = objectType(
+      StructField("b", StringType, nullable = true),
+      StructField("a", IntegerType, nullable = false))
+    val nested = objectType(StructField("o", objectInt, nullable = true))
+    val empty = objectType()
+    def lit(dt: SqlObjectType, value: Any): Literal = Literal.create(value, dt)
+
+    // Interpreted and codegen evaluation of matching OBJECT values with SQL null semantics.
+    checkEvaluation(EqualTo(lit(objectInt, Row(1)), lit(objectInt, Row(1))), true)
+    checkEvaluation(EqualTo(lit(objectInt, Row(1)), lit(objectInt, Row(2))), false)
+    checkEvaluation(EqualTo(lit(objectInt, Row(1)), lit(objectInt, null)), null)
+    checkEvaluation(EqualNullSafe(lit(objectInt, Row(1)), lit(objectInt, null)), false)
+    checkEvaluation(EqualNullSafe(lit(objectInt, null), lit(objectInt, null)), true)
+    // IS DISTINCT FROM / IS NOT DISTINCT FROM are Not(EqualNullSafe) and EqualNullSafe.
+    checkEvaluation(Not(EqualNullSafe(lit(objectInt, Row(1)), lit(objectInt, null))), true)
+    checkEvaluation(Not(EqualNullSafe(lit(objectInt, Row(1)), lit(objectInt, Row(1)))), false)
+
+    // NULL attributes compare like STRUCT fields: equal nulls, distinct from non-null values.
+    checkEvaluation(EqualTo(lit(objectNullable, Row(null)), lit(objectNullable, Row(null))), true)
+    checkEvaluation(EqualNullSafe(
+      lit(objectNullable, Row(null)), lit(objectNullable, Row(null))), true)
+    checkEvaluation(Not(EqualNullSafe(
+      lit(objectNullable, Row(null)), lit(objectNullable, Row(1)))), true)
+
+    // Empty OBJECT values compare.
+    checkEvaluation(EqualTo(lit(empty, Row()), lit(empty, Row())), true)
+
+    // Nested OBJECT values compare recursively.
+    checkEvaluation(EqualTo(lit(nested, Row(Row(1))), lit(nested, Row(Row(1)))), true)
+    checkEvaluation(EqualTo(lit(nested, Row(Row(1))), lit(nested, Row(Row(2)))), false)
+    checkEvaluation(EqualTo(lit(nested, Row(null)), lit(nested, Row(Row(1)))), false)
+
+    // A name or attribute-order mismatch fails the type check.
+    assert(EqualTo(lit(objectInt, Row(1)), lit(objectRenamed, Row(1)))
+      .checkInputDataTypes().isFailure)
+    assert(EqualTo(lit(objectTwo, Row(1, null)), lit(objectReordered, Row(null, 1)))
+      .checkInputDataTypes().isFailure)
+
+    // Ordering comparisons still reject OBJECT (SPARK-62161 owns ordering).
+    assert(LessThan(lit(objectInt, Row(1)), lit(objectInt, Row(2)))
+      .checkInputDataTypes().asInstanceOf[DataTypeMismatch].errorSubClass ==
+      "INVALID_ORDERING_TYPE")
+
+    // A non-orderable attribute rejects equality too, exactly like STRUCT fields.
+    val objectMap =
+      objectType(StructField("m", MapType(StringType, StringType), nullable = true))
+    assert(EqualTo(lit(objectMap, Row(null)), lit(objectMap, Row(null)))
+      .checkInputDataTypes().asInstanceOf[DataTypeMismatch].errorSubClass ==
+      "INVALID_ORDERING_TYPE")
+
+    // Explicit CAST between distinct OBJECT types stays rejected (SPARK-62168 owns it).
+    assert(Cast(lit(objectInt, Row(1)), objectRenamed).checkInputDataTypes().isFailure)
+
+    // Regression: STRUCT equality stays positional and name-insensitive.
+    val structX = new StructType().add("x", IntegerType, nullable = false)
+    val structY = new StructType().add("y", IntegerType, nullable = false)
+    checkEvaluation(EqualTo(Literal.create(Row(1), structX), Literal.create(Row(1), structY)), true)
+  }
+
+  test("SPARK-62160: tagged nested OBJECT cast runs in interpreted and codegen paths") {
+    val fromInner = SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))
+    val toInner = SqlObjectType(Array(StructField("x", LongType, nullable = false)))
+    val from = SqlObjectType(Array(StructField("n", fromInner, nullable = false)))
+    val to = SqlObjectType(Array(StructField("n", toInner, nullable = false)))
+    val input = BoundReference(0, from, nullable = false)
+    assert(Cast(input, to).checkInputDataTypes().isFailure)
+    val cast = Cast(input, to)
+    cast.setTagValue(Cast.OBJECT_EQUALITY, ())
+    assert(cast.checkInputDataTypes().isSuccess)
+    checkEvaluation(cast, Row(Row(1L)), InternalRow(InternalRow(InternalRow(1))))
+  }
+
+  test("SPARK-62160: an OBJECT cast that changes no value returns its input") {
+    def objectOf(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+    def tagged(from: DataType, to: DataType): Cast = {
+      val cast = Cast(BoundReference(0, from, nullable = true), to)
+      cast.setTagValue(Cast.OBJECT_EQUALITY, ())
+      assert(cast.checkInputDataTypes().isSuccess)
+      cast
+    }
+    val upper = objectOf(StructField("A", IntegerType, nullable = false))
+    val lower = objectOf(StructField("a", IntegerType, nullable = false))
+    val nullable = objectOf(StructField("a", IntegerType))
+    Seq(
+      upper -> lower,
+      lower -> nullable,
+      objectOf(StructField("n", upper)) -> objectOf(StructField("N", nullable))
+    ).foreach { case (from, to) =>
+      val cast = tagged(from, to)
+      val value = InternalRow(1)
+      assert(cast.eval(InternalRow(value)).asInstanceOf[AnyRef] eq value, s"$from to $to")
+      assert(cast.generatesChildCode, s"$from to $to")
+    }
+
+    // Only the attribute that changes its type is converted.
+    val cast = tagged(
+      objectOf(StructField("n", upper), StructField("w", IntegerType)),
+      objectOf(StructField("n", lower), StructField("w", LongType)))
+    assert(!cast.generatesChildCode)
+    checkEvaluation(cast, Row(Row(1), 2L), InternalRow(InternalRow(InternalRow(1), 2)))
+    checkEvaluation(cast, Row(null, null), InternalRow(InternalRow(null, null)))
+    checkEvaluation(cast, null, InternalRow(null))
+  }
+
+  test("SPARK-62160: OBJECT casts report time zone dependence") {
+    val from = SqlObjectType(Array(StructField("d", DateType)))
+    val to = SqlObjectType(Array(StructField("d", TimestampType)))
+    assert(Cast.needsTimeZone(from, to))
+    assert(!Cast.needsTimeZone(from, from))
+    val child = Literal.create(null, from)
+    val utc = Cast(child, to, Some("UTC"))
+    val pacific = Cast(child, to, Some("America/Los_Angeles"))
+    utc.setTagValue(Cast.OBJECT_EQUALITY, ())
+    pacific.setTagValue(Cast.OBJECT_EQUALITY, ())
+    assert(!utc.contextIndependentFoldable)
+    assert(utc.canonicalized != pacific.canonicalized)
+  }
+
   test("SPARK-57736: CreateNamedStruct.dataType is null-safe when a field name is null") {
     // Accessing `dataType` must not throw an NPE even though a null field name is invalid input.
     val struct = CreateNamedStruct(Seq(Literal.create(null, StringType), Literal(1)))
@@ -1216,5 +1480,221 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     // and to have different hashCode().
     assert(m1 != m3)
     assert(m1.hashCode() != m3.hashCode())
+  }
+
+  test("SPARK-62178: OBJECT_PICK preserves selected OBJECT fields and NULL input") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val metadata = new MetadataBuilder().putString("source", "a").build()
+      val nestedType = SqlObjectType(Array(
+        StructField("x", IntegerType, nullable = false)))
+      val objectType = SqlObjectType(Array(
+        StructField("a", IntegerType, nullable = false, metadata),
+        StructField("B", StringType, nullable = true),
+        StructField("nested", nestedType, nullable = false)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val pick = ObjectPickExpressionBuilder.build(
+        "object_pick", Seq(input, Literal("b"), Literal("a"), Literal("nested")))
+      val expectedType = SqlObjectType(Array(
+        objectType.fields(1), objectType.fields(0), objectType.fields(2)))
+
+      assert(pick.dataType == expectedType)
+      assert(pick.nullable)
+      assert(pick.dataType.asInstanceOf[SqlObjectType].fields(1).metadata == metadata)
+      assert(GenerateUnsafeProjection.canSupport(pick.dataType))
+      checkEvaluation(
+        pick,
+        create_row(null, 7, create_row(3)),
+        create_row(create_row(7, null, create_row(3))))
+      checkEvaluation(pick, null, create_row(null))
+    }
+  }
+
+  test("SPARK-62178: the type of StructToObject follows its child") {
+    val metadata = new MetadataBuilder().putString("source", "s").build()
+    val collated = StringType(CollationFactory.UTF8_LCASE_COLLATION_ID)
+    val s = AttributeReference("s", StringType, nullable = false)()
+    val n = AttributeReference("n", ArrayType(LongType, containsNull = false), nullable = false)()
+    def fields(string: DataType, containsNull: Boolean, nullable: Boolean): SqlObjectType =
+      SqlObjectType(Array(
+        StructField("a", string, nullable = false, metadata),
+        StructField("b", ArrayType(LongType, containsNull), nullable)))
+    val value = StructToObject(
+      CreateNamedStruct(Seq(Literal("a"), s, Literal("b"), n)), Seq(metadata, Metadata.empty))
+    assert(value.dataType == fields(StringType, containsNull = false, nullable = false))
+    val changed = value.transform {
+      case `s` => s.withDataType(collated)
+      case `n` => n.withDataType(ArrayType(LongType, containsNull = true)).withNullability(true)
+    }
+    assert(changed.dataType == fields(collated, containsNull = true, nullable = true))
+  }
+
+  test("SPARK-62178: OBJECT_PICK reports the requested key when it matches two attributes") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      // Attribute names that differ only in case, which a case-sensitive session allows, both
+      // match a key when matching is case-insensitive.
+      val objectType = SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = true),
+        StructField("a", IntegerType, nullable = true)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val e = intercept[AnalysisException] {
+        ObjectPickExpressionBuilder.build("object_pick", Seq(input, Literal("a")))
+      }
+      checkError(
+        exception = e,
+        condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+        parameters = Map("field" -> "`a`", "count" -> "2"))
+    }
+  }
+
+  test("SPARK-62180: OBJECT_APPEND preserves OBJECT fields and evaluates typed updates") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val metadata = new MetadataBuilder().putString("source", "a").build()
+      val nestedType = SqlObjectType(Array(
+        StructField("x", IntegerType, nullable = false)))
+      val objectType = SqlObjectType(Array(
+        StructField("a", IntegerType, nullable = false, metadata),
+        StructField("B", StringType, nullable = true),
+        StructField("nested", nestedType, nullable = false)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val append = ObjectAppendExpressionBuilder.build(
+        "object_append", Seq(input, Literal("tail"), Literal(3L)))
+      val appendFields = append.dataType.asInstanceOf[SqlObjectType].fields
+
+      assert(appendFields.take(3).sameElements(objectType.fields))
+      assert(appendFields.last == StructField("tail", LongType, nullable = false))
+      assert(append.nullable)
+      assert(GenerateUnsafeProjection.canSupport(append.dataType))
+      checkEvaluation(
+        append,
+        create_row(7, null, create_row(3), 3L),
+        create_row(create_row(7, null, create_row(3))))
+      checkEvaluation(append, null, create_row(null))
+
+      val update = ObjectAppendExpressionBuilder.build(
+        "object_append", Seq(input, Literal("A"), Literal(9L), Literal(true)))
+      val updateFields = update.dataType.asInstanceOf[SqlObjectType].fields
+      assert(updateFields(0) == objectType.fields(0))
+      assert(updateFields(1) == objectType.fields(1))
+      assert(updateFields(2) == objectType.fields(2))
+      assert(updateFields(0).metadata == metadata)
+      checkEvaluation(
+        update,
+        create_row(9, null, create_row(3)),
+        create_row(create_row(7, null, create_row(3))))
+
+      val nullableUpdate = ObjectAppendExpressionBuilder.build(
+        "object_append",
+        Seq(input, Literal("a"),
+          BoundReference(1, IntegerType, nullable = true), Literal(true)))
+      val nullableFields = nullableUpdate.dataType.asInstanceOf[SqlObjectType].fields
+      assert(nullableFields(0) == objectType.fields(0).copy(nullable = true))
+      assert(nullableFields(0).metadata == metadata)
+      assert(nullableFields(1) == objectType.fields(1))
+      assert(nullableFields(2) == objectType.fields(2))
+      checkEvaluation(
+        nullableUpdate,
+        create_row(null, null, create_row(3)),
+        create_row(create_row(7, null, create_row(3)), null))
+
+      intercept[AnalysisException] {
+        ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), Literal(9)))
+      }
+    }
+  }
+
+  test("SPARK-62180: an OBJECT_APPEND update keeps the ANSI mode it is resolved with") {
+    val input = BoundReference(0,
+      SqlObjectType(Array(StructField("a", IntegerType))), nullable = true)
+    val s = AttributeReference("s", StringType)()
+    def update(ansi: Boolean): Expression =
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+        val e = ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), s, Literal(true)))
+        assert(e.resolved)
+        e
+      }
+    val legacy = update(ansi = false)
+    val ansi = update(ansi = true)
+    Seq("true", "false").foreach { active =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> active) {
+        def modes(e: Expression): Seq[EvalMode.Value] = e.collect { case c: Cast => c.evalMode }
+        assert(modes(legacy.canonicalized) === Seq(EvalMode.LEGACY))
+        assert(modes(ansi.canonicalized) === Seq(EvalMode.ANSI))
+        assert(!legacy.semanticEquals(ansi))
+      }
+    }
+  }
+
+  test("SPARK-62180: an OBJECT_APPEND update keeps the VARIANT cast setting it is resolved with") {
+    val setting = SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key
+    val input = BoundReference(0, SqlObjectType(Array(
+      StructField("n", ArrayType(IntegerType, containsNull = false)))), nullable = true)
+    val v = AttributeReference("v", VariantType)()
+    Seq(true, false).foreach { allowed =>
+      val update = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          setting -> allowed.toString) {
+        val e = ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("n"), v, Literal(true)))
+        assert(e.resolved)
+        e
+      }
+      withSQLConf(setting -> (!allowed).toString) {
+        val targets = update.canonicalized.collect { case c: Cast => c.dataType }
+        assert(targets === Seq(ArrayType(IntegerType, containsNull = !allowed)))
+      }
+    }
+  }
+
+  test("SPARK-62180: OBJECT_APPEND reports ambiguous key when two attributes differ only in case") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val objectType = SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = true),
+        StructField("a", IntegerType, nullable = true)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val e = intercept[AnalysisException] {
+        ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), Literal(3), Literal(true)))
+      }
+      checkError(
+        exception = e,
+        condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+        parameters = Map("field" -> "`a`", "count" -> "2"))
+    }
+  }
+
+  test("SPARK-62175: OBJECT and VARIANT castability follows STRUCT") {
+    val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
+    val structType = StructType(objectType.fields)
+    val mapType = MapType(StringType, IntegerType)
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq(Cast.canCast _, Cast.canAnsiCast _, Cast.canTryCast _).foreach { canCast =>
+        assert(canCast(VariantType, structType))
+        assert(canCast(VariantType, objectType))
+        assert(!canCast(structType, VariantType))
+        assert(!canCast(objectType, VariantType))
+        assert(!canCast(objectType, mapType))
+        assert(!canCast(mapType, objectType))
+        assert(!canCast(ArrayType(objectType), ArrayType(mapType)))
+        assert(!canCast(ArrayType(mapType), ArrayType(objectType)))
+      }
+
+      val nullableObjectCast = Cast(Literal.create(null, VariantType), objectType)
+      assert(nullableObjectCast.checkInputDataTypes().isSuccess)
+      assert(nullableObjectCast.dataType === objectType)
+
+      val nonNullableObject =
+        SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
+      assert(
+        Cast(Literal.create(null, VariantType), nonNullableObject)
+          .checkInputDataTypes()
+          .isFailure)
+    }
   }
 }
