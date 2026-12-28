@@ -51,6 +51,10 @@ class PythonStreamingWrite(
 
   override def createStreamingWriterFactory(
        physicalInfo: PhysicalWriteInfo): StreamingDataWriterFactory = {
+    // The data source is created here, before any writer exists, so an interrupt that ends the
+    // creation, as when the query is stopped, needs no abort. The commit and the abort then reuse
+    // the created data source, and do not create it again.
+    ds.getOrCreateDataSourceInPython(shortName, info.options(), Some(info.schema()))
     val writeInfo = ds.source.createWriteInfoInPython(
       shortName,
       info.schema(),

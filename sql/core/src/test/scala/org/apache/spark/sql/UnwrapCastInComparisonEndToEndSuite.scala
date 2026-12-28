@@ -17,9 +17,11 @@
 
 package org.apache.spark.sql
 
-import java.time.LocalDateTime
+import java.time.{LocalDate, LocalDateTime, ZoneId}
 
 import org.apache.spark.sql.catalyst.expressions.IntegralLiteralTestUtils.{negativeInt, positiveInt}
+import org.apache.spark.sql.catalyst.util.DateTimeTestUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.Decimal
 
@@ -286,6 +288,102 @@ class UnwrapCastInComparisonEndToEndSuite extends SharedSparkSession {
       checkAnswer(df.where(s"cast(dt as timestamp) = $ts2"), Seq(d2).map(Row(_)))
       checkAnswer(df.where(s"cast(dt as timestamp) < $ts2"), Seq(d1).map(Row(_)))
       checkAnswer(df.where(s"cast(dt as timestamp) <= $ts2"), Seq(d1, d2).map(Row(_)))
+    }
+  }
+
+  test("SPARK-63330: unwrapped date and timestamp casts keep the results around clock changes") {
+    val rule = "org.apache.spark.sql.catalyst.optimizer.UnwrapCastInBinaryComparison"
+    // Clocks go back across midnight, go back, go forward, go forward at midnight, skip a date.
+    Seq(
+      "America/St_Johns" -> "2010-11-07",
+      "America/Los_Angeles" -> "2024-11-03",
+      "America/Los_Angeles" -> "2024-03-10",
+      "America/Sao_Paulo" -> "2018-11-04",
+      "Pacific/Apia" -> "2011-12-30").foreach { case (tz, day) =>
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> tz) {
+        withTable(t) {
+          // Every 15 minutes of the 36 hours before and after noon UTC.
+          spark.range(-144, 145).selectExpr(
+            "id",
+            s"timestamp'$day 12:00:00Z' + make_dt_interval(0, 0, int(id) * 15) AS ts",
+            s"timestamp_ntz'$day 12:00:00' + make_dt_interval(0, 0, int(id) * 15) AS ntz",
+            s"date_add(date'$day', int(id % 4)) AS dt").write.saveAsTable(t)
+          val conditions = for {
+            op <- Seq("=", "<", "<=", ">", ">=")
+            (cast, literals) <- Seq(
+              "cast(ts as date)" -> Seq(-1, 0, 1).map(i => s"date_add(date'$day', $i)"),
+              "cast(ts as timestamp_ntz)" ->
+                Seq("00:00", "01:30", "03:00").map(h => s"timestamp_ntz'$day $h:00'"),
+              "cast(ntz as timestamp_ltz)" ->
+                Seq("01:30", "02:45", "10:30").map(h => s"timestamp_ltz'$day $h:00Z'"),
+              "cast(dt as timestamp_ltz)" ->
+                Seq("02:45", "07:00", "10:00").map(h => s"timestamp_ltz'$day $h:00Z'"))
+            literal <- literals
+          } yield s"$cast $op $literal"
+          def results(): Seq[Row] =
+            spark.table(t).selectExpr("id" +: conditions: _*).orderBy("id").collect().toSeq
+          val expected = withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> rule)(results())
+          results().zip(expected).foreach { case (actual, row) =>
+            conditions.zipWithIndex.foreach { case (c, i) =>
+              assert(actual.get(i + 1) === row.get(i + 1), s"$tz id=${row.get(0)}: $c")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62378: Support unwrap string type to date type") {
+    withTable(t) {
+      val d1 = java.sql.Date.valueOf("2023-06-15")
+      val d2 = java.sql.Date.valueOf("2024-01-01")
+      Seq(d1, d2).toDF("d").write.saveAsTable(t)
+      val df = spark.table(t)
+
+      checkAnswer(df.where("cast(d as string) = '2023-06-15'"), Row(d1))
+      checkAnswer(df.where("cast(d as string) <= '2023-06-15'"), Row(d1))
+      checkAnswer(df.where("cast(d as string) > '2023-06-15'"), Row(d2))
+
+      // Out-of-range literal '+10000-04-09' sorts before in-range dates as a string.
+      checkAnswer(df.where("cast(d as string) <= '+10000-04-09'"), Seq.empty)
+      checkAnswer(df.where("cast(d as string) < '+10000-04-09'"), Seq.empty)
+      checkAnswer(df.where("cast(d as string) >= '+10000-04-09'"), Seq(Row(d1), Row(d2)))
+      checkAnswer(df.where("cast(d as string) > '+10000-04-09'"), Seq(Row(d1), Row(d2)))
+
+      // Implicit Cast(Date, String) inserted by legacy datetimeToString type coercion.
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "false",
+          SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {
+        checkAnswer(df.where("d = '2023-06-15'"), Row(d1))
+        checkAnswer(df.where("d <= '2023-06-15'"), Row(d1))
+        checkAnswer(df.where("d > '2023-06-15'"), Row(d2))
+      }
+    }
+  }
+
+  test("SPARK-62378: pushdown must not corrupt non-round-tripping dates") {
+    def checkDate(d: LocalDate, s: String): Unit = {
+      withSQLConf(
+          SQLConf.DATETIME_JAVA8API_ENABLED.key -> "false",
+          SQLConf.PARQUET_FILTER_PUSHDOWN_DATE_ENABLED.key -> "true") {
+        withTable(t) {
+          Seq(d).toDF("d").write.saveAsTable(t)
+          val df = spark.table(t)
+          // Assert on cast(d as string), since collecting raw `d` goes through toJavaDate.
+          for (op <- Seq("=", "<=", ">=")) {
+            checkAnswer(
+              df.where(s"cast(d as string) $op '$s'").selectExpr("cast(d as string)"),
+              Row(s))
+          }
+        }
+      }
+    }
+
+    // Julian/Gregorian cutover gap (1582-10-05..1582-10-14).
+    checkDate(LocalDate.of(1582, 10, 10), "1582-10-10")
+    // Day skipped by the JVM default time zone (Pacific/Apia skipped 2011-12-30).
+    DateTimeTestUtils.withDefaultTimeZone(ZoneId.of("Pacific/Apia")) {
+      checkDate(LocalDate.of(2011, 12, 30), "2011-12-30")
     }
   }
 

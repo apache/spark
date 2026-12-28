@@ -24,10 +24,11 @@ import org.apache.spark.api.python.{ChainedPythonFunctions, PythonEvalType}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.python.EvalPythonExec.ArgumentMetadata
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StructType, UserDefinedType}
 import org.apache.spark.sql.types.DataType.equalsIgnoreCompatibleCollation
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -93,8 +94,18 @@ case class ArrowEvalPythonExec(
     throw SparkException.internalError(s"Unexpected eval type $evalType")
   }
 
-  private def pythonRunnerConfMap: Map[String, String] =
-    ArrowPythonRunner.getPythonRunnerConfMap(conf)
+  private def pythonRunnerConfMap: Map[String, String] = {
+    // Both evaluator factories must check the exact setting sent to the worker. It may have
+    // changed since analysis, including between actions on the same DataFrame.
+    val runnerConf = ArrowPythonRunner.getPythonRunnerConfMap(conf)
+    if (evalType == PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF &&
+        runnerConf.get(SQLConf.PYTHON_UDF_LEGACY_PANDAS_CONVERSION_ENABLED.key).contains("true")) {
+      PythonUDF.arrowUDFWithUuidInput(udfs).foreach { udf =>
+        throw QueryCompilationErrors.pythonUDFInLambdaError(udf, udf.origin)
+      }
+    }
+    runnerConf
+  }
 
   private[this] val jobArtifactUUID = JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
   private[this] val sessionUUID = {
@@ -124,8 +135,12 @@ case class ArrowEvalPythonExec(
   // prepared it for, even if the configuration changes before the plan is executed.
   // When a per-row evaluation condition is present (see `EvalOnlyWhen`), the row
   // path is used so that the condition can skip rows, so columnar input is off.
+  // The columnar writer sends an entire reader batch, even when re-encoding its values.
+  // Widened CHAR values can exceed the configured byte limit; use the bounded row writer.
+  private lazy val readsNormalizedBatches = FileSourceScanExec.mayForwardNormalizedBatch(child)
   override def supportsColumnar: Boolean =
-    columnarInputEnabled && child.supportsColumnar && evalCondition.isEmpty
+    columnarInputEnabled && evalCondition.isEmpty && child.supportsColumnar &&
+      !readsNormalizedBatches
 
   override def supportsRowBased: Boolean = !supportsColumnar || requiredChildOutput.nonEmpty
 

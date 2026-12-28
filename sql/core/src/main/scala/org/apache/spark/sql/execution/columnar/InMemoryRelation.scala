@@ -274,9 +274,8 @@ case class CachedRDDBuilder(
   private var hasStrictFileSourceReads = true
 
   // The cache's materialization bookkeeping: a partition-keyed accumulator storing
-  // (rowCount, sizeInBytes) per partition. AQE creates a separate cache scan stage per reference to
-  // the same cache and each submits its own build job, so the same partition can be computed by
-  // several concurrent jobs (and speculative tasks); Spark has no global cross-executor "compute
+  // (rowCount, sizeInBytes) per partition. Concurrent queries building the same cache (and
+  // speculative tasks) can compute the same partition. Spark has no global cross-executor "compute
   // this partition once" barrier (only a per-executor write lock). Keying by partition id
   // (last-write-wins) means those duplicate completions cannot mark the cache loaded before every
   // partition has been computed -- which otherwise let AQE read rowCount 0 on a non-empty cache and
@@ -679,6 +678,10 @@ case class InMemoryRelation(
   @volatile var statsOfPlanToCache: Statistics = null
 
   override def innerChildren: Seq[SparkPlan] = Seq(cachedPlan)
+
+  // Every relation reading this cache shares `cachedPlan`.
+  override protected def printInnerChildrenOnce: Boolean =
+    conf.getConf(SQLConf.DATAFRAME_CACHE_SHOW_PLAN_ONCE_ENABLED)
 
   override def doCanonicalize(): logical.LogicalPlan =
     withOutput(output.map(QueryPlan.normalizeExpressions(_, output)))

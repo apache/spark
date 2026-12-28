@@ -19,25 +19,108 @@ import datetime
 import io
 import math
 import re
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from enum import Enum
 from inspect import getmembers, isclass, isfunction
 from itertools import chain
 
-from pyspark.errors import PySparkTypeError, PySparkValueError, SparkRuntimeException
+from pyspark.errors import (
+    PySparkRuntimeError,
+    PySparkTypeError,
+    PySparkValueError,
+    SparkRuntimeException,
+)
 from pyspark.errors.exceptions.base import IllegalArgumentException
 from pyspark.sql import Row, Window, types
 from pyspark.sql import functions as F
 from pyspark.sql.avro.functions import from_avro, to_avro
 from pyspark.sql.column import Column
 from pyspark.sql.functions.builtin import nullifzero, randstr, uniform, zeroifnull
+from pyspark.sql.protobuf.functions import from_protobuf, to_protobuf
 from pyspark.sql.types import StringType, StructField, StructType
 from pyspark.testing.sqlutils import ReusedSQLTestCase, SQLTestUtils
 from pyspark.testing.utils import assertDataFrameEqual, have_numpy
 
 
 class FunctionsTestsMixin:
+    def test_uuid_generators(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": "true"}):
+            rows = (
+                self.spark.range(3, numPartitions=1)
+                .select(
+                    F.uuid(42).alias("text"),
+                    F.uuidv4(42).alias("seeded"),
+                    F.uuidv4(F.lit(42)).alias("column_seed"),
+                    F.uuidv4().alias("v4"),
+                    F.uuidv7().alias("v7"),
+                )
+                .select(
+                    "text",
+                    F.col("seeded").cast("string"),
+                    F.col("column_seed").cast("string"),
+                    F.typeof("text"),
+                    F.typeof("v4"),
+                    F.typeof("v7"),
+                    F.uuid_extract_version("v4"),
+                    F.uuid_extract_version(F.col("v7")),
+                    F.uuid_extract_timestamp("v4"),
+                    F.uuid_extract_timestamp(F.col("v7")).isNotNull(),
+                )
+                .collect()
+            )
+            self.assertEqual(len(rows), 3)
+            for row in rows:
+                self.assertEqual(row[0], row[1])
+                self.assertEqual(row[0], row[2])
+                self.assertEqual(row[3:], ("string", "uuid", "uuid", 4, 7, None, True))
+
+    def test_uuidv4_seed(self):
+        from pyspark.errors import AnalysisException
+
+        with self.sql_conf({"spark.sql.uuidType.enabled": "true"}):
+            df = self.spark.range(3, numPartitions=1)
+            with self.assertRaises(AnalysisException) as err:
+                df.select(F.uuidv4(F.lit(1) + F.lit(2))).collect()
+            self.assertEqual(err.exception.getCondition(), "INVALID_PARAMETER_VALUE.LONG")
+
+            value = F.uuidv4().cast("string")
+            generated = df.select(value, value)
+            rows = generated.collect()
+            self.assertEqual(rows, generated.collect())
+            for left, right in rows:
+                self.assertEqual(left, right)
+
+            independent = df.select(F.uuidv4().cast("string"), F.uuidv4().cast("string"))
+            for left, right in independent.collect():
+                self.assertNotEqual(left, right)
+
+    def test_uuid_extraction(self):
+        with self.sql_conf({"spark.sql.uuidType.enabled": "true"}):
+            df = self.spark.sql(
+                "SELECT UUID '00000000-0001-7000-8000-000000000000' AS id, "
+                "CAST(NULL AS UUID) AS missing"
+            )
+            result = df.select(
+                F.uuid_extract_version("id"),
+                F.unix_millis(F.uuid_extract_timestamp("id")),
+                F.uuid_extract_version("missing"),
+                F.uuid_extract_timestamp("missing"),
+            )
+            self.assertEqual(result.collect(), [(7, 1, None, None)])
+
+    def test_uuid_functions_disabled(self):
+        from pyspark.errors import AnalysisException
+
+        with self.sql_conf({"spark.sql.uuidType.enabled": "false"}):
+            df = self.spark.range(1)
+            self.assertEqual(df.select(F.typeof(F.uuid())).first()[0], "string")
+            for expr in (F.uuidv4(), F.uuidv7()):
+                with self.assertRaises(AnalysisException) as err:
+                    df.select(expr).collect()
+                self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
+
     def test_function_parity(self):
         # This test compares the available list of functions in pyspark.sql.functions with those
         # available in the Scala/Java DataFrame API in org.apache.spark.sql.functions.
@@ -2652,18 +2735,23 @@ class FunctionsTestsMixin:
 
     def test_kll_merge_agg_with_different_k(self):
         """Test kll_merge_agg with different k values"""
-        df1 = self.spark.createDataFrame([1, 2, 3], "INT")
-        df2 = self.spark.createDataFrame([4, 5, 6], "INT")
+        with self.sql_conf({"spark.sql.legacy.kllMergeAgg.firstInputK": False}):
+            df1 = self.spark.createDataFrame([1, 2, 3], "INT")
+            df2 = self.spark.createDataFrame([4, 5, 6], "INT")
 
-        # Create sketches with different k values
-        sketch1 = df1.agg(F.kll_sketch_agg_bigint("value", 200).alias("sketch"))
-        sketch2 = df2.agg(F.kll_sketch_agg_bigint("value", 400).alias("sketch"))
+            # Create sketches with different k values
+            sketch1 = df1.agg(F.kll_sketch_agg_bigint("value", 200).alias("sketch"))
+            sketch2 = df2.agg(F.kll_sketch_agg_bigint("value", 400).alias("sketch"))
 
-        # Merge sketches with different k values (should adopt from first sketch)
-        merged = sketch1.union(sketch2).agg(F.kll_merge_agg_bigint("sketch").alias("merged"))
+            # The k = 400 sketch comes first, so a first-input rule would give k = 400.
+            merged = sketch2.union(sketch1).agg(F.kll_merge_agg_bigint("sketch").alias("merged"))
 
-        n = merged.select(F.kll_sketch_get_n_bigint("merged")).first()[0]
-        self.assertEqual(n, 6)
+            n = merged.select(F.kll_sketch_get_n_bigint("merged")).first()[0]
+            self.assertEqual(n, 6)
+            k = merged.select(
+                F.regexp_extract(F.kll_sketch_to_string_bigint("merged"), r"K +: ([0-9]+)", 1)
+            ).first()[0]
+            self.assertEqual(k, "200")
 
     def test_kll_merge_agg_with_nulls(self):
         """Test kll_merge_agg with null values"""
@@ -4185,6 +4273,31 @@ class FunctionsTestsMixin:
                 errorClass="INVALID_TYPE",
                 messageParameters={"arg_name": parameters[i], "arg_type": expected_type[i]},
             )
+
+    def test_protobuf_descriptor_file_not_found(self):
+        # The descriptor file is read before the JVM or the Connect server is involved.
+        path = "/nonexistent/path/file.desc"
+        for func in [from_protobuf, to_protobuf]:
+            with self.subTest(func=func.__name__):
+                with self.assertRaises(PySparkRuntimeError) as pe:
+                    func("value", "SimpleMessage", descFilePath=path)
+                self.check_error(
+                    exception=pe.exception,
+                    errorClass="PROTOBUF_DESCRIPTOR_FILE_NOT_FOUND",
+                    messageParameters={"filePath": path},
+                )
+
+    def test_protobuf_descriptor_file_read_failed(self):
+        # Reading a directory raises IsADirectoryError, an OSError other than FileNotFoundError.
+        with tempfile.TemporaryDirectory() as path:
+            for func in [from_protobuf, to_protobuf]:
+                with self.subTest(func=func.__name__):
+                    with self.assertRaises(PySparkRuntimeError) as pe:
+                        func("value", "SimpleMessage", descFilePath=path)
+                    self.assertEqual(
+                        pe.exception.getCondition(), "PROTOBUF_DESCRIPTOR_FILE_READ_FAILED"
+                    )
+                    self.assertEqual(pe.exception.getMessageParameters()["filePath"], path)
 
     def test_enum_literals(self):
         class IntEnum(Enum):

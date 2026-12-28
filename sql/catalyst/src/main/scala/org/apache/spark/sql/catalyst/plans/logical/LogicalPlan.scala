@@ -151,8 +151,8 @@ abstract class LogicalPlan
           a.withMetadata(field.metadata)
         case _ => throw QueryExecutionErrors.resolveCannotHandleNestedSchema(this)
       }.getOrElse {
-        throw QueryCompilationErrors.cannotResolveAttributeError(
-          field.name, output.map(_.name).mkString(", "))
+        throw QueryCompilationErrors.unresolvedColumnError(
+          Seq(field.name), output.map(_.name).toArray)
       }
     }
   }
@@ -636,6 +636,15 @@ object LogicalPlanIntegrity {
       }
     }
   }
+}
+
+/**
+ * A relation that knows the output columns by which a filter can prune partitions or files before
+ * reading them (not column pruning), e.g. partition, bucket and file metadata columns, so that a
+ * rule can tell whether a filter over it can prune.
+ */
+private[sql] trait ExposesPruningColumns extends LeafNode {
+  def pruningAttributes: AttributeSet
 }
 
 /**

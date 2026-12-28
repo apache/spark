@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.variant.VariantExpressionEvalUtils
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils._
+import org.apache.spark.sql.execution.datasources.{LogicalRelation, VariantMetadata}
 import org.apache.spark.sql.execution.datasources.parquet.{ParquetTest, SparkShreddingUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -106,6 +107,17 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     assert(ex.getMessage.contains(msg) || ex.getCause.getMessage.contains(msg)
       || ex.getCause.getCause.getMessage.contains(msg))
   }
+
+  // Whether the scan reads a map out of the variant for `expr`, as it does when the extraction to a
+  // map is pushed into it.
+  def readsMapInScan(path: File, expr: String): Boolean =
+    read(path).selectExpr(expr).queryExecution.optimizedPlan.collectFirst {
+      case r: LogicalRelation => r.output.exists(_.dataType match {
+        case s: StructType if VariantMetadata.isVariantStruct(s) =>
+          s.fields.exists(_.dataType.isInstanceOf[MapType])
+        case _ => false
+      })
+    }.contains(true)
 
   testWithTempPath("scalar types rebuild") { path =>
     val scalarTypes = Array(
@@ -381,5 +393,156 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
     // decimal -> string
     checkExpr(path, "cast(v as string)",
       "1000000000000000000", "100", "10", "1", "0", "0.1", "0.01", "0.000000000000000001")
+  }
+
+  testWithTempPath("SPARK-62948: map with collated keys from a shredded object") { path =>
+    // {"a":1,"A":2}, a is shredded and A is in the left over value, so a shredded read sees a
+    // before A, while the object, sorted by name, has A first.
+    writeRows(path, "v struct<metadata binary, value binary, typed_value struct<" +
+      "a struct<value binary, typed_value int>>>",
+      Row(metadata(Seq("a", "A")), shreddedValue("""{"A": 2}""", Seq("a", "A")),
+        Row(Row(null, 1))),
+      // {"a":3,"b":4}
+      Row(metadata(Seq("a", "b")), shreddedValue("""{"b": 4}""", Seq("a", "b")),
+        Row(Row(null, 3))))
+    val mapType = "map<string collate utf8_lcase, int>"
+    val strict = Seq(s"cast(v as $mapType)", s"variant_get(v, '$$', '$mapType')")
+    val nonStrict = Seq(s"try_cast(v as $mapType)", s"try_variant_get(v, '$$', '$mapType')")
+    // The scan reads the map from the shredded object only when the cast is pushed into it, which
+    // a strict cast is only while cast errors are not deferred.
+    withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false") {
+      (strict ++ nonStrict).foreach { expr =>
+        assert(readsMapInScan(path, expr) == isPushEnabled, expr)
+      }
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      strict.foreach(checkException(path, _, "DUPLICATED_MAP_KEY"))
+      nonStrict.foreach(checkExpr(path, _, null, Map("a" -> 3, "b" -> 4)))
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      // The first key in the object's order is kept, with the last value.
+      (strict ++ nonStrict).foreach(checkExpr(path, _, Map("A" -> 1), Map("a" -> 3, "b" -> 4)))
+    }
+    withSQLConf(
+      SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+      SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+      (strict ++ nonStrict).foreach(
+        checkExpr(path, _, Map("A" -> 2, "a" -> 1), Map("a" -> 3, "b" -> 4)))
+    }
+    // Keys whose collation has binary equality keep every entry.
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkExpr(path, "cast(v as map<string, int>)", Map("A" -> 2, "a" -> 1),
+        Map("a" -> 3, "b" -> 4))
+    }
+  }
+
+  testWithTempPath("SPARK-62948: deferred cast errors and a map with collated keys") { path =>
+    // {"a":1,"A":2}, whose keys are equal under UTF8_LCASE, and {"a":3,"b":4}.
+    writeRows(path, "v struct<metadata binary, value binary, typed_value struct<" +
+      "a struct<value binary, typed_value int>>>",
+      Row(metadata(Seq("a", "A")), shreddedValue("""{"A": 2}""", Seq("a", "A")),
+        Row(Row(null, 1))),
+      Row(metadata(Seq("a", "b")), shreddedValue("""{"b": 4}""", Seq("a", "b")),
+        Row(Row(null, 3))))
+    val mapType = "map<string collate utf8_lcase, int>"
+    val strict = Seq(s"cast(v as $mapType)", s"variant_get(v, '$$', '$mapType')")
+    withSQLConf(
+      SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "true",
+      SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      // The scan would raise a duplicate key error also for the rows the query does not cast, so
+      // the strict casts are not pushed into it, while the TRY cast is.
+      strict.foreach(expr => assert(!readsMapInScan(path, expr), expr))
+      assert(readsMapInScan(path, s"try_cast(v as $mapType)") == isPushEnabled)
+      strict.foreach { expr =>
+        checkExpr(path, s"case when variant_get(v, '$$.b', 'int') is not null then $expr end",
+          null, Map("a" -> 3, "b" -> 4))
+        checkException(path, expr, "DUPLICATED_MAP_KEY")
+      }
+    }
+  }
+
+  testWithTempPath("SPARK-62948: a pushed map with collated keys keeps the planned legacy " +
+      "config") { path =>
+    // {"a":1,"A":2}, whose keys are equal under UTF8_LCASE, and {"a":3,"b":4}.
+    writeRows(path, "v struct<metadata binary, value binary, typed_value struct<" +
+      "a struct<value binary, typed_value int>>>",
+      Row(metadata(Seq("a", "A")), shreddedValue("""{"A": 2}""", Seq("a", "A")),
+        Row(Row(null, 1))),
+      Row(metadata(Seq("a", "b")), shreddedValue("""{"b": 4}""", Seq("a", "b")),
+        Row(Row(null, 3))))
+    val mapType = "map<string collate utf8_lcase, int>"
+    Seq(s"cast(v as $mapType)", s"variant_get(v, '$$', '$mapType')").foreach { strict =>
+      // The query casts only the row with a field b.
+      val query = s"case when variant_get(v, '$$.b', 'int') is not null then $strict end"
+      val expected = Seq(Row(null), Row(Map("a" -> 3, "b" -> 4)))
+      withAllParquetReaders {
+        withSQLConf(
+            SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "true",
+            SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+            SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+          // With the legacy config set, the map keeps duplicate keys, so the strict cast is pushed
+          // into the scan also while cast errors are deferred.
+          assert(readsMapInScan(path, query) == isPushEnabled, query)
+          val df = read(path).selectExpr(query)
+          checkAnswer(df, expected)
+          // The same plan, run again after the config changes, reads the map as it was planned,
+          // so the scan does not fail on the row that the query does not cast.
+          withSQLConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "false") {
+            checkAnswer(df, expected)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62175: read a VARIANT from Parquet as an OBJECT") {
+    // The last row holds values of other types than the targets.
+    val rows = Seq(
+      """{"a":1,"n":{"y":2},"arr":[{"y":3}]}""",
+      """{"a":4,"n":{},"arr":[]}""",
+      """{"a":"x","n":5,"arr":{"y":6}}""")
+    def exprs(tpe: String): Seq[String] = Seq(
+      s"try_cast(v as $tpe<a int, missing int, n $tpe<y int>>)",
+      s"try_variant_get(v, '$$', '$tpe<a int>')",
+      s"try_variant_get(v, '$$.n', '$tpe<y int>')",
+      s"try_variant_get(v, '$$.arr', 'array<$tpe<y int>>')")
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      // Both files where the fields are shredded and files where they are not.
+      Seq(true, false).foreach { shred =>
+        withSQLConf(
+            SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
+            SQLConf.VARIANT_INFER_SHREDDING_SCHEMA.key -> "false",
+            SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key ->
+              (if (shred) "a int, n struct<y int>, arr array<struct<y int>>" else "")) {
+          withTempDir { dir =>
+            val path = new File(dir, "t").getCanonicalPath
+            // Only rows that fit the targets: a cast pushed into the scan reads every row.
+            val validPath = new File(dir, "valid").getCanonicalPath
+            import testImplicits._
+            Seq(path -> rows, validPath -> rows.init).foreach { case (p, r) =>
+              r.toDF("j").selectExpr("parse_json(j) as v").coalesce(1).write.parquet(p)
+            }
+            withAllParquetReaders {
+              withPushConfigs() {
+                val df = spark.read.parquet(path)
+                val expected = df.selectExpr(exprs("struct"): _*).collect().toSeq
+                checkAnswer(df.selectExpr(exprs("object"): _*), expected)
+                checkAnswer(
+                  spark.read.parquet(validPath)
+                    .selectExpr("cast(v as object<a int, n object<y int>>)"),
+                  Seq(Row(Row(1, Row(2))), Row(Row(4, Row(null)))))
+                val e = intercept[Exception] {
+                  df.selectExpr("cast(v as object<a int>)").collect()
+                }
+                assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).exists {
+                  case t: SparkThrowable => t.getCondition == "INVALID_VARIANT_CAST"
+                  case _ => false
+                })
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }

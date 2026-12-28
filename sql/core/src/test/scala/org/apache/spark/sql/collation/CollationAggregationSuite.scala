@@ -21,6 +21,7 @@ import java.util.Locale
 
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
+import org.apache.spark.sql.catalyst.expressions.aggregate.Complete
 import org.apache.spark.sql.execution.WholeStageCodegenExec
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, ObjectHashAggregateExec, SortAggregateExec}
@@ -354,6 +355,22 @@ class CollationAggregationSuite
       checkAnswer(
         sql(s"SELECT array_sort(transform(collect_set(c1), x -> lower(x))) FROM $tblName"),
         Seq(Row(Seq("bar", "foo"))))
+    }
+  }
+
+  test("SPARK-62487: collect_set dedups collation-equal strings after a longer key") {
+    // The collation key of a 30-byte string fills the key projection's initial buffer, and that of
+    // a 40-byte one grows it. One Complete aggregate reads the rows in this order, so the last
+    // value is compared with the first one's stored key after the buffer grew.
+    val values = Seq("a" * 30, "b" * 30, "x" * 40, "A" * 30)
+    withSQLConf(SQLConf.COMBINE_ADJACENT_AGGREGATION_ENABLED.key -> "true") {
+      val df = spark.range(0, values.length, 1, 1)
+        .select(collate(element_at(typedLit(values), ($"id" + 1).cast("int")), "UTF8_LCASE")
+          .as("c"))
+        .agg(size(collect_set($"c")))
+      checkAnswer(df, Row(3))
+      val aggs = collect(df.queryExecution.executedPlan) { case a: ObjectHashAggregateExec => a }
+      assert(aggs.flatMap(_.aggregateExpressions.map(_.mode)) == Seq(Complete))
     }
   }
 

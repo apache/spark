@@ -518,7 +518,10 @@ class DataFrameAsOfJoinSuite extends SharedSparkSession
     assert(restored.output == plan.output)
     assert(!restored.exists(isOneKeyProject), restored)
     assert(AsOfJoin.keepBothUsingColumns(restored) == Right(restored))
-    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       assert(sortedRows(classic.Dataset.ofRows(spark, restored)) == expectedRows)
     }
     restored

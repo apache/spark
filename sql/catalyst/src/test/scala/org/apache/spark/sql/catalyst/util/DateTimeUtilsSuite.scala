@@ -2341,6 +2341,42 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
       === timeBucketFromIndexDTInterval(MICROS_PER_DAY, collapsed, apiaOrigin, apia))
   }
 
+  test("timeBucketAndNextFromTimestampDTInterval") {
+    val la = DateTimeUtils.getZoneId("America/Los_Angeles")
+    val apia = DateTimeUtils.getZoneId("Pacific/Apia")
+    // The bucket and its start are those of timeBucketFromTimestampDTInterval, and the next start
+    // is the start of the next bucket number, across both LA clock changes and the day Apia
+    // skipped, 2011-12-30.
+    def checkNext(bucket: Long, ts: Long, origin: Long, zone: ZoneId): Unit = {
+      val (k, start, next) = timeBucketAndNextFromTimestampDTInterval(bucket, ts, origin, zone)
+      assert((k, start) === timeBucketFromTimestampDTInterval(bucket, ts, origin, zone))
+      assert(next === timeBucketFromIndexDTInterval(bucket, k + 1, origin, zone))
+      assert(start <= ts && ts < next)
+    }
+    Seq(MICROS_PER_DAY, 36 * MICROS_PER_HOUR).foreach { bucket =>
+      Seq(date(2024, 3, 10, 9, 30, 0), date(2024, 11, 3, 8, 30, 0)).foreach { ts =>
+        checkNext(bucket, ts, date(2024, 3, 9, 8, 0, 0), la)
+        checkNext(bucket, ts - 1, date(2024, 3, 9, 8, 0, 0), la)
+      }
+      Seq(date(2011, 12, 29, 12, 0, 0), date(2011, 12, 30, 12, 0, 0), date(2012, 1, 2)).foreach {
+        ts => checkNext(bucket, ts, date(2011, 12, 25, 10, 0, 0), apia)
+      }
+    }
+    // From the origin 2024-11-01 00:00 PDT, the linear estimate for these times in standard
+    // time is bucket 3, which starts after the time, so the search steps down to bucket 2.
+    checkNext(MICROS_PER_DAY, date(2024, 11, 4, 7, 30, 0), date(2024, 11, 1, 7, 0, 0), la)
+    checkNext(36 * MICROS_PER_HOUR, date(2024, 11, 5, 19, 30, 0), date(2024, 11, 1, 7, 0, 0), la)
+    // A time whose next bucket start does not fit in a long fails in both.
+    Seq(la, apia).foreach { zone =>
+      intercept[ArithmeticException] {
+        timeBucketAndNextFromTimestampDTInterval(MICROS_PER_DAY, Long.MaxValue - 1, 0L, zone)
+      }
+      intercept[ArithmeticException] {
+        timeBucketFromTimestampDTInterval(MICROS_PER_DAY, Long.MaxValue - 1, 0L, zone)
+      }
+    }
+  }
+
   test("timeBucketYMInterval") {
     val utc = ZoneOffset.UTC
     // 1-month bucket default origin

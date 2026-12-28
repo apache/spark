@@ -42,7 +42,7 @@ private[sql] object ReusableBroadcastValueProjection extends PredicateHelper {
         UnsafeRow.isFixedLength(attribute.dataType) ||
           attribute.dataType.isInstanceOf[StringType]
       case _: Literal => true
-      case DateAdd(startDate, days: Literal) =>
+      case DateAdd(startDate, days: Literal, _) =>
         isSafeValueExpression(startDate) && isSafeValueExpression(days)
       case cast: Cast if cast.child.dataType == DateType &&
           (cast.dataType == TimestampType || cast.dataType == TimestampNTZType) =>

@@ -115,6 +115,8 @@ abstract class PipelineTest
   protected override def beforeEach(): Unit = {
     super.beforeEach()
     spark.sessionState.conf.setConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY, false)
+    spark.sessionState.conf.setConf(
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER, false)
     cleanupMetastore(spark)
     (catalogInPipelineSpec, databaseInPipelineSpec) match {
@@ -127,6 +129,8 @@ abstract class PipelineTest
 
   protected override def afterEach(): Unit = {
     cleanupMetastore(spark)
+    spark.sessionState.conf.unsetConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY)
     spark.sessionState.conf.unsetConf(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER)
     super.afterEach()
   }

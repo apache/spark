@@ -22,7 +22,7 @@ import org.apache.spark.sql.Encoders
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.{AlsoTestWithEncodingTypes, AlsoTestWithRocksDBFeatures, EnableStateStoreRowChecksum, RocksDBStateStoreProvider}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 
 case class InputMapRow(key: String, action: String, value: (String, String))
 
@@ -139,7 +139,7 @@ class EvolvedMapStateProcessor extends StatefulProcessor[String, String, (String
  * Class that adds integration tests for MapState types used in arbitrary stateful
  * operators such as transformWithState.
  */
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithMapStateSuite extends StreamTest
   with AlsoTestWithEncodingTypes
   with AlsoTestWithRocksDBFeatures
@@ -357,6 +357,6 @@ class TransformWithMapStateSuite extends StreamTest
 /**
  * Test suite that runs all TransformWithMapStateSuite tests with row checksum enabled.
  */
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithMapStateSuiteWithRowChecksum
   extends TransformWithMapStateSuite with EnableStateStoreRowChecksum

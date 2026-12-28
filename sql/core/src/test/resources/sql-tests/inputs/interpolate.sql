@@ -1,4 +1,4 @@
--- Tests for the INTERPOLATE_FFILL and INTERPOLATE_BFILL window functions.
+-- Tests for the INTERPOLATE_FFILL, INTERPOLATE_BFILL and INTERPOLATE_LINEAR window functions.
 
 SET spark.sql.interpolateFunctions.enabled = true;
 
@@ -10,10 +10,11 @@ CREATE OR REPLACE TEMPORARY VIEW readings AS SELECT * FROM VALUES
   ('p2', TIMESTAMP_NTZ '2026-01-01 00:15:00', 30)
   AS t(device_id, ts, v);
 
--- FFILL and BFILL on the same rows.
+-- FFILL, BFILL and LINEAR on the same rows.
 SELECT ts, v,
   INTERPOLATE_FFILL(v) OVER (ORDER BY ts) AS ffill,
-  INTERPOLATE_BFILL(v) OVER (ORDER BY ts) AS bfill
+  INTERPOLATE_BFILL(v) OVER (ORDER BY ts) AS bfill,
+  INTERPOLATE_LINEAR(v) OVER (ORDER BY ts) AS linear
 FROM VALUES
   (TIMESTAMP_NTZ '2026-01-01 00:00:00', NULL),
   (TIMESTAMP_NTZ '2026-01-01 00:15:00', 90),
@@ -35,12 +36,14 @@ ORDER BY device_id, ts;
 -- With ORDER BY DESC, FFILL takes the value of the nearest later time.
 SELECT device_id, ts, v,
   INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC) AS ffill,
-  INTERPOLATE_BFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC NULLS FIRST) AS bfill
+  INTERPOLATE_BFILL(v) OVER (PARTITION BY device_id ORDER BY ts DESC NULLS FIRST) AS bfill,
+  INTERPOLATE_LINEAR(v) OVER (PARTITION BY device_id ORDER BY ts DESC) AS linear
 FROM readings
 ORDER BY device_id, ts;
 
--- A named window, used by two functions, and a DATE ORDER BY.
-SELECT dt, v, INTERPOLATE_FFILL(v) OVER w AS ffill, INTERPOLATE_BFILL(v) OVER w AS bfill
+-- A named window, used by three functions, and a DATE ORDER BY.
+SELECT dt, v, INTERPOLATE_FFILL(v) OVER w AS ffill, INTERPOLATE_BFILL(v) OVER w AS bfill,
+  INTERPOLATE_LINEAR(v) OVER w AS linear
 FROM VALUES (DATE '2026-01-01', 90), (DATE '2026-01-02', NULL), (DATE '2026-01-03', 80) AS t(dt, v)
 WINDOW w AS (ORDER BY dt)
 ORDER BY dt;
@@ -56,10 +59,12 @@ GROUP BY ts
 ORDER BY ts;
 
 -- An aggregate ORDER BY expression in a GROUP BY query. d2 has no value, so FFILL takes the value
--- of d1, which has the earlier max(ts), and BFILL takes the value of d3.
+-- of d1, which has the earlier max(ts), BFILL takes the value of d3, and LINEAR takes 17, the value
+-- at 00:10 on the line from 10 at 00:05 to 30 at 00:20.
 SELECT device_id, max(ts) AS last_ts, max(v) AS v,
   INTERPOLATE_FFILL(max(v)) OVER (ORDER BY max(ts)) AS ffill,
-  INTERPOLATE_BFILL(max(v)) OVER (ORDER BY max(ts)) AS bfill
+  INTERPOLATE_BFILL(max(v)) OVER (ORDER BY max(ts)) AS bfill,
+  INTERPOLATE_LINEAR(max(v)) OVER (ORDER BY max(ts)) AS linear
 FROM VALUES
   ('d1', TIMESTAMP_NTZ '2026-01-01 00:00:00', 10),
   ('d1', TIMESTAMP_NTZ '2026-01-01 00:05:00', NULL),
@@ -69,13 +74,43 @@ FROM VALUES
 GROUP BY device_id
 ORDER BY device_id;
 
--- A window frame is not allowed, also in a named window.
+-- LINEAR rounds a DECIMAL value once, half away from zero, and keeps its type.
+SELECT ts, INTERPOLATE_LINEAR(v) OVER (ORDER BY ts) AS linear
+FROM VALUES
+  (TIMESTAMP_NTZ '2026-01-01 00:00:00', 1.00BD),
+  (TIMESTAMP_NTZ '2026-01-01 00:10:00', NULL),
+  (TIMESTAMP_NTZ '2026-01-01 00:15:00', NULL),
+  (TIMESTAMP_NTZ '2026-01-01 00:30:00', 2.01BD)
+  AS t(ts, v)
+ORDER BY ts;
+
+-- LINEAR takes a numeric value only.
+SELECT INTERPOLATE_LINEAR(CAST(v AS STRING)) OVER (ORDER BY ts) FROM readings;
+
+-- A window frame other than the whole partition in rows is not allowed, also in a named window.
 SELECT INTERPOLATE_FFILL(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
 FROM readings;
 
 SELECT INTERPOLATE_BFILL(v) OVER w
 FROM readings
 WINDOW w AS (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW);
+
+-- The whole partition in RANGE is not allowed.
+SELECT INTERPOLATE_FFILL(v)
+  OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM readings;
+
+-- The whole partition in rows is allowed, as LEAD and LAG allow their own frame. It is the frame
+-- that a call gets when it has none.
+SELECT device_id, ts, v,
+  INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts
+    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS ffill,
+  INTERPOLATE_BFILL(v) OVER w AS bfill,
+  INTERPOLATE_LINEAR(v) OVER w AS linear
+FROM readings
+WINDOW w AS (PARTITION BY device_id ORDER BY ts
+  ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+ORDER BY device_id, ts;
 
 -- LEAD and LAG raise the same error.
 SELECT LEAD(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM readings;

@@ -363,6 +363,13 @@ class SparkSessionExtensions {
     plannerStrategyBuilders += builder
   }
 
+  /** Whether an extension can change the plan after its analysis and cache lookup. */
+  private[sql] def hasOptimizerOrPlannerExtensions: Boolean =
+    optimizerRules.nonEmpty || preOperatorOptimizationRuleBuilders.nonEmpty ||
+      preCBORules.nonEmpty || plannerStrategyBuilders.nonEmpty || columnarRuleBuilders.nonEmpty ||
+      runtimeOptimizerRules.nonEmpty || queryPostPlannerStrategyRuleBuilders.nonEmpty ||
+      queryStagePrepRuleBuilders.nonEmpty || queryStageOptimizerRuleBuilders.nonEmpty
+
   private[this] val parserBuilders = mutable.Buffer.empty[ParserBuilder]
 
   private[sql] def buildParser(

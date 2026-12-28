@@ -323,7 +323,34 @@ class MainRecordsTests(unittest.TestCase):
 
 
 class MainTitlesTests(unittest.TestCase):
-    def _run(self, pr_title, message=None, answer="n"):
+    """
+    Which title each run commits and checks against JIRA, and which one the JIRA update reads.
+
+    `_run` returns the title that update_jira_for_pr() receives, the title committed and
+    checked against JIRA (None on a backport), whether a component was asked for, the exit
+    code, and the lines the run printed: the confirmations asked; the line that says what the
+    JIRA update will do (see jira_update_summary), with the tab after `jira` shown as `: `;
+    the first line of each warning; and the markers that the fakes print: `picked` or `pick
+    aborted` from the cherry-pick, and `JIRA update` from an enabled update. main()'s other
+    prints are not kept. `components` is
+    what the committer enters at the component prompt, `picks` is whether a release branch is
+    left to pick into, `abort` makes the cherry-pick raise SystemExit(-1), as fail() does,
+    `marker` is what the pick records (a commit hash for a direct push, a PR URL for a pick that
+    only opens a backport PR), and `disabled` disables JIRA for the run, with the real
+    update_jira_for_pr(), which then only prints.
+    """
+
+    def _run(
+        self,
+        pr_title,
+        message=None,
+        answer="n",
+        components=("CORE",),
+        picks=True,
+        abort=False,
+        marker="d",
+        disabled=False,
+    ):
         pr = _pr(pr_title, message is not None)
         requested = []
 
@@ -345,13 +372,35 @@ class MainTitlesTests(unittest.TestCase):
                 print("asked: pick another?")
             return "n"
 
-        prompt = Mock(return_value=["CORE"])
-        update = Mock(side_effect=lambda *args: print("JIRA update"))
+        prompt = Mock(return_value=list(components))
+        # With JIRA disabled, the real update only prints a message.
+        update = Mock(
+            side_effect=merge_spark_pr.update_jira_for_pr
+            if disabled
+            else lambda *args: print("JIRA update")
+        )
         merge, check = Mock(return_value="abc"), Mock()
-        pick = Mock(side_effect=lambda *a, **k: print("picked") or [("branch-4.x", "d")])
+
+        def picked(*args, **kwargs):
+            if abort:
+                print("pick aborted")
+                raise SystemExit(-1)
+            print("picked")
+            # The pick records its marker: a commit hash (a direct push) lands, so the JIRA
+            # update is told about its branch, while a PR URL only leaves it pending.
+            kwargs["record"](("branch-4.x", marker))
+
+        pick = Mock(side_effect=picked)
         found = (None, None) if message is None else ("abc", message)
-        pick_default = Mock(return_value="branch-4.x")
+        pick_default = Mock(return_value="branch-4.x" if picks else None)
         output = io.StringIO()
+
+        def shown(*args, **kwargs):
+            if args and str(args[0]).startswith(("jira\t", "JIRA after the backport:")):
+                print(args[0].replace("\t", ": "))
+
+        def confirm(msg, *args, **kwargs):
+            print("asked: " + msg.splitlines()[-1])
 
         def report(msg):
             print(msg.splitlines()[0])
@@ -365,7 +414,7 @@ class MainTitlesTests(unittest.TestCase):
                 check_script_up_to_date=Mock(),
                 initialize_jira=Mock(),
                 asf_jira=Mock(),
-                jira_disabled=False,
+                jira_disabled=disabled,
                 clean_up=Mock(),
                 get_current_ref=Mock(return_value="master"),
                 get_json=get_json,
@@ -374,7 +423,7 @@ class MainTitlesTests(unittest.TestCase):
                 git=Mock(),
                 github=Mock(),
                 check_linked_jira_issues=check,
-                continue_maybe=Mock(),
+                continue_maybe=confirm,
                 get_input=ask,
                 merge_pr=merge,
                 post_merge_comment=Mock(),
@@ -384,7 +433,7 @@ class MainTitlesTests(unittest.TestCase):
                 default_pick_branch=pick_default,
                 cherry_pick=pick,
                 update_jira_for_pr=update,
-                print=Mock(),
+                print=shown,
                 print_error=report,
             ),
             redirect_stdout(output),
@@ -403,10 +452,52 @@ class MainTitlesTests(unittest.TestCase):
         lines = [line for line in output.getvalue().splitlines() if line]
         return update.call_args.args[1], committed, prompt.called, code, lines
 
+    _PROCEED = "asked: Proceed with merging pull request #1?"
+    _CAVEAT = "a ticket resolved other than as Fixed is left as is"
+    _RESOLVE_1 = "resolve SPARK-1, or offer to add fix versions to it"
+    _REVERT_PROMPT = (
+        "offer to remove the unreleased fix versions of the revert's branches from a ticket "
+        "entered at the prompt, and to reopen it if resolved"
+    )
+    # The summary line of a backport whose current PR title would resolve SPARK-2 instead.
+    _ASKS_FOR_SPARK_2 = (
+        "JIRA after the backport: resolve SPARK-1, or offer to add fix versions to it; before "
+        "the JIRA update, you will be asked whether to update JIRA from the current PR title "
+        "instead, which would resolve SPARK-2, or offer to add fix versions to it; a ticket "
+        "resolved other than as Fixed is left as is"
+    )
+    _NOTICE = "The merge commit subject and the current PR title would update JIRA differently:"
+    _DISABLED_BACKPORT = (
+        "JIRA after the backport: JIRA is disabled for this run; at the end of the run, after "
+        "the cherry-picks, reconcile manually what the JIRA update would do: resolve SPARK-1, "
+        "or offer to add fix versions to it; a ticket resolved other than as Fixed would be "
+        "left as is"
+    )
+
     def test_merge_uses_the_prepared_title(self):
         self.assertEqual(
             self._run("[SPARK-1] Fix"),
-            ("[SPARK-1][CORE] Fix", "[SPARK-1][CORE] Fix", True, None, ["JIRA update"]),
+            (
+                "[SPARK-1][CORE] Fix",
+                "[SPARK-1][CORE] Fix",
+                True,
+                None,
+                [f"jira: {self._RESOLVE_1}; {self._CAVEAT}", self._PROCEED, "JIRA update"],
+            ),
+        )
+
+    def test_merge_summary_reads_the_prepared_title(self):
+        # A tag entered at the component prompt counts.
+        title = "[SPARK-2][CORE][FOLLOWUP] Fix"
+        self.assertEqual(
+            self._run("[SPARK-2] Fix", components=("CORE", "FOLLOWUP")),
+            (
+                title,
+                title,
+                True,
+                None,
+                ["jira: skip JIRA ([FOLLOWUP])", self._PROCEED, "JIRA update"],
+            ),
         )
 
     def test_merge_runs_the_wrapper_check(self):
@@ -421,6 +512,9 @@ class MainTitlesTests(unittest.TestCase):
                 [
                     'The innermost title of Revert "Revert to using X" still starts with '
                     "Revert or Reapply.",
+                    "asked: Merge with this title?",
+                    f"jira: {self._REVERT_PROMPT}; {self._CAVEAT}",
+                    self._PROCEED,
                     "JIRA update",
                 ],
             ),
@@ -440,19 +534,28 @@ class MainTitlesTests(unittest.TestCase):
                 "[SPARK-1][CORE][TEST] Fix",
             ),
         )
+        lines = [
+            f"JIRA after the backport: {self._RESOLVE_1}; {self._CAVEAT}",
+            "picked",
+            "asked: pick another?",
+            "JIRA update",
+        ]
         for pr_title, message, subject in cases:
             with self.subTest(pr_title=pr_title):
                 self.assertEqual(
                     self._run(pr_title, message),
-                    (subject, None, False, 0, ["picked", "asked: pick another?", "JIRA update"]),
+                    (subject, None, False, 0, lines),
                 )
 
     def test_backport_can_take_the_current_pr_title_after_the_picks(self):
+        # The summary line before the cherry-picks says that the question will come, and the
+        # notice and the question come right before the JIRA update.
         message = "[SPARK-1][SQL] Fix" + _FOOTER
         lines = [
+            self._ASKS_FOR_SPARK_2,
             "picked",
             "asked: pick another?",
-            "The merge commit subject and the current PR title would update JIRA differently:",
+            self._NOTICE,
             "asked: use the current PR title?",
             "JIRA update",
         ]
@@ -465,9 +568,36 @@ class MainTitlesTests(unittest.TestCase):
             ("[SPARK-2][SQL] Fix", None, False, 0, lines),
         )
 
+    def test_backport_asks_about_the_current_pr_title_after_an_abort_or_no_pick(self):
+        # The question comes even when a cherry-pick aborts the run or there is nothing left
+        # to pick, and the summary line says so.
+        message = "[SPARK-1][SQL] Fix" + _FOOTER
+        tail = [self._NOTICE, "asked: use the current PR title?", "JIRA update"]
+        self.assertEqual(
+            self._run("[SPARK-2][SQL] Fix", message, abort=True),
+            (
+                "[SPARK-1][SQL] Fix",
+                None,
+                False,
+                -1,
+                [self._ASKS_FOR_SPARK_2, "pick aborted"] + tail,
+            ),
+        )
+        self.assertEqual(
+            self._run("[SPARK-2][SQL] Fix", message, picks=False),
+            ("[SPARK-1][SQL] Fix", None, False, 0, [self._ASKS_FOR_SPARK_2] + tail),
+        )
+
     def test_backport_does_not_run_the_wrapper_check(self):
+        # Even when it prepares the current PR title for a commit without the PR's merge
+        # footer: the check is for titles about to be committed.
         wrapped = 'Revert "Revert to using comma-delimited split"'
-        lines = ["picked", "asked: pick another?", "JIRA update"]
+        lines = [
+            f"JIRA after the backport: {self._REVERT_PROMPT}; {self._CAVEAT}",
+            "picked",
+            "asked: pick another?",
+            "JIRA update",
+        ]
         self.assertEqual(
             self._run(wrapped, wrapped + _FOOTER),
             (wrapped, None, False, 0, lines),
@@ -484,6 +614,181 @@ class MainTitlesTests(unittest.TestCase):
                 None,
                 True,
                 0,
-                ["picked", "asked: pick another?", "JIRA update"],
+                [
+                    "JIRA after the backport: resolve SPARK-2, or offer to add fix versions to "
+                    f"it; {self._CAVEAT}",
+                    "picked",
+                    "asked: pick another?",
+                    "JIRA update",
+                ],
+            ),
+        )
+        # Such a backport is never asked about the current PR title, so the line does not
+        # mention it, even when a tag entered at the component prompt makes the two differ.
+        self.assertEqual(
+            self._run("[SPARK-2] Fix", message, components=("CORE", "FOLLOWUP")),
+            (
+                "[SPARK-2][CORE][FOLLOWUP] Fix",
+                None,
+                True,
+                0,
+                [
+                    "JIRA after the backport: skip JIRA ([FOLLOWUP])",
+                    "picked",
+                    "asked: pick another?",
+                    "JIRA update",
+                ],
+            ),
+        )
+
+    def test_disabled_jira_says_what_to_reconcile_before_and_after_the_push(self):
+        # The line before the push says which tickets to reconcile manually, and in which
+        # direction, and the message after it says to reconcile them.
+        self.assertEqual(
+            self._run("[SPARK-1] Fix", disabled=True),
+            (
+                "[SPARK-1][CORE] Fix",
+                "[SPARK-1][CORE] Fix",
+                True,
+                None,
+                [
+                    "jira: JIRA is disabled for this run; at the end of the run, once the "
+                    "change is pushed, reconcile manually what the JIRA update would do: "
+                    "resolve SPARK-1, or offer to add fix versions to it; a ticket resolved "
+                    "other than as Fixed would be left as is",
+                    self._PROCEED,
+                    "JIRA is disabled; skipping JIRA update for PR #1. The change landed on "
+                    "master. Reconcile manually what the JIRA update would have done: resolve "
+                    "SPARK-1, or offer to add fix versions to it. A ticket resolved other than "
+                    "as Fixed would be left as is.",
+                ],
+            ),
+        )
+
+    def test_disabled_backport_shows_both_titles_without_a_question(self):
+        # On a backport whose current PR title would update JIRA differently, both titles
+        # are shown at the end, without a question, and the message refers to them, here
+        # although the merge commit subject has a skip tag.
+        message = "[SPARK-1][SQL][FOLLOWUP] Fix" + _FOOTER
+        self.assertEqual(
+            self._run("[SPARK-1][SQL] Fix", message, disabled=True),
+            (
+                "[SPARK-1][SQL][FOLLOWUP] Fix",
+                None,
+                False,
+                0,
+                [
+                    "JIRA after the backport: JIRA is disabled for this run; at the end of the "
+                    "run, the merge commit subject and the current PR title will be shown with "
+                    "what each would do, without a question; then reconcile JIRA manually for "
+                    "the one that applies",
+                    "picked",
+                    "asked: pick another?",
+                    self._NOTICE,
+                    "JIRA is disabled; skipping JIRA update for PR #1. Landed on: master "
+                    "and branch-4.x. Reconcile JIRA manually for the title that applies, shown "
+                    "above.",
+                ],
+            ),
+        )
+
+    def test_disabled_backport_without_our_footer_is_about_the_prepared_title(self):
+        # A backport of a commit without the PR's merge footer shows no notice, so the
+        # message is about the prepared title alone, even when a tag entered at the
+        # component prompt makes it differ from the current PR title.
+        message = "[SPARK-3][SQL] Other" + _FOOTER.replace("#1", "#3")
+        self.assertEqual(
+            self._run("[SPARK-2] Fix", message, components=("CORE", "FOLLOWUP"), disabled=True),
+            (
+                "[SPARK-2][CORE][FOLLOWUP] Fix",
+                None,
+                True,
+                0,
+                [
+                    "JIRA after the backport: skip JIRA ([FOLLOWUP]); JIRA is also disabled for "
+                    "this run",
+                    "picked",
+                    "asked: pick another?",
+                    "JIRA is disabled; skipping JIRA update for PR #1. JIRA would be skipped "
+                    "anyway, as the title [SPARK-2][CORE][FOLLOWUP] Fix has [FOLLOWUP].",
+                ],
+            ),
+        )
+
+    def test_disabled_backport_says_to_reconcile_after_the_cherry_picks(self):
+        # The change is already on the target branch, and the message comes at the end of the
+        # run however the picks end: pushed, aborted, or only a backport PR opened, which the
+        # message does not name as landed.
+        message = "[SPARK-1][SQL] Fix" + _FOOTER
+        after = (
+            "JIRA is disabled; skipping JIRA update for PR #1. The change landed on %s. "
+            "Reconcile manually what the JIRA update would have done: resolve SPARK-1, or offer "
+            "to add fix versions to it. A ticket resolved other than as Fixed would be left as "
+            "is."
+        )
+        cases = (
+            (
+                {},
+                0,
+                ["picked", "asked: pick another?", after % "master and branch-4.x"],
+            ),
+            ({"abort": True}, -1, ["pick aborted", after % "master"]),
+            ({"picks": False}, 0, [after % "master"]),
+            (
+                {"marker": "https://github.com/apache/spark/pull/10"},
+                0,
+                ["picked", "asked: pick another?", after % "master"],
+            ),
+        )
+        for kwargs, code, lines in cases:
+            with self.subTest(**kwargs):
+                self.assertEqual(
+                    self._run("[SPARK-1][SQL] Fix", message, disabled=True, **kwargs),
+                    ("[SPARK-1][SQL] Fix", None, False, code, [self._DISABLED_BACKPORT] + lines),
+                )
+
+    def test_backport_of_a_merged_backport_pr_compares_its_current_title(self):
+        # The commit of a merged backport PR carries the original's footer and a Backport-PR
+        # trailer naming this PR, so its subject is still compared with the current PR title.
+        # The PR's base is master here, unlike a real backport PR: only the titles matter.
+        message = "[SPARK-1][SQL] Fix" + _FOOTER.replace("#1", "#7") + "\nBackport-PR: #1"
+        self.assertEqual(
+            self._run("[SPARK-2][SQL] Fix", message),
+            (
+                "[SPARK-1][SQL] Fix",
+                None,
+                False,
+                0,
+                [
+                    self._ASKS_FOR_SPARK_2,
+                    "picked",
+                    "asked: pick another?",
+                    self._NOTICE,
+                    "asked: use the current PR title?",
+                    "JIRA update",
+                ],
+            ),
+        )
+        # With JIRA disabled, both titles are shown, and the message names neither direction
+        # nor what landed.
+        self.assertEqual(
+            self._run("[SPARK-2][SQL] Fix", message, disabled=True),
+            (
+                "[SPARK-1][SQL] Fix",
+                None,
+                False,
+                0,
+                [
+                    "JIRA after the backport: JIRA is disabled for this run; at the end of the "
+                    "run, the merge commit subject and the current PR title will be shown with "
+                    "what each would do, without a question; then reconcile JIRA manually for "
+                    "the one that applies",
+                    "picked",
+                    "asked: pick another?",
+                    self._NOTICE,
+                    "JIRA is disabled; skipping JIRA update for PR #1. Landed on: master and "
+                    "branch-4.x. Reconcile JIRA manually for the title that applies, shown "
+                    "above.",
+                ],
             ),
         )

@@ -504,8 +504,8 @@ and left anti joins, with the stream on the left and the lookup side on the righ
 another shape over a lookup side fails rather than falling back to a batch read.
 
 To serve lookups, a data source implements :meth:`DataSource.lookupReader`, which returns a
-:class:`DataSourceLookupReader`. Spark finds lookup support by looking at the data source class;
-it does not create an instance to check. There are two modes:
+:class:`DataSourceLookupReader`. Spark finds lookup support by looking at the data source class
+when the data source is registered; it does not create an instance to check. There are two modes:
 
 - **Lookup-only**: the data source implements ``lookupReader()`` but not ``reader()``. Spark
   reads it by lookups in every supported stream-static join, with no hint, and rejects a batch

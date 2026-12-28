@@ -93,6 +93,14 @@ private[sql] object SqlScriptingErrors {
       messageParameters = Map("invalidStatement" -> toSQLStmt(stmt)))
   }
 
+  def sqlStoredProcedureNotSupported(origin: Origin): Throwable = {
+    new SqlScriptingException(
+      origin = origin,
+      errorClass = "PROCEDURE_NOT_SUPPORTED",
+      cause = null,
+      messageParameters = Map.empty)
+  }
+
   def sqlScriptingNotEnabled(origin: Origin): Throwable = {
     new SqlScriptingException(
       errorClass = "UNSUPPORTED_FEATURE.SQL_SCRIPTING",

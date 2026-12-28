@@ -22,6 +22,7 @@ A collections of builtin functions
 import decimal
 import functools
 import inspect
+import random as py_random
 import sys
 import warnings
 from typing import (
@@ -15305,6 +15306,139 @@ def uuid(seed: Optional[Union[Column, int]] = None) -> Column:
 
 
 @_try_remote_functions
+def uuidv4(seed: Optional[Union[Column, int]] = None) -> Column:
+    """Generate a random version 4 UUID.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    seed : int or :class:`~pyspark.sql.Column`, optional
+        An integer or an INT or BIGINT literal column. Omitting the seed or passing
+        a literal NULL selects a random seed.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A column of UUID values.
+
+    Notes
+    -----
+    Requires ``spark.sql.uuidType.enabled``. The function is non-deterministic.
+    In batch queries, the same seed, partitioning and row order produce the same
+    sequence as :func:`uuid` after casting to string. Streaming queries normally
+    choose a new seed for each call in each micro-batch.
+
+    PySpark has no Python type for UUID values yet. In classic PySpark and Spark
+    Connect, collecting an uncast UUID column or reading the DataFrame's ``schema``,
+    ``columns`` or ``dtypes`` raises an error. Cast the column to string first, or use
+    :func:`uuid_extract_version` or :func:`uuid_extract_timestamp` to get a supported value.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> session.range(1).select(sf.uuid_extract_version(sf.uuidv4(42))).first()[0]
+    4
+    """
+    if seed is None:
+        # Choose the seed once so reusing this column reuses the same batch sequence.
+        seed = py_random.randint(0, sys.maxsize)
+    return call_function("uuidv4", lit(seed))
+
+
+@_try_remote_functions
+def uuidv7() -> Column:
+    """Generate a version 7 UUID containing the current Unix time in milliseconds.
+
+    .. versionadded:: 4.5.0
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A column of UUID values.
+
+    Notes
+    -----
+    Requires ``spark.sql.uuidType.enabled``. The function is non-deterministic and
+    does not guarantee monotonic ordering. Values can change on retry or recomputation.
+
+    PySpark has no Python type for UUID values yet. In classic PySpark and Spark
+    Connect, collecting an uncast UUID column or reading the DataFrame's ``schema``,
+    ``columns`` or ``dtypes`` raises an error. Cast the column to string first, or use
+    :func:`uuid_extract_version` or :func:`uuid_extract_timestamp` to get a supported value.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> session.range(1).select(sf.uuid_extract_version(sf.uuidv7())).first()[0]
+    7
+    """
+    return call_function("uuidv7")
+
+
+@_try_remote_functions
+def uuid_extract_version(col: "ColumnOrName") -> Column:
+    """Extract the version number of a UUID.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or str
+        UUID column or column name. Requires ``spark.sql.uuidType.enabled``.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A small integer from 1 to 8, or null for a null input, a non-RFC variant
+        or an unrecognized version.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> df = session.range(1).select(sf.uuidv4().alias("id"))
+    >>> df.select(sf.uuid_extract_version("id")).first()[0]
+    4
+    """
+    return call_function("uuid_extract_version", col)
+
+
+@_try_remote_functions
+def uuid_extract_timestamp(col: "ColumnOrName") -> Column:
+    """Extract the timestamp encoded in a version 1, 6 or 7 UUID.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or str
+        UUID column or column name. Requires ``spark.sql.uuidType.enabled``.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A timestamp, or null when the input is null, has no supported timestamp
+        or encodes an instant outside the timestamp range.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> df = session.range(1).select(sf.uuidv7().alias("id"))
+    >>> df.select(sf.uuid_extract_timestamp("id").isNotNull()).first()[0]
+    True
+    """
+    return call_function("uuid_extract_timestamp", col)
+
+
+@_try_remote_functions
 def crc32(col: "ColumnOrName") -> Column:
     """
     Calculates the cyclic redundancy check value (CRC32) of a binary column and
@@ -18611,9 +18745,13 @@ def uniform(
 ) -> Column:
     """Returns a random value with independent and identically distributed (i.i.d.) values with the
     specified range of numbers. The random seed is optional. The provided numbers specifying the
-    minimum and maximum values of the range must be constant. If both of these numbers are integers,
-    then the result will also be an integer. Otherwise if one or both of these are floating-point
-    numbers, then the result will also be a floating-point number.
+    minimum and maximum values of the range must be constant. If both of these numbers have
+    integral types, then the result will be an integer drawn from the closed range between them,
+    given in either order, with each integer equally likely. Otherwise the bounds are converted
+    to DOUBLE and a value drawn between them is cast to the result type, so rounding can make the
+    result equal max or fall outside a bound that DOUBLE or the result type cannot represent, a
+    DECIMAL result type too narrow for the value overflows as a cast to it does, and a DOUBLE
+    result is not finite when the difference of the bounds overflows.
 
     .. versionadded:: 4.0.0
 
@@ -18648,15 +18786,15 @@ def uniform(
     |uniform(5, 105, 3)|
     +------------------+
     |                30|
-    |                71|
-    |                99|
-    |                77|
+    |                72|
+    |               100|
+    |                78|
     |                16|
     |                25|
-    |                89|
-    |                80|
+    |                90|
+    |                81|
     |                51|
-    |                83|
+    |                84|
     +------------------+
     """
     min = _enum_to_value(min)
@@ -24265,7 +24403,10 @@ def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) ->
         a column containing the extraction path strings or a string representing the extraction
         path. A valid path should start with `$` and is followed by zero or more segments like
         A column that evaluates to a string.
-        `[123]`, `.name`, `['name']`, or `["name"]`.
+        `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]` segment matches every element
+        of an array: the sub-variant is then an array of all the values the path matches, which is
+        empty if no value matches, and `targetType` applies to that whole array. The result is
+        null if there is no array at the first `[*]`.
     targetType : str
         A DDL-formatted type string. Must be a constant.
         the target data type to cast into, in a DDL-formatted string
@@ -24280,6 +24421,7 @@ def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) ->
     -----
     Affected by these public SQL configurations:
 
+    * ``spark.sql.mapKeyDedupPolicy``
     * ``spark.sql.session.timeZone``
     * ``spark.sql.timestampType``
 
@@ -24292,6 +24434,10 @@ def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) ->
     [Row(r=None)]
     >>> df.select(variant_get(parse_json(df.json), df.path, "int").alias("r")).collect()
     [Row(r=1)]
+    >>> df = spark.createDataFrame([ {'json': '''{ "a" : [{"b": 1}, {"c": 2}, {"b": 3}] }'''} ])
+    >>> v = parse_json(df.json)
+    >>> df.select(variant_get(v, "$.a[*].b", "array<int>").alias("r")).collect()
+    [Row(r=[1, 3])]
     """
     from pyspark.sql.classic.column import _to_java_column
 
@@ -24323,7 +24469,10 @@ def try_variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str
         a column containing the extraction path strings or a string representing the extraction
         path. A valid path should start with `$` and is followed by zero or more segments like
         A column that evaluates to a string.
-        `[123]`, `.name`, `['name']`, or `["name"]`.
+        `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]` segment matches every element
+        of an array: the sub-variant is then an array of all the values the path matches, which is
+        empty if no value matches, and `targetType` applies to that whole array. The result is
+        null if there is no array at the first `[*]`.
     targetType : str
         A DDL-formatted type string. Must be a constant.
         the target data type to cast into, in a DDL-formatted string
@@ -24338,6 +24487,7 @@ def try_variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str
     -----
     Affected by these public SQL configurations:
 
+    * ``spark.sql.mapKeyDedupPolicy``
     * ``spark.sql.session.timeZone``
     * ``spark.sql.timestampType``
 
@@ -24352,6 +24502,12 @@ def try_variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str
     [Row(r=None)]
     >>> df.select(try_variant_get(parse_json(df.json), df.path, "int").alias("r")).collect()
     [Row(r=1)]
+    >>> df = spark.createDataFrame([ {'json': '''{ "a" : [{"b": 1}, {"c": 2}, {"b": 3}] }'''} ])
+    >>> v = parse_json(df.json)
+    >>> df.select(try_variant_get(v, "$.a[*].b", "array<int>").alias("r")).collect()
+    [Row(r=[1, 3])]
+    >>> df.select(try_variant_get(v, "$.a[*].b", "int").alias("r")).collect()
+    [Row(r=None)]
     """
     from pyspark.sql.classic.column import _to_java_column
 
@@ -24759,7 +24915,6 @@ def from_xml(
     * ``spark.sql.columnNameOfCorruptRecord``
     * ``spark.sql.session.timeZone``
     * ``spark.sql.timestampType``
-    * ``spark.sql.xml.variant.respectInferSchema``
     * ``spark.sql.charVarchar.standardSemantics.enabled`` (preview): CHAR
       arguments are not rtrimmed. CHAR/VARCHAR in the schema is accepted when
       types are first-class (this flag or
@@ -31056,8 +31211,10 @@ def kll_merge_agg_bigint(
     """
     Aggregate function: merges binary KllLongsSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -31101,8 +31258,10 @@ def kll_merge_agg_float(
     """
     Aggregate function: merges binary KllFloatsSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -31146,8 +31305,10 @@ def kll_merge_agg_double(
     """
     Aggregate function: merges binary KllDoublesSketch representations and returns the
     merged sketch. The optional k parameter controls the size and accuracy of the merged
-    sketch (range 8-65535). If k is not specified, the merged sketch adopts the k value
-    from the first input sketch.
+    sketch (range 8-65535). If k is not specified, the merged sketch takes the smallest k
+    among the non-empty inputs (all inputs if every one is empty, 200 with no non-NULL input).
+    Without k, a small sketch that never compacted can lower the k, so the result can be less
+    exact than the larger input. Pass k to keep a larger k.
 
     .. versionadded:: 4.1.2
 
@@ -31387,7 +31548,7 @@ def kll_sketch_get_n_double(col: "ColumnOrName") -> Column:
 @_try_remote_functions
 def kll_sketch_merge_bigint(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL bigint sketch buffers together into one.
+    Merges two KLL bigint sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -31422,7 +31583,7 @@ def kll_sketch_merge_bigint(left: "ColumnOrName", right: "ColumnOrName") -> Colu
 @_try_remote_functions
 def kll_sketch_merge_float(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL float sketch buffers together into one.
+    Merges two KLL float sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 
@@ -31457,7 +31618,7 @@ def kll_sketch_merge_float(left: "ColumnOrName", right: "ColumnOrName") -> Colum
 @_try_remote_functions
 def kll_sketch_merge_double(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     """
-    Merges two KLL double sketch buffers together into one.
+    Merges two KLL double sketch buffers together into one. The result has the k of `left`.
 
     .. versionadded:: 4.1.0
 

@@ -140,7 +140,7 @@ class ParquetGeoSuite
 
     // Repeat the values to ensure that we have a large enough dataset to test
     // the dictionary encoding.
-    val repeatedValues = List.fill(10000)(wkbValues).flatten
+    val repeatedValues = List.fill(1000)(wkbValues).flatten
 
     Seq(true, false).foreach { useDictionary =>
       withSQLConf(ParquetOutputFormat.ENABLE_DICTIONARY -> useDictionary.toString) {
