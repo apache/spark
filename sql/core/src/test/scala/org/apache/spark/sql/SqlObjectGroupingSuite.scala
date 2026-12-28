@@ -18,12 +18,15 @@
 package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.window.WindowGroupLimitExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StringType, StructField}
 
 /** Tests for the operators and functions that compare OBJECT values by hashing them. */
-class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession {
+class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession
+  with AdaptiveSparkPlanHelper {
 
   // The aggregate implementations and evaluation modes that a grouping key can go through.
   private val aggregatePaths: Seq[(String, Seq[(String, String)])] = Seq(
@@ -103,6 +106,67 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession {
     withObjects(4, "object()") {
       onEachPath {
         checkAnswer(sql("SELECT o, count(*) FROM t GROUP BY o"), Row(Row(), 4))
+      }
+    }
+  }
+
+  test("SPARK-62164: PARTITION BY has the same groups as GROUP BY") {
+    val nan1 = java.lang.Double.longBitsToDouble(0x7ff8000000000000L)
+    val nan2 = java.lang.Double.longBitsToDouble(0x7ff8000000000001L)
+    val rows = Seq[(Long, Option[Int], Double, String)](
+      (0, Some(0), 0.0, "a"), (1, Some(0), -0.0, "A"), (2, Some(0), 0.0, "a"),
+      (3, Some(1), nan1, "b"), (4, Some(1), nan2, "B"),
+      (5, None, 1.0, null), (6, None, 1.0, null),
+      (7, Some(9), 9.0, "null"), (8, Some(9), 8.0, "null"))
+    // The first row of the partition of each row
+    val first = Seq(0L, 0L, 0L, 3L, 3L, 5L, 5L, 7L, 7L)
+    val attributes = "'a', a, 'n', object('d', d), 'l', array(s COLLATE UTF8_LCASE), 'e', object()"
+    Seq(
+      s"object($attributes)",
+      s"array(object($attributes))",
+      s"named_struct('o', object($attributes))").foreach { expr =>
+      withTempView("t") {
+        withObjectConf() {
+          spark.createDataFrame(spark.sparkContext.parallelize(rows, 4)).toDF("id", "a", "d", "s")
+            .selectExpr("id", s"IF(s = 'null', NULL, $expr) AS o").createOrReplaceTempView("t")
+        }
+        onEachPath {
+          withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "3",
+              SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false") {
+            val ids = rows.map(_._1)
+            checkAnswer(
+              sql("SELECT id, min(id) OVER (PARTITION BY o), " +
+                "row_number() OVER (PARTITION BY o ORDER BY id), " +
+                "count(*) OVER (PARTITION BY o, id % 2), count(*) OVER (PARTITION BY object()) " +
+                "FROM t"),
+              ids.map { id =>
+                val group = ids.filter(other => first(other.toInt) == first(id.toInt))
+                Row(id, group.min, group.indexOf(id) + 1, group.count(_ % 2 == id % 2), 9)
+              })
+            // The rows of a partition are limited before the shuffle.
+            val top = sql("SELECT id FROM (SELECT id, " +
+              "row_number() OVER (PARTITION BY o ORDER BY id) AS rn FROM t) WHERE rn = 1")
+            checkAnswer(top, first.distinct.map(Row(_)))
+            assert(collect(top.queryExecution.executedPlan) {
+              case limit: WindowGroupLimitExec => limit
+            }.nonEmpty)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62164: aggregates over a window with an OBJECT as key and as value") {
+    withObjects(6, "object('a', id % 2, 'b', object('c', id))") {
+      onEachPath {
+        checkAnswer(
+          sql("SELECT id, min(o) OVER w, max(o) OVER w FROM t " +
+            "WINDOW w AS (PARTITION BY object('a', o.a) ORDER BY o " +
+            "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
+          (0 until 6).map { id =>
+            val start = if (id < 2) id else id - 2
+            Row(id, Row(id % 2, Row(start)), Row(id % 2, Row(id)))
+          })
       }
     }
   }
