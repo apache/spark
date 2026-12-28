@@ -257,12 +257,36 @@ SELECT named_struct('a', 1) = named_struct('b', 1);
 SELECT named_struct('a', 1, 'b', 2) = named_struct('b', 2, 'a', 1);
 SELECT named_struct('a', CAST(NULL AS INT)) = named_struct('a', CAST(NULL AS INT));
 
--- ASSERT ERROR: ordering comparisons still reject OBJECT.
+-- Ordering compares the attributes in order, like STRUCT fields (SPARK-62161).
 SELECT object('a', 1) < object('a', 2);
 SELECT object('a', 1) <= object('a', 2);
 SELECT object('a', 1) > object('a', 2);
 SELECT object('a', 1) >= object('a', 2);
 SELECT o FROM (SELECT object('a', 1) AS o) ORDER BY o;
+SELECT object('a', 1, 'b', 'z') < object('A', 2L, 'B', 'a'), object('a', 1) < NULL;
+SELECT object('a', 2) BETWEEN object('a', 1) AND object('a', 3L);
+SELECT IF(id = 0, NULL, object('a', a, 'b', b)) AS o
+  FROM VALUES (1, 2, 'x'), (2, 1, NULL), (0, 0, ''), (3, 1, 'y'), (4, NULL, 'z') AS t(id, a, b)
+  ORDER BY o;
+SELECT IF(id = 0, NULL, object('a', a)) AS o
+  FROM VALUES (1, 2), (0, 0), (2, NULL), (3, 1) AS t(id, a)
+  ORDER BY o DESC NULLS FIRST LIMIT 3;
+SELECT sort_array(l), sort_array(l, false), array_max(l), array_sort(l)
+  FROM (SELECT array(object('a', 2), object('a', 1), object('a', 3)) AS l);
+SELECT greatest(object('a', 1), object('a', 2)), least(object('a', 1), object('a', 2));
+SELECT o, rank() OVER (ORDER BY o) FROM VALUES (object('a', 2)), (object('a', 1)) AS t(o);
+
+-- ASSERT ERROR: ordering has the same rules for attribute names as equality.
+SELECT object('a', 1) < object('b', 2);
+SELECT object('a', 1, 'b', 2) < object('b', 2, 'a', 1);
+SELECT object('a', 1) < named_struct('a', 2);
+
+-- ASSERT ERROR: an OBJECT with an attribute that has no ordering has none either.
+SELECT o FROM (SELECT object('m', map('k', 1)) AS o) ORDER BY o;
+SELECT object('v', parse_json('1')) < object('v', parse_json('2'));
+
+-- ASSERT ERROR: an OBJECT is not a partition key yet.
+SELECT rank() OVER (PARTITION BY o ORDER BY o) FROM (SELECT object('a', 1) AS o);
 
 -- A CAST can make attributes nullable.
 SELECT CAST(object('a', 1) AS OBJECT<a INT>) AS o;
@@ -320,7 +344,7 @@ SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
 SELECT o FROM object_groups GROUP BY o.a;
 -- ASSERT ERROR: a VARIANT attribute cannot be grouped.
 SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o;
--- ASSERT ERROR: a window partition is sorted, and OBJECT has no ordering.
+-- ASSERT ERROR: an OBJECT cannot be a key of PARTITION BY yet (SPARK-62164).
 SELECT count(*) OVER (PARTITION BY o) FROM object_groups;
 DROP VIEW object_groups;
 
@@ -328,8 +352,12 @@ DROP VIEW object_groups;
 SELECT NULLIF(object('a', 1), object('a', 1)), NULLIF(object('a', 1), object('a', 2));
 SELECT o FROM (SELECT object('a', 1) AS o) l JOIN (SELECT object('a', 1L) AS o) r USING (o);
 
--- ASSERT ERROR: OBJECT nested inside ARRAY or STRUCT is not yet comparable for equality.
+-- OBJECT nested inside ARRAY or STRUCT is comparable (SPARK-62161).
 SELECT array(object('a', 1)) = array(object('a', 1));
+SELECT named_struct('o', object('a', 1)) < named_struct('o', object('a', 2));
+SELECT array(object('a', 1)) = array(object('A', 1L));
+-- ASSERT ERROR: attribute names have to match there too.
+SELECT array(object('a', 1)) = array(object('b', 1));
 
 -- ASSERT: to_variant_object converts an OBJECT like a STRUCT, at any depth.
 SELECT to_json(to_variant_object(object(

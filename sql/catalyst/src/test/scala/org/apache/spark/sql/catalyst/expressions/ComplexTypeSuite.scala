@@ -1395,12 +1395,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(EqualTo(lit(objectTwo, Row(1, null)), lit(objectReordered, Row(null, 1)))
       .checkInputDataTypes().isFailure)
 
-    // Ordering comparisons still reject OBJECT (SPARK-62161 owns ordering).
-    assert(LessThan(lit(objectInt, Row(1)), lit(objectInt, Row(2)))
-      .checkInputDataTypes().asInstanceOf[DataTypeMismatch].errorSubClass ==
-      "INVALID_ORDERING_TYPE")
-
-    // A non-orderable attribute rejects equality too, exactly like STRUCT fields.
+    // A non-orderable attribute rejects equality, exactly like STRUCT fields.
     val objectMap =
       objectType(StructField("m", MapType(StringType, StringType), nullable = true))
     assert(EqualTo(lit(objectMap, Row(null)), lit(objectMap, Row(null)))
@@ -1416,6 +1411,59 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(EqualTo(Literal.create(Row(1), structX), Literal.create(Row(1), structY)), true)
   }
 
+  test("SPARK-62161: OBJECT ordering compares the attributes in order") {
+    def objectType(fields: (String, DataType)*): SqlObjectType =
+      SqlObjectType(fields.map { case (name, dt) => StructField(name, dt) }.toArray)
+    def check(dt: DataType, left: Any, right: Any, expected: Int): Unit = {
+      val (l, r) = (Literal.create(left, dt), Literal.create(right, dt))
+      Seq((l, r, expected), (r, l, -expected)).foreach { case (a, b, result) =>
+        checkEvaluation(LessThan(a, b), result < 0)
+        checkEvaluation(LessThanOrEqual(a, b), result <= 0)
+        checkEvaluation(GreaterThan(a, b), result > 0)
+        checkEvaluation(GreaterThanOrEqual(a, b), result >= 0)
+      }
+    }
+    val ab = objectType("a" -> IntegerType, "b" -> StringType)
+    check(ab, Row(1, "x"), Row(1, "x"), 0)
+    check(ab, Row(1, "z"), Row(2, "a"), -1)
+    check(ab, Row(1, "x"), Row(1, "y"), -1)
+    // A NULL attribute is less than any value, and equal to another NULL.
+    check(ab, Row(null, "z"), Row(1, "a"), -1)
+    check(ab, Row(1, null), Row(1, "a"), -1)
+    check(ab, Row(null, null), Row(null, null), 0)
+    check(objectType(), Row(), Row(), 0)
+    check(objectType("o" -> ab, "i" -> IntegerType), Row(Row(1, "y"), 0), Row(Row(1, "x"), 9), 1)
+    check(objectType("o" -> ab), Row(null), Row(Row(null, null)), -1)
+    check(ArrayType(ab), Seq(Row(1, "x")), Seq(Row(1, "x"), null), -1)
+    check(new StructType().add("o", ab), Row(Row(1, "x")), Row(Row(1, "y")), -1)
+    val double = objectType("d" -> DoubleType)
+    check(double, Row(0.0d), Row(-0.0d), 0)
+    check(double, Row(Double.PositiveInfinity), Row(Double.NaN), -1)
+    check(objectType("s" -> StringType("UTF8_LCASE")), Row("A"), Row("a"), 0)
+    checkEvaluation(LessThan(Literal.create(Row(1, "x"), ab), Literal.create(null, ab)), null)
+
+    // The operands have the same rules as in equality, also when an OBJECT is nested.
+    val a = objectType("a" -> IntegerType)
+    val aNotNull = SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
+    val b = objectType("b" -> IntegerType)
+    Seq[DataType => DataType](identity, ArrayType(_), new StructType().add("o", _)).foreach { f =>
+      def comparisons(left: DataType, right: DataType): Seq[BinaryComparison] = {
+        val (l, r) = (Literal.create(null, f(left)), Literal.create(null, f(right)))
+        Seq(EqualTo(l, r), EqualNullSafe(l, r), LessThan(l, r), LessThanOrEqual(l, r),
+          GreaterThan(l, r), GreaterThanOrEqual(l, r))
+      }
+      comparisons(a, aNotNull).foreach(c => assert(c.checkInputDataTypes().isSuccess, c))
+      comparisons(a, b).foreach(c => assert(c.checkInputDataTypes().isFailure, c))
+      Seq(MapType(StringType, StringType), VariantType).foreach { dt =>
+        val notOrderable = objectType("a" -> dt)
+        comparisons(notOrderable, notOrderable).foreach { c =>
+          assert(c.checkInputDataTypes().asInstanceOf[DataTypeMismatch].errorSubClass ==
+            "INVALID_ORDERING_TYPE", c)
+        }
+      }
+    }
+  }
+
   test("SPARK-62160: tagged nested OBJECT cast runs in interpreted and codegen paths") {
     val fromInner = SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))
     val toInner = SqlObjectType(Array(StructField("x", LongType, nullable = false)))
@@ -1424,7 +1472,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     val input = BoundReference(0, from, nullable = false)
     assert(Cast(input, to).checkInputDataTypes().isFailure)
     val cast = Cast(input, to)
-    cast.setTagValue(Cast.OBJECT_EQUALITY, ())
+    cast.setTagValue(Cast.OBJECT_COMPARISON, ())
     assert(cast.checkInputDataTypes().isSuccess)
     checkEvaluation(cast, Row(Row(1L)), InternalRow(InternalRow(InternalRow(1))))
   }
@@ -1433,7 +1481,7 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     def objectOf(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
     def tagged(from: DataType, to: DataType): Cast = {
       val cast = Cast(BoundReference(0, from, nullable = true), to)
-      cast.setTagValue(Cast.OBJECT_EQUALITY, ())
+      cast.setTagValue(Cast.OBJECT_COMPARISON, ())
       assert(cast.checkInputDataTypes().isSuccess)
       cast
     }
@@ -1469,8 +1517,8 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     val child = Literal.create(null, from)
     val utc = Cast(child, to, Some("UTC"))
     val pacific = Cast(child, to, Some("America/Los_Angeles"))
-    utc.setTagValue(Cast.OBJECT_EQUALITY, ())
-    pacific.setTagValue(Cast.OBJECT_EQUALITY, ())
+    utc.setTagValue(Cast.OBJECT_COMPARISON, ())
+    pacific.setTagValue(Cast.OBJECT_COMPARISON, ())
     assert(!utc.contextIndependentFoldable)
     assert(utc.canonicalized != pacific.canonicalized)
   }

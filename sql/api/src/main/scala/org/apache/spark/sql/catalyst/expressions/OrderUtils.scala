@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.catalyst.expressions
 
-import org.apache.spark.sql.types.{ArrayType, AtomicType, DataType, GeographyType, GeometryType, NullType, StructType, UserDefinedType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, AtomicType, DataType, GeographyType, GeometryType, NullType, StructLike, UserDefinedType, VariantType}
 
 object OrderUtils {
 
@@ -31,7 +31,7 @@ object OrderUtils {
     case _: GeometryType => false
     case _: GeographyType => false
     case dt: AtomicType => true
-    case struct: StructType => struct.fields.forall(f => isOrderable(f.dataType))
+    case StructLike(fields) => fields.forall(f => isOrderable(f.dataType))
     case array: ArrayType => isOrderable(array.elementType)
     case udt: UserDefinedType[_] => isOrderable(udt.sqlType)
     case _ => false
