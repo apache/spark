@@ -42,6 +42,39 @@ class ArrowUtilsSuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-62609: Arrow UUIDs retain their logical type in nested schemas") {
+    val arrowUuid = org.apache.arrow.vector.extension.UuidType.INSTANCE
+    val nested = ArrayType(MapType(UuidType, new StructType().add("id", UuidType)))
+    assert(ArrowUtils.isSupportedByArrow(nested))
+    roundtrip(nested)
+    for (large <- Seq(false, true)) {
+      val field = ArrowUtils.toArrowField("id", UuidType, true, "UTC", large)
+      assert(field.getType == arrowUuid)
+      assert(field.getMetadata.get("ARROW:extension:name") == "arrow.uuid")
+      assert(arrowUuid.storageType() == new ArrowType.FixedSizeBinary(16))
+      assert(ArrowUtils.fromArrowField(field) == UuidType)
+    }
+  }
+
+  test("SPARK-62609: only tagged 16-byte Arrow storage represents a UUID") {
+    def fixed(width: Int, metadata: Map[String, String]): Field = {
+      val t = new FieldType(true, new ArrowType.FixedSizeBinary(width), null, metadata.asJava)
+      new Field("id", t, Seq.empty[Field].asJava)
+    }
+
+    val tag = Map("ARROW:extension:name" -> "arrow.uuid")
+    // An IPC reader can materialize the storage field before Arrow registers the extension.
+    assert(ArrowUtils.fromArrowField(fixed(16, tag)) == UuidType)
+    for (field <- Seq(
+        fixed(16, Map.empty),
+        fixed(16, Map("ARROW:extension:name" -> "example.other")),
+        fixed(15, tag),
+        fixed(17, tag))) {
+      val err = intercept[SparkUnsupportedOperationException](ArrowUtils.fromArrowField(field))
+      assert(err.getCondition == "UNSUPPORTED_ARROWTYPE")
+    }
+  }
+
   test("simple") {
     roundtrip(BooleanType)
     roundtrip(ByteType)
@@ -842,11 +875,13 @@ class ArrowUtilsSuite extends SparkFunSuite {
       MapType(StringType, new StructType().add("i_0", IntegerType).add("i_1", StringType)))
   }
 
-  test("OBJECT with duplicated field names") {
-    val objectType = SqlObjectType(
-      Array(StructField("i", IntegerType), StructField("i", StringType)))
+  test("OBJECT containing a STRUCT with duplicated field names") {
+    // OBJECT attribute names are unique, but the fields of a STRUCT inside it may not be.
+    val objectType = SqlObjectType(Array(
+      StructField("s", new StructType().add("i", IntegerType).add("i", StringType))))
     // The Arrow struct carries no OBJECT marker, so it reads back as a STRUCT.
-    val deduplicated = new StructType().add("i_0", IntegerType).add("i_1", StringType)
+    val deduplicated = new StructType()
+      .add("s", new StructType().add("i_0", IntegerType).add("i_1", StringType))
     Seq[(DataType, DataType)](
       objectType -> deduplicated,
       ArrayType(objectType) -> ArrayType(deduplicated),

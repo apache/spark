@@ -626,7 +626,12 @@ trait WatermarkSupport extends SparkPlan {
   lazy val watermarkExpressionForEviction: Option[Expression] =
     watermarkExpression(eventTimeWatermarkForEviction)
 
-  lazy val allowMultipleStatefulOperators: Boolean =
+  /**
+   * The value of [[SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE]] for the query. It is read when the
+   * plan is built on the driver, and tasks use this value: they do not read the conf, which a job
+   * that runs them need not have.
+   */
+  val allowMultipleStatefulOperators: Boolean =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
 
   /**

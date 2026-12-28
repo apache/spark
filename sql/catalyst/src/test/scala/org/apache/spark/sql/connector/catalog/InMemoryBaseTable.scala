@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.{InternalRow, ProjectingInternalRow, Struct
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BoundReference, Cast, EvalMode, Expression => CatalystExpression, GenericInternalRow, GetStructField, JoinedRow, Literal, MetadataStructFieldWithLogicalName, Predicate => CatalystPredicate}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, CaseInsensitiveMap, CharVarcharUtils, DateTimeUtils, GenericArrayData, MapData, ResolveDefaultColumns}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
-import org.apache.spark.sql.connector.catalog.functions.{FlipLowBitFunction, SelfReduceFunction}
+import org.apache.spark.sql.connector.catalog.functions.{DoubleBitsFunction, FlipLowBitFunction, PlainTagFunction, PointBitsFunction, SelfReduceFunction, SignFlipFunction, TagFunction, XorFunction}
 import org.apache.spark.sql.connector.distributions.{Distribution, Distributions}
 import org.apache.spark.sql.connector.expressions._
 import org.apache.spark.sql.connector.expressions.{Literal => V2Literal}
@@ -253,7 +253,13 @@ abstract class InMemoryBaseTable(
     case NamedTransform("truncate", Seq(_: NamedReference, _: V2Literal[_])) =>
     case NamedTransform("signed_zeros", Seq(_: NamedReference)) =>
     case NamedTransform("flip_low_bit", Seq(_: NamedReference)) =>
+    case NamedTransform("xor", Seq(_: NamedReference, _: V2Literal[_])) =>
+    case NamedTransform("sign_flip", Seq(_: NamedReference, _: V2Literal[_])) =>
     case NamedTransform("self_reduce", Seq(_: NamedReference)) =>
+    case NamedTransform("tag", Seq(_: NamedReference, _: V2Literal[_])) =>
+    case NamedTransform("plain_tag", Seq(_: NamedReference)) =>
+    case NamedTransform("double_bits", Seq(_: NamedReference, _: V2Literal[_])) =>
+    case NamedTransform("point_bits", Seq(_: NamedReference, _: V2Literal[_])) =>
     case t if !allowUnsupportedTransforms =>
       throw new IllegalArgumentException(s"Transform $t is not a supported transform")
   }
@@ -366,10 +372,17 @@ abstract class InMemoryBaseTable(
           acc + valueHash
         }
         Math.floorMod(hash, numBuckets)
+      // the result should be consistent with TruncateFunction and IntegerTruncateFunction defined
+      // at transformFunctions.scala
       case NamedTransform("truncate", Seq(ref: NamedReference, length: V2Literal[_])) =>
         extractor(ref.fieldNames, cleanedSchema, row) match {
-          case (str: UTF8String, StringType) =>
+          case (null, _) => null
+          // Any collation: the key is the prefix as stored, without the collation.
+          case (str: UTF8String, _: StringType) =>
             str.substring(0, length.value.asInstanceOf[Int])
+          case (v: Int, IntegerType) =>
+            val width = length.value.asInstanceOf[Int]
+            v - Math.floorMod(v, width)
           case (v, t) =>
             throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
         }
@@ -390,9 +403,54 @@ abstract class InMemoryBaseTable(
           case (v, t) =>
             throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
         }
+      case NamedTransform("xor", Seq(ref: NamedReference, mask: V2Literal[_])) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: Long, LongType) =>
+            XorFunction.produceResult(
+              InternalRow(value, mask.value.asInstanceOf[Number].longValue()))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
+      case NamedTransform("sign_flip", Seq(ref: NamedReference, zero: V2Literal[_])) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: Int, IntegerType) =>
+            SignFlipFunction.produceResult(
+              InternalRow(value, zero.value.asInstanceOf[Number].doubleValue()))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
       case NamedTransform("self_reduce", Seq(ref: NamedReference)) =>
         extractor(ref.fieldNames, cleanedSchema, row) match {
           case (value: Long, LongType) => SelfReduceFunction.produceResult(InternalRow(value))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
+      case NamedTransform("tag", Seq(ref: NamedReference, n: V2Literal[_])) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: Int, IntegerType) =>
+            TagFunction.produceResult(InternalRow(value, n.value.asInstanceOf[Number].intValue()))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
+      case NamedTransform("plain_tag", Seq(ref: NamedReference)) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: Int, IntegerType) => PlainTagFunction.produceResult(InternalRow(value))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
+      case NamedTransform("double_bits", Seq(ref: NamedReference, n: V2Literal[_])) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: Double, DoubleType) =>
+            DoubleBitsFunction.produceResult(
+              InternalRow(value, n.value.asInstanceOf[Number].intValue()))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
+      case NamedTransform("point_bits", Seq(ref: NamedReference, n: V2Literal[_])) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: ArrayData, _: UserDefinedType[_]) =>
+            PointBitsFunction.produceResult(
+              InternalRow(value, n.value.asInstanceOf[Number].intValue()))
           case (v, t) =>
             throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
         }

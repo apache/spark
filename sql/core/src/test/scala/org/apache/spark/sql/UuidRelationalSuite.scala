@@ -20,6 +20,7 @@ package org.apache.spark.sql
 import java.nio.ByteBuffer
 import java.util.UUID
 
+import org.apache.spark.sql.execution.FilterExec
 import org.apache.spark.sql.execution.joins._
 import org.apache.spark.sql.execution.window.WindowExec
 import org.apache.spark.sql.expressions.Window
@@ -81,17 +82,38 @@ class UuidRelationalSuite extends QueryTest with SharedSparkSession {
       "BROADCAST" -> classOf[BroadcastHashJoinExec],
       "SHUFFLE_HASH" -> classOf[ShuffledHashJoinExec],
       "MERGE" -> classOf[SortMergeJoinExec])) {
-    test(s"UUID $hint join preserves duplicate matches and excludes nulls") {
+    test(s"UUID $hint join distinguishes ordinary and null-safe equality") {
       withUuidSQL {
-        withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+        // Keep nulls in the inputs: otherwise inferred IS NOT NULL filters can remove them
+        // before the join even when neither side has an explicit filter.
+        withSQLConf(
+            SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+            SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
           val left = keys(nil, lowBit, null, nil, highBit).as("l")
           val right = keys(highBit, nil, allOnes, null, nil).as("r")
-          val joined = left.join(right.hint(hint), "k").select($"k", $"l.pos", $"r.pos")
-          checkAnswer(joined, Seq(
-            Row(nil, 0, 1), Row(nil, 0, 4), Row(nil, 3, 1), Row(nil, 3, 4), Row(highBit, 4, 0)))
-          val plan = joined.queryExecution.executedPlan
-          assert(plan.exists(operator.isInstance), plan)
+          val matches = Seq(
+            Row(nil, 0, 1), Row(nil, 0, 4), Row(nil, 3, 1), Row(nil, 3, 4), Row(highBit, 4, 0))
+          def checkJoin(condition: Column, expected: Seq[Row]): Unit = {
+            val joined = left.join(right.hint(hint), condition)
+              .select($"l.k", $"l.pos", $"r.pos")
+            checkAnswer(joined, expected)
+            val plan = joined.queryExecution.executedPlan
+            assert(plan.exists(operator.isInstance), plan)
+            assert(!plan.exists(_.isInstanceOf[FilterExec]), plan)
+          }
+          checkJoin($"l.k" === $"r.k", matches)
+          checkJoin($"l.k" <=> $"r.k", matches :+ Row(null, 2, 3))
         }
+      }
+    }
+  }
+
+  testWithWholeStageCodegenOnAndOff("standalone UUID min and max use unsigned order") { enabled =>
+    val mode = if (enabled.toBoolean) "CODEGEN_ONLY" else "NO_CODEGEN"
+    withUuidSQL {
+      withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+        val df = keys(highBit, nil, allOnes, lowBit, null)
+        checkAnswer(df.select(min($"k"), max($"k")), Row(nil, allOnes))
       }
     }
   }
@@ -117,6 +139,13 @@ class UuidRelationalSuite extends QueryTest with SharedSparkSession {
       checkAnswer(left.intersectAll(right), Seq(Row(nil), Row(nil), Row(null)))
       checkAnswer(left.except(right), Row(lowBit))
       checkAnswer(left.exceptAll(right), Seq(Row(nil), Row(lowBit), Row(lowBit)))
+
+      // With both nil and null on both sides, a spurious match can go unnoticed.
+      val onlyNil = keys(nil).select($"k")
+      val onlyNull = keys(null).select($"k")
+      checkAnswer(onlyNil.intersect(onlyNull), Seq.empty[Row])
+      checkAnswer(onlyNil.except(onlyNull), Row(nil))
+      checkAnswer(onlyNull.except(onlyNil), Row(null))
     }
   }
 
@@ -127,7 +156,9 @@ class UuidRelationalSuite extends QueryTest with SharedSparkSession {
           SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "1") {
         val beforeLow = new UUID(0L, Long.MaxValue)
         val beforeHigh = new UUID(Long.MaxValue, -1L)
-        val rows = Seq((nil, lowBit), (highBit, highBit), (nil, beforeLow), (highBit, beforeHigh))
+        // The second and last values must differ even after spilling.
+        val rows = Seq((nil, lowBit), (highBit, highBit), (nil, beforeLow), (highBit, beforeHigh),
+          (nil, allOnes), (highBit, allOnes))
         val df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 2)).toDF("k", "v")
         val w = Window.partitionBy($"k").orderBy($"v")
         val full = w.rowsBetween(Window.unboundedPreceding, Window.unboundedFollowing)
@@ -135,10 +166,12 @@ class UuidRelationalSuite extends QueryTest with SharedSparkSession {
           first_value($"v").over(full), last_value($"v").over(full), nth_value($"v", 2).over(full))
           .orderBy($"k", $"v")
         checkAnswer(result, Seq(
-          Row(nil, beforeLow, null, lowBit, beforeLow, lowBit, lowBit),
-          Row(nil, lowBit, beforeLow, null, beforeLow, lowBit, lowBit),
-          Row(highBit, beforeHigh, null, highBit, beforeHigh, highBit, highBit),
-          Row(highBit, highBit, beforeHigh, null, beforeHigh, highBit, highBit)))
+          Row(nil, beforeLow, null, lowBit, beforeLow, allOnes, lowBit),
+          Row(nil, lowBit, beforeLow, allOnes, beforeLow, allOnes, lowBit),
+          Row(nil, allOnes, lowBit, null, beforeLow, allOnes, lowBit),
+          Row(highBit, beforeHigh, null, highBit, beforeHigh, allOnes, highBit),
+          Row(highBit, highBit, beforeHigh, allOnes, beforeHigh, allOnes, highBit),
+          Row(highBit, allOnes, highBit, null, beforeHigh, allOnes, highBit)))
         val plan = result.queryExecution.executedPlan
         val spills = plan.collect { case win: WindowExec => win.metrics("spillSize").value }
         assert(spills.exists(_ > 0), plan)

@@ -1689,6 +1689,31 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62609: a static UUID partition uses the declared partition type") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+      val compact = "00112233445566778899AABBCCDDEEFF"
+      val t = "testcat.uuid_partition"
+      withTable(t) {
+        sql(s"CREATE TABLE $t (i BIGINT, p UUID) PARTITIONED BY (p)")
+        for (policy <- Seq("ANSI", "STRICT")) {
+          withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> policy) {
+            val e = intercept[SparkRuntimeException] {
+              sql(s"INSERT INTO $t PARTITION (p='not-a-uuid') SELECT 1L")
+            }
+            assert(e.getCondition == "CAST_INVALID_INPUT", e)
+            checkAnswer(sql(s"SELECT * FROM $t"), Nil)
+          }
+        }
+        sql(s"INSERT INTO $t PARTITION (p='$compact') SELECT 1L")
+        checkAnswer(sql(s"SELECT * FROM $t"), Row(1L, id))
+        intercept[AnalysisException] {
+          sql(s"INSERT INTO $t SELECT 2L, '$compact'")
+        }
+      }
+    }
+  }
+
   test("insertInto: static partition column name should not be used in the column list") {
     withTable("t") {
       sql(s"CREATE TABLE t(i STRING, c string) USING $v2Format PARTITIONED BY (c)")

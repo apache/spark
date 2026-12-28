@@ -756,6 +756,52 @@ class StreamingDeduplicationSuite extends StateStoreMetricsTest
     assert(output === Seq(100001L, 100012L))
   }
 
+  test("SPARK-63110: dropDuplicates in foreachBatch that runs a batch in a job of another " +
+      "session keeps the allowMultiple value of the query") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val input = MemoryStream[Int]
+    // Two event time columns, which only the legacy mode allows.
+    val time = timestamp_seconds($"value")
+    val result = input.toDF()
+      .select(time.as("t"))
+      .withWatermark("t", "10 seconds")
+      .select($"t", $"t".as("t2"))
+      .dropDuplicates("t", "t2")
+      .select($"t".cast("long"))
+    // The legacy mode for the query, and the other value for the tasks of each batch.
+    val output = outputOfForeachBatchInAnotherSession(
+        result, key, queryValue = "false", sessionValue = "true") { query =>
+      Seq(100, 101, 100).foreach { t =>
+        input.addData(t)
+        query.processAllAvailable()
+      }
+    }.map(row => row.getLong(0))
+    // With the value of `spark`, the tasks would fail the query with MULTIPLE_EVENT_TIME_COLUMNS.
+    assert(output === Seq(100L, 101L))
+  }
+
+  test("SPARK-63110: dropDuplicates in foreachBatch that runs a batch in a job of another " +
+      "session rejects two event time columns when the query has allowMultiple set to true") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val input = MemoryStream[Int]
+    val result = input.toDF()
+      .select(timestamp_seconds($"value").as("t"))
+      .withWatermark("t", "10 seconds")
+      .select($"t", $"t".as("t2"))
+      .dropDuplicates("t", "t2")
+    // The default for the query, which rejects two event time columns, and the legacy mode for
+    // the tasks of each batch, which would take the first one.
+    val e = intercept[StreamingQueryException] {
+      outputOfForeachBatchInAnotherSession(
+          result, key, queryValue = "true", sessionValue = "false") { query =>
+        input.addData(100)
+        query.processAllAvailable()
+      }
+    }
+    assert(e.getCondition === "STREAM_FAILED")
+    assert(e.getMessage.contains("MULTIPLE_EVENT_TIME_COLUMNS"))
+  }
+
   test("Partition key extraction - Dedupe") {
     val df = (input: Dataset[(String, Int)]) => input.dropDuplicates("_1").toDF()
 

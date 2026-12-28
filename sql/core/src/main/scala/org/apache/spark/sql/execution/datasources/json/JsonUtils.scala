@@ -22,11 +22,27 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.expressions.ExprUtils
 import org.apache.spark.sql.catalyst.json.JSONOptions
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types._
 
 object JsonUtils {
+  // Both file APIs must agree on the physical schema, including SQL storage inside a UDT.
+  private[sql] def supportsDataType(dt: DataType): Boolean = dt match {
+    case _: GeometryType | _: GeographyType => false
+    case _: AtomicType | NullType => true
+    case st: StructType => st.forall(f => supportsDataType(f.dataType))
+    case ArrayType(elementType, _) => supportsDataType(elementType)
+    case mt @ MapType(keyType, valueType, _) =>
+      // JSON object names are strings. Do not let a UUID schema bind a string key as bytes,
+      // or declare an integer key that the reader cannot recover for a UUID-valued map.
+      (keyType.isInstanceOf[StringType] || !TypeUtils.containsUuid(mt)) &&
+        supportsDataType(keyType) && supportsDataType(valueType)
+    case udt: UserDefinedType[_] => supportsDataType(udt.sqlType)
+    case _ => false
+  }
+
   /**
    * Sample JSON dataset as configured by `samplingRatio`.
    */
