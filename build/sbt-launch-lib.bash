@@ -183,7 +183,7 @@ run() {
   set -- "${residual_args[@]}"
   argumentCount=$#
 
-  # Route SBT boot resolution through MAVEN_MIRROR_URL (mirror-only, for air-gapped setups)
+  # Route sbt boot resolution through MAVEN_MIRROR_URL (mirror-only, for air-gapped setups)
   # or build/sbt-repositories (Google's Maven Central mirror first) instead of repo1.maven.org.
   # Pass -Dsbt.repository.config explicitly to override this under a custom sbt.global.base.
   # Keep the option in its own quoted array so paths with whitespace aren't word-split.

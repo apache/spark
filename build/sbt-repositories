@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-# Default SBT launcher repositories config. Places Google's Maven Central mirror ahead of
+# Default sbt launcher repositories config. Places Google's Maven Central mirror ahead of
 # maven-central while preserving the bootOnly fallbacks from sbt/sbt.boot.properties.
 [repositories]
   local
