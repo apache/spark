@@ -31,7 +31,7 @@ import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression, Literal, NamedReference, NullOrdering, SortDirection}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, Predicate}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions
+import org.apache.spark.sql.execution.datasources.jdbc.{JDBCOptions, JdbcUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.jdbc.MsSqlServerDialect.{GEOGRAPHY, GEOMETRY, JSON}
 import org.apache.spark.sql.types._
@@ -91,7 +91,7 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
     }
 
     // Read once, so every guard of one compilation sees the same value.
-    private val booleanInAsBit = !SQLConf.get.legacyMsSqlServerBooleanInPushdownEnabled
+    private val booleanInAsBit = !JdbcUtils.legacyBooleanInPushdown
 
     // Matches an IN with any predicate operand, boolean literals included (they are predicates).
     private def hasInWithPredicateOperand(e: Expression): Boolean = e match {

@@ -1410,6 +1410,9 @@ class JDBCSuite extends SharedSparkSession {
       val intIn =
         in(FieldReference("a"), LiteralValue(1, IntegerType), LiteralValue(2, IntegerType))
       assert(msSqlServer.compileExpression(intIn) === Some("\"a\" IN (1, 2)"))
+      val withNull = in(f, new AlwaysTrue, LiteralValue(null, BooleanType))
+      assert(msSqlServer.compileExpression(withNull) === Some("\"f\" IN (1, NULL)"))
+      assert(msSqlServer.compileExpression(in(new AlwaysTrue, f)) === Some("1 IN (\"f\")"))
 
       // IIF(p, 1, 0) turns an UNKNOWN p into 0, so other operands leave the IN to Spark.
       val gt =

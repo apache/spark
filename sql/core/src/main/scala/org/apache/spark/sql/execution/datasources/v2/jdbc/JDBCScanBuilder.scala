@@ -85,7 +85,9 @@ case class JDBCScanBuilder(
   // TODO: the hour, minute or second of a TIMESTAMP is zone-dependent too, but is still pushed.
   private def compile(expr: Expression): Option[String] =
     JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
-      JdbcUtils.withTimestampPushdown(jdbcOptions)(dialect.compileExpression(expr))
+      JdbcUtils.withLegacyBooleanInPushdown(jdbcOptions) {
+        JdbcUtils.withTimestampPushdown(jdbcOptions)(dialect.compileExpression(expr))
+      }
     }
 
   override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
@@ -305,10 +307,12 @@ case class JDBCScanBuilder(
       .map(col => Option(col.alias()).map(dialect.quoteIdentifier))
 
     val builder = JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
-      dialect
-        .getJdbcSQLQueryBuilder(jdbcOptions)
-        .withPredicates(pushedPredicate, JDBCPartition(whereClause = null, idx = 1))
-        .withAliasedColumns(quotedColumns, quotedAliases)
+      JdbcUtils.withLegacyBooleanInPushdown(jdbcOptions) {
+        dialect
+          .getJdbcSQLQueryBuilder(jdbcOptions)
+          .withPredicates(pushedPredicate, JDBCPartition(whereClause = null, idx = 1))
+          .withAliasedColumns(quotedColumns, quotedAliases)
+      }
     }
 
     tableSampleClause.foreach(builder.withTableSampleClause)
