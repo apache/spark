@@ -20,8 +20,9 @@ package org.apache.spark.scheduler
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.Properties
-import java.util.concurrent.{CountDownLatch, ExecutorService, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, ExecutorService,
+  LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.collection.mutable
 import scala.collection.mutable.{ArrayBuffer, HashMap}
@@ -40,7 +41,6 @@ import org.apache.spark.resource.{CpuAmount, ExecutorResourceRequests, ResourceA
 import org.apache.spark.resource.ResourceAmountUtils.ONE_ENTIRE_RESOURCE
 import org.apache.spark.resource.ResourceUtils._
 import org.apache.spark.resource.TestResourceIDs._
-import org.apache.spark.scheduler.cluster.CoarseGrainedSchedulerBackend
 import org.apache.spark.status.api.v1.ThreadStackTrace
 import org.apache.spark.storage.{StorageLevel, TaskResultBlockId}
 import org.apache.spark.util.{Clock, ManualClock, ThreadUtils}
@@ -3242,6 +3242,8 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       new MyRDD(sc, 1, List(dep)), (_, _) => (), Seq(0), sc.getCallSite(), (_, _) => (),
       new Properties())
     val producer = eventually(timeout(10.seconds)) {
+      // Wait for the co-scheduled consumer stage too so its submission does not race the test.
+      taskScheduler.taskSetManagerForAttempt(producerStageId + 1, 0).get
       taskScheduler.taskSetManagerForAttempt(producerStageId, 0).get
     }
     (job, producer)
@@ -3390,7 +3392,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
         succeededY.countDown()
       }
     }
-    val backend = mockActiveBackend()
+    val backend = new FakeActiveBackend()
     taskScheduler.initialize(backend)
     // abortStage stamps the stage completion time between the former defer and loss checks.
     // Once it has seen Y inactive, let Y succeed at precisely that point, with X still queued.
@@ -3427,11 +3429,9 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       taskScheduler.statusUpdate(yId, TaskState.FINISHED,
         serializer.serialize(IndirectTaskResult(block, bytes.remaining().toLong)))
       assert(fetchingY.await(10, TimeUnit.SECONDS))
-      when(backend.isExecutorActive("X")).thenReturn(false)
-      when(backend.isExecutorActive("Y")).thenAnswer { _ =>
-        sawInactiveY.set(true)
-        false
-      }
+      backend.markInactive("X")
+      backend.onActiveCheck = id => if (id == "Y") sawInactiveY.set(true)
+      backend.markInactive("Y")
       val error = new IOException("Connection reset by peer")
       taskScheduler.statusUpdate(peer.taskId, TaskState.FAILED,
         serializer.serialize(new ExceptionFailure(error, Nil)))
@@ -3449,11 +3449,39 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     }
   }
 
-  // Model killExecutors marking an executor inactive before the scheduler sees a disconnect.
-  private def mockActiveBackend(): CoarseGrainedSchedulerBackend = {
-    val backend = mock[CoarseGrainedSchedulerBackend]
-    when(backend.isExecutorActive(anyString())).thenReturn(true)
-    backend
+  // Model killExecutors marking an executor inactive before the scheduler sees a disconnect,
+  // without mutating Mockito stubs while background scheduler or getter threads call the backend.
+  private class FakeActiveBackend extends FakeSchedulerBackend with ExecutorAllocationClient {
+    private val inactive = ConcurrentHashMap.newKeySet[String]()
+    val activeChecks = new AtomicInteger(0)
+    @volatile var onActiveCheck: String => Unit = _ => ()
+
+    def markInactive(executorId: String): Unit = inactive.add(executorId)
+
+    override def isExecutorActive(id: String): Boolean = {
+      activeChecks.incrementAndGet()
+      onActiveCheck(id)
+      !inactive.contains(id)
+    }
+
+    override def killTask(
+        taskId: Long,
+        executorId: String,
+        interruptThread: Boolean,
+        reason: String): Unit = ()
+    override private[spark] def getExecutorIds(): Seq[String] = Seq.empty
+    override private[spark] def requestTotalExecutors(
+        resourceProfileIdToNumExecutors: Map[Int, Int],
+        numLocalityAwareTasksPerResourceProfileId: Map[Int, Int],
+        hostToLocalTaskCount: Map[Int, Map[String, Int]]): Boolean = false
+    override def requestExecutors(numAdditionalExecutors: Int): Boolean = false
+    override def killExecutors(
+        executorIds: Seq[String],
+        adjustTargetNumExecutors: Boolean,
+        countFailures: Boolean,
+        force: Boolean): Seq[String] = Seq.empty
+    override def decommissionExecutorsOnHost(host: String): Boolean = false
+    override def killExecutorsOnHost(host: String): Boolean = false
   }
 
   private def checkPeerFailureDuringFetch(
@@ -3472,7 +3500,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
         if (beforeCallback) super.handleTaskGettingResult(tsm, tid)
       }
     }
-    val backend = mockActiveBackend()
+    val backend = new FakeActiveBackend()
     taskScheduler.initialize(backend)
     // Unlike setupHelper, let the event loop process TaskSetFailed as soon as B fails.
     dagScheduler = new DAGScheduler(sc, taskScheduler)
@@ -3494,7 +3522,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       taskScheduler.statusUpdate(producer.taskId, TaskState.FINISHED, serializer.serialize(result))
       assert(fetching.await(10, TimeUnit.SECONDS))
       if (pendingRemoval) {
-        when(backend.isExecutorActive(producer.executorId)).thenReturn(false)
+        backend.markInactive(producer.executorId)
         assert(taskScheduler.isExecutorAlive(producer.executorId))
       } else {
         taskScheduler.executorLost(producer.executorId, LossReasonPending)
@@ -3594,7 +3622,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
           assert(resume.await(30, TimeUnit.SECONDS))
         }
       }
-      val backend = mockActiveBackend()
+      val backend = new FakeActiveBackend()
       taskScheduler.initialize(backend)
       val peerProcessed = trackPeerFailure()
       val (job, tsm) = submitPipelinedJob(numProducers = if (crossStage) 1 else 2)
@@ -3618,7 +3646,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       try {
         taskScheduler.statusUpdate(producer.taskId, TaskState.FINISHED, result)
         if (pendingRemoval) {
-          when(backend.isExecutorActive(producer.executorId)).thenReturn(false)
+          backend.markInactive(producer.executorId)
           assert(taskScheduler.isExecutorAlive(producer.executorId))
         } else {
           taskScheduler.executorLost(producer.executorId, ExecutorKilled)
@@ -3660,7 +3688,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
         super.classifyPipelinedResult(stageId, tid, indirect)
       }
     }
-    val backend = mockActiveBackend()
+    val backend = new FakeActiveBackend()
     taskScheduler.initialize(backend)
     val peerProcessed = trackPeerFailure()
     val (job, tsm) = submitPipelinedJob(numProducers = 2)
@@ -3695,7 +3723,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
 
   test("SPARK-63032: draining pipelined results without deferred failures skips pending scan") {
     val scheduler = setupScheduler(numCores = 2)
-    val backend = mockActiveBackend()
+    val backend = new FakeActiveBackend()
     scheduler.backend = backend
     scheduler.submitTasks(pipelinedTaskSet(2, stageId = 0))
     val tsm = scheduler.taskSetManagerForAttempt(0, 0).get
@@ -3713,14 +3741,14 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       assert(scheduler.taskSetManagerForAttempt(0, 0).isEmpty)
     }
     assert(tsm.tasksSuccessful == 2)
-    verify(backend, never()).isExecutorActive(anyString())
+    assert(backend.activeChecks.get() == 0)
   }
 
   for (lossFirst <- Seq(false, true); pendingRemoval <- Seq(false, true)) {
     test("SPARK-63032: successful pipelined indirect fetch with " +
         s"executor loss first=$lossFirst, pending removal=$pendingRemoval") {
       val scheduler = setupScheduler()
-      val backend = mockActiveBackend()
+      val backend = new FakeActiveBackend()
       scheduler.backend = backend
       scheduler.submitTasks(pipelinedTaskSet(1, stageId = 0))
       val tsm = scheduler.taskSetManagerForAttempt(0, 0).get
@@ -3735,7 +3763,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       val result = IndirectTaskResult(block, bytes.remaining().toLong)
       def loseExecutor(): Unit = {
         if (pendingRemoval) {
-          when(backend.isExecutorActive(task.executorId)).thenReturn(false)
+          backend.markInactive(task.executorId)
         } else {
           scheduler.executorLost(task.executorId, LossReasonPending)
         }
@@ -3782,7 +3810,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
           super.classifyPipelinedResult(stageId, tid, indirect)
         }
       }
-      val backend = mockActiveBackend()
+      val backend = new FakeActiveBackend()
       taskScheduler.initialize(backend)
       val peerProcessed = trackPeerFailure()
       val sharedRdd = new MyRDD(sc, 1, Nil)
@@ -3801,7 +3829,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       val error = new IOException("Connection reset by peer")
       try {
         taskScheduler.statusUpdate(prod2Id, TaskState.FINISHED, direct)
-        when(backend.isExecutorActive(prod2.executorId)).thenReturn(false)
+        backend.markInactive(prod2.executorId)
         taskScheduler.statusUpdate(peer1.taskId, TaskState.FAILED,
           serializer.serialize(new ExceptionFailure(error, Nil)))
         assert(peerProcessed.await(10, TimeUnit.SECONDS))
@@ -3863,7 +3891,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
           if (tid == prod1Id) succeeded1.countDown()
         }
       }
-      val backend = mockActiveBackend()
+      val backend = new FakeActiveBackend()
       taskScheduler.initialize(backend)
       val peerProcessed = trackPeerFailure()
       val sharedRdd = new MyRDD(sc, 2, Nil)
@@ -3891,7 +3919,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
         taskScheduler.statusUpdate(prod1Id, TaskState.FINISHED,
           serializer.serialize(IndirectTaskResult(block1, bytes1.remaining().toLong)))
         assert(fetching1.await(10, TimeUnit.SECONDS))
-        when(backend.isExecutorActive(prod1.executorId)).thenReturn(false)
+        backend.markInactive(prod1.executorId)
         job2Opt.foreach { case (_, tsm2) =>
           val prod2 = tasks.find(t => tsm2.taskInfos.contains(t.taskId)).get
           prod2Id = prod2.taskId
@@ -3900,7 +3928,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
           val direct2 = serializer.serialize(
             new DirectTaskResult[MapStatus](value2, Nil, Array.emptyLongArray))
           taskScheduler.statusUpdate(prod2Id, TaskState.FINISHED, direct2)
-          when(backend.isExecutorActive(prod2.executorId)).thenReturn(false)
+          backend.markInactive(prod2.executorId)
         }
         taskScheduler.statusUpdate(peer1.taskId, TaskState.FAILED,
           serializer.serialize(new ExceptionFailure(error, Nil)))
