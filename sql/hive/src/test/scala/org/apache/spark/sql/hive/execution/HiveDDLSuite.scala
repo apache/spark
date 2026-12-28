@@ -3580,6 +3580,48 @@ class HiveDDLSuite
     assert(HiveExternalCatalog.isHiveCompatibleDataType(compatible))
   }
 
+  gridTest("SPARK-62609: Hive SerDe tables reject UUID data columns")(
+      Seq("UUID", "ARRAY<UUID>")) { columnType =>
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t_uuid") {
+        Seq(
+          s"CREATE TABLE t_uuid (u $columnType) STORED AS TEXTFILE",
+          s"CREATE TABLE t_uuid STORED AS TEXTFILE AS SELECT CAST(NULL AS $columnType) AS u"
+        ).foreach { statement =>
+          checkError(
+            exception = intercept[AnalysisException](sql(statement)),
+            condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+            sqlState = "0A000",
+            parameters = Map(
+              "columnName" -> "`u`",
+              "columnType" -> s""""$columnType"""",
+              "format" -> "Hive"))
+          assert(!spark.catalog.tableExists("t_uuid"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: Hive SerDe validation checks the storage type of a UDT for UUIDs") {
+    def verify(storage: DataType): Unit = {
+      val udt = new PythonUserDefinedType(storage, "example.Id", "x")
+      HiveExternalCatalog.verifyHiveSerdeDataColumnTypes(CatalogTable(
+        identifier = TableIdentifier("t_uuid"),
+        tableType = CatalogTableType.MANAGED,
+        storage = CatalogStorageFormat.empty,
+        schema = new StructType().add("u", udt)))
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      verify(ArrayType(StringType))
+      checkError(
+        exception = intercept[AnalysisException](verify(ArrayType(UuidType))),
+        condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`u`", "columnType" -> "UDT(\"ARRAY<UUID>\")",
+          "format" -> "Hive"))
+    }
+  }
+
   test("SPARK-62609: Hive views preserve UUID metadata with the preview disabled") {
     val catalog = spark.sharedState.externalCatalog.unwrapped.asInstanceOf[HiveExternalCatalog]
     def rawSchema: StructType = catalog.getRawTable("default", "v_uuid").schema
