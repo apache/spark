@@ -23,6 +23,10 @@ import org.apache.spark.storage.BlockManagerMessages.UpdateBlockInfo
 /**
  * :: DeveloperApi ::
  * Stores information about a block status update in a block manager.
+ *
+ * `memDelta` and `diskDelta` are the signed changes in the memory and disk sizes that the driver
+ * records for this block. These are None for shuffle block updates and for event logs written
+ * without these fields.
  */
 @DeveloperApi
 case class BlockUpdatedInfo(
