@@ -539,12 +539,14 @@ case class JsonTable(
   @transient private lazy val columnKinds: Array[JsonTableColumnKind] = columns.map(_.kind).toArray
 
   // Prefix trie over the column paths, built once so every row's value/EXISTS columns are resolved
-  // in a single traversal of the item rather than one re-parse per column. Ordinality columns have
+  // in a single traversal of the row rather than one re-parse per column. Ordinality columns have
   // no path and are excluded (their empty path must not be confused with a root path `$`, which is
-  // an included column reading the whole item).
+  // an included column reading the whole row). EXISTS columns only need to know whether their path
+  // matches, not the matched value.
   @transient private lazy val columnTrie: JsonTablePathTrie = {
     val include = columnKinds.map(_ != JsonTableColumnKind.Ordinality)
-    rowEvaluator.buildPathTrie(columnPaths, include)
+    val needsValue = columnKinds.map(_ == JsonTableColumnKind.Value)
+    rowEvaluator.buildPathTrie(columnPaths, include, needsValue)
   }
 
   // One reusable Cast per non-ordinality column, evaluated against a single-slot mutable input
@@ -571,11 +573,10 @@ case class JsonTable(
     columnCasts(i).eval(castInput)
   }
 
-  private def projectRow(item: UTF8String, ordinal: Long): InternalRow = {
+  // `resolved` holds the result of every value/EXISTS column of a row; ordinality slots are not in
+  // the trie and come back as Missing (filled below).
+  private def projectRow(resolved: Array[JsonPathResult], ordinal: Long): InternalRow = {
     val numColumns = columnKinds.length
-    // Resolve every value/EXISTS column in a single traversal of the item; ordinality slots are
-    // not in the trie and come back as Missing (filled below).
-    val resolved = rowEvaluator.navigateColumns(item, columnTrie, numColumns)
     val values = new Array[Any](numColumns)
     var i = 0
     while (i < numColumns) {
@@ -588,9 +589,9 @@ case class JsonTable(
           castColumn(i, exists)
         case JsonTableColumnKind.Value =>
           resolved(i) match {
-            // `raw` is a re-parseable JSON fragment; unquote a scalar string so the column gets
-            // its content (e.g. `"hi"` -> `hi`), then cast to the declared type.
-            case JsonPathResult.Found(raw) => castColumn(i, rowEvaluator.unquotedString(raw))
+            // `text` already holds a string's content (e.g. `hi` for `"hi"`); cast it to the
+            // declared type.
+            case JsonPathResult.Found(text) => castColumn(i, text)
             // A missing path and an explicit JSON null both yield SQL NULL for a value column.
             case _ => null
           }
@@ -602,14 +603,15 @@ case class JsonTable(
 
   override def eval(input: InternalRow): IterableOnce[InternalRow] = {
     val json = child.eval(input).asInstanceOf[UTF8String]
-    rowEvaluator.evaluate(json) match {
-      case Some(items) =>
+    rowEvaluator.streamRows(json, columnTrie, columnKinds.length) match {
+      case Some(rows) =>
         // A manual Long counter for FOR ORDINALITY: `zipWithIndex` is Int-based and would wrap
-        // past Int.MaxValue for a very large array, whereas ordinality is a BIGINT.
+        // past Int.MaxValue for a very large array, whereas ordinality is a BIGINT. Columns are
+        // cast as rows are pulled, so a downstream LIMIT does not cast the rows it never reads.
         var ordinal = 0L
-        items.map { item =>
+        rows.map { row =>
           ordinal += 1L
-          projectRow(item, ordinal)
+          projectRow(row, ordinal)
         }
       case None =>
         // `errorMode` governs the row-source JSON only (null / malformed input, or `[*]` over a
@@ -1762,7 +1764,7 @@ object JsonArray {
    */
   def containsUnsupportedJsonType(dt: DataType): Boolean = dt match {
     case _: GeometryType | _: GeographyType => true
-    case st: StructType => st.exists(f => containsUnsupportedJsonType(f.dataType))
+    case StructLike(fields) => fields.exists(f => containsUnsupportedJsonType(f.dataType))
     case at: ArrayType => containsUnsupportedJsonType(at.elementType)
     case mt: MapType => containsUnsupportedJsonType(mt.valueType)
     case udt: UserDefinedType[_] => containsUnsupportedJsonType(udt.sqlType)
@@ -2110,8 +2112,8 @@ object JsonExistsExpressionBuilder extends JsonPathExpressionBuilder {
 }
 
 /**
- * Converts a JSON input string to a [[StructType]], [[ArrayType]], [[MapType]] or [[VariantType]]
- * with the specified schema.
+ * Converts a JSON input string to a [[StructType]], [[SqlObjectType]], [[ArrayType]], [[MapType]]
+ * or [[VariantType]] with the specified schema.
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
@@ -2199,7 +2201,7 @@ case class JsonToStructs(
         "the from_json function")
     }
     nullableSchema match {
-      case _: StructType | _: ArrayType | _: MapType | _: VariantType =>
+      case _: StructType | _: SqlObjectType | _: ArrayType | _: MapType | _: VariantType =>
         val checkResult = ExprUtils.checkJsonSchema(nullableSchema)
         if (checkResult.isFailure) checkResult else super.checkInputDataTypes()
       case _ =>
@@ -2248,7 +2250,8 @@ object JsonToStructs {
 }
 
 /**
- * Converts a [[StructType]], [[ArrayType]] or [[MapType]] to a JSON output string.
+ * Converts a [[StructType]], [[SqlObjectType]], [[ArrayType]], [[MapType]] or [[VariantType]] to a
+ * JSON output string.
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
@@ -2256,7 +2259,7 @@ object JsonToStructs {
   arguments = """
     Arguments:
       * expr - The struct value to convert to a JSON string.
-        An expression that evaluates to a struct, array, map, or variant.
+        An expression that evaluates to a struct, object, array, map, or variant.
       * options - Options controlling how the JSON string is produced.
         An expression that evaluates to a map. Must be a constant.
   """,
@@ -2311,7 +2314,7 @@ case class StructsToJson(
   private lazy val inputSchema = child.dataType
 
   override def checkInputDataTypes(): TypeCheckResult = inputSchema match {
-    case dt @ (_: StructType | _: MapType | _: ArrayType | _: VariantType) =>
+    case dt @ (_: StructType | _: SqlObjectType | _: MapType | _: ArrayType | _: VariantType) =>
       JacksonUtils.verifyType(prettyName, dt)
     case _ =>
       DataTypeMismatch(
@@ -2887,7 +2890,7 @@ object JsonObjectExpr {
    */
   def containsUnsupportedJsonType(dt: DataType): Boolean = dt match {
     case _: GeometryType | _: GeographyType => true
-    case st: StructType => st.exists(f => containsUnsupportedJsonType(f.dataType))
+    case StructLike(fields) => fields.exists(f => containsUnsupportedJsonType(f.dataType))
     case at: ArrayType => containsUnsupportedJsonType(at.elementType)
     case mt: MapType => containsUnsupportedJsonType(mt.valueType)
     case udt: UserDefinedType[_] => containsUnsupportedJsonType(udt.sqlType)

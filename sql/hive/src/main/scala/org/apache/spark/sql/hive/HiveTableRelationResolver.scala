@@ -22,32 +22,6 @@ import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 
 /**
- * This is a [[ResolverExtension]] component that conditionally converts [[HiveTableRelation]]
- * to [[LogicalRelation]].
- */
-class HiveTableRelationResolver(hiveCatalog: HiveSessionCatalog) extends ResolverExtension {
-  private val relationConversions = RelationConversions(hiveCatalog)
-
-  override def resolveOperator(
-      operator: LogicalPlan,
-      resolver: LogicalPlanResolver): Option[LogicalPlan] = {
-    operator match {
-      case hiveTableRelation: HiveTableRelation =>
-        val result = if (relationConversions.doConvertHiveTableRelationForRead(hiveTableRelation)) {
-          relationConversions.convertHiveTableRelationForRead(hiveTableRelation)
-        } else {
-          hiveTableRelation
-        }
-
-        Some(result)
-
-      case _ =>
-        None
-    }
-  }
-}
-
-/**
  * This is a [[ResolverExtension]] component that just passes through [[HiveTableRelation]] so that
  * [[Resolver]] can consider it being handled by an extension.
  */

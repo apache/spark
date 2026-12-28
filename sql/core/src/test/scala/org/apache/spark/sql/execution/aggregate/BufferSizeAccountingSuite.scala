@@ -24,10 +24,10 @@ import scala.util.Try
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, ArrayRepeat, AttributeReference, BoundReference, Cast, Coalesce, Concat, CreateArray, CreateMap, CreateNamedStruct, Expression, GenericInternalRow, GetStructField, KnownNotNull, Literal, NamedLambdaVariable, UnaryExpression, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, ArrayRepeat, Ascending, AttributeReference, BoundReference, Cast, Coalesce, Concat, CreateArray, CreateMap, CreateNamedStruct, Expression, GenericInternalRow, GetStructField, KnownNotNull, Literal, NamedLambdaVariable, SortOrder, UnaryExpression, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AccountedSize, BufferElementSizer, BufferSizeAccountedAggregate, BufferValueSharing, CollectList, CollectSet, TypedImperativeAggregate}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData, UuidUtils}
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{BinaryView, CalendarInterval, TimestampNanosVal, UTF8String, VariantVal}
 import org.apache.spark.util.{SizeEstimator, Utils}
@@ -596,6 +596,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       Decimal(BigDecimal(unscaled, d.scale), d.precision, d.scale)
     case _: StringType => UTF8String.fromString(f"$i%06d-$pad")
     case BinaryType => f"$i%06d-$pad".getBytes
+    case UuidType => UuidUtils.toBytes(new java.util.UUID(0L, i.toLong))
     case CalendarIntervalType => new CalendarInterval(i, i, 1000L * i)
     case _: TimestampNTZNanosType | _: TimestampLTZNanosType =>
       TimestampNanosVal.fromParts(1000000L * (i + 1), (i % 1000).toShort)
@@ -606,7 +607,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     case MapType(keyType, valueType, _) => new ArrayBasedMapData(
       new GenericArrayData(Array(valueOf(keyType, i))),
       new GenericArrayData(Array(valueOf(valueType, i))))
-    case StructType(fields) => new GenericInternalRow(fields.indices.map(j =>
+    case StructLike(fields) => new GenericInternalRow(fields.indices.map(j =>
       valueOf(fields(j).dataType, fields.length * i + j)).toArray)
     case udt: UserDefinedType[_] => valueOf(udt.sqlType, i)
     case _: FileType => valueOf(FileType.asStruct, i)
@@ -748,6 +749,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "CharType" -> Sized(Seq(CharType(80)), stringFloor),
       "VarcharType" -> Sized(Seq(VarcharType(80)), stringFloor),
       "BinaryType" -> Sized(Seq(BinaryType), stringFloor),
+      "UuidType" -> Sized(Seq(UuidType), stringFloor),
       "VariantType" -> Sized(Seq(VariantType), stringFloor),
       "GeometryType" -> Sized(Seq(GeometryType(4326)), stringFloor),
       "GeographyType" -> Sized(Seq(GeographyType(4326)), stringFloor),
@@ -758,8 +760,13 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       "StructType" -> Sized(Seq(StructType(Seq(StructField("s", StringType),
         StructField("n", TimestampNTZNanosType()), StructField("d", DecimalType(38, 0))))),
         primitiveFloor),
+      "SqlObjectType" -> Sized(Seq(SqlObjectType(Array(StructField("s", StringType),
+        StructField("n", TimestampNTZNanosType()), StructField("d", DecimalType(38, 0))))),
+        primitiveFloor),
       // A struct of its fields.
       "FileType" -> Sized(Seq(FileType()), stringFloor),
+      // VECTOR currently has a schema descriptor but no runtime value representation.
+      "VectorDataType" -> NotAnInput,
       // Internal types that no column or expression gives an aggregate.
       "ObjectType" -> NotAnInput)
     val discovered = concreteDataTypeClasses()
@@ -967,6 +974,101 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
       ArrayRepeat(BoundReference(0, StringType, nullable = true), Literal(100))))
     // A lambda variable returns the value it was set to, for every row it is read in.
     assert(BufferValueSharing.mayShareValues(NamedLambdaVariable("x", LongType, nullable = true)))
+  }
+
+  test("SPARK-62803: collect_list with an ordering counts the order values it keeps") {
+    def ordered(child: Expression, orderKey: Expression): CollectList =
+      CollectList(child, orderExpressions = Seq(SortOrder(orderKey, Ascending)))
+    def updateRows(agg: CollectList, buffer: mutable.ArrayBuffer[Any], input: Seq[InternalRow])
+        : mutable.ArrayBuffer[Any] = input.foldLeft(buffer)((b, row) => agg.update(b, row))
+    def accountedBytes(agg: CollectList, input: Seq[InternalRow]): Long = {
+      val size = new AccountedSize
+      agg.startBufferAccounting(size)
+      updateRows(agg, agg.createAggregationBuffer(), input)
+      agg.stopBufferAccounting()
+      size.bytes
+    }
+
+    val stringColumn = BoundReference(0, StringType, nullable = true)
+    val key = BoundReference(1, LongType, nullable = true)
+    def stringRows(id: Int, n: Int): Seq[InternalRow] = strings(id, n).zipWithIndex.map {
+      case (s, i) => InternalRow(s, (id.toLong * n + i) * 1000000L)
+    }
+    // Each element is a struct of the collected value and its order value.
+    assert(ordered(stringColumn, key).needSaveOrderValue)
+    check("strings ordered by a long column", ordered(stringColumn, key), stringFloor) {
+      (agg, buffer) => updateRows(agg.asInstanceOf[CollectList], buffer, stringRows(0, 10000))
+    }
+    // Final and PartialMerge: the values of a deserialized partial are views into its bytes.
+    check("strings ordered by a long column, 500 partials x 20", ordered(stringColumn, key),
+        stringFloor) { (agg, buffer) =>
+      val partialAgg = agg.withNewMutableAggBufferOffset(0).asInstanceOf[CollectList]
+      (0 until 500).foldLeft(buffer) { (b, p) =>
+        val bytes = partialAgg.serialize(
+          updateRows(partialAgg, partialAgg.createAggregationBuffer(), stringRows(p, 20)))
+        agg.merge(b, agg.deserialize(bytes.clone()))
+      }
+    }
+
+    // A collected value read from the input counts; an order value many rows may share counts 0.
+    // UnsafeRow getters make each binary value and box new.
+    val sharedKeys = Seq[(String, Expression)](
+      ("a long column plus one", Add(key, Literal(1L))),
+      ("one cached decimal", CachedDecimal(key, Decimal(1234567L, 10, 2))))
+    for ((name, sharedKey) <- sharedKeys) {
+      assert(BufferValueSharing.mayShareValues(sharedKey), name)
+    }
+    def unsafeRows(valueType: DataType, value: Int => Any): Seq[InternalRow] = {
+      val toUnsafe = UnsafeProjection.create(
+        StructType(Seq(StructField("v", valueType), StructField("k", LongType))))
+      (0 until 2000).map(i => toUnsafe(InternalRow(value(i), i * 1000000L)).copy())
+    }
+    val binaryRows = unsafeRows(BinaryType, i => Array.fill[Byte](1024)(i.toByte))
+    val longRows = unsafeRows(LongType, i => i * 1000000L)
+    val binaryColumn = BoundReference(0, BinaryType, nullable = true)
+    val longColumn = BoundReference(0, LongType, nullable = true)
+    assert(!BufferValueSharing.mayShareValues(binaryColumn))
+    assert(!BufferValueSharing.mayShareValues(longColumn))
+    for ((keyName, sharedKey) <- sharedKeys) {
+      check(s"binary values ordered by $keyName", ordered(binaryColumn, sharedKey),
+          stringFloor) { (agg, buffer) =>
+        updateRows(agg.asInstanceOf[CollectList], buffer, binaryRows)
+      }
+    }
+    // The box of each long counts, and the decimal all rows share counts 0.
+    check("longs ordered by one cached decimal", ordered(longColumn, sharedKeys(1)._2),
+        primitiveFloor) { (agg, buffer) =>
+      updateRows(agg.asInstanceOf[CollectList], buffer, longRows)
+    }
+    // Each order key has its own setting, and with RESPECT NULLS a NULL value keeps a row of its
+    // order values. Every other value is NULL.
+    val binaryKey = BoundReference(2, BinaryType, nullable = true)
+    val keyedRows = {
+      val toUnsafe = UnsafeProjection.create(StructType(Seq(StructField("v", LongType),
+        StructField("k", LongType), StructField("b", BinaryType))))
+      (0 until 10000).map { i =>
+        val value = if (i % 2 == 0) null else i * 1000000L
+        toUnsafe(InternalRow(value, i * 1000000L, Array.fill[Byte](1024)(i.toByte))).copy()
+      }
+    }
+    check("longs ordered by one cached decimal and a binary column",
+        CollectList(longColumn, orderExpressions = Seq(
+          SortOrder(sharedKeys(1)._2, Ascending), SortOrder(binaryKey, Ascending))),
+        stringFloor) { (agg, buffer) =>
+      updateRows(agg.asInstanceOf[CollectList], buffer, keyedRows)
+    }
+    check("longs with NULLs ordered by a binary column, RESPECT NULLS",
+        CollectList(longColumn, ignoreNulls = false,
+          orderExpressions = Seq(SortOrder(binaryKey, Ascending))),
+        stringFloor) { (agg, buffer) =>
+      updateRows(agg.asInstanceOf[CollectList], buffer, keyedRows)
+    }
+
+    // Ordered by its own value, the buffer keeps the values alone and counts as without one.
+    assert(!ordered(longColumn, longColumn).needSaveOrderValue)
+    val unorderedBytes = accountedBytes(CollectList(longColumn), longRows)
+    assert(unorderedBytes > 0)
+    assert(accountedBytes(ordered(longColumn, longColumn), longRows) == unorderedBytes)
   }
 
   test("SPARK-62487: the values the sizer treats as uncopied are those copyValue keeps") {

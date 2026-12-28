@@ -18,9 +18,9 @@ package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.sql.catalyst.analysis.{MultiInstanceRelation, NormalizeableRelation}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
-import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference}
+import org.apache.spark.sql.catalyst.expressions.{AttributeMap, AttributeReference, AttributeSet, FileSourceMetadataAttribute}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.plans.logical.{ExposesMetadataColumns, LeafNode, LogicalPlan, Statistics, StreamSourceAwareLogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{ExposesMetadataColumns, ExposesPruningColumns, LeafNode, LogicalPlan, Statistics, StreamSourceAwareLogicalPlan}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{truncatedString, CharVarcharReadMode, CharVarcharUtils}
@@ -51,7 +51,20 @@ case class LogicalRelation(
   with StreamSourceAwareLogicalPlan
   with MultiInstanceRelation
   with ExposesMetadataColumns
+  with ExposesPruningColumns
   with NormalizeableRelation {
+
+  // The partition columns, the bucket columns, by which `FileSourceStrategy` prunes buckets, and
+  // the file metadata columns that the plan reads.
+  override def pruningAttributes: AttributeSet = relation match {
+    case fs: HadoopFsRelation =>
+      val bucketColumns = fs.bucketSpec.map(_.bucketColumnNames).getOrElse(Nil)
+      AttributeSet(output.filter { a =>
+        fs.partitionSchema.names.contains(a.name) || bucketColumns.contains(a.name) ||
+          FileSourceMetadataAttribute.isValid(a.metadata)
+      })
+    case _ => AttributeSet.empty
+  }
 
   // Only care about relation when canonicalizing.
   override def doCanonicalize(): LogicalPlan = copy(

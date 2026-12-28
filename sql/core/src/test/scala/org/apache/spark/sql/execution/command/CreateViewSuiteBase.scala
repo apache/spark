@@ -20,6 +20,9 @@ package org.apache.spark.sql.execution.command
 import java.util.Locale
 
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{CharType, StringType, VarcharType}
 
 /**
  * Unified tests for `CREATE VIEW` against V1 (session) and V2 view catalogs. Source data lives
@@ -98,6 +101,97 @@ trait CreateViewSuiteBase extends QueryTest with DDLCommandTestUtils {
         s"SELECT x AS xa, (x + 1) AS xb FROM spark_catalog.default.src")
       val cols = spark.table(view).schema.fieldNames.toSeq
       assert(cols == Seq("alpha", "beta"))
+    }
+  }
+
+  test("SPARK-62436: view over CHAR/VARCHAR columns can be queried") {
+    val view = s"$catalog.$namespace.v_create_char"
+    val evolutionView = s"$catalog.$namespace.v_create_char_evolution"
+    val src = "spark_catalog.default.src_char"
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> "false",
+        SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true") {
+      withTable(src) {
+        sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
+        sql(s"INSERT INTO $src VALUES ('ab', 'xy')")
+        sql(s"CREATE VIEW $view AS SELECT c, v FROM $src")
+        val schema = spark.table(view).schema
+        assert(schema.map(_.dataType) === Seq(StringType, StringType))
+        assert(CharVarcharUtils.getRawType(schema(0).metadata) === Some(CharType(5)))
+        assert(CharVarcharUtils.getRawType(schema(1).metadata) === Some(VarcharType(3)))
+        checkAnswer(spark.table(view), Row("ab   ", "xy"))
+        checkAnswer(sql(s"SELECT c FROM $view WHERE c = 'ab'"), Row("ab   "))
+        checkAnswer(sql(s"SELECT count(*) FROM $view WHERE c = 'ab'"), Row(1))
+
+        sql(s"CREATE VIEW $evolutionView WITH SCHEMA EVOLUTION AS SELECT c, v FROM $src")
+        checkAnswer(spark.table(evolutionView), Row("ab   ", "xy"))
+      }
+    }
+  }
+
+  test("SPARK-62436: view over CHAR/VARCHAR columns keeps first-class CHAR/VARCHAR types") {
+    Seq(
+      ("preserve", "true", "false"),
+      ("standard", "false", "true")).foreach { case (mode, preserve, standard) =>
+      val view = s"$catalog.$namespace.v_create_char_$mode"
+      val src = s"spark_catalog.default.src_char_$mode"
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+          SQLConf.CHAR_AS_VARCHAR.key -> "false",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> standard) {
+        withTable(src) {
+          sql(s"CREATE TABLE $src (c CHAR(5), v VARCHAR(3)) USING parquet")
+          sql(s"INSERT INTO $src VALUES ('ab', 'xy')")
+          sql(s"CREATE VIEW $view AS SELECT c, v FROM $src")
+          val schema = spark.table(view).schema
+          assert(schema.map(_.dataType) === Seq(CharType(5), VarcharType(3)), mode)
+          checkAnswer(spark.table(view), Row("ab   ", "xy"))
+          // These modes compare CHAR values differently from the default mode, so compare the
+          // view with its source table.
+          Seq("c = 'ab'", "c = 'ab   '").foreach { cond =>
+            checkAnswer(sql(s"SELECT c FROM $view WHERE $cond"),
+              sql(s"SELECT c FROM $src WHERE $cond"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62436: view created with first-class CHAR/VARCHAR types is read without them") {
+    // The body computes the CHAR/VARCHAR columns, because a view whose body reads them from a
+    // table cannot be read without first-class CHAR/VARCHAR types.
+    val body = "SELECT CAST('ab' AS CHAR(5)) AS c, CAST('xy' AS VARCHAR(3)) AS v"
+    withSQLConf(
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS.key -> "false",
+        SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true") {
+      Seq(
+        "preserve" -> SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key,
+        "standard" -> SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key).foreach { case (mode, key) =>
+        val view = s"$catalog.$namespace.v_create_char_read_$mode"
+        withSQLConf(key -> "true") {
+          sql(s"CREATE VIEW $view AS $body")
+        }
+        checkAnswer(spark.table(view), Row("ab   ", "xy"))
+
+        // An evolution view returns the columns of its body, which keeps the first-class types
+        // it was created with, so only a query that does not return them works.
+        Seq("EVOLUTION", "TYPE EVOLUTION").foreach { schemaMode =>
+          val evolutionView = s"${view}_${schemaMode.toLowerCase(Locale.ROOT).replace(' ', '_')}"
+          withSQLConf(key -> "true") {
+            sql(s"CREATE VIEW $evolutionView WITH SCHEMA $schemaMode AS $body")
+          }
+          checkAnswer(sql(s"SELECT count(*) FROM $evolutionView"), Row(1))
+        }
+      }
     }
   }
 

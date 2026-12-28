@@ -83,6 +83,7 @@ class OptionalReferencesSuite extends QueryTest with SharedSparkSession {
     withSQLConf(
       SQLConf.OPTIONAL_REFERENCES_ENABLED.key -> "true",
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
       val query = "SELECT named_struct('x', 1) AS s FROM VALUES (1, 2) AS s(k, y) GROUP BY k " +
         "HAVING s.y%s IS NULL"

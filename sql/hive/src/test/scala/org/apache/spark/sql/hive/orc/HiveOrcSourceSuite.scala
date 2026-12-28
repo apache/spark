@@ -202,7 +202,11 @@ class HiveOrcSourceSuite extends OrcSuite with TestHiveSingleton {
 
   test("SPARK-25993 CREATE EXTERNAL TABLE with subdirectories") {
     Seq(true, false).foreach { convertMetastore =>
-      withSQLConf(HiveUtils.CONVERT_METASTORE_ORC.key -> s"$convertMetastore") {
+      // Single-pass does not yet apply Hive ORC metastore conversion; pin to the fixed-point
+      // analyzer.
+      withSQLConf(
+        HiveUtils.CONVERT_METASTORE_ORC.key -> s"$convertMetastore",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
         withTempDir { dir =>
           withTable("orc_tbl1", "orc_tbl2", "orc_tbl3") {
             val orcTblStatement1 =

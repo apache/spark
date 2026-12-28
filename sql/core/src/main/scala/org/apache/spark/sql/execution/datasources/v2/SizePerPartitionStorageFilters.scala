@@ -75,7 +75,7 @@ case class SizePerPartitionStorageFilters(
       plan
     } else {
       readOnce(plan.transformUp {
-        case scan @ BatchScanExec(_, _, _, _, _, _, _, _, Some(filter), Some(aggregate)) =>
+        case scan @ BatchScanExec(_, _, _, _, _, _, _, _, Some(filter), Some(aggregate), _) =>
           sizeOf(aggregate, filter.sizing) match {
             case Some(sized) => scan.withNewChildren(Seq(withSize(aggregate, sized)))
             case None => scan.withoutPerPartitionBloomFilter

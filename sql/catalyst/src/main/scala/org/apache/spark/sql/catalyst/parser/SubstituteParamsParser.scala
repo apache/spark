@@ -51,7 +51,9 @@ case class ParameterSubstitution(
  * This parser finds parameter markers and substitutes them with provided values to produce
  * a modified SQL string ready for execution.
  */
-class SubstituteParamsParser extends Logging {
+class SubstituteParamsParser private[parser](deferredPositions: Set[Int]) extends Logging {
+
+  def this() = this(Set.empty[Int])
 
   /**
    * Substitute parameter markers in SQL text with provided values.
@@ -82,6 +84,22 @@ class SubstituteParamsParser extends Logging {
       return ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText))
     }
 
+    // The parse errors of `sqlText` must not be mapped through the position mapper of another
+    // statement, whose origin this call may run under.
+    AbstractParser.withOriginOfText(sqlText) {
+      substituteMarkers(sqlText, namedParams, positionalParams, expectationType,
+        allParametersAreNamed, originalArgs, originalParamNames)
+    }
+  }
+
+  private def substituteMarkers(
+      sqlText: String,
+      namedParams: Map[String, String],
+      positionalParams: List[String],
+      expectationType: ParameterExpectation.Value,
+      allParametersAreNamed: Boolean,
+      originalArgs: Seq[Any],
+      originalParamNames: Seq[String]): ParameterSubstitution = {
     val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(sqlText)))
     lexer.removeErrorListeners()
     lexer.addErrorListener(ParseErrorListener)
@@ -139,9 +157,22 @@ class SubstituteParamsParser extends Logging {
       }
     }
 
-    // Substitute parameters in the original text.
+    // An analysis-only argument has no SQL value to substitute. Keep its original markers for
+    // the analyzer, including their spelling for aliases derived from the query's tokens.
+    val deferred = if (deferredPositions.isEmpty) {
+      Set.empty[ParameterLocation]
+    } else if (hasNamed) {
+      originalParamNames.iterator.zipWithIndex.collect {
+        case (name, i) if deferredPositions(i) =>
+          parameterLocations.namedParameterLocations.getOrElse(name, Nil)
+      }.flatten.toSet
+    } else {
+      parameterLocations.positionalParameterLocations.iterator.zipWithIndex.collect {
+        case (location, i) if deferredPositions(i) => location
+      }.toSet
+    }
     val (substitutedSql, appliedSubstitutions) = substituteAtLocations(sqlText, parameterLocations,
-      namedParams, positionalParams)
+      namedParams, positionalParams, deferred)
     val consumedPositionalParams = parameterLocations.positionalParameterLocations.length
 
     // Create position mapper for error context translation.
@@ -201,7 +232,8 @@ class SubstituteParamsParser extends Logging {
       sqlText: String,
       locations: ParameterLocationInfo,
       namedParams: Map[String, String],
-      positionalParams: List[String]): (String, List[Substitution]) = {
+      positionalParams: List[String],
+      deferred: Set[ParameterLocation]): (String, List[Substitution]) = {
 
     val substitutions = scala.collection.mutable.ListBuffer[Substitution]()
 
@@ -262,7 +294,9 @@ class SubstituteParamsParser extends Logging {
         substitutions += Substitution(location, value)
     }
 
-    applySubstitutions(sqlText, substitutions.toList)
+    val replacements = substitutions.toList
+    applySubstitutions(sqlText,
+      if (deferred.isEmpty) replacements else replacements.filterNot(s => deferred(s.location)))
   }
 
   /**
@@ -292,6 +326,9 @@ class SubstituteParamsParser extends Logging {
    * ANTLR's CodePointCharStream reports token positions in Unicode code points, but
    * Java/Scala String indices are in UTF-16 code units. Supplementary characters
    * (e.g. emojis) occupy 1 code point but 2 code units, so we must convert.
+   *
+   * When a separator space is inserted, the returned [[Substitution]] list records the emitted
+   * replacement (including that space) so [[PositionMapper]] offsets match the substituted text.
    */
   private def applySubstitutions(
       sqlText: String,

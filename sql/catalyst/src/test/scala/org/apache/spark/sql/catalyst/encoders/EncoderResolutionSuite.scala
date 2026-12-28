@@ -232,6 +232,18 @@ class EncoderResolutionSuite extends PlanTest {
         parameters = Map("schema" -> "\"STRUCT<x: BIGINT>\"",
           "ordinal" -> "2"))
     }
+
+    {
+      // SPARK-63310: the fields of an OBJECT are checked like those of a STRUCT.
+      val objectType = SqlObjectType(Array(
+        StructField("x", LongType), StructField("y", StringType), StructField("z", IntegerType)))
+      val attrs = Seq($"a".string, AttributeReference("b", objectType)())
+      checkError(
+        exception = intercept[AnalysisException](encoder.resolveAndBind(attrs)),
+        condition = "UNSUPPORTED_DESERIALIZER.FIELD_NUMBER_MISMATCH",
+        parameters = Map("schema" -> "\"OBJECT<x: BIGINT, y: STRING, z: INT>\"",
+          "ordinal" -> "2"))
+    }
   }
 
   test("nested case class can have different number of fields from the real schema") {

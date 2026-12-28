@@ -31,7 +31,7 @@ import org.apache.spark.sql.execution.streaming.state._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types._
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 
 object TTLInputProcessFunction {
   def processRow(
@@ -189,7 +189,7 @@ class TTLProcessorWithCompositeTypes(
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithValueStateTTLSuite extends TransformWithStateTTLTest {
 
   import testImplicits._

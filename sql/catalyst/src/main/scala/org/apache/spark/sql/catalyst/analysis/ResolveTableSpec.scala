@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.ComputeCurrentTime
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -96,6 +97,9 @@ object ResolveTableSpec extends Rule[LogicalPlan] {
                 if dt.isInstanceOf[ArrayType] ||
                   dt.isInstanceOf[StructType] ||
                   dt.isInstanceOf[MapType] =>
+                throw QueryCompilationErrors.optionMustBeConstant(key)
+              case _ if LoadFileContent.readsFile(value) =>
+                // The tasks read files, not the analyzer.
                 throw QueryCompilationErrors.optionMustBeConstant(key)
               case _ =>
                 val result = value.eval()

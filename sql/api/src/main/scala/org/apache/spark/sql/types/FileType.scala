@@ -68,14 +68,44 @@ import org.apache.spark.annotation.Unstable
  * partition, bucket, clustering or write-ordering column of a table.
  *
  * The fields other than `inline` can be accessed by name, as in `f.uri`, and an absent field is
- * NULL. A FILE casts only to a FILE of unknown mode: a cast to STRING or BINARY, which reads the
- * referenced bytes, is planned. A struct of the fields other than `inline`, in their order, or a
- * variant object casts to a FILE of unknown mode; the value must have a uri. The keys of a
- * variant object name the FILE fields case-insensitively, unlike a cast to a struct: the names of
- * the FILE fields are fixed, so a key such as `URI` can only mean `uri`, and the JSON of file
- * references that other systems write does not always use their case. A FILE of any mode can be
- * written to a FILE EXTERNAL column of a table, as the file is external to the table that stores
- * it.
+ * NULL. A FILE casts to a FILE of unknown mode, and to BINARY and STRING, which reads the
+ * referenced bytes when the user writes the cast, with `CAST`, `TRY_CAST`, `::`, `Column.cast`,
+ * `string(f)` or `binary(f)`. A cast the analyzer inserts, as for implicit coercion or the
+ * assignment to a column, never reads, so that `concat(f, 'x')` and `f = 'x'` still fail. The
+ * bytes are the `inline` bytes when the value has them, with no read. Otherwise they are the
+ * range `[offset, offset + size)` of the file that `uri` names, starting at 0 when only `size` is
+ * set, or the whole file when `offset` and `size` are absent, read through the Hadoop file system
+ * of the `uri` with the Hadoop configuration of the session. `size` is required whenever `offset`
+ * is set, 0 included, and neither is negative. A cast fails with `LOAD_FILE_ERROR` if the read
+ * fails or exceeds `spark.sql.fileType.maxBytesToRead`, whatever `spark.sql.ansi.enabled` is.
+ * That limit defaults to the largest byte array, 2147483632 bytes. A `TRY_CAST` gives NULL for an
+ * invalid value or range, a missing file, a short read, an oversized read, a read that the file
+ * system rejects with an access-denied error, or a directory. Other I/O failures fail the task so
+ * it can be retried, including an existing file that fails to open as not found, as the local
+ * file system reports a file that the process may not read. The cast to STRING does not check
+ * that the bytes are UTF-8, as the cast of a BINARY does not. A FILE inside an array, struct or
+ * map does not cast to BINARY or STRING yet. The files are read with the Hadoop configuration of
+ * the session at the time of the analysis, so a Dataset that was analyzed before a setting
+ * changed keeps the old one. Plans that differ only in that configuration count as the same plan
+ * for the reuse of exchanges and subqueries and for cached data, so a query that combines such
+ * Datasets, or one that matches a cached Dataset, can read them all with one of those
+ * configurations. A range that starts at the beginning of the file and is longer than the file
+ * fails with `SHORT_READ`, and a range that starts after the beginning and ends outside the file
+ * fails with `INVALID_BYTE_RANGE`. A value near the largest size can still fail when a row that
+ * holds it is written, which is not a `LOAD_FILE_ERROR`. The planner estimates the result of such
+ * a cast at the default size of a BINARY or STRING value, whatever the size of the file, so a
+ * join can broadcast a side that projects one, collecting the bytes of its files on the driver;
+ * reading the file after the join, or the SHUFFLE_MERGE join hint, avoids that. A struct of the
+ * fields other than `inline`, in their order, or a variant object casts to a FILE of unknown
+ * mode; the value must have a uri. The keys of a variant object name the FILE fields
+ * case-insensitively, unlike a cast to a struct: the names of the FILE fields are fixed, so a key
+ * such as `URI` can only mean `uri`, and the JSON of file references that other systems write
+ * does not always use their case. A FILE of any mode can be written to a FILE EXTERNAL column of
+ * a table, as the file is external to the table that stores it. A table that accepts any schema
+ * is an exception: Spark does not match an INSERT, a DataFrameWriter or DataFrameWriterV2 write,
+ * or a streaming write started with DataStreamWriter to such a table against the table's columns,
+ * so the write must carry FILE EXTERNAL, and one that carries a FILE of another mode fails with
+ * FILE_TYPE_UNKNOWN_WRITE.
  *
  * @param mode
  *   the mode for this FileType column

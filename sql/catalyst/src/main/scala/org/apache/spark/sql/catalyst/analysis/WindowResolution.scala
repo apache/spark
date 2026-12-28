@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   AggregateWindowFunction,
   CurrentRow,
   FrameLessOffsetWindowFunction,
+  GapFillNeighbors,
   InterpolateFunction,
   RangeFrame,
   RankLike,
@@ -35,7 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
-  ListAgg,
+  CollectWithOrdering,
   Median,
   PercentileCont,
   PercentileDisc
@@ -72,7 +73,7 @@ object WindowResolution {
 
     case WindowExpression(wf: WindowFunction, WindowSpecDefinition(_, _, f: SpecifiedWindowFrame))
         if wf.frame != UnspecifiedFrame && wf.frame != f =>
-      throw QueryCompilationErrors.windowFrameNotMatchRequiredFrameError(f, wf.frame)
+      throw QueryCompilationErrors.windowFrameNotMatchRequiredFrameError(wf, f)
 
     case WindowExpression(wf: WindowFunction, s @ WindowSpecDefinition(_, _, UnspecifiedFrame))
         if wf.frame != UnspecifiedFrame =>
@@ -122,12 +123,14 @@ object WindowResolution {
    *   one with a frame which is defined as something other than an offset frame (e.g.
    *   `ROWS BETWEEN` is logically incompatible with offset functions).
    * - Disallows distinct aggregate expressions in window functions.
-   * - Disallows use of certain aggregate functions - [[ListAgg]], [[PercentileCont]],
-   *   [[PercentileDisc]], [[Median]]
+   * - Disallows a window ORDER BY or frame for certain aggregate functions -
+   *   [[CollectWithOrdering]] functions with WITHIN GROUP (e.g. [[ListAgg]]),
+   *   [[PercentileCont]], [[PercentileDisc]], [[Median]]
    * - Allows only window functions of following types:
    *   - [[AggregateExpression]] (non-distinct)
    *   - [[FrameLessOffsetWindowFunction]]
    *   - [[AggregateWindowFunction]]
+   *   - [[GapFillNeighbors]], which only GAP FILL makes
    *   - [[InterpolateFunction]]
    */
   def validateResolvedWindowExpression(windowExpression: WindowExpression): Unit = {
@@ -159,7 +162,8 @@ object WindowResolution {
           errorClass = "DISTINCT_WINDOW_FUNCTION_UNSUPPORTED",
           messageParameters = Map("windowExpr" -> toSQLExpr(windowExpression))
         )
-      case agg @ AggregateExpression(fun: ListAgg, _, _, _, _)
+      case agg @ AggregateExpression(fun: CollectWithOrdering, _, _, _, _)
+        // An ordered listagg or collect_list cannot have a window ORDER BY or frame, e.g.
         // listagg(...) WITHIN GROUP (ORDER BY ...) OVER (ORDER BY ...) is unsupported
         if fun.orderingFilled && (windowExpression.windowSpec.orderSpec.nonEmpty ||
           windowExpression.windowSpec.frameSpecification !=
@@ -177,7 +181,7 @@ object WindowResolution {
           messageParameters = Map("aggFunc" -> toSQLExpr(agg.aggregateFunction))
         )
       case _: AggregateExpression | _: FrameLessOffsetWindowFunction | _: AggregateWindowFunction |
-           _: InterpolateFunction =>
+           _: GapFillNeighbors | _: InterpolateFunction =>
       case other =>
         other.failAnalysis(
           errorClass = "UNSUPPORTED_EXPR_FOR_WINDOW",

@@ -231,6 +231,18 @@ REFRESH TABLE my_table;
 
 </div>
 
+### UUID columns
+
+With `spark.sql.uuidType.enabled=true`, Spark reads and writes UUID data columns using
+Parquet's `FIXED_LEN_BYTE_ARRAY(16)` with the `UUID` logical annotation. The 16 bytes are
+stored most significant byte first. The same mapping applies to nested UUID values.
+
+With the preview off (the default), schema inference for raw Parquet files returns `BINARY`
+for these columns, even for files written by Spark. A catalog column declared as `UUID`
+still requires the preview. To read the raw bytes in either mode, request `BINARY` explicitly.
+Spark does not treat unannotated 16-byte values as UUIDs. UUID partition columns are not
+supported.
+
 ### Nanosecond Timestamps
 
 The nanosecond-precision timestamp types `TIMESTAMP_LTZ(p)` and `TIMESTAMP_NTZ(p)`, with `p` in

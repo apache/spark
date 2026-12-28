@@ -16,8 +16,10 @@
  */
 package org.apache.spark.sql.connect.service
 
+import org.apache.spark.{SparkEnv, SparkIllegalArgumentException}
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.connect.SparkConnectTestUtils
+import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.test.SharedSparkSession
 
 /**
@@ -114,5 +116,26 @@ class SparkConnectExecutionManagerSuite extends SharedSparkSession {
     assert(
       info.status == ExecuteStatus.Closed,
       s"Expected Closed status in inactive cache, got ${info.status}")
+  }
+
+  test("SPARK-62721: Reject a negative abandoned tombstones size") {
+    val key = Connect.CONNECT_EXECUTE_MANAGER_ABANDONED_TOMBSTONES_SIZE.key
+    try {
+      SparkEnv.get.conf.set(key, "-1")
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          new SparkConnectExecutionManager()
+        },
+        condition = "INVALID_CONF_VALUE.REQUIREMENT",
+        parameters = Map(
+          "confName" -> key,
+          "confValue" -> "-1",
+          "confRequirement" -> "The abandoned tombstones size must be non-negative."))
+      // Zero, which keeps no tombstones, is still allowed.
+      SparkEnv.get.conf.set(key, "0")
+      assert(new SparkConnectExecutionManager().listAbandonedExecutions.isEmpty)
+    } finally {
+      SparkEnv.get.conf.remove(key)
+    }
   }
 }

@@ -376,6 +376,27 @@ class ExecutorSuite extends SparkFunSuite
     }
   }
 
+  test("executor source accumulates disk spill write time across tasks in nanoseconds") {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("executor disk spill write time test")
+    sc = new SparkContext(conf)
+
+    val sources = sc.env.metricsSystem.getSourcesByName("executor")
+    assert(sources.size === 1)
+    val counter = sources.head.metricRegistry.getCounters.get("diskSpillWriteTime")
+    assert(counter != null, "diskSpillWriteTime counter was not registered")
+    assert(counter.getCount === 0L)
+
+    sc.parallelize(Seq(123L, 456L), 2).foreach { nanos =>
+      TaskContext.get().taskMetrics().incDiskSpillWriteTime(nanos)
+    }
+    assert(counter.getCount === 579L)
+
+    sc.parallelize(Seq(1), 1).count()
+    assert(counter.getCount === 579L)
+  }
+
   test("Send task executor metrics in DirectTaskResult") {
     // Run a successful, trivial result task
     // We need to ensure, however, that executor metrics are polled after the task is started
@@ -613,6 +634,23 @@ class ExecutorSuite extends SparkFunSuite
       eventually(timeout(10.seconds), interval(100.millis)) {
         assert(slowLibraryDownloadThread.getState == Thread.State.TERMINATED)
       }
+    }
+  }
+
+  test("SPARK-62823: updateDependencies keeps the session class loader for the REPL class URI") {
+    val replClassUri = "spark://localhost:1234/classes"
+    val conf = new SparkConf().set("spark.repl.class.uri", replClassUri)
+    val serializer = new JavaSerializer(conf)
+    val env = createMockEnv(conf, serializer)
+    withExecutor("id", "localhost", env) { executor =>
+      val newSessionState = PrivateMethod[IsolatedSessionState](Symbol("newSessionState"))
+      val sessionClassUri = Some("spark://localhost:1234/artifacts/SPARK-62823/classes/")
+      val state = executor.invokePrivate(
+        newSessionState(JobArtifactState("SPARK-62823", sessionClassUri)))
+      val replClassLoader = state.replClassLoader
+      executor.updateDependencies(immutable.Map.empty, immutable.Map.empty, immutable.Map.empty,
+        state, replClassDirUri = Some(replClassUri))
+      assert(state.replClassLoader eq replClassLoader)
     }
   }
 

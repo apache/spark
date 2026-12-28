@@ -17,6 +17,7 @@
 
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -51,6 +52,8 @@ from pyspark.sql.types import (
     ArrayType,
     DecimalType,
     DoubleType,
+    FileRef,
+    FileType,
     IntegerType,
     MapType,
     Row,
@@ -1656,6 +1659,92 @@ class TransformWithStateInPandasTestsMixin(TransformWithStateTestsMixin):
         # TODO SPARK-49046 this config is to stop query from FEB sink gracefully
         cfg.set("spark.sql.streaming.noDataMicroBatches.enabled", "false")
         return cfg
+
+    def _run_file_query(self, processor, output_schema, input_has_file):
+        """Runs `processor` over two keys and returns the rows of the memory sink, sorted by k."""
+        input_path = tempfile.mkdtemp()
+        with open(os.path.join(input_path, "text-test.txt"), "w") as fw:
+            fw.write("a\nb\n")
+        df = self.spark.readStream.format("text").load(input_path)
+        if input_has_file:
+            df = df.selectExpr(
+                "value AS k",
+                "CAST(named_struct('uri', concat('s3://b/', value), 'offset', CAST(1 AS BIGINT), "
+                "'size', CAST(10 AS BIGINT), 'content_type', 'text/plain', "
+                "'checksum', 'MD5:abc') AS FILE) AS f",
+            )
+        else:
+            df = df.selectExpr("value AS k")
+        name = "file_out_" + str(abs(hash(input_path)))
+        q = (
+            df.groupBy("k")
+            .transformWithStateInPandas(
+                statefulProcessor=processor,
+                outputStructType=output_schema,
+                outputMode="Update",
+                timeMode="None",
+            )
+            .writeStream.queryName(name)
+            .format("memory")
+            .outputMode("update")
+            .start()
+        )
+        try:
+            q.processAllAvailable()
+            self.assertIsNone(q.exception())
+            return self.spark.table(name).sort("k").collect()
+        finally:
+            q.stop()
+            shutil.rmtree(input_path, ignore_errors=True)
+
+    def test_transform_with_state_in_pandas_file_in_input(self):
+        class FileInputProcessor(StatefulProcessor):
+            def init(self, handle):
+                pass
+
+            def handleInputRows(self, key, rows, timerValues):
+                import pandas as pd
+
+                for pdf in rows:
+                    v = pdf["f"].iloc[0]
+                    yield pd.DataFrame({"k": [key[0]], "t": [type(v).__name__], "r": [repr(v)]})
+
+            def close(self):
+                pass
+
+        with self.sql_conf({"spark.sql.fileType.enabled": True}):
+            rows = self._run_file_query(FileInputProcessor(), "k string, t string, r string", True)
+        expected = [
+            (k, "FileRef", repr(FileRef("s3://b/" + k, 1, 10, "text/plain", "MD5:abc")))
+            for k in ["a", "b"]
+        ]
+        self.assertEqual([tuple(r) for r in rows], expected)
+
+    def test_transform_with_state_in_pandas_file_in_output(self):
+        ref = FileRef("s3://x/y", 0, 5, "t", "MD5:z")
+
+        class FileOutputProcessor(StatefulProcessor):
+            def init(self, handle):
+                pass
+
+            def handleInputRows(self, key, rows, timerValues):
+                import pandas as pd
+
+                from pyspark.sql.types import FileRef
+
+                for _ in rows:
+                    pass
+                yield pd.DataFrame({"k": [key[0]], "f": [FileRef("s3://x/y", 0, 5, "t", "MD5:z")]})
+
+            def close(self):
+                pass
+
+        for file_type in [FileType(), FileType.external()]:
+            schema = StructType([StructField("k", StringType()), StructField("f", file_type)])
+            with self.subTest(file_type=file_type):
+                with self.sql_conf({"spark.sql.fileType.enabled": True}):
+                    rows = self._run_file_query(FileOutputProcessor(), schema, False)
+                self.assertEqual([tuple(r) for r in rows], [("a", ref), ("b", ref)])
 
 
 class TransformWithStateInPandasTests(TransformWithStateInPandasTestsMixin, ReusedSQLTestCase):

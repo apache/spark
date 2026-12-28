@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.nio.charset.StandardCharsets
+
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, TypeCheckResult}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
@@ -26,6 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, InputPara
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.internal.types.StringTypeWithCollation
 import org.apache.spark.sql.types.{AbstractDataType, DataType, StringType}
+import org.apache.spark.unsafe.{Platform, UTF8StringBuilder}
 import org.apache.spark.unsafe.types.UTF8String
 
 // scalastyle:off line.size.limit
@@ -329,24 +332,72 @@ object Mask {
       maskDigit: Any,
       maskOther: Any): UTF8String = {
 
-    val transformedString = if (input == null) {
+    if (input == null) {
       null
     } else {
       val upper = replacementCodePoint(maskUpper)
       val lower = replacementCodePoint(maskLower)
       val digit = replacementCodePoint(maskDigit)
       val other = replacementCodePoint(maskOther)
-      val str = input.toString
-      val sb = new java.lang.StringBuilder(str.length)
-      var i = 0
-      while (i < str.length) {
-        val codePoint = str.codePointAt(i)
-        sb.appendCodePoint(transformCodePoint(codePoint, upper, lower, digit, other))
-        i += Character.charCount(codePoint)
+      val source = input.asInstanceOf[UTF8String]
+      val bytes = source.getBytes
+      val str = new String(bytes, StandardCharsets.UTF_8)
+      // The UTF-8 decoder writes U+FFFD for each ill-formed subsequence, so a decoded string
+      // without it comes from valid UTF-8; isValid is only needed to tell an encoded U+FFFD from
+      // ill-formed input.
+      if (str.indexOf(0xFFFD) < 0 || source.isValid) {
+        val sb = new java.lang.StringBuilder(str.length)
+        var i = 0
+        while (i < str.length) {
+          val codePoint = str.codePointAt(i)
+          sb.appendCodePoint(transformCodePoint(codePoint, upper, lower, digit, other))
+          i += Character.charCount(codePoint)
+        }
+        UTF8String.fromString(sb.toString)
+      } else {
+        maskKeepingBytes(bytes, str, upper, lower, digit, other)
       }
-      sb.toString
     }
-    org.apache.spark.unsafe.types.UTF8String.fromString(transformedString)
+  }
+
+  /**
+   * Masks `str`, which is `new String(bytes, UTF_8)` of a string that is not valid UTF-8, as
+   * `transformInput` does, but copies each code point that is not masked from `bytes`, so that
+   * the ill-formed subsequences keep their original bytes instead of becoming EF BF BD. A masked
+   * code point is written as its replacement.
+   */
+  private def maskKeepingBytes(
+      bytes: Array[Byte],
+      str: String,
+      maskUpper: Int,
+      maskLower: Int,
+      maskDigit: Int,
+      maskOther: Int): UTF8String = {
+    val byteOffsets = UTF8String.decodedCharByteOffsets(str, bytes)
+    val result = new UTF8StringBuilder(bytes.length)
+    // The first char not yet written. The chars from it to the current code point are copied
+    // from `bytes` when a masked code point or the end of the input is reached.
+    var copyStart = 0
+    def copySource(end: Int): Unit = {
+      result.appendBytes(
+        bytes,
+        Platform.BYTE_ARRAY_OFFSET + byteOffsets(copyStart),
+        byteOffsets(end) - byteOffsets(copyStart))
+    }
+    var i = 0
+    while (i < str.length) {
+      val codePoint = str.codePointAt(i)
+      val charCount = Character.charCount(codePoint)
+      val replacement = maskCodePoint(codePoint, maskUpper, maskLower, maskDigit, maskOther)
+      if (replacement != IGNORE_CODE_POINT) {
+        copySource(i)
+        result.appendCodePoint(replacement)
+        copyStart = i + charCount
+      }
+      i += charCount
+    }
+    copySource(str.length)
+    result.build()
   }
 
   private def replacementCodePoint(option: Any): Int = {
@@ -363,16 +414,22 @@ object Mask {
       maskLower: Int,
       maskDigit: Int,
       maskOther: Int): Int = {
+    val replacement = maskCodePoint(codePoint, maskUpper, maskLower, maskDigit, maskOther)
+    if (replacement != IGNORE_CODE_POINT) replacement else codePoint
+  }
 
-    def maskedCodePoint(replacement: Int): Int = {
-      if (replacement != IGNORE_CODE_POINT) replacement else codePoint
-    }
-
+  // The replacement of `codePoint`, or IGNORE_CODE_POINT when its kind of character is not masked.
+  private def maskCodePoint(
+      codePoint: Int,
+      maskUpper: Int,
+      maskLower: Int,
+      maskDigit: Int,
+      maskOther: Int): Int = {
     Character.getType(codePoint) match {
-      case Character.UPPERCASE_LETTER => maskedCodePoint(maskUpper)
-      case Character.LOWERCASE_LETTER => maskedCodePoint(maskLower)
-      case Character.DECIMAL_DIGIT_NUMBER => maskedCodePoint(maskDigit)
-      case _ => maskedCodePoint(maskOther)
+      case Character.UPPERCASE_LETTER => maskUpper
+      case Character.LOWERCASE_LETTER => maskLower
+      case Character.DECIMAL_DIGIT_NUMBER => maskDigit
+      case _ => maskOther
     }
   }
 }

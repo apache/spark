@@ -20,6 +20,8 @@ package org.apache.spark.sql.execution.columnar
 import java.sql.{Date, Timestamp}
 import java.time.{Duration, Instant, LocalDateTime, LocalTime, Period}
 
+import scala.jdk.CollectionConverters._
+
 import org.apache.arrow.vector.{
   BigIntVector, BitVector, DateDayVector, DecimalVector,
   Float4Vector, Float8Vector, IntVector, LargeVarCharVector, SmallIntVector,
@@ -32,11 +34,13 @@ import org.apache.spark.{SparkConf, SparkException, SparkUnsupportedOperationExc
 import org.apache.spark.sql.{FileRecord, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.columnar.CachedBatch
-import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, InputAdapter, RowToColumnarExec}
+import org.apache.spark.sql.execution.{ColumnarToRowExec, FileSourceScanExec, InputAdapter, RowToColumnarExec, RowToColumnConverter}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AdaptiveSparkPlanHelper}
 import org.apache.spark.sql.execution.arrow.ArrowWriter
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec}
+import org.apache.spark.sql.execution.vectorized.{OnHeapColumnVector, WritableColumnVector}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.{ExamplePoint, ExamplePointUDT, SharedSparkSession}
 import org.apache.spark.sql.types._
@@ -44,7 +48,8 @@ import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.types.variant.VariantBuilder
-import org.apache.spark.unsafe.types.{BinaryView, CalendarInterval, TimestampNanosVal, VariantVal}
+import org.apache.spark.unsafe.types.{
+  BinaryView, CalendarInterval, TimestampNanosVal, UTF8String, VariantVal}
 
 /** UDT whose sqlType is Arrow-supported (ArrayType(DoubleType)). */
 private class SupportedUDT extends UserDefinedType[Array[Double]] {
@@ -62,8 +67,170 @@ private class UnsupportedUDT extends UserDefinedType[AnyRef] {
   override def userClass: Class[AnyRef] = classOf[AnyRef]
 }
 
+object ArrowCachedBatchSerializerSuite {
+  private type ObjectCacheValues =
+    (Option[Option[Int]], Option[Seq[Option[Option[Int]]]],
+      Option[Map[String, Option[Option[Int]]]])
+
+  private def objectFieldValue(row: InternalRow): Option[Int] =
+    if (row.isNullAt(0)) None else Some(row.getInt(0))
+
+  private def objectValue(row: InternalRow, ordinal: Int): Option[Option[Int]] = {
+    if (row.isNullAt(ordinal)) None
+    else Some(objectFieldValue(row.getStruct(ordinal, 1)))
+  }
+
+  private def arrayObjectValue(row: InternalRow, ordinal: Int): Option[Seq[Option[Option[Int]]]] = {
+    if (row.isNullAt(ordinal)) None
+    else {
+      val array = row.getArray(ordinal)
+      Some((0 until array.numElements()).map { i =>
+        if (array.isNullAt(i)) None else Some(objectFieldValue(array.getStruct(i, 1)))
+      })
+    }
+  }
+
+  private def mapObjectValue(
+      row: InternalRow,
+      ordinal: Int): Option[Map[String, Option[Option[Int]]]] = {
+    if (row.isNullAt(ordinal)) None
+    else {
+      val map = row.getMap(ordinal)
+      val keys = map.keyArray()
+      val values = map.valueArray()
+      Some((0 until map.numElements()).map { i =>
+        val value = if (values.isNullAt(i)) None else Some(objectFieldValue(values.getStruct(i, 1)))
+        keys.getUTF8String(i).toString -> value
+      }.toMap)
+    }
+  }
+
+  private def objectCacheValues(row: InternalRow): ObjectCacheValues =
+    (objectValue(row, 0), arrayObjectValue(row, 1), mapObjectValue(row, 2))
+}
+
 class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession {
   import testImplicits._
+  import ArrowCachedBatchSerializerSuite._
+
+  private val objectFields = Array(StructField("value", IntegerType))
+  private val objectType = SqlObjectType(objectFields)
+  private val objectAttributes = Seq(
+    AttributeReference("direct", objectType)(),
+    AttributeReference("array", ArrayType(objectType))(),
+    AttributeReference("map", MapType(StringType, objectType))())
+
+  private def objectCacheRows(): Seq[InternalRow] = Seq(
+    InternalRow(
+      InternalRow(42),
+      new GenericArrayData(Array[Any](InternalRow(43), null)),
+      new ArrayBasedMapData(
+        new GenericArrayData(Array[Any](UTF8String.fromString("a"), UTF8String.fromString("b"))),
+        new GenericArrayData(Array[Any](InternalRow(44), null)))),
+    InternalRow(null, null, null),
+    InternalRow(
+      InternalRow(null),
+      new GenericArrayData(Array[Any](null, InternalRow(45))),
+      new ArrayBasedMapData(
+        new GenericArrayData(Array[Any](UTF8String.fromString("c"))),
+        new GenericArrayData(Array[Any](InternalRow(null))))))
+
+  private val expectedObjectCacheValues: Seq[ObjectCacheValues] = Seq(
+    (Some(Some(42)), Some(Seq(Some(Some(43)), None)),
+      Some(Map("a" -> Some(Some(44)), "b" -> None))),
+    (None, None, None),
+    (Some(None), Some(Seq(None, Some(Some(45)))), Some(Map("c" -> Some(None)))))
+
+  private def assertObjectCacheValues(values: Seq[ObjectCacheValues]): Unit = {
+    assert(values === expectedObjectCacheValues)
+  }
+
+  private def materializedObjectCacheValues(
+      serializer: ArrowCachedBatchSerializer,
+      cached: org.apache.spark.rdd.RDD[CachedBatch],
+      conf: SQLConf): Seq[ObjectCacheValues] = {
+    serializer.convertCachedBatchToColumnarBatch(
+      cached, objectAttributes, objectAttributes, conf).mapPartitions { batches =>
+      batches.flatMap { batch =>
+        (0 until batch.numRows()).iterator.map(i => objectCacheValues(batch.getRow(i)))
+      }
+    }.collect().toSeq
+  }
+
+  private def assertObjectArrowLayout(): Unit = {
+    val schema = StructType(objectAttributes.map(a => StructField(a.name, a.dataType)))
+    val fields = ArrowUtils.toArrowSchema(
+      schema, "UTC", false, false, losslessInternalTypes = true).getFields
+    assert(fields.get(0).getType === ArrowType.Struct.INSTANCE)
+    assert(fields.get(1).getChildren.get(0).getType === ArrowType.Struct.INSTANCE)
+    assert(fields.get(2).getChildren.get(0).getChildren.get(1).getType ===
+      ArrowType.Struct.INSTANCE)
+  }
+
+  test("row input caches direct and nested OBJECT values") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      assertObjectArrowLayout()
+      val serializer = new ArrowCachedBatchSerializer
+      val conf = spark.sessionState.conf
+      val input = spark.sparkContext.parallelize(objectCacheRows(), 1)
+      val cached = serializer.convertInternalRowToCachedBatch(
+        input, objectAttributes, StorageLevel.MEMORY_ONLY, conf)
+      assertObjectCacheValues(materializedObjectCacheValues(serializer, cached, conf))
+      val values = serializer.convertCachedBatchToInternalRow(
+        cached, objectAttributes, objectAttributes, conf).map(objectCacheValues).collect().toSeq
+      assertObjectCacheValues(values)
+    }
+  }
+
+  test("columnar input caches direct and nested OBJECT values") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      assertObjectArrowLayout()
+      val rows = objectCacheRows()
+      val attributes = objectAttributes
+      val input = spark.sparkContext.parallelize(Seq(0), 1).mapPartitions { _ =>
+        val allocator = ArrowUtils.rootAllocator.newChildAllocator(
+          "object-cache-input", 0, Long.MaxValue)
+        Option(TaskContext.get()).foreach(
+          _.addTaskCompletionListener[Unit](_ => allocator.close()))
+        val schema = StructType(attributes.map(a => StructField(a.name, a.dataType)))
+        val arrowSchema = ArrowUtils.toArrowSchema(
+          schema, "UTC", false, false, losslessInternalTypes = true)
+        val root = VectorSchemaRoot.create(arrowSchema, allocator)
+        val writer = ArrowWriter.create(root)
+        rows.foreach(writer.write)
+        writer.finish()
+        val columns = root.getFieldVectors.asScala
+          .map(vector => new ArrowColumnVector(vector): ColumnVector).toArray
+        Iterator(new ColumnarBatch(columns, rows.length))
+      }
+      val serializer = new ArrowCachedBatchSerializer
+      val conf = spark.sessionState.conf
+      val cached = serializer.convertColumnarBatchToCachedBatch(
+        input, attributes, StorageLevel.MEMORY_ONLY, conf)
+      assertObjectCacheValues(materializedObjectCacheValues(serializer, cached, conf))
+      val result = serializer.convertCachedBatchToInternalRow(
+        cached, attributes, attributes, conf).map(objectCacheValues).collect().toSeq
+      assertObjectCacheValues(result)
+    }
+  }
+
+  test("non-Arrow columnar input caches direct and nested OBJECT values") {
+    val rows = objectCacheRows()
+    val attributes = objectAttributes
+    val input = spark.sparkContext.parallelize(Seq(0), 1).mapPartitions { _ =>
+      val schema = StructType(attributes.map(a => StructField(a.name, a.dataType)))
+      val columns = attributes
+        .map(a => new OnHeapColumnVector(rows.length, a.dataType)).toArray[WritableColumnVector]
+      val converter = new RowToColumnConverter(schema)
+      rows.foreach(converter.convert(_, columns))
+      Iterator(new ColumnarBatch(columns.toArray[ColumnVector], rows.length))
+    }
+    val serializer = new ArrowCachedBatchSerializer
+    val conf = spark.sessionState.conf
+    val cached = serializer.convertColumnarBatchToCachedBatch(
+      input, attributes, StorageLevel.MEMORY_ONLY, conf)
+    assertObjectCacheValues(materializedObjectCacheValues(serializer, cached, conf))
+  }
 
   override protected def sparkConf = {
     super.sparkConf
@@ -220,6 +387,27 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
       Row(BigDecimal("678.90")),
       Row(BigDecimal("999.99"))
     ))
+  }
+
+  for (vectorized <- Seq(false, true)) {
+    test(s"SPARK-62609: read UUID projections from an Arrow cache, vectorized=$vectorized") {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "true",
+          SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> vectorized.toString) {
+        val id = "00112233-4455-6677-8899-aabbccddeeff"
+        val df = spark.sql(
+          s"SELECT CAST(s AS UUID) AS id, n FROM VALUES ('$id', 1), (NULL, 2) AS t(s, n)").cache()
+        try {
+          assert(df.count() == 2)
+          checkAnswer(df.selectExpr("CAST(id AS STRING)"), Seq(Row(id), Row(null)))
+          checkAnswer(df.selectExpr("CAST(id AS STRING)", "n"), Seq(Row(id, 1), Row(null, 2)))
+          checkAnswer(df.filter("id IS NULL").select("n"), Row(2))
+          assert(df.filter("id IS NULL").count() == 1)
+        } finally {
+          df.unpersist()
+        }
+      }
+    }
   }
 
   test("caching with binary type") {
@@ -2236,6 +2424,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     (DoubleType, 1.0),
     (StringType, "x"),
     (BinaryType, Array[Byte](1, 2, 3)),
+    (UuidType, java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")),
     (NullType, null),
     (DateType, Date.valueOf("2020-01-01")),
     (TimestampType, Timestamp.valueOf("2020-01-01 00:00:00")),
@@ -2271,6 +2460,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     case DoubleType => "double"
     case _: StringType => "string"
     case BinaryType => "binary"
+    case UuidType => "uuid"
     case NullType => "null"
     case _: DecimalType => "decimal"
     case DateType => "date"
@@ -2283,7 +2473,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     case _: DayTimeIntervalType => "dayTimeInterval"
     case CalendarIntervalType => "calendarInterval"
     case _: ArrayType => "array"
-    case _: StructType => "struct"
+    case StructLike(_) => "struct"
     case _: MapType => "map"
     case _: UserDefinedType[_] => "udt"
     case _: GeometryType => "geometry"
@@ -2299,7 +2489,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
   // force a matching entry in topLevelTypeSamples.
   private val supportedBranchRepresentatives: Seq[DataType] = Seq(
     BooleanType, ByteType, ShortType, IntegerType, LongType, FloatType, DoubleType,
-    StringType, BinaryType, NullType, DecimalType(10, 2), DateType, TimestampType,
+    StringType, BinaryType, UuidType, NullType, DecimalType(10, 2), DateType, TimestampType,
     TimestampNTZType, TimestampNTZNanosType(9), TimestampLTZNanosType(9), TimeType(6),
     YearMonthIntervalType(), DayTimeIntervalType(),
     CalendarIntervalType, ArrayType(IntegerType), StructType(Seq(StructField("a", IntegerType))),
@@ -2339,7 +2529,9 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     // coverage test above enforces that every isSupportedByArrow branch appears here), so the
     // claim and the implementation are cross-checked on the same set of types.
     Seq(false, true).foreach { vectorized =>
-      withSQLConf(SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> vectorized.toString) {
+      withSQLConf(
+          SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> vectorized.toString,
+          SQLConf.UUID_TYPE_ENABLED.key -> "true") {
         topLevelTypeSamples.foreach { case (dt, value) =>
           assert(ArrowUtils.isSupportedByArrow(dt),
             s"test sample type $dt is expected to be claimed supported by isSupportedByArrow")
