@@ -42,6 +42,8 @@ SET { VAR | VARIABLE }
 * **expression** 
 
   Any expression, including scalar subqueries.
+  If the type of the variable has nested fields that are declared as `NOT NULL`, the type of the
+  expression must not allow `NULL` in them.
 
 * **DEFAULT**
 

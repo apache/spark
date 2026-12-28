@@ -5224,6 +5224,33 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
       Seq(Row(Seq(1)))))
   }
 
+  test("SPARK-63364: a declared type is used as written, whatever the default is") {
+    // The optimizer removes the cast of such a default to the declared type.
+    Seq(
+      ("ARRAY<DOUBLE>", "array(rand())", "array(c)", Seq(1.5D)),
+      ("MAP<STRING, DOUBLE>", "map('k', rand())", "map('k', c)", Map("k" -> 1.5D)),
+      ("STRUCT<a: DOUBLE>", "named_struct('a', rand())", "named_struct('a', c)", Row(1.5D))
+    ).foreach { case (dataType, default, value, expected) =>
+      def script(filter: String): String =
+        s"""
+           |BEGIN
+           |  DECLARE v $dataType = $default;
+           |  SET v = (SELECT $value FROM VALUES (1.5D), (NULL) AS t(c) WHERE $filter);
+           |  SELECT v;
+           |END
+           |""".stripMargin
+      withClue(s"$dataType: ") {
+        verifySqlScriptResult(script("c IS NOT NULL"), Seq(Seq(Row(expected))))
+        val withNull = expected match {
+          case _: Seq[_] => Seq(null)
+          case _: Map[_, _] => Map("k" -> null)
+          case _ => Row(null)
+        }
+        verifySqlScriptResult(script("c IS NULL"), Seq(Seq(Row(withNull))))
+      }
+    }
+  }
+
   test("SPARK-63364: SET of a FOR variable keeps a NULL in a nested value") {
     val script =
       """

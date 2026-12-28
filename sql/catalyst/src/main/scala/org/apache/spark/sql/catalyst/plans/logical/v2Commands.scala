@@ -2476,7 +2476,7 @@ case class CreateVariable(
     names: Seq[LogicalPlan],
     defaultExpr: DefaultValueExpression,
     replace: Boolean,
-    isTypeInferred: Boolean = false) extends Command with SupportsSubquery {
+    isTypeInferred: Boolean) extends Command with SupportsSubquery {
   override def children: Seq[LogicalPlan] = names
   override protected def stringArgs: Iterator[Any] = Iterator(names, defaultExpr, replace)
 
@@ -2484,9 +2484,14 @@ case class CreateVariable(
    * The type of the variables. A declared type is used as it is. In an inferred type, all fields,
    * array elements and map values are nullable: that the default has no NULL there does not mean
    * that a value assigned later has none.
+   *
+   * The type comes from the analyzed default. The optimizer can remove its cast to the declared
+   * type if that only changes nullability, for example `CAST(array(rand()) AS ARRAY<DOUBLE>)`.
    */
-  def variableType: DataType =
-    if (isTypeInferred) defaultExpr.dataType.asNullable else defaultExpr.dataType
+  def variableType: DataType = {
+    val dataType = defaultExpr.analyzedChild.getOrElse(defaultExpr.child).dataType
+    if (isTypeInferred) dataType.asNullable else dataType
+  }
 
   override def withNewChildrenInternal(newChildren: IndexedSeq[LogicalPlan]): LogicalPlan = {
     assert(newChildren.size == names.size, "Incorrect number of children")

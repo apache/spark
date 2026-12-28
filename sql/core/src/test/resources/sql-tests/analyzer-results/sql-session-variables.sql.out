@@ -2539,10 +2539,104 @@ SetVariable [variablereference(system.session.var1=NULL)]
 
 
 -- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1)
+-- !query analysis
+CreateVariable default(cast(named_struct(a, 1) as struct<a:int>), sql='named_struct('a', 1)'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var1
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var2 = 1
+-- !query analysis
+CreateVariable default(1, sql='1'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var2
+
+
+-- !query
+SET VARIABLE (var2, var1) = (SELECT 2, named_struct('a', CAST(NULL AS INT)))
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"named_struct(a, CAST(NULL AS INT))\"",
+    "srcType" : "\"STRUCT<a: INT>\"",
+    "targetType" : "\"STRUCT<a: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 76,
+    "fragment" : "SET VARIABLE (var2, var1) = (SELECT 2, named_struct('a', CAST(NULL AS INT)))"
+  } ]
+}
+
+
+-- !query
+SELECT var1, var2
+-- !query analysis
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', 1)) AS var1#x, variablereference(system.session.var2=1) AS var2#x]
++- OneRowRelation
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var2 = named_struct('a', 2)
+-- !query analysis
+CreateVariable default(named_struct(a, 2), sql='named_struct('a', 2)'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var2
+
+
+-- !query
+SET VARIABLE var1 = var2
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"var2\"",
+    "srcType" : "\"STRUCT<a: INT>\"",
+    "targetType" : "\"STRUCT<a: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 24,
+    "fragment" : "SET VARIABLE var1 = var2"
+  } ]
+}
+
+
+-- !query
+SET VARIABLE var1 = named_struct('a', coalesce(var2.a, 0))
+-- !query analysis
+SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 1))]
++- Project [named_struct(a, coalesce(variablereference(system.session.var2=NAMED_STRUCT('a', 2)).a, 0)) AS var1#x]
+   +- OneRowRelation
+
+
+-- !query
+SELECT var1
+-- !query analysis
+Project [variablereference(system.session.var1=[0,2]) AS var1#x]
++- OneRowRelation
+
+
+-- !query
 DROP TEMPORARY VARIABLE var1
 -- !query analysis
 DropVariable false
 +- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var1
+
+
+-- !query
+DROP TEMPORARY VARIABLE var2
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var2
 
 
 -- !query

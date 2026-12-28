@@ -375,6 +375,21 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-63364: the attributes of a variable whose type is inferred can be NULL") {
+    withObjectAssignmentConf() {
+      sql("DECLARE OR REPLACE VARIABLE object_var = object('a', 1, 'o', object('b', array(1)))")
+      sql("SET VAR object_var = " +
+        "object('a', CAST(NULL AS INT), 'o', object('b', array(CAST(NULL AS INT))))")
+      checkAnswer(
+        sql("SELECT object_var.a, coalesce(object_var.a, -1), " +
+          "exists(object_var.o.b, x -> x IS NULL)"),
+        Row(null, -1, true))
+      sql("SET VAR object_var = DEFAULT")
+      checkAnswer(sql("SELECT object_var.a"), Row(1))
+      sql("DROP TEMPORARY VARIABLE object_var")
+    }
+  }
+
   test("SPARK-62167: FETCH assigns OBJECT values as SET does") {
     def fetch(variableType: String, value: String): DataFrame = sql(
       s"""BEGIN

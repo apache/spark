@@ -368,7 +368,8 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Marks DECLARE, SET and SQL function bindings, without table-specific FILE semantics. FETCH
-   * carries it only for casts whose source or target type contains an OBJECT.
+   * carries it only for casts whose source or target type contains an OBJECT, and for those to a
+   * type with nested NOT NULL fields that the value may not satisfy.
    */
   private[sql] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
 

@@ -36,13 +36,15 @@ class DeclareVariableParserSuite extends AnalysisTest with SharedSparkSession {
       CreateVariable(
         Seq(UnresolvedIdentifier(Seq("var1"))),
         DefaultValueExpression(Cast(Literal(1, IntegerType), IntegerType), "1"),
-        replace = false))
+        replace = false,
+        isTypeInferred = false))
     comparePlans(
       parsePlan("DECLARE var1 INT"),
       CreateVariable(
         Seq(UnresolvedIdentifier(Seq("var1"))),
         DefaultValueExpression(Literal(null, IntegerType), "null"),
-        replace = false))
+        replace = false,
+        isTypeInferred = false))
     comparePlans(
       parsePlan("DECLARE var1 = 1"),
       CreateVariable(
@@ -76,7 +78,8 @@ class DeclareVariableParserSuite extends AnalysisTest with SharedSparkSession {
       CreateVariable(
         Seq(UnresolvedIdentifier(Seq("var1"))),
         DefaultValueExpression(Cast(Literal(1, IntegerType), IntegerType), "1"),
-        replace = false))
+        replace = false,
+        isTypeInferred = false))
     comparePlans(
       parsePlan("DECLARE VARIABLE system.session.var1 DEFAULT 1"),
       CreateVariable(
@@ -98,7 +101,8 @@ class DeclareVariableParserSuite extends AnalysisTest with SharedSparkSession {
         DefaultValueExpression(
           Cast(UnresolvedFunction("CURRENT_DATABASE", Nil, isDistinct = false), StringType),
           "CURRENT_DATABASE()"),
-        replace = false))
+        replace = false,
+        isTypeInferred = false))
     val subqueryAliasChild =
       if (conf.getConf(SQLConf.EAGER_EVAL_OF_UNRESOLVED_INLINE_TABLE_ENABLED)) {
         EvaluateUnresolvedInlineTable.evaluate(
@@ -116,7 +120,8 @@ class DeclareVariableParserSuite extends AnalysisTest with SharedSparkSession {
               SubqueryAlias(Seq("T"),
                 subqueryAliasChild))), IntegerType),
           "(SELECT c1 FROM VALUES(1) AS T(c1))"),
-        replace = false))
+        replace = false,
+        isTypeInferred = false))
   }
 
   test("declare or replace variable") {
@@ -137,7 +142,8 @@ class DeclareVariableParserSuite extends AnalysisTest with SharedSparkSession {
               UnresolvedFunction("RAND", Seq(Literal(5, IntegerType)), isDistinct = false)),
             DoubleType),
           "1 + RAND(5)"),
-        replace = true))
+        replace = true,
+        isTypeInferred = false))
     comparePlans(
       parsePlan("DECLARE OR REPLACE VARIABLE var1 DEFAULT NULL"),
       CreateVariable(
@@ -165,13 +171,15 @@ class DeclareVariableParserSuite extends AnalysisTest with SharedSparkSession {
             Literal(-7.1E10, DoubleType)), isDistinct = false),
           MapType(StringType, DoubleType)),
           "MAP('Hello', 5.1, 'World', -7.1E10)"),
-        replace = true))
+        replace = true,
+        isTypeInferred = false))
     comparePlans(
       parsePlan("DECLARE OR REPLACE VARIABLE var1 INT DEFAULT NULL"),
       CreateVariable(
         Seq(UnresolvedIdentifier(Seq("var1"))),
         DefaultValueExpression(Cast(Literal(null, NullType), IntegerType), "NULL"),
-        replace = true))
+        replace = true,
+        isTypeInferred = false))
     comparePlans(
       parsePlan("DECLARE OR REPLACE VARIABLE var1 INT DEFAULT 1 / 0"),
       CreateVariable(
@@ -179,7 +187,8 @@ class DeclareVariableParserSuite extends AnalysisTest with SharedSparkSession {
         DefaultValueExpression(Cast(
           Divide(Literal(1, IntegerType), Literal(0, IntegerType)), IntegerType),
           "1 / 0"),
-        replace = true))
+        replace = true,
+        isTypeInferred = false))
   }
 
   test("declare variable - not support syntax") {

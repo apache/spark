@@ -170,9 +170,10 @@ case class FetchCursorExec(
       if (Cast.convertsUuid(source.dataType, targetType)) {
         source.dataTypeMismatch(source, cast.castWithoutSuggestion)
       }
-      // Without the check, a NULL would get into a nested field that is declared as NOT NULL.
-      val hasNotNullField = targetType != targetType.asNullable
-      if (hasNotNullField || Seq(source.dataType, targetType).exists(
+      // Without the check, a NULL could get into a nested field that is declared as NOT NULL.
+      val mayViolateNotNull = targetType != targetType.asNullable &&
+        !DataType.equalsIgnoreNameAndCompatibleNullability(source.dataType, targetType)
+      if (mayViolateNotNull || Seq(source.dataType, targetType).exists(
           _.existsRecursively(_.isInstanceOf[SqlObjectType]))) {
         Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, session.sessionState.conf)
         cast.checkInputDataTypes() match {

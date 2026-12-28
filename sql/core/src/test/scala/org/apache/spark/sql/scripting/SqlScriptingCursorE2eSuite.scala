@@ -1308,6 +1308,10 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
     // One column of the type of the variable: the type of the column must not allow the NULL.
     checkAnswer(fetch(struct, "named_struct('a', 1, 'b', CAST(NULL AS INT))"), Row(Row(1, null)))
     checkAnswer(fetch(struct, s"CAST(NULL AS $struct)"), Row(null))
+    // The names of the fields do not matter, also for a type that cannot be cast to NOT NULL.
+    checkAnswer(fetch("STRUCT<a: INT NOT NULL>", "named_struct('x', 1)"), Row(Row(1)))
+    assert(fetch("STRUCT<a: VARIANT NOT NULL>", "named_struct('x', parse_json('1'))")
+      .head().getStruct(0).get(0).toString === "1")
     val e = intercept[AnalysisException] {
       fetch(struct, "named_struct('a', CAST(NULL AS INT), 'b', 1) AS c")
     }

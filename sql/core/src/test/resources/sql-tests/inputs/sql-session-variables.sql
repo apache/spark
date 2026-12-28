@@ -420,7 +420,20 @@ DECLARE OR REPLACE VARIABLE var1 ARRAY<STRUCT<a: INT NOT NULL>>;
 SET VARIABLE var1 = array(named_struct('a', CAST(NULL AS INT)));
 SET VARIABLE var1 = array(named_struct('a', 1), NULL);
 
+-- One of several targets
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1);
+DECLARE OR REPLACE VARIABLE var2 = 1;
+SET VARIABLE (var2, var1) = (SELECT 2, named_struct('a', CAST(NULL AS INT)));
+SELECT var1, var2;
+
+-- A variable whose type is inferred can hold NULL
+DECLARE OR REPLACE VARIABLE var2 = named_struct('a', 2);
+SET VARIABLE var1 = var2;
+SET VARIABLE var1 = named_struct('a', coalesce(var2.a, 0));
+SELECT var1;
+
 DROP TEMPORARY VARIABLE var1;
+DROP TEMPORARY VARIABLE var2;
 
 SET VARIABLE title = 'SET command';
 
