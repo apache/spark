@@ -37,6 +37,7 @@ import com.esotericsoftware.kryo.KryoException
 import org.mockito.{ArgumentCaptor, ArgumentMatchers => mc}
 import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{atLeastOnce, doAnswer, mock, never, spy, times, verify, when}
+import org.scalactic.source.Position
 import org.scalatest.PrivateMethodTester
 import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.concurrent.Eventually._
@@ -1641,6 +1642,14 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
   }
 
   test("query block statuses") {
+    def checkBlockStatus(statuses: Map[BlockManagerId, BlockStatus])
+                        (fn: BlockStatus => Unit)
+                        (implicit pos: Position): Unit = {
+      assert(statuses.size === 1)
+      val status = statuses.head._2
+      fn(status)
+    }
+
     val store = makeBlockManager(12000)
     val list = List.fill(2)(new Array[Byte](2000))
 
@@ -1684,12 +1693,63 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(store.master.getBlockStatus("list5", askStorageEndpoints = true).size === 1)
     assert(store.master.getBlockStatus("list6", askStorageEndpoints = true).size === 1)
 
-    // SPARK-29319: bring value into memory from disk and ensure block storage size is reported.
+    // SPARK-29319: bring values into memory from disk and ensure block storage size is reported.
+
+    // Put serialized blocks in memory aiming eviction to disk.
+    store.putIterator(
+      "list7", list.iterator, StorageLevel.MEMORY_AND_DISK_SER, tellMaster = true)
+    store.putIterator(
+      "list8", list.iterator, StorageLevel.MEMORY_AND_DISK_SER, tellMaster = false)
+
+    // StorageLevel.MEMORY_AND_DISK and tellMaster = true.
+    checkBlockStatus(store.master.getBlockStatus("list2", askStorageEndpoints = false)) { status =>
+      assert(status.memSize === 0L)
+      assert(status.diskSize > 0L)
+    }
     store.getLocalValues("list2").foreach(_.data.toArray)
-    val statuses = store.master.getBlockStatus("list2", askStorageEndpoints = false)
-    assert(statuses.size === 1)
-    assert(statuses.head._2.memSize > 0L)
-    assert(statuses.head._2.diskSize > 0L)
+    assert(store.master.getLocations("list2").size === 1)
+    checkBlockStatus(store.master.getBlockStatus("list2", askStorageEndpoints = false)) { status =>
+      assert(status.memSize > 0L)
+      assert(status.diskSize > 0L)
+    }
+
+    // StorageLevel.MEMORY_AND_DISK and tellMaster = false.
+    checkBlockStatus(store.master.getBlockStatus("list5", askStorageEndpoints = true)) { status =>
+      assert(status.memSize === 0L)
+      assert(status.diskSize > 0L)
+    }
+    store.getLocalValues("list5").foreach(_.data.toArray)
+    assert(store.master.getLocations("list5").size === 0)
+    assert(store.master.getBlockStatus("list5", askStorageEndpoints = false).size === 0)
+    checkBlockStatus(store.master.getBlockStatus("list5", askStorageEndpoints = true)) { status =>
+      assert(status.memSize > 0L)
+      assert(status.diskSize > 0L)
+    }
+
+    // StorageLevel.MEMORY_AND_DISK_SER and tellMaster = true.
+    checkBlockStatus(store.master.getBlockStatus("list7", askStorageEndpoints = false)) { status =>
+      assert(status.memSize === 0L)
+      assert(status.diskSize > 0L)
+    }
+    store.getLocalValues("list7").foreach(_.data.toArray)
+    assert(store.master.getLocations("list7").size === 1)
+    checkBlockStatus(store.master.getBlockStatus("list7", askStorageEndpoints = false)) { status =>
+      assert(status.memSize > 0L)
+      assert(status.diskSize > 0L)
+    }
+
+    // StorageLevel.MEMORY_AND_DISK_SER and tellMaster = false.
+    checkBlockStatus(store.master.getBlockStatus("list8", askStorageEndpoints = true)) { status =>
+      assert(status.memSize === 0L)
+      assert(status.diskSize > 0L)
+    }
+    store.getLocalValues("list8").foreach(_.data.toArray)
+    assert(store.master.getLocations("list8").size === 0)
+    assert(store.master.getBlockStatus("list8", askStorageEndpoints = false).size === 0)
+    checkBlockStatus(store.master.getBlockStatus("list8", askStorageEndpoints = true)) { status =>
+      assert(status.memSize > 0L)
+      assert(status.diskSize > 0L)
+    }
   }
 
   test("get matching blocks") {
