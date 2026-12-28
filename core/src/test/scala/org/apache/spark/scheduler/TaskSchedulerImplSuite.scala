@@ -3647,6 +3647,52 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     }
   }
 
+  test("SPARK-63032: queued pipelined result on an active executor does not defer peer failure") {
+    val conf = new SparkConf().set("spark.resultGetter.threads", "2")
+    sc = new SparkContext("local[3]", "TaskSchedulerImplSuite", conf)
+    val classify = new CountDownLatch(1)
+    taskScheduler = new TaskSchedulerImpl(sc) {
+      override private[scheduler] def classifyPipelinedResult(
+          stageId: Int,
+          tid: Long,
+          indirect: Boolean): Unit = {
+        assert(classify.await(30, TimeUnit.SECONDS))
+        super.classifyPipelinedResult(stageId, tid, indirect)
+      }
+    }
+    val backend = mockActiveBackend()
+    taskScheduler.initialize(backend)
+    val peerProcessed = trackPeerFailure()
+    val (job, tsm) = submitPipelinedJob(numProducers = 2)
+    val tasks = taskScheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("A", "hostA", 1), WorkerOffer("B", "hostB", 1))).flatten
+    val producer = tasks.find(_.executorId == "A").get
+    val peer = tasks.find(_.executorId == "B").get
+    val serializer = sc.env.closureSerializer.newInstance()
+    val value = sc.env.serializer.newInstance().serialize(42)
+    val result = serializer.serialize(new DirectTaskResult[Int](value, Nil, Array.emptyLongArray))
+    val error = new IOException("Connection reset by peer")
+    try {
+      taskScheduler.statusUpdate(producer.taskId, TaskState.FINISHED, result)
+      assert(taskScheduler.isExecutorAlive(producer.executorId))
+      assert(backend.isExecutorActive(producer.executorId))
+      taskScheduler.statusUpdate(peer.taskId, TaskState.FAILED,
+        serializer.serialize(new ExceptionFailure(error, Nil)))
+      assert(peerProcessed.await(10, TimeUnit.SECONDS))
+      assert(tsm.taskInfos(producer.taskId).running)
+      assert(job.completionFuture.isCompleted)
+      val failure = ThreadUtils.awaitResult(job.completionFuture.failed, 10.seconds)
+      assert(failure.getClass == classOf[SparkException])
+      assert(failure.getCause.isInstanceOf[IOException])
+      assert(failure.getCause.getMessage == error.getMessage)
+    } finally {
+      classify.countDown()
+    }
+    eventually(timeout(10.seconds)) {
+      taskScheduler.synchronized { assert(tsm.taskInfos(producer.taskId).finished) }
+    }
+  }
+
   for (lossFirst <- Seq(false, true); pendingRemoval <- Seq(false, true)) {
     test("SPARK-63032: successful pipelined indirect fetch with " +
         s"executor loss first=$lossFirst, pending removal=$pendingRemoval") {
