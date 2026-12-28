@@ -103,8 +103,9 @@ case class DynamicPruningSubquery(
       // DynamicPruningSubquery should only have a single broadcasting key since
       // there are no usage for multiple broadcasting keys at the moment.
       broadcastKeyIndices.size == 1 &&
-      // Like for the keys of a hash join, only the values must be comparable: names and metadata
-      // of nested fields, and nullability, can differ or be changed by the optimizer.
+      // Like for the keys of a hash join, only the values must be comparable: names of STRUCT
+      // fields, metadata and nullability can differ or be changed by the optimizer. The attribute
+      // names of an OBJECT are part of its type and must match.
       DataType.equalsStructurally(
         child.dataType.asNullable,
         buildKeys(broadcastKeyIndices.head).dataType.asNullable,
