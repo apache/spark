@@ -1402,7 +1402,8 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       .checkInputDataTypes().asInstanceOf[DataTypeMismatch].errorSubClass ==
       "INVALID_ORDERING_TYPE")
 
-    // A cast that neither the user nor an assignment added does not convert between OBJECT types.
+    // Without a tag, a cast between OBJECT types keeps the attribute names, so OBJECT<a INT> does
+    // not cast to OBJECT<b INT>.
     assert(Cast(lit(objectInt, Row(1)), objectRenamed).checkInputDataTypes().isFailure)
 
     // Regression: STRUCT equality stays positional and name-insensitive.

@@ -3866,7 +3866,9 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
         Seq(Row(1L, Row(2)), null))
     }
 
-    // Only a user CAST or an assignment converts between OBJECT types.
+    // Without a tag, a cast between OBJECT types may change only field metadata and make
+    // attributes or their nested values nullable, so it does not convert INT to BIGINT or
+    // STRING to INT here.
     assert(cast(Literal.create(null, from), to).checkInputDataTypes().isFailure)
     Seq(
       objectType("a" -> LongType),

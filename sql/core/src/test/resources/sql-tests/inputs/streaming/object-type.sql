@@ -95,17 +95,18 @@ SELECT v, b FROM streaming_sql_golden_object_delete_sink ORDER BY v;
 
 DROP TABLE streaming_sql_golden_object_delete_sink;
 
--- A CAST that only makes an attribute nullable.
+-- A CAST that only makes an attribute nullable, and one that converts it.
 DROP TABLE IF EXISTS streaming_sql_golden_object_cast_sink;
-CREATE TABLE streaming_sql_golden_object_cast_sink (v INT, a INT) USING parquet;
+CREATE TABLE streaming_sql_golden_object_cast_sink (v INT, a INT, b BIGINT) USING parquet;
 
 CREATE FLOW streaming_sql_golden_object_cast_flow AS
 INSERT INTO streaming_sql_golden_object_cast_sink BY NAME
-SELECT v, CAST(object('a', coalesce(v, 0)) AS OBJECT<a INT>).a AS a
+SELECT v, CAST(object('a', coalesce(v, 0)) AS OBJECT<a INT>).a AS a,
+  CAST(object('a', v) AS OBJECT<a BIGINT>).a AS b
 FROM STREAM(streaming_sql_golden_object_enabled_source);
 
 REFRESH FLOW streaming_sql_golden_object_cast_flow;
-SELECT v, a FROM streaming_sql_golden_object_cast_sink ORDER BY v;
+SELECT v, a, b FROM streaming_sql_golden_object_cast_sink ORDER BY v;
 
 DROP TABLE streaming_sql_golden_object_cast_sink;
 
