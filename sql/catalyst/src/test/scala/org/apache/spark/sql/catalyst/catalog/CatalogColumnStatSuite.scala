@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.catalog
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.{foreachNanosPrecision, nanoOfSecTruncator, nanosVal}
+import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.{foreachNanosPrecision, localDateTimeToNanosVal, nanoOfSecTruncator, nanosVal, parseSpecialNanosNTZ, specialNanosTs}
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types.{DataType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType}
 
@@ -46,6 +46,34 @@ class CatalogColumnStatSuite extends SparkFunSuite with SQLHelper {
         assert(
           CatalogColumnStat.fromExternalString(
             external, "c", dataType, CatalogColumnStat.VERSION) === expected)
+      }
+    }
+  }
+
+  test("SPARK-57812: nanosecond timestamp stats round-trip the special timestamp values") {
+    // The extremes (year 0001 and 9999-12-31 23:59:59.999999999), the 1582 Gregorian cutover
+    // and the epoch, at every precision.
+    foreachNanosPrecision { precision =>
+      val truncate = nanoOfSecTruncator(precision)
+      specialNanosTs.foreach { s =>
+        val parsed = parseSpecialNanosNTZ(s)
+        val ldt = parsed.withNano(truncate(parsed.getNano))
+        // The value of `ldt` on the UTC grid: LTZ stats are written in UTC and NTZ stats as
+        // wall-clock time, so both types store the same value for this string.
+        val value = localDateTimeToNanosVal(ldt)
+        // "yyyy-MM-dd HH:mm:ss." and then all nine fractional digits, truncated to precision.
+        val expectedString = s.take(20) + f"${ldt.getNano}%09d"
+
+        Seq[DataType](
+          TimestampLTZNanosType(precision),
+          TimestampNTZNanosType(precision)).foreach { dataType =>
+          val external = CatalogColumnStat.toExternalString(value, "c", dataType)
+          assert(external === expectedString, s"$dataType $s")
+          assert(
+            CatalogColumnStat.fromExternalString(
+              external, "c", dataType, CatalogColumnStat.VERSION) === value,
+            s"$dataType $s")
+        }
       }
     }
   }
