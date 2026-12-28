@@ -21,6 +21,19 @@ Upgrading PySpark
 
 Upgrading from PySpark 4.4 to 4.5
 ---------------------------------
+* In Spark 4.5, classic PySpark can infer ``UuidType`` from Python ``uuid.UUID`` objects.
+  Set ``spark.sql.uuidType.enabled`` to ``true`` to use UUID columns. For an existing string
+  schema, pass ``str(value)`` for each non-null UUID. For a binary schema, pass ``value.bytes``.
+  Use ``useArrow=False`` for a regular Python UDF that returns UUIDs. Cast UUID columns to
+  strings before passing them to pandas or Arrow UDFs or collecting them with Spark Connect.
+* The JVM uses the ``arrow.uuid`` extension for Arrow IPC. Classic PySpark cannot infer a
+  Spark UUID column from a PyArrow table with this extension. Inference raises
+  ``UNSUPPORTED_DATA_TYPE_FOR_ARROW_CONVERSION``. To read the 16 bytes in either preview mode, use
+  ``spark.createDataFrame(table, "id BINARY")`` for a single column named ``id``.
+  Avoid supplying ``"id STRING"``. PyArrow can interpret the bytes as UTF-8, which can
+  raise ``ArrowInvalid`` or produce unrelated text. For canonical text, convert the UUIDs
+  to strings before creating the table, or cast a Spark UUID column to ``STRING`` before
+  calling ``toArrow()`` or ``toPandas()``.
 * In Spark 4.5, pandas API on Spark raises ``PySparkTypeError`` with the error condition ``CANNOT_INFER_TYPE_FOR_MIXED_VALUES``, instead of PyArrow's ``ArrowInvalid`` or ``ArrowTypeError``, when PyArrow fails with one of those errors to infer the type of an object column or index whose non-null values have more than one Python type, such as ``bool`` and ``int``. Code that catches ``ValueError`` or the PyArrow exceptions for such data should catch ``TypeError`` or ``PySparkTypeError`` instead.
 
 Upgrading from PySpark 4.2 to 4.3

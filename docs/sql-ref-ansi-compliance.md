@@ -113,6 +113,11 @@ The String row represents STRING. With the preview flag
 family. For length and padding of casts among CHAR, VARCHAR, and STRING, see
 [Character String Types](sql-ref-character-string-types.html#casts).
 
+With the [UUID preview](sql-ref-datatypes.html#uuid-type) enabled, Spark also supports explicit
+casts between `UUID` and character types and between `UUID` and `VARIANT`. Malformed UUID text
+in a character column raises `CAST_INVALID_INPUT` in ANSI mode and returns `NULL` otherwise.
+See [UUID literals and casts](sql-ref-literals.html#uuid-literal).
+
 | Source\Target | Numeric                              | String                               | Date                                 | Time | Timestamp                            | Timestamp_NTZ                        | Interval                             | Boolean                              | Binary | Array                                | Map                                  | Struct                               |
 |---------------|--------------------------------------|--------------------------------------|--------------------------------------|------|--------------------------------------|--------------------------------------|--------------------------------------|--------------------------------------|--------|--------------------------------------|--------------------------------------|--------------------------------------|
 | Numeric       | <span style="color:red">**Y**</span> | <span style="color:red">**Y**</span> | N                                    | N    |<span style="color:red">**Y**</span> | N                                    | <span style="color:red">**Y**</span> | Y                                    | N      | N                                    | N                                    | N                                    |
@@ -212,6 +217,9 @@ Assignment pads CHAR, trims only excess trailing spaces, and otherwise raises
 CHAR/VARCHAR applies the same checks as assignment. See
 [Character String Types](sql-ref-character-string-types.html#assignment-and-reading).
 
+For the UUID preview, use an explicit cast when assigning a string to a UUID column or a UUID
+to a string column. This also applies to comparisons between UUIDs and strings.
+
 | Source\Target | Numeric | String | Date | Time | Timestamp | Timestamp_NTZ | Interval | Boolean | Binary | Array | Map | Struct |
 |:-------------:|:-------:|:------:|:----:|:----:|:---------:|---------------|:--------:|:-------:|:------:|:-----:|:---:|:------:|
 |    Numeric    |    Y    |   Y    |  N   |  N   |     N     | N             |    N     |    N    |   N    |   N   |  N  |   N    |
@@ -260,6 +268,7 @@ At the heart of this conflict resolution is the Type Precedence List which defin
 | Varchar   | Varchar -> String****                                                            |
 | String    | String, Long -> Double, Date -> Timestamp_NTZ -> Timestamp , Boolean, Binary ** |
 | Binary    | Binary                                                                          |
+| UUID      | UUID                                                                            |
 | Boolean   | Boolean                                                                         |
 | Interval  | Interval                                                                        |
 | Map       | Map***                                                                          |

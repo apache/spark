@@ -54,6 +54,9 @@ Spark SQL and DataFrames support the following data types:
   [Character String Types](sql-ref-character-string-types.html).
 * Binary type
   - `BinaryType`: Represents byte sequence values.
+* UUID type
+  - `UuidType` represents a 128-bit universally unique identifier.
+    The [UUID preview](#uuid-type) is disabled by default.
 * Boolean type
   - `BooleanType`: Represents boolean values.
 * Datetime type
@@ -156,6 +159,7 @@ from pyspark.sql.types import *
 |**CharType(length)**|str|CharType(length)|
 |**VarcharType(length)**|str|VarcharType(length)|
 |**BinaryType**|bytes|BinaryType()|
+|**UuidType**|uuid.UUID (classic PySpark)|UuidType()|
 |**BooleanType**|bool|BooleanType()|
 |**TimestampType**|datetime.datetime|TimestampType()|
 |**TimestampNTZType**|datetime.datetime|TimestampNTZType()|
@@ -191,6 +195,7 @@ You can access them by doing
 |**CharType(length)**|String|CharType(length)|
 |**VarcharType(length)**|String|VarcharType(length)|
 |**BinaryType**|Array[Byte]|BinaryType|
+|**UuidType**|java.util.UUID|UuidType|
 |**BooleanType**|Boolean|BooleanType|
 |**TimestampType**|java.time.Instant or java.sql.Timestamp|TimestampType|
 |**TimestampNTZType**|java.time.LocalDateTime|TimestampNTZType|
@@ -229,6 +234,7 @@ please use factory methods provided in
 |**CharType(length)**|String|DataTypes.createCharType(length)|
 |**VarcharType(length)**|String|DataTypes.createVarcharType(length)|
 |**BinaryType**|byte[]|DataTypes.BinaryType|
+|**UuidType**|java.util.UUID|DataTypes.UuidType|
 |**BooleanType**|boolean or Boolean|DataTypes.BooleanType|
 |**TimestampType**|java.time.Instant or java.sql.Timestamp|DataTypes.TimestampType|
 |**TimestampNTZType**|java.time.LocalDateTime|DataTypes.TimestampNTZType|
@@ -266,6 +272,7 @@ The following table shows the type names as well as aliases used in Spark SQL pa
 |**CharType(length)**|CHAR(length)|
 |**VarcharType(length)**|VARCHAR(length)|
 |**BinaryType**|BINARY|
+|**UuidType**|UUID|
 |**DecimalType**|DECIMAL, DEC, NUMERIC|
 |**YearMonthIntervalType**|INTERVAL YEAR, INTERVAL YEAR TO MONTH, INTERVAL MONTH|
 |**DayTimeIntervalType**|INTERVAL DAY, INTERVAL DAY TO HOUR, INTERVAL DAY TO MINUTE, INTERVAL DAY TO SECOND, INTERVAL HOUR, INTERVAL HOUR TO MINUTE, INTERVAL HOUR TO SECOND, INTERVAL MINUTE, INTERVAL MINUTE TO SECOND, INTERVAL SECOND|
@@ -277,6 +284,114 @@ The following table shows the type names as well as aliases used in Spark SQL pa
 
 </div>
 </div>
+
+### UUID type
+
+Set `spark.sql.uuidType.enabled` to `true` before using `UUID` in a query or table schema.
+`typeof` reports `uuid`. Spark can decode schema JSON containing `"uuid"` even with the preview off.
+
+Every 128-bit pattern is valid, including the all-zero UUID, which is distinct from `NULL`.
+Spark compares UUIDs by their 16 unsigned bytes, most significant byte first. For example,
+a UUID beginning with `7fff` sorts before one beginning with `8000`. The order can differ
+from `java.util.UUID.compareTo`, which compares signed halves.
+
+Use a [UUID literal](sql-ref-literals.html#uuid-literal) such as
+`UUID '550e8400-e29b-41d4-a716-446655440000'` for a constant. For a string column, use
+`CAST(id AS UUID)` or `TRY_CAST(id AS UUID)`. Both accept 32 hexadecimal digits with or
+without the standard hyphens. `TRY_CAST` returns `NULL` for malformed text. Casting a UUID
+to `STRING` produces 36 lowercase characters including hyphens. Casting it to `VARIANT`
+preserves the UUID tag and all 128 bits.
+
+The existing `uuid([seed])` function still returns `STRING`. To generate a `UUID`, use
+`uuidv4([seed])` or `uuidv7()`. Both are nondeterministic.
+Version 7 includes the current Unix time in milliseconds but does not guarantee increasing
+values. `uuid_extract_version` returns the RFC version (1 through 8) as a `SMALLINT`.
+`uuid_extract_timestamp` returns a `TIMESTAMP` for versions 1, 6 and 7. Each extractor
+returns `NULL` if the requested information is unavailable.
+
+The DataFrame examples use an existing classic `SparkSession` named `spark`.
+
+<div class="codetabs">
+
+<div data-lang="SQL" markdown="1">
+
+```sql
+SET spark.sql.uuidType.enabled=true;
+
+SELECT CAST(id AS STRING) AS id_text, uuid_extract_version(id) AS version
+FROM (SELECT TRY_CAST(raw_id AS UUID) AS id
+      FROM VALUES ('550E8400E29B41D4A716446655440000'), ('bad') AS t(raw_id))
+ORDER BY id NULLS LAST;
+-- 550e8400-e29b-41d4-a716-446655440000  4
+-- NULL                                  NULL
+
+SELECT uuid_extract_version(uuidv4(42)), uuid_extract_timestamp(uuidv7()) IS NOT NULL;
+-- 4  true
+```
+
+</div>
+
+<div data-lang="python" markdown="1">
+
+Classic PySpark infers `UuidType` from Python `uuid.UUID` objects. Supply a schema
+such as `"id UUID"` if every value is `None`.
+
+```python
+import uuid
+from pyspark.sql.types import UuidType
+
+spark.conf.set("spark.sql.uuidType.enabled", "true")
+value = uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
+df = spark.createDataFrame([(value,), (None,)], ["id"])
+assert df.schema["id"].dataType == UuidType()
+assert [row.id for row in df.collect()] == [value, None]
+```
+
+</div>
+
+<div data-lang="scala" markdown="1">
+
+```scala
+import java.util.UUID
+import org.apache.spark.sql.Row
+import org.apache.spark.sql.types.{StructType, UuidType}
+
+spark.conf.set("spark.sql.uuidType.enabled", "true")
+val value = UUID.fromString("550e8400-e29b-41d4-a716-446655440000")
+val schema = new StructType().add("id", UuidType)
+val df = spark.createDataFrame(java.util.List.of(Row(value)), schema)
+assert(df.first().getAs[UUID]("id") == value)
+```
+
+</div>
+
+<div data-lang="java" markdown="1">
+
+```java
+import java.util.List;
+import java.util.UUID;
+import org.apache.spark.sql.RowFactory;
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.spark.sql.types.StructType;
+
+spark.conf().set("spark.sql.uuidType.enabled", "true");
+UUID value = UUID.fromString("550e8400-e29b-41d4-a716-446655440000");
+StructType schema = new StructType().add("id", DataTypes.UuidType);
+var df = spark.createDataFrame(List.of(RowFactory.create(value)), schema);
+UUID id = df.first().getAs("id");
+assert value.equals(id);
+```
+
+</div>
+</div>
+
+[Parquet](sql-data-sources-parquet.html#uuid-columns) stores native UUIDs.
+[JSON](sql-data-sources-json.html#uuid-values) uses strings and requires an explicit
+schema to read them as UUIDs. Native UUID columns are unsupported in ORC, Avro and Protobuf.
+
+The Python and JVM Spark Connect clients cannot round-trip UUID columns in this preview.
+For Spark Connect and JDBC or Thrift clients, return `CAST(id AS STRING)` from the server
+query. For input, send canonical text and apply `CAST(... AS UUID)` on the server.
 
 ### Floating Point Special Values
 

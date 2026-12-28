@@ -110,6 +110,9 @@ All Conversions
     * - **BinaryType**
       - bytes
       - BinaryType()
+    * - **UuidType**
+      - uuid.UUID (classic PySpark with ``spark.sql.uuidType.enabled=true``)
+      - UuidType()
     * - **BooleanType**
       - bool
       - BooleanType()
