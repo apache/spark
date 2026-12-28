@@ -4421,7 +4421,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
   }
 
   // ---------------------------------------------------------------------------
-  // SPARK-59787: wide join field-based extraction tests
+  // SPARK-63367: wide join field-based extraction tests
   // ---------------------------------------------------------------------------
 
   // Helper: build a DataFrame with `numCols` columns, mixing nullable and non-nullable types.
@@ -4480,7 +4480,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     assert(takesFieldPath(df), "Expected the SMJ to take the field-based extraction path")
   }
 
-  test("SPARK-59787: wide inner SortMergeJoin with mixed nullable columns") {
+  test("SPARK-63367: wide inner SortMergeJoin with mixed nullable columns") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(100, WIDE_COLS, "l")
       val right = wideDF(100, WIDE_COLS, "r")
@@ -4490,7 +4490,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide left outer SortMergeJoin with null output rows") {
+  test("SPARK-63367: wide left outer SortMergeJoin with null output rows") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(100, WIDE_COLS, "l")
       val right = wideDF(100, WIDE_COLS, "r").where($"id" >= 50)
@@ -4502,7 +4502,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide right outer SortMergeJoin with null output rows") {
+  test("SPARK-63367: wide right outer SortMergeJoin with null output rows") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(100, WIDE_COLS, "l").where($"id" >= 50)
       val right = wideDF(100, WIDE_COLS, "r")
@@ -4514,7 +4514,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide left semi SortMergeJoin") {
+  test("SPARK-63367: wide left semi SortMergeJoin") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(100, WIDE_STREAMED_COLS, "l")
       val right = wideDF(100, NARROW_COLS, "r").where($"id" >= 50)
@@ -4525,7 +4525,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide left anti SortMergeJoin") {
+  test("SPARK-63367: wide left anti SortMergeJoin") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(100, WIDE_STREAMED_COLS, "l")
       val right = wideDF(100, NARROW_COLS, "r").where($"id" >= 50)
@@ -4536,7 +4536,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide existence SortMergeJoin") {
+  test("SPARK-63367: wide existence SortMergeJoin") {
     withSQLConf(
       (wideSMJConf :+ (SQLConf.ENABLE_EXISTENCE_SORT_MERGE_JOIN_CODEGEN.key -> "true")): _*
     ) {
@@ -4556,7 +4556,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide inner SortMergeJoin with extra join condition") {
+  test("SPARK-63367: wide inner SortMergeJoin with extra join condition") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(100, WIDE_COLS, "l")
       val right = wideDF(100, WIDE_COLS, "r")
@@ -4571,7 +4571,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide left outer SortMergeJoin with extra join condition") {
+  test("SPARK-63367: wide left outer SortMergeJoin with extra join condition") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(100, WIDE_COLS, "l")
       val right = wideDF(100, WIDE_COLS, "r")
@@ -4588,7 +4588,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide left anti SortMergeJoin with extra join condition") {
+  test("SPARK-63367: wide left anti SortMergeJoin with extra join condition") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(100, WIDE_STREAMED_COLS, "l")
       val right = wideDF(100, NARROW_COLS, "r")
@@ -4603,7 +4603,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide SortMergeJoin without join condition (equi-only)") {
+  test("SPARK-63367: wide SortMergeJoin without join condition (equi-only)") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(50, WIDE_COLS, "l")
       val right = wideDF(50, WIDE_COLS, "r")
@@ -4613,7 +4613,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide SMJ with large CASE WHEN compiles with EmptyBlock") {
+  test("SPARK-63367: wide SMJ with large CASE WHEN compiles with EmptyBlock") {
     // Reverting field-based ExprCodes from EmptyBlock to code"" makes collectInputs refuse the
     // whole-stage split, so the CASE WHEN stays inline and exceeds 64KB.
     withSQLConf(wideSMJConf: _*) {
@@ -4628,7 +4628,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: field-based extraction keeps processNext under JIT limit") {
+  test("SPARK-63367: field-based extraction keeps processNext under JIT limit") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(10, WIDE_COLS, "l")
       val right = wideDF(10, WIDE_COLS, "r")
@@ -4639,7 +4639,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide left semi SortMergeJoin with extra join condition") {
+  test("SPARK-63367: wide left semi SortMergeJoin with extra join condition") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(100, WIDE_STREAMED_COLS, "l")
       val right = wideDF(100, NARROW_COLS, "r")
@@ -4652,7 +4652,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide SortMergeJoin with streamed-side condition guard") {
+  test("SPARK-63367: wide SortMergeJoin with streamed-side condition guard") {
     withSQLConf(
       (wideSMJConf :+ (SQLConf.SPLIT_STREAMED_SIDE_JOIN_CONDITION.key -> "true")): _*
     ) {
@@ -4672,7 +4672,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: narrow SortMergeJoin is not split") {
+  test("SPARK-63367: narrow SortMergeJoin is not split") {
     withSQLConf(wideSMJConf: _*) {
       val left = wideDF(100, NARROW_COLS, "l")
       val right = wideDF(100, NARROW_COLS, "r")
@@ -4684,7 +4684,7 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59787: wide SortMergeJoin is not split with whole stage splitting off") {
+  test("SPARK-63367: wide SortMergeJoin is not split with whole stage splitting off") {
     withSQLConf(
       (wideSMJConf :+ (SQLConf.WHOLESTAGE_SPLIT_EXPRESSIONS.key -> "false")): _*
     ) {
