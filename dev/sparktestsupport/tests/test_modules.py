@@ -311,6 +311,5 @@ class ModuleDefinitionsTests(unittest.TestCase):
             {
                 "udf-worker-core/test",
                 "udf-worker-grpc/test",
-                "core/testOnly org.apache.spark.SparkEnvUDFDispatcherSuite",
             },
         )
