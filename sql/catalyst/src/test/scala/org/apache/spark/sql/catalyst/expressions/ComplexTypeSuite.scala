@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
-import org.apache.spark.{SparkArrayIndexOutOfBoundsException, SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.{SparkArrayIndexOutOfBoundsException, SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.util.TypeUtils.ordinalNumber
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
+import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String, VariantVal}
 
 class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
 
@@ -838,6 +838,210 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(array, Seq(intSeq, intSeq :+ null))
   }
 
+  test("SPARK-63148: CreateMap reuses string literal keys and evaluates values per row") {
+    val value = BoundReference(0, IntegerType, nullable = true)
+    val map = CreateMap(Seq(Literal("b"), value, Literal("a"), Literal(2)))
+    val first = map.eval(InternalRow(1)).asInstanceOf[MapData]
+    val second = map.eval(InternalRow(null)).asInstanceOf[MapData]
+    assert(first.keyArray() eq second.keyArray())
+    assert(first.valueArray().getInt(0) == 1)
+    assert(second.valueArray().isNullAt(0))
+
+    val ctx = new CodegenContext
+    map.genCode(ctx)
+    assert(!ctx.references.exists(_.isInstanceOf[ArrayBasedMapBuilder]))
+    assert(ctx.references.exists(_.isInstanceOf[GenericArrayData]))
+    checkEvaluation(MapKeys(map), Seq("b", "a"), InternalRow(1))
+    checkEvaluation(map, create_map("b" -> null, "a" -> 2), InternalRow(null))
+  }
+
+  test("SPARK-63148: CreateMap preserves primitive key arrays in generated code") {
+    val pairs = Seq(
+      (Literal(true), Literal(false)),
+      (Literal(1.toByte), Literal(2.toByte)),
+      (Literal(1.toShort), Literal(2.toShort)),
+      (Literal(1), Literal(2)),
+      (Literal(1L), Literal(2L)),
+      (Literal(1.5f), Literal(2.5f)),
+      (Literal(1.5d), Literal(2.5d)))
+    withSQLConf(SQLConf.DISABLE_MAP_KEY_NORMALIZATION.key -> "true") {
+      for ((left, right) <- pairs) {
+        val map = CreateMap(Seq(left, BoundReference(0, IntegerType, false), right, Literal(3)))
+        val ctx = new CodegenContext
+        map.genCode(ctx)
+        val keys = ctx.references.collectFirst { case a: UnsafeArrayData => a }.get
+        assert(keys.toObjectArray(left.dataType).toSeq == Seq(left.value, right.value))
+        val input = InternalRow(2)
+        val interpreted = map.eval(input).asInstanceOf[MapData].keyArray()
+        assert(interpreted.isInstanceOf[GenericArrayData])
+        assert(interpreted eq map.eval(InternalRow(4)).asInstanceOf[MapData].keyArray())
+        checkEvaluation(GetMapValue(map, left), 2, input)
+        checkEvaluation(GetMapValue(map, right), 3, input)
+      }
+    }
+  }
+
+  test("SPARK-63148: CreateMap reuses literal keys only for hash-based equality") {
+    val ci = StringType("UTF8_LCASE")
+    val value = BoundReference(0, IntegerType, nullable = false)
+    val hashKeys = Seq(
+      (Literal(1), Literal(2)),
+      (Literal(true), Literal(false)),
+      (Literal(new CalendarInterval(1, 0, 0L)), Literal(new CalendarInterval(2, 0, 0L))))
+    val orderedKeys = Seq(
+      (Literal.create("A", ci), Literal.create("b", ci)),
+      (Literal(Array[Byte](1)), Literal(Array[Byte](2))),
+      (Literal.create(Seq(1), ArrayType(IntegerType)),
+        Literal.create(Seq(2), ArrayType(IntegerType))))
+    for ((pairs, needsBuilder) <- Seq(hashKeys -> false, orderedKeys -> true);
+        (left, right) <- pairs) {
+      val map = CreateMap(Seq(left, value, right, Literal(3)))
+      val ctx = new CodegenContext
+      map.genCode(ctx)
+      assert(ctx.references.exists(_.isInstanceOf[ArrayBasedMapBuilder]) == needsBuilder)
+      checkEvaluation(MapValues(map), Seq(2, 3), InternalRow(2))
+      checkEvaluation(MapKeys(map), new GenericArrayData(Array(left.value, right.value)),
+        InternalRow(2))
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      val map = CreateMap(Seq(Literal(Array[Byte](1)), Literal(1),
+        Literal(Array[Byte](1)), value))
+      checkEvaluation(MapValues(map), Seq(2), InternalRow(2))
+    }
+  }
+
+  private def checkZeroKey(
+      keys: ArrayData,
+      index: Int,
+      keyType: DataType,
+      negative: Boolean): Unit = {
+    if (keyType == FloatType) {
+      val expected = if (negative) { Int.MinValue } else { 0 }
+      assert(java.lang.Float.floatToRawIntBits(keys.getFloat(index)) == expected)
+    } else {
+      val expected = if (negative) { Long.MinValue } else { 0L }
+      assert(java.lang.Double.doubleToRawLongBits(keys.getDouble(index)) == expected)
+    }
+  }
+
+  test("SPARK-63148: CreateMap reuses floating-point keys only with normalization disabled") {
+    for (disabled <- Seq(false, true)) {
+      withSQLConf(
+          SQLConf.DISABLE_MAP_KEY_NORMALIZATION.key -> disabled.toString,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+        for (key <- Seq(Literal(-0.0f), Literal(-0.0d))) {
+          val map = CreateMap(Seq(key, BoundReference(0, IntegerType, nullable = false)))
+          val ctx = new CodegenContext
+          map.genCode(ctx)
+          assert(ctx.references.exists(_.isInstanceOf[ArrayBasedMapBuilder]) == !disabled)
+          val first = map.eval(InternalRow(1)).asInstanceOf[MapData]
+          val second = map.eval(InternalRow(2)).asInstanceOf[MapData]
+          assert((first.keyArray() eq second.keyArray()) == disabled)
+          checkZeroKey(first.keyArray(), 0, key.dataType, negative = disabled)
+          if (disabled) {
+            val keys = evaluateWithMutableProjection(MapKeys(map), InternalRow(2))
+            checkZeroKey(keys.asInstanceOf[ArrayData], 0, key.dataType, negative = true)
+          }
+          checkEvaluation(MapValues(map), Seq(2), InternalRow(2))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63148: CreateMap respects normalization and deduplication for signed zero keys") {
+    val input = InternalRow(2)
+    for ((negative, positive) <- Seq(
+        (Literal(-0.0f), Literal(0.0f)), (Literal(-0.0d), Literal(0.0d)))) {
+      def map: CreateMap = CreateMap(Seq(negative, Literal(1), positive,
+        BoundReference(0, IntegerType, nullable = false)))
+
+      withSQLConf(
+          SQLConf.DISABLE_MAP_KEY_NORMALIZATION.key -> "false",
+          SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+        checkErrorInExpression[SparkRuntimeException](
+          map, input, "DUPLICATED_MAP_KEY",
+          Map("key" -> "0.0", "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+      }
+      withSQLConf(
+          SQLConf.DISABLE_MAP_KEY_NORMALIZATION.key -> "false",
+          SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+        checkEvaluation(MapValues(map), Seq(2), input)
+      }
+      withSQLConf(
+          SQLConf.DISABLE_MAP_KEY_NORMALIZATION.key -> "true",
+          SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+          SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+        checkEvaluation(MapValues(map), Seq(1, 2), input)
+        val interpreted = evaluateWithoutCodegen(MapKeys(map), input)
+        val generated = evaluateWithMutableProjection(MapKeys(map), input)
+        for (result <- Seq(interpreted, generated)) {
+          val keys = result.asInstanceOf[ArrayData]
+          assert(keys.numElements() == 2)
+          checkZeroKey(keys, 0, negative.dataType, negative = true)
+          checkZeroKey(keys, 1, negative.dataType, negative = false)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63148: CreateMap evaluates nondeterministic keys for every row") {
+    def map: CreateMap = CreateMap(Seq(MonotonicallyIncreasingID(), Literal(1)))
+    val ctx = new CodegenContext
+    map.genCode(ctx)
+    assert(ctx.references.exists(_.isInstanceOf[ArrayBasedMapBuilder]))
+    for (mode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")) {
+      withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+        val projection = MutableProjection.create(Seq(map))
+        projection.initialize(0)
+        for (i <- 0L to 1L) {
+          val result = projection(EmptyRow).getMap(0)
+          assert(result.keyArray().getLong(0) == i)
+          assert(result.valueArray().getInt(0) == 1)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63148: CreateMap evaluates lambda variable keys for every element") {
+    val x = NamedLambdaVariable("x", IntegerType, nullable = false)
+    val lambda = LambdaFunction(CreateMap(Seq(x, Literal(1))), Seq(x))
+    val transform = ArrayTransform(CreateArray(Seq(Literal(1), Literal(2))), lambda)
+    checkEvaluation(transform, Seq(Map(1 -> 1), Map(2 -> 1)))
+  }
+
+  test("SPARK-63148: CreateMap defers literal key ordering errors until the map is evaluated") {
+    val key = Literal.create(Seq(new CalendarInterval(12, 0, 0L)),
+      ArrayType(CalendarIntervalType, containsNull = false))
+    val id = BoundReference(0, LongType, nullable = false)
+    val size = Size(CreateMap(Seq(key, id)), legacySizeOfNull = false)
+    val expr = If(LessThan(id, Literal(0L)), size, Literal(0))
+    checkEvaluation(expr, 0, InternalRow(0L))
+    checkErrorInExpression[SparkIllegalArgumentException](
+      expr, InternalRow(-1L), "DATATYPE_CANNOT_ORDER",
+      Map("dataType" -> "PhysicalCalendarIntervalType"))
+  }
+
+  test("SPARK-63148: CreateMap preserves duplicate key handling for literal and dynamic keys") {
+    val value = BoundReference(0, IntegerType, nullable = false)
+    def duplicate: CreateMap = CreateMap(Seq(Literal("a"), Literal(1), Literal("a"), value))
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkErrorInExpression[SparkRuntimeException](
+        duplicate, InternalRow(2), "DUPLICATED_MAP_KEY",
+        Map("key" -> "a", "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+      checkEvaluation(If(GreaterThan(value, Literal(0)), duplicate,
+        CreateMap(Seq(Literal("a"), value))), create_map("a" -> 0), InternalRow(0))
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      checkEvaluation(duplicate, create_map("a" -> 2), InternalRow(2))
+      val key = BoundReference(1, StringType, nullable = false)
+      checkEvaluation(CreateMap(Seq(Literal("a"), Literal(1), key, value)),
+        create_map("a" -> 2), InternalRow(2, UTF8String.fromString("a")))
+      val ci = StringType("UTF8_LCASE")
+      checkEvaluation(CreateMap(Seq(Literal.create("A", ci), Literal(1),
+        Literal.create("a", ci), value)), create_map("A" -> 2), InternalRow(2))
+    }
+  }
+
   test("CreateMap") {
     def interlace(keys: Seq[Literal], values: Seq[Literal]): Seq[Literal] = {
       keys.zip(values).flatMap { case (k, v) => Seq(k, v) }
@@ -1482,6 +1686,33 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(m1.hashCode() != m3.hashCode())
   }
 
+  test("SPARK-62174: OBJECT casts to STRING with STRUCT rendering") {
+    def objectType(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+
+    val nestedObject = objectType(StructField("x", IntegerType))
+    val objectSchema = objectType(
+      StructField("a", IntegerType),
+      StructField("n", nestedObject),
+      StructField("b", StringType))
+    val structSchema = StructType(objectSchema.fields)
+    val value = InternalRow(1, InternalRow(2), null)
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      checkEvaluation(
+        Cast(Literal.create(value, objectSchema), StringType),
+        Cast(Literal.create(value, structSchema), StringType).eval())
+      checkEvaluation(
+        Cast(Literal.create(InternalRow.empty, objectType()), StringType),
+        Cast(Literal.create(InternalRow.empty, StructType(Nil)), StringType).eval())
+      checkEvaluation(Cast(Literal.create(null, objectSchema), StringType), null)
+
+      assert(Cast.canCast(objectSchema, StringType))
+      assert(Cast.canAnsiCast(objectSchema, StringType))
+      assert(!Cast.canCast(StringType, objectSchema))
+      assert(!Cast.canAnsiCast(StringType, objectSchema))
+    }
+  }
+
   test("SPARK-62178: OBJECT_PICK preserves selected OBJECT fields and NULL input") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         SQLConf.CASE_SENSITIVE.key -> "false") {
@@ -1548,4 +1779,153 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62180: OBJECT_APPEND preserves OBJECT fields and evaluates typed updates") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val metadata = new MetadataBuilder().putString("source", "a").build()
+      val nestedType = SqlObjectType(Array(
+        StructField("x", IntegerType, nullable = false)))
+      val objectType = SqlObjectType(Array(
+        StructField("a", IntegerType, nullable = false, metadata),
+        StructField("B", StringType, nullable = true),
+        StructField("nested", nestedType, nullable = false)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val append = ObjectAppendExpressionBuilder.build(
+        "object_append", Seq(input, Literal("tail"), Literal(3L)))
+      val appendFields = append.dataType.asInstanceOf[SqlObjectType].fields
+
+      assert(appendFields.take(3).sameElements(objectType.fields))
+      assert(appendFields.last == StructField("tail", LongType, nullable = false))
+      assert(append.nullable)
+      assert(GenerateUnsafeProjection.canSupport(append.dataType))
+      checkEvaluation(
+        append,
+        create_row(7, null, create_row(3), 3L),
+        create_row(create_row(7, null, create_row(3))))
+      checkEvaluation(append, null, create_row(null))
+
+      val update = ObjectAppendExpressionBuilder.build(
+        "object_append", Seq(input, Literal("A"), Literal(9L), Literal(true)))
+      val updateFields = update.dataType.asInstanceOf[SqlObjectType].fields
+      assert(updateFields(0) == objectType.fields(0))
+      assert(updateFields(1) == objectType.fields(1))
+      assert(updateFields(2) == objectType.fields(2))
+      assert(updateFields(0).metadata == metadata)
+      checkEvaluation(
+        update,
+        create_row(9, null, create_row(3)),
+        create_row(create_row(7, null, create_row(3))))
+
+      val nullableUpdate = ObjectAppendExpressionBuilder.build(
+        "object_append",
+        Seq(input, Literal("a"),
+          BoundReference(1, IntegerType, nullable = true), Literal(true)))
+      val nullableFields = nullableUpdate.dataType.asInstanceOf[SqlObjectType].fields
+      assert(nullableFields(0) == objectType.fields(0).copy(nullable = true))
+      assert(nullableFields(0).metadata == metadata)
+      assert(nullableFields(1) == objectType.fields(1))
+      assert(nullableFields(2) == objectType.fields(2))
+      checkEvaluation(
+        nullableUpdate,
+        create_row(null, null, create_row(3)),
+        create_row(create_row(7, null, create_row(3)), null))
+
+      intercept[AnalysisException] {
+        ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), Literal(9)))
+      }
+    }
+  }
+
+  test("SPARK-62180: an OBJECT_APPEND update keeps the ANSI mode it is resolved with") {
+    val input = BoundReference(0,
+      SqlObjectType(Array(StructField("a", IntegerType))), nullable = true)
+    val s = AttributeReference("s", StringType)()
+    def update(ansi: Boolean): Expression =
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+        val e = ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), s, Literal(true)))
+        assert(e.resolved)
+        e
+      }
+    val legacy = update(ansi = false)
+    val ansi = update(ansi = true)
+    Seq("true", "false").foreach { active =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> active) {
+        def modes(e: Expression): Seq[EvalMode.Value] = e.collect { case c: Cast => c.evalMode }
+        assert(modes(legacy.canonicalized) === Seq(EvalMode.LEGACY))
+        assert(modes(ansi.canonicalized) === Seq(EvalMode.ANSI))
+        assert(!legacy.semanticEquals(ansi))
+      }
+    }
+  }
+
+  test("SPARK-62180: an OBJECT_APPEND update keeps the VARIANT cast setting it is resolved with") {
+    val setting = SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key
+    val input = BoundReference(0, SqlObjectType(Array(
+      StructField("n", ArrayType(IntegerType, containsNull = false)))), nullable = true)
+    val v = AttributeReference("v", VariantType)()
+    Seq(true, false).foreach { allowed =>
+      val update = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          setting -> allowed.toString) {
+        val e = ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("n"), v, Literal(true)))
+        assert(e.resolved)
+        e
+      }
+      withSQLConf(setting -> (!allowed).toString) {
+        val targets = update.canonicalized.collect { case c: Cast => c.dataType }
+        assert(targets === Seq(ArrayType(IntegerType, containsNull = !allowed)))
+      }
+    }
+  }
+
+  test("SPARK-62180: OBJECT_APPEND reports ambiguous key when two attributes differ only in case") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val objectType = SqlObjectType(Array(
+        StructField("A", IntegerType, nullable = true),
+        StructField("a", IntegerType, nullable = true)))
+      val input = BoundReference(0, objectType, nullable = true)
+      val e = intercept[AnalysisException] {
+        ObjectAppendExpressionBuilder.build(
+          "object_append", Seq(input, Literal("a"), Literal(3), Literal(true)))
+      }
+      checkError(
+        exception = e,
+        condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+        parameters = Map("field" -> "`a`", "count" -> "2"))
+    }
+  }
+
+  test("SPARK-62175: OBJECT and VARIANT castability follows STRUCT") {
+    val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
+    val structType = StructType(objectType.fields)
+    val mapType = MapType(StringType, IntegerType)
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq(Cast.canCast _, Cast.canAnsiCast _, Cast.canTryCast _).foreach { canCast =>
+        assert(canCast(VariantType, structType))
+        assert(canCast(VariantType, objectType))
+        assert(!canCast(structType, VariantType))
+        assert(!canCast(objectType, VariantType))
+        assert(!canCast(objectType, mapType))
+        assert(!canCast(mapType, objectType))
+        assert(!canCast(ArrayType(objectType), ArrayType(mapType)))
+        assert(!canCast(ArrayType(mapType), ArrayType(objectType)))
+      }
+
+      val nullableObjectCast = Cast(Literal.create(null, VariantType), objectType)
+      assert(nullableObjectCast.checkInputDataTypes().isSuccess)
+      assert(nullableObjectCast.dataType === objectType)
+
+      val nonNullableObject =
+        SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
+      assert(
+        Cast(Literal.create(null, VariantType), nonNullableObject)
+          .checkInputDataTypes()
+          .isFailure)
+    }
+  }
 }
