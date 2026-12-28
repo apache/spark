@@ -1031,7 +1031,8 @@ object SQLConf {
         "can be decoded regardless of this setting if the column type contains VARIANT " +
         "and declares no UUID. It also enables UUID schemas, JVM values, SQL typed literals " +
         "and explicit character casts. Only Parquet and JSON support UUID data columns. " +
-        "UUID partition columns are unsupported. " +
+        "Spark file tables support UUID directory partitions regardless of file format. " +
+        "Hive SerDe tables do not support UUID partition columns. " +
         "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
