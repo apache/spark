@@ -1433,6 +1433,8 @@ class JDBCSuite extends SharedSparkSession {
 
       withSQLConf(SQLConf.LEGACY_MSSQLSERVER_BOOLEAN_IN_PUSHDOWN_ENABLED.key -> "true") {
         assert(msSqlServer.compileExpression(bitIn) === Some("\"f\" IN ((1 = 1), (1 = 0))"))
+        val nullSafeFalse = new Predicate("<=>", Array[V2Expression](bitIn, new AlwaysFalse))
+        assert(msSqlServer.compileExpression(nullSafeFalse).isDefined)
       }
       assert(JdbcDialects.get("jdbc:").compileExpression(bitIn) ===
         Some("\"f\" IN ((1 = 1), (1 = 0))"))

@@ -8880,7 +8880,9 @@ object SQLConf {
     buildConf("spark.sql.legacy.mssqlserver.booleanInPushdown.enabled")
       .internal()
       .doc("When true, boolean literals in IN are pushed down to MsSqlServer as (1 = 1) and " +
-        "(1 = 0), which MsSqlServer rejects; otherwise, they are pushed down as 1 and 0.")
+        "(1 = 0), which MsSqlServer rejects, and the filters that hold an IN with a predicate " +
+        "operand and that Spark otherwise evaluates itself are pushed down again. Otherwise, " +
+        "boolean literals in IN are pushed down as 1 and 0.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
