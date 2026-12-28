@@ -32,7 +32,7 @@ import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.internal.config.RDD_PARALLEL_LISTING_THRESHOLD
 import org.apache.spark.sql.{Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, PartitionsAlreadyExistException, Resolver}
+import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Resolver}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
@@ -821,15 +821,15 @@ case class RepairTableCommand(
         val partitionSpecsAndLocs = if (uuidKeys.isEmpty) {
           discovered
         } else {
-          val seen = scala.collection.mutable.HashSet.empty[TablePartitionSpec]
+          val seen = scala.collection.mutable.HashMap.empty[TablePartitionSpec, Path]
           discovered.map { case (spec, path) =>
             val normalized = uuidKeys.foldLeft(spec) { (result, key) =>
               result.updated(key, PartitioningUtils.canonicalUuidPartition(spec(key)))
             }
             // Do not let ignoreIfExists silently hide rows from a second spelling of the key.
-            if (!seen.add(normalized)) {
-              throw new PartitionsAlreadyExistException(
-                table.database, table.identifier.table, normalized)
+            seen.put(normalized, path).foreach { previous =>
+              throw QueryCompilationErrors.duplicatePartitionDirectoriesError(
+                tableIdentWithDB, normalized, previous, path)
             }
             normalized -> path
           }

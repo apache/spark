@@ -1696,6 +1696,15 @@ class DataSourceV2SQLSuiteV1Filter
       val t = "testcat.uuid_partition"
       withTable(t) {
         sql(s"CREATE TABLE $t (i BIGINT, p UUID) PARTITIONED BY (p)")
+        for (policy <- Seq("ANSI", "STRICT")) {
+          withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> policy) {
+            val e = intercept[SparkRuntimeException] {
+              sql(s"INSERT INTO $t PARTITION (p='not-a-uuid') SELECT 1L")
+            }
+            assert(e.getCondition == "CAST_INVALID_INPUT", e)
+            checkAnswer(sql(s"SELECT * FROM $t"), Nil)
+          }
+        }
         sql(s"INSERT INTO $t PARTITION (p='$compact') SELECT 1L")
         checkAnswer(sql(s"SELECT * FROM $t"), Row(1L, id))
         intercept[AnalysisException] {

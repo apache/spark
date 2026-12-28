@@ -19,6 +19,8 @@ package org.apache.spark.sql.execution.datasources
 
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.{CatalogStatistics, ExternalCatalogUtils}
 import org.apache.spark.sql.catalyst.expressions.{ExprUtils, Literal, UuidAsStringTestUDT}
 import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
@@ -242,6 +244,82 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62609: malformed static UUID partitions never write a null partition") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (i BIGINT, p UUID) USING parquet PARTITIONED BY (p)")
+        for (policy <- Seq("ANSI", "STRICT", "LEGACY"); skip <- Seq("false", "true")) {
+          withSQLConf(
+              SQLConf.STORE_ASSIGNMENT_POLICY.key -> policy,
+              SQLConf.SKIP_TYPE_VALIDATION_ON_ALTER_PARTITION.key -> skip) {
+            val e = intercept[SparkRuntimeException] {
+              sql("INSERT INTO t PARTITION (p='not-a-uuid') SELECT 1L")
+            }
+            assert(e.getCondition == "CAST_INVALID_INPUT", e)
+            checkAnswer(sql("SHOW PARTITIONS t"), Nil)
+            checkAnswer(sql("SELECT * FROM t"), Nil)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: partition commands resolve compact UUIDs to the same catalog key") {
+    val compact = "00112233445566778899AABBCCDDEEFF"
+    for (skip <- Seq("false", "true")) {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "true",
+          SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "true",
+          SQLConf.SKIP_TYPE_VALIDATION_ON_ALTER_PARTITION.key -> skip) {
+        withTable("t") {
+          sql("CREATE TABLE t (i BIGINT, p UUID) USING parquet PARTITIONED BY (p)")
+          sql(s"ALTER TABLE t ADD PARTITION (p='$compact')")
+          checkAnswer(sql("SHOW PARTITIONS t"), Row(s"p=$partitionId"))
+          checkAnswer(sql(s"SHOW PARTITIONS t PARTITION (p='$compact')"), Row(s"p=$partitionId"))
+          sql(s"ALTER TABLE t DROP PARTITION (p='$compact')")
+          checkAnswer(sql("SHOW PARTITIONS t"), Nil)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: ANALYZE compares a UUID partition with a typed value") {
+    val compact = "00112233445566778899AABBCCDDEEFF"
+    val catalog = spark.sessionState.catalog
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARSE_NULL_PARTITION_SPEC_AS_STRING_LITERAL.key -> "false",
+        SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (i BIGINT, p UUID) USING parquet PARTITIONED BY (p)")
+        sql(s"INSERT INTO t VALUES (1L, UUID '$partitionId'), (2L, NULL)")
+        sql(s"ANALYZE TABLE t PARTITION (p='$compact') COMPUTE STATISTICS")
+        val part = catalog.getPartition(TableIdentifier("t"), Map("p" -> partitionId))
+        assert(part.stats.flatMap(_.rowCount).contains(BigInt(1)))
+        sql("ANALYZE TABLE t PARTITION (p=NULL) COMPUTE STATISTICS")
+        val nullSpec = Map("p" -> ExternalCatalogUtils.DEFAULT_PARTITION_NAME)
+        val nullPart = catalog.getPartition(TableIdentifier("t"), nullSpec)
+        assert(nullPart.stats.flatMap(_.rowCount).contains(BigInt(1)))
+      }
+      withTable("t") {
+        sql("CREATE TABLE t (i BIGINT, q STRING, p UUID) USING parquet PARTITIONED BY (q, p)")
+        val other = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+        sql(s"""INSERT INTO t VALUES
+               |(1L, 'a', UUID '$partitionId'), (2L, 'a', UUID '$partitionId'),
+               |(3L, 'b', UUID '$partitionId'), (4L, 'a', UUID '$other')""".stripMargin)
+        def stats(q: String, p: String): Option[CatalogStatistics] = {
+          catalog.getPartition(TableIdentifier("t"), Map("q" -> q, "p" -> p)).stats
+        }
+        val otherString = stats("b", partitionId)
+        val otherUuid = stats("a", other)
+        sql(s"ANALYZE TABLE t PARTITION (q='a', p='$compact') COMPUTE STATISTICS")
+        assert(stats("a", partitionId).flatMap(_.rowCount).contains(BigInt(2)))
+        assert(stats("b", partitionId) == otherString)
+        assert(stats("a", other) == otherUuid)
+      }
+    }
+  }
+
   test("SPARK-62609: UUID partition parsing follows partition validation in both ANSI modes") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTempDir { dir =>
@@ -294,6 +372,7 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
   test("SPARK-62609: recovered UUID partitions keep their location under a canonical key") {
     withSQLConf(
         SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_NON_IDENTIFIER_OUTPUT_CATALOG_NAME.key -> "false",
         SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "true") {
       withTempDir { dir =>
         withTable("recovered") {
@@ -308,8 +387,43 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
           checkAnswer(sql("SELECT id FROM recovered"), Row(42L))
           checkAnswer(spark.read.parquet(dir.getCanonicalPath).select("id"), Row(42L))
           spark.range(1).write.parquet(s"${dir.getCanonicalPath}/p=$partitionId")
-          val error = intercept[AnalysisException](sql("MSCK REPAIR TABLE recovered"))
-          assert(error.getCondition == "PARTITIONS_ALREADY_EXIST")
+          val repair = "MSCK REPAIR TABLE recovered"
+          val recover = "ALTER TABLE recovered RECOVER PARTITIONS"
+          for (cmd <- Seq(repair, recover)) {
+            val error = intercept[AnalysisException](sql(cmd))
+            assert(error.getCondition == "DUPLICATE_PARTITION_DIRECTORIES", error)
+            val params = error.getMessageParameters
+            assert(params.get("tableName") == "`spark_catalog`.`default`.`recovered`")
+            assert(params.get("partitionSpec") == s"(`p` = '$partitionId')")
+            val paths = Set(params.get("firstPath"), params.get("secondPath"))
+            assert(paths.map(java.net.URI.create(_).getPath) ==
+              Set(s"${dir.getCanonicalPath}/p=$compact", s"${dir.getCanonicalPath}/p=$partitionId"))
+          }
+          checkAnswer(sql("SHOW PARTITIONS recovered"), Row(s"p=$partitionId"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: repair canonicalizes only UUID keys in either partition order") {
+    val compact = "00112233445566778899AABBCCDDEEFF"
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "true") {
+      for (keys <- Seq(Seq("q", "p"), Seq("p", "q"))) {
+        withTempDir { dir =>
+          withTable("recovered") {
+            val path = keys.map(k => s"$k=$compact").mkString("/")
+            spark.range(1).write.parquet(s"${dir.getCanonicalPath}/$path")
+            sql(s"""CREATE TABLE recovered (id BIGINT, q STRING, p UUID) USING parquet
+                   |PARTITIONED BY (${keys.mkString(", ")}) LOCATION '${dir.toURI}'""".stripMargin)
+            sql("MSCK REPAIR TABLE recovered")
+            val expected = Map("q" -> compact, "p" -> partitionId)
+            checkAnswer(sql("SHOW PARTITIONS recovered"),
+              Row(keys.map(k => s"$k=${expected(k)}").mkString("/")))
+            checkAnswer(sql("SELECT q, p FROM recovered"),
+              Row(compact, java.util.UUID.fromString(partitionId)))
+          }
         }
       }
     }
