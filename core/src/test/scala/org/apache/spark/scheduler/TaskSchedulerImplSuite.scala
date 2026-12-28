@@ -3108,9 +3108,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       .set(config.SHUFFLE_SERVICE_ENABLED, false)
     sc = new SparkContext("local", "TaskSchedulerImplSuite", conf)
     val tracker = new HealthTracker(sc.listenerBus, sc.conf, None, clock)
-    taskScheduler = new TaskSchedulerImpl(sc, sc.conf.get(config.TASK_MAX_FAILURES)) {
-      override private[scheduler] lazy val healthTrackerOpt = Some(tracker)
-    }
+    taskScheduler = new TaskSchedulerImpl(sc, sc.conf.get(config.TASK_MAX_FAILURES))
     // Supply offers directly without starting a coarse-grained backend or its RPC endpoint.
     val backend = if (coarseGrained) {
       mock[CoarseGrainedSchedulerBackend]
@@ -3118,6 +3116,8 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       new FakeSchedulerBackend
     }
     setupHelper(backend)
+    taskScheduler.healthTrackerOpt = Some(tracker)
+    taskScheduler
   }
 
   private def excludeExecutorForAccounting(scheduler: TaskSchedulerImpl): Unit =

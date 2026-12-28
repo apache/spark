@@ -1512,16 +1512,17 @@ private class DecommissionTestTaskScheduler(sc: SparkContext)
 
   val exclusionClock = new ManualClock()
 
-  override private[scheduler] lazy val healthTrackerOpt: Option[HealthTracker] =
-    if (HealthTracker.isExcludeOnFailureEnabled(sc.conf)) {
-      val allocationClient = sc.schedulerBackend match {
+  override def initialize(backend: SchedulerBackend): Unit = {
+    super.initialize(backend)
+    // Replace the tracker created by initialize with one driven by exclusionClock.
+    healthTrackerOpt = healthTrackerOpt.map { _ =>
+      val allocationClient = backend match {
         case client: ExecutorAllocationClient => Some(client)
         case _ => None
       }
-      Some(new HealthTracker(sc.listenerBus, sc.conf, allocationClient, exclusionClock))
-    } else {
-      None
+      new HealthTracker(sc.listenerBus, sc.conf, allocationClient, exclusionClock)
     }
+  }
 }
 
 private class DecommissionTestSchedulerBackend(
