@@ -36,6 +36,22 @@ Spark SQL provides `spark.read().csv("file_name")` to read a file or directory o
 
 </div>
 
+## UUID columns
+
+With `spark.sql.uuidType.enabled=true`, declare a CSV column as `UUID` in a reader schema
+or in `from_csv`. Spark accepts 32 hexadecimal digits in either case, with or without the
+standard UUID hyphens. CSV files and `to_csv` write lowercase, hyphenated text.
+
+```sql
+SELECT to_csv(from_csv('00112233445566778899AABBCCDDEEFF', 'id UUID'));
+-- 00112233-4455-6677-8899-aabbccddeeff
+```
+
+CSV whitespace and `nullValue` options apply before UUID parsing. Malformed values follow
+the CSV parse mode. CSV files require scalar columns. Inference and `schema_of_csv` keep
+canonical UUID text as `STRING`. Ordinary numeric inference still applies to all-digit input.
+Declare UUID directory partitions in the schema to read them as UUIDs.
+
 ## Data Source Option
 
 Data source options of CSV can be set via:

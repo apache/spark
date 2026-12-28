@@ -24,7 +24,7 @@ import org.apache.hadoop.mapreduce._
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.ExprUtils
-import org.apache.spark.sql.catalyst.util.CompressionCodecs
+import org.apache.spark.sql.catalyst.util.{CompressionCodecs, TypeUtils}
 import org.apache.spark.sql.catalyst.xml.{StaxXmlParser, XmlOptions}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources._
@@ -154,8 +154,10 @@ case class XmlFileFormat() extends TextBasedFileFormat with DataSourceRegister {
 
     case ArrayType(elementType, _) => supportDataType(elementType)
 
-    case MapType(keyType, valueType, _) =>
-      supportDataType(keyType) && supportDataType(valueType)
+    case mt @ MapType(keyType, valueType, _) =>
+      // XML names are strings. A UUID-bearing map must have keys the reader can recover.
+      (keyType.isInstanceOf[StringType] || !TypeUtils.containsUuid(mt)) &&
+        supportDataType(keyType) && supportDataType(valueType)
 
     case udt: UserDefinedType[_] => supportDataType(udt.sqlType)
 

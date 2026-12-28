@@ -36,6 +36,23 @@ Spark SQL provides `spark.read().xml("file_1_path","file_2_path")` to read a fil
 
 </div>
 
+## UUID values
+
+With `spark.sql.uuidType.enabled=true`, declare a field as `UUID` in a reader schema or in
+`from_xml`. Spark accepts 32 hexadecimal digits in either case, with or without the standard
+UUID hyphens. XML files and `to_xml` write lowercase, hyphenated text for elements and
+attributes. With the default attribute prefix, `_id` represents the `id` attribute.
+
+```sql
+SELECT to_xml(from_xml('<row id="00112233445566778899AABBCCDDEEFF"/>', '_id UUID'));
+-- <ROW id="00112233-4455-6677-8899-aabbccddeeff"/>
+```
+
+The `ignoreSurroundingSpaces` and `nullValue` options apply before UUID parsing. Malformed
+values follow the XML parse mode. For nested UUIDs, use elements for structs and arrays
+and string keys for maps. Inference and `schema_of_xml` keep canonical UUID text as `STRING`.
+Declare UUID directory partitions in the schema to read them as UUIDs.
+
 ## Data Source Option
 
 Data source options of XML can be set via:

@@ -28,8 +28,9 @@ import org.apache.hadoop.shaded.com.ctc.wstx.stax.WstxOutputFactory
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.ToStringBase
-import org.apache.spark.sql.catalyst.util.{ArrayData, DateFormatter, DateTimeUtils, MapData, TimeFormatter, TimestampFormatter}
+import org.apache.spark.sql.catalyst.util.{ArrayData, DateFormatter, DateTimeUtils, MapData, TimeFormatter, TimestampFormatter, TypeUtils, UuidUtils}
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types._
 import org.apache.spark.types.variant.VariantUtil
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String, VariantVal}
@@ -177,7 +178,13 @@ class StaxXmlGenerator(
           gen.writeAttribute(name.substring(options.attributePrefix.length), _)
         }
       case _ if name.startsWith(options.attributePrefix) && name != options.valueTag =>
-        gen.writeAttribute(name.substring(options.attributePrefix.length), v.toString)
+        val text = UserDefinedType.sqlType(dt) match {
+          case UuidType => UuidUtils.fromBytes(v.asInstanceOf[Array[Byte]]).toString
+          // A complex value cannot be encoded as a single UUID attribute.
+          case t if TypeUtils.containsUuid(t) => throw QueryExecutionErrors.notSupportTypeError(t)
+          case _ => v.toString
+        }
+        gen.writeAttribute(name.substring(options.attributePrefix.length), text)
 
       // For ArrayType, we just need to write each as XML element.
       case (ArrayType(ty, _), v: ArrayData) =>
@@ -216,6 +223,7 @@ class StaxXmlGenerator(
     case (DecimalType(), v: Decimal) => gen.writeCharacters(v.toString)
     case (ByteType, v: Byte) => gen.writeCharacters(v.toString)
     case (BooleanType, v: Boolean) => gen.writeCharacters(v.toString)
+    case (UuidType, v: Array[Byte]) => gen.writeCharacters(UuidUtils.fromBytes(v).toString)
     case (BinaryType, v: Array[Byte]) => gen.writeCharacters(binaryFormatter(v).toString)
 
     // For the case roundtrip in reading and writing XML files, [[ArrayType]] cannot have

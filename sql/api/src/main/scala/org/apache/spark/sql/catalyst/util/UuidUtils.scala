@@ -31,8 +31,11 @@ private[spark] object UuidUtils {
    * or malformed input. Does not check the UUID version or variant.
    */
   def parse(input: UTF8String): Array[Byte] = {
-    if (input == null) return null
-    val text = input.trimAll()
+    if (input == null) null else parseExact(input.trimAll())
+  }
+
+  /** Parse a non-null field after its format has applied any whitespace options. */
+  private[sql] def parseExact(text: UTF8String): Array[Byte] = {
     val length = text.numBytes()
     if (length != 32 && length != 36) return null
 

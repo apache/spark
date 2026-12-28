@@ -287,6 +287,9 @@ class UnivocityParser(
         CharVarcharUtils.applyTextParseSemantics(UTF8String.fromString(s), dt)
       }
 
+    case UuidType => (d: String) =>
+      nullSafeDatum(d, name, nullable, options)(UTF8StringUtils.toUuidExact)
+
     case _: BinaryType => (d: String) =>
       nullSafeDatum(d, name, nullable, options)(_.getBytes)
 

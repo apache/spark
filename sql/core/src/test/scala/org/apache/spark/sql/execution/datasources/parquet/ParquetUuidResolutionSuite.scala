@@ -361,7 +361,8 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
           createDeclaredTable(dir, schema)
         }
         withSQLConf(preview -> enabled.toString) {
-          val unsupported = if (enabled) Seq("csv") else Seq("parquet", "json")
+          val supported = Seq("parquet", "json", "csv", "xml")
+          val unsupported = if (enabled) Seq("orc") else supported
           for (format <- unsupported) {
             val err = intercept[AnalysisException](sql(s"CREATE TABLE dst LIKE src USING $format"))
             val expected = if (enabled) "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE"
@@ -369,13 +370,14 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
             assert(err.getCondition == expected, err.getMessage)
             assert(!spark.catalog.tableExists("dst"))
           }
-          if (enabled) {
-            sql("CREATE TABLE dst LIKE src USING json")
+          for (format <- Seq("json", "csv") if enabled) {
+            sql(s"CREATE TABLE dst LIKE src USING $format")
             assert(spark.table("dst").schema == schema)
             val row = Row(UUID.fromString(id))
             spark.createDataFrame(java.util.Collections.singletonList(row), schema)
               .write.insertInto("dst")
             checkAnswer(spark.table("dst"), row)
+            sql("DROP TABLE dst")
           }
         }
       }

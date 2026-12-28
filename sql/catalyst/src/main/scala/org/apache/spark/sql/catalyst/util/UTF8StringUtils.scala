@@ -59,6 +59,17 @@ object UTF8StringUtils {
     bytes
   }
 
+  // CSV and XML handle nulls before conversion. Throw on malformed text so that the
+  // parser's mode, independent of ANSI mode, decides how to handle the record.
+  private[sql] def toUuidExact(field: String): Array[Byte] = {
+    val text = UTF8String.fromString(field)
+    val bytes = UuidUtils.parseExact(text)
+    if (bytes == null) {
+      throw QueryExecutionErrors.invalidInputSyntaxForCastError(text, StringType, UuidType, null)
+    }
+    bytes
+  }
+
   private def withException[A](
       f: => A,
       context: QueryContext,

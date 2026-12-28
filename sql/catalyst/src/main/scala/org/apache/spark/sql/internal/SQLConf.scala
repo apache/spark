@@ -1030,7 +1030,7 @@ object SQLConf {
         "try_variant_array_append. A stored existence default containing native VARIANT UUIDs " +
         "can be decoded regardless of this setting if the column type contains VARIANT " +
         "and declares no UUID. It also enables UUID schemas, JVM values, SQL typed literals " +
-        "and explicit character casts. Only Parquet and JSON support UUID data columns. " +
+        "and explicit character casts. Parquet, JSON, CSV and XML support UUID data columns. " +
         "Spark file tables support UUID directory partitions regardless of file format. " +
         "Hive SerDe tables do not support UUID partition columns. " +
         "Schema JSON can always be decoded, regardless of this setting.")

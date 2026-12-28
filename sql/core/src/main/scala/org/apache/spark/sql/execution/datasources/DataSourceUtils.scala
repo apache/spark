@@ -39,6 +39,7 @@ import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.{JsonFileFormat, JsonUtils}
 import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat, ParquetOptions}
+import org.apache.spark.sql.execution.datasources.v2.csv.CSVDataSourceV2
 import org.apache.spark.sql.execution.datasources.v2.json.JsonDataSourceV2
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetDataSourceV2
 import org.apache.spark.sql.execution.datasources.xml.XmlFileFormat
@@ -165,21 +166,29 @@ object DataSourceUtils extends PredicateHelper {
       schema: StructType,
       conf: SQLConf,
       provider: Option[Class[_]] = None): Unit = {
-    def matches(name: String, v1: Class[_], v2: Class[_]): Boolean =
-      provider.fold(format.equalsIgnoreCase(name))(c => v1.isAssignableFrom(c) || v2 == c)
+    def matches(name: String, v1: Class[_], v2: Class[_]*): Boolean =
+      provider.fold(format.equalsIgnoreCase(name))(c => v1.isAssignableFrom(c) || v2.contains(c))
+
+    def checkFields(supports: DataType => Boolean): Unit = {
+      schema.foreach { field =>
+        if (!supports(field.dataType)) {
+          throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format, field)
+        }
+      }
+    }
 
     if (!conf.isUuidTypeEnabled) {
       checkNoUuidWrite(format, schema)
-    } else if (matches("json", classOf[JsonFileFormat], classOf[JsonDataSourceV2])) {
-      if (TypeUtils.containsUuid(schema)) {
-        schema.foreach { field =>
-          if (!JsonUtils.supportsDataType(field.dataType)) {
-            throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format, field)
-          }
-        }
+    } else if (TypeUtils.containsUuid(schema)) {
+      if (matches("json", classOf[JsonFileFormat], classOf[JsonDataSourceV2])) {
+        checkFields(JsonUtils.supportsDataType)
+      } else if (matches("csv", classOf[CSVFileFormat], classOf[CSVDataSourceV2])) {
+        checkFields(CSVFileFormat().supportDataType)
+      } else if (matches("xml", classOf[XmlFileFormat])) {
+        checkFields(XmlFileFormat().supportDataType)
+      } else if (!matches("parquet", classOf[ParquetFileFormat], classOf[ParquetDataSourceV2])) {
+        checkNoUuidWrite(format, schema)
       }
-    } else if (!matches("parquet", classOf[ParquetFileFormat], classOf[ParquetDataSourceV2])) {
-      checkNoUuidWrite(format, schema)
     }
   }
 

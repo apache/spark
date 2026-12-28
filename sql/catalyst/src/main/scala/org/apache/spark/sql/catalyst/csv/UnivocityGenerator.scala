@@ -23,7 +23,7 @@ import com.univocity.parsers.csv.CsvWriter
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{SpecializedGetters, ToStringBase}
-import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils, IntervalStringStyles, IntervalUtils, TimeFormatter, TimestampFormatter}
+import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils, IntervalStringStyles, IntervalUtils, TimeFormatter, TimestampFormatter, UuidUtils}
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -110,6 +110,9 @@ class UnivocityGenerator(
       (getter, ordinal) =>
         IntervalUtils.toDayTimeIntervalString(
           getter.getLong(ordinal), IntervalStringStyles.ANSI_STYLE, start, end)
+
+    case UuidType =>
+      (getter, ordinal) => UuidUtils.fromBytes(getter.getBinary(ordinal)).toString
 
     case udt: UserDefinedType[_] => makeConverter(udt.sqlType)
 

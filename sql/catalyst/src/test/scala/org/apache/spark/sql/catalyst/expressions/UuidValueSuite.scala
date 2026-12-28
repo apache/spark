@@ -596,13 +596,15 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     }
   }
 
-  test("text serializers that cannot render UUID yet reject it at analysis") {
+  test("text serializers validate UUID positions and the preview at analysis") {
     val tz = Some("UTC")
     val struct = new StructType().add("id", UuidType)
     val nested = new StructType().add("s", struct)
     val array = new StructType().add("ids", ArrayType(UuidType))
     val mapKey = new StructType().add("m", MapType(UuidType, IntegerType))
     val structKey = new StructType().add("m", MapType(struct, IntegerType))
+    val wrappedKey = new StructType().add("u",
+      new PythonUserDefinedType(MapType(UuidType, IntegerType), "test.Map", ""))
     def unsupportedInput(fn: String, dt: DataType): TypeCheckResult =
       DataTypeMismatch(
         errorSubClass = "UNSUPPORTED_INPUT_TYPE",
@@ -612,19 +614,32 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
         errorSubClass = "CANNOT_CONVERT_TO_JSON",
         messageParameters = Map("name" -> toSQLId(name), "type" -> toSQLType(dt)))
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
-      Seq(struct, nested, array, mapKey, structKey).foreach { dt =>
+      Seq(struct, nested, array, mapKey, structKey, wrappedKey).foreach { dt =>
         val input = Literal.create(null, dt)
-        assert(StructsToCsv(Map.empty, input, tz).checkInputDataTypes() ==
-          unsupportedInput("to_csv", dt))
-        assert(StructsToXml(Map.empty, input, tz).checkInputDataTypes() ==
-          unsupportedInput("to_xml", dt))
+        val csv = StructsToCsv(Map.empty, input, tz).checkInputDataTypes()
+        val xml = StructsToXml(Map.empty, input, tz).checkInputDataTypes()
+        if (dt == mapKey || dt == structKey || dt == wrappedKey) {
+          assert(csv == unsupportedInput("to_csv", dt))
+          assert(xml == unsupportedInput("to_xml", dt))
+        } else {
+          assert(csv.isSuccess)
+          assert(xml.isSuccess)
+        }
         assert(FormatString(Literal("%s"), input).checkInputDataTypes() ==
           unsupportedInput("format_string", dt))
       }
-      // An attribute field of to_xml is rejected like any other UUID field.
       val attr = new StructType().add("_attr", UuidType)
-      assert(StructsToXml(Map.empty, Literal.create(null, attr), tz).checkInputDataTypes() ==
-        unsupportedInput("to_xml", attr))
+      val attribute = StructsToXml(Map.empty, Literal.create(null, attr), tz)
+      assert(attribute.checkInputDataTypes().isSuccess)
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        for (dt <- Seq(struct, nested, array, attr)) {
+          val input = Literal.create(null, dt)
+          assert(StructsToCsv(Map.empty, input, tz).checkInputDataTypes() ==
+            unsupportedInput("to_csv", dt))
+          assert(StructsToXml(Map.empty, input, tz).checkInputDataTypes() ==
+            unsupportedInput("to_xml", dt))
+        }
+      }
       // A top-level UUID argument of format_string and printf.
       assert(FormatString(Literal("%s"), Literal(values.head)).checkInputDataTypes() ==
         unsupportedInput("format_string", UuidType))

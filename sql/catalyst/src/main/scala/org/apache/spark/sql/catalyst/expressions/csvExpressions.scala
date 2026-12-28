@@ -288,10 +288,10 @@ case class StructsToCsv(
 
   private def isSupportedDataType(dataType: DataType): Boolean = dataType match {
     case _: VariantType => false
-    // The CSV writer cannot render a UUID value yet: it would print a byte array's JVM identity.
-    case _: UuidType => false
+    case UuidType => SQLConf.get.isUuidTypeEnabled
     case array: ArrayType => isSupportedDataType(array.elementType)
-    case map: MapType => isSupportedDataType(map.keyType) && isSupportedDataType(map.valueType)
+    case MapType(key, value, _) =>
+      !containsUuid(key) && isSupportedDataType(key) && isSupportedDataType(value)
     case st: StructType => st.map(_.dataType).forall(dt => isSupportedDataType(dt))
     case udt: UserDefinedType[_] => isSupportedDataType(udt.sqlType)
     case _ => true
@@ -328,7 +328,11 @@ case class StructsToCsv(
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val structsToCsv = ctx.addReferenceObj("structsToCsv", this)
-    nullSafeCodeGen(ctx, ev,
-      eval => s"${ev.value} = (UTF8String) $structsToCsv.converter().apply($eval);")
+    // Univocity can return null for a non-null struct with a single null field.
+    nullSafeCodeGen(ctx, ev, eval =>
+      s"""
+         |${ev.value} = (UTF8String) $structsToCsv.converter().apply($eval);
+         |${ev.isNull} = ${ev.value} == null;
+       """.stripMargin)
   }
 }

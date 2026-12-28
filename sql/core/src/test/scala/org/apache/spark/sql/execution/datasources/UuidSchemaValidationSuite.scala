@@ -27,8 +27,11 @@ import org.apache.spark.sql.catalyst.expressions.{ExprUtils, Literal, UuidAsStri
 import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
+import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat, ParquetUuidTestUDT}
+import org.apache.spark.sql.execution.datasources.v2.csv.CSVTable
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetTable
+import org.apache.spark.sql.execution.datasources.xml.XmlFileFormat
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -37,8 +40,8 @@ import org.apache.spark.util.Utils
 
 class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
 
-  gridTest("UUID storage cannot be rendered as a byte array identity")(
-      Seq("format_string('%s', id)", "to_xml(named_struct('_id', id))")) { expr =>
+  test("format_string cannot render UUID storage as a byte array identity") {
+    val expr = "format_string('%s', id)"
     for (dt <- Seq(UuidType, new ParquetUuidTestUDT)) {
       withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
         val schema = new StructType().add("id", dt)
@@ -67,7 +70,7 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62609: Parquet and JSON accept UUID values with the preview enabled") {
+  test("SPARK-62609: file formats accept UUIDs only in supported positions") {
     val types = Seq(
       UuidType,
       new ParquetUuidTestUDT,
@@ -79,23 +82,30 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
       for (dataType <- types) {
         DataSource.validateSchema("Parquet", new StructType().add("id", dataType), SQLConf.get)
       }
-      for (dataType <- types if dataType != MapType(UuidType, StringType)) {
-        DataSource.validateSchema("JSON", new StructType().add("id", dataType), SQLConf.get)
-      }
-      for (format <- Seq("CSV", "XML", "ORC"); dataType <- types) {
-        val expectedType = dataType match {
-          case _: ParquetUuidTestUDT => """UDT("UUID")"""
-          case _ => s""""${dataType.sql}""""
+      for (format <- Seq("JSON", "XML", "CSV", "ORC"); dataType <- types) {
+        val supported = format match {
+          case "JSON" | "XML" => dataType != MapType(UuidType, StringType)
+          case "CSV" => dataType == UuidType || dataType.isInstanceOf[ParquetUuidTestUDT]
+          case _ => false
         }
-        checkError(
-          exception = intercept[AnalysisException] {
-            DataSource.validateSchema(format, new StructType().add("id", dataType), SQLConf.get)
-          },
-          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
-          parameters = Map(
-            "columnName" -> "`id`",
-            "columnType" -> expectedType,
-            "format" -> format))
+        val schema = new StructType().add("id", dataType)
+        if (supported) {
+          DataSource.validateSchema(format, schema, SQLConf.get)
+        } else {
+          val expectedType = dataType match {
+            case _: ParquetUuidTestUDT => """UDT("UUID")"""
+            case _ => s""""${dataType.sql}""""
+          }
+          checkError(
+            exception = intercept[AnalysisException] {
+              DataSource.validateSchema(format, schema, SQLConf.get)
+            },
+            condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+            parameters = Map(
+              "columnName" -> "`id`",
+              "columnType" -> expectedType,
+              "format" -> format))
+        }
       }
       DataSource.validateSchema(
         "JSON", new StructType().add("id", StringType).add("raw", BinaryType), SQLConf.get)
@@ -105,16 +115,18 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
   test("SPARK-62609: V1 UUID write checks use the resolved file format") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val schema = new StructType().add("id", UuidType)
-      val json = new JsonFileFormat {
-        override def toString: String = "RenamedJson"
+      for (format <- Seq(
+          new JsonFileFormat { override def toString: String = "RenamedJson" },
+          new CSVFileFormat { override def toString: String = "RenamedCsv" },
+          new XmlFileFormat { override def toString: String = "RenamedXml" })) {
+        DataSource.validateSchema(format, schema, SQLConf.get)
+        DataSourceUtils.verifySchema(format, schema)
       }
-      DataSource.validateSchema(json, schema, SQLConf.get)
-      DataSourceUtils.verifySchema(json, schema)
-      val csv = new CSVFileFormat {
-        override def toString: String = "JSON"
+      val orc = new OrcFileFormat {
+        override def toString: String = "CSV"
       }
       val error = intercept[AnalysisException] {
-        DataSource.validateSchema(csv, schema, SQLConf.get)
+        DataSource.validateSchema(orc, schema, SQLConf.get)
       }
       assert(error.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
     }
@@ -294,9 +306,9 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
   test("SPARK-62609: V1 CREATE TABLE still rejects unsupported UUID data columns") {
     withSQLConf(
         SQLConf.UUID_TYPE_ENABLED.key -> "true",
-        SQLConf.USE_V1_SOURCE_LIST.key -> "csv") {
+        SQLConf.USE_V1_SOURCE_LIST.key -> "orc") {
       withTable("t") {
-        val e = intercept[AnalysisException](sql("CREATE TABLE t (u UUID) USING csv"))
+        val e = intercept[AnalysisException](sql("CREATE TABLE t (u UUID) USING orc"))
         assert(e.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
         assert(!spark.catalog.tableExists("t"))
       }
@@ -318,14 +330,19 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62609: V2 Parquet batch writes accept UUID data columns only with the preview") {
+  gridTest("SPARK-62609: V2 batch writes accept UUID data columns only with the preview")(
+      Seq("Parquet", "CSV")) { format =>
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTempPath { dir =>
         // DataFrameWriter falls back to V1 for file sources, so use the V2 write builder directly.
         val schema = new StructType().add("u", UuidType)
         val options = CaseInsensitiveStringMap.empty()
-        val table = ParquetTable("t", spark, options, Seq(dir.getCanonicalPath), Some(schema),
-          classOf[ParquetFileFormat])
+        val paths = Seq(dir.getCanonicalPath)
+        val table = if (format == "CSV") {
+          CSVTable("t", spark, options, paths, Some(schema), classOf[CSVFileFormat])
+        } else {
+          ParquetTable("t", spark, options, paths, Some(schema), classOf[ParquetFileFormat])
+        }
         val info = LogicalWriteInfoImpl("query-id", schema, options)
         val write = table.newWriteBuilder(info).build()
         withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
@@ -335,7 +352,7 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
             parameters = Map(
               "columnName" -> "`u`",
               "columnType" -> "\"UUID\"",
-              "format" -> "Parquet"))
+              "format" -> format))
           assert(!dir.exists())
         }
         assert(table.newWriteBuilder(info).build().toBatch() != null)
@@ -733,13 +750,13 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTempPath { dir =>
         val path = dir.getCanonicalPath
-        spark.range(2).write.csv(path)
+        spark.range(2).write.orc(path)
         val input = sql(s"SELECT UUID '$partitionId' AS p, CAST(NULL AS UUID) AS value")
         val error = intercept[AnalysisException] {
-          input.write.mode("overwrite").partitionBy("p").csv(path)
+          input.write.mode("overwrite").partitionBy("p").orc(path)
         }
         assert(error.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
-        checkAnswer(spark.read.csv(path), Seq(Row("0"), Row("1")))
+        checkAnswer(spark.read.orc(path), spark.range(2).toDF())
       }
     }
   }

@@ -18,8 +18,9 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, GenericInternalRow, ToPrettyString}
 import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -126,7 +127,24 @@ class FailureSafeParser[IN](
 
   private def throwMalformedRecordsDetectedInRecordParsingError(
       e: BadRecordException, cause: Throwable): Nothing = {
-    throw QueryExecutionErrors.malformedRecordsDetectedInRecordParsingError(
-      toResultRow(e.partialResults().headOption, e.record).toString, cause)
+    val row = toResultRow(e.partialResults().headOption, e.record)
+    // InternalRow.toString would print byte array identities for successfully parsed UUIDs
+    // when another field fails. Use the schema to render those fields, including nested ones.
+    val record = if (TypeUtils.containsUuid(schema)) {
+      val zone = Some(SQLConf.get.sessionLocalTimeZone)
+      schema.indices.map { i =>
+        val dt = schema(i).dataType
+        if (row.isNullAt(i)) {
+          null
+        } else if (TypeUtils.containsUuid(dt)) {
+          ToPrettyString(BoundReference(i, dt, nullable = true), zone).eval(row)
+        } else {
+          row.get(i, dt)
+        }
+      }.mkString("[", ",", "]")
+    } else {
+      row.toString
+    }
+    throw QueryExecutionErrors.malformedRecordsDetectedInRecordParsingError(record, cause)
   }
 }

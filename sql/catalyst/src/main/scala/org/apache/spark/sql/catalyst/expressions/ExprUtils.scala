@@ -34,7 +34,7 @@ import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, Quer
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{AbstractMapType, StringTypeWithCollation}
 import org.apache.spark.sql.types.{DataType, FileType, MapType, SqlObjectType, StringType,
-  StructType, VariantType}
+  StructType, UserDefinedType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 
 object ExprUtils extends EvalHelper with QueryErrorsBase {
@@ -197,6 +197,10 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
     val isInvalid = schema.existsRecursively {
       // XML field names must be StringType
       case MapType(keyType, _, _) if !keyType.isInstanceOf[StringType] => true
+      // existsRecursively does not visit a UDT's storage type. A UUID key there would
+      // otherwise be serialized as a byte array identity.
+      case udt: UserDefinedType[_] if TypeUtils.containsUuid(udt.sqlType) =>
+        checkXmlSchema(udt.sqlType).isFailure
       case _ => false
     }
     if (isInvalid) {

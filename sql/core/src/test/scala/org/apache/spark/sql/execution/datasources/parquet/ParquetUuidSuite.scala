@@ -714,7 +714,7 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
           assert(!spark.catalog.tableExists("uuid_dest"))
         }
         val e = intercept[AnalysisException] {
-          sql("CREATE TABLE uuid_dest LIKE uuid_src USING csv")
+          sql("CREATE TABLE uuid_dest LIKE uuid_src USING orc")
         }
         assert(e.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE", e.getMessage)
         assert(!spark.catalog.tableExists("uuid_dest"))

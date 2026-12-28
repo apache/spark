@@ -37,11 +37,11 @@ import com.google.common.io.ByteStreams
 import org.apache.hadoop.hdfs.BlockMissingException
 import org.apache.hadoop.security.AccessControlException
 
-import org.apache.spark.{SparkIllegalArgumentException, SparkUpgradeException}
+import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException, SparkUpgradeException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ExprUtils, GenericInternalRow, ToStringBase}
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, BadRecordException, CharVarcharUtils, DateFormatter, DropMalformedMode, FailureSafeParser, GenericArrayData, MapData, ParseMode, PartialResultArrayException, PartialResultException, PermissiveMode, TimeFormatter, TimestampFormatter}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, BadRecordException, CharVarcharUtils, DateFormatter, DropMalformedMode, FailureSafeParser, GenericArrayData, MapData, ParseMode, PartialResultArrayException, PartialResultException, PermissiveMode, TimeFormatter, TimestampFormatter, TypeUtils, UTF8StringUtils}
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
 import org.apache.spark.sql.catalyst.xml.StaxXmlParser.convertStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -394,6 +394,12 @@ class StaxXmlParser(
     }
 
     (parser.peek, dataType) match {
+      // Consume the complete field before parsing. A malformed UUID must not leave its
+      // end tag in the stream, which would hide the remaining fields of the row.
+      case (_: StartElement | _: Characters, dt) if UserDefinedType.sqlType(dt) == UuidType =>
+        convertTo(
+          StaxXmlParserUtils.currentStructureAsString(parser, startElementName, options),
+          UuidType)
       case (_: StartElement, dt: DataType) =>
         convertComplicatedType(dt, startElementName, attributes)
       case (_: EndElement, dt: StringType) =>
@@ -695,7 +701,16 @@ class StaxXmlParser(
         }
 
         case c: Characters if !c.isWhiteSpace =>
-          addOrUpdate(row, schema, options.valueTag, c.getData)
+          try {
+            addOrUpdate(row, schema, options.valueTag, c.getData)
+          } catch {
+            // Recover malformed UUID value tags like UUID attributes and child elements.
+            // Preserve the existing error handling for all other value tags.
+            case e: SparkRuntimeException if e.getCondition == "CAST_INVALID_INPUT" &&
+                schema.getFieldIndex(options.valueTag).exists(i =>
+                  TypeUtils.containsUuid(schema(i).dataType)) =>
+              badRecordException = badRecordException.orElse(Some(e))
+          }
 
         case _: EndElement | _: EndDocument =>
           shouldStop = true
@@ -805,6 +820,7 @@ class StaxXmlParser(
         case DoubleType => signSafeToDouble(value)
         case BooleanType => castTo(value, BooleanType)
         case dt: StringType => castTo(value, dt)
+        case dt if UserDefinedType.sqlType(dt) == UuidType => UTF8StringUtils.toUuidExact(value)
         case BinaryType => castTo(value, BinaryType)
         case DateType => castTo(value, DateType)
         case TimestampType => castTo(value, TimestampType)

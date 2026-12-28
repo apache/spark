@@ -160,6 +160,14 @@ class DataFrameReader private[sql](sparkSession: SparkSession)
     json(sparkSession.createDataset(jsonRDD)(Encoders.STRING))
   }
 
+  // Dataset readers bypass file format validation. Check on the driver before any RDD action.
+  private def checkUuidSchema(): Unit = {
+    if (!sparkSession.sessionState.conf.isUuidTypeEnabled &&
+        userSpecifiedSchema.exists(TypeUtils.containsUuid)) {
+      throw QueryCompilationErrors.unsupportedUuidTypeError()
+    }
+  }
+
   /** @inheritdoc */
   def json(jsonDataset: sql.Dataset[String]): DataFrame = {
     val conf = sparkSession.sessionState.conf
@@ -175,9 +183,7 @@ class DataFrameReader private[sql](sparkSession: SparkSession)
         "the json(Dataset[String]) API")
     }
     userSpecifiedSchema.foreach(checkJsonSchema)
-    if (!conf.isUuidTypeEnabled && userSpecifiedSchema.exists(TypeUtils.containsUuid)) {
-      throw QueryCompilationErrors.unsupportedUuidTypeError()
-    }
+    checkUuidSchema()
     val schema = userSpecifiedSchema.map {
       case s if !SQLConf.get.getConf(
         SQLConf.LEGACY_RESPECT_NULLABILITY_IN_TEXT_DATASET_CONVERSION) => s.asNullable
@@ -208,6 +214,7 @@ class DataFrameReader private[sql](sparkSession: SparkSession)
 
   /** @inheritdoc */
   def csv(csvDataset: sql.Dataset[String]): DataFrame = {
+    checkUuidSchema()
     val parsedOptions: CSVOptions = new CSVOptions(
       extraOptions.toMap,
       sparkSession.sessionState.conf.csvColumnPruning,
@@ -284,6 +291,7 @@ class DataFrameReader private[sql](sparkSession: SparkSession)
       sparkSession.sessionState.conf.columnNameOfCorruptRecord)
 
     userSpecifiedSchema.foreach(checkXmlSchema)
+    checkUuidSchema()
 
     val schema = userSpecifiedSchema.map {
       case s if !SQLConf.get.getConf(
