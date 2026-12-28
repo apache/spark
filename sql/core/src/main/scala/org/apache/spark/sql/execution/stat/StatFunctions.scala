@@ -171,16 +171,10 @@ object StatFunctions extends Logging {
       StringType,
       "crossTabulatePivotValue",
       Seq(ExpressionUtils.expression(col(col2).cast("string")))))
-    // For FILE only, a value whose STRING cast is NULL shares the null row or column with a
-    // NULL FILE. For other types, retain the existing rule based on whether the input itself is
-    // NULL, so that crosstab of other types keeps its existing results.
-    def key(name: String, value: Column): Column = {
-      if (df.resolve(name).dataType.isInstanceOf[FileType]) {
-        coalesce(value, lit("null"))
-      } else {
-        when(isnull(col(name)), "null").otherwise(value)
-      }
-    }
+    // Name a key "null" only when its input value is NULL. A non-NULL FILE cast reads its content
+    // or fails, so FILE needs no special handling.
+    def key(name: String, value: Column): Column =
+      when(isnull(col(name)), "null").otherwise(value)
     val groupName = s"${col1}_$col2"
     // collectPivotValues sorts by the pivot expression again after distinct(), which would read
     // each file again. Projecting the keys first avoids that extra read.

@@ -408,6 +408,14 @@ class DataFrameStatSuite extends SharedSparkSession {
     }
   }
 
+  test("crosstab with an unknown column fails with an unresolved column error") {
+    val df = Seq(("x", "y")).toDF("a", "b")
+    val error = intercept[AnalysisException] {
+      df.stat.crosstab("missing", "b").collect()
+    }
+    assert(error.getCondition === "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+  }
+
   test("SPARK-62938: crosstab counts values that are not valid UTF-8") {
     // crosstab casts the BINARY values to STRING values that are not valid UTF-8. Each one is
     // counted under a column named with U+FFFD for each ill-formed subsequence, so X'61FF'
