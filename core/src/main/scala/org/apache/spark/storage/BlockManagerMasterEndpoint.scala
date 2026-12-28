@@ -841,13 +841,7 @@ class BlockManagerMasterEndpoint(
     if (blockId == null) {
       None
     } else {
-      blockManagerInfo.get(blockManagerId).flatMap { bmi =>
-        if (bmi.blocks.containsKey(blockId)) {
-          Some(bmi.blocks.get(blockId))
-        } else {
-          None
-        }
-      }
+      blockManagerInfo.get(blockManagerId).flatMap(_.getStatus(blockId))
     }
   }
 
