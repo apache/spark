@@ -194,8 +194,8 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession {
         }
       }
     }
-    // 'b' and 'B' are the most frequent value only when they count as one.
-    withObjects(5, "object('s', CAST(substr('aabBb', id + 1, 1) AS STRING COLLATE UTF8_LCASE))") {
+    // 'b' is the most frequent value only when 'b' and 'B' count as one; otherwise 'a' is.
+    withObjects(7, "object('s', CAST(substr('aaabBbB', id + 1, 1) AS STRING COLLATE UTF8_LCASE))") {
       onEachPath {
         checkAnswer(sql("SELECT lower(mode(o).s) FROM t"), Row("b"))
       }
