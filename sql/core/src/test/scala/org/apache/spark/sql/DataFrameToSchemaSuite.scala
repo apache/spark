@@ -393,4 +393,47 @@ class DataFrameToSchemaSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("SPARK-62184: OBJECT values in other types, with and without codegen") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", LongType),
+      StructField("n", new StructType().add("x", ArrayType(LongType))).withComment("c")))
+    val schema = new StructType()
+      .add("o", objectType)
+      .add("m", MapType(StringType, objectType))
+      .add("s", new StructType().add("o", objectType))
+    Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+        val df = spark.range(2)
+          .selectExpr("object('a', id, 'n', named_struct('x', array(id))) AS v", "id")
+          .selectExpr("IF(id = 1, NULL, v) AS o", "map('k', v) AS m", "named_struct('o', v) AS s")
+        def value(id: Long): Row = Row(id, Row(Seq(id)))
+        checkAnswer(df.to(schema), Seq(
+          Row(value(0), Map("k" -> value(0)), Row(value(0))),
+          Row(null, Map("k" -> value(1)), Row(value(1)))))
+      }
+    }
+  }
+
+  test("SPARK-62184: OBJECT attributes keep the metadata that the schema does not overwrite") {
+    withTable("t") {
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        sql("CREATE TABLE t(c CHAR(5) COMMENT 'x') USING parquet")
+        sql("INSERT INTO t VALUES ('ab')")
+        val df = sql("SELECT object('c', c) AS o, array(object('n', object('c', c))) AS l FROM t")
+        val attribute = StructField("c", StringType)
+        val objectType = SqlObjectType(Array(attribute))
+        val result = df.to(new StructType()
+          .add("o", SqlObjectType(Array(attribute.withComment("y"))))
+          .add("l", ArrayType(SqlObjectType(Array(StructField("n", objectType))))))
+        assert(result.select("o.c").schema.head.getComment() === Some("y"))
+        // A CHAR is compared with padding, which its metadata tells.
+        checkAnswer(result.selectExpr("o.c AS c").where("c = 'ab'"), Row("ab   "))
+        checkAnswer(result.selectExpr("l[0].n.c AS c").where("c = 'ab'"), Row("ab   "))
+      }
+    }
+  }
 }
