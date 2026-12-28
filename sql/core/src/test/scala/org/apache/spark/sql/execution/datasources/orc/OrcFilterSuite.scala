@@ -1072,4 +1072,14 @@ class OrcFilterSuite extends OrcTest with SharedSparkSession {
     assert(OrcFilters.getPredicateLeafType(CharType(5)) === PredicateLeaf.Type.STRING)
     assert(OrcFilters.getPredicateLeafType(VarcharType(7)) === PredicateLeaf.Type.STRING)
   }
+
+  test("SPARK-63290: filter pushdown - column names that consist only of digits") {
+    import org.apache.spark.sql.sources._
+
+    val topLevel = new StructType().add("2", IntegerType)
+    assert(OrcFilters.createFilter(topLevel, Seq(GreaterThan("`2`", 100))).isEmpty)
+
+    val nested = new StructType().add("a", topLevel)
+    assert(OrcFilters.createFilter(nested, Seq(GreaterThan("a.`2`", 100))).isDefined)
+  }
 }
