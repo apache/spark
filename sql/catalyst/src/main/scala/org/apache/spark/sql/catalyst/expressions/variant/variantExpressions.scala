@@ -129,10 +129,10 @@ case class IsVariantNull(child: Expression) extends UnaryExpression
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - Convert a nested input (array/map/struct) into a variant where maps and structs are converted to variant objects which are unordered unlike SQL structs. Input maps can only have string keys.",
+  usage = "_FUNC_(expr) - Convert a nested input (array/map/struct/object) into a variant where maps, structs and objects are converted to variant objects which are unordered unlike SQL structs. Input maps can only have string keys.",
   arguments = """
     Arguments:
-      * expr - A nested value of array, map, or struct type. Maps must have string keys. Nested
+      * expr - A nested value of array, map, struct, or object type. Maps must have string keys. Nested
           values of any type are allowed.
   """,
   examples = """
@@ -158,7 +158,7 @@ case class ToVariantObject(child: Expression)
   // Only accept nested types at the root but any types can be nested inside.
   override def checkInputDataTypes(): TypeCheckResult = {
     val checkResult: Boolean = child.dataType match {
-      case _: StructType | _: ArrayType | _: MapType =>
+      case StructLike(_) | _: ArrayType | _: MapType =>
         VariantGet.checkDataType(child.dataType, allowStructsAndMaps = true)
       case _ => false
     }
@@ -749,7 +749,7 @@ case object VariantGet {
     case MapType(_: CharType | _: VarcharType, _, _) => false
     case MapType(_: StringType, valueType, _) if allowStructsAndMaps =>
         checkDataType(valueType, allowStructsAndMaps, allowFileType)
-    case StructType(fields) if allowStructsAndMaps =>
+    case StructLike(fields) if allowStructsAndMaps =>
         fields.forall(f => checkDataType(f.dataType, allowStructsAndMaps, allowFileType))
     case FileType(FileTypeMode.UNKNOWN) => allowFileType && allowStructsAndMaps
     case _ => false
@@ -885,6 +885,22 @@ case object VariantGet {
     }
     val variantType = v.getType
     if (variantType == Type.NULL) return null
+
+    def castObject(fields: Array[StructField], getFieldIndex: String => Option[Int]): Any = {
+      if (variantType == Type.OBJECT) {
+        val row = new GenericInternalRow(fields.length)
+        for (i <- 0 until v.objectSize()) {
+          val field = v.getFieldAtIndex(i)
+          getFieldIndex(field.key).foreach { idx =>
+            row.update(idx, cast(field.value, fields(idx).dataType, castArgs))
+          }
+        }
+        row
+      } else {
+        invalidCast()
+      }
+    }
+
     if (variantType == Type.UUID) {
       // A VARIANT UUID can only be cast to the default STRING type.
       if (dataType == StringType) {
@@ -970,21 +986,8 @@ case object VariantGet {
         } else {
           invalidCast()
         }
-      case st @ StructType(fields) =>
-        if (variantType == Type.OBJECT) {
-          val row = new GenericInternalRow(fields.length)
-          for (i <- 0 until v.objectSize()) {
-            val field = v.getFieldAtIndex(i)
-            st.getFieldIndex(field.key) match {
-              case Some(idx) =>
-                row.update(idx, cast(field.value, fields(idx).dataType, castArgs))
-              case _ =>
-            }
-          }
-          row
-        } else {
-          invalidCast()
-        }
+      case st @ StructType(fields) => castObject(fields, st.getFieldIndex)
+      case o @ SqlObjectType(fields) => castObject(fields, o.getFieldIndex)
       // An object casts to a FILE by the names of its public fields, matched case-insensitively.
       // A missing field is NULL, and other keys, including `inline`, are ignored: a string in a
       // variant does not hold the bytes of `inline`, and the internal field cannot be set this
