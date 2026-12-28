@@ -2448,6 +2448,30 @@ Project [variablereference(system.session.var1=NAMED_STRUCT('a', 4, 'b', 1)) AS 
 
 
 -- !query
+SET VARIABLE var1 = named_struct('a', 6, 'b', 1)
+-- !query analysis
+SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 4, 'b', 1))]
++- Project [named_struct(a, 6, b, 1) AS var1#x]
+   +- OneRowRelation
+
+
+-- !query
+SET VARIABLE var1 = DEFAULT
+-- !query analysis
+SetVariable [variablereference(system.session.var1=[0,6,1])]
++- Project [assertnestednotnull(DEFAULT#x) AS var1#x]
+   +- Project [cast([4,1] as struct<a:int,b:int>) AS DEFAULT#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT var1
+-- !query analysis
+Project [variablereference(system.session.var1=[0,4,1]) AS var1#x]
++- OneRowRelation
+
+
+-- !query
 SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', 1)
 -- !query analysis
 org.apache.spark.SparkRuntimeException
@@ -2622,6 +2646,37 @@ Project [a#x]
 
 
 -- !query
+CREATE TEMPORARY FUNCTION returns_not_null() RETURNS STRUCT<a: INT NOT NULL> RETURN var2
+-- !query analysis
+CreateSQLFunctionCommand returns_not_null, STRUCT<a: INT NOT NULL>, var2, false, true, false, false
+
+
+-- !query
+CREATE TEMPORARY FUNCTION returns_not_null_t() RETURNS TABLE(s STRUCT<a: INT NOT NULL>) RETURN SELECT var2
+-- !query analysis
+CreateSQLFunctionCommand returns_not_null_t, s STRUCT<a: INT NOT NULL>, SELECT var2, true, true, false, false
+
+
+-- !query
+SELECT returns_not_null()
+-- !query analysis
+Project [returns_not_null() AS returns_not_null()#x]
++- Project
+   +- OneRowRelation
+
+
+-- !query
+SELECT * FROM returns_not_null_t()
+-- !query analysis
+Project [s#x]
++- SQLFunctionNode returns_not_null_t
+   +- SubqueryAlias returns_not_null_t
+      +- Project [assertnestednotnull(cast(var2#x as struct<a:int>)) AS s#x]
+         +- Project [variablereference(system.session.var2=NAMED_STRUCT('a', 2)) AS var2#x]
+            +- OneRowRelation
+
+
+-- !query
 DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2
 -- !query analysis
 CreateVariable default(assertnestednotnull(cast(variablereference(system.session.var2=NAMED_STRUCT('a', 2)) as struct<a:int>)), sql='var2'), true
@@ -2676,6 +2731,25 @@ Project [a#x]
 
 
 -- !query
+SELECT returns_not_null()
+-- !query analysis
+Project [returns_not_null() AS returns_not_null()#x]
++- Project
+   +- OneRowRelation
+
+
+-- !query
+SELECT * FROM returns_not_null_t()
+-- !query analysis
+Project [s#x]
++- SQLFunctionNode returns_not_null_t
+   +- SubqueryAlias returns_not_null_t
+      +- Project [assertnestednotnull(cast(var2#x as struct<a:int>)) AS s#x]
+         +- Project [variablereference(system.session.var2=[1,0]) AS var2#x]
+            +- OneRowRelation
+
+
+-- !query
 DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2
 -- !query analysis
 org.apache.spark.SparkRuntimeException
@@ -2693,6 +2767,18 @@ SELECT var1, var3
 -- !query analysis
 Project [variablereference(system.session.var1=[0,2]) AS var1#x, variablereference(system.session.var3=NAMED_STRUCT('a', 2)) AS var3#x]
 +- OneRowRelation
+
+
+-- !query
+DROP TEMPORARY FUNCTION returns_not_null
+-- !query analysis
+DropFunctionCommand returns_not_null, false, true
+
+
+-- !query
+DROP TEMPORARY FUNCTION returns_not_null_t
+-- !query analysis
+DropFunctionCommand returns_not_null_t, false, true
 
 
 -- !query

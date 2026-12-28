@@ -2636,6 +2636,30 @@ struct<var1:struct<a:int,b:int>>
 
 
 -- !query
+SET VARIABLE var1 = named_struct('a', 6, 'b', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = DEFAULT
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1
+-- !query schema
+struct<var1:struct<a:int,b:int>>
+-- !query output
+{"a":4,"b":1}
+
+
+-- !query
 SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', 1)
 -- !query schema
 struct<>
@@ -2829,6 +2853,38 @@ struct<a:int>
 
 
 -- !query
+CREATE TEMPORARY FUNCTION returns_not_null() RETURNS STRUCT<a: INT NOT NULL> RETURN var2
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TEMPORARY FUNCTION returns_not_null_t() RETURNS TABLE(s STRUCT<a: INT NOT NULL>) RETURN SELECT var2
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT returns_not_null()
+-- !query schema
+struct<returns_not_null():struct<a:int>>
+-- !query output
+{"a":2}
+
+
+-- !query
+SELECT * FROM returns_not_null_t()
+-- !query schema
+struct<s:struct<a:int>>
+-- !query output
+{"a":2}
+
+
+-- !query
 DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2
 -- !query schema
 struct<>
@@ -2898,6 +2954,36 @@ org.apache.spark.SparkRuntimeException
 
 
 -- !query
+SELECT returns_not_null()
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nreturns_not_null\na\n"
+  }
+}
+
+
+-- !query
+SELECT * FROM returns_not_null_t()
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\ns\na\n"
+  }
+}
+
+
+-- !query
 DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2
 -- !query schema
 struct<>
@@ -2918,6 +3004,22 @@ SELECT var1, var3
 struct<var1:struct<a:int>,var3:struct<a:int>>
 -- !query output
 {"a":2}	{"a":2}
+
+
+-- !query
+DROP TEMPORARY FUNCTION returns_not_null
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY FUNCTION returns_not_null_t
+-- !query schema
+struct<>
+-- !query output
+
 
 
 -- !query
