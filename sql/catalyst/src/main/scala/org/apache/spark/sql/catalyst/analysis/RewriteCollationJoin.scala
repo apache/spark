@@ -90,12 +90,7 @@ object RewriteCollationJoin extends Rule[LogicalPlan] {
     }.toImmutableArraySeq)
     val value = str.dataType match {
       case _: SqlObjectType =>
-        // Only the types of the attributes change. Their nullability must stay the same, as the
-        // fields of `struct` are nullable if `str` is.
-        val attributes = fields.zip(struct.dataType.fields).map { case (attribute, key) =>
-          attribute.copy(dataType = key.dataType)
-        }
-        CreateObjectValue(struct, SqlObjectType(attributes))
+        CreateObjectValue(struct, SqlObjectType(struct.dataType.fields))
       case _ => struct
     }
     if (str.nullable) {

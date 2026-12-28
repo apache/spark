@@ -528,25 +528,9 @@ y_q	{"c":"x"}	2
 -- !query
 SELECT arrays_overlap(array(object('c', c)), array(object('c', s))) FROM object_char
 -- !query schema
-struct<>
+struct<arrays_overlap(array(object(c, c)), array(object(c, s))):boolean>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "dataType" : "\"OBJECT<c: STRING>\"",
-    "functionName" : "`arrays_overlap`",
-    "sqlExpr" : "\"arrays_overlap(array(object(c, c)), array(object(c, s)))\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 67,
-    "fragment" : "arrays_overlap(array(object('c', c)), array(object('c', s)))"
-  } ]
-}
+false
 
 
 -- !query

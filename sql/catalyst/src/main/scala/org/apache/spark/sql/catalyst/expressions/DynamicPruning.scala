@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, HintInfo, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.trees.UnaryLike
+import org.apache.spark.sql.types.DataType
 
 trait DynamicPruning extends Predicate
 
@@ -102,7 +103,12 @@ case class DynamicPruningSubquery(
       // DynamicPruningSubquery should only have a single broadcasting key since
       // there are no usage for multiple broadcasting keys at the moment.
       broadcastKeyIndices.size == 1 &&
-      child.dataType == buildKeys(broadcastKeyIndices.head).dataType
+      // Like for the keys of a hash join, only the values must be comparable: names and metadata
+      // of nested fields, and nullability, can differ or be changed by the optimizer.
+      DataType.equalsStructurally(
+        child.dataType.asNullable,
+        buildKeys(broadcastKeyIndices.head).dataType.asNullable,
+        ignoreNullability = true)
   }
 
   final override def nodePatternsInternal(): Seq[TreePattern] = Seq(DYNAMIC_PRUNING_SUBQUERY)

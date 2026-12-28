@@ -84,10 +84,32 @@ class ExtractEquiJoinKeysSuite extends SparkFunSuite with SQLConfHelper {
 
   test("SPARK-62163: OBJECT equalities are join keys") {
     val objectType = SqlObjectType(Array(StructField("x", IntegerType)))
-    // Also when the OBJECT is nested in another type, or the storage of a UDT.
+    // Also when the OBJECT is nested in another type.
+    Seq(objectType, ArrayType(objectType), new StructType().add("o", objectType))
+      .foreach(checkKeys)
+  }
+
+  test("SPARK-62163: values of a user-defined type stored as an OBJECT are not join keys") {
+    // Nothing normalizes such a value, so that equal ones could have different hashes.
     val udt = new ExampleObjectUDT
-    Seq(objectType, ArrayType(objectType), new StructType().add("o", objectType), udt,
-      ArrayType(udt)).foreach(checkKeys)
+    Seq(udt, ArrayType(udt), SqlObjectType(Array(StructField("u", udt)))).foreach { dt =>
+      val l = AttributeReference("l", dt)()
+      val r = AttributeReference("r", dt)()
+      val left = LocalRelation(a, l)
+      val right = LocalRelation(z, r)
+      Seq(EqualTo(l, r), EqualNullSafe(l, r)).foreach { equality =>
+        val join = left.join(right, Inner, Some(equality && a === z)).asInstanceOf[Join]
+        assert(keysOf(join) === ((Seq(a), Seq(z), Some(equality))))
+        assert(AsOfJoin.extractEquiJoinKeys(equality && a === z, left, right) ===
+          ((Seq(a), Seq(z), Some(equality))))
+      }
+      val equality = EqualTo(l, r)
+      val anti = left.join(right, LeftAnti, Some(Or(equality, IsNull(equality))))
+        .asInstanceOf[Join]
+      withSQLConf(SQLConf.OPTIMIZE_NULL_AWARE_ANTI_JOIN.key -> "true") {
+        assert(ExtractSingleColumnNullAwareAntiJoin.unapply(anti) === None)
+      }
+    }
   }
 
   private def checkKeys(dt: DataType): Unit = {

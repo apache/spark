@@ -444,7 +444,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
       // can be found from the join condition.
       if (domainAttrMap.size == domainAttrs.size) {
         val groupingExprs = domainAttrs.map(domainAttrMap)
-        // Domain joins group outer references, which OBJECT hashing does not support.
+        // Outer references of type OBJECT are not supported as the keys of a domain join yet.
         rejectObjectCorrelationKeys(groupingExprs)
         val aggregateExprs = groupingExprs.zip(domainAttrs).map {
           // Rebuild the aliases.

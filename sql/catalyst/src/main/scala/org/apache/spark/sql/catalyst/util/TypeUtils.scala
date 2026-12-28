@@ -49,6 +49,16 @@ object TypeUtils extends QueryErrorsBase {
     case _ => false
   }
 
+  /**
+   * Whether the type contains a user-defined type that is stored as an OBJECT. Such a value can't
+   * be a join key: neither the normalization of floating point numbers nor the rewrite of
+   * collated strings looks into a user-defined type, so equal values could have different hashes.
+   */
+  def hasUdtOfObjectType(dt: DataType): Boolean = dt.existsRecursively {
+    case udt: UserDefinedType[_] => hasObjectType(udt.sqlType)
+    case _ => false
+  }
+
   def checkForOrderingExpr(dt: DataType, caller: String): TypeCheckResult = {
     if (RowOrdering.isOrderable(dt)) {
       TypeCheckResult.TypeCheckSuccess

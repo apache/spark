@@ -17,11 +17,27 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, CodegenObjectFactoryMode}
+import scala.jdk.CollectionConverters._
+
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, CodegenObjectFactoryMode, DynamicPruningSubquery}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types._
+
+private class ObjectBacked(val d: Double) extends Serializable
+
+/** A user-defined type that is stored as an OBJECT. */
+private class ObjectBackedUDT extends UserDefinedType[ObjectBacked] {
+  override def sqlType: DataType = SqlObjectType(Array(StructField("d", DoubleType, false)))
+  override def serialize(value: ObjectBacked): Any = InternalRow(value.d)
+  override def deserialize(datum: Any): ObjectBacked = datum match {
+    case row: InternalRow => new ObjectBacked(row.getDouble(0))
+  }
+  override def userClass: Class[ObjectBacked] = classOf[ObjectBacked]
+}
 
 /** Tests for joins with OBJECT values as keys. */
 class SqlObjectJoinSuite extends QueryTest with SharedSparkSession with AdaptiveSparkPlanHelper {
@@ -212,6 +228,87 @@ class SqlObjectJoinSuite extends QueryTest with SharedSparkSession with Adaptive
         checkAnswer(df, Seq(0L, 2L, 4L, 6L, 8L).map(id => Row(id, id)))
         assert(df.queryExecution.optimizedPlan.exists(_.expressions.exists(
           _.exists(_.isInstanceOf[BloomFilterMightContain]))), df.queryExecution)
+      }
+    }
+  }
+
+  test("SPARK-62163: keys with attributes from columns that have metadata") {
+    withTable("t", "u") {
+      withObjectConf() {
+        sql("CREATE TABLE t (id INT, x INT COMMENT 'c', s VARCHAR(5)) USING parquet")
+        sql("CREATE TABLE u (id INT, x INT, s STRING) USING parquet")
+        Seq("t", "u").foreach { table =>
+          sql(s"INSERT INTO $table VALUES (1, 1, 'a'), (2, 2, 'b'), (3, NULL, NULL)")
+        }
+      }
+      // The OBJECTs of the rows with id 3 are equal, as NULL attributes are.
+      Seq(
+        // The optimizer removes the cast, so that the attribute gets the comment of the column.
+        "object('a', int(l.x)) = object('a', r.x)",
+        "object('a', l.x) = object('a', r.x)",
+        "object('a', l.s) = object('a', r.s)",
+        "object('a', l.x) <=> object('a', r.x)",
+        "object('a', l.s) <=> object('a', r.s)",
+        "array(object('a', l.x)) <=> array(object('a', r.x))"
+      ).foreach { condition =>
+        checkJoin(s"SELECT HINT l.id, r.id FROM t l JOIN u r ON $condition",
+          Seq(Row(1, 1), Row(2, 2), Row(3, 3)))
+      }
+    }
+  }
+
+  test("SPARK-62163: dynamic partition pruning with OBJECT and STRUCT keys") {
+    withTable("fact", "dim") {
+      withObjectConf(
+          SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+          SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false") {
+        sql("CREATE TABLE fact (id BIGINT, p INT COMMENT 'c') USING parquet PARTITIONED BY (p)")
+        sql("INSERT INTO fact SELECT id, int(id % 10) FROM range(100)")
+        sql("CREATE TABLE dim USING parquet AS SELECT int(id) AS k, id AS v FROM range(10)")
+        Seq("object", "named_struct").foreach { constructor =>
+          Seq(
+            ("f.p", "d.k"),
+            // The first value is simplified to one that is NOT NULL.
+            ("f.p", "IF(1 = 1, coalesce(d.k, 0), NULL)"),
+            ("int(f.p)", "d.k")
+          ).foreach { case (left, right) =>
+            val query =
+              s"""SELECT f.id FROM fact f JOIN dim d
+                 |ON $constructor('p', $left) = $constructor('p', $right) WHERE d.v = 3
+                 |""".stripMargin
+            withClue(query) {
+              val df = sql(query)
+              checkAnswer(df, (0 until 10).map(i => Row(i * 10L + 3)))
+              assert(df.queryExecution.optimizedPlan.exists(_.expressions.exists(
+                _.exists(_.isInstanceOf[DynamicPruningSubquery]))), df.queryExecution)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62163: a user-defined type that is stored as an OBJECT is not a key") {
+    // -0.0 equals 0.0, but nothing normalizes them in a user-defined type.
+    val schema = new StructType().add("id", IntegerType).add("o", new ObjectBackedUDT)
+    withTempView("t", "u") {
+      withObjectConf() {
+        Seq("t" -> 0.0D, "u" -> -0.0D).foreach { case (view, zero) =>
+          val rows = Seq(Row(1, new ObjectBacked(zero)), Row(2, new ObjectBacked(1.0D)))
+          spark.createDataFrame(rows.asJava, schema).createOrReplaceTempView(view)
+        }
+      }
+      withAndWithoutCodegen {
+        joins.map(_._1).foreach { hint =>
+          Seq("l.o = r.o", "l.o <=> r.o").foreach { condition =>
+            withClue(s"$hint, $condition: ") {
+              checkAnswer(
+                sql(s"SELECT /*+ $hint(r) */ l.id, r.id FROM t l JOIN u r ON $condition"),
+                Seq(Row(1, 1), Row(2, 2)))
+            }
+          }
+        }
+        checkAnswer(sql("SELECT id FROM t WHERE o NOT IN (SELECT o FROM u)"), Nil)
       }
     }
   }
