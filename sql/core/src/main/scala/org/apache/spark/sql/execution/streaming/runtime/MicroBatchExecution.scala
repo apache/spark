@@ -32,6 +32,7 @@ import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.{ResolveDeduplicate, V2Reference}
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, CurrentBatchTimestamp, CurrentDate, CurrentTimestamp, CurrentTimestampNanos, FileSourceMetadataAttribute, LocalTimestamp, LocalTimestampNanos}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{KllMergeAggBigint, KllMergeAggDouble, KllMergeAggFloat}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, AsOfJoin, Deduplicate, DeduplicateWithinWatermark, Distinct, FlatMapGroupsInPandasWithState, FlatMapGroupsWithState, GlobalLimit, Join, LeafNode, LocalRelation, LogicalPlan, Project, StreamSourceAwareLogicalPlan, TransformWithState, TransformWithStateInPySpark}
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
@@ -321,6 +322,24 @@ class MicroBatchExecution(
       withDedupKeys(analyzedPlan)
     }
 
+    // SPARK-61368: kll_merge_agg reads its k rule from the session when it is resolved, but its
+    // state was built with the rule of the offset log. So the query takes that rule: a checkpoint
+    // from before the rule keeps the old one, and a new query uses the session value.
+    val kllMergeAggFirstInputK = initialLatestOffsetSeq.flatMap { case (_, offsetSeq) =>
+      offsetSeq.metadataOpt.flatMap { metadata =>
+        OffsetSeqMetadata.readValueOpt(metadata, SQLConf.LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K)
+          .map(_.toBoolean)
+      }
+    }.getOrElse(streamConf.getConf(SQLConf.LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K))
+    val planWithKllMergeAggRule = planWithDedupKeys.transformAllExpressionsWithSubqueries {
+      case k: KllMergeAggBigint if k.legacyFirstInputK != kllMergeAggFirstInputK =>
+        k.copy(legacyFirstInputK = kllMergeAggFirstInputK)
+      case k: KllMergeAggFloat if k.legacyFirstInputK != kllMergeAggFirstInputK =>
+        k.copy(legacyFirstInputK = kllMergeAggFirstInputK)
+      case k: KllMergeAggDouble if k.legacyFirstInputK != kllMergeAggFirstInputK =>
+        k.copy(legacyFirstInputK = kllMergeAggFirstInputK)
+    }
+
     // Before any source is created, so that a lookup join that cannot be planned stops the query
     // with no source to stop.
     ExternalLookupJoinStartupCheck(sparkSessionForStream, planWithDedupKeys,
@@ -333,7 +352,7 @@ class MicroBatchExecution(
     import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
     lazy val columnsAndFiltersOfSources = StreamingV2ScanPushDown.columnsAndFiltersOfSources(
       sparkSessionForStream, planWithDedupKeys, initialLatestOffsetSeq.flatMap(_._2.metadataOpt))
-    val _logicalPlan = planWithDedupKeys.transform {
+    val _logicalPlan = planWithKllMergeAggRule.transform {
       case streamingRelation @ StreamingRelation(
           dataSourceV1, sourceName, output, sourceIdentifyingName) =>
         toExecutionRelationMap.getOrElseUpdate(streamingRelation, {
