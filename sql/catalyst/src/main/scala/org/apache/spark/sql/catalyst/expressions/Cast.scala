@@ -543,6 +543,15 @@ object Cast extends QueryErrorsBase {
   val USER_SPECIFIED_CAST = new TreeNodeTag[Unit]("user_specified_cast")
 
   /**
+   * Marks the canonicalized form of a resolved cast, which stays resolved. A canonicalized
+   * attribute is nullable, and that can make a nested value of the child nullable where the type
+   * of the cast is NOT NULL. Making this type nullable instead would be wrong: the nullability of
+   * a field decides whether TRY_CAST returns NULL for the field or for the whole value.
+   */
+  private val RESOLVED_BEFORE_CANONICALIZATION =
+    TreeNodeTag[Unit]("resolved_before_canonicalization")
+
+  /**
    * Marks a user CAST that `ApplyDefaultCollation` rebuilt without [[USER_SPECIFIED_CAST]], so it
    * is still told apart from a cast the analyzer added.
    */
@@ -1484,29 +1493,27 @@ case class Cast(
   // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it is
   // a user CAST or a variable assignment, such as a DECLARE default, between types that contain an
   // OBJECT, only once its case sensitivity is recorded. Otherwise behave like Expression.resolved.
-  override lazy val resolved: Boolean =
-    childrenResolved && checkInputDataTypes().isSuccess &&
+  override lazy val resolved: Boolean = childrenResolved && (
+    containsTag(Cast.RESOLVED_BEFORE_CANONICALIZATION) ||
+      checkInputDataTypes().isSuccess &&
       (!needsTimeZone || timeZoneId.isDefined) &&
       !(Cast.lacksCaseSensitivity(this) &&
-        child.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+        child.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])))
 
   override lazy val canonicalized: Expression = {
     val basic = withNewChildren(Seq(child.canonicalized)).asInstanceOf[Cast]
-    val withoutTimeZone = if (timeZoneId.isDefined && !needsTimeZone) {
-      basic.copy(timeZoneId = None)
+    val result = if (timeZoneId.isDefined && !needsTimeZone) {
+      // The tags must stay, as a cast between OBJECT types is only valid with them, and
+      // canonicalized plans need resolved casts.
+      val withoutTimeZone = basic.withTimeZone(null)
+      withoutTimeZone.copyTagsFrom(basic)
+      withoutTimeZone
     } else {
       basic
     }
-    // A canonicalized attribute is nullable, which can make a nested value of the child nullable
-    // and a cast to a type where this value is NOT NULL invalid.
-    val result = if (resolved && !withoutTimeZone.resolved) {
-      withoutTimeZone.copy(dataType = dataType.asNullable)
-    } else {
-      withoutTimeZone
+    if (resolved && (result ne this)) {
+      result.setTagValue(Cast.RESOLVED_BEFORE_CANONICALIZATION, ())
     }
-    // The tags must stay, as a cast between OBJECT types is only valid with them, and
-    // canonicalized plans need resolved casts.
-    if (result ne basic) result.copyTagsFrom(basic)
     result
   }
 

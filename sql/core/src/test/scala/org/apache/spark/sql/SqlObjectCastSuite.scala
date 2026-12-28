@@ -134,8 +134,34 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
         ).foreach { notNull =>
           checkAnswer(sql(s"SELECT count(DISTINCT $notNull) FROM range(4)"), Row(2))
         }
+        // The types of the two casts must stay the same.
+        def notNull(value: String): String =
+          s"CAST(object('a', $value) AS OBJECT<a STRING NOT NULL>)"
+        Seq(s"array(${notNull("id & 1")}, ${notNull("1")})",
+            s"IF(id > 1, ${notNull("id & 1")}, ${notNull("1")})").foreach { value =>
+          checkAnswer(sql(s"SELECT count(DISTINCT $value) FROM range(4)"), Row(2))
+        }
       }
     }
+  }
+
+  test("SPARK-62168: casts to types that differ in nested nullability stay different") {
+    // The cast fails for every value. TRY_CAST then returns NULL for a nullable field, and for the
+    // whole STRUCT if the field is NOT NULL.
+    val value = "named_struct('a', date_add(DATE'2020-01-01', CAST(id AS INT) + 2000000000))"
+    val notNull = s"TRY_CAST($value AS STRUCT<a: TIMESTAMP NOT NULL>)"
+    val nullable = s"TRY_CAST($value AS STRUCT<a: TIMESTAMP>)"
+    checkAnswer(sql(s"SELECT max($notNull), max($nullable) FROM range(3)"), Row(null, Row(null)))
+    checkAnswer(sql(s"SELECT max($nullable), max($notNull) FROM range(3)"), Row(Row(null), null))
+    checkAnswer(
+      sql(s"SELECT count(DISTINCT $notNull), count(DISTINCT $nullable) FROM range(3)"), Row(0, 1))
+    checkAnswer(sql(s"SELECT $notNull, $nullable FROM range(3) GROUP BY ALL"),
+      Row(null, Row(null)))
+
+    val e = intercept[AnalysisException](sql(
+      """SELECT CAST(object('a', id & 1) AS OBJECT<a STRING>), count(1) FROM range(4)
+        |GROUP BY CAST(object('a', id & 1) AS OBJECT<a STRING NOT NULL>)""".stripMargin))
+    assert(e.getCondition === "MISSING_AGGREGATION")
   }
 
   test("SPARK-62168: other casts of OBJECT values stay rejected") {
