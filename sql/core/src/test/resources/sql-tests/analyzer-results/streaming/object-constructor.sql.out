@@ -246,10 +246,10 @@ SELECT l.id AS id, r.id AS other
 FROM STREAM(streaming_sql_object_constructor_source) AS l
 JOIN STREAM(streaming_sql_object_constructor_source) AS r
   ON object('id', l.id) = object('ID', CAST(r.id AS BIGINT))
-  AND object('id', IF(1 = 1, l.id, NULL)) = object('id', IF(r.id = 9, NULL, r.id))
+  AND object('id', IF(1 = 1, coalesce(l.id, 0), NULL)) = object('id', IF(r.id = 9, NULL, r.id))
 -- !query analysis
 ~Project [id#x AS id#x, id#x AS other#x]
-+- ~Join Inner, ((cast(object(id, id#x) as object<id:bigint>) = cast(object(ID, cast(id#x as bigint)) as object<id:bigint>)) AND (object(id, if ((1 = 1)) id#x else cast(null as int)) = object(id, if ((id#x = 9)) cast(null as int) else id#x)))
++- ~Join Inner, ((cast(object(id, id#x) as object<id:bigint>) = cast(object(ID, cast(id#x as bigint)) as object<id:bigint>)) AND (object(id, if ((1 = 1)) coalesce(id#x, 0) else cast(null as int)) = object(id, if ((id#x = 9)) cast(null as int) else id#x)))
    :- ~SubqueryAlias l
    :  +- ~SubqueryAlias spark_catalog.default.streaming_sql_object_constructor_source
    :     +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_object_constructor_source], [id#x], name=<Unassigned>

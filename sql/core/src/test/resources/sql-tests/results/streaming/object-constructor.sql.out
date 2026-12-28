@@ -278,7 +278,7 @@ SELECT l.id AS id, r.id AS other
 FROM STREAM(streaming_sql_object_constructor_source) AS l
 JOIN STREAM(streaming_sql_object_constructor_source) AS r
   ON object('id', l.id) = object('ID', CAST(r.id AS BIGINT))
-  AND object('id', IF(1 = 1, l.id, NULL)) = object('id', IF(r.id = 9, NULL, r.id))
+  AND object('id', IF(1 = 1, coalesce(l.id, 0), NULL)) = object('id', IF(r.id = 9, NULL, r.id))
 -- !query schema
 struct<>
 -- !query output
