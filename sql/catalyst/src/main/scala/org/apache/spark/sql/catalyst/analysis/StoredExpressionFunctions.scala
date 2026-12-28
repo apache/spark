@@ -71,8 +71,7 @@ object StoredExpressionFunctions {
     FunctionRegistry.builtin.functionExists(FunctionIdentifier(name)) &&
       // While OBJECT is disabled, the name still refers to a function of the user.
       (SQLConf.get.objectTypeEnabled ||
-        !(name.equalsIgnoreCase("object") || name.equalsIgnoreCase("object_append") ||
-          name.equalsIgnoreCase("object_pick")))
+        !FunctionRegistry.isObjectFunction(name))
 
   private def qualifyBuiltin(f: UnresolvedFunction): UnresolvedFunction = f.copy(nameParts =
     Seq(CatalogManager.SYSTEM_CATALOG_NAME, CatalogManager.BUILTIN_NAMESPACE) ++ f.nameParts)

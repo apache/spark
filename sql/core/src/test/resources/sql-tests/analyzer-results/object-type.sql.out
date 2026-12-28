@@ -1205,6 +1205,424 @@ SetCommand (spark.sql.caseSensitive,Some(false))
 
 
 -- !query
+SELECT object_delete(object('a', 1, 'b', 'x', 'c', 2.5), 'b')
+-- !query analysis
+Project [object_delete(object(a, 1, b, x, c, 2.5), b) AS object_delete(object(a, 1, b, x, c, 2.5), b)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT typeof(object_delete(object('a', 1, 'b', 'x', 'c', 2.5), 'b'))
+-- !query analysis
+Project [typeof(object_delete(object(a, 1, b, x, c, 2.5), b)) AS typeof(object_delete(object(a, 1, b, x, c, 2.5), b))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_delete(object('a', 1, 'b', 'x', 'c', 2.5), 'c', 'a')
+-- !query analysis
+Project [object_delete(object(a, 1, b, x, c, 2.5), c, a) AS object_delete(object(a, 1, b, x, c, 2.5), c, a)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_delete(object('Camel', 1, 'b', 2), concat('CA', 'mel'))
+-- !query analysis
+Project [object_delete(object(Camel, 1, b, 2), concat(CA, mel)) AS object_delete(object(Camel, 1, b, 2), concat(CA, mel))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_delete(object('a', 1, 'n', object('a', 2, 'b', CAST(NULL AS INT))), 'a')
+-- !query analysis
+Project [object_delete(object(a, 1, n, object(a, 2, b, cast(null as int))), a) AS object_delete(object(a, 1, n, object(a, 2, b, CAST(NULL AS INT))), a)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_delete(object('a', 1), 'a') AS o, object_delete(object('a', 1), 'a') IS NULL
+-- !query analysis
+Project [object_delete(object(a, 1), a) AS o#x, isnull(object_delete(object(a, 1), a)) AS (object_delete(object(a, 1), a) IS NULL)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT typeof(object_delete(object('a', 1), 'a'))
+-- !query analysis
+Project [typeof(object_delete(object(a, 1), a)) AS typeof(object_delete(object(a, 1), a))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_delete(CAST(NULL AS OBJECT<a INT>), 'a')
+-- !query analysis
+Project [object_delete(cast(null as object<a:int>), a) AS object_delete(CAST(NULL AS OBJECT<a: INT>), a)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_delete(CAST(NULL AS OBJECT<a INT, b STRING>), 'b')
+-- !query analysis
+Project [object_delete(cast(null as object<a:int,b:string>), b) AS object_delete(CAST(NULL AS OBJECT<a: INT, b: STRING>), b)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT typeof(object_delete(CAST(NULL AS OBJECT<a INT NOT NULL, b STRING>), 'b'))
+-- !query analysis
+Project [typeof(object_delete(cast(null as object<a:int,b:string>), b)) AS typeof(object_delete(CAST(NULL AS OBJECT<a: INT NOT NULL, b: STRING>), b))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT id, object_delete(IF(id = 1, NULL, object('a', id, 'b', id * 10)), 'a') FROM range(3)
+  ORDER BY id
+-- !query analysis
+Sort [id#xL ASC NULLS FIRST], true
++- Project [id#xL, object_delete(if ((id#xL = cast(1 as bigint))) cast(null as object<a:bigint,b:bigint>) else object(a, id#xL, b, (id#xL * cast(10 as bigint))), a) AS object_delete((IF((id = 1), NULL, object(a, id, b, (id * 10)))), a)#x]
+   +- Range (0, 3, step=1)
+
+
+-- !query
+SELECT object_delete(object('a', 1, 'b', 2), 'b').a
+-- !query analysis
+Project [object_delete(object(a, 1, b, 2), b).a AS object_delete(object(a, 1, b, 2), b).a#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_append(object_delete(object('a', 1, 'b', 2), 'a'), 'a', 'x')
+-- !query analysis
+Project [object_append(object_delete(object(a, 1, b, 2), a), a, x) AS object_append(object_delete(object(a, 1, b, 2), a), a, x)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_delete(object('a', 1, 'b', 2), 'a') = object_pick(object('a', 1, 'b', 2), 'b')
+-- !query analysis
+Project [(object_delete(object(a, 1, b, 2), a) = object_pick(object(a, 1, b, 2), b)) AS (object_delete(object(a, 1, b, 2), a) = object_pick(object(a, 1, b, 2), b))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_delete(object('x', id, 'y', 1), 'y') FROM range(2) GROUP BY ROLLUP(id) ORDER BY id
+-- !query analysis
+Project [object_delete(object(x, id, y, 1), y)#x]
++- Sort [id#xL ASC NULLS FIRST], true
+   +- Aggregate [id#xL, spark_grouping_id#xL], [object_delete(object(x, id#xL, y, 1), y) AS object_delete(object(x, id, y, 1), y)#x, id#xL]
+      +- Expand [[id#xL, id#xL, 0], [id#xL, null, 1]], [id#xL, id#xL, spark_grouping_id#xL]
+         +- Project [id#xL, id#xL AS id#xL]
+            +- Range (0, 2, step=1)
+
+
+-- !query
+SELECT object_delete(object('n', array(object('x', id)), 'y', 1), 'y') FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id
+-- !query analysis
+Project [object_delete(object(n, array(object(x, id)), y, 1), y)#x]
++- Sort [id#xL ASC NULLS FIRST], true
+   +- Aggregate [id#xL, spark_grouping_id#xL], [object_delete(object(n, array(object(x, id#xL)), y, 1), y) AS object_delete(object(n, array(object(x, id)), y, 1), y)#x, id#xL]
+      +- Expand [[id#xL, id#xL, 0], [id#xL, null, 1]], [id#xL, id#xL, spark_grouping_id#xL]
+         +- Project [id#xL, id#xL AS id#xL]
+            +- Range (0, 2, step=1)
+
+
+-- !query
+SELECT object_delete(object('a', 1))
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+  "sqlState" : "42605",
+  "messageParameters" : {
+    "actualNum" : "1",
+    "docroot" : "https://spark.apache.org/docs/latest",
+    "expectedNum" : "2 or more",
+    "functionName" : "`object_delete`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 36,
+    "fragment" : "object_delete(object('a', 1))"
+  } ]
+}
+
+
+-- !query
+SELECT object_delete(object('a', 1), 'missing')
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`missing`",
+    "fields" : "`a`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 47,
+    "fragment" : "object_delete(object('a', 1), 'missing')"
+  } ]
+}
+
+
+-- !query
+SELECT object_delete(object('a', 1, 'b', 2), 'a', 'A')
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DUPLICATE_KEY",
+  "sqlState" : "23505",
+  "messageParameters" : {
+    "keyColumn" : "`A`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 54,
+    "fragment" : "object_delete(object('a', 1, 'b', 2), 'a', 'A')"
+  } ]
+}
+
+
+-- !query
+SELECT object_delete(object('a', 1), k) FROM VALUES ('a') AS t(k)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "NON_FOLDABLE_ARGUMENT",
+  "sqlState" : "42K08",
+  "messageParameters" : {
+    "funcName" : "`object_delete`",
+    "paramName" : "`key`",
+    "paramType" : "\"STRING\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 39,
+    "fragment" : "object_delete(object('a', 1), k)"
+  } ]
+}
+
+
+-- !query
+SELECT object_delete(object('a', 1), NULL)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_NULL",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "exprName" : "`key`",
+    "sqlExpr" : "\"NULL\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 42,
+    "fragment" : "object_delete(object('a', 1), NULL)"
+  } ]
+}
+
+
+-- !query
+SELECT object_delete(object('a', 1), '')
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "``",
+    "fields" : "`a`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 40,
+    "fragment" : "object_delete(object('a', 1), '')"
+  } ]
+}
+
+
+-- !query
+SELECT object_delete(object('a', 1), 1)
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "functionName" : "`object_delete`",
+    "inputSql" : "\"1\"",
+    "inputType" : "\"INT\"",
+    "paramIndex" : "second",
+    "requiredType" : "\"STRING\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 39,
+    "fragment" : "object_delete(object('a', 1), 1)"
+  } ]
+}
+
+
+-- !query
+SELECT object_delete(object('n', object('x', 1)), 'n.x')
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`n`.`x`",
+    "fields" : "`n`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 56,
+    "fragment" : "object_delete(object('n', object('x', 1)), 'n.x')"
+  } ]
+}
+
+
+-- !query
+SELECT object_delete(named_struct('a', 1), 'a')
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "functionName" : "`object_delete`",
+    "inputSql" : "\"named_struct(a, 1)\"",
+    "inputType" : "\"STRUCT<a: INT NOT NULL>\"",
+    "paramIndex" : "first",
+    "requiredType" : "\"OBJECT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 47,
+    "fragment" : "object_delete(named_struct('a', 1), 'a')"
+  } ]
+}
+
+
+-- !query
+SELECT object_delete(NULL, 'a')
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "functionName" : "`object_delete`",
+    "inputSql" : "\"NULL\"",
+    "inputType" : "\"VOID\"",
+    "paramIndex" : "first",
+    "requiredType" : "\"OBJECT\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 31,
+    "fragment" : "object_delete(NULL, 'a')"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=true
+-- !query analysis
+SetCommand (spark.sql.caseSensitive,Some(true))
+
+
+-- !query
+SELECT object_delete(object('A', 1, 'a', 2), 'a')
+-- !query analysis
+Project [object_delete(object(A, 1, a, 2), a) AS object_delete(object(A, 1, a, 2), a)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_delete(object('A', 1, 'a', 2), 'a', 'A')
+-- !query analysis
+Project [object_delete(object(A, 1, a, 2), a, A) AS object_delete(object(A, 1, a, 2), a, A)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object_delete(object('a', 1), 'A')
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`A`",
+    "fields" : "`a`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 41,
+    "fragment" : "object_delete(object('a', 1), 'A')"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.objectType.enabled=false
+-- !query analysis
+SetCommand (spark.sql.objectType.enabled,Some(false))
+
+
+-- !query
+SELECT object_delete(named_struct('a', 1), 'a')
+-- !query analysis
+org.apache.spark.SparkException
+{
+  "errorClass" : "FEATURE_NOT_ENABLED",
+  "sqlState" : "56038",
+  "messageParameters" : {
+    "configKey" : "spark.sql.objectType.enabled",
+    "configValue" : "true",
+    "featureName" : "OBJECT type"
+  }
+}
+
+
+-- !query
+SET spark.sql.objectType.enabled=true
+-- !query analysis
+SetCommand (spark.sql.objectType.enabled,Some(true))
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query analysis
+SetCommand (spark.sql.caseSensitive,Some(false))
+
+
+-- !query
 SET spark.sql.ansi.enabled=true
 -- !query analysis
 SetCommand (spark.sql.ansi.enabled,Some(true))
