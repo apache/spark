@@ -39,8 +39,8 @@ import org.apache.parquet.schema.Type.Repetition
 
 import org.apache.spark.sql.catalyst.expressions.variant.{ObjectExtraction, VariantPathParser}
 import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, DateTimeUtils, IntervalUtils}
-import org.apache.spark.sql.catalyst.util.DateTimeConstants.NANOS_PER_MICROS
-import org.apache.spark.sql.catalyst.util.RebaseDateTime.{rebaseGregorianToJulianDays, rebaseGregorianToJulianMicros, RebaseSpec}
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_DAY, NANOS_PER_MICROS}
+import org.apache.spark.sql.catalyst.util.RebaseDateTime.{lastSwitchGregorianDay, lastSwitchGregorianTs, rebaseGregorianToJulianDays, rebaseGregorianToJulianMicros, rebaseJulianToGregorianDays, rebaseJulianToGregorianMicros, RebaseSpec}
 import org.apache.spark.sql.execution.datasources.VariantMetadata
 import org.apache.spark.sql.execution.datasources.parquet.types.ops.{ParquetFilterOps, ParquetTypeOps}
 import org.apache.spark.sql.internal.LegacyBehaviorPolicy
@@ -472,11 +472,52 @@ class ParquetFilters(
         parquetSchemaType.length).filterNot(ops => ops.requiresNameMapping && hasFieldIds)
   }
 
-  private def dateToDays(date: Any): Int = {
-    val gregorianDays = date match {
-      case d: Date => DateTimeUtils.fromJavaDate(d)
-      case ld: LocalDate => DateTimeUtils.localDateToDays(ld)
+  private def toGregorianDays(date: Any): Int = date match {
+    case d: Date => DateTimeUtils.fromJavaDate(d)
+    case ld: LocalDate => DateTimeUtils.localDateToDays(ld)
+  }
+
+  private def toGregorianMicros(timestamp: Any): Long = timestamp match {
+    case i: Instant => DateTimeUtils.instantToMicros(i)
+    case t: Timestamp => DateTimeUtils.fromJavaTimestamp(t)
+  }
+
+  // Parquet compares the pushed value with the stored ones, before Spark rebases them. In the
+  // LEGACY mode this is right only if rebasing keeps the order of the stored values around the
+  // pushed one. It does not around the days that exist in one of the calendars only: the stored
+  // 1000-02-29 and 1000-03-01 are both read as 1000-03-01, and 1582-10-05 to 1582-10-14 cannot be
+  // stored at all. A filter on such a value could skip rows that match it, so it is not pushed.
+  private def canRebaseDate(date: Any): Boolean = {
+    datetimeRebaseSpec.mode != LegacyBehaviorPolicy.LEGACY || {
+      val gregorianDays = toGregorianDays(date)
+      // Both calendars have the same days since the last switch.
+      gregorianDays >= lastSwitchGregorianDay || {
+        val julianDays = rebaseGregorianToJulianDays(gregorianDays)
+        rebaseJulianToGregorianDays(julianDays) == gregorianDays &&
+          rebaseJulianToGregorianDays(julianDays - 1) < gregorianDays &&
+          rebaseJulianToGregorianDays(julianDays + 1) > gregorianDays
+      }
     }
+  }
+
+  // See `canRebaseDate`. Rebasing can also swap the order of two timestamps, which are then less
+  // than two days apart. So the difference between the calendars must not change within two days
+  // of the pushed value.
+  private def canRebaseTimestamp(timestamp: Any): Boolean = {
+    datetimeRebaseSpec.mode != LegacyBehaviorPolicy.LEGACY || {
+      val gregorianMicros = toGregorianMicros(timestamp)
+      gregorianMicros >= lastSwitchGregorianTs + 2 * MICROS_PER_DAY || {
+        val timeZone = datetimeRebaseSpec.timeZone
+        val julianMicros = rebaseGregorianToJulianMicros(timeZone, gregorianMicros)
+        Seq(-2 * MICROS_PER_DAY, 0L, 2 * MICROS_PER_DAY).forall { shift =>
+          rebaseJulianToGregorianMicros(timeZone, julianMicros + shift) == gregorianMicros + shift
+        }
+      }
+    }
+  }
+
+  private def dateToDays(date: Any): Int = {
+    val gregorianDays = toGregorianDays(date)
     datetimeRebaseSpec.mode match {
       case LegacyBehaviorPolicy.LEGACY => rebaseGregorianToJulianDays(gregorianDays)
       case _ => gregorianDays
@@ -484,10 +525,7 @@ class ParquetFilters(
   }
 
   private def timestampToMicros(v: Any): JLong = {
-    val gregorianMicros = v match {
-      case i: Instant => DateTimeUtils.instantToMicros(i)
-      case t: Timestamp => DateTimeUtils.fromJavaTimestamp(t)
-    }
+    val gregorianMicros = toGregorianMicros(v)
     datetimeRebaseSpec.mode match {
       case LegacyBehaviorPolicy.LEGACY =>
         rebaseGregorianToJulianMicros(datetimeRebaseSpec.timeZone, gregorianMicros)
@@ -996,15 +1034,15 @@ class ParquetFilters(
       case ParquetStringType => value.isInstanceOf[String]
       case ParquetBinaryType => value.isInstanceOf[Array[Byte]]
       case ParquetDateType =>
-        value.isInstanceOf[Date] || value.isInstanceOf[LocalDate]
+        (value.isInstanceOf[Date] || value.isInstanceOf[LocalDate]) && canRebaseDate(value)
       case ParquetTimestampMicrosType | ParquetTimestampMillisType =>
         // A micros/millis column may be read under a nanosecond type (widening TIMESTAMP(6) to
         // nanos). Pushing a sub-microsecond bound through the micros/millis converter truncates it
         // and can over-prune row groups, so only push down a bound on the microsecond grid; a
         // sub-microsecond one falls back to a full scan. Mirrors the decimal scale-match guard.
         value match {
-          case i: Instant => i.getNano % NANOS_PER_MICROS == 0
-          case t: Timestamp => t.getNanos % NANOS_PER_MICROS == 0
+          case i: Instant => i.getNano % NANOS_PER_MICROS == 0 && canRebaseTimestamp(i)
+          case t: Timestamp => t.getNanos % NANOS_PER_MICROS == 0 && canRebaseTimestamp(t)
           case _ => false
         }
       // The type that a Types Framework field is read as should not make the reader change the

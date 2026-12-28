@@ -37,6 +37,7 @@ import org.apache.parquet.filter2.predicate.Operators.{Column => _, Eq, Gt, GtEq
 import org.apache.parquet.hadoop.{ParquetFileReader, ParquetInputFormat, ParquetOutputFormat}
 import org.apache.parquet.hadoop.example.ExampleParquetWriter
 import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.io.api.RecordConsumer
 import org.apache.parquet.schema.{MessageType, MessageTypeParser}
 
 import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
@@ -45,6 +46,7 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{InferFiltersFromConstraints, OptimizeIn}
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_MILLIS, MILLIS_PER_DAY}
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.parseColumnPath
 import org.apache.spark.sql.execution.ExplainMode
@@ -827,6 +829,141 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
               }
             }
           }
+        }
+      }
+    }
+  }
+
+  /**
+   * Checks that `filter` finds the only row of the file in `path` with the vectorized and the
+   * row-based reader, with and without pushdown and the filter of single records.
+   */
+  private def checkOneRowInAllReaders(path: File, filter: String): Unit = {
+    for {
+      vectorized <- Seq(true, false)
+      // The filter of single records needs the pushdown.
+      (pushDown, recordFilter) <- Seq((false, false), (true, false), (true, true))
+      // The vectorized reader does not filter single records.
+      if !(vectorized && recordFilter)
+    } {
+      withSQLConf(
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized.toString,
+        SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> pushDown.toString,
+        SQLConf.PARQUET_RECORD_FILTER_ENABLED.key -> recordFilter.toString) {
+        withClue(s"$filter, vectorized $vectorized, pushdown $pushDown, " +
+            s"record filter $recordFilter: ") {
+          val df = spark.read.format(dataSourceName).load(path.getCanonicalPath)
+          assert(df.where(filter).count() === 1)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63352: filters on days that exist in one of the calendars only") {
+    // The number of days since the epoch in the hybrid calendar, as Spark 2.4 stored them.
+    val feb29 = -354221 // 1000-02-29, read as 1000-03-01
+    val oct15 = -141427 // 1582-10-15, the day after 1582-10-04
+    val may1 = -354159 // 1000-05-01
+    val modern = 18262 // 2020-01-01
+    val dateCases = Seq(
+      (feb29, "=", "1000-03-01"),
+      (feb29, "<=>", "1000-03-01"),
+      (feb29, ">=", "1000-03-01"),
+      (feb29, "IN", "1000-03-01"),
+      (oct15, ">", "1582-10-10"),
+      (oct15, "!=", "1582-10-10"),
+      (may1, "=", "1000-05-01"),
+      (modern, "=", "2020-01-01"))
+    val metadata = Map(
+      SPARK_VERSION_METADATA_KEY -> "2.4.8",
+      SPARK_TIMEZONE_METADATA_KEY -> "UTC")
+
+    def check(schema: String, stored: Any, filter: String): Unit = withTempPath { path =>
+      ParquetCompatibilityTest.writeDirect(
+        path.getCanonicalPath,
+        s"message root { required $schema; }",
+        metadata,
+        { rc: RecordConsumer =>
+          rc.startMessage()
+          rc.startField("c", 0)
+          stored match {
+            case days: Int => rc.addInteger(days)
+            case time: Long => rc.addLong(time)
+          }
+          rc.endField("c", 0)
+          rc.endMessage()
+        })
+      withClue(s"$schema, $stored: ") {
+        checkOneRowInAllReaders(path, filter)
+      }
+    }
+
+    Seq(false, true).foreach { java8Api =>
+      withSQLConf(
+        SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString,
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        // `java.sql.Date` and `java.sql.Timestamp` cannot hold 1582-10-10, so without the Java 8
+        // API the filter has another value before it comes to Parquet (SPARK-61739).
+        dateCases.filter(java8Api || _._3 != "1582-10-10").foreach { case (day, op, date) =>
+          def condition(tpe: String, value: String): String =
+            if (op == "IN") s"c IN ($tpe'$value')" else s"c $op $tpe'$value'"
+          check("int32 c (DATE)", day, condition("DATE", date))
+          val noon = condition("TIMESTAMP", s"$date 12:00:00")
+          val millis = day * MILLIS_PER_DAY + MILLIS_PER_DAY / 2
+          check("int64 c (TIMESTAMP(MILLIS,true))", millis, noon)
+          check("int64 c (TIMESTAMP(MICROS,true))", millis * MICROS_PER_MILLIS, noon)
+        }
+        // The stored 1000-02-29 12:00:00 is before 1000-03-01 06:00:00 but is read as a later one.
+        check(
+          "int64 c (TIMESTAMP(MICROS,true))",
+          (feb29 * MILLIS_PER_DAY + MILLIS_PER_DAY / 2) * MICROS_PER_MILLIS,
+          "c > TIMESTAMP'1000-03-01 06:00:00'")
+      }
+    }
+  }
+
+  test("SPARK-63352: push down only filters that rebasing keeps exact") {
+    val schema = MessageTypeParser.parseMessageType(
+      """message root {
+        |  required int32 d (DATE);
+        |  required int64 t (TIMESTAMP(MICROS,true));
+        |}""".stripMargin)
+    Seq(
+      "-0100-03-01" -> false,
+      "-0100-05-01" -> true,
+      "0001-01-05" -> true,
+      "1000-02-28" -> true,
+      "1000-03-01" -> false,
+      "1000-05-01" -> true,
+      "1582-10-04" -> true,
+      "1582-10-05" -> false,
+      "1582-10-14" -> false,
+      "2020-01-01" -> true
+    ).foreach { case (date, exact) =>
+      val day = LocalDate.parse(date)
+      Seq(LEGACY -> exact, CORRECTED -> true).foreach { case (mode, pushed) =>
+        withClue(s"$date in the $mode mode: ") {
+          val filters = createParquetFilters(schema, datetimeRebaseSpec = RebaseSpec(mode))
+          assert(filters.createFilter(sources.EqualTo("d", day)).isDefined === pushed)
+        }
+      }
+    }
+    Seq(
+      "1000-03-01T12:00:00Z" -> false,
+      "1000-05-01T12:00:00Z" -> true,
+      "1582-10-10T12:00:00Z" -> false,
+      "2020-01-01T12:00:00Z" -> true
+    ).foreach { case (time, exact) =>
+      for {
+        // The tables of `RebaseDateTime` have no fixed offsets.
+        timeZone <- Seq("UTC", "+05:00")
+        (mode, pushed) <- Seq(LEGACY -> exact, CORRECTED -> true)
+      } {
+        withClue(s"$time, $timeZone, in the $mode mode: ") {
+          val filters = createParquetFilters(
+            schema, datetimeRebaseSpec = RebaseSpec(mode, Some(timeZone)))
+          assert(
+            filters.createFilter(sources.LessThan("t", Instant.parse(time))).isDefined === pushed)
         }
       }
     }
