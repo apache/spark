@@ -31,7 +31,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableErro
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.LeafV2CommandExec
 import org.apache.spark.sql.scripting.{CursorFetching, CursorOpened}
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, SqlObjectType}
 
 /**
  * Physical plan node for fetching from cursors.
@@ -173,10 +173,13 @@ case class FetchCursorExec(
       if (Cast.convertsUuid(source.dataType, targetType)) {
         source.dataTypeMismatch(source, cast.castWithoutSuggestion)
       }
-      Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, session.sessionState.conf)
-      cast.checkInputDataTypes() match {
-        case mismatch: DataTypeMismatch => source.dataTypeMismatch(source, mismatch)
-        case _ =>
+      if (Seq(source.dataType, targetType).exists(
+          _.existsRecursively(_.isInstanceOf[SqlObjectType]))) {
+        Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, session.sessionState.conf)
+        cast.checkInputDataTypes() match {
+          case mismatch: DataTypeMismatch => source.dataTypeMismatch(source, mismatch)
+          case _ =>
+        }
       }
       AssertNestedNotNull.assign(targetType, path)(_ => cast).eval(InternalRow.empty)
     }
