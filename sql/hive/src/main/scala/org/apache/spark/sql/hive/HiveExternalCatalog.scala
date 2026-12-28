@@ -1620,8 +1620,8 @@ object HiveExternalCatalog {
   }
 
   /**
-   * Reject TIMESTAMP_NTZ, FILE and UUID in Hive SerDe data columns, including nested types,
-   * before passing the schema to the metastore.
+   * Reject TIMESTAMP_NTZ, FILE and UUID in Hive SerDe data columns before calling the
+   * metastore. For UUID, also check the storage type that Hive sees for a UDT.
    */
   private[hive] def verifyHiveSerdeDataColumnTypes(table: CatalogTable): Unit = {
     table.schema

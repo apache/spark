@@ -3580,24 +3580,47 @@ class HiveDDLSuite
     assert(HiveExternalCatalog.isHiveCompatibleDataType(compatible))
   }
 
+  private def checkUnsupportedHiveUuid(columnType: String)(operation: => Unit): Unit = {
+    checkError(
+      exception = intercept[AnalysisException](operation),
+      condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+      sqlState = "0A000",
+      parameters = Map(
+        "columnName" -> "`u`",
+        "columnType" -> s""""$columnType"""",
+        "format" -> "Hive"))
+  }
+
   gridTest("SPARK-62609: Hive SerDe tables reject UUID data columns")(
-      Seq("UUID", "ARRAY<UUID>")) { columnType =>
+      Seq("UUID", "ARRAY<UUID>", "STRUCT<ids: MAP<STRING, UUID>>")) { columnType =>
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTable("t_uuid") {
         Seq(
           s"CREATE TABLE t_uuid (u $columnType) STORED AS TEXTFILE",
+          s"CREATE TABLE t_uuid (u $columnType) PARTITIONED BY (p INT) STORED AS TEXTFILE",
           s"CREATE TABLE t_uuid STORED AS TEXTFILE AS SELECT CAST(NULL AS $columnType) AS u"
         ).foreach { statement =>
-          checkError(
-            exception = intercept[AnalysisException](sql(statement)),
-            condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
-            sqlState = "0A000",
-            parameters = Map(
-              "columnName" -> "`u`",
-              "columnType" -> s""""$columnType"""",
-              "format" -> "Hive"))
+          checkUnsupportedHiveUuid(columnType) { sql(statement) }
           assert(!spark.catalog.tableExists("t_uuid"))
         }
+      }
+    }
+  }
+
+  test("SPARK-62609: adding or overwriting with UUID leaves a Hive SerDe table intact") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t_uuid") {
+        sql("CREATE TABLE t_uuid (i INT) STORED AS TEXTFILE")
+        sql("INSERT INTO t_uuid VALUES (7)")
+        checkUnsupportedHiveUuid("ARRAY<UUID>") {
+          sql("ALTER TABLE t_uuid ADD COLUMNS (u ARRAY<UUID>)")
+        }
+        assert(spark.table("t_uuid").schema === new StructType().add("i", IntegerType))
+        checkUnsupportedHiveUuid("UUID") {
+          sql("SELECT CAST(NULL AS UUID) AS u")
+            .write.format("hive").mode(SaveMode.Overwrite).saveAsTable("t_uuid")
+        }
+        checkAnswer(spark.table("t_uuid"), Row(7))
       }
     }
   }
@@ -3617,7 +3640,9 @@ class HiveDDLSuite
         exception = intercept[AnalysisException](verify(ArrayType(UuidType))),
         condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
         sqlState = "0A000",
-        parameters = Map("columnName" -> "`u`", "columnType" -> "UDT(\"ARRAY<UUID>\")",
+        parameters = Map(
+          "columnName" -> "`u`",
+          "columnType" -> "UDT(\"ARRAY<UUID>\")",
           "format" -> "Hive"))
     }
   }
