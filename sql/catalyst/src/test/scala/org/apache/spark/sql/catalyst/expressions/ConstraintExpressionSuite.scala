@@ -78,11 +78,12 @@ class ConstraintExpressionSuite extends SparkFunSuite with ExpressionEvalHelper 
       StoredExpressionFunctions.qualifyBuiltinFunctions(CatalystSqlParser.parseExpression(text))
         .collect { case f: UnresolvedFunction => f.nameParts }
 
-    val builtin = Seq("system", "builtin", "object")
-    Seq("true" -> builtin, "false" -> Seq("object")).foreach { case (enabled, expected) =>
+    val builtin = Seq("system", "builtin")
+    Seq("true" -> builtin, "false" -> Nil).foreach { case (enabled, qualifier) =>
       withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> enabled) {
-        assert(functionNames("object('a', c)") == Seq(expected))
-        assert(functionNames("object(c AS a)") == Seq(builtin))
+        assert(functionNames("object('a', c)") == Seq(qualifier :+ "object"))
+        assert(functionNames("object(c AS a)") == Seq(builtin :+ "object"))
+        assert(functionNames("object_append(o, 'k', c)") == Seq(qualifier :+ "object_append"))
       }
     }
   }

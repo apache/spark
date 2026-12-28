@@ -1793,6 +1793,7 @@ class SparkConnectPlanner private (
       TypeUtils.failIfFileTypeDisabled(schema, conf)
       UuidTypeOps.checkArrowInput(schema, conf)
     }
+    schemaOpt.foreach(TypeUtils.failIfVectorTypeDisabled(_, conf))
 
     val attributes = DataTypeUtils.toAttributes(structType)
     val initialProjection = UnsafeProjection.create(attributes, attributes)

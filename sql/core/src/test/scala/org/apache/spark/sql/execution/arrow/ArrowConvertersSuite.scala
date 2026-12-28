@@ -29,7 +29,8 @@ import org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.vector.{VectorLoader, VectorSchemaRoot}
 import org.apache.arrow.vector.ipc.JsonFileReader
 import org.apache.arrow.vector.ipc.message.ArrowMessage
-import org.apache.arrow.vector.types.pojo.{ArrowType, Field, FieldType, Schema}
+import org.apache.arrow.vector.types.FloatingPointPrecision
+import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType, Schema}
 import org.apache.arrow.vector.util.{ByteArrayReadableSeekableByteChannel, Validator}
 
 import org.apache.spark.{SparkException, TaskContext}
@@ -63,21 +64,8 @@ class ArrowConvertersSuite extends SharedSparkSession {
     def nested(child: Field): Field = new Field(
       "s", FieldType.nullable(ArrowType.Struct.INSTANCE), Seq(child).asJava)
 
-    def chunk(field: Field): AbstractMessageIterator = new AbstractMessageIterator {
-      override val schema: Schema = new Schema(Seq(field).asJava)
-      override def bytesRead: Long = 0L
-      override def hasNext: Boolean = false
-      override def next(): ArrowMessage = throw new NoSuchElementException()
-    }
     def read(first: Field, second: Field): Unit = {
-      val reader = new ConcatenatingArrowStreamReader(
-        ArrowUtils.rootAllocator, Iterator(chunk(first), chunk(second)), destructive = true)
-      try {
-        reader.getVectorSchemaRoot
-        assert(!reader.loadNextBatch())
-      } finally {
-        reader.close()
-      }
+      readEmptyStreams(new Schema(Seq(first).asJava), new Schema(Seq(second).asJava))
     }
 
     val native = ArrowUtils.toArrowField("id", org.apache.spark.sql.types.UuidType, true, "UTC")
@@ -93,6 +81,55 @@ class ArrowConvertersSuite extends SharedSparkSession {
         storage(nullable = false))) {
       val ex = intercept[SparkException](read(nested(native), nested(other)))
       assert(ex.getMessage.contains("IPC Streams have different schemas."))
+    }
+  }
+
+  test("SPARK-62609: IPC chunks must agree on fields and metadata outside UUIDs") {
+    val integer = new ArrowType.Int(32, true)
+    val id = ArrowUtils.toArrowField("id", org.apache.spark.sql.types.UuidType, true, "UTC")
+    def schema(
+        tag: String = "a",
+        batchTag: String = "first",
+        dictionary: DictionaryEncoding = null,
+        valueType: ArrowType = integer,
+        extra: Boolean = false): Schema = {
+      val fieldType = new FieldType(true, valueType, dictionary, Map("tag" -> tag).asJava)
+      val value = new Field("value", fieldType, null)
+      val children = if (extra) Seq(value, Field.nullable("n", integer)) else Seq(value)
+      val group = new Field("s", FieldType.nullable(ArrowType.Struct.INSTANCE), children.asJava)
+      new Schema(Seq(id, group).asJava, Map("batch" -> batchTag).asJava)
+    }
+    val first = schema()
+    readEmptyStreams(first, schema())
+    val extraColumn = new Schema(
+      (first.getFields.asScala.toSeq :+ Field.nullable("extra", integer)).asJava,
+      first.getCustomMetadata)
+    for (different <- Seq(
+        extraColumn,
+        schema(tag = "b"),
+        schema(batchTag = "second"),
+        schema(dictionary = new DictionaryEncoding(1L, false, integer)),
+        schema(valueType = new ArrowType.FloatingPoint(FloatingPointPrecision.SINGLE)),
+        schema(extra = true))) {
+      val ex = intercept[SparkException](readEmptyStreams(first, different))
+      assert(ex.getMessage.contains("IPC Streams have different schemas."))
+    }
+  }
+
+  private def readEmptyStreams(first: Schema, second: Schema): Unit = {
+    def chunk(input: Schema): AbstractMessageIterator = new AbstractMessageIterator {
+      override val schema: Schema = input
+      override def bytesRead: Long = 0L
+      override def hasNext: Boolean = false
+      override def next(): ArrowMessage = throw new NoSuchElementException()
+    }
+    val reader = new ConcatenatingArrowStreamReader(
+      ArrowUtils.rootAllocator, Iterator(chunk(first), chunk(second)), destructive = true)
+    try {
+      reader.getVectorSchemaRoot
+      assert(!reader.loadNextBatch())
+    } finally {
+      reader.close()
     }
   }
 

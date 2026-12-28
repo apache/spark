@@ -3697,7 +3697,12 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   test("cast variant to FILE: a FILE in a slot that is not nullable is rejected") {
     // A missing key, or under TRY an invalid FILE object, gives a NULL FILE, which the slot
     // cannot hold.
+    val objectWithRequiredFile =
+      SqlObjectType(Array(StructField("f", FileType(), nullable = false)))
     val rejected = Seq(
+      objectWithRequiredFile,
+      ArrayType(objectWithRequiredFile),
+      new StructType().add("o", objectWithRequiredFile),
       new StructType().add("f", FileType(), nullable = false),
       ArrayType(FileType(), containsNull = false),
       MapType(StringType, FileType(), valueContainsNull = false),
@@ -3708,6 +3713,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       assert(result.isFailure, s"VARIANT -> $to: $result")
     }
     val accepted = Seq(
+      SqlObjectType(Array(StructField("f", FileType()))),
       new StructType().add("f", FileType()),
       ArrayType(FileType()),
       MapType(StringType, FileType()))
@@ -3819,6 +3825,20 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       """"checksum":"v1"},null]""")
     checkEvaluation(cast(array, ArrayType(FileType())), Seq(fileRow(), null))
     assert(cast(array, ArrayType(FileType.external)).checkInputDataTypes().isFailure)
+  }
+
+  test("SPARK-62167: an OBJECT cast depends on the time zone as its attributes do") {
+    def objectType(dataType: DataType): SqlObjectType =
+      SqlObjectType(Array(StructField("v", dataType)))
+    def sameInBothZones(from: DataType, to: DataType): Boolean = {
+      val child = AttributeReference("o", objectType(from))()
+      Cast(child, objectType(to), Some("UTC"))
+        .semanticEquals(Cast(child, objectType(to), Some("America/Los_Angeles")))
+    }
+    assert(Cast.needsTimeZone(objectType(TimestampNTZType), objectType(TimestampType)))
+    assert(!sameInBothZones(TimestampNTZType, TimestampType))
+    assert(!Cast.needsTimeZone(objectType(IntegerType), objectType(LongType)))
+    assert(sameInBothZones(IntegerType, LongType))
   }
 
   test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {

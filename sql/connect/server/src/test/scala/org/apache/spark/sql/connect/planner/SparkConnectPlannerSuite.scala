@@ -45,7 +45,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.SparkConnectTestUtils
-import org.apache.spark.sql.connect.common.InvalidPlanInput
+import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, UdfPacket}
 import org.apache.spark.sql.connect.common.LiteralValueProtoConverter.toLiteralProto
 import org.apache.spark.sql.connect.service.SessionHolder
 import org.apache.spark.sql.execution.arrow.ArrowConverters
@@ -960,6 +960,75 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     }
   }
 
+  test("SPARK-62609: the cache checks declared result types of unresolved Scala UDFs") {
+    import AgnosticEncoders.{ArrayEncoder, PrimitiveIntEncoder, UuidEncoder}
+
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val input =
+        createLocalRelationProto(new StructType().add("i", IntegerType), Seq(InternalRow(1)))
+      def project(id: Long, packet: UdfPacket): proto.Relation = {
+        val call = proto.CommonInlineUserDefinedFunction
+          .newBuilder()
+          .setScalarScalaUdf(
+            proto.ScalarScalaUDF
+              .newBuilder()
+              .setPayload(packet.toByteString)
+              .setOutputType(
+                DataTypeProtoConverter.toConnectProtoType(packet.outputEncoder.dataType)))
+          .addArguments(
+            proto.Expression
+              .newBuilder()
+              .setUnresolvedAttribute(
+                proto.Expression.UnresolvedAttribute.newBuilder().setUnparsedIdentifier("i")))
+        val isNull = proto.Expression.UnresolvedFunction
+          .newBuilder()
+          .setFunctionName("isnull")
+          .addArguments(proto.Expression.newBuilder().setCommonInlineUserDefinedFunction(call))
+        proto.Relation
+          .newBuilder()
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(id))
+          .setProject(
+            proto.Project
+              .newBuilder()
+              .setInput(input)
+              .addExpressions(proto.Expression.newBuilder().setUnresolvedFunction(isNull)))
+          .build()
+      }
+
+      val args = Seq(PrimitiveIntEncoder)
+      val ordinary = project(1L, UdfPacket((i: Int) => i + 1, args, PrimitiveIntEncoder))
+      val scalar =
+        project(2L, UdfPacket((i: Int) => new java.util.UUID(0L, i), args, UuidEncoder))
+      val nested = project(
+        3L,
+        UdfPacket(
+          (i: Int) => Array(new java.util.UUID(0L, i)),
+          args,
+          ArrayEncoder(UuidEncoder, containsNull = true)))
+
+      withSQLConf(flag -> "false") {
+        val plan = planner.transformRelation(ordinary, cachePlan = true)
+        assert(planner.transformRelation(ordinary, cachePlan = true) eq plan)
+        Seq(scalar, nested).foreach { rel =>
+          holder.usePlanCache(rel, cachePlan = true) { r =>
+            withSQLConf(flag -> "true") { planner.transformRelation(r) }
+          }
+          val err = intercept[AnalysisException](planner.transformRelation(rel, cachePlan = true))
+          assert(err.getCondition === "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+      withSQLConf(flag -> "true") {
+        val plan = planner.transformRelation(scalar, cachePlan = true)
+        assert(planner.transformRelation(scalar, cachePlan = true) eq plan)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
   test("SPARK-62609: the cache checks UUID expressions inside scalar subqueries") {
     val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
     try {
@@ -1023,6 +1092,92 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
           df.select(col("s").withField("x", col("s.y")).dropFields("y")).queryExecution.analyzed
         holder.usePlanCache(rel, cachePlan = true)(_ => plan)
         assert(holder.usePlanCache(rel, cachePlan = true)(_ => fail("expected a hit")) eq plan)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: parsed SQL and lazy projections retain UUID literals in the cache") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val literal = "UUID '00112233-4455-6677-8899-aabbccddeeff'"
+      def sqlRelation(query: String): proto.Relation =
+        proto.Relation.newBuilder().setSql(proto.SQL.newBuilder().setQuery(query)).build()
+
+      def project(expression: String): proto.Relation = {
+        val input =
+          createLocalRelationProto(new StructType().add("n", IntegerType), Seq(InternalRow(1)))
+        val proj = proto.Project.newBuilder().setInput(input)
+        proj.addExpressionsBuilder().getExpressionStringBuilder.setExpression(expression)
+        proto.Relation.newBuilder().setProject(proj).build()
+      }
+
+      def withId(rel: proto.Relation, id: Long): proto.Relation =
+        rel.toBuilder.setCommon(proto.RelationCommon.newBuilder().setPlanId(id)).build()
+
+      withSQLConf(flag -> "false") {
+        val inputs = Seq(
+          sqlRelation(s"SELECT $literal IS NULL"),
+          sqlRelation(s"WITH c AS (SELECT $literal AS u) SELECT u IS NULL FROM c"),
+          sqlRelation(
+            s"SELECT count(*) OVER w FROM range(3) WINDOW w AS (PARTITION BY $literal)"),
+          sqlRelation(
+            s"SELECT count(*) OVER w FROM range(3) WINDOW w AS (ORDER BY (SELECT $literal))"),
+          sqlRelation(
+            s"SELECT (WITH c AS (WITH d AS (SELECT $literal AS u) SELECT * FROM d) " +
+              "SELECT u IS NULL FROM c)"),
+          project(s"$literal IS NULL"))
+        inputs.zipWithIndex.foreach { case (input, index) =>
+          val rel = withId(input, index)
+          // The parser sees the preview enabled, but both cache reads see it disabled.
+          holder.usePlanCache(rel, cachePlan = true) { r =>
+            withSQLConf(flag -> "true") { planner.transformRelation(r) }
+          }
+          withClue(s"Input $index: ") {
+            val err =
+              intercept[AnalysisException](planner.transformRelation(rel, cachePlan = true))
+            assert(err.getCondition === "UNSUPPORTED_TYPED_LITERAL")
+          }
+        }
+
+        val ordinary = withId(project("n IS NULL"), inputs.length)
+        val plan = planner.transformRelation(ordinary, cachePlan = true)
+        assert(planner.transformRelation(ordinary, cachePlan = true) eq plan)
+
+        val window = withId(
+          sqlRelation("SELECT count(*) OVER w FROM range(3) WINDOW w AS (PARTITION BY id)"),
+          inputs.length + 1)
+        val disabled = planner.transformRelation(window, cachePlan = true)
+        assert(planner.transformRelation(window, cachePlan = true) eq disabled)
+        withSQLConf(flag -> "true") {
+          val enabled = planner.transformRelation(window, cachePlan = true)
+          assert(!(enabled eq disabled))
+          assert(planner.transformRelation(window, cachePlan = true) eq enabled)
+        }
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: an untyped MERGE action cannot fail cache insertion") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val rel = proto.Relation
+        .newBuilder()
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .setSql(
+          proto.SQL
+            .newBuilder()
+            .setQuery("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"))
+        .build()
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val first = planner.transformRelation(rel, cachePlan = true)
+        assert(!(planner.transformRelation(rel, cachePlan = true) eq first))
       }
     } finally {
       holder.close()

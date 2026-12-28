@@ -47,6 +47,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_SECOND
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
 import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils._
 import org.apache.spark.sql.catalyst.util.SparkIntervalUtils._
+import org.apache.spark.sql.connect.client.SparkResult
 import org.apache.spark.sql.connect.client.arrow.FooEnum.FooEnum
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
@@ -1443,16 +1444,49 @@ class ArrowEncoderSuite extends ConnectFunSuite {
     intercept[SparkUnsupportedOperationException](ArrowSerializer.serializerFor(udtEncoder, data))
   }
 
-  test("SPARK-62609: UUID uploads report the unsupported type for scalar and array fields") {
+  test("SPARK-62609: UUID uploads and results report the unsupported type") {
     val id = new java.util.UUID(0L, 1L)
+    def check(f: => Any): Unit = {
+      val error = intercept[SparkUnsupportedOperationException](f)
+      assert(error.getCondition == "UNSUPPORTED_DATATYPE")
+      assert(error.getMessageParameters.get("typeName") == "\"UUID\"")
+    }
+
     withAllocator { allocator =>
       Seq((UuidType, Row(id)), (ArrayType(UuidType), Row(Seq(id)))).foreach { case (dt, row) =>
-        val encoder = toRowEncoder(new StructType().add("id", dt))
-        val error = intercept[SparkUnsupportedOperationException] {
-          ArrowSerializer.serialize(Iterator(row), encoder, allocator, "UTC", false)
+        val schema = new StructType().add("id", dt)
+        val encoder = toRowEncoder(schema)
+        check(ArrowSerializer.serialize(Iterator(row), encoder, allocator, "UTC", false))
+
+        val root =
+          VectorSchemaRoot.create(ArrowUtils.toArrowSchema(schema, "UTC", true, false), allocator)
+        try {
+          check(ArrowDeserializers.deserializerFor(encoder, root, "UTC"))
+        } finally {
+          root.close()
         }
-        assert(error.getCondition == "UNSUPPORTED_DATATYPE")
-        assert(error.getMessageParameters.get("typeName") == "\"UUID\"")
+      }
+    }
+  }
+
+  test("SPARK-62609: a Connect result rejects an ordinary type change between batches") {
+    withAllocator { allocator =>
+      def response[T](value: T, encoder: AgnosticEncoder[T]): proto.ExecutePlanResponse = {
+        val data = ArrowSerializer.serialize(Iterator(value), encoder, allocator, "UTC", false)
+        proto.ExecutePlanResponse
+          .newBuilder()
+          .setArrowBatch(
+            proto.ExecutePlanResponse.ArrowBatch.newBuilder().setData(data).setRowCount(1))
+          .build()
+      }
+      val batches = Iterator(response(1, PrimitiveIntEncoder), response(2L, PrimitiveLongEncoder))
+      val result =
+        new SparkResult(CloseableIterator(batches), allocator, PrimitiveIntEncoder, "UTC")
+      try {
+        val error = intercept[IllegalStateException](result.toArray)
+        assert(error.getMessage.contains("Schema Mismatch"))
+      } finally {
+        result.close()
       }
     }
   }

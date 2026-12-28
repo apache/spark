@@ -25,7 +25,7 @@ import org.apache.spark.sql.{AnalysisException, RandomDataGenerator, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.plans.CodegenInterpretedPlanTest
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.{ArrayData, DateTimeUtils, GenericArrayData, IntervalUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayData, CollationFactory, DateTimeUtils, GenericArrayData, IntervalUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearMonthIntervalTypes}
@@ -745,6 +745,15 @@ class RowEncoderSuite extends CodegenInterpretedPlanTest {
       .add("m", MapType(StringType, inner, true)))
     // Null and empty values survive the round trip.
     assert(roundTrip(encoder, Row(null, Row.empty)) == Row(null, Row.empty))
+  }
+
+  test("SPARK-62178: OBJECT encoder keeps declared collated and interval attribute types") {
+    val objectType = SqlObjectType(Array(
+      StructField("s", StringType(CollationFactory.UTF8_LCASE_COLLATION_ID), nullable = false),
+      StructField("d", DayTimeIntervalType(DayTimeIntervalType.HOUR), nullable = false)))
+    val schema = new StructType().add("o", objectType, nullable = false)
+    val encoder = ExpressionEncoder(schema).resolveAndBind()
+    assert(encoder.schema == schema)
   }
 
   test("SPARK-63310: OBJECT encoder accepts names that differ only in case") {
