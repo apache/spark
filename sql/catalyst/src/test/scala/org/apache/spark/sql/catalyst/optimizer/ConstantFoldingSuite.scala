@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Unresol
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
+import org.apache.spark.sql.catalyst.expressions.objects.{AssertNestedNotNull, Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -505,6 +505,28 @@ class ConstantFoldingSuite extends PlanTest {
         assert(failedToEvaluated.size == 1)
         comparePlans(query.analyze, optimized)
       }
+    }
+  }
+
+  test("SPARK-63364: Remove AssertNestedNotNull if the value cannot fail the check") {
+    val target = new StructType().add("a", IntegerType, nullable = false)
+    def optimize(e: Expression): Expression = {
+      val check = AssertNestedNotNull(e, target)
+      NullPropagation(testRelation.select(check.as("c"))).expressions.head.children.head
+    }
+    Seq(null, Row(1)).foreach { value =>
+      val literal = Literal.create(value, target.asNullable)
+      assert(optimize(literal) == Literal(literal.value, target))
+    }
+    val notNull = CreateNamedStruct(Seq(Literal("a"), Coalesce(Seq($"a".int, Literal(1)))))
+    assert(optimize(notNull) == notNull)
+
+    // These can fail, which must only happen at run time.
+    Seq(
+      Literal.create(Row(null), target.asNullable),
+      CreateNamedStruct(Seq(Literal("a"), testRelation.output.head))
+    ).foreach { e =>
+      assert(optimize(e) == AssertNestedNotNull(e, target))
     }
   }
 

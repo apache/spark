@@ -417,6 +417,10 @@ SELECT var1;
 DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL, b: INT> = named_struct('a', nullif(4, 5), 'b', 1);
 SELECT var1;
 
+SET VARIABLE var1 = named_struct('a', 6, 'b', 1);
+SET VARIABLE var1 = DEFAULT;
+SELECT var1;
+
 -- The value is NULL in a field that is declared as NOT NULL
 SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', 1);
 SET VARIABLE var1 = named_struct('a', CAST(NULL AS STRING), 'b', 1);
@@ -440,14 +444,22 @@ CREATE TEMPORARY FUNCTION not_null_t(s STRUCT<a: INT NOT NULL>) RETURNS TABLE(a 
 SET VARIABLE var1 = var2;
 SELECT var1, not_null_a(var2);
 SELECT * FROM not_null_t(var2);
+CREATE TEMPORARY FUNCTION returns_not_null() RETURNS STRUCT<a: INT NOT NULL> RETURN var2;
+CREATE TEMPORARY FUNCTION returns_not_null_t() RETURNS TABLE(s STRUCT<a: INT NOT NULL>) RETURN SELECT var2;
+SELECT returns_not_null();
+SELECT * FROM returns_not_null_t();
 DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2;
 SELECT var3;
 SET VARIABLE var2 = named_struct('a', CAST(NULL AS INT));
 SET VARIABLE var1 = var2;
 SELECT not_null_a(var2);
 SELECT * FROM not_null_t(var2);
+SELECT returns_not_null();
+SELECT * FROM returns_not_null_t();
 DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2;
 SELECT var1, var3;
+DROP TEMPORARY FUNCTION returns_not_null;
+DROP TEMPORARY FUNCTION returns_not_null_t;
 DROP TEMPORARY FUNCTION not_null_a;
 DROP TEMPORARY FUNCTION not_null_t;
 DROP TEMPORARY VARIABLE var3;

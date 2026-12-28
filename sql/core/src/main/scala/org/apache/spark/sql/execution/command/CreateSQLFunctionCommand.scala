@@ -151,7 +151,7 @@ case class CreateSQLFunctionCommand(
                       "UNRESOLVED_COLUMN", a.sql, Seq.empty, a.origin)
                 }
               }
-              bindParameter(defaultPlan, p)
+              bindValue(defaultPlan, p.name, p.dataType)
             }
           }, p.name)(qualifier = qualifier, explicitMetadata = funcInputMetadata))
         Project(input, OneRowRelation())
@@ -171,7 +171,8 @@ case class CreateSQLFunctionCommand(
             case _ => throw SparkException.internalError(
               "Unexpected return type for a scalar SQL UDF.")
           }
-          val outputCast = Seq(Alias(bindingCast(outputExpr, retType), name.funcName)())
+          val outputCast = Seq(
+            Alias(bindValue(outputExpr, name.funcName, retType), name.funcName)())
           Project(outputCast, inputPlan)
         }.getOrElse {
           // If no explicit RETURNS clause is present, infer the result type from the function body.

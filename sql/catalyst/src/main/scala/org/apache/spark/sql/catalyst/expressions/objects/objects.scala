@@ -2036,6 +2036,8 @@ case class AssertNestedNotNull(child: Expression, target: DataType, path: Seq[St
   override def nullable: Boolean = child.nullable
   override def nullIntolerant: Boolean = true
 
+  final override val nodePatterns: Seq[TreePattern] = Seq(NULL_CHECK)
+
   override def flatArguments: Iterator[Any] = Iterator(child)
 
   @transient private lazy val checkValue: Any => Unit =

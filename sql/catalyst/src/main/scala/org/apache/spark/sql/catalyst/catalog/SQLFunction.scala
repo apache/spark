@@ -309,25 +309,20 @@ object SQLFunction {
   }
 
   /**
-   * Binding to a parameter or declared result type is an assignment, not a user-written cast.
-   * The case sensitivity of `conf` decides whether the attribute names of an OBJECT match.
+   * Binds a value to a parameter or a declared result. This is an assignment, not a user-written
+   * cast: as for a variable, only an actual NULL in a nested field that is declared as NOT NULL
+   * fails. The case sensitivity of `conf` decides whether the attribute names of an OBJECT match.
+   *
+   * @param name the name of the parameter, function or result column, shown in the error
    */
-  private[sql] def bindingCast(
+  private[sql] def bindValue(
       child: Expression,
+      name: String,
       target: DataType,
-      conf: SQLConf = SQLConf.get): Cast = {
-    Cast.tagAssignment(Cast(child, target), Cast.BY_VARIABLE_ASSIGNMENT, conf)
-  }
-
-  /**
-   * Binds an argument or a default to `param`. As for a variable, only an actual NULL in a nested
-   * field that is declared as NOT NULL fails.
-   */
-  private[sql] def bindParameter(
-      child: Expression,
-      param: StructField,
       conf: SQLConf = SQLConf.get): Expression = {
-    AssertNestedNotNull.assign(param.dataType, Seq(param.name))(bindingCast(child, _, conf))
+    AssertNestedNotNull.assign(target, Seq(name)) { nullableTarget =>
+      Cast.tagAssignment(Cast(child, nullableTarget), Cast.BY_VARIABLE_ASSIGNMENT, conf)
+    }
   }
 
   /**
@@ -343,7 +338,7 @@ object SQLFunction {
     arguments ++ param.takeRight(param.size - arguments.size).map { field =>
       field.getDefault() match {
         case Some(default) =>
-          bindParameter(parseDefault(default, parser), field)
+          bindValue(parseDefault(default, parser), field.name, field.dataType)
         case None =>
           throw QueryCompilationErrors.wrongNumArgsError(
             functionName, param.size.toString, arguments.size)

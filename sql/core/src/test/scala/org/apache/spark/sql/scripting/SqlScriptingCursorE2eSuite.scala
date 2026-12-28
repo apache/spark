@@ -1327,6 +1327,11 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
     assert(fetch("STRUCT<a: VARIANT NOT NULL, b: BIGINT>",
       "named_struct('a', parse_json('1'), 'b', 1)").head().getStruct(0).getLong(1) === 1L)
 
+    // A type that cannot be assigned
+    val e = intercept[AnalysisException](
+      fetch("STRUCT<a: DATE NOT NULL>", "named_struct('a', true)"))
+    assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+
     // One column per field
     checkAnswer(fetch(struct, "id, NULL FROM (SELECT IF(id = 0, 7, NULL) AS id FROM range(1))"),
       Row(Row(7, null)))
