@@ -1966,6 +1966,32 @@ class ArrowTestsMixin:
         self.assertEqual(len(pdf), 1)
         self.assertEqual(len(pdf["data"][0]), 0)
 
+    def test_toPandas_nested_array_with_converted_elements(self):
+        # SPARK-63359: The inner arrays are kept as they are, whatever their lengths.
+        ts1, ts2 = datetime.datetime(2024, 6, 15, 10), datetime.datetime(2024, 6, 15, 11)
+        for element_type, a, b in [
+            ("struct<item: string>", {"item": "pen"}, {"item": "cup"}),
+            ("map<string, int>", {"pen": 1}, {"cup": 2, "bag": 3}),
+            ("timestamp", ts1, ts2),
+            ("timestamp_ntz", ts1, ts2),
+        ]:
+            for data in [[[a, b], [a]], [[a], [], None], [[a, b], [b, a]]]:
+                with self.subTest(element_type=element_type, data=data):
+                    df = self.spark.createDataFrame([(data,)], f"data array<array<{element_type}>>")
+                    with self.sql_conf({"spark.sql.execution.pandas.structHandlingMode": "dict"}):
+                        result = df.toPandas()["data"][0]
+                    self.assertEqual(result.shape, (len(data),))
+                    self.assertEqual([v if v is None else v.tolist() for v in result], data)
+
+    def test_toPandas_array_of_rows(self):
+        # SPARK-63359: Rows are tuples, but they should not become a dimension of the array.
+        data = [Row(qty=7, item="pen"), Row(qty=8, item="cup")]
+        df = self.spark.createDataFrame([(data,)], "data array<struct<qty: int, item: string>>")
+        with self.sql_conf({"spark.sql.execution.pandas.structHandlingMode": "row"}):
+            result = df.toPandas()["data"][0].tolist()
+        self.assertEqual(result, data)
+        self.assertEqual([row.asDict() for row in result], [row.asDict() for row in data])
+
 
 @unittest.skipIf(
     not have_pandas or not have_pyarrow,

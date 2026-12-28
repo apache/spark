@@ -243,6 +243,19 @@ class ApplyInPandasTestsMixin:
 
         assert_frame_equal(expected, result)
 
+    def test_apply_in_pandas_nested_array_with_different_lengths(self):
+        # SPARK-63359: This used to fail when the inner arrays had different lengths.
+        df = self.spark.sql(
+            """
+            SELECT 1 AS id,
+              array(array(named_struct('a', 'x'), named_struct('a', 'y')), array(), NULL) AS s,
+              array(array(TIMESTAMP'2024-06-15 10:00:00', NULL), array()) AS t,
+              array(array(map('a', 1)), array(map('b', 2), map('c', 3))) AS m
+            """
+        )
+        result = df.groupby("id").applyInPandas(lambda pdf: pdf, df.schema)
+        self.assertEqual(result.collect(), df.collect())
+
     def test_register_grouped_map_udf(self):
         with self.quiet(), self.temp_func("foo_udf"):
             foo_udf = pandas_udf(lambda x: x, "id long", PandasUDFType.GROUPED_MAP)

@@ -81,6 +81,20 @@ class ConverterTests(unittest.TestCase):
             conv(pser), pd.Series([[{"a": 1}, {"a": 2}, None], [{"a": 3}, None], None])
         )
 
+    def test_converter_to_pandas_array_of_vectors(self):
+        # SPARK-63359: Vectors are sequences, but they should not become a dimension of the array.
+        from pyspark.ml.linalg import Vectors, VectorUDT
+
+        conv = _create_converter_to_pandas(ArrayType(VectorUDT()))
+        for vectors in [
+            [Vectors.dense(1.0, 2.0), Vectors.dense(3.0, 4.0)],
+            [Vectors.dense(1.0, 2.0), Vectors.dense(3.0)],
+        ]:
+            with self.subTest(vectors=vectors):
+                names = VectorUDT.sqlType().names
+                value = np.array([dict(zip(names, VectorUDT().serialize(v))) for v in vectors])
+                self.assertEqual(conv(pd.Series([value]))[0].tolist(), vectors)
+
     def test_converter_from_pandas_array(self):
         # _element_conv is None
         conv = _create_converter_from_pandas(ArrayType(IntegerType()))
