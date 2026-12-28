@@ -61,7 +61,7 @@ from pyspark.sql.datasource import (
     UnspecifiedDistribution,
     WriterCommitMessage,
 )
-from pyspark.sql.functions import spark_partition_id
+from pyspark.sql.functions import lit, spark_partition_id
 from pyspark.sql.session import SparkSession
 from pyspark.sql.types import DecimalType, IntegerType, Row, StructField, StructType, VariantVal
 from pyspark.testing import assertDataFrameEqual
@@ -76,6 +76,53 @@ from pyspark.testing.utils import (
     pyarrow_requirement_message,
 )
 from pyspark.util import is_remote_only
+
+
+def _binary_variant(data):
+    """The JSON of a BINARY filter value, as `PythonDataSourceFilters` sends a Variant."""
+    import base64
+
+    # The primitive BINARY type (15), then the length (4 bytes) and the bytes.
+    value = bytes([15 << 2]) + len(data).to_bytes(4, "little") + data
+    # Version 1, and an empty dictionary.
+    metadata = bytes([1, 0, 0])
+    return {
+        "value": base64.b64encode(value).decode("ascii"),
+        "metadata": base64.b64encode(metadata).decode("ascii"),
+    }
+
+
+def _binary_array_variant(items):
+    """The JSON of an array of BINARY values, as `PythonDataSourceFilters` sends a Variant."""
+    import base64
+
+    elements = [bytes([15 << 2]) + len(i).to_bytes(4, "little") + i for i in items]
+    offsets = [0]
+    for e in elements:
+        offsets.append(offsets[-1] + len(e))
+    # An array with 1-byte offsets, then the number of elements, the offsets and the elements.
+    value = bytes([3, len(items)]) + bytes(offsets) + b"".join(elements)
+    return {
+        "value": base64.b64encode(value).decode("ascii"),
+        "metadata": base64.b64encode(bytes([1, 0, 0])).decode("ascii"),
+    }
+
+
+def _binary_filters():
+    return [
+        {
+            "name": "EqualTo",
+            "columnPath": ["x"],
+            "value": _binary_variant(b"ab"),
+            "isNegated": False,
+        },
+        {
+            "name": "In",
+            "columnPath": ["x"],
+            "value": _binary_array_variant([b"ab", b"cd"]),
+            "isNegated": False,
+        },
+    ]
 
 
 class PythonDataSourceWorkerUtilsTests(unittest.TestCase):
@@ -164,6 +211,35 @@ class PythonDataSourceWorkerUtilsTests(unittest.TestCase):
         )
 
     @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+    def test_deserialize_binary_filter_values(self):
+        with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
+            from pyspark.sql.worker.data_source_pushdown_filters import deserializeFilter
+
+        equal_to, in_filter = _binary_filters()
+        # The default is `bytes`, as with spark.sql.execution.pyspark.binaryAsBytes true.
+        self.assertEqual(deserializeFilter(equal_to), EqualTo(("x",), b"ab"))
+        self.assertIs(type(deserializeFilter(equal_to).value), bytes)
+        for value in deserializeFilter(in_filter).value:
+            self.assertIs(type(value), bytes)
+
+        # With binaryAsBytes false, they are `bytearray`, in EqualTo and in the values of In.
+        self.assertEqual(
+            deserializeFilter(equal_to, binary_as_bytes=False), EqualTo(("x",), bytearray(b"ab"))
+        )
+        self.assertIs(type(deserializeFilter(equal_to, binary_as_bytes=False).value), bytearray)
+        in_values = deserializeFilter(in_filter, binary_as_bytes=False).value
+        self.assertEqual(list(in_values), [bytearray(b"ab"), bytearray(b"cd")])
+        for value in in_values:
+            self.assertIs(type(value), bytearray)
+
+        # Other values are not changed.
+        negated = {**equal_to, "isNegated": True}
+        self.assertEqual(
+            deserializeFilter(negated, binary_as_bytes=False),
+            Not(EqualTo(("x",), bytearray(b"ab"))),
+        )
+
+    @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
     def test_deserialize_unsupported_filter(self):
         with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
             from pyspark.sql.worker.data_source_pushdown_filters import deserializeFilter
@@ -189,7 +265,15 @@ class PythonDataSourceLookupPlanningTests(PySparkErrorTestUtils, unittest.TestCa
 
         write_with_length(value.encode("utf-8"), infile)
 
-    def _run_planner(self, reader, candidates, filters=(), filter_pushdown=True, outfile=None):
+    def _run_planner(
+        self,
+        reader,
+        candidates,
+        filters=(),
+        filter_pushdown=True,
+        outfile=None,
+        binary_as_bytes=True,
+    ):
         """
         Runs `plan_data_source_lookup` with a data source whose `lookupReader()` returns `reader`,
         and returns its reply, from the start, in `outfile` if given.
@@ -210,13 +294,16 @@ class PythonDataSourceLookupPlanningTests(PySparkErrorTestUtils, unittest.TestCa
         self._write_utf8(json.dumps(list(filters)), infile)
         self._write_utf8(json.dumps(candidates), infile)
         infile.write(b"\x01" if filter_pushdown else b"\x00")
+        infile.write(b"\x01" if binary_as_bytes else b"\x00")
         infile.seek(0)
         outfile = outfile if outfile is not None else io.BytesIO()
         plan_data_source_lookup._main(infile, outfile)
         outfile.seek(0)
         return outfile
 
-    def _plan_lookup(self, reader, candidates, filters=(), filter_pushdown=True):
+    def _plan_lookup(
+        self, reader, candidates, filters=(), filter_pushdown=True, binary_as_bytes=True
+    ):
         """
         Runs `plan_data_source_lookup` with a data source whose `lookupReader()` returns `reader`,
         and returns the planned reader, the pushed filter indices, the selected candidate
@@ -224,7 +311,9 @@ class PythonDataSourceLookupPlanningTests(PySparkErrorTestUtils, unittest.TestCa
         """
         from pyspark.serializers import CloudPickleSerializer, read_int
 
-        outfile = self._run_planner(reader, candidates, filters, filter_pushdown)
+        outfile = self._run_planner(
+            reader, candidates, filters, filter_pushdown, binary_as_bytes=binary_as_bytes
+        )
         # No planned reader for a selection that Spark rejects.
         length = read_int(outfile)
         planned = CloudPickleSerializer().loads(outfile.read(length)) if length else None
@@ -466,6 +555,30 @@ class PythonDataSourceLookupPlanningTests(PySparkErrorTestUtils, unittest.TestCa
             ),
             ("INVALID_SELECTED_PREDICATE_POSITION", {"position": "3", "maxPosition": "2"}),
         )
+
+    @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+    def test_plan_lookup_binary_filter_values(self):
+        class FilteringReader(self._SelectingReader):
+            def __init__(self):
+                super().__init__(lambda candidates: [0])
+                self.filters = None
+
+            def pushFilters(self, filters):
+                self.filters = filters
+                return []
+
+        for binary_as_bytes, expected_type in [(True, bytes), (False, bytearray)]:
+            with self.subTest(binary_as_bytes=binary_as_bytes):
+                planned, _, _, _ = self._plan_lookup(
+                    FilteringReader(),
+                    [self._candidate("=", "id")],
+                    filters=_binary_filters(),
+                    binary_as_bytes=binary_as_bytes,
+                )
+                equal_to, in_filter = planned.filters
+                self.assertIs(type(equal_to.value), expected_type)
+                for value in in_filter.value:
+                    self.assertIs(type(value), expected_type)
 
     def test_plan_lookup_pushes_filters_before_selecting_predicates(self):
         class FilteringReader(DataSourceLookupReader):
@@ -1027,6 +1140,49 @@ class BasePythonDataSourceTestsMixin:
             df = self.spark.read.format("test").load().filter("x = 1 and y = 2")
             # only the y = 2 filter is applied post scan
             assertDataFrameEqual(df, [Row(x=1, y=2), Row(x=2, y=2)])
+
+    def test_filter_pushdown_binary_as_bytes(self):
+        # The BINARY values of pushed filters follow spark.sql.execution.pyspark.binaryAsBytes,
+        # like the rows of a data source: `bytes` when true, `bytearray` when false.
+        def create_data_source(expected_type):
+            class TestDataSourceReader(DataSourceReader):
+                def pushFilters(self, filters: List[Filter]) -> Iterable[Filter]:
+                    equal_to = [f for f in filters if isinstance(f, EqualTo)]
+                    in_filter = [f for f in filters if isinstance(f, In)]
+                    assert len(equal_to) == 1 and len(in_filter) == 1, filters
+                    values = [equal_to[0].value, *in_filter[0].value]
+                    for value in values:
+                        assert type(value) is expected_type, type(value)
+                    return []
+
+                def read(self, partition):
+                    yield (bytearray(b"ab"),)
+
+            class TestDataSource(DataSource):
+                @classmethod
+                def name(cls):
+                    return "test_binary_filter"
+
+                def schema(self):
+                    return "x binary"
+
+                def reader(self, schema) -> "DataSourceReader":
+                    return TestDataSourceReader()
+
+            return TestDataSource
+
+        for binary_as_bytes, expected_type in [(True, bytes), (False, bytearray)]:
+            with self.subTest(binary_as_bytes=binary_as_bytes):
+                with self.sql_conf(
+                    {
+                        "spark.sql.python.filterPushdown.enabled": True,
+                        "spark.sql.execution.pyspark.binaryAsBytes": binary_as_bytes,
+                    }
+                ):
+                    self.spark.dataSource.register(create_data_source(expected_type))
+                    df = self.spark.read.format("test_binary_filter").load()
+                    df = df.filter(df.x == lit(b"ab")).filter(df.x.isin(lit(b"ab"), lit(b"cd")))
+                    self.assertEqual(df.count(), 1)
 
     def test_extraneous_filter(self):
         class TestDataSourceReader(DataSourceReader):

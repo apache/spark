@@ -480,13 +480,15 @@ case class PythonFilterPushdownResult(
 /**
  * The inputs of a lookup planning call in Python, which decide its result: the schema, the
  * filters and the candidate lookup predicates, serialized as the worker receives them, and the
- * filter pushdown configuration, the only pushdown configuration that the worker receives.
+ * filter pushdown and binary-as-bytes configurations, the only configurations that the worker
+ * receives. The latter decides whether BINARY filter values are `bytes` or `bytearray`.
  */
 private[python] case class PythonLookupPlanKey(
     schema: String,
     filters: SerializedFilters,
     candidates: String,
-    filterPushdown: Boolean)
+    filterPushdown: Boolean,
+    binaryAsBytes: Boolean)
 
 /**
  * Filters as a planning worker receives them: the JSON of the ones that Python supports, their
@@ -782,7 +784,8 @@ private[python] class UserDefinedPythonDataSourceLookupPlanRunner(
     schema.json,
     serializedFilters.key,
     mapper.writeValueAsString(serializedCandidates),
-    filterPushdown = SQLConf.get.pythonFilterPushDown)
+    filterPushdown = SQLConf.get.pythonFilterPushDown,
+    binaryAsBytes = SQLConf.get.pysparkBinaryAsBytes)
 
   override protected def runnerConf: Map[String, String] = {
     super.runnerConf ++ SQLConf.get.pythonDataSourceProfiler.map(p =>
@@ -803,6 +806,7 @@ private[python] class UserDefinedPythonDataSourceLookupPlanRunner(
 
     // Send configurations
     dataOut.writeBoolean(SQLConf.get.pythonFilterPushDown)
+    dataOut.writeBoolean(SQLConf.get.pysparkBinaryAsBytes)
   }
 
   override protected def receiveFromPython(dataIn: DataInputStream): PythonDataSourceLookupPlan = {

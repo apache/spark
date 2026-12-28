@@ -35,7 +35,11 @@ from pyspark.sql.datasource import (
     LookupParameter,
 )
 from pyspark.sql.types import StructType, _parse_datatype_json_string
-from pyspark.sql.worker.data_source_pushdown_filters import push_filters, read_filters
+from pyspark.sql.worker.data_source_pushdown_filters import (
+    parse_filters,
+    push_filters,
+    read_filters_json,
+)
 from pyspark.sql.worker.utils import check_pushdown_not_disabled, worker_run
 from pyspark.worker_util import (
     get_sock_file_to_executor,
@@ -209,6 +213,7 @@ def _main(infile: IO, outfile: IO) -> None:
     - a list of filters to be pushed down, in the format of `data_source_pushdown_filters`
     - a list of candidate lookup predicates
     - whether filter pushdown is enabled
+    - whether binary values are passed as `bytes` (bool), which the filters use too
 
     This process then creates a `DataSourceLookupReader` instance by calling the `lookupReader`
     method on the `DataSource` instance. It pushes the filters down with `pushFilters`, when
@@ -249,10 +254,13 @@ def _main(infile: IO, outfile: IO) -> None:
             },
         )
 
-    # Receive the filters and the candidate lookup predicates.
-    filters = read_filters(infile)
+    # Receive the filters and the candidate lookup predicates. The filters are decoded once
+    # `binary_as_bytes`, which the decoding depends on, has been received.
+    filters_json = read_filters_json(infile)
     candidates = [deserializeCandidate(c) for c in json.loads(utf8_deserializer.loads(infile))]
     enable_filter_pushdown = read_bool(infile)
+    binary_as_bytes = read_bool(infile)
+    filters = parse_filters(filters_json, binary_as_bytes)
 
     try:
         with capture_outputs():

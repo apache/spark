@@ -19,7 +19,7 @@ import base64
 import json
 import typing
 from dataclasses import dataclass, field
-from typing import IO, List, Type, Union
+from typing import IO, Any, List, Type, Union
 
 from pyspark.errors import PySparkAssertionError, PySparkValueError
 from pyspark.errors.exceptions.base import PySparkNotImplementedError
@@ -93,14 +93,37 @@ def deserializeVariant(variantDict: dict) -> VariantVal:
     return VariantVal(value, metadata)
 
 
-def deserializeFilter(jsonDict: dict) -> Filter:
+def _binary_as_bytearray(value: Any) -> Any:
+    """
+    Converts the `bytes` in `value`, including those nested in lists and dicts, to `bytearray`.
+    """
+    if isinstance(value, bytes):
+        return bytearray(value)
+    if isinstance(value, list):
+        return [_binary_as_bytearray(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _binary_as_bytearray(v) for k, v in value.items()}
+    return value
+
+
+def deserializeFilterValue(variantDict: dict, binary_as_bytes: bool = True) -> Any:
+    """
+    Decodes the value of a filter. `VariantVal.toPython` always returns BINARY as `bytes`, so
+    with `binary_as_bytes` false they are converted to `bytearray`, as for the rows of a data
+    source (`spark.sql.execution.pyspark.binaryAsBytes`).
+    """
+    value = deserializeVariant(variantDict).toPython()
+    return value if binary_as_bytes else _binary_as_bytearray(value)
+
+
+def deserializeFilter(jsonDict: dict, binary_as_bytes: bool = True) -> Filter:
     name = jsonDict["name"]
     filter: Filter
     if name in binary_filters:
         binary_filter_cls: Type[BinaryFilter] = binary_filters[name]
         filter = binary_filter_cls(
             attribute=tuple(jsonDict["columnPath"]),
-            value=deserializeVariant(jsonDict["value"]).toPython(),
+            value=deserializeFilterValue(jsonDict["value"], binary_as_bytes),
         )
     elif name in unary_filters:
         unary_filter_cls: Type[UnaryFilter] = unary_filters[name]
@@ -115,13 +138,30 @@ def deserializeFilter(jsonDict: dict) -> Filter:
     return filter
 
 
-def read_filters(infile: IO) -> List[FilterRef]:
+def read_filters_json(infile: IO) -> str:
     """
     Reads the filters that the JVM sends as a JSON list, in the format of
+    `PythonDataSourceFilters.toJson`, without decoding them. A worker that learns
+    `binary_as_bytes` only after the filters decodes them with `parse_filters`.
+    """
+    return utf8_deserializer.loads(infile)
+
+
+def parse_filters(filters_json: str, binary_as_bytes: bool = True) -> List[FilterRef]:
+    """
+    Decodes the filters of `read_filters_json`. With `binary_as_bytes` false, BINARY values are
+    `bytearray` instead of `bytes`.
+    """
+    filter_dicts = json.loads(filters_json)
+    return [FilterRef(deserializeFilter(f, binary_as_bytes)) for f in filter_dicts]
+
+
+def read_filters(infile: IO, binary_as_bytes: bool = True) -> List[FilterRef]:
+    """
+    Reads and decodes the filters that the JVM sends as a JSON list, in the format of
     `PythonDataSourceFilters.toJson`.
     """
-    filter_dicts = json.loads(utf8_deserializer.loads(infile))
-    return [FilterRef(deserializeFilter(f)) for f in filter_dicts]
+    return parse_filters(read_filters_json(infile), binary_as_bytes)
 
 
 def push_filters(
@@ -227,9 +267,9 @@ def _main(infile: IO, outfile: IO) -> None:
                 },
             )
 
-        # Receive the pushdown filters, and push them down.
-        filters = read_filters(infile)
-        supported_filter_indices = push_filters(reader, filters)
+        # Receive the pushdown filters. They are decoded and pushed down once `binary_as_bytes`,
+        # which the decoding depends on, has been received below.
+        filters_json = read_filters_json(infile)
 
         # Receive the limit to push down. -1 means there is no limit.
         limit = read_int(infile)
@@ -249,6 +289,11 @@ def _main(infile: IO, outfile: IO) -> None:
         # pass (or build-time planning on the JVM) then plans once all pushdowns are known,
         # matching the public contract that `pushLimit` runs before `partitions()`/`read()`.
         plan_read_info = read_bool(infile)
+
+        # Push down the filters, with BINARY values as `bytes` or `bytearray` like the rows of a
+        # data source.
+        filters = parse_filters(filters_json, binary_as_bytes)
+        supported_filter_indices = push_filters(reader, filters)
 
         # Do not silently ignore a pushdown method that the reader implements while the
         # corresponding pushdown is disabled. This worker also runs when only one of filter or
