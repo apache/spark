@@ -33,7 +33,7 @@ from pyspark.ml.linalg import (
 from pyspark.serializers import CPickleSerializer
 from pyspark.sql import Row
 from pyspark.sql.functions import lit, unwrap_udt, wrap_udt
-from pyspark.sql.types import StructField, StructType
+from pyspark.sql.types import DoubleType, StructField, StructType, VectorDataType
 from pyspark.testing.mllibutils import MLlibTestCase
 
 
@@ -329,6 +329,15 @@ class VectorUDTTests(MLlibTestCase):
 
     def test_json_schema(self):
         self.assertEqual(VectorUDT.fromJson(self.udt.jsonValue()), self.udt)
+
+    def test_sql_vector_schema(self):
+        vector = VectorDataType(DoubleType(), 2)
+        schema = StructType().add("features", self.udt).add("embedding", vector)
+        restored = StructType.fromJson(schema.jsonValue())
+        self.assertIs(restored["features"].dataType, self.udt)
+        self.assertEqual(restored["embedding"].dataType, vector)
+        self.assertNotEqual(vector, self.udt)
+        self.assertNotEqual(vector.simpleString(), self.udt.simpleString())
 
     def test_singleton(self):
         self.assertIs(VectorUDT(), VectorUDT())
