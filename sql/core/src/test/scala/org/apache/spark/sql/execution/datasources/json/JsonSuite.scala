@@ -3169,6 +3169,19 @@ abstract class JsonSuite
     }
   }
 
+  test("SPARK-62174: read a Dataset of JSON strings with a schema that contains OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val schema = new StructType()
+        .add("o", SqlObjectType(Array(StructField("a", IntegerType), StructField("b", StringType))))
+      val df = spark.read.schema(schema).json(
+        Seq("""{"o":{"b":"x","a":1}}""", """{"o":{"a":2}}""", """{"o":null}""").toDS())
+      assert(df.schema === schema)
+      checkAnswer(
+        df.selectExpr("o.a", "o.b", "o IS NULL"),
+        Row(1, "x", false) :: Row(2, null, false) :: Row(null, null, true) :: Nil)
+    }
+  }
+
   test("SPARK-23094: permissively parse a dataset contains JSON with leading nulls") {
     checkAnswer(
       spark.read.option("mode", "PERMISSIVE").option("encoding", "UTF-8").json(Seq(badJson).toDS()),
