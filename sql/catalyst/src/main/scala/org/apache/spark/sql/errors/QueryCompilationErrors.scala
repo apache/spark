@@ -274,6 +274,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       cause = Some(cause))
   }
 
+  def duplicateKeyError(key: String): Throwable = {
+    new AnalysisException(
+      errorClass = "DUPLICATE_KEY",
+      messageParameters = Map("keyColumn" -> toSQLId(Seq(key))))
+  }
+
   def unorderablePivotColError(pivotCol: Expression): Throwable = {
     new AnalysisException(
       errorClass = "INCOMPARABLE_PIVOT_COLUMN",
