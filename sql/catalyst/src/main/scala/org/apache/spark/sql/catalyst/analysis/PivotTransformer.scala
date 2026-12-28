@@ -17,32 +17,49 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import scala.collection.immutable.HashSet
+
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   AliasHelper,
+  And,
   Attribute,
   AttributeSet,
   Cast,
   EmptyRow,
   EqualNullSafe,
   Expression,
+  ExprUtils,
   ExtractValue,
   If,
+  InSet,
+  IsNull,
   Literal,
-  NamedExpression
+  NamedExpression,
+  Or,
+  RuntimeReplaceableAggregate,
+  SortOrder,
+  UserDefinedExpression
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{
   AggregateExpression,
   AggregateFunction,
+  AnyValue,
   ApproximatePercentile,
+  CollectList,
+  CollectSet,
+  DeclarativeAggregate,
   First,
   Last,
-  PivotFirst
+  ListAgg,
+  PivotFirst,
+  V2Aggregator
 }
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.toPrettySQL
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StringType
 
 /**
@@ -88,6 +105,8 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
    *        - Wrap aggregate children with `If(pivotColumn == pivotValue, expr, null)` expressions.
    *        - Handle special cases for [[First]], [[Last]], and [[ApproximatePercentile]] which
    *          have specific semantics around null handling.
+   *        - Use a FILTER instead of the If for some aggregates, such as listagg, see
+   *          [[isRestrictedByFilter]], when the pivot column is deterministic.
    */
   def apply(
       child: LogicalPlan,
@@ -104,7 +123,8 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
       if (!foldable) {
         throw QueryCompilationErrors.nonLiteralPivotValError(value)
       }
-      if (!Cast.canCast(value.dataType, pivotColumn.dataType)) {
+      if (!Cast.canCast(value.dataType, pivotColumn.dataType) ||
+          Cast.convertsUuid(value.dataType, pivotColumn.dataType)) {
         throw QueryCompilationErrors.pivotValDataTypeMismatchError(value, pivotColumn)
       }
       Cast(value, pivotColumn.dataType, Some(conf.sessionLocalTimeZone)).eval(EmptyRow)
@@ -152,10 +172,41 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
       }
       Project(groupByExpressionsAttributes ++ pivotOutputs, secondAgg)
     } else {
+      // The FILTERs would evaluate a non-deterministic pivot column once per pivot value.
+      def restrictsByFilter(function: AggregateFunction): Boolean =
+        pivotColumn.deterministic && isRestrictedByFilter(function)
+      // Shared by the DISTINCT copies, see guardArguments. An InSet keeps the plan linear, and
+      // ApplyCharTypePadding pads it as it pads the FILTERs.
+      lazy val listedCondition: Expression = {
+        val (nullValues, values) = evalPivotValues.partition(_ == null)
+        val listed = Option.when(values.nonEmpty)(InSet(pivotColumn, HashSet() ++ values))
+        (listed ++ Option.when(nullValues.nonEmpty)(IsNull(pivotColumn))).reduce(Or)
+      }
+      val hasSeveralPivotValues = pivotValues.lengthCompare(1) > 0
       val pivotAggregates: Seq[NamedExpression] = pivotValues.flatMap { value =>
         aggregates.map { aggregate =>
           val filteredAggregate = aggregate
             .transformDown {
+              // TODO: Evaluate these FILTERs with one generated projection per task instead of one
+              // predicate per pivot value, and let any_value stop testing them once it has a value.
+              case aggregateExpression: AggregateExpression
+                  if restrictsByFilter(aggregateExpression.aggregateFunction) =>
+                val condition = pivotValueCondition(pivotColumn, value)
+                val isDistinct = aggregateExpression.isDistinct
+                aggregateExpression.copy(
+                  // One copy per pivot value: a runtime-replaceable aggregate such as any_value
+                  // becomes a declarative one such as First, whose buffer is tied to its instance.
+                  aggregateFunction = guardArguments(
+                    aggregateExpression.aggregateFunction.clone().asInstanceOf[AggregateFunction],
+                    condition,
+                    if (isDistinct && hasSeveralPivotValues) listedCondition else condition,
+                    guardsAll = isDistinct),
+                  filter = Some(aggregateExpression.filter.map(And(_, condition))
+                    .getOrElse(condition)))
+              // Already restricted by the FILTER added above.
+              case aggregateFunction: AggregateFunction
+                  if restrictsByFilter(aggregateFunction) =>
+                aggregateFunction
               case First(expression, _) =>
                 First(createIfExpression(expression, pivotColumn, value), true)
               case Last(expression, _) =>
@@ -168,8 +219,10 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
                   Nil
                 )
               case aggregateFunction: AggregateFunction =>
-                aggregateFunction.withNewChildren(aggregateFunction.children.map { child =>
-                  createIfExpression(child, pivotColumn, value)
+                aggregateFunction.withNewChildren(aggregateFunction.children.map {
+                  case order: SortOrder =>
+                    order.copy(child = createIfExpression(order.child, pivotColumn, value))
+                  case child => createIfExpression(child, pivotColumn, value)
                 })
             }
             .transform {
@@ -209,17 +262,93 @@ object PivotTransformer extends AliasHelper with SQLConfHelper {
     }
   }
 
+  /**
+   * Returns true if `aggregateFunction` is restricted to a pivot value by a FILTER instead of by
+   * wrapping its children in If. The If breaks constant arguments, as in listagg or
+   * histogram_numeric(v, 2), and the cast of listagg's DISTINCT value that its ORDER BY key must
+   * match. An ordered collect_list always takes the FILTER, since the legacy setting has no earlier
+   * behavior to restore for it. The If also passes a NULL for each row of another pivot value to
+   * aggregates that keep NULLs, such as collect_list with RESPECT NULLS, any_value, and
+   * user-defined and V2 aggregates; the legacy setting keeps the If for those. Other declarative
+   * aggregates, and others replaced by one such as regr_count, keep the If: none needs a constant
+   * to stay foldable, and a FILTER would make a DISTINCT one with a single pivot value plan an
+   * Expand.
+   */
+  private def isRestrictedByFilter(aggregateFunction: AggregateFunction): Boolean = {
+    def restrictsNulls: Boolean =
+      !conf.getConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES)
+    def hasConstantBesideInput: Boolean =
+      aggregateFunction.children.exists(_.foldable) &&
+        aggregateFunction.children.exists(!_.foldable)
+    aggregateFunction match {
+      case _: ListAgg => true
+      case collectList: CollectList =>
+        collectList.orderingFilled || (!collectList.ignoreNulls && restrictsNulls)
+      case collectSet: CollectSet => !collectSet.ignoreNulls && restrictsNulls
+      case anyValue: AnyValue => !anyValue.ignoreNulls && restrictsNulls
+      case _: First | _: Last | _: ApproximatePercentile => false
+      // The legacy setting restores the If for these, whatever their arguments.
+      case _: UserDefinedExpression | _: V2Aggregator[_, _] => restrictsNulls
+      case _: DeclarativeAggregate => false
+      case replaceable: RuntimeReplaceableAggregate
+          if replaceable.replacement.isInstanceOf[DeclarativeAggregate] => false
+      case _ => hasConstantBesideInput
+    }
+  }
+
+  /**
+   * Wraps the arguments and ORDER BY keys of `function` that can fail or are not deterministic in
+   * `If(condition, argument, NULL)`, as the If alone did: some plans evaluate them outside the
+   * FILTER, such as the Expand of a DISTINCT aggregate. A deterministic one is wrapped in
+   * `If(deterministicCondition, argument, NULL)` instead: a DISTINCT copy passes the condition that
+   * the pivot column has one of the listed pivot values, so that its copies share one distinct
+   * group. A DISTINCT copy wraps every one that is not a constant (`guardsAll`), so that the rows
+   * of unlisted pivot values make one NULL distinct key. A cast of the only ORDER BY key
+   * gets the If inside it, as the key does, so that listagg's DISTINCT check still sees a cast of
+   * the key.
+   */
+  private def guardArguments(
+      function: AggregateFunction,
+      condition: Expression,
+      deterministicCondition: Expression,
+      guardsAll: Boolean): AggregateFunction = {
+    def isSafe(e: Expression): Boolean =
+      e.foldable || (!guardsAll && ExprUtils.canEvaluateUnconditionally(e))
+    def guard(e: Expression): Expression = If(
+      if (e.deterministic) deterministicCondition else condition,
+      e,
+      Literal.create(null, e.dataType))
+    // Without aliases, as in listagg's DISTINCT check.
+    def isSameKey(left: Expression, right: Expression): Boolean =
+      trimAliases(left).semanticEquals(trimAliases(right))
+    val castKey = function.children.collect { case order: SortOrder => order.child } match {
+      case Seq(key) => function.children.collectFirst {
+        case cast: Cast if isSameKey(cast.child, key) && !(isSafe(cast) && isSafe(key)) => key
+      }
+      case _ => None
+    }
+    def isCastKey(e: Expression): Boolean = castKey.exists(isSameKey(_, e))
+    function.withNewChildren(function.children.map {
+      case order: SortOrder if isCastKey(order.child) || !isSafe(order.child) =>
+        order.copy(child = guard(order.child))
+      case cast: Cast if isCastKey(cast.child) => cast.copy(child = guard(cast.child))
+      case child if child.isInstanceOf[SortOrder] || isSafe(child) => child
+      case child => guard(child)
+    }).asInstanceOf[AggregateFunction]
+  }
+
+  /** Returns the condition that the pivot column has the pivot value `value`. */
+  private def pivotValueCondition(pivotColumn: Expression, value: Expression): Expression = {
+    EqualNullSafe(
+      pivotColumn,
+      Cast(value, pivotColumn.dataType, Some(conf.sessionLocalTimeZone))
+    )
+  }
+
   private def createIfExpression(
       expression: Expression,
       pivotColumn: Expression,
       value: Expression) = {
-    If(
-      EqualNullSafe(
-        pivotColumn,
-        Cast(value, pivotColumn.dataType, Some(conf.sessionLocalTimeZone))
-      ),
-      expression,
-      Literal(null)
-    )
+    If(pivotValueCondition(pivotColumn, value), expression, Literal(null))
   }
 }

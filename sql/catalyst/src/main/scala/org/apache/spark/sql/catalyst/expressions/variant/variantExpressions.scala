@@ -21,6 +21,7 @@ import java.time.ZoneId
 import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 
+import scala.util.control.NonFatal
 import scala.util.matching.Regex
 import scala.util.parsing.combinator.RegexParsers
 
@@ -37,7 +38,7 @@ import org.apache.spark.sql.catalyst.json.JsonInferSchema
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionSignature, InputParameter}
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, VARIANT_GET}
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, ArrayData, GenericArrayData, QuotingUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, ArrayData, GenericArrayData, QuotingUtils, UuidUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
@@ -128,10 +129,10 @@ case class IsVariantNull(child: Expression) extends UnaryExpression
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - Convert a nested input (array/map/struct) into a variant where maps and structs are converted to variant objects which are unordered unlike SQL structs. Input maps can only have string keys.",
+  usage = "_FUNC_(expr) - Convert a nested input (array/map/struct/object) into a variant where maps, structs and objects are converted to variant objects which are unordered unlike SQL structs. Input maps can only have string keys.",
   arguments = """
     Arguments:
-      * expr - A nested value of array, map, or struct type. Maps must have string keys. Nested
+      * expr - A nested value of array, map, struct, or object type. Maps must have string keys. Nested
           values of any type are allowed.
   """,
   examples = """
@@ -157,7 +158,7 @@ case class ToVariantObject(child: Expression)
   // Only accept nested types at the root but any types can be nested inside.
   override def checkInputDataTypes(): TypeCheckResult = {
     val checkResult: Boolean = child.dataType match {
-      case _: StructType | _: ArrayType | _: MapType =>
+      case StructLike(_) | _: ArrayType | _: MapType =>
         VariantGet.checkDataType(child.dataType, allowStructsAndMaps = true)
       case _ => false
     }
@@ -350,13 +351,15 @@ case class VariantFromEntries(child: Expression)
   }
 }
 
-// A path segment in the `VariantGet` expression represents either an object key access or an array
-// index access.
+// A path segment in the `VariantGet` expression represents an object key access, an array index
+// access, or an access to every element of an array.
 sealed abstract class VariantPathSegment extends Serializable
 
 case class ObjectExtraction(key: String) extends VariantPathSegment
 
 case class ArrayExtraction(index: Int) extends VariantPathSegment
+
+case object ArrayWildcardExtraction extends VariantPathSegment
 
 object VariantPathParser extends RegexParsers {
   private def root: Parser[Char] = '$'
@@ -368,6 +371,9 @@ object VariantPathParser extends RegexParsers {
     } yield {
       ArrayExtraction(index.toInt)
     }
+
+  // Parse wildcard segment `[*]`.
+  private def wildcard: Parser[VariantPathSegment] = "[*]" ^^^ ArrayWildcardExtraction
 
   override def skipWhitespace: Boolean = false
 
@@ -444,14 +450,22 @@ object VariantPathParser extends RegexParsers {
 
   private val escapedParser = phrase(root ~> rep(escapedKey | index))
   private val literalBackslashParser = phrase(root ~> rep(literalBackslashKey | index))
+  // Used only for a path that contains `[*]`, so that parsing other paths costs what it did
+  // without the wildcard.
+  private val escapedWildcardParser = phrase(root ~> rep(escapedKey | index | wildcard))
+  private val literalBackslashWildcardParser =
+    phrase(root ~> rep(literalBackslashKey | index | wildcard))
 
+  // A path with a `[*]` segment does not parse if `allowWildcard` is false.
   def parse(
       str: String,
-      legacyPathBackslashAsLiteral: Boolean): Option[Array[VariantPathSegment]] = {
+      legacyPathBackslashAsLiteral: Boolean,
+      allowWildcard: Boolean = true): Option[Array[VariantPathSegment]] = {
+    val hasWildcard = allowWildcard && str.contains("[*]")
     val parser = if (legacyPathBackslashAsLiteral) {
-      literalBackslashParser
+      if (hasWildcard) literalBackslashWildcardParser else literalBackslashParser
     } else {
-      escapedParser
+      if (hasWildcard) escapedWildcardParser else escapedParser
     }
     try {
       this.parseAll(parser, str) match {
@@ -600,6 +614,19 @@ case class VariantGet(
     }
   }
 
+  // Whether `path` is a constant whose parsed segments include `[*]`; a quoted key named `[*]`, as
+  // in `$['[*]']`, does not count. Also false for a constant path that fails to evaluate: callers
+  // then treat it as a path without `[*]`, and whichever code evaluates it next raises its error.
+  @transient lazy val hasWildcardPath: Boolean = path.foldable && {
+    try {
+      val p = path.eval()
+      p != null && p.toString.contains("[*]") && VariantPathParser
+        .parse(p.toString, legacyPathBackslashAsLiteral).exists(_.contains(ArrayWildcardExtraction))
+    } catch {
+      case NonFatal(_) => false
+    }
+  }
+
   final override def nodePatternsInternal(): Seq[TreePattern] = Seq(VARIANT_GET)
 
   override def inputTypes: Seq[AbstractDataType] =
@@ -714,6 +741,7 @@ case object VariantGet {
       allowFileType: Boolean = false): Boolean =
     dataType match {
     case _: CharType | _: VarcharType => false
+    case UuidType => SQLConf.get.isUuidTypeEnabled
     case _: NumericType | BooleanType | _: StringType | BinaryType | _: DatetimeType |
         VariantType =>
       true
@@ -722,7 +750,7 @@ case object VariantGet {
     case MapType(_: CharType | _: VarcharType, _, _) => false
     case MapType(_: StringType, valueType, _) if allowStructsAndMaps =>
         checkDataType(valueType, allowStructsAndMaps, allowFileType)
-    case StructType(fields) if allowStructsAndMaps =>
+    case StructLike(fields) if allowStructsAndMaps =>
         fields.forall(f => checkDataType(f.dataType, allowStructsAndMaps, allowFileType))
     case FileType(FileTypeMode.UNKNOWN) => allowFileType && allowStructsAndMaps
     case _ => false
@@ -747,15 +775,66 @@ case object VariantGet {
       dataType: DataType,
       castArgs: VariantCastArgs): Any = {
     var v = new Variant(input.getValue, input.getMetadata)
-    for (path <- parsedPath) {
-      v = path match {
+    var i = 0
+    while (i < parsedPath.length) {
+      v = parsedPath(i) match {
         case ObjectExtraction(key) if v.getType == Type.OBJECT => v.getFieldByKey(key)
         case ArrayExtraction(index) if v.getType == Type.ARRAY => v.getElementAtIndex(index)
+        case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
+          val matches = wildcardMatches(v, parsedPath, i, castArgs.failOnError)
+          // The array is already built with only the metadata it needs.
+          return if (dataType == VariantType) {
+            new VariantVal(matches.getValue, matches.getMetadata)
+          } else {
+            VariantGet.cast(matches, dataType, castArgs)
+          }
         case _ => null
       }
       if (v == null) return null
+      i += 1
     }
     VariantGet.cast(v, dataType, castArgs)
+  }
+
+  /**
+   * Returns a variant array of every value in `v` that `parsedPath` matches from `start`, the
+   * index of its first `[*]`. Values with no match are skipped.
+   */
+  private def wildcardMatches(
+      v: Variant,
+      parsedPath: Array[VariantPathSegment],
+      start: Int,
+      failOnError: Boolean): Variant = {
+    val builder = new VariantBuilder(false)
+    val arrayStart = builder.getWritePos
+    val offsets = new java.util.ArrayList[Integer]()
+    def collect(v: Variant, i: Int): Unit = {
+      if (i == parsedPath.length) {
+        offsets.add(builder.getWritePos - arrayStart)
+        builder.appendVariant(v)
+      } else {
+        parsedPath(i) match {
+          case ObjectExtraction(key) if v.getType == Type.OBJECT =>
+            val field = v.getFieldByKey(key)
+            if (field != null) collect(field, i + 1)
+          case ArrayExtraction(index) if v.getType == Type.ARRAY =>
+            val element = v.getElementAtIndex(index)
+            if (element != null) collect(element, i + 1)
+          case ArrayWildcardExtraction if v.getType == Type.ARRAY =>
+            for (j <- 0 until v.arraySize()) collect(v.getElementAtIndex(j), i + 1)
+          case _ =>
+        }
+      }
+    }
+    try {
+      collect(v, start)
+      builder.finishWritingArray(arrayStart, offsets)
+      builder.result()
+    } catch {
+      case _: VariantSizeLimitException =>
+        throw QueryExecutionErrors.variantSizeLimitError(
+          VariantUtil.SIZE_LIMIT, if (failOnError) "variant_get" else "try_variant_get")
+    }
   }
 
   /**
@@ -807,6 +886,22 @@ case object VariantGet {
     }
     val variantType = v.getType
     if (variantType == Type.NULL) return null
+
+    def castObject(fields: Array[StructField], getFieldIndex: String => Option[Int]): Any = {
+      if (variantType == Type.OBJECT) {
+        val row = new GenericInternalRow(fields.length)
+        for (i <- 0 until v.objectSize()) {
+          val field = v.getFieldAtIndex(i)
+          getFieldIndex(field.key).foreach { idx =>
+            row.update(idx, cast(field.value, fields(idx).dataType, castArgs))
+          }
+        }
+        row
+      } else {
+        invalidCast()
+      }
+    }
+
     dataType match {
       case _: AtomicType =>
         val (value, valueType): (Any, DataType) = variantType match {
@@ -819,9 +914,12 @@ case object VariantGet {
               case _ =>
                 return invalidCast()
             }
-          // A VARIANT UUID can only be cast to a string type, as its canonical text form.
+          // A VARIANT UUID can only be cast to a UUID, or to a string type as its canonical text
+          // form.
           case Type.UUID =>
             dataType match {
+              case UuidType =>
+                return UuidUtils.toBytes(v.getUuid)
               case st: StringType if !StringHelper.isPlainString(st) =>
                 (UTF8String.fromString(v.getUuid.toString), StringType)
               case _: StringType =>
@@ -894,21 +992,8 @@ case object VariantGet {
         } else {
           invalidCast()
         }
-      case st @ StructType(fields) =>
-        if (variantType == Type.OBJECT) {
-          val row = new GenericInternalRow(fields.length)
-          for (i <- 0 until v.objectSize()) {
-            val field = v.getFieldAtIndex(i)
-            st.getFieldIndex(field.key) match {
-              case Some(idx) =>
-                row.update(idx, cast(field.value, fields(idx).dataType, castArgs))
-              case _ =>
-            }
-          }
-          row
-        } else {
-          invalidCast()
-        }
+      case st @ StructType(fields) => castObject(fields, st.getFieldIndex)
+      case o @ SqlObjectType(fields) => castObject(fields, o.getFieldIndex)
       // An object casts to a FILE by the names of its public fields, matched case-insensitively.
       // A missing field is NULL, and other keys, including `inline`, are ignored: a string in a
       // variant does not hold the bytes of `inline`, and the internal field cannot be set this
@@ -1089,11 +1174,11 @@ abstract class VariantGetExpressionBuilderBase(failOnError: Boolean) extends Exp
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist. Throws an exception if the cast fails.",
+  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist. A `[*]` in `path` matches every element of an array, and the sub-variant is then an array of all the values `path` matches, which is empty if no value matches. `type` applies to that whole array, so use an array type such as `array<int>` to cast its values. Returns null if there is no array at the first `[*]`. Throws an exception if the cast fails.",
   arguments = """
     Arguments:
       * v - A variant value to extract from.
-      * path - A string literal in JSONPath format that identifies the sub-variant to extract.
+      * path - A string expression in JSONPath format that identifies the sub-variant to extract.
       * type - An optional string literal naming the SQL type to cast the extracted sub-variant to.
           When omitted, it defaults to `variant`.
   """,
@@ -1109,6 +1194,10 @@ abstract class VariantGetExpressionBuilderBase(failOnError: Boolean) extends Exp
        NULL
       > SELECT _FUNC_(parse_json('[1, "hello"]'), '$[1]');
        "hello"
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b');
+       [1,3]
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b', 'array<int>');
+       [1,3]
   """,
   since = "4.0.0",
   group = "variant_funcs"
@@ -1118,11 +1207,11 @@ object VariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(true)
 
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist or the cast fails.",
+  usage = "_FUNC_(v, path[, type]) - Extracts a sub-variant from `v` according to `path`, and then cast the sub-variant to `type`. When `type` is omitted, it is default to `variant`. Returns null if the path does not exist or the cast fails. A `[*]` in `path` matches every element of an array, and the sub-variant is then an array of all the values `path` matches, which is empty if no value matches. `type` applies to that whole array, so use an array type such as `array<int>` to cast its values. Returns null if there is no array at the first `[*]`.",
   arguments = """
     Arguments:
       * v - A variant value to extract from.
-      * path - A string literal in JSONPath format that identifies the sub-variant to extract.
+      * path - A string expression in JSONPath format that identifies the sub-variant to extract.
       * type - An optional string literal naming the SQL type to cast the extracted sub-variant to.
           When omitted, it defaults to `variant`.
   """,
@@ -1139,6 +1228,12 @@ object VariantGetExpressionBuilder extends VariantGetExpressionBuilderBase(true)
       > SELECT _FUNC_(parse_json('[1, "hello"]'), '$[1]');
        "hello"
       > SELECT _FUNC_(parse_json('[1, "hello"]'), '$[1]', 'int');
+       NULL
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b');
+       [1,3]
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b', 'array<int>');
+       [1,3]
+      > SELECT _FUNC_(parse_json('{"a": [{"b": 1}, {"c": 2}, {"b": 3}]}'), '$.a[*].b', 'int');
        NULL
   """,
   since = "4.0.0",

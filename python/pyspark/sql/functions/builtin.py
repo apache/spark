@@ -22,6 +22,7 @@ A collections of builtin functions
 import decimal
 import functools
 import inspect
+import random as py_random
 import sys
 import warnings
 from typing import (
@@ -15305,6 +15306,139 @@ def uuid(seed: Optional[Union[Column, int]] = None) -> Column:
 
 
 @_try_remote_functions
+def uuidv4(seed: Optional[Union[Column, int]] = None) -> Column:
+    """Generate a random version 4 UUID.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    seed : int or :class:`~pyspark.sql.Column`, optional
+        An integer or an INT or BIGINT literal column. Omitting the seed or passing
+        a literal NULL selects a random seed.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A column of UUID values.
+
+    Notes
+    -----
+    Requires ``spark.sql.uuidType.enabled``. The function is non-deterministic.
+    In batch queries, the same seed, partitioning and row order produce the same
+    sequence as :func:`uuid` after casting to string. Streaming queries normally
+    choose a new seed for each call in each micro-batch.
+
+    PySpark has no Python type for UUID values yet. In classic PySpark and Spark
+    Connect, collecting an uncast UUID column or reading the DataFrame's ``schema``,
+    ``columns`` or ``dtypes`` raises an error. Cast the column to string first, or use
+    :func:`uuid_extract_version` or :func:`uuid_extract_timestamp` to get a supported value.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> session.range(1).select(sf.uuid_extract_version(sf.uuidv4(42))).first()[0]
+    4
+    """
+    if seed is None:
+        # Choose the seed once so reusing this column reuses the same batch sequence.
+        seed = py_random.randint(0, sys.maxsize)
+    return call_function("uuidv4", lit(seed))
+
+
+@_try_remote_functions
+def uuidv7() -> Column:
+    """Generate a version 7 UUID containing the current Unix time in milliseconds.
+
+    .. versionadded:: 4.5.0
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A column of UUID values.
+
+    Notes
+    -----
+    Requires ``spark.sql.uuidType.enabled``. The function is non-deterministic and
+    does not guarantee monotonic ordering. Values can change on retry or recomputation.
+
+    PySpark has no Python type for UUID values yet. In classic PySpark and Spark
+    Connect, collecting an uncast UUID column or reading the DataFrame's ``schema``,
+    ``columns`` or ``dtypes`` raises an error. Cast the column to string first, or use
+    :func:`uuid_extract_version` or :func:`uuid_extract_timestamp` to get a supported value.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> session.range(1).select(sf.uuid_extract_version(sf.uuidv7())).first()[0]
+    7
+    """
+    return call_function("uuidv7")
+
+
+@_try_remote_functions
+def uuid_extract_version(col: "ColumnOrName") -> Column:
+    """Extract the version number of a UUID.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or str
+        UUID column or column name. Requires ``spark.sql.uuidType.enabled``.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A small integer from 1 to 8, or null for a null input, a non-RFC variant
+        or an unrecognized version.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> df = session.range(1).select(sf.uuidv4().alias("id"))
+    >>> df.select(sf.uuid_extract_version("id")).first()[0]
+    4
+    """
+    return call_function("uuid_extract_version", col)
+
+
+@_try_remote_functions
+def uuid_extract_timestamp(col: "ColumnOrName") -> Column:
+    """Extract the timestamp encoded in a version 1, 6 or 7 UUID.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    col : :class:`~pyspark.sql.Column` or str
+        UUID column or column name. Requires ``spark.sql.uuidType.enabled``.
+
+    Returns
+    -------
+    :class:`~pyspark.sql.Column`
+        A timestamp, or null when the input is null, has no supported timestamp
+        or encodes an instant outside the timestamp range.
+
+    Examples
+    --------
+    >>> from pyspark.sql import functions as sf
+    >>> session = spark.newSession()
+    >>> session.conf.set("spark.sql.uuidType.enabled", "true")
+    >>> df = session.range(1).select(sf.uuidv7().alias("id"))
+    >>> df.select(sf.uuid_extract_timestamp("id").isNotNull()).first()[0]
+    True
+    """
+    return call_function("uuid_extract_timestamp", col)
+
+
+@_try_remote_functions
 def crc32(col: "ColumnOrName") -> Column:
     """
     Calculates the cyclic redundancy check value (CRC32) of a binary column and
@@ -24269,7 +24403,10 @@ def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) ->
         a column containing the extraction path strings or a string representing the extraction
         path. A valid path should start with `$` and is followed by zero or more segments like
         A column that evaluates to a string.
-        `[123]`, `.name`, `['name']`, or `["name"]`.
+        `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]` segment matches every element
+        of an array: the sub-variant is then an array of all the values the path matches, which is
+        empty if no value matches, and `targetType` applies to that whole array. The result is
+        null if there is no array at the first `[*]`.
     targetType : str
         A DDL-formatted type string. Must be a constant.
         the target data type to cast into, in a DDL-formatted string
@@ -24297,6 +24434,10 @@ def variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str) ->
     [Row(r=None)]
     >>> df.select(variant_get(parse_json(df.json), df.path, "int").alias("r")).collect()
     [Row(r=1)]
+    >>> df = spark.createDataFrame([ {'json': '''{ "a" : [{"b": 1}, {"c": 2}, {"b": 3}] }'''} ])
+    >>> v = parse_json(df.json)
+    >>> df.select(variant_get(v, "$.a[*].b", "array<int>").alias("r")).collect()
+    [Row(r=[1, 3])]
     """
     from pyspark.sql.classic.column import _to_java_column
 
@@ -24328,7 +24469,10 @@ def try_variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str
         a column containing the extraction path strings or a string representing the extraction
         path. A valid path should start with `$` and is followed by zero or more segments like
         A column that evaluates to a string.
-        `[123]`, `.name`, `['name']`, or `["name"]`.
+        `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]` segment matches every element
+        of an array: the sub-variant is then an array of all the values the path matches, which is
+        empty if no value matches, and `targetType` applies to that whole array. The result is
+        null if there is no array at the first `[*]`.
     targetType : str
         A DDL-formatted type string. Must be a constant.
         the target data type to cast into, in a DDL-formatted string
@@ -24358,6 +24502,12 @@ def try_variant_get(v: "ColumnOrName", path: Union[Column, str], targetType: str
     [Row(r=None)]
     >>> df.select(try_variant_get(parse_json(df.json), df.path, "int").alias("r")).collect()
     [Row(r=1)]
+    >>> df = spark.createDataFrame([ {'json': '''{ "a" : [{"b": 1}, {"c": 2}, {"b": 3}] }'''} ])
+    >>> v = parse_json(df.json)
+    >>> df.select(try_variant_get(v, "$.a[*].b", "array<int>").alias("r")).collect()
+    [Row(r=[1, 3])]
+    >>> df.select(try_variant_get(v, "$.a[*].b", "int").alias("r")).collect()
+    [Row(r=None)]
     """
     from pyspark.sql.classic.column import _to_java_column
 

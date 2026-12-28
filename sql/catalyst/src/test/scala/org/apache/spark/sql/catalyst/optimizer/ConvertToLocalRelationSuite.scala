@@ -25,8 +25,9 @@ import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayTransform, At
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.PlanTest
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, FileType, IntegerType, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -73,6 +74,22 @@ class ConvertToLocalRelationSuite extends PlanTest {
     val optimized = Optimize.execute(filterAndProjectOnLocal.analyze)
 
     comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-63143: a limit on a streaming LocalRelation is kept") {
+    val streamingRelation = LocalRelation(
+      LocalRelation($"a".int).output, InternalRow(1) :: InternalRow(2) :: Nil, isStreaming = true)
+    // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+    def limit(): LogicalPlan = streamingRelation.limit(1).analyze
+    def localLimit(): LogicalPlan = LocalLimit(Literal(1), streamingRelation).analyze
+    comparePlans(Optimize.execute(limit()), limit())
+    comparePlans(Optimize.execute(localLimit()), localLimit())
+
+    withSQLConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT.key -> "true") {
+      val firstRow = streamingRelation.copy(data = InternalRow(1) :: Nil)
+      comparePlans(Optimize.execute(limit()), firstRow)
+      comparePlans(Optimize.execute(localLimit()), firstRow)
+    }
   }
 
   test("SPARK-27798: Expression reusing output shouldn't override values in local relation") {

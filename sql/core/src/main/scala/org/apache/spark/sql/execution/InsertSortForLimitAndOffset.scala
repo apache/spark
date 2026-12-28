@@ -200,7 +200,7 @@ object InsertSortForLimitAndOffset extends Rule[SparkPlan] {
   private def readsSortedInput(plan: SparkPlan): Boolean = plan match {
     case s: SortExec if s.global => true
     case s: InMemoryTableScanExec if readsSortedInput(cachedPlan(s)) => true
-    case TableCacheQueryStageExec(_, s: InMemoryTableScanExec)
+    case TableCacheQueryStageExec(_, s: InMemoryTableScanExec, _)
         if readsSortedInput(cachedPlan(s)) => true
     case r: ResultQueryStageExec => readsSortedInput(r.plan)
     case p if isGloballySorted(p) => true

@@ -17,8 +17,10 @@
 
 package org.apache.spark.sql.connect.planner
 
-import java.io.ByteArrayInputStream
+import java.io.{ByteArrayInputStream, File}
+import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.jdk.CollectionConverters._
 
@@ -26,9 +28,10 @@ import com.google.protobuf.{Any, ByteString, StringValue}
 import org.apache.arrow.vector.ipc.ArrowStreamReader
 import org.apache.arrow.vector.types.pojo.ArrowType
 
-import org.apache.spark.{SparkException, SparkFunSuite}
+import org.apache.spark.{SparkException, SparkFunSuite, TestUtils}
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.Expression.{Alias, ExpressionString, UnresolvedStar}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{NamedStreamingRelation, NameStreamingSources, RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
@@ -42,9 +45,11 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.SparkConnectTestUtils
-import org.apache.spark.sql.connect.common.InvalidPlanInput
+import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, InvalidPlanInput, UdfPacket}
 import org.apache.spark.sql.connect.common.LiteralValueProtoConverter.toLiteralProto
+import org.apache.spark.sql.connect.service.SessionHolder
 import org.apache.spark.sql.execution.arrow.ArrowConverters
+import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -856,6 +861,364 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(e.getCondition === "INVALID_COLUMN_OR_FIELD_DATA_TYPE")
   }
 
+  test("SPARK-62609: a cached projection cannot hide a UUID upload after disabling UUID") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val schema = new StructType().add("id", UuidType)
+      val input = createLocalRelationProto(schema, Seq(InternalRow(new Array[Byte](16))))
+      val projection = proto.Project.newBuilder().setInput(input)
+      projection.addExpressionsBuilder().getExpressionStringBuilder.setExpression("id IS NULL")
+      val query = proto.Relation
+        .newBuilder()
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .setProject(projection)
+        .build()
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        val plan = planner.transformRelation(query, cachePlan = true)
+        assert(planner.transformRelation(query, cachePlan = true) eq plan)
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val fresh =
+          query.toBuilder.setCommon(proto.RelationCommon.newBuilder().setPlanId(2L)).build()
+        Seq(fresh, query).foreach { rel =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              planner.transformRelation(rel, cachePlan = true)
+            },
+            condition = "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: a UUID upload cannot be cached as disabled during resolution") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val schema = new StructType().add("id", UuidType)
+      val rows = Seq(InternalRow(new Array[Byte](16)))
+      val requested =
+        new StructType().add("id", new PythonUserDefinedType(UuidType, "test.Id", "serialized"))
+      val wrapped =
+        createLocalRelationProto(
+          DataTypeUtils.toAttributes(schema),
+          rows,
+          schema = Some(requested))
+      val plain = createLocalRelationProto(schema, rows)
+      val nested =
+        new StructType().add("id", new StructType().add("n", IntegerType).add("u", UuidType))
+      val projected = new StructType().add("id", new StructType().add("n", IntegerType))
+      val dropped = createLocalRelationProto(
+        DataTypeUtils.toAttributes(nested),
+        Seq(InternalRow(InternalRow(1, new Array[Byte](16)))),
+        schema = Some(projected))
+
+      // Change the setting inside the cache miss callback to control the order without sleeps.
+      def check(input: proto.Relation, id: Long, restore: Boolean): Unit = {
+        val project = proto.Project.newBuilder().setInput(input)
+        project.addExpressionsBuilder().getExpressionStringBuilder.setExpression("id IS NULL")
+        val query = proto.Relation
+          .newBuilder()
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(id))
+          .setProject(project)
+          .build()
+        withSQLConf(flag -> "false") {
+          holder.usePlanCache(query, cachePlan = true) { rel =>
+            spark.conf.set(flag, "true")
+            val plan = planner.transformRelation(rel)
+            if (restore) spark.conf.set(flag, "false")
+            plan
+          }
+          spark.conf.set(flag, "false")
+          checkError(
+            exception = intercept[AnalysisException] {
+              planner.transformRelation(query, cachePlan = true)
+            },
+            condition = "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+
+      check(plain, 1L, restore = false)
+      check(dropped, 2L, restore = false)
+      check(plain, 3L, restore = true)
+      check(wrapped, 4L, restore = true)
+      withSQLConf(flag -> "false") {
+        val ordinary = createLocalRelationProto(
+          new StructType().add("n", IntegerType),
+          Seq(InternalRow(1))).toBuilder
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(5L))
+          .build()
+        val plan = planner.transformRelation(ordinary, cachePlan = true)
+        assert(planner.transformRelation(ordinary, cachePlan = true) eq plan)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: the cache checks declared result types of unresolved Scala UDFs") {
+    import AgnosticEncoders.{ArrayEncoder, PrimitiveIntEncoder, UuidEncoder}
+
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val input =
+        createLocalRelationProto(new StructType().add("i", IntegerType), Seq(InternalRow(1)))
+      def project(id: Long, packet: UdfPacket): proto.Relation = {
+        val call = proto.CommonInlineUserDefinedFunction
+          .newBuilder()
+          .setScalarScalaUdf(
+            proto.ScalarScalaUDF
+              .newBuilder()
+              .setPayload(packet.toByteString)
+              .setOutputType(
+                DataTypeProtoConverter.toConnectProtoType(packet.outputEncoder.dataType)))
+          .addArguments(
+            proto.Expression
+              .newBuilder()
+              .setUnresolvedAttribute(
+                proto.Expression.UnresolvedAttribute.newBuilder().setUnparsedIdentifier("i")))
+        val isNull = proto.Expression.UnresolvedFunction
+          .newBuilder()
+          .setFunctionName("isnull")
+          .addArguments(proto.Expression.newBuilder().setCommonInlineUserDefinedFunction(call))
+        proto.Relation
+          .newBuilder()
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(id))
+          .setProject(
+            proto.Project
+              .newBuilder()
+              .setInput(input)
+              .addExpressions(proto.Expression.newBuilder().setUnresolvedFunction(isNull)))
+          .build()
+      }
+
+      val args = Seq(PrimitiveIntEncoder)
+      val ordinary = project(1L, UdfPacket((i: Int) => i + 1, args, PrimitiveIntEncoder))
+      val scalar =
+        project(2L, UdfPacket((i: Int) => new java.util.UUID(0L, i), args, UuidEncoder))
+      val nested = project(
+        3L,
+        UdfPacket(
+          (i: Int) => Array(new java.util.UUID(0L, i)),
+          args,
+          ArrayEncoder(UuidEncoder, containsNull = true)))
+
+      withSQLConf(flag -> "false") {
+        val plan = planner.transformRelation(ordinary, cachePlan = true)
+        assert(planner.transformRelation(ordinary, cachePlan = true) eq plan)
+        Seq(scalar, nested).foreach { rel =>
+          holder.usePlanCache(rel, cachePlan = true) { r =>
+            withSQLConf(flag -> "true") { planner.transformRelation(r) }
+          }
+          val err = intercept[AnalysisException](planner.transformRelation(rel, cachePlan = true))
+          assert(err.getCondition === "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+      withSQLConf(flag -> "true") {
+        val plan = planner.transformRelation(scalar, cachePlan = true)
+        assert(planner.transformRelation(scalar, cachePlan = true) eq plan)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: the cache checks UUID expressions inside scalar subqueries") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val rel = readRel.toBuilder
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .build()
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      withSQLConf(flag -> "false") {
+        holder.usePlanCache(rel, cachePlan = true) { _ =>
+          withSQLConf(flag -> "true") {
+            spark.sql("SELECT (SELECT uuidv4(1) IS NULL)").queryExecution.analyzed
+          }
+        }
+        val replacement = spark.range(1).queryExecution.analyzed
+        assert(holder.usePlanCache(rel, cachePlan = true)(_ => replacement) eq replacement)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: plan cache checks window inputs without reading the type of a window") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val rel = readRel.toBuilder
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .build()
+      withSQLConf(flag -> "false") {
+        val window = spark.sql("SELECT avg(id) OVER () FROM range(3)").queryExecution.analyzed
+        holder.usePlanCache(rel, cachePlan = true)(_ => window)
+        assert(holder.usePlanCache(rel, cachePlan = true)(_ => fail("expected a hit")) eq window)
+
+        val other = rel.toBuilder
+          .setCommon(proto.RelationCommon.newBuilder().setPlanId(2L))
+          .build()
+        holder.usePlanCache(other, cachePlan = true) { _ =>
+          withSQLConf(flag -> "true") {
+            spark
+              .sql("SELECT count(*) OVER (PARTITION BY uuidv4(7)) FROM range(3)")
+              .queryExecution
+              .analyzed
+          }
+        }
+        assert(holder.usePlanCache(other, cachePlan = true)(_ => window) eq window)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: struct field operations do not have a value type in the plan cache") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val rel = readRel.toBuilder
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .build()
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val df = spark.sql("SELECT named_struct('x', 1, 'y', 2) AS s")
+        val plan =
+          df.select(col("s").withField("x", col("s.y")).dropFields("y")).queryExecution.analyzed
+        holder.usePlanCache(rel, cachePlan = true)(_ => plan)
+        assert(holder.usePlanCache(rel, cachePlan = true)(_ => fail("expected a hit")) eq plan)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: parsed SQL and lazy projections retain UUID literals in the cache") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val literal = "UUID '00112233-4455-6677-8899-aabbccddeeff'"
+      def sqlRelation(query: String): proto.Relation =
+        proto.Relation.newBuilder().setSql(proto.SQL.newBuilder().setQuery(query)).build()
+
+      def project(expression: String): proto.Relation = {
+        val input =
+          createLocalRelationProto(new StructType().add("n", IntegerType), Seq(InternalRow(1)))
+        val proj = proto.Project.newBuilder().setInput(input)
+        proj.addExpressionsBuilder().getExpressionStringBuilder.setExpression(expression)
+        proto.Relation.newBuilder().setProject(proj).build()
+      }
+
+      def withId(rel: proto.Relation, id: Long): proto.Relation =
+        rel.toBuilder.setCommon(proto.RelationCommon.newBuilder().setPlanId(id)).build()
+
+      withSQLConf(flag -> "false") {
+        val inputs = Seq(
+          sqlRelation(s"SELECT $literal IS NULL"),
+          sqlRelation(s"WITH c AS (SELECT $literal AS u) SELECT u IS NULL FROM c"),
+          sqlRelation(
+            s"SELECT count(*) OVER w FROM range(3) WINDOW w AS (PARTITION BY $literal)"),
+          sqlRelation(
+            s"SELECT count(*) OVER w FROM range(3) WINDOW w AS (ORDER BY (SELECT $literal))"),
+          sqlRelation(
+            s"SELECT (WITH c AS (WITH d AS (SELECT $literal AS u) SELECT * FROM d) " +
+              "SELECT u IS NULL FROM c)"),
+          project(s"$literal IS NULL"))
+        inputs.zipWithIndex.foreach { case (input, index) =>
+          val rel = withId(input, index)
+          // The parser sees the preview enabled, but both cache reads see it disabled.
+          holder.usePlanCache(rel, cachePlan = true) { r =>
+            withSQLConf(flag -> "true") { planner.transformRelation(r) }
+          }
+          withClue(s"Input $index: ") {
+            val err =
+              intercept[AnalysisException](planner.transformRelation(rel, cachePlan = true))
+            assert(err.getCondition === "UNSUPPORTED_TYPED_LITERAL")
+          }
+        }
+
+        val ordinary = withId(project("n IS NULL"), inputs.length)
+        val plan = planner.transformRelation(ordinary, cachePlan = true)
+        assert(planner.transformRelation(ordinary, cachePlan = true) eq plan)
+
+        val window = withId(
+          sqlRelation("SELECT count(*) OVER w FROM range(3) WINDOW w AS (PARTITION BY id)"),
+          inputs.length + 1)
+        val disabled = planner.transformRelation(window, cachePlan = true)
+        assert(planner.transformRelation(window, cachePlan = true) eq disabled)
+        withSQLConf(flag -> "true") {
+          val enabled = planner.transformRelation(window, cachePlan = true)
+          assert(!(enabled eq disabled))
+          assert(planner.transformRelation(window, cachePlan = true) eq enabled)
+        }
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: an untyped MERGE action cannot fail cache insertion") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val planner = new SparkConnectPlanner(holder)
+      val rel = proto.Relation
+        .newBuilder()
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(1L))
+        .setSql(
+          proto.SQL
+            .newBuilder()
+            .setQuery("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"))
+        .build()
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val first = planner.transformRelation(rel, cachePlan = true)
+        assert(!(planner.transformRelation(rel, cachePlan = true) eq first))
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: UUID in the requested schema alone requires the preview") {
+    val schema = new StructType().add("id", StringType)
+    val rows = Seq(InternalRow(UTF8String.fromString("00112233-4455-6677-8899-aabbccddeeff")))
+    val requested = new StructType().add("id", UuidType)
+    val relation =
+      createLocalRelationProto(DataTypeUtils.toAttributes(schema), rows, schema = Some(requested))
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](transform(relation)),
+        condition = "UNSUPPORTED_UUID_TYPE")
+    }
+  }
+
+  test("SPARK-62609: UUID uploads require the preview before projection") {
+    val schema = new StructType().add("ids", ArrayType(UuidType))
+    val rows = Seq(InternalRow(new GenericArrayData(Array[scala.Any](new Array[Byte](16), null))))
+    val relations = Seq(
+      createLocalRelationProto(schema, rows),
+      createLocalRelationProto(DataTypeUtils.toAttributes(schema), rows, schema = Some(schema)),
+      proto.Relation
+        .newBuilder()
+        .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(schema.json))
+        .build())
+    relations.foreach { relation =>
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        checkError(
+          exception = intercept[AnalysisException](transform(relation)),
+          condition = "UNSUPPORTED_UUID_TYPE")
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        assert(transform(relation).schema === schema)
+      }
+    }
+  }
+
   test("a LocalRelation with FILE values needs the FILE type flag") {
     // A FILE at the top level and nested in a struct field, an array element and a map value.
     val file = FileType.external
@@ -1587,4 +1950,132 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     val hintMode = manager.lookupDataSource("hint_mode")
     assert(hintMode.implementsLookupReader && hintMode.implementsReader)
   }
+
+  private def runCheckpoint(
+      sessionHolder: SessionHolder,
+      relation: proto.Relation,
+      relationId: String,
+      local: Boolean): Unit = {
+    val command = proto.Command
+      .newBuilder()
+      .setCheckpointCommand(
+        proto.CheckpointCommand
+          .newBuilder()
+          .setRelation(relation)
+          .setLocal(local)
+          .setEager(true)
+          .setRelationId(relationId))
+      .build()
+    val executeHolder = SparkConnectTestUtils.createDummyExecuteHolder(sessionHolder, command)
+    new SparkConnectPlanner(executeHolder).processWithoutResponseObserverForTesting(command)
+  }
+
+  private def checkDuplicateCheckpointId(
+      sessionHolder: SessionHolder,
+      relation: proto.Relation,
+      relationId: String,
+      local: Boolean): Unit = {
+    checkError(
+      exception = intercept[InvalidPlanInput] {
+        runCheckpoint(sessionHolder, relation, relationId, local)
+      },
+      condition = "CONNECT_INVALID_PLAN.DATAFRAME_ALREADY_EXISTS",
+      parameters = Map("dfId" -> relationId, "sessionId" -> sessionHolder.sessionId))
+  }
+
+  private def withCheckpointDir(f: File => Unit): Unit = {
+    val sc = spark.sparkContext
+    val previous = sc.checkpointDir
+    withTempDir { dir =>
+      try {
+        sc.setCheckpointDir(dir.getCanonicalPath)
+        f(new File(new URI(sc.getCheckpointDir.get).getPath))
+      } finally {
+        sc.checkpointDir = previous
+      }
+    }
+  }
+
+  Seq(true, false).foreach { local =>
+    val kind = if (local) "local" else "reliable"
+
+    test(s"SPARK-63158: $kind checkpoint with an ID in use fails without running a job") {
+      withCheckpointDir { checkpointDir =>
+        val sc = spark.sparkContext
+        val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+        val relation = proto.Relation
+          .newBuilder()
+          .setRange(proto.Range.newBuilder().setStart(0).setEnd(10).setStep(1))
+          .build()
+
+        val jobs = new AtomicInteger()
+        val listener = new SparkListener {
+          override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+            jobs.incrementAndGet()
+          }
+        }
+        def numJobs: Int = {
+          sc.listenerBus.waitUntilEmpty()
+          jobs.get()
+        }
+
+        TestUtils.withListener(sc, listener) { _ =>
+          runCheckpoint(sessionHolder, relation, "id", local)
+          val checkpointed = sessionHolder.getDataFrameOrThrow("id")
+          val jobsBefore = numJobs
+          assert(jobsBefore > 0)
+          val filesBefore = checkpointDir.list().toSet
+          assert(filesBefore.isEmpty == local)
+
+          checkDuplicateCheckpointId(sessionHolder, relation, "id", local)
+          assert(numJobs == jobsBefore)
+          assert(checkpointDir.list().toSet == filesBefore)
+          assert(sessionHolder.getDataFrameOrThrow("id") eq checkpointed)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63158: checkpoint with an ID in use fails before transforming the relation") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val cached = spark.range(1).toDF()
+    sessionHolder.cacheDataFrameById("id", cached)
+    // Transforming this relation fails with CONNECT_INVALID_PLAN.DATAFRAME_NOT_FOUND.
+    val relation = proto.Relation
+      .newBuilder()
+      .setCachedRemoteRelation(proto.CachedRemoteRelation.newBuilder().setRelationId("missing"))
+      .build()
+
+    checkDuplicateCheckpointId(sessionHolder, relation, "id", local = true)
+    assert(sessionHolder.getDataFrameOrThrow("id") eq cached)
+  }
+
+  test("SPARK-63158: checkpoint does not replace a DataFrame cached while it runs") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val winner = spark.range(1).toDF()
+    // The task runs in this JVM, so it can cache the ID after the checkpoint has started.
+    SparkConnectPlannerSuite.taskHook = () => sessionHolder.cacheDataFrameById("id", winner)
+    try {
+      val callHook = udf { (i: Long) =>
+        SparkConnectPlannerSuite.taskHook()
+        i
+      }
+      val input = spark.range(0, 1, 1, 1).select(callHook(col("id")))
+      sessionHolder.cacheDataFrameById("input", input)
+      val relation = proto.Relation
+        .newBuilder()
+        .setCachedRemoteRelation(proto.CachedRemoteRelation.newBuilder().setRelationId("input"))
+        .build()
+
+      checkDuplicateCheckpointId(sessionHolder, relation, "id", local = true)
+      assert(sessionHolder.getDataFrameOrThrow("id") eq winner)
+    } finally {
+      SparkConnectPlannerSuite.taskHook = () => ()
+    }
+  }
+}
+
+object SparkConnectPlannerSuite {
+  // Called from a task, which can not capture non-serializable state in its closure.
+  @volatile private var taskHook: () => Unit = () => ()
 }

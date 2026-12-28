@@ -35,6 +35,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{BinaryType, DecimalType, IntegerType, LongType, StringType,
   StructType}
+import org.apache.spark.tags.SlowSQLTest
 
 /**
  * SQL ASOF JOIN tests that exercise the sort-merge physical operator.
@@ -44,6 +45,7 @@ import org.apache.spark.sql.types.{BinaryType, DecimalType, IntegerType, LongTyp
  *
  * Parser and analysis negative paths live in `AsOfJoinSQLSuite`.
  */
+@SlowSQLTest
 class AsOfJoinSortMergeSQLSuite extends QueryTest
   with SharedSparkSession
   with AdaptiveSparkPlanHelper {

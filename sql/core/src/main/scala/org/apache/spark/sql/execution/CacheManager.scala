@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.analysis.{ExternalLookupJoinEligibility,
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Attribute, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.EliminateResolvedHint
-import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, MergeIntoTable, ResolvedHint, SubqueryAlias, UpdateTable, View}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, DeleteFromTable, LogicalPlan, MergeIntoTable, ResolvedHint, SubqueryAlias, UpdateTable, View}
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 import org.apache.spark.sql.catalyst.util.sideBySide
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
@@ -39,8 +39,9 @@ import org.apache.spark.sql.connector.catalog.{CatalogPlugin, CatalogV2Util}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.connector.catalog.transactions.Transaction
+import org.apache.spark.sql.connector.read.Scan
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.execution.columnar.{InMemoryRelation, InMemoryTableScanExec}
 import org.apache.spark.sql.execution.command.CommandUtils
 import org.apache.spark.sql.execution.datasources.{
   ApplyCharTypePadding,
@@ -718,14 +719,25 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
   // connector.
   private def validateCachedEntryForTransaction(cd: CachedData, txn: Transaction): Boolean = {
     val txnCatalogName = txn.catalog().name()
-    val txnTables = cd.cachedRepresentation.cacheBuilder.logicalPlan.collectWithSubqueries {
-      case r: DataSourceV2Relation if r.catalog.exists(_.name() == txnCatalogName) => r.table
-    }.toSet
+    def collectRelations(plan: LogicalPlan): Seq[DataSourceV2Relation] = {
+      plan.collectWithSubqueries {
+        case cached: InMemoryRelation => collectRelations(cached.cacheBuilder.logicalPlan)
+        case r: DataSourceV2Relation if r.catalog.exists(_.name() == txnCatalogName) => Seq(r)
+      }.flatten
+    }
+    val txnTables = collectRelations(cd.cachedRepresentation.cacheBuilder.logicalPlan)
+      .map(_.table).toSet
     if (txnTables.isEmpty) return true
 
-    val scans = collectWithSubqueries(cd.cachedRepresentation.cacheBuilder.cachedPlan) {
-      case b: BatchScanExec if txnTables.contains(b.table) => b.scan
+    val visited = Collections.newSetFromMap(new IdentityHashMap[SparkPlan, java.lang.Boolean])
+    def collectScans(plan: SparkPlan): Seq[Scan] = {
+      if (!visited.add(plan)) return Seq.empty
+      collectWithSubqueries(plan) {
+        case cached: InMemoryTableScanExec => collectScans(cached.relation.cachedPlan)
+        case b: BatchScanExec if txnTables.contains(b.table) => Seq(b.scan)
+      }.flatten
     }
+    val scans = collectScans(cd.cachedRepresentation.cacheBuilder.cachedPlan)
     scans.nonEmpty && txn.registerScans(scans.toArray)
   }
 
@@ -755,11 +767,14 @@ class CacheManager extends Logging with AdaptiveSparkPlanHelper {
     //   that a lookup side reads keep using cached data. Today the whole definition is skipped.
     val lookupSidePlans =
       if (entries.isEmpty) Nil else ExternalLookupJoinEligibility.lookupSidePlans(plan)
+    // The planner needs the relation of a DELETE target, so do not replace it with cached data.
+    // The subqueries of its condition still get cached data below.
     // An UPDATE or a MERGE that was not rewritten as a row-level operation does not run, so
     // nothing under it needs cached data. The planner only rejects it, and it needs the relation
     // of the target to name the table.
-    val newPlan = plan.transformDownWithPruning(node => !node.isInstanceOf[UpdateTable] &&
-        !node.isInstanceOf[MergeIntoTable] && !lookupSidePlans.exists(_ eq node)) {
+    val newPlan = plan.transformDownWithPruning(node => !node.isInstanceOf[DeleteFromTable] &&
+        !node.isInstanceOf[UpdateTable] && !node.isInstanceOf[MergeIntoTable] &&
+        !lookupSidePlans.exists(_ eq node)) {
       case command: Command => command
 
       case currentFragment =>
