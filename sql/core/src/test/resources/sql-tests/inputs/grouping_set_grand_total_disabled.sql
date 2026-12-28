@@ -3,6 +3,8 @@
 -- grand-total GROUP BY GROUPING SETS (()) reverts to the legacy Expand-based lowering, which
 -- returns no rows over empty input. Runs under both analyzers (dual-run) to lock down parity in
 -- the flag-off state.
+--SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
+--SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=true
 --SET spark.sql.analyzer.lowerEmptyGroupingSetToGlobalAggregate.enabled=false
 
 -- Empty input: legacy lowering returns no rows (the pre-fix behavior the kill switch restores).

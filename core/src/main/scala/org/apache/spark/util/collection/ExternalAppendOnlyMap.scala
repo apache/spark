@@ -41,6 +41,8 @@ import org.apache.spark.util.collection.ExternalAppendOnlyMap.HashComparator
  * An append-only map that spills sorted content to disk when there is insufficient space for it
  * to grow.
  *
+ * Each spill adds its memory and disk bytes to the task metrics of the given `TaskContext`.
+ *
  * This map takes two passes over the data:
  *
  *   (1) Values are merged into combiners, which are sorted and spilled to disk as necessary
@@ -104,11 +106,13 @@ class ExternalAppendOnlyMap[K, V, C](
   private var _diskBytesSpilled = 0L
   def diskBytesSpilled: Long = _diskBytesSpilled
 
+  override protected def addMemoryBytesSpilled(size: Long): Unit = {
+    super.addMemoryBytesSpilled(size)
+    context.taskMetrics().incMemoryBytesSpilled(size)
+  }
+
   // Use getSizeAsKb (not bytes) to maintain backwards compatibility if no units are provided
   private val fileBufferSize = sparkConf.get(config.SHUFFLE_FILE_BUFFER_SIZE).toInt * 1024
-
-  // Write metrics
-  private val writeMetrics: ShuffleWriteMetrics = new ShuffleWriteMetrics()
 
   // Peak size of the in-memory map observed so far, in bytes
   private var _peakMemoryUsedBytes: Long = 0L
@@ -215,7 +219,10 @@ class ExternalAppendOnlyMap[K, V, C](
   private[this] def spillMemoryIteratorToDisk(inMemoryIterator: Iterator[(K, C)])
       : DiskMapIterator = {
     val (blockId, file) = diskBlockManager.createTempLocalBlock()
-    val writer = blockManager.getDiskWriter(blockId, file, ser, fileBufferSize, writeMetrics)
+    val diskBytesSpilledBefore = _diskBytesSpilled
+    // Use fresh metrics for each spill so that the reported write time covers this spill only.
+    val spillMetrics = new ShuffleWriteMetrics
+    val writer = blockManager.getDiskWriter(blockId, file, ser, fileBufferSize, spillMetrics)
     var objectsWritten = 0
 
     // List of batch sizes (bytes) in the order they are written to disk
@@ -255,6 +262,8 @@ class ExternalAppendOnlyMap[K, V, C](
       }
     }
 
+    context.taskMetrics().incDiskBytesSpilled(_diskBytesSpilled - diskBytesSpilledBefore)
+    context.taskMetrics().incDiskSpillWriteTime(spillMetrics.writeTime)
     new DiskMapIterator(file, blockId, batchSizes)
   }
 

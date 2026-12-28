@@ -17,8 +17,6 @@
 
 package org.apache.spark.sql.kafka010
 
-import java.sql.Timestamp
-
 import scala.jdk.CollectionConverters._
 
 import org.apache.kafka.clients.consumer.ConsumerRecord
@@ -93,7 +91,8 @@ private[kafka010] object KafkaRecordToRowConverter {
 
   private def parseTimestamp(cr: Record): Long = {
     try {
-      DateTimeUtils.fromJavaTimestamp(new Timestamp(cr.timestamp))
+      // Epoch millis need no Julian rebase, unlike the fields of a java.sql.Timestamp.
+      DateTimeUtils.millisToMicros(cr.timestamp)
     } catch {
       case e: ArithmeticException =>
         throw KafkaExceptions.kafkaMalformedRecordTimestamp(

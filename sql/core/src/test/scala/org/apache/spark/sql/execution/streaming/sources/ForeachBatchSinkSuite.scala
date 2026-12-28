@@ -150,15 +150,21 @@ class ForeachBatchSinkSuite extends StreamTest {
       ds.writeStream.foreachBatch(null.asInstanceOf[(Dataset[Int], Long) => Unit]).start()
     }
     assert(ex1.getMessage.contains("foreachBatch function cannot be null"))
-    val ex2 = intercept[AnalysisException] {
-      ds.writeStream.foreachBatch((_: Dataset[Int], _: Long) => {})
-        .trigger(Trigger.Continuous("1 second")).start()
-    }
-    assert(ex2.getMessage.contains("'foreachBatch' is not supported with continuous trigger"))
-    val ex3 = intercept[AnalysisException] {
-      ds.writeStream.foreachBatch((_: Dataset[Int], _: Long) => {}).partitionBy("value").start()
-    }
-    assert(ex3.getMessage.contains("'foreachBatch' does not support partitioning"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        ds.writeStream.foreachBatch((_: Dataset[Int], _: Long) => {})
+          .trigger(Trigger.Continuous("1 second")).start()
+      },
+      condition = "UNSUPPORTED_FEATURE.CONTINUOUS_TRIGGER_FOR_SINK",
+      sqlState = "0A000",
+      parameters = Map("sink" -> "foreachBatch"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        ds.writeStream.foreachBatch((_: Dataset[Int], _: Long) => {}).partitionBy("value").start()
+      },
+      condition = "PARTITIONING_NOT_SUPPORTED",
+      sqlState = "42000",
+      parameters = Map("operation" -> "foreachBatch"))
   }
 
   test("foreachBatch should not introduce object serialization") {

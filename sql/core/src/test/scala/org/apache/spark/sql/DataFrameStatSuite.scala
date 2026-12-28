@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql
 
+import java.nio.charset.StandardCharsets
 import java.util.Random
 
 import scala.collection.mutable
@@ -26,7 +27,7 @@ import org.scalatest.matchers.must.Matchers._
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.BoundReference
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BoundReference, CaseWhen, Cast, IsNull, IsValidUTF8}
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.execution.stat.{CollectFrequentItems, StatFunctions}
 import org.apache.spark.sql.functions.{col, lit, struct, when}
@@ -395,6 +396,53 @@ class DataFrameStatSuite extends SharedSparkSession {
       assert(ct4.schema.fieldNames.contains("a.b"))
       assert(ct4.collect().length === 4)
     }
+  }
+
+  test("SPARK-62938: crosstab counts values that are not valid UTF-8") {
+    // crosstab casts the BINARY values to STRING values that are not valid UTF-8. Each one is
+    // counted under a column named with U+FFFD for each ill-formed subsequence, so X'61FF'
+    // shares the column of the valid X'61EFBFBD', and X'E96080' gets the column named by two
+    // U+FFFD chars once its backtick is removed. Valid values lose their backticks, and nulls
+    // are counted under the column named null.
+    val replacement = 0xFFFD.toChar.toString
+    val data = Seq(
+      Array[Byte](0x61, 0xFF.toByte) -> 2,
+      Array[Byte](0x61, 0xEF.toByte, 0xBF.toByte, 0xBD.toByte) -> 3,
+      Array[Byte](0xE9.toByte, 0x60, 0x80.toByte) -> 4,
+      "b`c".getBytes(StandardCharsets.UTF_8) -> 1,
+      "d".getBytes(StandardCharsets.UTF_8) -> 1,
+      (null: Array[Byte]) -> 2)
+    val df = data.flatMap { case (bytes, n) => Seq.fill(n)(("x", bytes)) }.toDF("k", "v")
+    val ct = df.stat.crosstab("k", "v")
+    assert(ct.schema.fieldNames.toSeq ===
+      Seq("k_v", "a" + replacement, "bc", "d", "null", replacement * 2))
+    checkAnswer(ct, Row("x", 5L, 1L, 1L, 2L, 4L))
+  }
+
+  test("SPARK-62938: crosstab computes its pivot value without a validity check") {
+    // The pivot expression of crosstab, which names a null value "null".
+    def pivotExpressions(ct: DataFrame): Seq[CaseWhen] = ct.queryExecution.analyzed.flatMap {
+      _.expressions.flatMap(_.collect {
+        case c @ CaseWhen(Seq((IsNull(a: AttributeReference), _)), _) if a.name == "v" => c
+      })
+    }
+    val strings = Seq(("x", "a"), ("x", "b`c")).toDF("k", "v").stat.crosstab("k", "v")
+    assert(pivotExpressions(strings).nonEmpty)
+    assert(!strings.queryExecution.analyzed.exists {
+      _.expressions.exists(_.exists(_.isInstanceOf[IsValidUTF8]))
+    })
+    checkAnswer(strings, Row("x", 1L, 1L))
+
+    val ints = Seq(("x", 1), ("x", 2)).toDF("k", "v").stat.crosstab("k", "v")
+    val intPivotExpressions = pivotExpressions(ints)
+    assert(intPivotExpressions.nonEmpty)
+    intPivotExpressions.foreach { pivotExpression =>
+      val casts = pivotExpression.collect {
+        case c @ Cast(a: AttributeReference, _, _, _) if a.name == "v" => c
+      }
+      assert(casts.length === 1, pivotExpression)
+    }
+    checkAnswer(ints, Row("x", 1L, 1L))
   }
 
   test("Frequent Items") {

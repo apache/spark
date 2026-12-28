@@ -21,6 +21,7 @@ import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.GraphErrors.{EDGE_PROPERTIES, EDGES, VERTEX_PROPERTIES, VERTICES}
 import org.apache.spark.graph.lib.{AggregateMessages, AggregateNeighbors, BFS, Pregel}
 import org.apache.spark.graph.lib.connectivity.{AllPaths, ConnectedComponents}
+import org.apache.spark.graph.lib.subgraphs.MaximalIndependentSet
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
@@ -572,6 +573,18 @@ class GraphFrame private (
    * @since 4.5.0
    */
   def connectedComponents: ConnectedComponents = new ConnectedComponents(this)
+
+  /**
+   * A maximal independent set of the vertices, ignoring the edge directions. See
+   * `MaximalIndependentSet` for detailed documentation.
+   *
+   * @return
+   *   a new `MaximalIndependentSet` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def maximalIndependentSet: MaximalIndependentSet = new MaximalIndependentSet(this)
 
   /**
    * A string representation of the graph schema, with "id" first among the vertex columns and

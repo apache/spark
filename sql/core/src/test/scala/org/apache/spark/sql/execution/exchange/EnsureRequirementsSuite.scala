@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.exchange
 
+import scala.collection.immutable.BitSet
+
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkConf, SparkException}
@@ -1378,11 +1380,11 @@ class EnsureRequirementsSuite extends SharedSparkSession {
   }
 
   def bucket(numBuckets: Int, expr: Expression): TransformExpression = {
-    TransformExpression(BucketFunction, Seq(expr), Some(numBuckets))
+    TransformExpression(BucketFunction, Seq(Literal(numBuckets), expr), BitSet(0))
   }
 
   def buckets(numBuckets: Int, expr: Seq[Expression]): TransformExpression = {
-    TransformExpression(BucketFunction, expr, Some(numBuckets))
+    TransformExpression(BucketFunction, Seq(Literal(numBuckets)) ++ expr, BitSet(0))
   }
 
   test("ShufflePartitionIdPassThrough - avoid unnecessary shuffle when children are compatible") {
@@ -1571,11 +1573,11 @@ class EnsureRequirementsSuite extends SharedSparkSession {
   }
 
   def years(expr: Expression): TransformExpression = {
-    TransformExpression(YearsFunction, Seq(expr))
+    TransformExpression(YearsFunction, Seq(expr), BitSet.empty)
   }
 
   def days(expr: Expression): TransformExpression = {
-    TransformExpression(DaysFunction, Seq(expr))
+    TransformExpression(DaysFunction, Seq(expr), BitSet.empty)
   }
 
   /** A `years` that declares the `INT` it is applied to here, so that Spark can evaluate it. */
@@ -1693,7 +1695,7 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     val keys = Seq(InternalRow(0L), InternalRow(1L))
     val left = DummySparkPlan(outputPartitioning = KeyedPartitioning(Seq(idL), keys))
     val right = DummySparkPlan(outputPartitioning = KeyedPartitioning(
-      Seq(TransformExpression(FlipLowBitFunction, Seq(idR))), keys))
+      Seq(TransformExpression(FlipLowBitFunction, Seq(idR), BitSet.empty)), keys))
     assert(left.outputPartitioning.satisfies(ClusteredDistribution(Seq(idL))) &&
       right.outputPartitioning.satisfies(ClusteredDistribution(Seq(idR))),
       "test setup: each side answers its own clustering, so only the pairing is in question")
@@ -1727,7 +1729,7 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       // Positive control: this path still pairs a side with one that holds the same key space, so
       // the refusal above is the two key spaces' doing rather than the pairing always failing.
       val sameSpace = cogroup.copy(left = DummySparkPlan(outputPartitioning = KeyedPartitioning(
-        Seq(TransformExpression(FlipLowBitFunction, Seq(idL))), keys)))
+        Seq(TransformExpression(FlipLowBitFunction, Seq(idL), BitSet.empty)), keys)))
       assert(EnsureRequirements.apply(sameSpace).collect {
         case s: ShuffleExchangeExec => s
       }.isEmpty, "two sides holding one key space must still be read as they stand")
@@ -1746,9 +1748,9 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     val idR = AttributeReference("idR", LongType)()
     val keys = Seq(InternalRow(0), InternalRow(1), InternalRow(2), InternalRow(3))
     val left = DummySparkPlan(outputPartitioning = KeyedPartitioning(
-      Seq(TransformExpression(nonScalar, Seq(idL), Some(4))), keys))
+      Seq(TransformExpression(nonScalar, Seq(Literal(4), idL), BitSet(0))), keys))
     val right = DummySparkPlan(outputPartitioning = KeyedPartitioning(
-      Seq(TransformExpression(nonScalar, Seq(idR), Some(4))), keys))
+      Seq(TransformExpression(nonScalar, Seq(Literal(4), idR), BitSet(0))), keys))
     val pythonUdf = PythonUDF("pyUDF", null,
       StructType(Seq(StructField("value", IntegerType))),
       Seq.empty,
@@ -1782,7 +1784,8 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     val idL = AttributeReference("idL", LongType)()
     val idR = AttributeReference("idR", LongType)()
     val left = DummySparkPlan(outputPartitioning = KeyedPartitioning(
-      Seq(TransformExpression(nonScalar, Seq(idL), Some(4))), (0 until 4).map(InternalRow(_))))
+      Seq(TransformExpression(nonScalar, Seq(Literal(4), idL), BitSet(0))),
+        (0 until 4).map(InternalRow(_))))
     val right = ShuffleExchangeExec(HashPartitioning(Seq(idR), 5), DummySparkPlan())
     val join = SortMergeJoinExec(Seq(idL), Seq(idR), Inner, None, left, right)
     withSQLConf(
@@ -1814,7 +1817,8 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     val cL = AttributeReference("cL", DecimalType(10, 2))()
     val cR = AttributeReference("cR", DecimalType(12, 2))()
     val left = DummySparkPlan(outputPartitioning = KeyedPartitioning(
-      Seq(TransformExpression(decimalBucket, Seq(cL), Some(4))), (0 until 4).map(InternalRow(_))))
+      Seq(TransformExpression(decimalBucket, Seq(Literal(4), cL), BitSet(0))),
+      (0 until 4).map(InternalRow(_))))
     val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
     val pythonUdf = PythonUDF("pyUDF", null,
       StructType(Seq(StructField("value", IntegerType))),
@@ -1831,7 +1835,7 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       val placed = BindReferences.bindReference(keyed.head.expressions.head, Seq(cR))
       Seq("123.45", "0.07", "-9.99").foreach { v =>
         val stored = TransformExpression(decimalBucket,
-          Seq(Literal(Decimal(BigDecimal(v), 10, 2), DecimalType(10, 2))), Some(4))
+          Seq(Literal(4), Literal(Decimal(BigDecimal(v), 10, 2), DecimalType(10, 2))), BitSet(0, 1))
         assert(placed.eval(InternalRow(Decimal(BigDecimal(v), 12, 2))) ==
           stored.eval(InternalRow.empty), v)
       }
@@ -1889,7 +1893,8 @@ class EnsureRequirementsSuite extends SharedSparkSession {
           (if (keyedLeft) "left" else "right")
         val cL = AttributeReference("cL", columnType)()
         val cR = AttributeReference("cR", keyType)()
-        val layout = TransformExpression(function, Seq(cL), Some(4))
+        val layout = TransformExpression(
+          function, Seq(Literal(4), cL), BitSet(0), fromBucketTransform = true)
         val keyedPlan = DummySparkPlan(outputPartitioning =
           KeyedPartitioning(Seq(layout), (0 until 4).map(InternalRow(_))))
         val plainPlan = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
@@ -1971,7 +1976,7 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       val cL = AttributeReference("cL", columnType)()
       val cR = AttributeReference("cR", keyType)()
       val left = DummySparkPlan(outputPartitioning = KeyedPartitioning(
-        Seq(TransformExpression(bucket(columnType), Seq(cL), Some(4))),
+        Seq(TransformExpression(bucket(columnType), Seq(Literal(4), cL), BitSet(0))),
         (0 until 4).map(InternalRow(_))))
       val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
       val cogroup = FlatMapCoGroupsInPandasExec(Seq(cL), Seq(cR), pythonUdf,
@@ -2010,7 +2015,8 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     val x = AttributeReference("x", IntegerType)()
     val y = AttributeReference("y", LongType)()
     val left = DummySparkPlan(outputPartitioning = KeyedPartitioning(
-      Seq(TransformExpression(intBucket, Seq(c), Some(4))), (0 until 4).map(InternalRow(_))))
+      Seq(TransformExpression(intBucket, Seq(Literal(4), c), BitSet(0))),
+        (0 until 4).map(InternalRow(_))))
     val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
     val pythonUdf = PythonUDF("pyUDF", null,
       StructType(Seq(StructField("value", IntegerType))),
@@ -2032,6 +2038,83 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-50593: transforms whose parameters differ only in the sign of zero are not paired") {
+    // `Literal` equals 0.0 and -0.0, but a function can tell them apart, here by negating the key
+    // for a negative sign. Both scans report keys -1 and 1, each holding the other side's id, so
+    // pairing them as one transform would lose every match. The join must shuffle.
+    val keys = Seq(InternalRow(-1), InternalRow(1))
+    def side(zero: Double, column: Expression): DummySparkPlanWithBatchScanChild =
+      new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
+        Seq(TransformExpression(SignFlipFunction, Seq(column, Literal(zero)), BitSet(1))), keys))
+    Seq(true, false).foreach { compatible =>
+      withSQLConf(SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> compatible.toString) {
+        val smj = SortMergeJoinExec(exprA :: Nil, exprB :: Nil, Inner, None,
+          side(0.0, exprA), side(-0.0, exprB))
+        val shuffles = EnsureRequirements.apply(smj).collect { case s: ShuffleExchangeExec => s }
+        assert(shuffles.size == 2, s"allowCompatibleTransforms=$compatible")
+      }
+    }
+  }
+
+  test("SPARK-50593: the key type error renders a literal parameter as SQL") {
+    val prefix = new ScalarFunction[Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, StringType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "prefix"
+      override def canonicalName(): String = "prefix"
+      override def produceResult(input: InternalRow): Int = 0
+    }
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))), Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF, true)
+    val cL = AttributeReference("cL", IntegerType)()
+    val cR = AttributeReference("cR", LongType)()
+    val left = DummySparkPlan(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(prefix, Seq(cL, Literal("ab")), BitSet(1))),
+        (0 until 4).map(InternalRow(_))))
+    val cogroup = FlatMapCoGroupsInPandasExec(Seq(cL), Seq(cR), pythonUdf,
+      AttributeReference("value", IntegerType)() :: Nil, left,
+      DummySparkPlan(outputPartitioning = UnknownPartitioning(0)))
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+      val e = intercept[SparkException](EnsureRequirements.apply(cogroup))
+      assert(e.getMessageParameters.get("transform") == "prefix('ab')")
+    }
+  }
+
+  test("SPARK-50593: the key type error names the cogroup key, not a literal parameter") {
+    // The key is stored like the column, so the storage check passes, but the transform rebuilt
+    // over it cannot be evaluated: a nested decimal of more precision than the declared one. The
+    // error must name that key, though the transform's first child is its bucket count.
+    val narrow = ArrayType(DecimalType(10, 2))
+    val wide = ArrayType(DecimalType(12, 2))
+    val arrayBucket = new ScalarFunction[Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, narrow)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "bucket"
+      override def canonicalName(): String = "bucket"
+      override def produceResult(input: InternalRow): Int = 0
+    }
+    val c = AttributeReference("c", narrow)()
+    val x = AttributeReference("x", wide)()
+    val left = DummySparkPlan(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(arrayBucket, Seq(Literal(4), c), BitSet(0))),
+        (0 until 4).map(InternalRow(_))))
+    val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(0))
+    val pythonUdf = PythonUDF("pyUDF", null,
+      StructType(Seq(StructField("value", IntegerType))),
+      Seq.empty,
+      PythonEvalType.SQL_COGROUPED_MAP_PANDAS_UDF,
+      true)
+    val cogroup = FlatMapCoGroupsInPandasExec(Seq(c), Seq(x), pythonUdf,
+      AttributeReference("value", IntegerType)() :: Nil, left, right)
+    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+      val e = intercept[SparkException](EnsureRequirements.apply(cogroup))
+      assert(e.getCondition == "STORAGE_PARTITION_JOIN_KEY_TYPE_MISMATCH", e)
+      assert(e.getMessageParameters.get("key") == "\"x\"", e.getMessageParameters)
+      assert(e.getMessageParameters.get("transform") == "bucket(4)", e.getMessageParameters)
+    }
+  }
+
   test("SPARK-60522: a cogroup picks among a child's layouts by what Spark can evaluate") {
     // The left child offers two layouts: a `bucket` Spark cannot evaluate, listed first so that
     // ranking alone would pick it, and its own column. A child that pairs with the first as it
@@ -2043,7 +2126,7 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     val idR = AttributeReference("idR", IntegerType)()
     val keys = (0 until 4).map(InternalRow(_))
     val left = DummySparkPlan(outputPartitioning = PartitioningCollection.fromPartitionings(Seq(
-      KeyedPartitioning(Seq(TransformExpression(nonScalar, Seq(idL), Some(4))), keys),
+      KeyedPartitioning(Seq(TransformExpression(nonScalar, Seq(Literal(4), idL), BitSet(0))), keys),
       KeyedPartitioning(Seq(idL), keys))))
     val pythonUdf = PythonUDF("pyUDF", null,
       StructType(Seq(StructField("value", IntegerType))),
@@ -2056,7 +2139,7 @@ class EnsureRequirementsSuite extends SharedSparkSession {
 
     withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
       val sameBucket = DummySparkPlan(outputPartitioning = KeyedPartitioning(
-        Seq(TransformExpression(nonScalar, Seq(idR), Some(4))), keys))
+        Seq(TransformExpression(nonScalar, Seq(Literal(4), idR), BitSet(0))), keys))
       assert(EnsureRequirements.apply(cogroup(sameBucket)).collect {
         case s: ShuffleExchangeExec => s
       }.isEmpty, "paired with the layout Spark cannot evaluate as it stands")
@@ -2500,19 +2583,21 @@ class EnsureRequirementsSuite extends SharedSparkSession {
   }
 
   test("SPARK-58968: a transform position is kept when its reference is a cluster key") {
-    // `positionsCoveringClusterKeys` keeps a position two ways. The other tests all keep plain
+    // `positionsCoveringClusterKeys` keeps a position three ways. The other tests all keep plain
     // attributes, which the expression-level test matches on its own, so this is the one that
-    // turns on the reference-level test: `bucket(4, a)` is not a cluster key, its reference `a` is.
+    // turns on the reference-level test: `bucket(4, exprA + 1)` is not a cluster key, and neither
+    // is its argument `exprA + 1`, but its reference `exprA` is.
     //
-    // It is also the shape the soundness argument is about. `keysSatisfy`'s subset branch requires
-    // every expression to have a single reference, so a kept expression is a function of one
-    // cluster key, and coalescing on the projected keys cannot separate rows sharing that key.
+    // It is also the shape the soundness argument is about. `keysSatisfy`'s subset branch keeps
+    // only a position whose expression is a function of the cluster keys (see
+    // `isFunctionOfClusterKeys`), so coalescing on the projected keys cannot separate rows
+    // sharing a key.
     //
     // Two of the three buckets carry the same value, so projecting to position 0 merges them,
     // which is what keeps this out of the needs-no-node case.
     val child = new DummySparkPlanWithBatchScanChild(
       outputPartitioning = KeyedPartitioning(
-        Seq(bucket(4, exprA), exprB),
+        Seq(bucket(4, Add(exprA, Literal(1))), exprB),
         Seq(InternalRow(1, 10), InternalRow(1, 20), InternalRow(2, 30))))
     val parent = parentRequiring(child, ClusteredDistribution(Seq(exprA)))
 
@@ -3332,7 +3417,7 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       val exprSets = Seq(
         "id" -> Seq[Expression](a),
         "bucket4" -> Seq[Expression](bucket(4, a)),
-        "years" -> Seq[Expression](TransformExpression(IntYearsFunction, Seq(a))))
+        "years" -> Seq[Expression](TransformExpression(IntYearsFunction, Seq(a), BitSet.empty)))
       for {
         (keyName, keys) <- keySets
         (exprName, exprs) <- exprSets
@@ -3529,11 +3614,11 @@ class EnsureRequirementsSuite extends SharedSparkSession {
 
   test("SPARK-59289: a partitioning is never projected onto no position") {
     // The join key is `years(ts)` itself, so each side's partition expression is its own
-    // clustering key, which `keyPositions` maps to nothing. The pair meets at that position through
-    // the identity form and is taken as it stands: no grouping, no collapse onto one partition, no
-    // shuffle. The V2 co-partition key requirement looks at the expression's reference, `ts`, which
-    // is not a key, so it refuses this form and is turned off here. The guard against projecting
-    // onto no position is pinned by the SPARK-62737 test of that name.
+    // clustering key, the identity form. `positionsCoveringClusterKeys` counts it, so the
+    // projection keeps it and `project(Seq(0))` leaves the layout as it stands; the pair is then
+    // taken as it stands. The V2 co-partition key requirement counts the expression itself too,
+    // so the shape is admitted under the default. The assertions pin that neither side groups nor
+    // collapses, the pair does not shuffle, and the plan validates.
     val exprTs = AttributeReference("ts", IntegerType)()
     val transform = years(exprTs)
     val keys = Seq(InternalRow(1), InternalRow(2))
@@ -3542,7 +3627,6 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     val smj = SortMergeJoinExec(transform :: Nil, transform :: Nil, Inner, None, left, right)
     withSQLConf(
         SQLConf.V2_BUCKETING_ENABLED.key -> "true",
-        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
         SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
       val planned = EnsureRequirements.apply(smj)
       assert(groupPartitionsNodes(planned).isEmpty,
@@ -3556,12 +3640,10 @@ class EnsureRequirementsSuite extends SharedSparkSession {
   }
 
   test("SPARK-62737: a shuffle target is never projected onto no position") {
-    // `bucket(4, b + c)` is a function of the cluster keys `b` and `c` together, so the left side
-    // satisfies the clustering as it stands, but `keyPositions` maps no position: it has two
-    // references. The shuffle step asks for its spec, and projecting it onto no position would
-    // coalesce every partition into one, a layout the co-partition key requirement (turned off
-    // here) would otherwise be the only thing to refuse. The guard keeps the spec unprojected,
-    // which cannot serve as a layout (`canCreatePartitioning`), so both sides are shuffled.
+    // `bucket(4, b + c)` is a function of both cluster keys, so the left side satisfies the
+    // clustering. No template can reproduce it from either key alone, so `createShuffleSpec`
+    // returns the original spec instead of projecting onto no positions. The spec cannot serve
+    // as a shuffle target, so both sides are shuffled.
     val b = AttributeReference("b", IntegerType)()
     val c = AttributeReference("c", IntegerType)()
     val x = AttributeReference("x", IntegerType)()
@@ -3591,9 +3673,7 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     // The left side is partitioned by `bucket(4, a)`, its own join key, and the right side by
     // `bucket(4, b)`, a function of its join key `b`. The join `bucket(4, a) = b` is not
     // co-partitioned: a matching row sits under `bucket(4, a)` on the left and under
-    // `bucket(4, b)` on the right, so neither side can serve and both are shuffled. The V2
-    // co-partition key requirement reads the left expression's reference `a`, which is not a key,
-    // so it is turned off here to reach the pairing.
+    // `bucket(4, b)` on the right, so neither side can serve and both are shuffled.
     val keys = Seq(InternalRow(1), InternalRow(2))
     val left = new DummySparkPlanWithBatchScanChild(
       outputPartitioning = KeyedPartitioning(Seq(bucket(4, exprA)), keys))
@@ -3603,7 +3683,6 @@ class EnsureRequirementsSuite extends SharedSparkSession {
       SortMergeJoinExec(bucket(4, exprA) :: Nil, exprB :: Nil, Inner, None, left, right)
     withSQLConf(
         SQLConf.V2_BUCKETING_ENABLED.key -> "true",
-        SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false") {
       val planned = EnsureRequirements.apply(smj)
       val shuffles = planned.collect { case s: ShuffleExchangeExec => s }
@@ -3639,6 +3718,100 @@ class EnsureRequirementsSuite extends SharedSparkSession {
         "a key that already equals the other side's must not be re-keyed")
       assert(ValidateRequirements.validate(planned),
         "the planned tree has to satisfy its requirements")
+    }
+  }
+
+  /**
+   * The shuffles `EnsureRequirements` plans for a join of two sides partitioned by functions that
+   * share a canonical name and a bucket count, so `isSameFunction` holds, with result types that
+   * differ, `BIGINT` and `INT`, so the two sides' keys cannot be read as they stand. The `BIGINT`
+   * side has a reducer that casts its keys onto the `INT` side's. The `INT` side implements no
+   * reducer back, or answers `null` with `answersNull`.
+   */
+  private def sameNameTwoResultTypesShuffles(answersNull: Boolean, longSideFirst: Boolean): Int = {
+    val castingBucket = new ScalarFunction[Long] with ReducibleFunction[Long, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = LongType
+      override def name(): String = "test.sameNameBucket"
+      override def canonicalName(): String = name()
+      override def produceResult(input: InternalRow): Long =
+        Math.floorMod(input.getLong(1), input.getInt(0).toLong)
+      override def reducer(
+          thisNumBuckets: Int,
+          other: ReducibleFunction[_, _],
+          otherNumBuckets: Int): Reducer[Long, Int] = new Reducer[Long, Int] {
+        override def reduce(bucket: Long): Int = bucket.toInt
+        override def resultType(): DataType = IntegerType
+      }
+    }
+    val intBucket = new ScalarFunction[Int] with ReducibleFunction[Int, Int] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "test.sameNameBucket"
+      override def canonicalName(): String = name()
+      override def produceResult(input: InternalRow): Int =
+        Math.floorMod(input.getLong(1), input.getInt(0))
+      override def reducer(
+          thisNumBuckets: Int,
+          other: ReducibleFunction[_, _],
+          otherNumBuckets: Int): Reducer[Int, Int] =
+        if (answersNull) null else throw new UnsupportedOperationException()
+    }
+    val a = AttributeReference("a", LongType)()
+    val b = AttributeReference("b", LongType)()
+    val longSide = new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(
+        castingBucket, Seq(Literal(4), a), BitSet(0), fromBucketTransform = true)),
+      Seq(InternalRow(0L), InternalRow(1L), InternalRow(2L))))
+    val intSide = new DummySparkPlanWithBatchScanChild(outputPartitioning = KeyedPartitioning(
+      Seq(TransformExpression(
+        intBucket, Seq(Literal(4), b), BitSet(0), fromBucketTransform = true)),
+      Seq(InternalRow(0), InternalRow(1))))
+    val smj =
+      if (longSideFirst) SortMergeJoinExec(Seq(a), Seq(b), Inner, None, longSide, intSide)
+      else SortMergeJoinExec(Seq(b), Seq(a), Inner, None, intSide, longSide)
+    EnsureRequirements.apply(smj).collect { case s: ShuffleExchangeExec => s }.size
+  }
+
+  test("SPARK-62858: a same-function pair of two result types shuffles without a usable reducer") {
+    // When the `INT` side implements no reducer, Spark cannot tell the cast from a two-sided
+    // reducer, so it does not use it, `isCompatible` refuses the pair, and both sides shuffle. When
+    // the `INT` side answers `null`, the reducer is one-sided and the `BIGINT` side is reduced.
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      Seq(true, false).foreach { longSideFirst =>
+        assert(sameNameTwoResultTypesShuffles(answersNull = false, longSideFirst) == 2,
+          s"no usable reducer, long side first: $longSideFirst")
+        assert(sameNameTwoResultTypesShuffles(answersNull = true, longSideFirst) == 0,
+          s"a one-sided reducer, long side first: $longSideFirst")
+      }
+    }
+  }
+
+  test("SPARK-62877: a same-function pair of two result types shuffles when nothing reduces") {
+    // Without compatible transforms, or under partial clustering, nothing reduces the keys, so the
+    // pair is read as it stands only if its result types compare alike. These differ, so both sides
+    // shuffle, whatever the `INT` side answers, rather than failing with
+    // STORAGE_PARTITION_JOIN_INCOMPATIBLE_REDUCED_TYPES.
+    Seq(
+      "no compatible transforms" -> Seq(
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "false",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false"),
+      "partial clustering" -> Seq(
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true")
+    ).foreach { case (mode, confs) =>
+      withSQLConf((Seq(
+          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "false",
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true") ++ confs): _*) {
+        for (answersNull <- Seq(false, true); longSideFirst <- Seq(true, false)) {
+          assert(sameNameTwoResultTypesShuffles(answersNull, longSideFirst) == 2,
+            s"$mode, answers null: $answersNull, long side first: $longSideFirst")
+        }
+      }
     }
   }
 
@@ -3718,25 +3891,22 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-59289: pushed positions compose with the ones a node already carries") {
+  test("SPARK-62614: an identity-form position serves as the layout") {
     val aL = AttributeReference("aL", IntegerType)()
     val cL = AttributeReference("cL", IntegerType)()
     val tsL = AttributeReference("tsL", IntegerType)()
     val tsR = AttributeReference("tsR", IntegerType)()
     val aR = AttributeReference("aR", IntegerType)()
-    // Partitioned by [bucket(4, cL), years(tsL), aL] and clustered on [years(tsL), aL], so the two
-    // position derivations disagree twice over. `positionsCoveringClusterKeys` keeps 1 and 2,
-    // because `years(tsL)` *is* a clustering key while `cL` is not named at all.
-    // `KeyedShuffleSpec.keyPositions` reads an expression's reference instead, so over the
-    // projected report [years(tsL), aL] it keeps only position 1, `tsL` being no clustering key of
-    // its own.
+    // Partitioned by [bucket(4, cL), years(tsL), aL] and clustered on [years(tsL), aL], so
+    // projecting the source onto its cluster keys merges the first two partitions and the
+    // per-child step really does put a grouping node there.
     //
-    // The right side reports nothing, so the pairing declines and the shuffle step pushes that 1
-    // into the node the per-child step already built. Read as a raw position it means
-    // `years(tsL)`, and the join would run grouped on the wrong column. Composed through the
-    // node's own [1, 2] it means `aL`, which is what the clustering asked for.
-    // Projecting onto 1 and 2 merges the first two, so the source does not satisfy as it stands
-    // and the per-child step really does put a projecting node there.
+    // `years(tsL)` is its own cluster key, which only the identity form places. The spec over the
+    // node's report must keep it and still serve as the layout: the other child is laid out on its
+    // own key `tsR` at that position, not on `years(tsR)`. The right side reports nothing, so it
+    // is shuffled onto this side's keys and the left keeps its layout. `years` declares
+    // `TimestampType`, so over the `IntegerType` argument here it is not evaluable; the identity
+    // template serves it all the same.
     val keys = Seq(InternalRow(1, 1, 1), InternalRow(2, 1, 1), InternalRow(3, 2, 2))
     val left = new DummySparkPlanWithBatchScanChild(
       outputPartitioning =
@@ -3751,6 +3921,90 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     withSQLConf(
         SQLConf.V2_BUCKETING_ENABLED.key -> "true",
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val planned = EnsureRequirements.apply(parent)
+      val reported = planned.children.head.outputPartitioning.asInstanceOf[Expression]
+        .collectFirst { case k: KeyedPartitioning => k.expressions }
+      assert(reported.contains(Seq(years(tsL), aL)),
+        s"the left must keep both of its keys, got $reported")
+      val shuffles = planned.collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+      assert(shuffles.size == 1,
+        s"only the right side is shuffled, got $shuffles")
+      val rightKey =
+        shuffles.head.asInstanceOf[KeyedPartitioning].expressions
+      assert(rightKey == Seq(tsR, aR),
+        s"the right side is laid out on its own key tsR, not on years(tsR), got $rightKey")
+      assert(ValidateRequirements.validate(planned),
+        s"the planned tree has to satisfy its requirements, got " +
+          s"${planned.children.map(_.outputPartitioning)}")
+    }
+  }
+
+  test("SPARK-62614: the identity template is preferred over a rebuilt transform") {
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val k = AttributeReference("k", IntegerType)()
+    val transform = TransformExpression(
+      NonScalarBucketFunction, Seq(Literal(4), a), BitSet(0), fromBucketTransform = true)
+    // The keyed side is partitioned on `bucket(4, a)`, which is both its own key and a function of
+    // the second join key `a`. The other side reports nothing, so the layout must serve as the
+    // target and take its own key `k` at the identity position, without evaluating `bucket`.
+    val left = new DummySparkPlanWithBatchScanChild(
+      outputPartitioning = KeyedPartitioning(Seq(transform), Seq(InternalRow(1), InternalRow(2))))
+    val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(3))
+    val parent = DummySparkPlan(
+      children = Seq(left, right),
+      requiredChildDistribution = Seq(
+        ClusteredDistribution(Seq(transform, a)), ClusteredDistribution(Seq(k, b))),
+      requiredChildOrdering = Seq(Nil, Nil))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "true",
+        SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
+      val planned = EnsureRequirements.apply(parent)
+      val reported = planned.children.head.outputPartitioning.asInstanceOf[Expression]
+        .collectFirst { case kp: KeyedPartitioning => kp.expressions }
+      assert(reported.contains(Seq(transform)), s"the left keeps its layout, got $reported")
+      val shuffles = planned.collect { case s: ShuffleExchangeExec => s.outputPartitioning }
+      assert(shuffles.size == 1, s"only the right side is shuffled, got $shuffles")
+      val rightKey = shuffles.head.asInstanceOf[KeyedPartitioning].expressions
+      assert(rightKey == Seq(k), s"the right side is laid out on its own key k, got $rightKey")
+      assert(ValidateRequirements.validate(planned),
+        s"the planned tree has to satisfy its requirements, got " +
+          s"${planned.children.map(_.outputPartitioning)}")
+    }
+  }
+
+  test("SPARK-59289: pushed positions compose with the ones a node already carries") {
+    val aL = AttributeReference("aL", IntegerType)()
+    val cL = AttributeReference("cL", IntegerType)()
+    val tsL = AttributeReference("tsL", IntegerType)()
+    val aR = AttributeReference("aR", IntegerType)()
+    // An earlier pass grouped [bucket(4, cL), years(tsL), aL] onto [years(tsL), aL], positions 1
+    // and 2 of the raw report. The node reports those two expressions.
+    //
+    // The new requirement clusters on `aL` alone, which is position 1 of what the node reports and
+    // position 2 of the raw child. Read as a raw position it would mean `years(tsL)`, and the join
+    // would run grouped on the wrong column. Composed through the node's own [1, 2] it means
+    // `aL`, which is what the clustering asked for.
+    val keys = Seq(InternalRow(1, 1, 1), InternalRow(2, 1, 1), InternalRow(3, 2, 2))
+    val raw = new DummySparkPlanWithBatchScanChild(
+      outputPartitioning =
+        KeyedPartitioning(Seq(bucket(4, cL), years(tsL), aL), keys))
+    val left = GroupPartitionsExec(raw, joinKeyPositions = Some(Seq(1, 2)))
+    val right = DummySparkPlan(outputPartitioning = UnknownPartitioning(3))
+    val parent = DummySparkPlan(
+      children = Seq(left, right),
+      requiredChildDistribution = Seq(
+        ClusteredDistribution(Seq(aL)), ClusteredDistribution(Seq(aR))),
+      requiredChildOrdering = Seq(Nil, Nil))
+
+    withSQLConf(
+        SQLConf.V2_BUCKETING_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
         SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false",
         SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
       val planned = EnsureRequirements.apply(parent)
@@ -3758,6 +4012,9 @@ class EnsureRequirementsSuite extends SharedSparkSession {
         .collectFirst { case k: KeyedPartitioning => k.expressions }
       assert(reported.contains(Seq(aL)),
         s"the left must end up grouped on aL, not on years(tsL), got $reported")
+      val shuffles = planned.collect { case s: ShuffleExchangeExec => s }
+      assert(shuffles.size == 1, s"only the right side is shuffled, got ${shuffles.size}")
+      assert(ValidateRequirements.validate(planned))
     }
   }
 

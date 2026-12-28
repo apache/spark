@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.parser
 import org.json4s._
 import org.json4s.jackson.JsonMethods.parse
 
-import org.apache.spark.{SparkFunSuite, SparkThrowable}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -80,6 +80,34 @@ class ParseSqlResultSuite extends SparkFunSuite {
     assert(SqlStatementCodes.Explain.statementCode === -23)
     assert(SqlStatementCodes.Set.statementCode === -24)
     assert(SqlStatementCodes.CreateMetricViewStmt.statementCode === -37)
+  }
+
+  test("script cursor commands report their statement identifiers and codes") {
+    SQLConf.withExistingConf(new SQLConf) {
+      SQLConf.get.setConf(SQLConf.SQL_SCRIPTING_ENABLED, true)
+      SQLConf.get.setConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED, true)
+      val script = "BEGIN DECLARE c CURSOR FOR SELECT 1; OPEN c; FETCH c INTO v; CLOSE c; END"
+      val statements = (obj(script) \ "statements").children
+      assert(statements.map(s => (s \ "statement_identifier", s \ "statement_code")) === Seq(
+        (JString("DECLARE CURSOR"), JInt(-38)), (JString("OPEN"), JInt(53)),
+        (JString("FETCH"), JInt(45)), (JString("CLOSE CURSOR"), JInt(9))))
+    }
+  }
+
+  test("cursor declaration metadata uses the current call's parser settings") {
+    val script = """BEGIN DECLARE c CURSOR FOR SELECT "col"; END"""
+    SQLConf.withExistingConf(new SQLConf) {
+      SQLConf.get.setConf(SQLConf.SQL_SCRIPTING_ENABLED, true)
+      SQLConf.get.setConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED, true)
+      SQLConf.get.setConf(SQLConf.ANSI_ENABLED, true)
+      def columnName(quotedIdentifiers: Boolean): JValue = {
+        SQLConf.get.setConf(SQLConf.DOUBLE_QUOTED_IDENTIFIERS, quotedIdentifiers)
+        val declaration = (obj(script) \ "statements").children.head
+        (declaration \ "select_list").children.head \ "name"
+      }
+      assert(columnName(false) === JArray(Nil))
+      assert(columnName(true) === JArray(List(JString("col"))))
+    }
   }
 
   test("batches return one statement object per statement with source spans") {
@@ -308,6 +336,25 @@ class ParseSqlResultSuite extends SparkFunSuite {
       ParseSqlResult.fromSql("SELECT 1", ParseSqlMode.Analyze)
     }
     assert(e.getCondition === "PARSE_SQL_ANALYZE_REQUIRES_SESSION")
+  }
+
+  test("UserError catches user exceptions but propagates internal and non-Spark failures") {
+    def catchUserError(error: Throwable): SparkThrowable with Throwable = try {
+      throw error
+    } catch {
+      case ParseSqlResult.UserError(e) => e
+    }
+
+    val user = new SparkException("legacy error without SQLSTATE")
+    assert(catchUserError(user) eq user)
+    val internal = SparkException.internalError("internal failure")
+    assert(intercept[SparkException](catchUserError(internal)) eq internal)
+    // SQLSTATE class XX is internal even without the INTERNAL_ERROR condition prefix.
+    val xx = new SparkException("AMBIGUOUS_RESOLVER_EXTENSION",
+      Map("operator" -> "Project", "extensions" -> "a, b"), null)
+    assert(intercept[SparkException](catchUserError(xx)) eq xx)
+    val unexpected = new IllegalStateException("unexpected failure")
+    assert(intercept[IllegalStateException](catchUserError(unexpected)) eq unexpected)
   }
 
   test("error queryContext indexes are Unicode code points") {

@@ -85,6 +85,9 @@ class PythonForeachWriter(func: PythonFunction, schema: StructType)
     schema.fields.length)
   private lazy val inputRowIterator = buffer.iterator
 
+  // TODO(SPARK-61997): Spark Connect builds this writer on the request thread, under the artifact
+  //  state of the session that starts the query, so its Python worker does not see the files of
+  //  the stream's session yet.
   private[this] val jobArtifactUUID = JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
 
   private lazy val inputByteIterator = {

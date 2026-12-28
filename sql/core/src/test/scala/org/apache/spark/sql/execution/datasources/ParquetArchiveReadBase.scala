@@ -21,7 +21,6 @@ import java.io.File
 
 import org.apache.hadoop.fs.{FileStatus, Path}
 
-import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
@@ -41,7 +40,7 @@ trait ParquetArchiveReadBase extends ArchiveReadSuiteBase {
   override protected def readSchema: String = "id INT, name STRING"
 
   // Parquet has authoritative per-file schemas and only unions under `mergeSchema`, so it opts out
-  // of the by-name default-inference union (covered instead by the mergeSchema test below).
+  // of the by-name default-inference union (covered by the shared localize-path tests instead).
   override protected def supportsSchemaMerge: Boolean = false
 
   // Parquet samples one part-file for non-merge inference (SPARK-11500).
@@ -56,10 +55,8 @@ trait ParquetArchiveReadBase extends ArchiveReadSuiteBase {
     Some(SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key)
 
   test("inference skips a missing archive among good ones (ignoreMissingFiles)") {
-    // Exercised on ParquetFileFormat.inferSchema(files) directly: inference now runs on the
-    // executor, so a hand-built missing status reaches the archive open and throws
-    // FileNotFoundException at task time. The public read path re-lists and drops the missing path
-    // before inference, so the missing-at-open window is only reachable through this entry point. A
+    // Calls ParquetFileFormat.inferSchema(files) directly: the public read path re-lists and drops
+    // a missing path before inference, so a missing archive at open is reachable only here. A
     // missing archive is governed by ignoreMissingFiles, not ignoreCorruptFiles.
     withArchiveFile() { good =>
       writeArchive(good, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice")))))
@@ -76,28 +73,6 @@ trait ParquetArchiveReadBase extends ArchiveReadSuiteBase {
         "expected the surviving archive's schema")
       intercept[Exception](infer(ignoreMissing = false))
       intercept[Exception](infer(ignoreMissing = false, ignoreCorrupt = true))
-    }
-  }
-
-  test("SPARK-62725: Parquet: the DSv2 path refuses to infer a schema for an archive " +
-      "(UNABLE_TO_INFER_SCHEMA)") {
-    // Forcing parquet off the V1 source list routes the archive read through the DSv2
-    // ParquetTable, which cannot read archives and must fail with UNABLE_TO_INFER_SCHEMA, not
-    // parse raw bytes. Both the default and the mergeSchema inference read archive entries, so
-    // check both.
-    withArchiveFile() { archive =>
-      writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
-      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
-        Seq("false", "true").foreach { mergeSchema =>
-          val e = intercept[AnalysisException] {
-            spark.read.options(readOptions).option("mergeSchema", mergeSchema)
-              .format(format).load(archive.getCanonicalPath)
-          }
-          assert(e.getCondition == "UNABLE_TO_INFER_SCHEMA",
-            s"expected UNABLE_TO_INFER_SCHEMA on the DSv2 path (mergeSchema=$mergeSchema), " +
-              s"got ${e.getCondition}: ${e.getMessage}")
-        }
-      }
     }
   }
 

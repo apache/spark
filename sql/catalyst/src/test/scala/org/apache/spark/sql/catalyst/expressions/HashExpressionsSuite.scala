@@ -926,6 +926,25 @@ class HashExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkResult(Literal.create(-0F, FloatType), Literal.create(0F, FloatType))
   }
 
+  test("SPARK-62162: an OBJECT hashes as a STRUCT with the same values") {
+    val inner = Array(StructField("x", DoubleType), StructField("y", StringType))
+    val values = Seq(
+      InternalRow(1, InternalRow(-0.0d, UTF8String.fromString("v"))),
+      InternalRow(null, InternalRow(1.5d, null)),
+      InternalRow(2, null),
+      null)
+    def literals(dataType: Array[StructField] => DataType): Seq[Literal] = {
+      val outer = dataType(Array(StructField("a", IntegerType), StructField("n", dataType(inner))))
+      values.map(Literal.create(_, outer)) :+
+        Literal.create(new GenericArrayData(values.toArray[Any]), ArrayType(outer))
+    }
+    literals(SqlObjectType(_)).zip(literals(StructType(_))).foreach { case (obj, struct) =>
+      checkEvaluation(Murmur3Hash(Seq(obj), 42), Murmur3Hash(Seq(struct), 42).eval())
+      checkEvaluation(XxHash64(Seq(obj), 42), XxHash64(Seq(struct), 42).eval())
+      checkEvaluation(HiveHash(Seq(obj)), HiveHash(Seq(struct)).eval())
+    }
+  }
+
   test("Support TimeType") {
     val time = Literal.create(LocalTime.of(23, 50, 59, 123456000), TimeType())
     checkEvaluation(Murmur3Hash(Seq(time), 10), 545499634)
