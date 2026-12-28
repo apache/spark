@@ -136,10 +136,16 @@ private[spark] class TaskSchedulerImpl(
     def hasPendingResultOnLostExecutor: Boolean =
       pendingResults.valuesIterator.exists(isLostExecutor)
 
-    def releaseDeferredFailures(): Unit = {
-      if (deferredFailures.nonEmpty && (executorLost || !hasPendingResultOnLostExecutor)) {
+    def postDeferredFailures(): Unit = {
+      if (deferredFailures.nonEmpty) {
         deferredFailures.foreach(dagScheduler.eventProcessLoop.post)
         deferredFailures.clear()
+      }
+    }
+
+    def releaseDeferredFailures(): Unit = {
+      if (executorLost || !hasPendingResultOnLostExecutor) {
+        postDeferredFailures()
       }
     }
   }
@@ -1348,7 +1354,8 @@ private[spark] class TaskSchedulerImpl(
   }
 
   private[scheduler] def clearPipelinedStageExecutorLoss(stageId: Int): Unit = synchronized {
-    pipelinedStages -= stageId
+    // Another job sharing the failed stage's RDD may still need this replay after our stage ends.
+    pipelinedStages.remove(stageId).foreach(_.postDeferredFailures())
   }
 
   // The backend can mark an executor inactive before it disconnects and we remove its tasks.

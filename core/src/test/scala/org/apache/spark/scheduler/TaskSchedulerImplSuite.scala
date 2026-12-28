@@ -3232,14 +3232,17 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     }
   }
 
-  private def submitPipelinedJob(numProducers: Int): (JobWaiter[Unit], TaskSetManager) = {
-    val dep = new PipelinedShuffleDependency(
-      new MyRDD(sc, numProducers, Nil), new HashPartitioner(1))
+  private def submitPipelinedJob(
+      numProducers: Int,
+      rdd: MyRDD = null,
+      producerStageId: Int = 0): (JobWaiter[Unit], TaskSetManager) = {
+    val input = Option(rdd).getOrElse(new MyRDD(sc, numProducers, Nil))
+    val dep = new PipelinedShuffleDependency(input, new HashPartitioner(1))
     val job = dagScheduler.submitJob[(Int, Int), Unit](
       new MyRDD(sc, 1, List(dep)), (_, _) => (), Seq(0), sc.getCallSite(), (_, _) => (),
       new Properties())
     val producer = eventually(timeout(10.seconds)) {
-      taskScheduler.taskSetManagerForAttempt(0, 0).get
+      taskScheduler.taskSetManagerForAttempt(producerStageId, 0).get
     }
     (job, producer)
   }
@@ -3694,6 +3697,69 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     scheduler.clearPipelinedStageExecutorLoss(0)
     scheduler.executorLost("B", LossReasonPending)
     assert(!scheduler.hasLostExecutorWithLiveTask(Set(0)))
+  }
+
+  for (cancelSecondJob <- Seq(false, true)) {
+    test("SPARK-63032: stage cleanup posts deferred pipelined failures " +
+        s"(cancel second job: $cancelSecondJob)") {
+      val conf = new SparkConf().set("spark.resultGetter.threads", "2")
+      sc = new SparkContext("local[4]", "TaskSchedulerImplSuite", conf)
+      val classify2 = new CountDownLatch(1)
+      @volatile var prod2Id = -1L
+      taskScheduler = new TaskSchedulerImpl(sc) {
+        override private[scheduler] def classifyPipelinedResult(
+            stageId: Int, tid: Long, indirect: Boolean): Unit = {
+          if (tid == prod2Id) assert(classify2.await(30, TimeUnit.SECONDS))
+          super.classifyPipelinedResult(stageId, tid, indirect)
+        }
+      }
+      val backend = mockActiveBackend()
+      taskScheduler.initialize(backend)
+      val peerProcessed = trackPeerFailure()
+      val sharedRdd = new MyRDD(sc, 1, Nil)
+      val (job1, tsm1) = submitPipelinedJob(1, sharedRdd, producerStageId = 0)
+      val (job2, tsm2) = submitPipelinedJob(1, sharedRdd, producerStageId = 2)
+      val tasks = taskScheduler.resourceOffers(
+        IndexedSeq("A", "B", "C", "D").map(id => WorkerOffer(id, s"host$id", 1))).flatten
+      val peer1 = tasks.find(t => tsm1.taskInfos.contains(t.taskId)).get
+      val prod2 = tasks.find(t => tsm2.taskInfos.contains(t.taskId)).get
+      prod2Id = prod2.taskId
+      val serializer = sc.env.closureSerializer.newInstance()
+      val status = MapStatus(sc.env.blockManager.blockManagerId, Array(1L), prod2Id)
+      val value = sc.env.serializer.newInstance().serialize(status)
+      val direct = serializer.serialize(
+        new DirectTaskResult[MapStatus](value, Nil, Array.emptyLongArray))
+      val error = new IOException("Connection reset by peer")
+      try {
+        taskScheduler.statusUpdate(prod2Id, TaskState.FINISHED, direct)
+        when(backend.isExecutorActive(prod2.executorId)).thenReturn(false)
+        taskScheduler.statusUpdate(peer1.taskId, TaskState.FAILED,
+          serializer.serialize(new ExceptionFailure(error, Nil)))
+        assert(peerProcessed.await(10, TimeUnit.SECONDS))
+        assert(tsm1.isZombie)
+        assert(!job1.completionFuture.isCompleted)
+        assert(!job2.completionFuture.isCompleted)
+        if (cancelSecondJob) {
+          dagScheduler.cancelJob(job2.jobId, None)
+          ThreadUtils.awaitResult(job2.completionFuture.failed, 10.seconds)
+        } else {
+          classify2.countDown()
+        }
+        val failure1 = ThreadUtils.awaitResult(job1.completionFuture.failed, 10.seconds)
+        assert(failure1.getClass == classOf[SparkException])
+        assert(failure1.getCause.getMessage == error.getMessage)
+        if (!cancelSecondJob) {
+          val failure2 = ThreadUtils.awaitResult(job2.completionFuture.failed, 10.seconds)
+          assert(failure2.getClass == classOf[SparkException])
+          assert(failure2.getCause.getMessage == error.getMessage)
+        }
+      } finally {
+        classify2.countDown()
+      }
+      eventually(timeout(10.seconds)) {
+        taskScheduler.synchronized { assert(tsm2.taskInfos(prod2Id).finished) }
+      }
+    }
   }
 
   test("LossReasonPending immediately aborts live pipelined task sets with " +
