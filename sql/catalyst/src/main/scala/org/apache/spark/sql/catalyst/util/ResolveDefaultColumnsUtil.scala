@@ -221,11 +221,13 @@ object ResolveDefaultColumns extends QueryErrorsBase
       field: StructField,
       statementType: String,
       metadataKey: String = CURRENT_DEFAULT_COLUMN_METADATA_KEY): Expression = {
-    field.metadata.getExpression[Expression](metadataKey) match {
-      case (sql, Some(expr)) =>
-        analyze(field.name, field.dataType, expr, sql, statementType)
-      case (sql, _) =>
-        analyze(field.name, field.dataType, sql, statementType)
+    withDefaultColumnConf(field, metadataKey) {
+      field.metadata.getExpression[Expression](metadataKey) match {
+        case (sql, Some(expr)) =>
+          analyze(field.name, field.dataType, expr, sql, statementType)
+        case (sql, _) =>
+          analyze(field.name, field.dataType, sql, statementType)
+      }
     }
   }
 
@@ -490,34 +492,46 @@ object ResolveDefaultColumns extends QueryErrorsBase
     if (field.hasExistenceDefaultValue) {
       // The expression should be a literal value by this point, possibly wrapped in a cast
       // function. This is enforced by the execution of commands that assign default values.
-      def readValue(): Any = analyzeExistenceDefaultValue(field).eval()
-      // A persisted VARIANT can contain the native UUID tag regardless of which SQL types
-      // are enabled when the file is read. Decode the folded value in an isolated config.
-      // This does not apply to a declared UUID column or to a new INSERT's current default.
-      if (!conf.isUuidTypeEnabled && field.dataType.existsRecursively(_ == VariantType) &&
-          !TypeUtils.containsUuid(field.dataType) &&
-          field.metadata.getString(EXISTS_DEFAULT_COLUMN_METADATA_KEY).contains("CAST(UUID '")) {
-        val decodingConf = StoredExpressionText.fixedConf(conf)
-        decodingConf.setConf(SQLConf.UUID_TYPE_ENABLED, true)
-        SQLConf.withExistingConf(decodingConf)(readValue())
-      } else {
-        readValue()
+      withDefaultColumnConf(field, EXISTS_DEFAULT_COLUMN_METADATA_KEY) {
+        analyzeExistenceDefaultValue(field).eval()
       }
     } else {
       null
     }
   }
 
+  // Both file readers and catalog column conversion decode persisted VARIANT values. A native
+  // UUID tag in that data must survive a disabled preview. Never enable it for a declared UUID
+  // column or for the current default used by a new INSERT.
+  private def withDefaultColumnConf[T](field: StructField, metadataKey: String)(f: => T): T = {
+    if (metadataKey == EXISTS_DEFAULT_COLUMN_METADATA_KEY && !conf.isUuidTypeEnabled &&
+        field.dataType.existsRecursively(_ == VariantType) &&
+        !TypeUtils.containsUuid(field.dataType) &&
+        field.metadata.getString(metadataKey).contains("CAST(UUID '")) {
+      val decodingConf = StoredExpressionText.fixedConf(conf)
+      decodingConf.setConf(SQLConf.UUID_TYPE_ENABLED, true)
+      SQLConf.withExistingConf(decodingConf)(f)
+    } else {
+      f
+    }
+  }
+
   /**
    * Returns the SQL text to store as the EXISTS_DEFAULT metadata of a column whose constant-folded
-   * default value is `value`. [[getExistenceDefaultValue]] parses this text in the session of each
-   * reader, so it must denote the same value in every session. `Literal.sql` renders a TIMESTAMP
-   * value, which is an instant, as its wall clock in the session time zone without an offset: a
-   * session in another time zone reads it as another instant, and a wall clock that the end of
-   * daylight saving time repeats denotes two instants. So a TIMESTAMP or TIMESTAMP_LTZ(p) value,
-   * also in an array, a struct, an object or a map, is rendered in UTC with the offset `Z`, which
-   * the parser keeps regardless of the session time zone and `spark.sql.timestampType`. Any other
-   * value is rendered by `Literal.sql`, except for VARIANT UUIDs, which JSON renders as strings.
+   * default value is `value`. The text must denote the same value in every session that reads
+   * the column. `Literal.sql` renders a TIMESTAMP value, which is an instant, as its wall clock
+   * in the session time zone without an offset. A session in another time zone reads it as another
+   * instant, and a wall clock that the end of daylight saving time repeats denotes two instants.
+   * So a TIMESTAMP or TIMESTAMP_LTZ(p) value, also in an array, a struct, an object or a map,
+   * is rendered in UTC with the offset `Z`, which
+   * the parser keeps regardless of the session time zone and `spark.sql.timestampType`.
+   *
+   * JSON renders native VARIANT UUIDs as strings. Instead, store each UUID as
+   * `CAST(UUID '<uuid>' AS VARIANT)` and its enclosing arrays and objects as
+   * `CAST(ARRAY(...) AS VARIANT)` and `VARIANT_FROM_ARRAYS(keys, values)`. Other elements use
+   * `PARSE_JSON` of their JSON text. When `spark.sql.uuidType.enabled` is off and the column
+   * type declares no UUID, [[getExistenceDefaultValue]] and catalog conversion enable the
+   * preview only while decoding this stored default. Other values use `Literal.sql`.
    */
   def existenceDefaultSQL(value: Expression): String = value match {
     case l: ExprLiteral if l.value == null || !needsDefaultSQL(l.dataType) => l.sql

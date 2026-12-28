@@ -173,19 +173,31 @@ class VariantSuite extends SharedSparkSession with ExpressionEvalHelper {
         sql(s"""ALTER TABLE uuid_defaults ADD COLUMNS (
                |  v VARIANT DEFAULT CAST(UUID '$id' AS VARIANT),
                |  obj VARIANT DEFAULT to_variant_object(named_struct(
-               |    'ids', array(UUID '$id', NULL), 'label', 'abc'))
+               |    'ids', array(UUID '$id', NULL), 'label', 'abc')),
+               |  s STRUCT<v: VARIANT> DEFAULT named_struct('v', CAST(UUID '$id' AS VARIANT))
                |)""".stripMargin)
         sql("INSERT INTO uuid_defaults (i) VALUES (2)")
+        val json = s"""{"ids":["$id",null],"label":"abc"}"""
         for (vectorized <- Seq("true", "false"); enabled <- Seq("true", "false")) {
           withSQLConf(
               SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
               SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
             val df = sql("SELECT schema_of_variant(v), CAST(v AS STRING), " +
               "schema_of_variant(variant_get(obj, '$.ids[0]')), " +
-              "variant_get(obj, '$.label', 'STRING') FROM uuid_defaults")
-            checkAnswer(df, Seq.fill(2)(Row("UUID", id, "UUID", "abc")))
+              "CAST(obj AS STRING), schema_of_variant(s.v), CAST(s.v AS STRING) " +
+              "FROM uuid_defaults")
+            checkAnswer(df, Seq.fill(2)(Row("UUID", id, "UUID", json, "UUID", id)))
             assert(spark.sessionState.conf.isUuidTypeEnabled == enabled.toBoolean)
           }
+        }
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+          assert(sql("DESCRIBE TABLE uuid_defaults").collect().exists(_.getString(0) == "v"))
+          sql("ALTER TABLE uuid_defaults SET TBLPROPERTIES ('description' = 'defaults')")
+          assert(!spark.sessionState.conf.isUuidTypeEnabled)
+          val e = intercept[AnalysisException](sql("INSERT INTO uuid_defaults (i) VALUES (3)"))
+          assert(e.getCondition == "INVALID_DEFAULT_VALUE.UNRESOLVED_EXPRESSION", e)
+          checkAnswer(sql("SELECT schema_of_variant(s.v) FROM uuid_defaults"),
+            Seq.fill(2)(Row("UUID")))
         }
       }
     }

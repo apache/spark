@@ -1336,8 +1336,9 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val builder = new VariantBuilder(false)
     builder.appendUuid(uuid)
     val bytes = builder.result().getValue
-    checkCast(bytes, StringType,
-      "01020304-0506-0708-090a-0b0c0d0e0f10")
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      checkCast(bytes, StringType, "01020304-0506-0708-090a-0b0c0d0e0f10")
+    }
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       checkCast(bytes, UuidType, UuidUtils.toBytes(uuid))
       checkEvaluation(Cast(Literal(uuid), VariantType), new VariantVal(bytes, emptyMetadata))
