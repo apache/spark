@@ -193,6 +193,12 @@ object PartitioningUtils extends SQLConfHelper {
         }
       }
 
+      // Reject a disabled type before parsing values. Turning off partition validation should
+      // only relax malformed value handling.
+      if (!conf.isUuidTypeEnabled && fields.exists(_.dataType == UuidType)) {
+        throw QueryCompilationErrors.unsupportedUuidTypeError()
+      }
+
       // Finally, we create `Partition`s based on paths and resolved partition values.
       val partitions = resolvedPartitionValues.zip(pathsWithPartitionValues).map {
         case (PartitionValues(columnNames, typedValues), (path, _)) =>
@@ -591,6 +597,8 @@ object PartitioningUtils extends SQLConfHelper {
     // Cast in ANSI mode, here and in the datetime and interval cases below, so that a value that
     // the type cannot hold fails in any session and `spark.sql.sources.validatePartitionColumns`
     // alone decides between an error and null.
+    case UuidType =>
+      Cast(Literal(unescapePathName(value)), UuidType, ansiEnabled = true).eval()
     case dt: DecimalType => Cast(Literal(value), dt, ansiEnabled = true).eval()
     case DateType =>
       Cast(Literal(value), DateType, Some(zoneId.getId), ansiEnabled = true).eval()
@@ -632,8 +640,7 @@ object PartitioningUtils extends SQLConfHelper {
     case st: StringType => st.supportsBinaryOrdering
     // geospatial values cannot be cast to and from strings, which partition values are stored as
     case _: GeometryType | _: GeographyType => false
-    // Partition paths store strings, and partition discovery cannot parse them as UUIDs yet.
-    case _: UuidType => false
+    case _: UuidType => conf.isUuidTypeEnabled
     case a: AtomicType => !a.isInstanceOf[VariantType]
     case _ => false
   }

@@ -107,7 +107,8 @@ string. A compact value containing only digits can be inferred as a decimal when
 JSON files, `to_json`, `json_array`, `json_object` and `Dataset.toJSON` write UUIDs as strings with
 lowercase digits and hyphens, for example `"00112233-4455-6677-8899-aabbccddeeff"`.
 Use string keys in a JSON map schema. Cast UUID keys to `STRING` before writing them.
-UUID columns cannot be used as partition columns.
+UUID directory partition columns use canonical lowercase text. Declare their type in a
+reader or table schema. Reading a path alone infers a string for these partition values.
 
 ## Data Source Option
 

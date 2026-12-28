@@ -2841,6 +2841,14 @@
     ],
     "sqlState" : "23505"
   },
+  "DUPLICATE_PARTITION_DIRECTORIES" : {
+    "message" : [
+      "Cannot repair table <tableName> because directories <firstPath> and <secondPath> both map to partition <partitionSpec>.",
+      "Move the files into the first directory and remove the empty second directory before retrying.",
+      "If the first directory no longer exists, retry with MSCK REPAIR TABLE ... SYNC PARTITIONS."
+    ],
+    "sqlState" : "428FT"
+  },
   "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT" : {
     "message" : [
       "Call to routine <routineName> is invalid because it includes multiple argument assignments to the same parameter name <parameterName>."

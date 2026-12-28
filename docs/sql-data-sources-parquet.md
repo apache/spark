@@ -260,8 +260,13 @@ stored most significant byte first. The same mapping applies to nested UUID valu
 With the preview off (the default), schema inference for raw Parquet files returns `BINARY`
 for these columns, even for files written by Spark. A catalog column declared as `UUID`
 still requires the preview. To read the raw bytes in either mode, request `BINARY` explicitly.
-Spark does not treat unannotated 16-byte values as UUIDs. UUID partition columns are not
-supported.
+Spark does not treat unannotated 16-byte values as UUIDs.
+
+With the preview enabled, partition columns declared as `UUID` use canonical lowercase text
+in directory names, for example `id=00112233-4455-6677-8899-aabbccddeeff`.
+Partition values are absent from the Parquet files. Supply a table or reader schema to recover
+a UUID column. Reading the path alone infers a string. Consider the number of distinct values
+before partitioning by UUID, since each value creates a separate directory.
 
 ### Nanosecond Timestamps
 
