@@ -627,4 +627,19 @@ class PlanMergingSuite extends SharedSparkSession
       }
     }
   }
+
+  test("SPARK-62964: Do not merge scalar subqueries over VALUES differing in the sign of zero") {
+    Seq("FLOAT", "DOUBLE").foreach { dataType =>
+      val df = sql(
+        s"""
+          |SELECT
+          |  (SELECT CAST(first(f) AS STRING)
+          |   FROM VALUES (CAST('-0.0' AS $dataType)) AS t(f)),
+          |  (SELECT CAST(first(f) AS STRING)
+          |   FROM VALUES (CAST('0.0' AS $dataType)) AS t(f))
+        """.stripMargin)
+
+      checkAnswer(df, Row("-0.0", "0.0") :: Nil)
+    }
+  }
 }

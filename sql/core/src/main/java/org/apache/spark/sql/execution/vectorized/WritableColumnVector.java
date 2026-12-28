@@ -22,6 +22,8 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
+import scala.Option;
+
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.spark.sql.catalyst.InternalRow;
@@ -939,8 +941,8 @@ public abstract class WritableColumnVector extends ColumnVector {
 
   /**
    * True if this column stores its values as a struct, with one child column per field: a
-   * StructType, or a framework type whose row representation is one, such as FileType. Set once
-   * at construction, so that appending values does not look the type up.
+   * StructType, a SqlObjectType, or a framework type whose row representation is a struct, such
+   * as FileType. Set once at construction, so that appending values does not look the type up.
    */
   private final boolean isStruct;
 
@@ -1000,6 +1002,7 @@ public abstract class WritableColumnVector extends ColumnVector {
 
   protected boolean isArray() {
     return type instanceof ArrayType || type instanceof BinaryType || type instanceof StringType ||
+      TypeOps$.MODULE$.rowRepresentationOrSelf(type) instanceof BinaryType ||
       type instanceof GeometryType || type instanceof GeographyType ||
       DecimalType.isByteArrayDecimalType(type);
   }
@@ -1023,7 +1026,8 @@ public abstract class WritableColumnVector extends ColumnVector {
     this.hugeVectorThreshold = SQLConf.get().vectorizedHugeVectorThreshold();
     this.hugeVectorReserveRatio = SQLConf.get().vectorizedHugeVectorReserveRatio();
     DataType representation = TypeOps$.MODULE$.rowRepresentationOrSelf(type);
-    this.isStruct = representation instanceof StructType;
+    Option<StructField[]> structFields = StructLike.unapply(representation);
+    this.isStruct = structFields.isDefined();
 
     if (isArray()) {
       DataType childType;
@@ -1036,10 +1040,11 @@ public abstract class WritableColumnVector extends ColumnVector {
       }
       this.childColumns = new WritableColumnVector[1];
       this.childColumns[0] = reserveNewInternalColumn(childCapacity, childType);
-    } else if (representation instanceof StructType st) {
-      this.childColumns = new WritableColumnVector[st.fields().length];
+    } else if (isStruct) {
+      StructField[] fields = structFields.get();
+      this.childColumns = new WritableColumnVector[fields.length];
       for (int i = 0; i < childColumns.length; ++i) {
-        this.childColumns[i] = reserveNewInternalColumn(capacity, st.fields()[i].dataType());
+        this.childColumns[i] = reserveNewInternalColumn(capacity, fields[i].dataType());
       }
     } else if (type instanceof MapType mapType) {
       this.childColumns = new WritableColumnVector[2];

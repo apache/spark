@@ -176,6 +176,24 @@ private[spark] class TaskSetManager(
     successful(taskInfos(tid).index)
   }
 
+  /**
+   * The number of this task set's running task attempts that are on one of the given executors
+   * and whose task has not yet succeeded. With speculation off, a task has at most one running
+   * attempt, so this is the number of such tasks. A running copy of a task that another attempt
+   * has already completed is not counted: that task is no longer part of
+   * `numTasks - tasksSuccessful`.
+   */
+  private[scheduler] def unfinishedTasksRunningOn(executors: Set[String]): Int = {
+    if (executors.isEmpty) {
+      0
+    } else {
+      runningTasksSet.count { tid =>
+        val info = taskInfos(tid)
+        executors.contains(info.executorId) && !successful(info.index)
+      }
+    }
+  }
+
   // True once no more tasks should be launched for this task set manager. TaskSetManagers enter
   // the zombie state once at least one attempt of each task has completed successfully, or if the
   // task set is aborted (for example, because it was killed).  TaskSetManagers remain in the zombie
@@ -350,7 +368,7 @@ private[spark] class TaskSetManager(
         list.remove(indexOffset)
         // Speculatable task should only be launched when at most one copy of the
         // original task is running
-        if (!successful(index)) {
+        if (isTaskPendingForDequeue(index, speculative)) {
           if (copiesRunning(index) == 0 && !barrierPendingLaunchTasks.contains(index)) {
             return Some(index)
           } else if (speculative && copiesRunning(index) == 1) {
@@ -361,6 +379,22 @@ private[spark] class TaskSetManager(
     }
     None
   }
+
+  /**
+   * Pending lists are cleaned up lazily, so a speculative entry can outlive the speculation it
+   * was added for, e.g. when the task succeeds and is later resubmitted. Only launch a
+   * speculative copy while its index is still in `speculatableTasks`.
+   */
+  private def isTaskPendingForDequeue(index: Int, speculative: Boolean): Boolean = {
+    !successful(index) && (!speculative || speculatableTasks.contains(index))
+  }
+
+  /**
+   * Whether a requested speculative copy is still waiting to launch. `pendingSpeculatableTasks`
+   * can hold stale entries, and they are not scanned once `speculatableTasks` is empty, so it
+   * cannot answer this on its own.
+   */
+  private def hasPendingSpeculativeTasks: Boolean = speculatableTasks.nonEmpty
 
   /** Check whether a task once ran an attempt on a given host */
   private def hasAttemptOnHost(taskIndex: Int, host: String): Boolean = {
@@ -523,7 +557,7 @@ private[spark] class TaskSetManager(
                 curTime)
             }
           }
-      val hasPendingTasks = pendingTasks.all.nonEmpty || pendingSpeculatableTasks.all.nonEmpty
+      val hasPendingTasks = pendingTasks.all.nonEmpty || hasPendingSpeculativeTasks
       val hasScheduleDelayReject =
         taskDescription.isEmpty &&
           maxLocality == TaskLocality.ANY &&
@@ -827,6 +861,27 @@ private[spark] class TaskSetManager(
   }
 
   /**
+   * Marks the task at `index` as successful and stops the task set once all tasks have succeeded.
+   * Also drops the index from `speculatableTasks`: a succeeded task needs no speculative copy,
+   * and a stale entry would block speculating it again if it is resubmitted later, e.g. after
+   * its shuffle output is lost. Returns false if the task had already succeeded.
+   */
+  private def markTaskSuccessful(index: Int): Boolean = {
+    speculatableTasks -= index
+    if (successful(index)) {
+      false
+    } else {
+      tasksSuccessful += 1
+      successful(index) = true
+      numFailures(index) = 0
+      if (tasksSuccessful == numTasks) {
+        isZombie = true
+      }
+      true
+    }
+  }
+
+  /**
    * Marks a task as successful and notifies the DAGScheduler that the task has ended.
    */
   def handleSuccessfulTask(tid: Long, result: DirectTaskResult[_]): Unit = {
@@ -885,18 +940,11 @@ private[spark] class TaskSetManager(
         interruptThread = true,
         reason = "another attempt succeeded")
     }
-    if (!successful(index)) {
-      tasksSuccessful += 1
+    if (markTaskSuccessful(index)) {
       logInfo(log"Finished ${MDC(TASK_NAME, taskName(info.taskId))} in " +
         log"${MDC(DURATION, info.duration)} ms on ${MDC(HOST, info.host)} " +
         log"(executor ${MDC(LogKeys.EXECUTOR_ID, info.executorId)}) " +
         log"(${MDC(NUM_SUCCESSFUL_TASKS, tasksSuccessful)}/${MDC(NUM_TASKS, numTasks)})")
-      // Mark successful and stop if all the tasks have succeeded.
-      successful(index) = true
-      numFailures(index) = 0
-      if (tasksSuccessful == numTasks) {
-        isZombie = true
-      }
     } else {
       logInfo(log"Ignoring task-finished event for " +
         log"${MDC(TASK_NAME, taskName(info.taskId))} " +
@@ -983,13 +1031,7 @@ private[spark] class TaskSetManager(
 
   private[scheduler] def markPartitionCompleted(partitionId: Int): Unit = {
     partitionToIndex.get(partitionId).foreach { index =>
-      if (!successful(index)) {
-        tasksSuccessful += 1
-        successful(index) = true
-        numFailures(index) = 0
-        if (tasksSuccessful == numTasks) {
-          isZombie = true
-        }
+      if (markTaskSuccessful(index)) {
         maybeFinishTaskSet()
       }
     }
@@ -1204,7 +1246,7 @@ private[spark] class TaskSetManager(
   }
 
   override def isSchedulable: Boolean = !isZombie &&
-    (pendingTasks.all.nonEmpty || pendingSpeculatableTasks.all.nonEmpty)
+    (pendingTasks.all.nonEmpty || hasPendingSpeculativeTasks)
 
   override def addSchedulable(schedulable: Schedulable): Unit = {}
 
@@ -1588,7 +1630,7 @@ private[scheduler] case class BarrierPendingLaunchTask(
     taskLocality: TaskLocality.TaskLocality,
     assignedResources: Map[String, Map[String, Long]]) {
   // Stored the corresponding index of the WorkerOffer which is responsible to launch the task.
-  // Used to revert the assigned resources (e.g., cores, custome resources) when the barrier
+  // Used to revert the assigned resources (e.g., cores, custom resources) when the barrier
   // task set doesn't launch successfully in a single resourceOffers round.
   var assignedOfferIndex: Int = _
   var assignedCores: BigDecimal = CpuAmount.normalize(BigDecimal(0))

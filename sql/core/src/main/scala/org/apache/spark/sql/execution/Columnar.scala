@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.types.ops.TypeOps
 import org.apache.spark.sql.errors.ExecutionErrors
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.V1WriteCommand
-import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, V2TableWriteExec}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector
 import org.apache.spark.sql.types._
@@ -83,11 +83,29 @@ case class ColumnarToRowExec(child: SparkPlan)
     "numInputBatches" -> SQLMetrics.createMetric(sparkContext, "number of input batches")
   )
 
-  override def doExecute(): RDD[InternalRow] = {
+  private[execution] def fileScanInput: Option[FileSourceScanExec] = child match {
+    case InputAdapter(scan: FileSourceScanExec) => Some(scan)
+    case scan: FileSourceScanExec => Some(scan)
+    case _ => None
+  }
+
+  // A filter outside a compiled stage, after a fallback or in a plan that whole-stage codegen
+  // does not compile it into, filters the row view before copying it so unread columns of
+  // rejected rows are not padded or checked, see `FilterExec.doExecute`.
+  private[execution] def hasNormalizedFileInput: Boolean =
+    fileScanInput.exists(_.normalizesColumnarValues)
+
+  private[execution] def executeWithFilter(filter: FilterEvaluatorFactory): RDD[InternalRow] =
+    executeQuery { convertToRows(Some(filter)) }
+
+  override def doExecute(): RDD[InternalRow] = convertToRows(None)
+
+  private def convertToRows(filter: Option[FilterEvaluatorFactory]): RDD[InternalRow] = {
     val evaluatorFactory = new ColumnarToRowEvaluatorFactory(
       child.output,
       longMetric("numOutputRows"),
-      longMetric("numInputBatches"))
+      longMetric("numInputBatches"),
+      filter)
     if (conf.usePartitionEvaluator) {
       child.executeColumnar().mapPartitionsWithEvaluator(evaluatorFactory)
     } else {
@@ -312,7 +330,7 @@ private object RowToColumnConverter {
       case _: TimestampNTZNanosType => TimestampNTZNanosConverter
       case _: TimestampLTZNanosType => TimestampLTZNanosConverter
       case at: ArrayType => ArrayConverter(getConverterForType(at.elementType, at.containsNull))
-      case st: StructType => new StructConverter(st.fields.map(
+      case StructLike(fields) => new StructConverter(fields.map(
         (f) => getConverterForType(f.dataType, f.nullable)))
       case dt: DecimalType => new DecimalConverter(dt)
       case NullType => NullConverter
@@ -332,7 +350,7 @@ private object RowToColumnConverter {
         case CalendarIntervalType | VariantType => new StructNullableTypeConverter(core)
         case _: AnyTimestampNanoType =>
           new StructNullableTypeConverter(core)
-        case st: StructType => new StructNullableTypeConverter(core)
+        case StructLike(_) => new StructNullableTypeConverter(core)
         case _ => new BasicNullableTypeConverter(core)
       }
     } else {
@@ -586,7 +604,13 @@ case class ApplyColumnarRulesAndInsertTransitions(
       // Columnar Processing will start here, so transition from row to columnar
       RowToColumnarExec(ensureOutputsRowBased(plan))
     } else if (!plan.isInstanceOf[RowToColumnarTransition]) {
-      plan.withNewChildren(plan.children.map(ensureOutputsColumnar))
+      plan match {
+        // A scan executes the aggregate of its per-partition bloom filter as rows. So this keeps
+        // the aggregate row-based, and puts a transition to rows over one that a columnar rule
+        // made return only batches.
+        case scan: BatchScanExec => scan.withNewChildren(scan.children.map(ensureOutputsRowBased))
+        case _ => plan.withNewChildren(plan.children.map(ensureOutputsColumnar))
+      }
     } else {
       plan
     }

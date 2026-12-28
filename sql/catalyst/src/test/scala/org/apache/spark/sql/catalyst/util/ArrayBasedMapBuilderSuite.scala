@@ -23,8 +23,9 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{UnsafeArrayData, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DoubleType, IntegerType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, DoubleType, IntegerType, StringType, StructType}
 import org.apache.spark.unsafe.Platform
+import org.apache.spark.unsafe.types.UTF8String
 
 class ArrayBasedMapBuilderSuite extends SparkFunSuite with SQLHelper {
 
@@ -58,6 +59,116 @@ class ArrayBasedMapBuilderSuite extends SparkFunSuite with SQLHelper {
         "key" -> "1",
         "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\"")
     )
+  }
+
+  test("from leaves the builder fresh when it fails") {
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
+      val distinct =
+        builder.from(new GenericArrayData(Seq(3, 4)), new GenericArrayData(Seq(3, 4)))
+      Seq(
+        (new GenericArrayData(Seq(1, 1)), "DUPLICATED_MAP_KEY"),
+        (new GenericArrayData(Seq(1, null)), "NULL_MAP_KEY")).foreach { case (keys, condition) =>
+        val e = intercept[SparkRuntimeException] {
+          builder.from(keys, new GenericArrayData(Seq(1, 2)))
+        }
+        assert(e.getCondition == condition)
+        val map = builder.from(new GenericArrayData(Seq(3, 4)), new GenericArrayData(Seq(3, 4)))
+        assert(ArrayBasedMapData.toScalaMap(map) == ArrayBasedMapData.toScalaMap(distinct))
+      }
+    }
+  }
+
+  test("a small map after a much larger one keeps the key index the larger one grew") {
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
+      // Clearing a hash map walks its whole table, so after a much larger map `reset` removes only
+      // the keys of a small map from the key index instead of clearing it, and keeps the index, so
+      // a large map after the small one does not grow it again. Read the index to check that.
+      def keyIndex: java.util.Map[_, _] = keyIndexOf(builder)
+
+      val large = new GenericArrayData((0 until 5000).toArray)
+      def small(keys: Int*): GenericArrayData = new GenericArrayData(keys.toArray)
+      assert(builder.from(large, large).numElements() == 5000)
+      val grownIndex = keyIndex
+      assert(grownIndex != null && grownIndex.isEmpty)
+
+      val map = builder.from(small(3, 4), small(5, 6))
+      assert(ArrayBasedMapData.toScalaMap(map) == Map(3 -> 5, 4 -> 6))
+      assert((keyIndex eq grownIndex) && grownIndex.isEmpty)
+      assert(builder.from(large, large).numElements() == 5000)
+      assert((keyIndex eq grownIndex) && grownIndex.isEmpty)
+
+      // A small map that fails leaves the index empty too.
+      val e = intercept[SparkRuntimeException](builder.from(small(1, 1), small(1, 2)))
+      assert(e.getCondition == "DUPLICATED_MAP_KEY")
+      assert((keyIndex eq grownIndex) && grownIndex.isEmpty)
+      val map2 = builder.from(small(4, 3), small(7, 8))
+      assert(ArrayBasedMapData.toScalaMap(map2) == Map(4 -> 7, 3 -> 8))
+      // The builder still builds large maps and finds their duplicate keys.
+      assert(builder.from(large, large).numElements() == 5000)
+      val withDuplicate = new GenericArrayData((0 until 5000).toArray :+ 4999)
+      val e2 = intercept[SparkRuntimeException](builder.from(withDuplicate, withDuplicate))
+      assert(e2.getCondition == "DUPLICATED_MAP_KEY")
+      assert((keyIndex eq grownIndex) && grownIndex.isEmpty)
+      // So does a map of a fifth of the largest one, as on a fresh builder.
+      val mid = new GenericArrayData((0 until 1000).toArray)
+      val fresh = new ArrayBasedMapBuilder(IntegerType, IntegerType)
+      assert(ArrayBasedMapData.toScalaMap(builder.from(mid, mid)) ==
+        ArrayBasedMapData.toScalaMap(fresh.from(mid, mid)))
+      assert((keyIndex eq grownIndex) && grownIndex.isEmpty)
+      val midWithDuplicate = new GenericArrayData((0 until 1000).toArray :+ 999)
+      val e3 = intercept[SparkRuntimeException](builder.from(midWithDuplicate, midWithDuplicate))
+      assert(e3.getCondition == "DUPLICATED_MAP_KEY")
+      assert((keyIndex eq grownIndex) && grownIndex.isEmpty)
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
+      val large = new GenericArrayData((0 until 5000).toArray)
+      assert(builder.from(large, large).numElements() == 5000)
+      val map = builder.from(new GenericArrayData(Array(1, 1)), new GenericArrayData(Array(1, 2)))
+      assert(ArrayBasedMapData.toScalaMap(map) == Map(1 -> 2))
+      val map2 = builder.from(new GenericArrayData(Array(1, 2)), new GenericArrayData(Array(3, 4)))
+      assert(ArrayBasedMapData.toScalaMap(map2) == Map(1 -> 3, 2 -> 4))
+    }
+  }
+
+  test("small maps after a map of a hundred keys") {
+    // After a map of a hundred keys, `reset` removes only the keys of a map of at most four keys,
+    // fewer than a twentieth of a hundred, from the key index instead of clearing it. The maps
+    // reuse keys of the earlier maps, so a key left in the index would fail them.
+    val hundred = new GenericArrayData((0 until 100).toArray)
+    def ints(values: Int*): GenericArrayData = new GenericArrayData(values.toArray)
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
+      assert(builder.from(hundred, hundred).numElements() == 100)
+      (1 to 4).foreach { n =>
+        val keys = 0 until n
+        val map = builder.from(ints(keys: _*), ints(keys.map(_ + 10 * n): _*))
+        assert(ArrayBasedMapData.toScalaMap(map) == keys.map(k => k -> (k + 10 * n)).toMap, n)
+        assert(keyIndexOf(builder).isEmpty, n)
+      }
+      val e = intercept[SparkRuntimeException](builder.from(ints(1, 1), ints(1, 2)))
+      assert(e.getCondition == "DUPLICATED_MAP_KEY")
+      assert(keyIndexOf(builder).isEmpty)
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      val builder = new ArrayBasedMapBuilder(IntegerType, IntegerType)
+      assert(builder.from(hundred, hundred).numElements() == 100)
+      val map = builder.from(ints(1, 2, 1), ints(1, 2, 3))
+      // The first of the equal keys is kept, with the last value.
+      assert(map.keyArray.toSeq[Int](IntegerType) == Seq(1, 2))
+      assert(map.valueArray.toSeq[Int](IntegerType) == Seq(3, 2))
+      assert(keyIndexOf(builder).isEmpty)
+    }
+  }
+
+  // The key index of `builder`, read by reflection.
+  private def keyIndexOf(builder: ArrayBasedMapBuilder): java.util.Map[_, _] = {
+    val keyIndexField = classOf[ArrayBasedMapBuilder].getDeclaredFields
+      .find(_.getType == classOf[java.util.Map[_, _]]).get
+    keyIndexField.setAccessible(true)
+    keyIndexField.get(builder).asInstanceOf[java.util.Map[_, _]]
   }
 
   test("apply key normalization when creating") {
@@ -99,6 +210,39 @@ class ArrayBasedMapBuilderSuite extends SparkFunSuite with SQLHelper {
       val map = builder.build()
       assert(map.numElements() == 2)
       assert(ArrayBasedMapData.toScalaMap(map) == Map(1 -> 2, 2 -> 2))
+    }
+  }
+
+  test("duplicate keys of hashed INT keys and ordered collated string keys") {
+    // INT keys are hashed, and keys of a collation without binary equality are ordered.
+    def utf8(s: String): UTF8String = UTF8String.fromString(s)
+    Seq[(DataType, Seq[Any], Any)](
+      (IntegerType, Seq(1, 2), 1),
+      (StringType("UTF8_LCASE"), Seq(utf8("a"), utf8("b")), utf8("A"))).foreach {
+      case (keyType, distinctKeys, equalToFirst) =>
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+          val builder = new ArrayBasedMapBuilder(keyType, IntegerType)
+          Seq(
+            (distinctKeys :+ equalToFirst, "DUPLICATED_MAP_KEY"),
+            (distinctKeys :+ null, "NULL_MAP_KEY")).foreach { case (keys, condition) =>
+            val e = intercept[SparkRuntimeException] {
+              builder.from(new GenericArrayData(keys), new GenericArrayData(Seq(1, 2, 3)))
+            }
+            assert(e.getCondition == condition, keyType.sql)
+            // `from` leaves the builder fresh also when it fails.
+            val map =
+              builder.from(new GenericArrayData(distinctKeys), new GenericArrayData(Seq(1, 2)))
+            assert(map.keyArray.toSeq[Any](keyType) == distinctKeys, keyType.sql)
+          }
+        }
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+          val builder = new ArrayBasedMapBuilder(keyType, IntegerType)
+          val map = builder.from(
+            new GenericArrayData(distinctKeys :+ equalToFirst), new GenericArrayData(Seq(1, 2, 3)))
+          // The first of the equal keys is kept, with the last value.
+          assert(map.keyArray.toSeq[Any](keyType) == distinctKeys, keyType.sql)
+          assert(map.valueArray.toSeq[Any](IntegerType) == Seq(3, 2), keyType.sql)
+        }
     }
   }
 

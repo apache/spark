@@ -23,8 +23,12 @@ import scala.util.Random
 
 import org.apache.spark.benchmark.{Benchmark, BenchmarkBase}
 import org.apache.spark.memory.MemoryMode
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.UnsafeRow
-import org.apache.spark.sql.types.{ArrayType, BinaryType, IntegerType}
+import org.apache.spark.sql.catalyst.util.GenericArrayData
+import org.apache.spark.sql.execution.arrow.ArrowWriter
+import org.apache.spark.sql.types.{ArrayType, BinaryType, IntegerType, StructType}
+import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
 import org.apache.spark.unsafe.Platform
 import org.apache.spark.util.collection.BitSet
 
@@ -445,6 +449,60 @@ object ColumnarBatchBenchmark extends BenchmarkBase {
     benchmark.run()
   }
 
+  def arrayCopy(iters: Int): Unit = {
+    Seq((4096, 10), (1024, 100)).foreach { case (count, size) =>
+      val onHeapVector = new OnHeapColumnVector(count, ArrayType(IntegerType))
+      val offHeapVector = new OffHeapColumnVector(count, ArrayType(IntegerType))
+      val writer = ArrowWriter.create(new StructType().add("a", ArrayType(IntegerType)), "UTC")
+      (0 until count).foreach { i =>
+        val values = Array.tabulate(size)(j => i * size + j)
+        values.foreach { value =>
+          onHeapVector.arrayData().appendInt(value)
+          offHeapVector.arrayData().appendInt(value)
+        }
+        onHeapVector.putArray(i, i * size, size)
+        offHeapVector.putArray(i, i * size, size)
+        writer.write(InternalRow(new GenericArrayData(values)))
+      }
+      writer.finish()
+      val arrowVector = new ArrowColumnVector(writer.root.getVector(0))
+      val arrowBatch = new ColumnarBatch(Array(arrowVector), count)
+
+      def copyArrays(vector: ColumnVector): Unit = {
+        var sum = 0L
+        for (_ <- 0 until iters) {
+          var i = 0
+          while (i < count) {
+            sum += vector.getArray(i).copy().numElements()
+            i += 1
+          }
+        }
+      }
+
+      def copyRows(): Unit = {
+        var sum = 0L
+        for (_ <- 0 until iters) {
+          val rows = arrowBatch.rowIterator()
+          while (rows.hasNext) {
+            sum += rows.next().copy().getArray(0).numElements()
+          }
+        }
+      }
+
+      val benchmark = new Benchmark(
+        s"Copy $count arrays of $size ints", count.toLong * iters, output = output)
+      benchmark.addCase("On Heap ColumnarArray.copy()") { _ => copyArrays(onHeapVector) }
+      benchmark.addCase("Off Heap ColumnarArray.copy()") { _ => copyArrays(offHeapVector) }
+      benchmark.addCase("Arrow ColumnarArray.copy()") { _ => copyArrays(arrowVector) }
+      benchmark.addCase("Arrow ColumnarBatchRow.copy()") { _ => copyRows() }
+      benchmark.run()
+
+      onHeapVector.close()
+      offHeapVector.close()
+      arrowBatch.close()
+    }
+  }
+
   override def runBenchmarkSuite(mainArgs: Array[String]): Unit = {
     runBenchmark("Int Read/Write") {
       intAccess(1024 * 40)
@@ -457,6 +515,9 @@ object ColumnarBatchBenchmark extends BenchmarkBase {
     }
     runBenchmark("Array Vector Read") {
       arrayAccess(1024 * 40)
+    }
+    runBenchmark("Array Vector Copy") {
+      arrayCopy(100)
     }
   }
 }

@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.SubExprUtils._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.OUTER_REFERENCE
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DecimalType, IntegralType}
@@ -204,6 +205,15 @@ object DecorrelateInnerQuery extends PredicateHelper {
       } else {
         newExpr
       }
+    }
+  }
+
+  private[optimizer] def rejectObjectCorrelationKeys(keys: Iterable[Expression]): Unit = {
+    keys.find(key => TypeUtils.hasObjectType(key.dataType)).foreach { expr =>
+      throw QueryCompilationErrors.unsupportedCorrelatedReferenceDataTypeError(
+        expr = expr,
+        dataType = expr.dataType,
+        origin = expr.origin)
     }
   }
 
@@ -434,6 +444,8 @@ object DecorrelateInnerQuery extends PredicateHelper {
       // can be found from the join condition.
       if (domainAttrMap.size == domainAttrs.size) {
         val groupingExprs = domainAttrs.map(domainAttrMap)
+        // Domain joins group outer references, which OBJECT hashing does not support.
+        rejectObjectCorrelationKeys(groupingExprs)
         val aggregateExprs = groupingExprs.zip(domainAttrs).map {
           // Rebuild the aliases.
           case (inputAttr, outputAttr) => Alias(inputAttr, outputAttr.name)(outputAttr.exprId)
@@ -692,6 +704,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
               // In this case, offset can be computed over the inner query directly.
               (Offset(offset, newChild), joinCond, outerReferenceMap)
             } else {
+              rejectObjectCorrelationKeys(partitionFields)
               val orderByFields = replaceOuterReferences(ordering, outerReferenceMap)
 
               val rowNumber = WindowExpression(RowNumber(),
@@ -754,6 +767,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
                   (Limit(limit, Offset(offsetExpr, orderedChild)), joinCond, outerReferenceMap)
               }
             } else {
+              rejectObjectCorrelationKeys(partitionFields)
               val orderByFields = replaceOuterReferences(ordering, outerReferenceMap)
 
               val rowNumber = WindowExpression(RowNumber(),
@@ -794,6 +808,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
             val newPartitionSpec = replaceOuterReferences(partitionSpec, outerReferenceMap)
             val newOrderSpec = replaceOuterReferences(orderSpec, outerReferenceMap)
             val referencesToAdd = missingReferences(newProjectList, joinCond)
+            rejectObjectCorrelationKeys(referencesToAdd)
 
             val newWindow = Window(newProjectList ++ referencesToAdd,
               partitionSpec = newPartitionSpec ++ referencesToAdd,
@@ -811,6 +826,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
             val newAggExpr = replaceOuterInNamedExpressions(aggregateExpressions, outerReferenceMap)
             // Add all required domain attributes to both grouping and aggregate expressions.
             val referencesToAdd = missingReferences(newAggExpr, joinCond)
+            rejectObjectCorrelationKeys(referencesToAdd)
             val newAggregate = a.copy(
               groupingExpressions = newGroupingExpr ++ referencesToAdd,
               aggregateExpressions = newAggExpr ++ referencesToAdd,
@@ -962,6 +978,9 @@ object DecorrelateInnerQuery extends PredicateHelper {
           case d: Distinct =>
             val (newChild, joinCond, outerReferenceMap) =
               decorrelate(d.child, parentOuterReferences, aggregated = true, underSetOp)
+            val addedReferences = (newChild.outputSet -- d.child.outputSet)
+              .intersect(AttributeSet(joinCond.flatMap(_.references)))
+            rejectObjectCorrelationKeys(addedReferences)
             (d.copy(child = newChild), joinCond, outerReferenceMap)
 
           case j @ Join(left, right, joinType, condition, _) =>

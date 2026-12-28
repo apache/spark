@@ -47,6 +47,7 @@ import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression =>
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Sum}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, Predicate}
 import org.apache.spark.sql.execution.{DataSourceScanExec, ExtendedMode, FilterExec, ProjectExec}
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.command.{ExplainCommand, ShowCreateTableCommand}
 import org.apache.spark.sql.execution.datasources.{LogicalRelation, LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.jdbc.{JDBCOptions, JDBCPartition, JDBCRDD, JDBCRelation, JdbcUtils}
@@ -1726,24 +1727,22 @@ class JDBCSuite extends SharedSparkSession {
     // "c" LIKE '%a\\b%' ESCAPE '\'
     assert(defaultSQL(StringContains("c", "a\\b")) === """"c" LIKE '%a\\b%' ESCAPE '\'""")
 
-    // MySQL treats backslash as an escape character inside string literals, so every backslash is
-    // doubled again: the ESCAPE clause uses `\\` and a literal backslash in the value becomes four
-    // backslashes (escapeSpecialCharsForLikePattern doubles it, then
-    // escapeStringLiteralForLikePattern doubles each of those). The wildcard escaping for
-    // `%`/`_` is unchanged from the default.
     val mySQLDialect = JdbcDialects.get("jdbc:mysql://127.0.0.1/db")
     def mySQLSQL(f: Filter): String = mySQLDialect.compileExpression(f.toV2).getOrElse("")
-    // `c` LIKE 'ab\\\\%' ESCAPE '\\'
-    assert(mySQLSQL(StringStartsWith("c", "ab\\")) === """`c` LIKE 'ab\\\\%' ESCAPE '\\'""")
-    // `c` LIKE '%\\\\ab' ESCAPE '\\'
-    assert(mySQLSQL(StringEndsWith("c", "\\ab")) === """`c` LIKE '%\\\\ab' ESCAPE '\\'""")
-    // `c` LIKE '%a\\\\b%' ESCAPE '\\'
-    assert(mySQLSQL(StringContains("c", "a\\b")) === """`c` LIKE '%a\\\\b%' ESCAPE '\\'""")
-    // Wildcards stay escaped: the `\` that escapeSpecialCharsForLikePattern puts before `%`/`_` is
-    // itself doubled for MySQL's string-literal layer, so it parses back to `\%`/`\_` (literal
-    // wildcards) before the LIKE engine, matching the default dialect's semantics.
-    // `c` LIKE 'a\\%b\\_%' ESCAPE '\\'
-    assert(mySQLSQL(StringStartsWith("c", "a%b_")) === """`c` LIKE 'a\\%b\\_%' ESCAPE '\\'""")
+    assert(mySQLSQL(StringStartsWith("c", "ab\\")) ===
+      """`c` LIKE REPLACE('ab\\%', '\\', LEFT('\\', 1)) ESCAPE '!'""")
+    assert(mySQLSQL(StringEndsWith("c", "\\ab")) ===
+      """`c` LIKE REPLACE('%\\ab', '\\', LEFT('\\', 1)) ESCAPE '!'""")
+    assert(mySQLSQL(StringContains("c", "a\\b")) ===
+      """`c` LIKE REPLACE('%a\\b%', '\\', LEFT('\\', 1)) ESCAPE '!'""")
+    assert(mySQLSQL(StringStartsWith("c", "a%b_!")) ===
+      "`c` LIKE 'a!%b!_!!%' ESCAPE '!'")
+  }
+
+  test("SPARK-57500: push down MySQL string literals containing a backslash") {
+    val mySQLDialect = JdbcDialects.get("jdbc:mysql://127.0.0.1/db")
+    assert(mySQLDialect.compileExpression(EqualTo("c", "a'\\b").toV2) ===
+      Some("""`c` = REPLACE('a''\\b', '\\', LEFT('\\', 1))"""))
   }
 
   test("SPARK-57446: escape single quotes in JDBC comment queries") {
@@ -2079,7 +2078,7 @@ class JDBCSuite extends SharedSparkSession {
     val ex = intercept[SparkArithmeticException] {
       Decimal(largeInt, p, newScale)
     }
-    assert(ex.getCondition == "NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION")
+    assert(ex.getCondition == "NUMERIC_VALUE_OUT_OF_RANGE.WITH_ROUND_ATTEMPT")
 
     // Legacy config restores 28 integer digits via type mapping
     withSQLConf(SQLConf.LEGACY_ORACLE_NUMBER_MAPPING_ENABLED.key -> "true") {
@@ -2942,15 +2941,21 @@ class JDBCSuite extends SharedSparkSession {
         defaultMetadata(IntegerType, JdbcClientTypes.INTEGER))
     ))
     val parts = Array[String]("THEID < 2", "THEID >= 2")
-    val e1 = intercept[AnalysisException] {
-      spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", parts, new Properties())
-    }.getMessage
-    assert(e1.contains("User specified schema not supported with `jdbc`"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", parts, new Properties())
+      },
+      condition = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+      sqlState = "0A000",
+      parameters = Map("operation" -> "jdbc"))
 
-    val e2 = intercept[AnalysisException] {
-      spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", new Properties())
-    }.getMessage
-    assert(e2.contains("User specified schema not supported with `jdbc`"))
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.schema(schema).jdbc(urlWithUserAndPass, "TEST.PEOPLE", new Properties())
+      },
+      condition = "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED",
+      sqlState = "0A000",
+      parameters = Map("operation" -> "jdbc"))
   }
 
   test("jdbc API support custom schema") {
@@ -3846,6 +3851,78 @@ class JDBCSuite extends SharedSparkSession {
         },
         condition = "HINT_UNSUPPORTED_FOR_JDBC_DIALECT",
         parameters = Map("jdbcDialect" -> dialect.getClass.getSimpleName))
+    }
+  }
+
+  private def withCharRetypeTable(f: => Unit): Unit = {
+    conn.prepareStatement("CREATE TABLE TEST.CHAR_RETYPE (ID INTEGER, C CHAR(5))").executeUpdate()
+    conn.prepareStatement("INSERT INTO TEST.CHAR_RETYPE VALUES (1, 'ab'), (2, 'abcde')")
+      .executeUpdate()
+    conn.commit()
+    try {
+      withTable("jc")(f)
+    } finally {
+      conn.prepareStatement("DROP TABLE TEST.CHAR_RETYPE").executeUpdate()
+      conn.commit()
+    }
+  }
+
+  private def createCharRetypeTable(): Unit = {
+    sql(
+      s"""
+        |CREATE TABLE jc
+        |USING org.apache.spark.sql.jdbc
+        |OPTIONS (url '$urlWithUserAndPass', dbtable 'TEST.CHAR_RETYPE')
+       """.stripMargin.replaceAll("\n", " "))
+  }
+
+  private val charVarcharAsString = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+
+  private def readsCachedData(query: String): Boolean =
+    sql(query).queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation])
+
+  test("SPARK-62940: a V1 JDBC table stored with CHAR as STRING is read after a CHAR/VARCHAR " +
+    "typing change in a session that read it") {
+    withCharRetypeTable {
+      val rows = Seq(Row(1, "ab   "), Row(2, "abcde"))
+      withSQLConf(charVarcharAsString: _*) {
+        createCharRetypeTable()
+        val field =
+          spark.sessionState.catalog.getTableRawMetadata(TableIdentifier("jc")).schema("C")
+        assert(field.dataType === StringType)
+        assert(CharVarcharUtils.getRawType(field.metadata) === Some(CharType(5)))
+        sql("CACHE TABLE jc")
+        checkAnswer(sql("SELECT * FROM jc"), rows)
+      }
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        checkAnswer(sql("SELECT * FROM jc"), rows)
+        sql("REFRESH TABLE jc")
+      }
+    }
+  }
+
+  test("SPARK-62940: a cached V1 JDBC table uses its CACHE TABLE entry again after a " +
+    "CHAR/VARCHAR typing change and back") {
+    withCharRetypeTable {
+      val rows = Seq(Row(1, "ab   "), Row(2, "abcde"))
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        createCharRetypeTable()
+      }
+      withSQLConf(charVarcharAsString: _*) {
+        sql("CACHE TABLE jc")
+        assert(readsCachedData("SELECT * FROM jc"))
+      }
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        val df = sql("SELECT * FROM jc")
+        assert(df.schema("C").dataType === CharType(5))
+        checkAnswer(df, rows)
+      }
+      withSQLConf(charVarcharAsString: _*) {
+        assert(readsCachedData("SELECT * FROM jc"))
+        checkAnswer(sql("SELECT * FROM jc"), rows)
+      }
     }
   }
 

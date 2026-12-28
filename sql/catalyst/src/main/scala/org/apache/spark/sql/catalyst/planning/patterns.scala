@@ -17,13 +17,17 @@
 
 package org.apache.spark.sql.catalyst.planning
 
+import scala.util.Try
+
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.JoinSelectionHelper
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.UPDATE
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -81,8 +85,14 @@ trait OperationHelper extends AliasHelper with PredicateHelper {
         val usesPythonUDF = condition.references.exists { attr =>
           aliases.get(attr).exists(_.child.exists(_.isInstanceOf[PythonUDF]))
         }
+        //   4) this filter does not use the result of a read of a file of the collected
+        //      projects, which would read the file a second time, see LoadFileContent.
+        val usesFileRead = condition.references.exists { attr =>
+          aliases.get(attr).exists(a => LoadFileContent.readsFile(a.child))
+        }
         val canPushFilterThroughProject = fields.forall(_.forall(_.deterministic)) &&
-          canCollapseExpressions(Seq(condition), aliases, alwaysInline) && !usesPythonUDF
+          canCollapseExpressions(Seq(condition), aliases, alwaysInline) && !usesPythonUDF &&
+          !usesFileRead
         if (canPushFilterThroughProject) {
           // Ideally we can't combine non-deterministic filters, but if `collectAllFilters` is true,
           // we relax this restriction and assume the caller will take care of it.
@@ -223,12 +233,19 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
           splitMovable(rest, Nil, afterBarrier = first.throwable)._2
         case _ => splitMovable(predicates, Nil)._2
       }
+      // OBJECT values are not join keys yet, also when nested in another type (SPARK-62163).
+      def hasObjectType(e: Expression): Boolean = e match {
+        case c: Cast => TypeUtils.hasObjectType(c.dataType)
+        case _ => e.resolved && TypeUtils.hasObjectType(e.dataType)
+      }
       val joinKeys = predicates.filterNot(notMovable.contains).flatMap {
+        case Equality(l, r) if hasObjectType(l) || hasObjectType(r) => None
         case EqualTo(l, r) if l.references.isEmpty || r.references.isEmpty => None
         case EqualTo(l, r) if canEvaluate(l, left) && canEvaluate(r, right) => Some((l, r))
         case EqualTo(l, r) if canEvaluate(l, right) && canEvaluate(r, left) => Some((r, l))
         // Replace null with default value for joining key, then those rows with null in it could
-        // be joined together
+        // be joined together. `nullSafeKeysWithNullDefault` recognizes this shape, so keep the two
+        // in sync.
         case EqualNullSafe(l, r) if canEvaluate(l, left) && canEvaluate(r, right) =>
           Seq((Coalesce(Seq(l, Literal.default(l.dataType))),
             Coalesce(Seq(r, Literal.default(r.dataType)))),
@@ -243,6 +260,7 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
       }
       val (predicatesOfJoinKeys, otherPredicates) = predicates.partition {
         case p if notMovable.contains(p) => false
+        case Equality(l, r) if hasObjectType(l) || hasObjectType(r) => false
         case EqualTo(l, r) if l.references.isEmpty || r.references.isEmpty => false
         case Equality(l, r) =>
           canEvaluate(l, left) && canEvaluate(r, right) ||
@@ -259,6 +277,27 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
         None
       }
   }
+
+  /**
+   * Returns the ordinals of the keys that the rewrite of `e <=> ...` above turns into
+   * `coalesce(e, default)`, followed by `isnull(e)`, when the default of e's type is NULL, as for
+   * NullType or a user-defined type stored as NullType. Such a key is NULL on every row of both
+   * sides, so a NULL in it does not keep a row from matching. A NULL literal of another type,
+   * e.g. in a key written as `coalesce(a, NULL)` on an integer column, never equals its type's
+   * default. `Literal.default` throws for a type without a default, so such a key is not returned.
+   */
+  def nullSafeKeysWithNullDefault(keys: Seq[Expression]): Set[Int] =
+    keys.indices.filter { i =>
+      keys(i) match {
+        case Coalesce(Seq(e, default @ Literal(null, _)))
+            if Try(Literal.default(e.dataType)).toOption.contains(default) =>
+          keys.lift(i + 1).exists {
+            case IsNull(c) => c.semanticEquals(e)
+            case _ => false
+          }
+        case _ => false
+      }
+    }.toSet
 }
 
 /**
@@ -480,7 +519,9 @@ object ExtractSingleColumnNullAwareAntiJoin extends JoinSelectionHelper with Pre
     case Join(left, right, LeftAnti,
       Some(Or(e @ EqualTo(leftAttr: Expression, rightAttr: Expression),
         IsNull(e2 @ EqualTo(_, _)))), _)
-        if SQLConf.get.optimizeNullAwareAntiJoin &&
+        if SQLConf.get.optimizeNullAwareAntiJoin && leftAttr.resolved && rightAttr.resolved &&
+          !TypeUtils.hasObjectType(leftAttr.dataType) &&
+          !TypeUtils.hasObjectType(rightAttr.dataType) &&
           e.semanticEquals(e2) =>
       if (canEvaluate(leftAttr, left) && canEvaluate(rightAttr, right)) {
         Some(Seq(leftAttr), Seq(rightAttr))
@@ -696,7 +737,7 @@ object GroupBasedRowLevelOperation extends RowLevelOperationExtractor {
   type ReturnType = (ReplaceData, Expression, Option[Expression], LogicalPlan)
 
   def unapply(plan: LogicalPlan): Option[ReturnType] = plan match {
-    case rd @ ReplaceData(ExtractV2Table(table), cond, query, _, _, groupFilterCond, _) =>
+    case rd @ ReplaceData(ExtractV2Table(table), cond, query, _, _, _, groupFilterCond, _) =>
       // group-based UPDATEs that are rewritten as UNION read the table twice
       val allowMultipleReads = rd.operation.command == UPDATE
       val readRelation = findReadRelation(table, query, allowMultipleReads)
@@ -722,7 +763,7 @@ object DeltaBasedRowLevelOperation extends RowLevelOperationExtractor {
   type ReturnType = (WriteDelta, Expression, Option[Expression], LogicalPlan)
 
   def unapply(plan: LogicalPlan): Option[ReturnType] = plan match {
-    case wd @ WriteDelta(ExtractV2Table(table), cond, query, _, _, groupFilterCond, _) =>
+    case wd @ WriteDelta(ExtractV2Table(table), cond, query, _, _, _, groupFilterCond, _) =>
       val readRelation = findReadRelation(table, query, allowMultipleReads = false)
       readRelation.map((wd, cond, groupFilterCond, _))
 

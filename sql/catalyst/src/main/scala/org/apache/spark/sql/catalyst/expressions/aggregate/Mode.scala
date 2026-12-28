@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.expressions.aggregate
 
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, UnresolvedWithinGroup}
+import org.apache.spark.sql.catalyst.analysis.{ExpressionBuilder, TypeCheckResult, UnresolvedWithinGroup}
 import org.apache.spark.sql.catalyst.expressions.{Ascending, BoundReference, Descending, Expression, ExpressionDescription, ImplicitCastInputTypes, SortOrder, UnsafeProjection}
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLExpr
 import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.types.PhysicalDataType
 import org.apache.spark.sql.catalyst.util.{ArrayData, CollationFactory, GenericArrayData, MapData, UnsafeRowUtils}
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLType
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, ArrayType, BooleanType, DataType, DoubleType, FloatType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, ArrayType, BooleanType, DataType, DoubleType, FloatType, MapType, StringType, StructField, StructLike}
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.collection.OpenHashMap
@@ -88,7 +88,8 @@ private[aggregate] trait ModeCollationAware { self: Expression =>
       // Key a binary value by content (see BinaryKey), not by array reference.
       case _ if data.isInstanceOf[Array[Byte]] => new BinaryKey(data.asInstanceOf[Array[Byte]])
       case _ if UnsafeRowUtils.isBinaryStable(dataType) => data
-      case st: StructType => processStructTypeWithBuffer(data.asInstanceOf[InternalRow], st)
+      case StructLike(fields) =>
+        processStructTypeWithBuffer(data.asInstanceOf[InternalRow], fields)
       case at: ArrayType => processArrayTypeWithBuffer(at, data.asInstanceOf[ArrayData])
       case mt: MapType => processMapTypeWithBuffer(mt, data.asInstanceOf[MapData])
       case st: StringType =>
@@ -109,8 +110,9 @@ private[aggregate] trait ModeCollationAware { self: Expression =>
   // result in a single pass (one array/map allocation) rather than chaining map/zip/toMap
   // over per-element intermediate collections.
 
-  private def processStructTypeWithBuffer(row: InternalRow, st: StructType): Seq[Any] = {
-    val fields = st.fields
+  private def processStructTypeWithBuffer(
+      row: InternalRow,
+      fields: Array[StructField]): Seq[Any] = {
     Array.tabulate(fields.length) { i =>
       val fieldType = fields(i).dataType
       collationAwareTransform(row.get(i, fieldType).asInstanceOf[AnyRef], fieldType)
@@ -155,6 +157,13 @@ case class Mode(
   override def inputTypes: Seq[AbstractDataType] = Seq(AnyDataType)
 
   override def prettyName: String = "mode"
+
+  override def checkInputDataTypes(): TypeCheckResult =
+    if (FileTypeDeduplicatingAggregates.rejects(child.dataType)) {
+      FileTypeDeduplicatingAggregates.mismatch(prettyName, child.dataType)
+    } else {
+      super.checkInputDataTypes()
+    }
 
   @transient private lazy val keyNormalizer: Any => Any =
     ModeKeyNormalizer.forType(child.dataType)
@@ -354,6 +363,13 @@ case class PandasMode(
   override def inputTypes: Seq[AbstractDataType] = Seq(AnyDataType)
 
   override def prettyName: String = "pandas_mode"
+
+  override def checkInputDataTypes(): TypeCheckResult =
+    if (FileTypeDeduplicatingAggregates.rejects(child.dataType)) {
+      FileTypeDeduplicatingAggregates.mismatch(prettyName, child.dataType)
+    } else {
+      super.checkInputDataTypes()
+    }
 
   @transient private lazy val keyNormalizer: Any => Any =
     ModeKeyNormalizer.forType(child.dataType)

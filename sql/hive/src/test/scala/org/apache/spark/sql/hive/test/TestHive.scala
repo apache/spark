@@ -630,8 +630,8 @@ private[hive] class TestHiveQueryExecution(
         tbl.database.foreach(_ => sparkSession.catalog.setCurrentDatabase(curDB))
       }
     }
-    // Proceed with analysis.
-    sparkSession.sessionState.analyzer.executeAndCheck(logical, tracker)
+    // Delegate to QueryExecution so SQL scripts run before their result is analyzed.
+    super.analyzed
   }
 }
 

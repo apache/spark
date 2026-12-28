@@ -18,7 +18,7 @@
 package org.apache.spark.internal
 
 import org.apache.logging.log4j.{Level, LogManager}
-import org.apache.logging.log4j.core.{Filter, Logger}
+import org.apache.logging.log4j.core.{Filter, Logger, LoggerContext}
 import org.apache.logging.log4j.core.impl.Log4jLogEvent.Builder
 import org.apache.logging.log4j.message.SimpleMessage
 
@@ -69,5 +69,19 @@ class LoggingSuite extends SparkFunSuite {
       rootLogger.setLevel(originalLevel)
       Logging.sparkShellThresholdLevel = originalThreshold
     }
+  }
+
+  test("SPARK-62942: withLogAppender should not detach a named logger from the root logger") {
+    val loggerName = "org.apache.spark.internal.LoggingSuite.namedLogger"
+    val jettyLoggerName = "org.sparkproject.jetty"
+    withLogAppender(new LogAppender, loggerNames = Seq(loggerName, jettyLoggerName)) {}
+
+    val config = LogManager.getContext(false).asInstanceOf[LoggerContext].getConfiguration
+    assert(config.getLoggerConfig(jettyLoggerName).getName === jettyLoggerName)
+    val rootAppender = new LogAppender
+    withLogAppender(rootAppender) {
+      LogManager.getLogger(loggerName).info("message")
+    }
+    assert(rootAppender.loggingEvents.exists(_.getLoggerName === loggerName))
   }
 }

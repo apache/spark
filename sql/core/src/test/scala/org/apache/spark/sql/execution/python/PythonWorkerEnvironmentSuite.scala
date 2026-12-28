@@ -473,7 +473,8 @@ class PythonWorkerEnvironmentSuite extends QueryTest with SharedSparkSession {
       }
       Seq(
         PythonEvalType.SQL_ARROW_BATCHED_UDF,
-        PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF).foreach { evalType =>
+        PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
+        PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF).foreach { evalType =>
         assert(arrowRunnerEnv(evalType = evalType).get("FOO") === Some("bar"))
       }
     }

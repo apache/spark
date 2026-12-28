@@ -30,7 +30,7 @@ class BloomFilterImplV2 extends BloomFilterBase implements Serializable {
     this(new BitArray(numBits), numHashFunctions, seed);
   }
 
-  private BloomFilterImplV2(BitArray bits, int numHashFunctions, int seed) {
+  BloomFilterImplV2(BitArray bits, int numHashFunctions, int seed) {
     super(bits, numHashFunctions, seed);
   }
 

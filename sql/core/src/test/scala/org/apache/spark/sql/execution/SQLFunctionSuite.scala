@@ -40,6 +40,128 @@ class SQLFunctionSuite extends SharedSparkSession {
     Seq((0, 1), (1, 2)).toDF("a", "b").createOrReplaceTempView("t")
   }
 
+  test("SPARK-62156: signatures with case-sensitive OBJECT attributes stay accessible") {
+    val objectType = "OBJECT<a: INT, A: INT>"
+    val createScalar = s"CREATE FUNCTION object_f(x $objectType) RETURNS $objectType RETURN x"
+    withUserDefinedFunction("object_f" -> false, "object_tf" -> false) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(createScalar)
+        sql(s"CREATE FUNCTION object_tf() RETURNS TABLE(o $objectType) " +
+          s"RETURN SELECT CAST(NULL AS $objectType)")
+      }
+      // A new session, so that the signatures are loaded from the catalog.
+      val session = spark.newSession()
+      session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+      session.conf.set(SQLConf.CASE_SENSITIVE.key, "false")
+      assert(session.sql("DESCRIBE FUNCTION object_f").collect()
+        .exists(_.getString(0).contains("OBJECT<a: INT, A: INT>")))
+      checkAnswer(session.sql("SELECT object_f(NULL) IS NULL"), Row(true))
+      checkAnswer(session.sql("SELECT o IS NULL FROM object_tf()"), Row(true))
+      session.sql("DROP FUNCTION object_f")
+      session.sql("DROP FUNCTION object_tf")
+      // A new signature is still checked.
+      checkError(
+        exception = intercept[AnalysisException](session.sql(createScalar)),
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        sqlState = "42711",
+        parameters = Map(
+          "attributeName" -> "`A`", "objectType" -> "\"OBJECT<a: INT, A: INT>\""),
+        context = ExpectedContext(
+          fragment = objectType,
+          start = createScalar.indexOf(objectType),
+          stop = createScalar.indexOf(objectType) + objectType.length - 1))
+    }
+  }
+
+  test("SPARK-62156: parameter defaults with case-sensitive OBJECT attributes stay accessible") {
+    val objectType = "OBJECT<a: INT, A: INT>"
+    val params = s"x $objectType DEFAULT CAST(NULL AS $objectType), y INT DEFAULT 1"
+    withUserDefinedFunction("object_df" -> false, "object_dtf" -> false) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(s"CREATE FUNCTION object_df($params) RETURNS INT RETURN y")
+        sql(s"CREATE FUNCTION object_dtf($params) RETURNS TABLE(y INT) RETURN SELECT y")
+      }
+      // A new session, so that the functions are loaded from the catalog.
+      val session = spark.newSession()
+      session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+      session.conf.set(SQLConf.CASE_SENSITIVE.key, "false")
+      Seq(
+        "SELECT object_df(y => 2)" -> 2,
+        "SELECT object_df(NULL, y => 3)" -> 3,
+        "SELECT object_df()" -> 1,
+        "SELECT object_df(NULL, 5)" -> 5,
+        "SELECT * FROM object_dtf(y => 2)" -> 2,
+        "SELECT * FROM object_dtf()" -> 1).foreach { case (query, expected) =>
+        checkAnswer(session.sql(query), Row(expected))
+      }
+      // The default of a new function is still checked.
+      val create = "CREATE FUNCTION object_df2(b BOOLEAN DEFAULT " +
+        s"(CAST(NULL AS $objectType) IS NULL)) RETURNS BOOLEAN RETURN b"
+      val e = intercept[AnalysisException](session.sql(create))
+      assert(e.getCondition === "OBJECT_DUPLICATE_ATTRIBUTE")
+    }
+  }
+
+  test("SPARK-62156: CREATE FUNCTION can call case-sensitive SQL table functions") {
+    val objectType = "OBJECT<a: INT, A: INT>"
+    withUserDefinedFunction(
+        "object_dtf_c" -> false,
+        "object_tf_c" -> false,
+        "object_caller_dtf" -> false,
+        "object_caller_tf" -> false) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(s"CREATE FUNCTION object_dtf_c(x $objectType DEFAULT CAST(NULL AS $objectType), " +
+          "y INT DEFAULT 1) RETURNS TABLE(y INT) RETURN SELECT y")
+        sql(s"CREATE FUNCTION object_tf_c() RETURNS TABLE(o $objectType) " +
+          s"RETURN SELECT CAST(NULL AS $objectType)")
+      }
+      val session = spark.newSession()
+      session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+      session.conf.set(SQLConf.CASE_SENSITIVE.key, "false")
+      session.sql("CREATE FUNCTION object_caller_dtf() RETURNS TABLE(y INT) " +
+        "RETURN SELECT * FROM object_dtf_c()")
+      session.sql("CREATE FUNCTION object_caller_tf() RETURNS TABLE(b BOOLEAN) " +
+        "RETURN SELECT o IS NULL FROM object_tf_c()")
+      checkAnswer(session.sql("SELECT * FROM object_caller_dtf()"), Row(1))
+      checkAnswer(session.sql("SELECT * FROM object_caller_tf()"), Row(true))
+      // A new table function's own body or default is still checked.
+      val badDefault = s"CREATE FUNCTION bad_tf1(x $objectType " +
+        s"DEFAULT CAST(NULL AS $objectType)) RETURNS TABLE(y INT) RETURN SELECT 1"
+      val badBody = "CREATE FUNCTION bad_tf2() RETURNS TABLE(b BOOLEAN) " +
+        s"RETURN SELECT CAST(NULL AS $objectType) IS NULL"
+      Seq(badDefault, badBody).foreach { stmt =>
+        val e = intercept[AnalysisException](session.sql(stmt))
+        assert(e.getCondition === "OBJECT_DUPLICATE_ATTRIBUTE")
+      }
+    }
+  }
+
+  test("SPARK-62156: load a SQL function under a captured conf with a removed config") {
+    withUserDefinedFunction("removed_conf_f" -> false) {
+      // The signature is parsed under the captured conf as it is, without copying or validating it.
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        sql("CREATE FUNCTION removed_conf_f(x OBJECT<a: INT>) RETURNS INT RETURN 1")
+      }
+      val function = spark.sessionState.catalog.externalCatalog
+        .getFunction("default", "removed_conf_f")
+      // Views and SQL functions restore the configs captured by older versions unvalidated.
+      val capturedConf = new SQLConf()
+      capturedConf.setConf(SQLConf.OBJECT_TYPE_ENABLED, true)
+      capturedConf.settings.put(
+        "spark.sql.streaming.statefulOperator.checkCorrectness.enabled", "false")
+      SQLConf.withExistingConf(capturedConf) {
+        val loaded = SQLFunction.fromCatalogFunction(function, spark.sessionState.sqlParser)
+        assert(loaded.inputParam.get.fieldNames.toSeq === Seq("x"))
+      }
+    }
+  }
+
   test("SPARK-59970: a SQL function does not inherit the IDENTIFIER-clause variables of the " +
     "functions it calls") {
     withUserDefinedFunction("ident_callee" -> false, "ident_caller" -> false) {
@@ -1271,6 +1393,36 @@ class SQLFunctionSuite extends SharedSparkSession {
             "RETURN SELECT * FROM SPARK_CATALOG.default.cs_tout()")
         }
         assert(e.getCondition == "CYCLIC_FUNCTION_REFERENCE", e.getMessage)
+      }
+    }
+  }
+
+  test("SPARK-60323: a colon path in a SQL function body follows the caller's Variant path mode") {
+    // The body is parsed without the caller's session settings, so the Variant path mode that a
+    // colon path records at parse time must come from the caller, as it does for `variant_get`.
+    withUserDefinedFunction("colon_fn" -> false, "legacy_colon_fn" -> false) {
+      val flag = SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key
+      sql("""CREATE FUNCTION colon_fn(v VARIANT) RETURNS INT RETURN v:['a\nb']::int""")
+      withSQLConf(flag -> "true") {
+        sql("""CREATE FUNCTION legacy_colon_fn(v VARIANT) RETURNS INT RETURN v:['a\nb']::int""")
+      }
+      val input = """parse_json(r'{"a\nb":1,"a\\nb":2}')"""
+      // Without an explicit setting of the caller, each function keeps the mode it was created
+      // with.
+      checkAnswer(sql(s"SELECT colon_fn($input)"), Row(1))
+      checkAnswer(sql(s"SELECT legacy_colon_fn($input)"), Row(2))
+      withSQLConf(flag -> "true") {
+        checkAnswer(sql(s"SELECT colon_fn($input)"), Row(2))
+        checkAnswer(sql(s"SELECT legacy_colon_fn($input)"), Row(2))
+      }
+      withSQLConf(flag -> "false") {
+        checkAnswer(sql(s"SELECT colon_fn($input)"), Row(1))
+        checkAnswer(sql(s"SELECT legacy_colon_fn($input)"), Row(1))
+      }
+      withSQLConf(flag -> "true",
+          SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION.key -> "false") {
+        checkAnswer(sql(s"SELECT colon_fn($input)"), Row(1))
+        checkAnswer(sql(s"SELECT legacy_colon_fn($input)"), Row(2))
       }
     }
   }

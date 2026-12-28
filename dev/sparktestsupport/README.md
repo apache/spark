@@ -14,7 +14,7 @@ When creating or modifying a test module, follow these design principles:
 
 3. **Assign paths to all the relevant modules**: Multiple test modules can own the same path. When that path is modified, every module that owns that path, plus any dependent modules, will run. Do not rely on module dependencies to trigger tests for a path indirectly; if a path is part of a module's test domain, then it belongs in that module.
 
-4. **Don't rely on the `root` fallback**: Ignored paths are skipped first and trigger nothing. If a path is neither ignored nor owned by any module, it falls through to the `root` module and triggers all tests to run. Don't rely on this behavior to test something you care about: It can silently break when a module newly claims that path explicitly but doesn't run the tests you expect. Instead, assign the path to the correct modules and make sure they run the tests you want.
+4. **Don't rely on the `root` fallback**: Ignored paths are skipped first and trigger nothing unless a module opts in via `match_ignored_files=True`. If a path is neither ignored nor owned by any module, it falls through to the `root` module and triggers all tests to run. Don't rely on this behavior to test something you care about: It can silently break when a module newly claims that path explicitly but doesn't run the tests you expect. Instead, assign the path to the correct modules and make sure they run the tests you want.
 
    If a path really should trigger a full run of all test modules, _only then_ should you add it to the `root` module or to a module that `root` depends on, like `build`.
 

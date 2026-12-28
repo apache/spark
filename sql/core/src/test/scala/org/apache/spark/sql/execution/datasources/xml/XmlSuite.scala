@@ -3698,7 +3698,7 @@ class XmlSuite
   }
 
   test("validate XML Options") {
-    assert(XmlOptions.getAllOptions.size == 33)
+    assert(XmlOptions.getAllOptions.size == 34)
     // Please add validation on any new XML options here
     assert(XmlOptions.isValidOption("rowTag"))
     assert(XmlOptions.isValidOption("rootTag"))
@@ -3730,6 +3730,7 @@ class XmlSuite
     assert(XmlOptions.isValidOption("prefersDecimal"))
     assert(XmlOptions.isValidOption("validateName"))
     assert(XmlOptions.isValidOption("singleVariantColumn"))
+    assert(XmlOptions.isValidOption("variantPrimitivesAsString"))
     assert(XmlOptions.isValidOption("useLegacyXMLParser"))
     // Alternative options
     assert(XmlOptions.isValidOption("encoding"))
@@ -3868,13 +3869,15 @@ class XmlSuite
     withTempDir { dir =>
       val file = new File(dir, "data.xml")
       writeCompressed(file, xmlDoc(Seq((1, "a"))), "")
-      checkErrorMatchPVals(
+      checkError(
         exception = intercept[SparkIllegalArgumentException] {
           spark.read.option("decompression", "illegal").option("rowTag", "ROW")
             .xml(file.getCanonicalPath).collect()
         },
         condition = "CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION",
-        parameters = Map("codecName" -> "illegal", "availableCodecs" -> ".*zstd.*")
+        sqlState = Some("56038"),
+        parameters = Map("codecName" -> "illegal", "availableCodecs" -> ".*zstd.*"),
+        matchPVals = true
       )
     }
   }

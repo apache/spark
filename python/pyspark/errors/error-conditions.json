@@ -113,6 +113,12 @@
     ],
     "sqlState": "42K09"
   },
+  "CANNOT_INFER_TYPE_FOR_MIXED_VALUES": {
+    "message": [
+      "Cannot infer a Spark data type for column `<column_name>` because it contains values of mixed types: <data_types>. All values in a column or an index must be compatible with a single data type. Convert them to a common type first, for example with pandas' astype()."
+    ],
+    "sqlState": "42K09"
+  },
   "CANNOT_MERGE_TYPE": {
     "message": [
       "Can not merge type `<data_type1>` and `<data_type2>`."
@@ -217,6 +223,11 @@
       "Unsupported return type ('<type>') from Python data source '<name>'. Expected types: <supported_types>."
     ]
   },
+  "DATA_SOURCE_LOOKUP_UNEXPECTED_MESSAGE": {
+    "message": [
+      "The Python data source lookup worker got an unexpected message from Spark: <message>."
+    ]
+  },
   "DATA_SOURCE_PUSHDOWN_DISABLED": {
     "message": [
       "<type> implements <method>() but the corresponding pushdown is disabled because configuration '<conf>' is false. Set it to true to enable it."
@@ -224,7 +235,7 @@
   },
   "DATA_SOURCE_RETURN_SCHEMA_MISMATCH": {
     "message": [
-      "Return schema mismatch in the result from 'read' method. Expected: <expected> columns, Found: <actual> columns. Make sure the returned values match the required output schema."
+      "Return schema mismatch in the result from '<method>' method. Expected: <expected> columns, Found: <actual> columns. Make sure the returned values match the required output schema."
     ]
   },
   "DATA_SOURCE_TYPE_MISMATCH": {
@@ -613,6 +624,39 @@
       "Local relation size (<actualSize> bytes) exceeds the limit (<sizeLimit> bytes)."
     ],
     "sqlState": "54000"
+  },
+  "MALFORMED_FILE_REF": {
+    "message": [
+      "FileType value is malformed."
+    ],
+    "sub_class": {
+      "MISSING_URI_KEY": {
+        "message": [
+          "The dict is missing the required 'uri' key."
+        ]
+      },
+      "UNKNOWN_FIELD": {
+        "message": [
+          "The dict has unknown keys: <fields>. The FILE fields are: <expected>."
+        ]
+      },
+      "URI_NOT_STRING": {
+        "message": [
+          "The 'uri' field must be a string, but got <actualType>."
+        ]
+      },
+      "WRONG_ARITY": {
+        "message": [
+          "Expected <expected> fields, but got <actual>."
+        ]
+      },
+      "WRONG_TYPE": {
+        "message": [
+          "Expected <expected>, but got <actualType>."
+        ]
+      }
+    },
+    "sqlState": "22023"
   },
   "MALFORMED_GEOGRAPHY": {
     "message": [
@@ -1251,6 +1295,12 @@
     "message": [
       "Unsupported signature: <signature>."
     ]
+  },
+  "USER_SPECIFIED_SCHEMA_NOT_SUPPORTED": {
+    "message": [
+      "`<operation>` does not support a user-specified schema. Remove the call of schema() from the reader."
+    ],
+    "sqlState": "0A000"
   },
   "VALUE_ALLOWED": {
     "message": [

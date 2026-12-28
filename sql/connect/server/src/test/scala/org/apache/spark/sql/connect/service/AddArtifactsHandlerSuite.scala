@@ -46,7 +46,10 @@ import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.{IvyTestUtils, MavenUtils, ThreadUtils, Utils}
 import org.apache.spark.util.MavenUtils.MavenCoordinate
 
-class AddArtifactsHandlerSuite extends SharedSparkSession with ResourceHelper {
+class AddArtifactsHandlerSuite
+    extends SharedSparkSession
+    with ResourceHelper
+    with SharedSparkConnectSession {
 
   private val CHUNK_SIZE: Int = 32 * 1024
 
@@ -70,12 +73,6 @@ class AddArtifactsHandlerSuite extends SharedSparkSession with ResourceHelper {
 
   override protected def sparkConf: SparkConf = {
     super.sparkConf.set(MavenUtils.JAR_IVY_SETTING_PATH_KEY, ivySettings.toString)
-  }
-
-  override def beforeEach(): Unit = {
-    super.beforeEach()
-    SparkConnectService.sessionManager.invalidateAllSessions()
-    SparkConnectService.sessionManager.initializeBaseSession(() => spark.newSession())
   }
 
   override def afterAll(): Unit = {

@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
-import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException, SparkThrowable}
+import org.apache.spark.{SparkContext, SparkIllegalArgumentException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.internal.LogKeys.{BATCH_ID, PRETTY_ID_STRING}
 import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.classic.SparkSession
@@ -62,6 +62,10 @@ class AsyncProgressTrackingMicroBatchExecution(
   // Error that caused RTM to interrupt the query execution thread. ErrorNotifier retains the
   // first async error, which may instead be an earlier failure from a non-interrupting operation.
   private val interruptingAsyncError = new AtomicReference[Throwable]()
+
+  // A batch loop failure that stop() did not cause. It is classified before the final source
+  // commit, during which stop() can set TERMINATED. Only the query thread accesses it.
+  private var failureBeforeStop: Throwable = _
 
   // used to check during the first batch if the pipeline is stateful
   private var isFirstBatch: Boolean = true
@@ -172,7 +176,7 @@ class AsyncProgressTrackingMicroBatchExecution(
     //   but this thread cannot stop until stop() returns.
     queryExecutionThread.interrupt()
 
-    // Codes after interrupt may never run, for critical cleanup, put them in cleanup().
+    // The query execution thread may spawn new jobs, so cancel again to prevent a leak.
     sparkSession.sparkContext.cancelJobGroup(runId.toString)
     asyncWritesExecutorService.shutdownNow()
   }
@@ -355,17 +359,51 @@ class AsyncProgressTrackingMicroBatchExecution(
     }
   }
 
+  override protected def isInterruptedByStop(e: Throwable, sc: SparkContext): Boolean =
+    failureBeforeStop == null && super.isInterruptedByStop(e, sc)
+
   override protected def runActivatedStream(sparkSessionForStream: SparkSession): Unit = {
     try {
       super.runActivatedStream(sparkSessionForStream)
     } catch {
       case e: Throwable =>
-        throw getAsyncOperationFailure(
+        val executionError = getAsyncOperationFailure(
           thrownError = e,
           isInterruption = StreamExecution.isInterruptionException(
             e, sparkSession.sparkContext),
           interruptingError = Option(interruptingAsyncError.get()),
           notifierError = errorNotifier.getError()).getOrElse(e)
+        if (!isInterruptedByStop(executionError, sparkSession.sparkContext)) {
+          failureBeforeStop = executionError
+        }
+        throw executionError
+    } finally {
+      try {
+        queryExecutionThread.runUninterruptibly {
+          stopAsyncWrites()
+          commitAllSources()
+        }
+      } catch {
+        case NonFatal(commitError) if failureBeforeStop != null =>
+          addSuppressedIfDisjoint(
+            StreamExecution.queryFailureCause(failureBeforeStop), commitError)
+        // Without a failure the batch loop only exits on stop(), and a stop should not fail.
+        case NonFatal(commitError) =>
+          logWarning(log"Failed to commit the remaining source offsets of query " +
+            log"${MDC(PRETTY_ID_STRING, prettyIdString)} after it was stopped", commitError)
+        // runStream only rethrows a fatal cause to the UncaughtExceptionHandler, not a suppressed
+        // one, so the fatal error must replace the failure.
+        case fatalCommitError: Throwable if failureBeforeStop != null =>
+          addSuppressedIfDisjoint(fatalCommitError, failureBeforeStop)
+          throw fatalCommitError
+      }
+    }
+  }
+
+  // Throwable rejects suppressing itself, and a shared node renders as [CIRCULAR REFERENCE].
+  private def addSuppressedIfDisjoint(error: Throwable, suppressed: Throwable): Unit = {
+    if (ErrorNotifier.haveDisjointThrowableGraphs(error, suppressed)) {
+      error.addSuppressed(suppressed)
     }
   }
 
@@ -382,7 +420,7 @@ class AsyncProgressTrackingMicroBatchExecution(
     commitLog.purge(commitLog.writtenToDurableStorage.peek())
   }
 
-  override def cleanup(): Unit = {
+  private def stopAsyncWrites(): Unit = {
     if (trigger.isInstanceOf[RealTimeTrigger] && errorNotifier.getError().isDefined) {
       // No pending tasks in the queue should be executed if there was an error.
       asyncWritesExecutorService.shutdownNow()
@@ -392,8 +430,7 @@ class AsyncProgressTrackingMicroBatchExecution(
     } else {
       ThreadUtils.shutdown(asyncWritesExecutorService)
     }
-    // Only warn if the executor has not terminated. An exception here would skip the rest of the
-    // query termination in StreamExecution.runStream, such as unregistering the query.
+    // Only warn if the executor has not terminated, so that the final source commit still runs.
     if (asyncWritesExecutorService.isTerminated) {
       logInfo(log"Async progress tracking executor for query " +
         log"${MDC(PRETTY_ID_STRING, prettyIdString)} has been shutdown")
@@ -401,8 +438,6 @@ class AsyncProgressTrackingMicroBatchExecution(
       logWarning(log"Async progress tracking executor for query " +
         log"${MDC(PRETTY_ID_STRING, prettyIdString)} did not terminate in 30 seconds")
     }
-    commitAllSources()
-    super.cleanup()
   }
 
   // used for testing

@@ -30,7 +30,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.annotation.{DeveloperApi, Since, Stable}
 import org.apache.spark.deploy.SparkHadoopUtil
-import org.apache.spark.deploy.k8s.Config.KUBERNETES_FILE_UPLOAD_PATH
+import org.apache.spark.deploy.k8s.Config.{KUBERNETES_DRIVER_MASTER_URL, KUBERNETES_FILE_UPLOAD_PATH}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.POD_ID
 import org.apache.spark.launcher.SparkLauncher
@@ -142,6 +142,9 @@ object KubernetesUtils extends Logging {
 
   @Since("2.4.0")
   def parseMasterUrl(url: String): String = url.substring("k8s://".length)
+
+  private[spark] def isDriverPodOnlyMode(conf: SparkConf): Boolean =
+    conf.get(KUBERNETES_DRIVER_MASTER_URL).startsWith("local")
 
   @Since("3.0.0")
   def formatPairsBundle(pairs: Seq[(String, String)], indent: Int = 1) : String = {
@@ -376,6 +379,15 @@ object KubernetesUtils extends Logging {
         originalMetadata.setOwnerReferences(Collections.singletonList(reference))
       }
     }
+  }
+
+  /**
+   * Orders user-defined env vars by name, putting the ones with `$(` in their values after the
+   * others. Kubernetes expands `$(VAR)` only with the env vars defined earlier in the container,
+   * so a user-defined env var can reference any other one without `$(` in its value.
+   */
+  private[spark] def orderEnvVarsForExpansion(env: Map[String, String]): Seq[(String, String)] = {
+    env.toSeq.sortBy { case (name, value) => (value.contains("$("), name) }
   }
 
   /**
