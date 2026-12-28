@@ -148,7 +148,7 @@ trait JoinCodegenSupport extends CodegenSupport with BaseJoinExec {
             |  $isNull = ${ev.isNull};
             |  $value = ${ev.value};
             |}
-          """.stripMargin
+          """.stripMargin.asColumnRead
         ExprCode(code, JavaCode.isNullVariable(isNull), JavaCode.variable(value, a.dataType))
       } else {
         ev

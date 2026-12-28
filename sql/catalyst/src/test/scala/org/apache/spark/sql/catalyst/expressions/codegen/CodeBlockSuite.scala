@@ -209,4 +209,16 @@ class CodeBlockSuite extends SparkFunSuite {
     assert(transformedBlock.toString == (expected1 + expected2 + expected3).toString)
     assert(exprValues === Set(isNull, exprInFunc, aliasedParam))
   }
+
+  test("SPARK-60431: a block that only reads columns") {
+    val value = JavaCode.variable("value", IntegerType)
+    val read = code"int $value = row.getInt(0);".asColumnRead
+    val other = code"int $value = 1 / row.getInt(0);"
+    val comment = new CodegenContext().registerComment("comment", force = true)
+    Seq(read, EmptyBlock, comment + read, EmptyBlock + read, code"$EmptyBlock" + read,
+      comment + (comment + read), read + read).foreach(b => assert(b.onlyReadsColumns, b))
+    // Code added to a column read, such as the check of `AssertNotNull`, may do anything.
+    Seq(other, read + other, other + read, comment + other, code"if (c) { $read }", code"$value")
+      .foreach(b => assert(!b.onlyReadsColumns, b))
+  }
 }

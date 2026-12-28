@@ -116,6 +116,11 @@ case class SubExprCodes(
  *                    it.
  * @param hoistDeferredInputs take an input the operator has not evaluated yet out of `currentVars`
  *                            to be evaluated ahead of the method, rather than refuse the method.
+ * @param hoistOnlyColumnReads refuse the method where an input to hoist does more than read a
+ *                             column (`Block.onlyReadsColumns`). Such an input is an expression of
+ *                             an operator below, which the code may read only for some rows, inside
+ *                             a branch; ahead of the method it is evaluated for every row, and may
+ *                             fail, or call a UDF, for a row it was not evaluated for.
  * @param refuseSubExprStates refuse a node subexpression elimination has computed, rather than
  *                            take the variables of its state and stop there.
  * @param onlyStatesRead take a state only for a node whose generated code reads it: a node whose
@@ -138,6 +143,7 @@ case class SubExprCodes(
 private[sql] case class InputPolicy(
     rowWherever: Boolean,
     hoistDeferredInputs: Boolean,
+    hoistOnlyColumnReads: Boolean,
     refuseSubExprStates: Boolean,
     onlyStatesRead: Boolean,
     followCommonExprs: Boolean,
@@ -155,6 +161,7 @@ private[sql] object InputPolicy {
   val operatorMethod: InputPolicy = InputPolicy(
     rowWherever = true,
     hoistDeferredInputs = true,
+    hoistOnlyColumnReads = false,
     refuseSubExprStates = false,
     onlyStatesRead = false,
     followCommonExprs = false,
@@ -166,6 +173,7 @@ private[sql] object InputPolicy {
   val commonExpressionMethod: InputPolicy = InputPolicy(
     rowWherever = true,
     hoistDeferredInputs = false,
+    hoistOnlyColumnReads = false,
     refuseSubExprStates = true,
     onlyStatesRead = false,
     followCommonExprs = true,
@@ -186,6 +194,7 @@ private[sql] object InputPolicy {
   val wholeStageSplit: InputPolicy = InputPolicy(
     rowWherever = false,
     hoistDeferredInputs = false,
+    hoistOnlyColumnReads = false,
     refuseSubExprStates = false,
     onlyStatesRead = true,
     followCommonExprs = true,
@@ -196,10 +205,12 @@ private[sql] object InputPolicy {
   /**
    * The method an operator's output is split into under whole stage codegen; see
    * `CodegenContext.generateOutputsWithWholeStageSplit`. It is `wholeStageSplit`, but walked
-   * before the output's code is generated, so it takes the inputs not evaluated yet out of
-   * `currentVars`, for the caller to evaluate ahead of the call.
+   * before the output's code is generated, so it takes the column reads not evaluated yet out of
+   * `currentVars`, for the caller to evaluate ahead of the call. An output that reads any other
+   * input not evaluated yet is not split.
    */
-  val wholeStageOutput: InputPolicy = wholeStageSplit.copy(hoistDeferredInputs = true)
+  val wholeStageOutput: InputPolicy =
+    wholeStageSplit.copy(hoistDeferredInputs = true, hoistOnlyColumnReads = true)
 }
 
 /**
@@ -1410,7 +1421,8 @@ class CodegenContext extends Logging {
           case ref: BoundReference if currentVars != null && currentVars(ref.ordinal) != null =>
             val input = currentVars(ref.ordinal)
             if (input.code != EmptyBlock) {
-              if (policy.hoistDeferredInputs) {
+              if (policy.hoistDeferredInputs &&
+                  (!policy.hoistOnlyColumnReads || input.code.onlyReadsColumns)) {
                 inputsToEvaluate += input.copy()
                 input.code = EmptyBlock
               } else {
@@ -1731,9 +1743,11 @@ class CodegenContext extends Logging {
    * generated as they are; where it records, they are marked, and where it splits them, each
    * output is split unless it only passes on an input or a literal, or no method can take what its
    * code reads. Its method takes the locals its code reads (`collectInputs`, under
-   * `InputPolicy.wholeStageOutput`). The inputs it reads that are not evaluated yet are evaluated
-   * ahead of the call instead of inside the output's code; no other output reads them, since an
-   * operator defers only the inputs one output reads (see `ProjectExec.usedInputs`).
+   * `InputPolicy.wholeStageOutput`). The columns it reads that are not read yet are read ahead of
+   * the call instead of inside the output's code; no other output reads them, since an operator
+   * defers only the inputs one output reads (see `ProjectExec.usedInputs`). An output reading any
+   * other input that is not evaluated yet, an expression of an operator below, stays in place: its
+   * code may evaluate that input only for some rows, and the call would for every row.
    */
   private[sql] def generateOutputsWithWholeStageSplit(outputs: Seq[Expression]): Seq[ExprCode] = {
     if (currentVars == null || wholeStageSplit == WholeStageSplit.Off) {
@@ -2654,7 +2668,8 @@ class CodegenContext extends Logging {
         s"// $text"
       }
       placeHolderToComments += (name -> comment)
-      code"/*$name*/"
+      // A comment does nothing, so it leaves the code it is added to a column read, if it is one.
+      code"/*$name*/".asColumnRead
     } else {
       EmptyBlock
     }

@@ -76,6 +76,27 @@ class CollectInputsSuite extends SparkFunSuite with SQLHelper {
     assert(notYet.code == EmptyBlock, "the hoisted input is evaluated ahead of the method")
   }
 
+  test("an input not evaluated: hoisted for a whole stage output's method only if it is a column " +
+      "read") {
+    val ctx = context("row")
+    val read = BoundReference(0, IntegerType, nullable = true).genCode(ctx)
+    val computed = Add(BoundReference(1, IntegerType, nullable = false), Literal(1)).genCode(ctx)
+    ctx.INPUT_ROW = null
+    ctx.currentVars = Seq(read, computed)
+    val output = InputPolicy.wholeStageOutput
+    assert(ctx.collectInputs(Seq(Add(input(0), input(1))), output, Map.empty).isEmpty)
+    assert(computed.code.nonEmpty, "a refusal leaves the code of the input it refuses")
+    assert(ctx.collectInputs(Seq(input(1)), output, Map.empty).isEmpty)
+
+    // Passed on by a projection, a column read is still one, with a comment as well.
+    val passedOn = Alias(input(0), "a")().genCode(ctx)
+    passedOn.code = ctx.registerComment("comment", force = true) + passedOn.code
+    ctx.currentVars = Seq(passedOn)
+    val inputs = ctx.collectInputs(Seq(Add(input(0), Literal(1))), output, Map.empty).get
+    assert(inputs.inputsToEvaluate.map(_.value) == Seq(passedOn.value))
+    assert(passedOn.code == EmptyBlock)
+  }
+
   test("a subexpression state: its variables for an operator's method, refused for a common " +
       "expression's") {
     val ctx = context()

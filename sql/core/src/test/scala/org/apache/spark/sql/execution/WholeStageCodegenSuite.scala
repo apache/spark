@@ -4051,6 +4051,37 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-60431: an input that a split output reads only inside a branch stays lazy") {
+    // Under the join, `d` and `u` are expressions of the projection below it, not evaluated until
+    // the projection above it reads them, which it does only inside a branch.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      withSplitAlways {
+        withTempView("dim") {
+          spark.range(10).selectExpr("id AS k", "cast(id * 3 as string) AS name")
+            .createOrReplaceTempView("dim")
+          val calls = spark.sparkContext.longAccumulator
+          val count = udf((x: Long) => { calls.add(1); s"u$x" })
+          val left = spark.range(10).select($"id", expr("10 DIV (id - 5)").as("d"),
+            count($"id").as("u"))
+          def df: DataFrame = left.join(broadcast(spark.table("dim")), $"id" === $"k")
+            .selectExpr("if(id = 5, 0L, d) AS a", "if(id < 3, u, 'none') AS b",
+              "concat(name, 'x') AS c", "upper(cast(id as string)) AS e")
+          assert(df.queryExecution.executedPlan.exists(_.isInstanceOf[BroadcastHashJoinExec]))
+          // `d` and `u` are split, and so are `c`, which reads a column of the build side, and `e`;
+          // `a` and `b`, which would evaluate `d` and `u` for every row, are not.
+          assert(splitOutputParameters(df).length == 4)
+          checkAnswer(df, (0L until 10L).map { i =>
+            Row(if (i == 5) 0L else 10 / (i - 5), if (i < 3) s"u$i" else "none", s"${i * 3}x",
+              i.toString)
+          })
+          calls.reset()
+          df.collect()
+          assert(calls.value == 3)
+        }
+      }
+    }
+  }
+
   test("SPARK-60431: a split output's method takes the inputs it reads") {
     withSplitAlways {
       // Read from a file, so the inputs are nullable columns the projection evaluates only where

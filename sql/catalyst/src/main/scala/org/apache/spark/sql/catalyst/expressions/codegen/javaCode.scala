@@ -168,6 +168,22 @@ trait Block extends TreeNode[Block] with JavaCode {
     this
   }
 
+  // Set by `asColumnRead`. A copy of the block, such as a transformed one, is not marked.
+  private var columnRead: Boolean = false
+
+  /** Marks this code as doing nothing but read a column of an input row or batch. */
+  private[sql] def asColumnRead: this.type = {
+    columnRead = true
+    this
+  }
+
+  /**
+   * Whether this code does nothing but read columns of an input row or batch, besides comments. It
+   * cannot fail and has no side effect, so it can run earlier, or for more rows, than where its
+   * value is read. False where that is not known.
+   */
+  private[sql] def onlyReadsColumns: Boolean = columnRead
+
   /**
    * Apply a map function to each java expression codes present in this java code, and return a new
    * java code based on the mapped java expression codes.
@@ -288,6 +304,13 @@ case class CodeBlock(codeParts: Seq[String], blockInputs: Seq[JavaCode]) extends
   override def children: Seq[Block] =
     blockInputs.filter(_.isInstanceOf[Block]).asInstanceOf[Seq[Block]]
 
+  // A block with no code of its own, such as one that joins others with `+`, does what they do.
+  private[sql] override def onlyReadsColumns: Boolean = super.onlyReadsColumns ||
+    (codeParts.forall(_.isBlank) && blockInputs.forall {
+      case b: Block => b.onlyReadsColumns
+      case _ => false
+    })
+
   override lazy val code: String = {
     val strings = codeParts.iterator
     val inputs = blockInputs.iterator
@@ -306,6 +329,8 @@ case class CodeBlock(codeParts: Seq[String], blockInputs: Seq[JavaCode]) extends
 
 case object EmptyBlock extends Block with Serializable with LeafLike[Block] {
   override val code: String = ""
+
+  private[sql] override def onlyReadsColumns: Boolean = true
 }
 
 /**
