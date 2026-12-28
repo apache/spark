@@ -378,7 +378,14 @@ class JacksonParser(
             case _ =>
               val writer = new ByteArrayOutputStream()
               Utils.tryWithResource(factory.createGenerator(writer, JsonEncoding.UTF8)) {
-                generator => generator.copyCurrentStructure(parser)
+                generator =>
+                  if (exactStringParsing) {
+                    // The source text is not available, e.g. when parsing from a `Reader`, but the
+                    // parser still has the text of each number.
+                    copyCurrentStructureWithNumberText(generator, parser)
+                  } else {
+                    generator.copyCurrentStructure(parser)
+                  }
               }
               UTF8String.fromBytes(writer.toByteArray)
           }

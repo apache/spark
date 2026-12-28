@@ -2197,6 +2197,70 @@ class JsonFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  private def extractAsString(json: String): Map[String, String] = {
+    val ds = Seq(json).toDS()
+    def shared(enabled: Boolean): String = {
+      withSQLConf(
+          SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> "true",
+          SQLConf.GET_JSON_OBJECT_SHARED_PARSING_ENABLED.key -> enabled.toString) {
+        val df = ds.select(get_json_object($"value", "$.a"), get_json_object($"value", "$.b"))
+        assert(df.queryExecution.optimizedPlan.exists(
+          _.expressions.exists(_.exists(_.isInstanceOf[MultiGetJsonObject]))) == enabled)
+        df.head().getString(0)
+      }
+    }
+    Map(
+      "from_json" -> ds.select(from_json($"value", new StructType().add("a", StringType)))
+        .head().getStruct(0).getString(0),
+      "Dataset[String]" -> spark.read.schema("a STRING").json(ds).head().getString(0),
+      "get_json_object" -> shared(enabled = false),
+      "shared get_json_object" -> shared(enabled = true),
+      "json_tuple" -> ds.select(json_tuple($"value", "a")).head().getString(0))
+  }
+
+  test("SPARK-63350: numbers keep their text when extracted as string") {
+    withSQLConf(SQLConf.JSON_EXACT_STRING_PARSING.key -> "true") {
+      Seq("12345678901234567.89", "12345678.90", "0.00001", "1.10", "1e2", "1E+2", "-0", "-0.0",
+          "123456789012345678901234567890", "1e999", "1e9999999999").foreach { number =>
+        Seq(
+          number -> number,
+          s"""{"x": [$number, {"y": $number}], "z": "s"}""" ->
+            s"""{"x":[$number,{"y":$number}],"z":"s"}"""
+        ).foreach { case (value, expected) =>
+          extractAsString(s"""{"a": $value, "b": 1}""").foreach { case (name, actual) =>
+            assert(actual == expected, name)
+          }
+        }
+      }
+
+      val array = Seq("""[{"a": 1.10}, {"a": [0.00001, 1e2]}]""").toDF("json")
+      checkAnswer(
+        array.select(
+          get_json_object($"json", "$[*].a"),
+          get_json_object($"json", "$[*]")),
+        Row("[1.10,[0.00001,1e2]]", """[{"a":1.10},{"a":[0.00001,1e2]}]"""))
+    }
+  }
+
+  test("SPARK-63350: numbers are converted to double without exact string parsing") {
+    withSQLConf(SQLConf.JSON_EXACT_STRING_PARSING.key -> "false") {
+      extractAsString("""{"a": [12345678901234567.89, 1.10], "b": 1}""").foreach {
+        case (name, actual) => assert(actual == "[1.2345678901234568E16,1.1]", name)
+      }
+    }
+  }
+
+  test("SPARK-63350: non-numeric numbers stay quoted when read as string by from_json") {
+    Seq("true", "false").foreach { exact =>
+      withSQLConf(SQLConf.JSON_EXACT_STRING_PARSING.key -> exact) {
+        checkAnswer(
+          Seq("""{"a": [NaN, -Infinity]}""").toDF("json")
+            .select(from_json($"json", new StructType().add("a", StringType))),
+          Row(Row("""["NaN","-Infinity"]""")))
+      }
+    }
+  }
+
   test("from_json/to_json with TIME type - all precisions") {
     import java.time.LocalTime
     // Test data: (precision, LocalTime, expected JSON string)

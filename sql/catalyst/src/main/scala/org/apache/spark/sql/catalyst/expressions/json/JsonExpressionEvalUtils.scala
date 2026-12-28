@@ -27,9 +27,10 @@ import com.fasterxml.jackson.core.json.JsonReadFeature
 import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ExprUtils, GenericInternalRow, GetJsonObject, SpecializedGetters}
-import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonGenerator, JacksonParser, JsonInferSchema, JSONOptions}
+import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonGenerator, JacksonParser, JacksonUtils, JsonInferSchema, JSONOptions}
 import org.apache.spark.sql.catalyst.util.{ArrayData, FailFastMode, FailureSafeParser, MapData, PermissiveMode}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, SqlObjectType, StringType,
   StructField, StructLike, StructType, VariantType}
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
@@ -412,6 +413,9 @@ case class JsonTupleEvaluator(foldableFieldNames: Array[Option[String]]) {
   // And count the number of foldable fields, we'll use this later to optimize evaluation.
   @transient private lazy val constantFields: Int = foldableFieldNames.count(_ != null)
 
+  @transient private lazy val exactStringParsing: Boolean =
+    SQLConf.get.getConf(SQLConf.JSON_EXACT_STRING_PARSING)
+
   private def getFieldNameStrings(fields: Array[UTF8String]): Array[String] = {
     // Evaluate the field names as String rather than UTF8String to
     // optimize lookups from the json token, which is also a String.
@@ -491,8 +495,11 @@ case class JsonTupleEvaluator(foldableFieldNames: Array[Option[String]]) {
         // way to achieve this is just by ignoring null tokens entirely.
         throw SparkException.internalError("Do not attempt to copy a null field.")
 
+      // Handle other types including objects, arrays, booleans and numbers.
+      case _ if exactStringParsing =>
+        JacksonUtils.copyCurrentStructureWithNumberText(generator, parser)
+
       case _ =>
-        // Handle other types including objects, arrays, booleans and numbers.
         generator.copyCurrentStructure(parser)
     }
   }
@@ -1400,6 +1407,10 @@ case class GetJsonObjectEvaluator(cachedPath: UTF8String) {
   @transient
   private lazy val outputBuffer = new ByteArrayOutputStream()
 
+  @transient
+  private lazy val exactStringParsing: Boolean =
+    SQLConf.get.getConf(SQLConf.JSON_EXACT_STRING_PARSING)
+
   def setJson(arg: UTF8String): Unit = {
     jsonStr = arg
   }
@@ -1503,7 +1514,11 @@ case class GetJsonObjectEvaluator(cachedPath: UTF8String) {
 
       case (_, Nil) =>
         // general case: just copy the child tree verbatim
-        g.copyCurrentStructure(p)
+        if (exactStringParsing) {
+          JacksonUtils.copyCurrentStructureWithNumberText(g, p)
+        } else {
+          g.copyCurrentStructure(p)
+        }
         true
 
       case (START_OBJECT, Key :: xs) =>
@@ -1639,6 +1654,10 @@ case class MultiGetJsonObjectEvaluator(
 
   @transient
   private lazy val outputBuffer = new ByteArrayOutputStream()
+
+  @transient
+  private lazy val exactStringParsing: Boolean =
+    SQLConf.get.getConf(SQLConf.JSON_EXACT_STRING_PARSING)
 
   private def fallback(json: UTF8String): InternalRow = {
     new GenericInternalRow(fallbackEvaluators.map { evaluator =>
@@ -1831,6 +1850,8 @@ case class MultiGetJsonObjectEvaluator(
             case JsonToken.END_ARRAY =>
               render(generator.writeEndArray())
               depth -= 1
+            case _ if exactStringParsing =>
+              render(JacksonUtils.copyCurrentEventWithNumberText(generator, parser))
             case _ =>
               render(generator.copyCurrentEvent(parser))
           }
