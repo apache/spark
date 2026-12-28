@@ -79,6 +79,8 @@ private[sql] class NestedDenseVectorUDT extends TestUDT.MyDenseVectorUDT {
 /** A UDT whose SQL type is another UDT, which is stored as a STRUCT. */
 private[sql] class NestedIntRowUDT extends ExampleIntRowUDT(1) {
   override def sqlType: DataType = new ExampleIntRowUDT(1)
+
+  override def deserialize(datum: Any): Row = new ExampleIntRowUDT(1).deserialize(datum)
 }
 
 class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
@@ -436,6 +438,7 @@ class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
     }
     withSQLConf(
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ENABLE_FULL_OUTER_SORT_MERGE_JOIN_CODEGEN.key -> "true",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
         SQLConf.PREFER_SORTMERGEJOIN.key -> "true",
         // The test changes the sorts of the executed plan.
