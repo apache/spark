@@ -52,6 +52,8 @@ SELECT object('s', named_struct('c', c)) AS o FROM object_char
 SELECT CASE WHEN s = 'y' THEN object('c', c) WHEN s = 'x' THEN object('c', s) ELSE NULL END,
   coalesce(NULL, object('c', c), object('c', s)), array(object('c', c), NULL, object('c', s))
   FROM object_char;
+SELECT * FROM (SELECT object('c', c) AS x, object('c', s) AS y, 1 AS p, 2L AS q FROM object_char)
+  UNPIVOT ((o, n) FOR k IN ((x, p), (y, q)));
 -- ASSERT ERROR: OBJECT has no ordering yet (SPARK-62161).
 SELECT arrays_overlap(array(object('c', c)), array(object('c', s))) FROM object_char;
 -- ASSERT ERROR: a difference in nullability is still an error.

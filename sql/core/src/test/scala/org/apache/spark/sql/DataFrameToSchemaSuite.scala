@@ -19,6 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
@@ -364,5 +365,32 @@ class DataFrameToSchemaSuite extends SharedSparkSession {
       exception = e,
       condition = "NOT_NULL_CONSTRAINT_VIOLATION.MAP_VALUE",
       parameters = Map("columnPath" -> "`map`"))
+  }
+
+  test("SPARK-62184: OBJECT column with other field metadata and nullability") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      def objectType(dt: DataType, nullable: Boolean, comment: String): SqlObjectType =
+        SqlObjectType(Array(StructField("a", dt, nullable).withComment(comment)))
+      val df = sql("SELECT object('a', 1) AS o, array(object('a', 1)) AS l")
+      val target = objectType(IntegerType, nullable = true, "c")
+      val schema = new StructType()
+        .add("o", target, nullable = false)
+        .add("l", ArrayType(target, containsNull = false), nullable = false)
+      val result = df.to(schema)
+      assert(result.schema == schema)
+      checkAnswer(result, Row(Row(1), Seq(Row(1))))
+      // The new type also applies to a column that has the same attributes but another comment.
+      val other = objectType(IntegerType, nullable = true, "d")
+      checkAnswer(result.select("o").to(new StructType().add("o", other)), Row(Row(1)))
+
+      Seq(
+        result -> objectType(IntegerType, nullable = false, "c"),
+        df -> objectType(LongType, nullable = true, "c"),
+        df -> SqlObjectType(Array(StructField("b", IntegerType)))
+      ).foreach { case (input, rejected) =>
+        val e = intercept[SparkThrowable](input.to(new StructType().add("o", rejected)))
+        assert(e.getCondition == "INVALID_COLUMN_OR_FIELD_DATA_TYPE")
+      }
+    }
   }
 }

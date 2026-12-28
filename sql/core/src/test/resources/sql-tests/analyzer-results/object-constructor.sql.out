@@ -481,6 +481,20 @@ Project [CASE WHEN (s#x = y) THEN object(c, c#x) WHEN (s#x = x) THEN object(c, s
 
 
 -- !query
+SELECT * FROM (SELECT object('c', c) AS x, object('c', s) AS y, 1 AS p, 2L AS q FROM object_char)
+  UNPIVOT ((o, n) FOR k IN ((x, p), (y, q)))
+-- !query analysis
+Project [k#x, o#x, n#xL]
++- Filter (isnotnull(o#x) OR isnotnull(n#xL))
+   +- Expand [[x_p, cast(x#x as object<c:string>), cast(p#x as bigint)], [y_q, y#x, q#xL]], [k#x, o#x, n#xL]
+      +- SubqueryAlias __auto_generated_subquery_name
+         +- Project [object(c, c#x) AS x#x, object(c, s#x) AS y#x, 1 AS p#x, 2 AS q#xL]
+            +- SubqueryAlias spark_catalog.default.object_char
+               +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+                  +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
 SELECT arrays_overlap(array(object('c', c)), array(object('c', s))) FROM object_char
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException

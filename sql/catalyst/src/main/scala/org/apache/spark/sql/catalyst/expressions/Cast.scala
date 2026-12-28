@@ -903,6 +903,8 @@ object Cast extends QueryErrorsBase {
               canANSIStoreAssign(f1.dataType, f2.dataType)
         }
 
+    case (_: SqlObjectType, _: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
+
     case _ => false
   }
 
