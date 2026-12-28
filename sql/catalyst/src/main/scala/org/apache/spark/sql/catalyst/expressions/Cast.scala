@@ -543,13 +543,16 @@ object Cast extends QueryErrorsBase {
   val USER_SPECIFIED_CAST = new TreeNodeTag[Unit]("user_specified_cast")
 
   /**
-   * Marks the canonicalized form of a resolved cast, which stays resolved. A canonicalized
-   * attribute is nullable, and that can make a nested value of the child nullable where the type
-   * of the cast is NOT NULL. Making this type nullable instead would be wrong: the nullability of
-   * a field decides whether TRY_CAST returns NULL for the field or for the whole value.
+   * Set on the canonicalized form of a cast to a type with NOT NULL nested values: the cast it
+   * comes from, which decides whether it is resolved. A canonicalized attribute is nullable, and
+   * that can make a nested value of the child nullable where the type of the cast is NOT NULL.
+   * Making this type nullable instead would be wrong: the nullability of a field decides whether
+   * TRY_CAST returns NULL for the field or for the whole value.
+   *
+   * Canonicalization must not compute `resolved` itself. The type check depends on the session
+   * and can throw, and a lookup in the cache canonicalizes the cached plans of all sessions.
    */
-  private val RESOLVED_BEFORE_CANONICALIZATION =
-    TreeNodeTag[Unit]("resolved_before_canonicalization")
+  private val CANONICALIZED_FROM = TreeNodeTag[Cast]("canonicalized_from")
 
   /**
    * Marks a user CAST that `ApplyDefaultCollation` rebuilt without [[USER_SPECIFIED_CAST]], so it
@@ -1493,12 +1496,13 @@ case class Cast(
   // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it is
   // a user CAST or a variable assignment, such as a DECLARE default, between types that contain an
   // OBJECT, only once its case sensitivity is recorded. Otherwise behave like Expression.resolved.
-  override lazy val resolved: Boolean = childrenResolved && (
-    containsTag(Cast.RESOLVED_BEFORE_CANONICALIZATION) ||
+  override lazy val resolved: Boolean = childrenResolved &&
+    getTagValue(Cast.CANONICALIZED_FROM).map(_.resolved).getOrElse {
       checkInputDataTypes().isSuccess &&
-      (!needsTimeZone || timeZoneId.isDefined) &&
-      !(Cast.lacksCaseSensitivity(this) &&
-        child.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])))
+        (!needsTimeZone || timeZoneId.isDefined) &&
+        !(Cast.lacksCaseSensitivity(this) &&
+          child.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+    }
 
   override lazy val canonicalized: Expression = {
     val basic = withNewChildren(Seq(child.canonicalized)).asInstanceOf[Cast]
@@ -1511,8 +1515,8 @@ case class Cast(
     } else {
       basic
     }
-    if (resolved && (result ne this)) {
-      result.setTagValue(Cast.RESOLVED_BEFORE_CANONICALIZATION, ())
+    if ((result ne this) && dataType != dataType.asNullable) {
+      result.setTagValue(Cast.CANONICALIZED_FROM, this)
     }
     result
   }

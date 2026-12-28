@@ -3568,4 +3568,28 @@ class CachedTableSuite extends SharedSparkSession
   private def catalog(name: String): CatalogPlugin = {
     spark.sessionState.catalogManager.catalog(name)
   }
+
+  test("SPARK-62168: a cached cast to a type that another session disables does not fail there") {
+    val time = "CAST(CAST(id AS STRING) || ':00:00' AS TIME)"
+    val notNull = s"coalesce($time, TIME'00:00:00')"
+    Seq(
+      s"SELECT $time AS t FROM range(1)",
+      s"SELECT CAST(named_struct('a', $notNull) AS STRUCT<a: TIME NOT NULL>) AS t FROM range(1)",
+      s"SELECT CAST(array($time) AS ARRAY<TIME>) AS t FROM range(1)"
+    ).foreach { query =>
+      withClue(s"$query: ") {
+        val enabled = spark.newSession()
+        enabled.conf.set(SQLConf.TIME_TYPE_ENABLED.key, "true")
+        val disabled = spark.newSession()
+        disabled.conf.set(SQLConf.TIME_TYPE_ENABLED.key, "false")
+        // No query may run in between: the first lookup canonicalizes the cached plan.
+        val cached = enabled.sql(query).cache()
+        try {
+          assert(disabled.sql("SELECT id + 1 FROM range(1)").collect() === Array(Row(1)))
+        } finally {
+          cached.unpersist(blocking = true)
+        }
+      }
+    }
+  }
 }
