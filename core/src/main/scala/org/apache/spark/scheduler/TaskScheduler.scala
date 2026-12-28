@@ -63,12 +63,12 @@ private[spark] trait TaskScheduler {
   def submitTasks(taskSet: TaskSet): Unit
 
   /**
-   * Classify a peer failure across the group's stages. If deferred, the scheduler must repost
-   * the failure when it can resolve the pending result.
+   * Classify a peer failure across the group's stages. When deferred and `failure` is provided,
+   * the scheduler must repost `failure` once it can resolve the pending result.
    */
   private[scheduler] def classifyPipelinedFailure(
       stageIds: scala.collection.Set[Int],
-      failure: StageFailed): PipelinedFailure = PipelinedFailure.PlainFailure
+      failure: Option[StageFailed]): PipelinedFailure = PipelinedFailure.PlainFailure
 
   /**
    * Kills a task attempt.

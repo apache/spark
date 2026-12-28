@@ -1047,7 +1047,7 @@ private[spark] class TaskSchedulerImpl(
 
   override private[scheduler] def classifyPipelinedFailure(
       stageIds: scala.collection.Set[Int],
-      failure: StageFailed): PipelinedFailure = synchronized {
+      failure: Option[StageFailed]): PipelinedFailure = synchronized {
     // Decide under one lock: an indirect fetch can finish while another result is still
     // queued. Once we observe a loss, don't recheck it after releasing the lock.
     if (hasLostExecutorWithLiveTask(stageIds)) {
@@ -1055,7 +1055,7 @@ private[spark] class TaskSchedulerImpl(
     } else {
       stageIds.iterator.flatMap(pipelinedStages.get).find(_.hasPendingResultOnLostExecutor) match {
         case Some(stage) =>
-          stage.deferredFailures += failure
+          failure.foreach(stage.deferredFailures += _)
           PipelinedFailure.Deferred
         case None =>
           PipelinedFailure.PlainFailure

@@ -223,14 +223,19 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
   val tasksMarkedAsCompleted = new ArrayBuffer[Task[_]]()
 
   @volatile private var lostStageId: Option[Int] = None
+  private val deferredStageIds = new HashSet[Int]()
+  private val deferredReplays = new ArrayBuffer[StageFailed]()
 
   val taskScheduler = new TaskScheduler() {
     val executorsPendingDecommission = new HashMap[String, ExecutorDecommissionState]
     override private[scheduler] def classifyPipelinedFailure(
         stageIds: scala.collection.Set[Int],
-        failure: StageFailed): PipelinedFailure = {
+        failure: Option[StageFailed]): PipelinedFailure = {
       if (lostStageId.exists(stageIds.contains)) {
         PipelinedFailure.GroupLost
+      } else if (deferredStageIds.exists(stageIds.contains)) {
+        failure.foreach(deferredReplays += _)
+        PipelinedFailure.Deferred
       } else {
         PipelinedFailure.PlainFailure
       }
@@ -487,6 +492,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     taskSets.clear()
     tasksMarkedAsCompleted.clear()
     cancelledStages.clear()
+    deferredStageIds.clear()
+    deferredReplays.clear()
     cacheLocations.clear()
     results.clear()
     securityMgr = new SecurityManager(sc.getConf)
@@ -9206,6 +9213,47 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
     sc.listenerBus.waitUntilEmpty(10000)
     assertDataStructuresEmpty()
+  }
+
+  for (lostIdx <- 0 until 3) {
+    test("SPARK-63032: peer failure deferral classifies all dependent jobs and preserves " +
+        s"GroupLost on replay (lost job index: $lostIdx)") {
+      // Three jobs share producerRdd across distinct pipelined shuffles. Varying lostIdx across
+      // all three guarantees GroupLost is visited both before and after Deferred regardless of
+      // activeJobs HashSet order, while two Deferred jobs verify a single replay is queued.
+      val producerRdd = new MyRDD(sc, 2, Nil)
+      val jobs = (0 until 3).map { _ =>
+        val dep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+        val consumerRdd = new MyRDD(sc, 2, List(dep), tracker = mapOutputTracker)
+        val listener = new SimpleListener
+        submit(consumerRdd, Array(0, 1), listener = listener)
+        val consumerTs =
+          taskSets.find(ts => scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd).get
+        (consumerTs.stageId, listener)
+      }
+      val producerTs = taskSets.head
+      lostStageId = Some(jobs(lostIdx)._1)
+      deferredStageIds ++= jobs.indices.filter(_ != lostIdx).map(i => jobs(i)._1)
+      try {
+        failed(producerTs, "Connection reset by peer")
+        assert(jobs.forall(_._2.failure == null))
+        assert(deferredReplays.size === 1)
+        lostStageId = None
+        deferredStageIds.clear()
+        runEvent(deferredReplays.head)
+        assert(jobs(lostIdx)._2.failure.isInstanceOf[PipelinedGroupLostException])
+        for (i <- jobs.indices if i != lostIdx) {
+          assert(jobs(i)._2.failure.getClass == classOf[SparkException])
+          assert(jobs(i)._2.failure.getMessage.contains("Connection reset by peer"))
+        }
+      } finally {
+        lostStageId = None
+        deferredStageIds.clear()
+        deferredReplays.clear()
+      }
+      sc.listenerBus.waitUntilEmpty(10000)
+      assertDataStructuresEmpty()
+    }
   }
 
   test("pipelined shuffle: a multi-producer consumer's buffered successes are dropped when one " +

@@ -5374,20 +5374,24 @@ private[spark] class DAGScheduler(
         st
     }
     val groupLost = exception.exists(_.isInstanceOf[PipelinedGroupLostException])
-    val pipelinedJobs = dependentJobs.iterator.filter(_.hasPipelinedDependency)
-    var lostJobIds = Set.empty[Int]
-    if (userException.isEmpty && !groupLost && pipelinedJobs.hasNext &&
-        isPipelinedGroupMember(failedStage)) {
-      // Distinct groups can depend on the same RDD. Save each decision before aborting any
-      // job, and stop at the first deferral so the stage failure is replayed only once.
+    val pipelinedJobs = dependentJobs.filter(_.hasPipelinedDependency)
+    val pipelinedStage = isPipelinedGroupMember(failedStage)
+    if (userException.isEmpty && !groupLost && pipelinedJobs.nonEmpty && pipelinedStage) {
+      // Distinct groups can depend on the same RDD. Classify every dependent job before
+      // returning on a deferral so any group loss visible now is preserved for replay, and
+      // enqueue at most one replay per pass.
       val failure = StageFailed(failedStage.id, reason, exception)
-      while (pipelinedJobs.hasNext) {
-        val jobId = pipelinedJobs.next().jobId
-        taskScheduler.classifyPipelinedFailure(jobIdToStageIds(jobId), failure) match {
-          case PipelinedFailure.Deferred => return
-          case PipelinedFailure.GroupLost => lostJobIds += jobId
+      var deferred = false
+      for (job <- pipelinedJobs if !job.pipelinedGroupLost) {
+        val replay = if (deferred) None else Some(failure)
+        taskScheduler.classifyPipelinedFailure(jobIdToStageIds(job.jobId), replay) match {
+          case PipelinedFailure.Deferred => deferred = true
+          case PipelinedFailure.GroupLost => job.pipelinedGroupLost = true
           case PipelinedFailure.PlainFailure =>
         }
+      }
+      if (deferred) {
+        return
       }
     }
     failedStage.latestInfo.completionTime = Some(clock.getTimeMillis())
@@ -5395,7 +5399,7 @@ private[spark] class DAGScheduler(
     for (job <- dependentJobs) {
       val finalException = userException.getOrElse {
         val message = s"Job aborted due to stage failure: $reason"
-        if (groupLost || lostJobIds.contains(job.jobId)) {
+        if (groupLost || (pipelinedStage && job.pipelinedGroupLost)) {
           new PipelinedGroupLostException(message, exception.orNull)
         } else {
           new SparkException(message, cause = exception.orNull)

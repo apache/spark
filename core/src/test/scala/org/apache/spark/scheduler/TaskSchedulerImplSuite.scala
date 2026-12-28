@@ -3218,7 +3218,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
         assert(scheduler.taskSetManagerForAttempt(0, 0).isEmpty)
       }
       // Neither a direct result nor a decoded user failure should keep a peer waiting.
-      assert(scheduler.classifyPipelinedFailure(Set(0), StageFailed(0, "peer", None)) ==
+      assert(scheduler.classifyPipelinedFailure(Set(0), Some(StageFailed(0, "peer", None))) ==
         PipelinedFailure.PlainFailure)
       if (state == TaskState.FINISHED) {
         assert(tsm.tasksSuccessful == 1)
@@ -3758,6 +3758,110 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       }
       eventually(timeout(10.seconds)) {
         taskScheduler.synchronized { assert(tsm2.taskInfos(prod2Id).finished) }
+      }
+    }
+  }
+
+  for (withSecondJob <- Seq(false, true)) {
+    test("SPARK-63032: sibling deferral preserves pipelined group loss across a successful " +
+        s"indirect fetch (with second job: $withSecondJob)") {
+      val conf = new SparkConf().set("spark.resultGetter.threads", "3")
+      sc = new SparkContext("local[6]", "TaskSchedulerImplSuite", conf)
+      val fetching1 = new CountDownLatch(1)
+      val resumeFetch1 = new CountDownLatch(1)
+      val succeeded1 = new CountDownLatch(1)
+      val classify2 = new CountDownLatch(1)
+      @volatile var prod1Id = -1L
+      @volatile var prod2Id = -1L
+      taskScheduler = new TaskSchedulerImpl(sc) {
+        override private[scheduler] def classifyPipelinedResult(
+            stageId: Int, tid: Long, indirect: Boolean): Unit = {
+          if (tid == prod2Id) assert(classify2.await(30, TimeUnit.SECONDS))
+          super.classifyPipelinedResult(stageId, tid, indirect)
+        }
+
+        override def handleTaskGettingResult(tsm: TaskSetManager, tid: Long): Unit = {
+          super.handleTaskGettingResult(tsm, tid)
+          if (tid == prod1Id) {
+            fetching1.countDown()
+            assert(resumeFetch1.await(30, TimeUnit.SECONDS))
+          }
+        }
+
+        override def handleSuccessfulTask(
+            tsm: TaskSetManager, tid: Long, result: DirectTaskResult[_]): Unit = {
+          super.handleSuccessfulTask(tsm, tid, result)
+          if (tid == prod1Id) succeeded1.countDown()
+        }
+      }
+      val backend = mockActiveBackend()
+      taskScheduler.initialize(backend)
+      val peerProcessed = trackPeerFailure()
+      val sharedRdd = new MyRDD(sc, 2, Nil)
+      val (job1, tsm1) = submitPipelinedJob(2, sharedRdd, producerStageId = 0)
+      val job2Opt = Option.when(withSecondJob) {
+        submitPipelinedJob(2, sharedRdd, producerStageId = 2)
+      }
+      val offers = (0 until 6).map(i => WorkerOffer(s"E$i", s"host$i", 1))
+      val tasks = taskScheduler.resourceOffers(offers).flatten
+      val stage0Tasks = tasks.filter(t => tsm1.taskInfos.contains(t.taskId))
+      assert(stage0Tasks.size == 2)
+      val prod1 = stage0Tasks(0)
+      val peer1 = stage0Tasks(1)
+      prod1Id = prod1.taskId
+      val serializer = sc.env.closureSerializer.newInstance()
+      val block1 = TaskResultBlockId(prod1Id)
+      val status1 = MapStatus(sc.env.blockManager.blockManagerId, Array(1L), prod1Id)
+      val value1 = sc.env.serializer.newInstance().serialize(status1)
+      val bytes1 = serializer.serialize(
+        new DirectTaskResult[MapStatus](value1, Nil, Array.emptyLongArray))
+      assert(sc.env.blockManager.putBytes[Byte](
+        block1, new ChunkedByteBuffer(bytes1), StorageLevel.MEMORY_ONLY_SER))
+      val error = new IOException("Connection reset by peer")
+      try {
+        taskScheduler.statusUpdate(prod1Id, TaskState.FINISHED,
+          serializer.serialize(IndirectTaskResult(block1, bytes1.remaining().toLong)))
+        assert(fetching1.await(10, TimeUnit.SECONDS))
+        when(backend.isExecutorActive(prod1.executorId)).thenReturn(false)
+        job2Opt.foreach { case (_, tsm2) =>
+          val prod2 = tasks.find(t => tsm2.taskInfos.contains(t.taskId)).get
+          prod2Id = prod2.taskId
+          val status2 = MapStatus(sc.env.blockManager.blockManagerId, Array(1L), prod2Id)
+          val value2 = sc.env.serializer.newInstance().serialize(status2)
+          val direct2 = serializer.serialize(
+            new DirectTaskResult[MapStatus](value2, Nil, Array.emptyLongArray))
+          taskScheduler.statusUpdate(prod2Id, TaskState.FINISHED, direct2)
+          when(backend.isExecutorActive(prod2.executorId)).thenReturn(false)
+        }
+        taskScheduler.statusUpdate(peer1.taskId, TaskState.FAILED,
+          serializer.serialize(new ExceptionFailure(error, Nil)))
+        assert(peerProcessed.await(10, TimeUnit.SECONDS))
+        if (withSecondJob) {
+          assert(!job1.completionFuture.isCompleted)
+          assert(!job2Opt.get._1.completionFuture.isCompleted)
+          resumeFetch1.countDown()
+          assert(succeeded1.await(10, TimeUnit.SECONDS))
+          assert(!taskScheduler.hasLostExecutorWithLiveTask(Set(tsm1.stageId)))
+          classify2.countDown()
+        }
+        val failure1 = ThreadUtils.awaitResult(job1.completionFuture.failed, 10.seconds)
+        assert(failure1.isInstanceOf[PipelinedGroupLostException],
+          s"Unexpected job 1 failure: $failure1")
+        assert(failure1.getCause.getMessage == error.getMessage)
+        job2Opt.foreach { case (job2, _) =>
+          val failure2 = ThreadUtils.awaitResult(job2.completionFuture.failed, 10.seconds)
+          assert(failure2.getClass == classOf[SparkException])
+          assert(failure2.getCause.getMessage == error.getMessage)
+        }
+      } finally {
+        resumeFetch1.countDown()
+        classify2.countDown()
+      }
+      assert(succeeded1.await(10, TimeUnit.SECONDS))
+      job2Opt.foreach { case (_, tsm2) =>
+        eventually(timeout(10.seconds)) {
+          taskScheduler.synchronized { assert(tsm2.taskInfos(prod2Id).finished) }
+        }
       }
     }
   }
