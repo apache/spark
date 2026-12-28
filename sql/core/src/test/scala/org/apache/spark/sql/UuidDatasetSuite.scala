@@ -24,6 +24,7 @@ import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 import org.apache.spark.{SPARK_DOC_ROOT, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders
 import org.apache.spark.sql.catalyst.expressions.{UuidAsStringTestUDT, UuidHolder}
 import org.apache.spark.sql.execution.HiveResult
@@ -196,6 +197,87 @@ class UuidDatasetSuite extends StreamTest {
       checkAnswer(spark.range(1).select(functions.typedLit(Seq(value, max))),
         Row(Seq(value, max)))
     }
+  }
+
+  private def testUuidUdf(name: String)(f: => Unit): Unit = {
+    testWithWholeStageCodegenOnAndOff(name) { codegen =>
+      val mode = if (codegen.toBoolean) "CODEGEN_ONLY" else "NO_CODEGEN"
+      withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> mode)(f)
+    }
+  }
+
+  testUuidUdf("registered Scala and Java scalar UDFs accept and return nullable UUIDs") {
+    withUserDefinedFunction("scala_high" -> true, "java_low" -> true) {
+      spark.udf.register("scala_high", (id: UUID) =>
+        if (id == null) null else new UUID(id.getMostSignificantBits, 0L))
+      spark.udf.register("java_low", new UDF1[UUID, UUID] {
+        override def call(id: UUID): UUID =
+          if (id == null) null else new UUID(0L, id.getLeastSignificantBits)
+      }, UuidType)
+      val input = spark.createDataset(spark.sparkContext.parallelize(Seq(value, null)))
+      val result = input.selectExpr("scala_high(value)", "java_low(value)")
+      assert(result.schema.map(_.dataType) == Seq(UuidType, UuidType))
+      checkAnswer(result, Seq(
+        Row(UUID.fromString("00112233-4455-6677-0000-000000000000"),
+          UUID.fromString("00000000-0000-0000-8899-aabbccddeeff")),
+        Row(null, null)))
+    }
+  }
+
+  testUuidUdf("Scala and Java UDFs exchange nullable UUIDs through nested rows") {
+    val pack = functions.udf((id: UUID) =>
+      if (id == null) null else UuidRecord(id, None, Seq(null, id)))
+    val swap = functions.udf(new UDF1[Row, UUID] {
+      override def call(record: Row): UUID = {
+        if (record == null) return null
+        val id = record.getList[UUID](2).get(1)
+        new UUID(id.getLeastSignificantBits, id.getMostSignificantBits)
+      }
+    }, UuidType)
+    val high = new UUID(Long.MinValue, 0L)
+    val low = new UUID(0L, Long.MinValue)
+    val input = spark.createDataset(spark.sparkContext.parallelize(Seq(high, low, null)))
+    val nested = input.select(pack($"value").as("record"))
+    val result = nested.select($"record", swap($"record").as("swapped"))
+    assert(result.schema("record").dataType == Encoders.product[UuidRecord].schema)
+    assert(result.schema("swapped").dataType == UuidType)
+    checkAnswer(result, Seq(
+      Row(Row(high, null, Seq(null, high)), low),
+      Row(Row(low, null, Seq(null, low)), high),
+      Row(null, null)))
+  }
+
+  test("a nested UUID UDF result requires the preview even for non-UUID inputs") {
+    val ids = functions.udf(new UDF1[java.lang.Long, Array[UUID]] {
+      override def call(n: java.lang.Long): Array[UUID] = Array(new UUID(0L, n), null)
+    }, ArrayType(UuidType))
+    // Even projecting just the length must validate the UDF's intermediate return type.
+    def lengths: DataFrame = spark.range(1).select(functions.size(ids($"id")))
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      checkAnswer(spark.range(1).select(ids($"id")), Row(Seq(new UUID(0L, 0L), null)))
+      checkAnswer(lengths, Row(2))
+    }
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "false",
+        SQLConf.DATA_FRAME_QUERY_CONTEXT_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](lengths.queryExecution.assertAnalyzed()),
+        condition = "UNSUPPORTED_UUID_TYPE")
+    }
+  }
+
+  testUuidUdf("stateless streaming traverses UUID collections returned by a Scala UDF") {
+    val stream = MemoryStream[UuidRecord](spark)
+    val reverse = functions.udf((r: UuidRecord) => Seq(r.copy(ids = r.ids.reverse)))
+    val records = stream.toDS().select(functions.inline(reverse(functions.struct($"*"))))
+    val result = records.selectExpr("id", "posexplode(ids)")
+    testStream(result)(
+      AddData(stream, UuidRecord(value, None, Seq(value, null, max))),
+      CheckAnswer(Row(value, 0, max), Row(value, 1, null), Row(value, 2, value)),
+      AddData(stream, UuidRecord(null, Some(value), Seq(value))),
+      CheckNewAnswer(Row(null, 0, value)))
   }
 
   testWithWholeStageCodegenOnAndOff(

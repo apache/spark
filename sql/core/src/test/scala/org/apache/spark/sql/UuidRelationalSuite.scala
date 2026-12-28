@@ -33,7 +33,9 @@ class UuidRelationalSuite extends QueryTest with SharedSparkSession {
   import testImplicits._
 
   private val nil = new UUID(0L, 0L)
+  private val beforeLow = new UUID(0L, Long.MaxValue)
   private val lowBit = new UUID(0L, Long.MinValue)
+  private val beforeHigh = new UUID(Long.MaxValue, -1L)
   private val highBit = new UUID(Long.MinValue, 0L)
   private val allOnes = new UUID(-1L, -1L)
 
@@ -49,6 +51,94 @@ class UuidRelationalSuite extends QueryTest with SharedSparkSession {
   private def keys(values: UUID*): DataFrame = {
     val rows = spark.sparkContext.parallelize(values.zipWithIndex, 2)
     spark.createDataFrame(rows).toDF("k", "pos")
+  }
+
+  private def testUuidExpressions(name: String)(f: => Unit): Unit = {
+    testWithWholeStageCodegenOnAndOff(name) { enabled =>
+      val mode = if (enabled.toBoolean) "CODEGEN_ONLY" else "NO_CODEGEN"
+      withUuidSQL {
+        withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> mode)(f)
+      }
+    }
+  }
+
+  testUuidExpressions("UUID array operations and map lookups compare independent values") {
+    // lowBit and highBit have the same Java hash code but different bits in both words.
+    val copy = new UUID(0L, Long.MinValue)
+    // Supply the map as data so the optimizer cannot rewrite m[probe] as a CASE expression.
+    val rows = Seq(copy, nil, null).map { probe =>
+      (Seq(highBit, null, lowBit), Map(highBit -> lowBit, lowBit -> highBit), probe)
+    }
+    val input = spark.createDataFrame(spark.sparkContext.parallelize(rows, 2))
+      .toDF("ids", "m", "probe")
+    checkAnswer(input.selectExpr("probe",
+      "array_contains(ids, probe)", "array_position(ids, probe)",
+      "element_at(m, probe)", "m[probe]", "map_contains_key(m, probe)"), Seq(
+      Row(lowBit, true, 3L, highBit, highBit, true),
+      Row(nil, null, 0L, null, null, false),
+      Row(null, null, null, null, null, null)))
+
+    val matching = input.where($"probe" === lowBit)
+    val arrays = matching.selectExpr("ids", s"array(probe, null, ids[2], UUID '$nil') AS other")
+    checkAnswer(arrays.selectExpr(
+      "array_distinct(other)", "array_union(ids, other)",
+      "array_intersect(ids, other)", "array_except(ids, other)"),
+      Row(Seq(lowBit, null, nil), Seq(highBit, null, lowBit, nil),
+        Seq(null, lowBit), Seq(highBit)))
+    checkAnswer(matching.selectExpr("explode(map(ids[0], ids[1], probe, ids[0]))"),
+      Seq(Row(highBit, null), Row(lowBit, highBit)))
+  }
+
+  testUuidExpressions("UUID array ordering crosses both signed boundaries") {
+    val rows = Seq(Seq(highBit, null, lowBit, beforeHigh, beforeLow), Seq[UUID](null))
+    val df = spark.createDataset(spark.sparkContext.parallelize(rows, 2)).toDF("ids")
+    checkAnswer(df.selectExpr(
+      "array_sort(ids)", "sort_array(ids)", "array_min(ids)", "array_max(ids)"), Seq(
+      Row(Seq(beforeLow, lowBit, beforeHigh, highBit, null),
+        Seq(null, beforeLow, lowBit, beforeHigh, highBit), beforeLow, highBit),
+      Row(Seq(null), Seq(null), null, null)))
+  }
+
+  testUuidExpressions("UUID predicates and conditionals preserve nulls and unsigned bounds") {
+    val df = keys(lowBit, beforeHigh, highBit, allOnes, null)
+    val result = df.selectExpr("k",
+      s"k NOT IN (UUID '$lowBit', UUID '$allOnes')",
+      s"CASE WHEN k BETWEEN UUID '$beforeHigh' AND UUID '$highBit' THEN k END",
+      s"IF(k <> UUID '$highBit', k, UUID '$nil')",
+      s"COALESCE(NULLIF(k, UUID '$beforeHigh'), UUID '$lowBit')")
+    checkAnswer(result, Seq(
+      Row(lowBit, false, null, lowBit, lowBit),
+      Row(beforeHigh, true, beforeHigh, beforeHigh, lowBit),
+      Row(highBit, true, highBit, nil, highBit),
+      Row(allOnes, false, null, allOnes, allOnes),
+      Row(null, null, null, nil, lowBit)))
+  }
+
+  testUuidExpressions("local UUID sort and pass-through aggregates preserve values") {
+    val sorted = keys(highBit, null, lowBit, beforeHigh, beforeLow)
+      .coalesce(1).sortWithinPartitions($"k".asc_nulls_last)
+    assert(sorted.select("k").collect().toSeq ==
+      Seq(Row(beforeLow), Row(lowBit), Row(beforeHigh), Row(highBit), Row(null)))
+    checkAnswer(sorted.select(first($"k"), last($"k"), last($"k", ignoreNulls = true)),
+      Row(beforeLow, null, highBit))
+    checkAnswer(keys(null, highBit, null).select(any_value($"k", lit(true))), Row(highBit))
+  }
+
+  test("UUID order keys reject numeric RANGE offsets and numeric aggregates") {
+    withUuidSQL {
+      val df = keys(highBit, lowBit)
+      for (ansi <- Seq("true", "false")) {
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          val range = "count(*) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)"
+          val err = intercept[AnalysisException](df.selectExpr(range))
+          assert(err.getCondition == "DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE")
+          Seq("sum", "avg", "variance", "stddev").foreach { func =>
+            val error = intercept[AnalysisException](df.selectExpr(s"$func(k)"))
+            assert(error.getCondition == "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+          }
+        }
+      }
+    }
   }
 
   testWithWholeStageCodegenOnAndOff("UUID hash and shuffle parity with BINARY") { enabled =>
@@ -154,8 +244,6 @@ class UuidRelationalSuite extends QueryTest with SharedSparkSession {
       withSQLConf(
           SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "1",
           SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "1") {
-        val beforeLow = new UUID(0L, Long.MaxValue)
-        val beforeHigh = new UUID(Long.MaxValue, -1L)
         // The second and last values must differ even after spilling.
         val rows = Seq((nil, lowBit), (highBit, highBit), (nil, beforeLow), (highBit, beforeHigh),
           (nil, allOnes), (highBit, allOnes))
