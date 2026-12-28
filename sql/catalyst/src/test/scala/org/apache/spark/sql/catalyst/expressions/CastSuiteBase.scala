@@ -3863,4 +3863,46 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       }
     }
   }
+
+  test("SPARK-62183: an OBJECT casts to one with attributes that become nullable") {
+    def obj(
+        name: String,
+        dt: DataType,
+        nullable: Boolean,
+        metadata: Metadata = Metadata.empty): SqlObjectType =
+      SqlObjectType(Array(StructField(name, dt, nullable, metadata)))
+    val metadata = new MetadataBuilder().putString("k", "v").build()
+    val array = new GenericArrayData(Array(1, 2))
+    Seq[(DataType, DataType, Any)](
+      (obj("a", IntegerType, false), obj("a", IntegerType, true), InternalRow(1)),
+      (obj("a", IntegerType, false, metadata), obj("a", IntegerType, true), InternalRow(1)),
+      (obj("a", ArrayType(IntegerType, false), true), obj("a", ArrayType(IntegerType, true), true),
+        InternalRow(array)),
+      (obj("a", MapType(IntegerType, IntegerType, false), true),
+        obj("a", MapType(IntegerType, IntegerType, true), true),
+        InternalRow(new ArrayBasedMapData(array, array))),
+      (obj("a", obj("b", IntegerType, false), false), obj("a", obj("b", IntegerType, true), false),
+        InternalRow(InternalRow(1))),
+      (obj("a", new StructType().add("b", IntegerType, false), false),
+        obj("a", new StructType().add("b", IntegerType, true), true), InternalRow(InternalRow(1)))
+    ).foreach { case (from, to, value) =>
+      assert(Cast.canUpCast(from, to), s"$from -> $to")
+      assert(cast(Literal.create(value, from), to).resolved, s"$from -> $to")
+      checkEvaluation(cast(Literal.create(value, from), to), value)
+      checkEvaluation(cast(Literal.create(null, from), to), null)
+      assert(cast(Literal.create(null, ArrayType(from)), ArrayType(to)).resolved, s"$from -> $to")
+      // The other direction could put NULL into a NOT NULL attribute.
+      if (from.asInstanceOf[SqlObjectType].fields.head.metadata == Metadata.empty) {
+        assert(!Cast.canUpCast(to, from), s"$to -> $from")
+        assert(!cast(Literal.create(null, to), from).resolved, s"$to -> $from")
+      }
+    }
+    val from = obj("a", IntegerType, false)
+    Seq(obj("b", IntegerType, true), obj("A", IntegerType, true), obj("a", LongType, true),
+        SqlObjectType(Array.empty[StructField]),
+        new StructType().add("a", IntegerType)).foreach { to =>
+      assert(!Cast.canUpCast(from, to), to)
+      assert(!cast(Literal.create(null, from), to).resolved, to)
+    }
+  }
 }

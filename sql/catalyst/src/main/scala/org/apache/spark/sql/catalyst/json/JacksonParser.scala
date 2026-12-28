@@ -256,6 +256,17 @@ class JacksonParser(
 
   private val decimalParser = ExprUtils.getDecimalParser(options.locale)
 
+  private def invalidString(parser: JsonParser, dataType: DataType): Nothing = {
+    // Only FAILFAST reports the field name. An array element has no name, so use its pointer.
+    val field = parser.currentName
+    val name = if (field == null && options.parseMode == FailFastMode) {
+      parser.getParsingContext.pathAsPointer().toString
+    } else {
+      field
+    }
+    throw StringAsDataTypeException(name, parser.getText, dataType)
+  }
+
   /**
    * Create a converter which converts the JSON documents held by the `JsonParser`
    * to a value according to a desired schema.
@@ -301,8 +312,7 @@ class JacksonParser(
               Float.PositiveInfinity
             case "-INF" | "-Infinity" if options.allowNonNumericNumbers =>
               Float.NegativeInfinity
-            case _ => throw StringAsDataTypeException(parser.currentName, parser.getText,
-              FloatType)
+            case _ => invalidString(parser, FloatType)
           }
       }
 
@@ -320,8 +330,7 @@ class JacksonParser(
               Double.PositiveInfinity
             case "-INF" | "-Infinity" if options.allowNonNumericNumbers =>
               Double.NegativeInfinity
-            case _ => throw StringAsDataTypeException(parser.currentName, parser.getText,
-              DoubleType)
+            case _ => invalidString(parser, DoubleType)
           }
       }
 
@@ -446,6 +455,14 @@ class JacksonParser(
                 }
               }.asInstanceOf[Integer]
           }
+      }
+
+    case UuidType =>
+      (parser: JsonParser) => parseJsonToken[Array[Byte]](parser, dataType) {
+        case VALUE_STRING if parser.getTextLength >= 1 =>
+          val bytes = UuidUtils.parse(UTF8String.fromString(parser.getText))
+          if (bytes == null) invalidString(parser, UuidType)
+          bytes
       }
 
     case BinaryType =>
