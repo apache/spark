@@ -705,6 +705,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
         val candidateOffsetSec =
           rules.getOffset(Instant.ofEpochSecond(candidateSec)).getTotalSeconds.toLong
         // Week and coarser units use the earlier occurrence of an ambiguous midnight.
+        // For DAY, see https://issues.apache.org/jira/browse/SPARK-63368
         if (candidateOffsetSec != originalOffsetSec ||
             (level >= TRUNC_TO_WEEK && rules.getValidOffsets(
               LocalDate.ofEpochDay(truncatedLocal / MICROS_PER_DAY).atStartOfDay()).size() > 1)) {
