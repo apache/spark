@@ -94,6 +94,20 @@ class MiscExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       evaluateWithUnsafeProjection(new Uuid(seed3)))
   }
 
+  test("uuidv4 fresh copies own independent generators") {
+    val original = UuidV4(Some(42L))
+    val copy = original.freshCopyIfContainsStatefulExpression().asInstanceOf[UuidV4]
+    assert(copy ne original)
+    original.initialize(0)
+    copy.initialize(0)
+    def next(expr: UuidV4): Array[Byte] = expr.eval().asInstanceOf[Array[Byte]]
+    assert(next(original).sameElements(next(copy)))
+    copy.initialize(1)
+    val shifted = original.withShiftedSeed(1L)
+    shifted.initialize(0)
+    assert(next(copy).sameElements(next(shifted)))
+  }
+
   Seq(0L, 42L, Long.MinValue).foreach { seed =>
     test(s"uuid fresh copies own independent generators for seed $seed") {
       val original = Uuid(Some(seed))

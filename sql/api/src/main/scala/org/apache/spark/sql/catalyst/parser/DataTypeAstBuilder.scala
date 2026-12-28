@@ -24,8 +24,9 @@ import org.antlr.v4.runtime.{ParserRuleContext, Token}
 import org.antlr.v4.runtime.tree.ParseTree
 
 import org.apache.spark.SparkException
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
-import org.apache.spark.sql.catalyst.util.CollationFactory
+import org.apache.spark.sql.catalyst.util.{CollationFactory, StoredSqlText}
 import org.apache.spark.sql.catalyst.util.SparkParserUtils.{command, string, withOrigin}
 import org.apache.spark.sql.connector.catalog.IdentityColumnSpec
 import org.apache.spark.sql.errors.{DataTypeErrors, DataTypeErrorsBase, QueryParsingErrors}
@@ -599,7 +600,21 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
         StructType(Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList))
       case SqlBaseParser.OBJECT =>
         DataTypeErrors.checkObjectTypeEnabled()
-        SqlObjectType(Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList))
+        val fields = Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList)
+        val caseSensitive =
+          StoredSqlText.isParsingStoredText || SqlApiConf.get.caseSensitiveAnalysis
+        try {
+          val objectType = SqlObjectType(fields)
+          objectType.checkAttributeNames(caseSensitive)
+          objectType
+        } catch {
+          case _: AnalysisException =>
+            withOrigin(ctx, Some(command(ctx))) {
+              val objectType = SqlObjectType(fields)
+              objectType.checkAttributeNames(caseSensitive)
+              objectType
+            }
+        }
     }
   }
 

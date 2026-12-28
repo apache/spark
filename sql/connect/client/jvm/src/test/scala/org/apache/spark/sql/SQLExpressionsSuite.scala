@@ -22,6 +22,18 @@ import org.apache.spark.unsafe.types.VariantVal
 
 class SQLExpressionsSuite extends QueryTest with RemoteSparkSession {
 
+  test("SPARK-62609: extract a UUID from VARIANT through Connect") {
+    withSQLConf("spark.sql.uuidType.enabled" -> "true") {
+      val id = "00112233-4455-6677-8899-aabbccddeeff"
+      val df = spark.sql(s"SELECT to_variant_object(named_struct('id', UUID '$id')) AS v")
+      val extracted = functions.variant_get(df("v"), "$.id", "UUID")
+      val missing = functions.try_variant_get(df("v"), "$.absent", "UUID")
+      checkAnswer(
+        df.select(functions.typeof(extracted), extracted.cast("string"), missing.isNull),
+        Seq(Row("uuid", id, true)))
+    }
+  }
+
   test("variants") {
     val topLevelVariants = spark.sql("select parse_json(id::string) from range(10)")
     checkAnswer(

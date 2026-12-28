@@ -206,6 +206,14 @@ class LinearInterpolationSuite extends SparkFunSuite {
     assert(doubleAt(1.0, lastDay, 1e20, firstDay, lastDay - 1) == 1.0)
     assert(doubleAt(-1e20, firstDay, -1.0, lastDay, lastDay - 1) == -1.0)
     assert(interpolate(FloatType, 1e20f, firstDay, 1.0f, lastDay, lastDay - 1) == 1.0f)
+    // A fill between its ends is not changed, also when the fraction is 1.0: from 1.0 to 2^53 + 2
+    // the line gives 2^53 and from 2^53 + 2 to 1.0 it gives 2.0, neither of which is replaced by
+    // the later end, and 0.0 between two -0.0 ends stays 0.0.
+    assert(doubleAt(1.0, firstDay, 9007199254740994.0, lastDay, lastDay - 1) ==
+      9007199254740992.0)
+    assert(doubleAt(9007199254740994.0, firstDay, 1.0, lastDay, lastDay - 1) == 2.0)
+    assert(
+      java.lang.Double.compare(doubleAt(-0.0, firstDay, -0.0, lastDay, lastDay - 1), 0.0) == 0)
   }
 
   test("a fill of two finite ends is between its ends") {

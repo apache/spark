@@ -19,12 +19,15 @@ package org.apache.spark.sql.catalyst.types.ops
 
 import java.util.UUID
 
+import org.apache.arrow.vector.{FixedSizeBinaryVector, UuidVector, ValueVector}
+
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, MutableAny, MutableValue}
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.types.{PhysicalBinaryType, PhysicalDataType}
-import org.apache.spark.sql.catalyst.util.UuidUtils
+import org.apache.spark.sql.catalyst.util.{TypeUtils, UuidUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.arrow.{ArrowFieldWriter, UuidWriter}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BinaryType, DataType, ObjectType, UuidType}
 
@@ -53,10 +56,29 @@ private[spark] object UuidTypeOps extends UuidTypeApiOps with TypeOps {
   override def toScalaImpl(row: InternalRow, column: Int): Any =
     UuidUtils.fromBytes(row.getBinary(column))
 
-  /** Checks the preview flag when constructing UUID literals and encoder expressions. */
+  /**
+   * Checks the preview flag when constructing UUID literals and encoder expressions, and when
+   * resolving uuidv4, uuidv7, uuid_extract_version and uuid_extract_timestamp.
+   */
   def checkEnabled(): Unit = {
     if (!SQLConf.get.isUuidTypeEnabled) {
       throw QueryCompilationErrors.unsupportedUuidTypeError()
+    }
+  }
+
+  // Arrow schema inspection is independent of the preview. Check the entire schema when
+  // importing values, before a projection can hide a disabled UUID column.
+  def checkArrowInput(schema: DataType, conf: SQLConf): Unit = {
+    if (!conf.isUuidTypeEnabled && TypeUtils.containsUuid(schema)) {
+      throw QueryCompilationErrors.unsupportedUuidTypeError()
+    }
+  }
+
+  override def createArrowFieldWriter(vector: ValueVector): Option[ArrowFieldWriter] = {
+    vector match {
+      case v: UuidVector => Some(new UuidWriter(v, v.getUnderlyingVector))
+      case v: FixedSizeBinaryVector => Some(new UuidWriter(v, v))
+      case _ => None
     }
   }
 

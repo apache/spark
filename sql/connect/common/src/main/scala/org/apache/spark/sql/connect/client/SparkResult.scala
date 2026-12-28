@@ -210,7 +210,7 @@ private[sql] class SparkResult[T](
           if (arrowSchema == null) {
             arrowSchema = reader.schema
             stop |= stopOnArrowSchema
-          } else if (arrowSchema != reader.schema) {
+          } else if (!ArrowUtils.sameStreamSchema(arrowSchema, reader.schema)) {
             throw new IllegalStateException(
               s"""Schema Mismatch between expected and received schema:
                  |=== Expected Schema ===

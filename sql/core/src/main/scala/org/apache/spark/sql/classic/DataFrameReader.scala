@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.csv.{CSVHeaderChecker, CSVOptions, Univocit
 import org.apache.spark.sql.catalyst.expressions.ExprUtils
 import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonParser, JSONOptions}
 import org.apache.spark.sql.catalyst.plans.logical.UnresolvedDataSource
-import org.apache.spark.sql.catalyst.util.FailureSafeParser
+import org.apache.spark.sql.catalyst.util.{FailureSafeParser, TypeUtils}
 import org.apache.spark.sql.catalyst.xml.{StaxXmlParser, XmlOptions}
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -162,10 +162,11 @@ class DataFrameReader private[sql](sparkSession: SparkSession)
 
   /** @inheritdoc */
   def json(jsonDataset: sql.Dataset[String]): DataFrame = {
+    val conf = sparkSession.sessionState.conf
     val parsedOptions = new JSONOptions(
       extraOptions.toMap,
-      sparkSession.sessionState.conf.sessionLocalTimeZone,
-      sparkSession.sessionState.conf.columnNameOfCorruptRecord)
+      conf.sessionLocalTimeZone,
+      conf.columnNameOfCorruptRecord)
 
     // Each element of the input dataset is already one JSON document, so the embedded array
     // splitting can never apply.
@@ -174,6 +175,9 @@ class DataFrameReader private[sql](sparkSession: SparkSession)
         "the json(Dataset[String]) API")
     }
     userSpecifiedSchema.foreach(checkJsonSchema)
+    if (!conf.isUuidTypeEnabled && userSpecifiedSchema.exists(TypeUtils.containsUuid)) {
+      throw QueryCompilationErrors.unsupportedUuidTypeError()
+    }
     val schema = userSpecifiedSchema.map {
       case s if !SQLConf.get.getConf(
         SQLConf.LEGACY_RESPECT_NULLABILITY_IN_TEXT_DATASET_CONVERSION) => s.asNullable
