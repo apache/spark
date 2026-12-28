@@ -22,6 +22,24 @@ import org.apache.spark.unsafe.types.VariantVal
 
 class SQLExpressionsSuite extends QueryTest with RemoteSparkSession {
 
+  test("SPARK-62609: generate and inspect UUIDs through Connect") {
+    withSQLConf("spark.sql.uuidType.enabled" -> "true") {
+      val seed = functions.lit(42L)
+      val v4 = functions.uuidv4()
+      val v7 = functions.uuidv7()
+      checkAnswer(
+        spark
+          .range(1)
+          .select(
+            functions.uuidv4(seed).cast("string") === functions.uuid(seed),
+            functions.uuid_extract_version(v4),
+            functions.uuid_extract_version(v7),
+            functions.uuid_extract_timestamp(v4),
+            functions.uuid_extract_timestamp(v7).isNotNull),
+        Row(true, 4.toShort, 7.toShort, null, true))
+    }
+  }
+
   test("SPARK-62609: extract a UUID from VARIANT through Connect") {
     withSQLConf("spark.sql.uuidType.enabled" -> "true") {
       val id = "00112233-4455-6677-8899-aabbccddeeff"

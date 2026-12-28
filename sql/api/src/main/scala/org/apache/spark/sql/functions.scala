@@ -6986,6 +6986,12 @@ object functions {
    * Returns a random version 4 UUID. In batch queries, reusing the same column reuses its random
    * seed. Requires `spark.sql.uuidType.enabled=true`.
    *
+   * The generated UUIDs are not cryptographically secure. Do not use them as secrets or as
+   * identifiers that must be hard to guess.
+   *
+   * The Spark Connect JVM client cannot collect UUID values directly. Cast the result to a string
+   * or use `uuid_extract_version` before collecting it.
+   *
    * @group misc_funcs
    * @since 4.5.0
    * @return
@@ -6997,8 +7003,14 @@ object functions {
    * Returns a random version 4 UUID. In batch queries, casting the result to a string gives the
    * same values as `uuid(seed)` for the same seed, partitioning and row order. In streaming
    * queries, Spark picks a new seed for each call in each micro-batch, except in separately
-   * executed subqueries, which keep their analysis-time seed.
-   * Requires `spark.sql.uuidType.enabled=true`.
+   * executed subqueries, which keep their analysis-time seed. Requires
+   * `spark.sql.uuidType.enabled=true`.
+   *
+   * The generated UUIDs are not cryptographically secure. Do not use them as secrets or as
+   * identifiers that must be hard to guess.
+   *
+   * The Spark Connect JVM client cannot collect UUID values directly. Cast the result to a string
+   * or use `uuid_extract_version` before collecting it.
    *
    * @param seed
    *   An INT or BIGINT literal column. A NULL literal selects a random seed.
@@ -7011,8 +7023,14 @@ object functions {
 
   /**
    * Returns a version 7 UUID containing the current Unix time in milliseconds. Values can change
-   * on retry or recomputation and are not guaranteed to increase monotonically.
-   * Requires `spark.sql.uuidType.enabled=true`.
+   * on retry or recomputation and are not guaranteed to increase monotonically. Requires
+   * `spark.sql.uuidType.enabled=true`.
+   *
+   * The generated UUIDs are not cryptographically secure. Do not use them as secrets or as
+   * identifiers that must be hard to guess.
+   *
+   * The Spark Connect JVM client cannot collect UUID values directly. Cast the result to a string
+   * or extract the version or timestamp before collecting it.
    *
    * @group misc_funcs
    * @since 4.5.0
@@ -7036,8 +7054,8 @@ object functions {
 
   /**
    * Returns the timestamp encoded in an RFC version 1, 6 or 7 UUID, or NULL if the input is null,
-   * has no supported timestamp or encodes an instant outside the timestamp range.
-   * Requires `spark.sql.uuidType.enabled=true`.
+   * has no supported timestamp or encodes an instant outside the timestamp range. Requires
+   * `spark.sql.uuidType.enabled=true`.
    *
    * @param col
    *   A UUID column.
