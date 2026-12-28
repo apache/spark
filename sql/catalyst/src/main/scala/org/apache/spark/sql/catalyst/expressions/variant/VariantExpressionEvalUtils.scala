@@ -445,7 +445,6 @@ object VariantExpressionEvalUtils {
       case _: DecimalType => builder.appendDecimal(input.asInstanceOf[Decimal].toJavaBigDecimal)
       case _: StringType => builder.appendString(input.asInstanceOf[UTF8String].toString)
       case BinaryType => builder.appendBinary(input.asInstanceOf[Array[Byte]])
-      case UuidType => builder.appendUuid(UuidUtils.fromBytes(input.asInstanceOf[Array[Byte]]))
       case DateType => builder.appendDate(input.asInstanceOf[Int])
       case TimestampType => builder.appendTimestamp(input.asInstanceOf[Long])
       case TimestampNTZType => builder.appendTimestampNtz(input.asInstanceOf[Long])
@@ -488,6 +487,7 @@ object VariantExpressionEvalUtils {
           buildVariant(builder, value, structFields(i).dataType)
         }
         builder.finishWritingObject(start, fields)
+      case UuidType => builder.appendUuid(UuidUtils.fromBytes(input.asInstanceOf[Array[Byte]]))
     }
   }
 }

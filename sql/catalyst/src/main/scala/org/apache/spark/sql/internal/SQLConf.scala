@@ -1023,7 +1023,13 @@ object SQLConf {
       .internal()
       .doc("When true, enables the SQL functions uuidv4, uuidv7, uuid_extract_version and " +
         "uuid_extract_timestamp, as well as preview UUID schemas, JVM values, SQL typed literals " +
-        "and explicit character casts. Spark can read and write UUID data columns in Parquet. " +
+        "and explicit casts between UUID and character types or VARIANT. The preview supports " +
+        "UUID extraction with variant_get and try_variant_get, and UUID values in " +
+        "to_variant_object, variant_from_arrays, variant_from_entries, variant_insert, " +
+        "variant_set, variant_array_append, try_variant_insert, try_variant_set and " +
+        "try_variant_array_append. A stored existence default containing native VARIANT UUIDs " +
+        "can be decoded regardless of this setting if the column type contains VARIANT " +
+        "and declares no UUID. Spark can read and write UUID data columns in Parquet. " +
         "Partition columns and other file formats do not support UUID yet. " +
         "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")

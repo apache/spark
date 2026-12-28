@@ -888,8 +888,8 @@ case object VariantGet {
     if (variantType == Type.NULL) return null
     if (variantType == Type.UUID) {
       return dataType match {
-        case UuidType => UuidUtils.toBytes(v.getUuid)
         case StringType => UTF8String.fromString(v.getUuid.toString)
+        case UuidType => UuidUtils.toBytes(v.getUuid)
         case _ => invalidCast()
       }
     }
