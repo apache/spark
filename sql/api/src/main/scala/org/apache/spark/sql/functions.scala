@@ -6983,6 +6983,72 @@ object functions {
   def uuid(seed: Column): Column = Column.fn("uuid", seed)
 
   /**
+   * Returns a random version 4 UUID. In batch queries, reusing the same column reuses its random
+   * seed. Requires `spark.sql.uuidType.enabled=true`.
+   *
+   * @group misc_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column that evaluates to a UUID.
+   */
+  def uuidv4(): Column = uuidv4(lit(SparkClassUtils.random.nextLong))
+
+  /**
+   * Returns a random version 4 UUID. In batch queries, casting the result to a string gives the
+   * same values as `uuid(seed)` for the same seed, partitioning and row order. In streaming
+   * queries, Spark picks a new seed for each call in each micro-batch, except in separately
+   * executed subqueries, which keep their analysis-time seed.
+   * Requires `spark.sql.uuidType.enabled=true`.
+   *
+   * @param seed
+   *   An INT or BIGINT literal column. A NULL literal selects a random seed.
+   * @group misc_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column that evaluates to a UUID.
+   */
+  def uuidv4(seed: Column): Column = Column.fn("uuidv4", seed)
+
+  /**
+   * Returns a version 7 UUID containing the current Unix time in milliseconds. Values can change
+   * on retry or recomputation and are not guaranteed to increase monotonically.
+   * Requires `spark.sql.uuidType.enabled=true`.
+   *
+   * @group misc_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column that evaluates to a UUID.
+   */
+  def uuidv7(): Column = Column.fn("uuidv7")
+
+  /**
+   * Returns the RFC UUID version (1 to 8), or NULL for a null input, a non-RFC variant or an
+   * unrecognized version. Requires `spark.sql.uuidType.enabled=true`.
+   *
+   * @param col
+   *   A UUID column.
+   * @group misc_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column that evaluates to a short.
+   */
+  def uuid_extract_version(col: Column): Column = Column.fn("uuid_extract_version", col)
+
+  /**
+   * Returns the timestamp encoded in an RFC version 1, 6 or 7 UUID, or NULL if the input is null,
+   * has no supported timestamp or encodes an instant outside the timestamp range.
+   * Requires `spark.sql.uuidType.enabled=true`.
+   *
+   * @param col
+   *   A UUID column.
+   * @group misc_funcs
+   * @since 4.5.0
+   * @return
+   *   Returns a column that evaluates to a timestamp.
+   */
+  def uuid_extract_timestamp(col: Column): Column = Column.fn("uuid_extract_timestamp", col)
+
+  /**
    * Returns the keyed-hash message authentication code (HMAC) of `message` using `key` and the
    * given hash `algorithm`. The result is returned as raw MAC bytes; wrap it with `hex` or
    * `base64` for a textual value.

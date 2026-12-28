@@ -22,6 +22,7 @@ import java.util.UUID
 import org.apache.spark.sql.catalyst.expressions.{Literal, UuidExtractTimestamp, UuidExtractVersion, UuidV4, UuidV7}
 import org.apache.spark.sql.classic.ClassicConversions
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamTest
 import org.apache.spark.sql.types._
@@ -37,6 +38,41 @@ class UuidFunctionsSuite extends StreamTest {
           SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString) {
         body
       }
+    }
+  }
+
+  test("uuidv4 picks a seed once per Column in batch queries") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val id = uuidv4()
+      val seed = lit(4294967297L)
+      val df = spark.range(0, 8, 1, 2).select(id, id, uuidv4(), uuidv4(seed), uuid(seed))
+      assert(df.schema.map(_.dataType) ==
+        Seq(UuidType, UuidType, UuidType, UuidType, StringType))
+      val rows = df.collect()
+      assert(rows.sameElements(df.collect()))
+      rows.foreach { row =>
+        assert(row.getAs[UUID](0).version() == 4)
+        assert(row.get(0) == row.get(1))
+        assert(row.get(0) != row.get(2))
+        assert(row.getAs[UUID](3).toString == row.getString(4))
+      }
+    }
+  }
+
+  test("UUID column functions respect the preview setting at analysis time") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      val df = spark.range(1)
+      val columns = Seq(uuidv4(), uuidv4(lit(1)), uuidv7(),
+        uuid_extract_version(lit(null)), uuid_extract_timestamp(lit(null)))
+      columns.foreach { column =>
+        withClue(column) {
+          val error = intercept[AnalysisException] {
+            df.select(column).queryExecution.assertAnalyzed()
+          }
+          assert(error.getCondition == "UNSUPPORTED_UUID_TYPE")
+        }
+      }
+      checkAnswer(df.select(typeof(uuid()), typeof(uuid(lit(1)))), Row("string", "string"))
     }
   }
 

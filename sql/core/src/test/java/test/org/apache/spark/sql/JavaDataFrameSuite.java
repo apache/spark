@@ -70,6 +70,25 @@ public class JavaDataFrameSuite {
   }
 
   @Test
+  public void testUuidFunctions() {
+    spark.conf().set("spark.sql.uuidType.enabled", "true");
+    Dataset<Row> ids = spark.range(1).select(
+      uuidv4().as("v4"), uuidv4(lit(42)).as("seeded"), uuidv7().as("v7"));
+    Row row = ids.select(
+      col("v4"), col("seeded"), col("v7"),
+      uuid_extract_version(col("v7")),
+      uuid_extract_timestamp(col("v4")),
+      unix_millis(uuid_extract_timestamp(col("v7")))).first();
+    Assertions.assertEquals(4, row.<UUID>getAs(0).version());
+    Assertions.assertEquals(4, row.<UUID>getAs(1).version());
+    UUID v7 = row.getAs(2);
+    Assertions.assertEquals(7, v7.version());
+    Assertions.assertEquals(7, row.getShort(3));
+    Assertions.assertTrue(row.isNullAt(4));
+    Assertions.assertEquals(v7.getMostSignificantBits() >>> 16, row.getLong(5));
+  }
+
+  @Test
   public void testCollectAndTake() {
     Dataset<Row> df = spark.table("testData").filter("key = 1 or key = 2 or key = 3");
     Assertions.assertEquals(3, df.select("key").collectAsList().size());
