@@ -442,36 +442,40 @@ def _has_arrow_uuid(at: "pa.DataType") -> bool:
     )
 
 
-def _align_arrow_uuid_containers(source: "pa.DataType", target: "pa.DataType") -> "pa.DataType":
-    """Match the pandas column's containers to the Spark schema before localizing timestamps.
+def _align_arrow_uuid_containers(
+    source: "pa.DataType", target: "pa.DataType"
+) -> Optional["pa.DataType"]:
+    """Match containers before localizing timestamps, retaining leaf types and time zones.
 
-    Keep the original leaf types, including timestamp units and time zones, until localization.
+    Return None if a struct field cannot be matched uniquely. The localizer pairs fields by
+    position, so sending an unmatched struct there can apply the wrong field's time zone.
     """
     import pyarrow as pa
 
     if source == target:
         return source
     if pa.types.is_dictionary(source):
-        return pa.dictionary(
-            source.index_type,
-            _align_arrow_uuid_containers(source.value_type, target),
-            ordered=source.ordered,
-        )
+        child = _align_arrow_uuid_containers(source.value_type, target)
+        if child is None:
+            return None
+        return pa.dictionary(source.index_type, child, ordered=source.ordered)
     if pa.types.is_list(target) and (
         pa.types.is_list(source)
         or pa.types.is_large_list(source)
         or pa.types.is_fixed_size_list(source)
     ):
         child = _align_arrow_uuid_containers(source.value_type, target.value_type)
+        if child is None:
+            return None
         return pa.list_(target.value_field.with_type(child))
     if pa.types.is_map(source) and pa.types.is_map(target):
+        key = _align_arrow_uuid_containers(source.key_type, target.key_type)
+        item = _align_arrow_uuid_containers(source.item_type, target.item_type)
+        if key is None or item is None:
+            return None
         return pa.map_(
-            target.key_field.with_type(
-                _align_arrow_uuid_containers(source.key_type, target.key_type)
-            ),
-            target.item_field.with_type(
-                _align_arrow_uuid_containers(source.item_type, target.item_type)
-            ),
+            target.key_field.with_type(key),
+            target.item_field.with_type(item),
             keys_sorted=source.keys_sorted,
         )
     if pa.types.is_struct(source) and pa.types.is_struct(target):
@@ -479,12 +483,38 @@ def _align_arrow_uuid_containers(source: "pa.DataType", target: "pa.DataType") -
         for field in target:
             index = source.get_field_index(field.name)
             if index < 0:
-                return source
-            fields.append(
-                field.with_type(_align_arrow_uuid_containers(source[index].type, field.type))
-            )
+                return None
+            child = _align_arrow_uuid_containers(source[index].type, field.type)
+            if child is None:
+                return None
+            fields.append(field.with_type(child))
         return pa.struct(fields)
     return source
+
+
+def _uuid_target_layout(source: "pa.DataType", target: "pa.DataType") -> "pa.DataType":
+    aligned = _align_arrow_uuid_containers(source, target)
+    if aligned is None:
+        raise PySparkTypeError(
+            errorClass="CANNOT_CONVERT_TYPE",
+            messageParameters={"from_type": str(source), "to_type": str(target)},
+        )
+    return aligned
+
+
+def _align_arrow_uuid_table(table: "pa.Table", target_schema: "pa.Schema") -> "pa.Table":
+    """Validate casts and align only UUID targets before the shared timestamp localizer."""
+    for i, (source, target) in enumerate(zip(table.schema, target_schema)):
+        if source.type == target.type:
+            continue
+        _check_arrow_uuid_conversion(source.type, target.type)
+        if _has_arrow_uuid(target.type):
+            aligned = _uuid_target_layout(source.type, target.type)
+            if aligned != source.type:
+                table = table.set_column(
+                    i, source.with_type(aligned), table.column(i).cast(aligned)
+                )
+    return table
 
 
 def _check_arrow_uuid_conversion(source: "pa.DataType", target: "pa.DataType") -> None:
@@ -695,7 +725,6 @@ def from_arrow_type(
     from arrow/pandas data, in which the input data may use a different unit.
     """
 
-    import pyarrow as pa
     import pyarrow.types as types
 
     spark_type: DataType
@@ -721,8 +750,6 @@ def from_arrow_type(
         spark_type = StringType()
     elif types.is_binary(at):
         spark_type = BinaryType()
-    elif isinstance(at, pa.UuidType):
-        spark_type = UuidType()
     elif types.is_fixed_size_binary(at):
         spark_type = BinaryType()
     elif types.is_large_binary(at):
@@ -799,6 +826,10 @@ def from_arrow_type(
     elif types.is_null(at):
         spark_type = NullType()
     else:
+        import pyarrow as pa
+
+        if isinstance(at, pa.UuidType):
+            return UuidType()
         raise PySparkTypeError(
             errorClass="UNSUPPORTED_DATA_TYPE_FOR_ARROW_CONVERSION",
             messageParameters={"data_type": str(at)},

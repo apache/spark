@@ -514,6 +514,26 @@ class SparkConnectColumnTests(ReusedMixedTestCase, PandasOnSparkTestUtils):
                 )
                 self.assertEqual(df.first()[0], expected)
 
+    def test_uuid_pandas_missing_binary_struct_field(self):
+        import pyarrow as pa
+
+        ids = pa.array([bytes(16)], type=pa.binary(16)).cast(pa.uuid())
+        ts = pa.array([datetime.datetime(2025, 1, 15, 12)], type=pa.timestamp("us"))
+        record = pa.StructArray.from_arrays([ids, ts], names=["id", "ts"])
+        table = pa.table({"s": pa.ListArray.from_arrays([0, 1], record)})
+        with self.connect_conf(
+            {
+                "spark.sql.uuidType.enabled": "false",
+                "spark.sql.session.timeZone": "America/New_York",
+            }
+        ):
+            df = self.connect.createDataFrame(
+                table.to_pandas(types_mapper=pd.ArrowDtype),
+                "s array<struct<id: binary, ts: timestamp, x: int>>",
+            )
+            row = df.selectExpr("s[0].id", "unix_micros(s[0].ts)", "s[0].x").first()
+            self.assertEqual(row, (bytes(16), 1736960400000000, None))
+
     def test_literal_integers(self):
         cdf = self.connect.range(0, 1)
         sdf = self.spark.range(0, 1)

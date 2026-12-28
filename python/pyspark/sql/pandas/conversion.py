@@ -36,12 +36,14 @@ from pyspark.errors.exceptions.captured import unwrap_spark_exception
 from pyspark.sql.pandas.serializers import ArrowCollectSerializer
 from pyspark.sql.pandas.types import (
     _align_arrow_uuid_containers,
+    _align_arrow_uuid_table,
     _check_arrow_array_timestamps_localize,
     _check_arrow_uuid_conversion,
     _dedup_names,
     _has_arrow_uuid,
     _infer_pandas_special_types,
     _uuid_storage_type,
+    _uuid_target_layout,
     _without_file_refs,
 )
 from pyspark.sql.types import (
@@ -114,6 +116,7 @@ def create_arrow_array_from_pandas(
 
     # Each slice converts one column. Check its schema once for both conversion paths.
     has_uuid = spark_type is not None and _has_type(spark_type, UuidType)
+    aligned_type = None
     if isinstance(series.dtype, pd.ArrowDtype) and arrow_type is not None:
         source_type = series.dtype.pyarrow_dtype
         if pa.types.is_struct(source_type) and pa.types.is_map(arrow_type):
@@ -125,19 +128,14 @@ def create_arrow_array_from_pandas(
                 series = pd.Series(pa.Array.from_pandas(series).to_pylist(), dtype=object)
         else:
             _check_arrow_uuid_conversion(source_type, arrow_type)
-            if spark_type is not None and (has_uuid or _has_arrow_uuid(source_type)):
-                # Keep UUID-to-binary conversions in Arrow. Pandas cannot materialize
-                # nested UUID extension values on all supported PyArrow versions.
-                array = pa.Array.from_pandas(series, safe=safecheck)
-                # The localizer traverses plain lists and matches struct fields by position.
-                aligned_type = _align_arrow_uuid_containers(array.type, arrow_type)
-                if array.type != aligned_type:
-                    array = array.cast(aligned_type, safe=safecheck)
-                return _check_arrow_array_timestamps_localize(
-                    array, spark_type, True, timezone
-                ).cast(arrow_type, safe=safecheck)
+            if has_uuid:
+                aligned_type = _uuid_target_layout(source_type, arrow_type)
+            elif _has_arrow_uuid(source_type):
+                # A BINARY target may have extra fields. Fall back to the pandas converter
+                # below to fill missing fields with null as for other pandas struct columns.
+                aligned_type = _align_arrow_uuid_containers(source_type, arrow_type)
 
-    if spark_type is not None:
+    if spark_type is not None and aligned_type is None:
         conv = _create_converter_from_pandas(
             spark_type,
             timezone=timezone,
@@ -150,6 +148,14 @@ def create_arrow_array_from_pandas(
     else:
         mask = series.isnull()
     try:
+        if aligned_type is not None:
+            assert spark_type is not None and arrow_type is not None
+            array = pa.Array.from_pandas(series, safe=safecheck)
+            if array.type != aligned_type:
+                array = array.cast(aligned_type, safe=safecheck)
+            return _check_arrow_array_timestamps_localize(array, spark_type, True, timezone).cast(
+                arrow_type, safe=safecheck
+            )
         if has_uuid:
             assert arrow_type is not None
             storage = pa.Array.from_pandas(
@@ -1157,8 +1163,7 @@ class SparkConversionMixin:
                 timezone="UTC",
                 prefers_large_types=prefers_large_var_types,
             )
-            for source, target in zip(table.schema, arrow_schema):
-                _check_arrow_uuid_conversion(source.type, target.type)
+            table = _align_arrow_uuid_table(table, arrow_schema)
             table = _check_arrow_table_timestamps_localize(table, schema, True, timezone).cast(
                 arrow_schema
             )

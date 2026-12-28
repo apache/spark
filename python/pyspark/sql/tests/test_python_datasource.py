@@ -849,6 +849,7 @@ class BasePythonDataSourceTestsMixin:
 
         from pyspark.sql.types import ArrayType, UuidType
 
+        # Satisfy worker_util's import-time worker check to test RowsToArrowConverter directly.
         with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
             from pyspark.sql.worker.plan_data_source_read import RowsToArrowConverter
 

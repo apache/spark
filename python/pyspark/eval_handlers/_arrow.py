@@ -33,7 +33,7 @@ import time
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
-from pyspark.errors import PySparkRuntimeError
+from pyspark.errors import PySparkNotImplementedError, PySparkRuntimeError
 from pyspark.eval_handlers._base import (
     BatchEvalTypeHandler,
     CoGroupedEvalTypeHandler,
@@ -60,7 +60,7 @@ from pyspark.sql.conversion import (
 )
 from pyspark.sql.pandas.types import to_arrow_schema, to_arrow_type
 from pyspark.sql.pandas.utils import require_minimum_pyarrow_version
-from pyspark.sql.types import StructField, StructType
+from pyspark.sql.types import StructField, StructType, UuidType, _has_type
 from pyspark.util import PythonEvalType, fail_on_stopiteration
 
 if TYPE_CHECKING:
@@ -430,16 +430,23 @@ class ArrowGroupedAggIncrementalPartialUDFHandler(BatchEvalTypeHandler["pa.Recor
         # methods are called directly, so take it unwrapped rather than as a plain callable.
         self._aggs = self._raw_funcs
         self._buffer_col_names = ["_%d" % i for i in range(len(udf_descs))]
+        # Partial aggregation serializes the buffer through Arrow. Windows keep it in Python.
+        buffer_schemas = [agg.bufferSchema for agg in self._aggs]
+        if any(_has_type(schema, UuidType) for schema in buffer_schemas):
+            raise PySparkNotImplementedError(
+                errorClass="NOT_IMPLEMENTED",
+                messageParameters={"feature": "UUID values in partial Python aggregation buffers"},
+            )
         self._buffer_arrow_types = [
             to_arrow_type(
-                agg.bufferSchema,
+                schema,
                 timezone="UTC",
                 prefers_large_types=runner_conf.use_large_var_types,
             )
-            for agg in self._aggs
+            for schema in buffer_schemas
         ]
         # Buffer field names are invariant across groups; compute them once per aggregator.
-        self._field_names_by_udf = [[f.name for f in agg.bufferSchema.fields] for agg in self._aggs]
+        self._field_names_by_udf = [schema.fieldNames() for schema in buffer_schemas]
 
         # The aggregator's `reduce` receives a single positional tuple, so any named arguments at
         # the call site are appended after the positional ones, in call order (kwargs_offsets

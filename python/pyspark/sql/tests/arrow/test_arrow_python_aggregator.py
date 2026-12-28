@@ -751,7 +751,46 @@ class ArrowPythonAggregatorTestsMixin:
 
 
 class ArrowPythonAggregatorTests(ArrowPythonAggregatorTestsMixin, ReusedSQLTestCase):
-    pass
+    # Connect cannot send UUID buffer schemas until it supports UUID in the Python client.
+    def test_uuid_buffer(self):
+        import uuid
+
+        from pyspark.errors import PythonException
+        from pyspark.sql.types import UuidType
+
+        class MaxId(Aggregator):
+            @property
+            def bufferSchema(self):
+                return StructType().add("id", UuidType())
+
+            @property
+            def outputType(self):
+                return StringType()
+
+            def zero(self):
+                return (uuid.UUID(int=0),)
+
+            def reduce(self, buffer, value):
+                return max(buffer, (uuid.UUID(int=value[0]),))
+
+            def merge(self, b1, b2):
+                return max(b1, b2)
+
+            def finish(self, buffer):
+                return str(buffer[0])
+
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            df = self.spark.range(2).selectExpr("id", "1 AS k")
+            agg = udaf(MaxId())("id")
+            # Window evaluation keeps the buffer in Python instead of serializing partial results.
+            w = Window.partitionBy("k")
+            rows = df.select("id", agg.over(w), agg.over(w.orderBy("id"))).orderBy("id")
+            self.assertEqual(
+                rows.collect(),
+                [(i, str(uuid.UUID(int=1)), str(uuid.UUID(int=i))) for i in range(2)],
+            )
+            with self.assertRaisesRegex(PythonException, "NOT_IMPLEMENTED.*UUID"):
+                df.groupBy("k").agg(agg).collect()
 
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)

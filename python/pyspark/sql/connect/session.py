@@ -79,8 +79,8 @@ from pyspark.sql.connect.utils import remote_init_conf_from_env
 from pyspark.sql.dataframe import DataFrame as ParentDataFrame
 from pyspark.sql.pandas.conversion import create_arrow_table_from_pandas
 from pyspark.sql.pandas.types import (
+    _align_arrow_uuid_table,
     _check_arrow_table_timestamps_localize,
-    _check_arrow_uuid_conversion,
     _deduplicate_field_names,
     _file_ref_column_positions,
     _without_file_refs,
@@ -735,8 +735,7 @@ class SparkSession:
                 timezone="UTC",
                 prefers_large_types=prefers_large_types,
             )
-            for source, target in zip(data.schema, arrow_schema):
-                _check_arrow_uuid_conversion(source.type, target.type)
+            data = _align_arrow_uuid_table(data, arrow_schema)
             _table = (
                 _check_arrow_table_timestamps_localize(data, schema, True, timezone)
                 .cast(arrow_schema)

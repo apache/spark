@@ -30,6 +30,7 @@ from pyspark.errors import (
     ArithmeticException,
     PySparkNotImplementedError,
     PySparkTypeError,
+    PySparkValueError,
     UnsupportedOperationException,
 )
 from pyspark.sql import Row, SparkSession
@@ -2079,11 +2080,79 @@ class ArrowTests(ArrowTestsMixin, ReusedSQLTestCase):
                 "spark.sql.execution.pandas.convertToArrowArraySafely": True,
             }
         ):
+            with self.sql_conf({"spark.sql.timestampType": "TIMESTAMP_LTZ"}):
+                inferred = self.spark.createDataFrame(pa.table({"s": large(record(ts))}))
+                self.assertEqual(
+                    inferred.selectExpr("unix_micros(s[0].ts)").first()[0], 1736960400000000
+                )
             for values, schema, expr, expected in cases:
-                with self.subTest(source=values.type):
-                    pdf = pa.table({"s": values}).to_pandas(types_mapper=pd.ArrowDtype)
-                    df = self.spark.createDataFrame(pdf, schema)
-                    self.assertEqual(df.selectExpr(f"unix_micros({expr})").first()[0], expected)
+                table = pa.table({"s": values})
+                for data in (table, table.to_pandas(types_mapper=pd.ArrowDtype)):
+                    with self.subTest(source=values.type, data=type(data)):
+                        df = self.spark.createDataFrame(data, schema)
+                        self.assertEqual(df.selectExpr(f"unix_micros({expr})").first()[0], expected)
+
+    def test_uuid_arrow_missing_fields(self):
+        ids = pa.array([bytes(16)], type=pa.binary(16)).cast(pa.uuid())
+        ts = pa.array([datetime.datetime(2025, 1, 15, 12)], type=pa.timestamp("us"))
+        record = pa.StructArray.from_arrays([ids, ts], names=["id", "ts"])
+        values = pa.ListArray.from_arrays([0, 1], record)
+        for enabled in (False, True):
+            with self.sql_conf(
+                {
+                    "spark.sql.uuidType.enabled": enabled,
+                    "spark.sql.session.timeZone": "America/New_York",
+                    "spark.sql.execution.arrow.pyspark.enabled": True,
+                    "spark.sql.execution.arrow.pyspark.fallback.enabled": False,
+                }
+            ):
+                for column, schema, expr in [
+                    (record, "s struct<id: binary, ts: timestamp, x: int>", "s"),
+                    (values, "s array<struct<id: binary, ts: timestamp, x: int>>", "s[0]"),
+                ]:
+                    with self.subTest(enabled=enabled, source=column.type):
+                        pdf = pa.table({"s": column}).to_pandas(types_mapper=pd.ArrowDtype)
+                        df = self.spark.createDataFrame(pdf, schema)
+                        row = df.selectExpr(
+                            f"{expr}.id", f"unix_micros({expr}.ts)", f"{expr}.x"
+                        ).first()
+                        self.assertEqual(row, (bytes(16), 1736960400000000, None))
+
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.arrow.pyspark.enabled": True,
+                "spark.sql.execution.arrow.pyspark.fallback.enabled": False,
+            }
+        ):
+            table = pa.table({"s": pa.LargeListArray.from_arrays([0, 1], record)})
+            for data in (table, table.to_pandas(types_mapper=pd.ArrowDtype)):
+                with self.subTest(source=type(data)):
+                    with self.assertRaisesRegex(PySparkTypeError, "CANNOT_CONVERT_TYPE"):
+                        self.spark.createDataFrame(
+                            data, "s array<struct<id: uuid, ts: timestamp, x: int>>"
+                        )
+
+            ambiguous = pa.StructArray.from_arrays([ids, ts, ts], names=["id", "ts", "ts"])
+            with self.assertRaisesRegex(PySparkTypeError, "CANNOT_CONVERT_TYPE"):
+                self.spark.createDataFrame(
+                    pa.table({"s": ambiguous}), "s struct<id: uuid, ts: timestamp>"
+                )
+
+    def test_uuid_arrow_pandas_overflow(self):
+        ids = pa.array([bytes(16)], type=pa.binary(16)).cast(pa.uuid())
+        values = pa.StructArray.from_arrays([ids, pa.array([2**40])], names=["id", "n"])
+        pdf = pa.table({"s": values}).to_pandas(types_mapper=pd.ArrowDtype)
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.arrow.pyspark.enabled": True,
+                "spark.sql.execution.arrow.pyspark.fallback.enabled": False,
+                "spark.sql.execution.pandas.convertToArrowArraySafely": True,
+            }
+        ):
+            with self.assertRaisesRegex(PySparkValueError, "name 's'.*convertToArrowArraySafely"):
+                self.spark.createDataFrame(pdf, "s struct<id: uuid, n: int>")
 
     def test_uuid_pandas_dict_as_map(self):
         ids = pa.array([bytes(16)], type=pa.binary(16)).cast(pa.uuid())
@@ -2211,9 +2280,10 @@ class ArrowTests(ArrowTestsMixin, ReusedSQLTestCase):
         value = uuid.UUID(int=1)
         ids = pa.array([value.bytes], type=pa.binary(16)).cast(pa.uuid())
         nested = pa.ListArray.from_arrays([0, 1], ids)
-        for enabled in (True, False):
+        for enabled, large in [(True, True), (True, False), (False, True), (False, False)]:
             with self.sql_conf(
                 {
+                    "spark.sql.execution.arrow.useLargeVarTypes": large,
                     "spark.sql.uuidType.enabled": enabled,
                     "spark.sql.execution.arrow.pyspark.enabled": True,
                     "spark.sql.execution.arrow.pyspark.fallback.enabled": False,
@@ -2225,7 +2295,9 @@ class ArrowTests(ArrowTestsMixin, ReusedSQLTestCase):
                 ]:
                     table = pa.table({"id": array})
                     for data in (table, table.to_pandas(types_mapper=pd.ArrowDtype)):
-                        with self.subTest(enabled=enabled, schema=schema, source=type(data)):
+                        with self.subTest(
+                            enabled=enabled, large=large, schema=schema, source=type(data)
+                        ):
                             self.assertEqual(
                                 self.spark.createDataFrame(data, schema).first()[0], expected
                             )
