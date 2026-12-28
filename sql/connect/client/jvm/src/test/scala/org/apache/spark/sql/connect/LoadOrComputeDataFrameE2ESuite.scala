@@ -31,7 +31,8 @@ class LoadOrComputeDataFrameE2ESuite
   test("SPARK-62068: computes and stores the dataset on the first call") {
     withTempPath { dir =>
       val path = dir.getCanonicalPath
-      assert(ids(spark.loadOrComputeDataFrame(path, () => spark.range(3).toDF())) === Seq(0, 1, 2))
+      assert(
+        ids(spark.loadOrComputeDataFrame(path, () => spark.range(3).toDF())) === Seq(0, 1, 2))
       assert(new File(dir, "_spark_load_or_compute_success").exists())
     }
   }

@@ -321,7 +321,8 @@ class SparkSession private[sql] (
     }
     execute(command)
       .find(_.hasLoadOrComputeDataframeCommandResult)
-      .getOrElse(throw new RuntimeException("LoadOrComputeDataFrameCommandResult must be present"))
+      .getOrElse(
+        throw new RuntimeException("LoadOrComputeDataFrameCommandResult must be present"))
       .getLoadOrComputeDataframeCommandResult
       .getMaterialized
   }
