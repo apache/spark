@@ -20,6 +20,7 @@ import datetime
 import decimal
 import functools
 import math
+import uuid
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -860,6 +861,8 @@ class LocalDataToArrowConversion:
             verify = _make_type_verifier(dataType, nullable)
 
             def convert_uuid(value: Any) -> Any:
+                if type(value) is uuid.UUID:
+                    return value.bytes
                 verify(value)
                 return dataType.toInternal(value)
 
@@ -1066,7 +1069,17 @@ class LocalDataToArrowConversion:
             assert False, f"Need converter for {dataType} but failed to find one."
 
     @staticmethod
-    def convert(data: Sequence[Any], schema: StructType, use_large_var_types: bool) -> "pa.Table":
+    def _uuid_field_indices(schema: StructType) -> List[int]:
+        return [i for i, field in enumerate(schema) if _has_type(field.dataType, UuidType)]
+
+    @staticmethod
+    def convert(
+        data: Sequence[Any],
+        schema: StructType,
+        use_large_var_types: bool,
+        *,
+        uuid_field_indices: Optional[Sequence[int]] = None,
+    ) -> "pa.Table":
         require_minimum_pyarrow_version()
         import pyarrow as pa
 
@@ -1142,11 +1155,12 @@ class LocalDataToArrowConversion:
                 prefers_large_types=use_large_var_types,
             )
 
-            for i, field in enumerate(schema):
-                if _has_type(field.dataType, UuidType):
-                    arrow_type = pa_schema.field(i).type
-                    storage = pa.array(pylist[i], type=_uuid_storage_type(arrow_type))
-                    pylist[i] = storage.view(arrow_type)
+            if uuid_field_indices is None:
+                uuid_field_indices = LocalDataToArrowConversion._uuid_field_indices(schema)
+            for i in uuid_field_indices:
+                arrow_type = pa_schema.field(i).type
+                storage = pa.array(pylist[i], type=_uuid_storage_type(arrow_type))
+                pylist[i] = storage.view(arrow_type)
             return pa.Table.from_arrays(pylist, schema=pa_schema)
         else:
             return pa.Table.from_struct_array(pa.array([{}] * len(rows)))

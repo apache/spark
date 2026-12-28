@@ -112,20 +112,20 @@ def create_arrow_array_from_pandas(
         else None
     )
 
+    # Each slice converts one column. Check its schema once for both conversion paths.
+    has_uuid = spark_type is not None and _has_type(spark_type, UuidType)
     if isinstance(series.dtype, pd.ArrowDtype) and arrow_type is not None:
         source_type = series.dtype.pyarrow_dtype
         if pa.types.is_struct(source_type) and pa.types.is_map(arrow_type):
             # inferPandasDictAsMap treats the struct fields as entries of one map.
             for field in source_type:
                 _check_arrow_uuid_conversion(field.type, arrow_type.item_type)
-            if spark_type is not None and _has_type(spark_type, UuidType):
+            if has_uuid:
                 # Arrow cannot cast a struct to a map. Use the normal dict converter.
                 series = pd.Series(pa.Array.from_pandas(series).to_pylist(), dtype=object)
         else:
             _check_arrow_uuid_conversion(source_type, arrow_type)
-            if spark_type is not None and (
-                _has_type(spark_type, UuidType) or _has_arrow_uuid(source_type)
-            ):
+            if spark_type is not None and (has_uuid or _has_arrow_uuid(source_type)):
                 # Keep UUID-to-binary conversions in Arrow. Pandas cannot materialize
                 # nested UUID extension values on all supported PyArrow versions.
                 array = pa.Array.from_pandas(series, safe=safecheck)
@@ -150,7 +150,7 @@ def create_arrow_array_from_pandas(
     else:
         mask = series.isnull()
     try:
-        if spark_type is not None and _has_type(spark_type, UuidType):
+        if has_uuid:
             assert arrow_type is not None
             storage = pa.Array.from_pandas(
                 series, mask=mask, type=_uuid_storage_type(arrow_type), safe=safecheck

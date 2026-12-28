@@ -723,6 +723,14 @@ class ConversionTests(unittest.TestCase):
         )
         rows = [(value, [Row(m={value: None}), None]), (None, None)]
         table = LocalDataToArrowConversion.convert(rows, schema, use_large_var_types=True)
+        indices = LocalDataToArrowConversion._uuid_field_indices(schema)
+        self.assertEqual(indices, [0, 1])
+        self.assertEqual(
+            LocalDataToArrowConversion.convert(
+                rows, schema, use_large_var_types=True, uuid_field_indices=indices
+            ),
+            table,
+        )
         self.assertEqual(table.column(0).type, pa.uuid())
         self.assertEqual(table.column(0).chunk(0).storage.to_pylist(), [value.bytes, None])
         self.assertEqual(table.column(1).type.value_type[0].type.key_type, pa.uuid())

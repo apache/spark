@@ -488,7 +488,11 @@ def _align_arrow_uuid_containers(source: "pa.DataType", target: "pa.DataType") -
 
 
 def _check_arrow_uuid_conversion(source: "pa.DataType", target: "pa.DataType") -> None:
-    """Allow UUID storage to be read as binary, but never infer UUIDs from a binary cast."""
+    """Reject casts that add or drop arrow.uuid, except reading it as binary or large_binary.
+
+    Identical types and null sources pass. Check dictionary values, map keys and items,
+    same-named struct fields and other children recursively.
+    """
     import pyarrow as pa
 
     if source == target or pa.types.is_null(source):
@@ -1986,6 +1990,8 @@ def _create_converter_from_pandas(
             verify = _make_type_verifier(dt)
 
             def convert_uuid(value: Any) -> Any:
+                if type(value) is uuid.UUID:
+                    return value.bytes
                 if pd.api.types.is_scalar(value) and pd.isna(value):
                     return None
                 verify(value)

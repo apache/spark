@@ -1775,6 +1775,36 @@ class UDFInHigherOrderFunctionTestsMixin:
 
 
 class UDFInHigherOrderFunctionTests(UDFInHigherOrderFunctionTestsMixin, ReusedSQLTestCase):
+    def test_uuid_pickled_lambda_result(self):
+        import uuid
+
+        from pyspark.errors import PythonException
+        from pyspark.sql.types import UuidType
+
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.pythonUDF.inHigherOrderFunction.enabled": True,
+                "spark.sql.execution.pythonUDF.arrow.enabled": True,
+            }
+        ):
+            df = self.spark.range(1)
+            value = uuid.UUID(int=1)
+            for data_type, result in [(UuidType(), value), (ArrayType(UuidType()), [value])]:
+                with self.subTest(data_type=data_type):
+                    f = udf(lambda x, result=result: result, data_type)
+                    self.assertEqual(df.select(f("id")).first()[0], result)
+                    with self.assertRaisesRegex(
+                        PythonException,
+                        "NOT_IMPLEMENTED.*Returning UUID values from Python UDFs in "
+                        "higher-order functions",
+                    ):
+                        df.select(sf.transform(sf.array("id"), lambda x: f(x))).collect()
+
+            strings = udf(lambda x: [str(x)], ArrayType(StringType()), useArrow=False)
+            result = df.select(sf.transform(sf.array("id"), lambda x: strings(x))).first()
+            self.assertEqual(result[0], [["0"]])
+
     def test_uuid_arrow_lambda_rejected_during_analysis(self):
         with (
             self.sql_conf(

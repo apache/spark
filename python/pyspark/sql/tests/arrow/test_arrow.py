@@ -2051,6 +2051,16 @@ class ArrowTests(ArrowTestsMixin, ReusedSQLTestCase):
                 1736960400000000,
             ),
         ]
+        mapped = pa.MapArray.from_arrays([0, 1], ids, large(ts))
+        try:
+            mapped.cast(pa.map_(ids.type, pa.list_(ts.type)))
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+            # Some PyArrow versions cannot change the list type inside a map.
+            pass
+        else:
+            cases.append(
+                (mapped, "s map<uuid, array<timestamp>>", "map_values(s)[0][0]", 1736960400000000)
+            )
         reordered = pa.StructArray.from_arrays([ts, ids], names=["ts", "id"])
         try:
             reordered.cast(record(ts).type)

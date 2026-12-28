@@ -41,7 +41,12 @@ from abc import abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
-from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueError
+from pyspark.errors import (
+    PySparkNotImplementedError,
+    PySparkRuntimeError,
+    PySparkTypeError,
+    PySparkValueError,
+)
 from pyspark.eval_handlers._base import BatchEvalTypeHandler
 from pyspark.eval_handlers.utils import wrap_kwargs_support
 from pyspark.eval_handlers.verification import (
@@ -81,6 +86,8 @@ from pyspark.sql.types import (
     TimestampNTZType,
     TimestampType,
     TimeType,
+    UuidType,
+    _has_type,
 )
 from pyspark.util import PythonEvalType
 
@@ -611,6 +618,14 @@ class BatchedElementwiseUDFHandler(_ArrowConvertedElementwiseUDFHandler):
     eval_type = PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF
 
     def _prepare_conversions(self, return_type: DataType, leaf_schema: StructType) -> Any:
+        # A pickled UDF lifted out of a lambda must encode its result with Arrow.
+        if _has_type(return_type, UuidType):
+            raise PySparkNotImplementedError(
+                errorClass="NOT_IMPLEMENTED",
+                messageParameters={
+                    "feature": "Returning UUID values from Python UDFs in higher-order functions"
+                },
+            )
         return (
             *super()._prepare_conversions(return_type, leaf_schema),
             _pickled_result_coercer(return_type),

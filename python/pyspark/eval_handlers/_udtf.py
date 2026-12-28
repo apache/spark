@@ -1146,6 +1146,9 @@ class ArrowTableUDTFArrowHandler(ArrowTableUDTFHandler):
         import pyarrow  # noqa: F401
 
         super().__init__(udf_descs, runner_conf, eval_conf)
+        self._uuid_field_indices = LocalDataToArrowConversion._uuid_field_indices(
+            self._udtf_desc.return_type
+        )
         self._arrow_return_type = to_arrow_type(
             self._udtf_desc.return_type,
             timezone="UTC",
@@ -1239,7 +1242,10 @@ class ArrowTableUDTFArrowHandler(ArrowTableUDTFHandler):
 
         try:
             table = LocalDataToArrowConversion.convert(
-                data, self._udtf_desc.return_type, self._runner_conf.use_large_var_types
+                data,
+                self._udtf_desc.return_type,
+                self._runner_conf.use_large_var_types,
+                uuid_field_indices=self._uuid_field_indices,
             )
         except PySparkValueError as e:
             if e.getErrorClass() == "AXIS_LENGTH_MISMATCH":
