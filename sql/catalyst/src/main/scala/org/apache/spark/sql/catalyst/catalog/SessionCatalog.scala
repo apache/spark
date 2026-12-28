@@ -197,26 +197,21 @@ class SessionCatalog(
     }
 
   /**
-   * The builtins of a disabled type, the OBJECT constructor, `object_append` and `object_pick`
-   * while OBJECT is disabled and `to_file` and `try_to_file` while FILE is disabled, are absent
-   * from lookups and listings, so that they do not hide a routine of that name that a user
-   * created before the builtin was added. A call that finds no such routine reports the disabled
-   * type, see `FunctionResolution.checkTypeBuiltinEnabled`.
+   * True if `name` is a builtin that needs a disabled type: OBJECT (see
+   * `FunctionRegistry.isObjectFunction`) or FILE (see `FunctionRegistry.isFileFunction`). Function
+   * lookups and listings then treat the builtin as absent, so that it does not hide a routine of
+   * that name that a user created before the builtin was added. A call that finds no such routine
+   * reports the disabled type, see `FunctionResolution.checkTypeBuiltinEnabled`.
    */
   private[sql] def disabledTypeBuiltin(name: String): Boolean = {
-    val disabled = (isObjectBuiltinName(name) && !conf.objectTypeEnabled) ||
-      ((name.equalsIgnoreCase("to_file") || name.equalsIgnoreCase("try_to_file")) &&
-        !conf.isFileTypeEnabled)
+    val disabled = (FunctionRegistry.isObjectFunction(name) && !conf.objectTypeEnabled) ||
+      (FunctionRegistry.isFileFunction(name) && !conf.isFileTypeEnabled)
     disabled && isStockBuiltinFunction(name)
   }
 
-  private def isObjectBuiltinName(name: String): Boolean =
-    name.equalsIgnoreCase("object") || name.equalsIgnoreCase("object_append") ||
-      name.equalsIgnoreCase("object_pick")
-
   private[sql] def checkTypeBuiltinEnabled(name: String): Unit = {
     if (disabledTypeBuiltin(name)) {
-      if (isObjectBuiltinName(name)) {
+      if (FunctionRegistry.isObjectFunction(name)) {
         throw DataTypeErrors.objectTypeNotEnabledError()
       } else {
         throw QueryCompilationErrors.unsupportedFileTypeError()

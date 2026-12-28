@@ -98,6 +98,7 @@ class ConstraintExpressionSuite extends SparkFunSuite with ExpressionEvalHelper 
         assert(functionNames("object('a', c)") == Seq(qualifier :+ "object"))
         assert(functionNames("object(c AS a)") == Seq(builtin :+ "object"))
         assert(functionNames("object_append(o, 'k', c)") == Seq(qualifier :+ "object_append"))
+        assert(functionNames("object_delete(o, 'k')") == Seq(qualifier :+ "object_delete"))
       }
     }
   }

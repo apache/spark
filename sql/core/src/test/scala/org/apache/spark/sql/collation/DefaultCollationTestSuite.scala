@@ -1945,7 +1945,7 @@ class DefaultCollationStringTestSuiteV1 extends DefaultCollationTestSuiteV1 {
     }
   }
 
-  test("SPARK-62178: object_pick has the default collation of a view") {
+  test("SPARK-62178, SPARK-62179: object_pick and object_delete have a view's default collation") {
     val fixedPoint = Seq(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
@@ -1968,17 +1968,19 @@ class DefaultCollationStringTestSuiteV1 extends DefaultCollationTestSuiteV1 {
                     |  object_pick(object('a', $value, 'b', 1), 'a') AS o,
                     |  object_pick(object('a', $value), 'a') =
                     |    object_pick(object('a', upper($value)), 'a') AS picked,
+                    |  object_delete(object('a', $value, 'b', 1), 'b') =
+                    |    object_delete(object('a', upper($value), 'b', 1), 'b') AS deleted,
                     |  object('a', $value) = object('a', upper($value)) AS constructed
                     |""".stripMargin)
                 val attributes = spark.table(testView).schema("o").dataType
                   .asInstanceOf[SqlObjectType].fields
                 assert(attributes.map(a => a.name -> a.dataType).toSeq ===
                   Seq("a" -> StringType("UTF8_LCASE")))
-                val query = s"SELECT o, picked, constructed FROM $testView"
-                checkAnswer(sql(query), Row(Row(result), true, true))
+                val query = s"SELECT o, picked, deleted, constructed FROM $testView"
+                checkAnswer(sql(query), Row(Row(result), true, true, true))
                 // Both analyzers give the same plan.
                 withSQLConf(dualRun: _*) {
-                  checkAnswer(sql(query), Row(Row(result), true, true))
+                  checkAnswer(sql(query), Row(Row(result), true, true, true))
                 }
               }
             }

@@ -201,6 +201,54 @@ Sort [v#x ASC NULLS FIRST], true
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_lt_sink
+-- !query analysis
+DropTable true, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_lt_sink
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_lt_sink (v INT) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_golden_object_lt_sink`, false
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_lt_flow AS
+INSERT INTO streaming_sql_golden_object_lt_sink BY NAME
+SELECT v
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+WHERE object('a', v) < object('a', 2)
+-- !query analysis
+~Project [v#x]
++- ~Filter (object(a, v#x) < cast(object(a, 2) as object<a:int>))
+   +- ~SubqueryAlias spark_catalog.default.streaming_sql_golden_object_enabled_source
+      +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_golden_object_enabled_source], [v#x], name=<Unassigned>
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_lt_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT v FROM streaming_sql_golden_object_lt_sink ORDER BY v
+-- !query analysis
+Sort [v#x ASC NULLS FIRST], true
++- Project [v#x]
+   +- SubqueryAlias spark_catalog.default.streaming_sql_golden_object_lt_sink
+      +- Relation spark_catalog.default.streaming_sql_golden_object_lt_sink[v#x] parquet
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_lt_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_lt_sink
+
+
+-- !query
 DROP TABLE IF EXISTS streaming_sql_golden_object_pick_sink
 -- !query analysis
 DropTable true, false
@@ -244,6 +292,52 @@ DROP TABLE streaming_sql_golden_object_pick_sink
 -- !query analysis
 DropTable false, false
 +- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_pick_sink
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_delete_sink
+-- !query analysis
+DropTable true, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_delete_sink
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_delete_sink (v INT, b BOOLEAN) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_golden_object_delete_sink`, false
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_delete_flow AS
+INSERT INTO streaming_sql_golden_object_delete_sink BY NAME
+SELECT v, object_delete(object('a', v, 'b', v * 10), 'a') = object('b', 10) AS b
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+-- !query analysis
+~Project [v#x, (object_delete(object(a, v#x, b, (v#x * 10)), a) = cast(object(b, 10) as object<b:int>)) AS b#x]
++- ~SubqueryAlias spark_catalog.default.streaming_sql_golden_object_enabled_source
+   +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_golden_object_enabled_source], [v#x], name=<Unassigned>
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_delete_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT v, b FROM streaming_sql_golden_object_delete_sink ORDER BY v
+-- !query analysis
+Sort [v#x ASC NULLS FIRST], true
++- Project [v#x, b#x]
+   +- SubqueryAlias spark_catalog.default.streaming_sql_golden_object_delete_sink
+      +- Relation spark_catalog.default.streaming_sql_golden_object_delete_sink[v#x,b#x] parquet
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_delete_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_delete_sink
 
 
 -- !query

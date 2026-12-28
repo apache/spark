@@ -421,38 +421,44 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
-   * A tag to identify an internal OBJECT equality coercion (SPARK-62160): a cast the analyzer
-   * adds between OBJECTs with matching attribute names, in order, for `=`, `<=>`, and their
-   * negations only. Unlike [[BY_TABLE_INSERTION]] it validates through
-   * `canCastForObjectEquality`, so a user-facing CAST between OBJECT types stays rejected unless
-   * they differ only as `UpCastRule.onlyWidensNullability` allows.
+   * A tag to identify an internal OBJECT comparison coercion (SPARK-62160, SPARK-62161): a cast
+   * the analyzer adds, for the operands of a comparison only, between OBJECTs with matching
+   * attribute names, in order, or between ARRAYs and STRUCTs that contain such OBJECTs. Unlike
+   * [[BY_TABLE_INSERTION]] it validates through `canCastForObjectComparison`, so a user-facing
+   * CAST between OBJECT types stays rejected unless they differ only as
+   * `UpCastRule.onlyWidensNullability` allows.
    */
-  val OBJECT_EQUALITY = TreeNodeTag[Unit]("object_equality")
+  val OBJECT_COMPARISON = TreeNodeTag[Unit]("object_comparison")
 
   /**
-   * Validation for the internal OBJECT equality coercion (SPARK-62160). Accepts only a cast
+   * Validation for the internal OBJECT comparison coercion (SPARK-62160). Accepts only a cast
    * between OBJECTs whose attribute names match in order, with castable corresponding attribute
-   * types. Names are compared case-insensitively whatever `spark.sql.caseSensitive` is set to:
-   * the coercion already matched them under the session's setting, and a plan analyzed under one
-   * setting, such as a view body, must stay valid when this check runs again under the other.
+   * types, also when they are nested in ARRAYs and STRUCTs. Names are compared case-insensitively
+   * whatever `spark.sql.caseSensitive` is set to: the coercion already matched them under the
+   * session's setting, and a plan analyzed under one setting, such as a view body, must stay valid
+   * when this check runs again under the other.
    * Other user-facing CASTs between OBJECT types remain unsupported (SPARK-62168), so this is not
    * part of `canCast`, which only accepts OBJECT types that differ in field metadata and in values
    * that become nullable, also nested ones (`UpCastRule.onlyWidensNullability`).
    */
-  private def canCastForObjectEquality(from: DataType, to: DataType): Boolean =
+  private def canCastForObjectComparison(from: DataType, to: DataType): Boolean = {
+    def canCastValue(
+        from: DataType, fromNullable: Boolean, to: DataType, toNullable: Boolean): Boolean =
+      canCastForObjectComparison(from, to) &&
+        resolvableNullability(fromNullable || forceNullable(from, to), toNullable)
+    def canCastFields(from: Array[StructField], to: Array[StructField]): Boolean =
+      from.length == to.length && from.zip(to).forall { case (f, t) =>
+        canCastValue(f.dataType, f.nullable, t.dataType, t.nullable)
+      }
     (from, to) match {
-      case (f: SqlObjectType, t: SqlObjectType) =>
+      case (SqlObjectType(f), SqlObjectType(t)) =>
         val resolver = org.apache.spark.sql.catalyst.analysis.caseInsensitiveResolution
-        f.fields.length == t.fields.length &&
-          f.fields.zip(t.fields).forall { case (fromField, toField) =>
-            resolver(fromField.name, toField.name) &&
-              canCastForObjectEquality(fromField.dataType, toField.dataType) &&
-              resolvableNullability(
-                fromField.nullable || forceNullable(fromField.dataType, toField.dataType),
-                toField.nullable)
-          }
+        canCastFields(f, t) && f.zip(t).forall { case (l, r) => resolver(l.name, r.name) }
+      case (StructType(f), StructType(t)) => canCastFields(f, t)
+      case (ArrayType(f, fn), ArrayType(t, tn)) => canCastValue(f, fn, t, tn)
       case _ => canCast(from, to)
     }
+  }
 
   /**
    * Whether a valid cast of `from` to `to` returns its input: the types have the same structure,
@@ -1441,8 +1447,8 @@ case class Cast(
         child.dataType, dataType, caseSensitive, Cast.canCastForTableInsertion(_, _, canCastFn))
     } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
       Cast.canCastForAssignment(child.dataType, dataType, caseSensitive, canCastFn)
-    } else if (containsTag(Cast.OBJECT_EQUALITY)) {
-      Cast.canCastForObjectEquality(child.dataType, dataType)
+    } else if (containsTag(Cast.OBJECT_COMPARISON)) {
+      Cast.canCastForObjectComparison(child.dataType, dataType)
     } else {
       canCastFn(child.dataType, dataType)
     }
@@ -2289,7 +2295,7 @@ case class Cast(
             array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
         case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
-        // OBJECT values are struct-shaped rows. Only an assignment (SPARK-62167), the equality
+        // OBJECT values are struct-shaped rows. Only an assignment (SPARK-62167), the comparison
         // coercion (SPARK-62160) or a change of field metadata or nullability, also of nested
         // values (SPARK-62183), casts between OBJECTs, and `checkInputDataTypes` checks that the
         // attributes match by name and order.

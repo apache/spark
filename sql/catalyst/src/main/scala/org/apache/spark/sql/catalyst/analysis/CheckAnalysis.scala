@@ -1047,6 +1047,14 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             // for `partitionSpec` here because `orderSpec` has the type check itself.
             partitionSpec.foreach { p =>
               TypeUtils.tryThrowNotOrderableExpression(p)
+              // OBJECT is orderable, but not supported as a partition key yet (SPARK-62164).
+              if (TypeUtils.hasObjectType(p.dataType)) {
+                p.failAnalysis(
+                  errorClass = "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
+                  messageParameters = Map(
+                    "expr" -> toSQLExpr(p),
+                    "dataType" -> toSQLType(p.dataType)))
+              }
             }
 
           case GlobalLimit(limitExpr, _) => checkLimitLikeClause("limit", limitExpr)

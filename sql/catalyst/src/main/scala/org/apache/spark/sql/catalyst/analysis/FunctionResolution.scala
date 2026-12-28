@@ -255,7 +255,9 @@ class FunctionResolution(
 
   /**
    * Reports a disabled type when a call that found no function would reach one of its builtins
-   * with the type enabled: lookups treat those builtins as absent while the type is disabled.
+   * with the type enabled (see `FunctionRegistry.isObjectFunction` and
+   * `FunctionRegistry.isFileFunction`): lookups treat those builtins as absent while the type is
+   * disabled.
    */
   private[analysis] def checkTypeBuiltinEnabled(nameParts: Seq[String]): Unit = {
     if (v1SessionCatalog.disabledTypeBuiltin(nameParts.last) &&
