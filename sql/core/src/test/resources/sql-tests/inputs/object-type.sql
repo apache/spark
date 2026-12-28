@@ -230,6 +230,37 @@ SELECT l.id
     ON object('a', IF(1 = 1, l.id, NULL)) = object('a', IF(r.id = 1, NULL, r.id))
   ORDER BY l.id;
 
+-- GROUP BY and DISTINCT compare OBJECT values by their attributes (SPARK-62162).
+SET spark.sql.objectType.enabled=true;
+SET spark.sql.caseSensitive=false;
+CREATE TEMPORARY VIEW object_groups AS
+  SELECT v, object('a', v, 's', s) AS o
+  FROM VALUES (1, 'x'), (1, 'x'), (2, NULL), (2, NULL), (2, 'x') AS t(v, s);
+SELECT o, count(*) FROM object_groups GROUP BY o;
+SELECT o.a, count(*) FROM object_groups GROUP BY o HAVING o.s = 'x';
+SELECT o.a, count(*) FROM object_groups GROUP BY o.a;
+SELECT DISTINCT o FROM object_groups;
+SELECT count(DISTINCT o), count(DISTINCT v) FROM object_groups;
+SELECT o FROM object_groups UNION SELECT o FROM object_groups;
+SELECT array(o), count(*) FROM object_groups GROUP BY array(o);
+SELECT hash(o) = hash(named_struct('a', o.a, 's', o.s)) FROM object_groups WHERE v = 1;
+-- ASSERT: a NULL OBJECT and an OBJECT with NULL attributes are different groups.
+SELECT o, count(*)
+  FROM VALUES (object('a', CAST(NULL AS INT))), (NULL), (NULL) AS t(o) GROUP BY o;
+-- ASSERT: equal attribute values are in one group.
+SELECT o, count(*) FROM (SELECT object('d', d) AS o FROM VALUES (0.0D), (-0.0D) AS t(d)) GROUP BY o;
+SELECT o, count(*) FROM (SELECT object('m', m) AS o
+  FROM VALUES (map('a', 1, 'b', 2)), (map('b', 2, 'a', 1)) AS t(m)) GROUP BY o;
+SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
+  FROM VALUES ('a'), ('A') AS t(s)) GROUP BY o;
+-- ASSERT ERROR: an OBJECT is not determined by one of its attributes.
+SELECT o FROM object_groups GROUP BY o.a;
+-- ASSERT ERROR: a VARIANT attribute cannot be grouped.
+SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o;
+-- ASSERT ERROR: a window partition is sorted, and OBJECT has no ordering.
+SELECT count(*) OVER (PARTITION BY o) FROM object_groups;
+DROP VIEW object_groups;
+
 -- NULLIF and USING with OBJECT equality.
 SELECT NULLIF(object('a', 1), object('a', 1)), NULLIF(object('a', 1), object('a', 2));
 SELECT o FROM (SELECT object('a', 1) AS o) l JOIN (SELECT object('a', 1L) AS o) r USING (o);

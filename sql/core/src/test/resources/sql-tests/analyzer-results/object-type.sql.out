@@ -1704,6 +1704,242 @@ Sort [id#xL ASC NULLS FIRST], true
 
 
 -- !query
+SET spark.sql.objectType.enabled=true
+-- !query analysis
+SetCommand (spark.sql.objectType.enabled,Some(true))
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query analysis
+SetCommand (spark.sql.caseSensitive,Some(false))
+
+
+-- !query
+CREATE TEMPORARY VIEW object_groups AS
+  SELECT v, object('a', v, 's', s) AS o
+  FROM VALUES (1, 'x'), (1, 'x'), (2, NULL), (2, NULL), (2, 'x') AS t(v, s)
+-- !query analysis
+CreateViewCommand `object_groups`, SELECT v, object('a', v, 's', s) AS o
+  FROM VALUES (1, 'x'), (1, 'x'), (2, NULL), (2, NULL), (2, 'x') AS t(v, s), false, false, LocalTempView, UNSUPPORTED, true
+   +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+      +- SubqueryAlias t
+         +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT o, count(*) FROM object_groups GROUP BY o
+-- !query analysis
+Aggregate [o#x], [o#x, count(1) AS count(1)#xL]
++- SubqueryAlias object_groups
+   +- View (`object_groups`, [v#x, o#x])
+      +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+         +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+            +- SubqueryAlias t
+               +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT o.a, count(*) FROM object_groups GROUP BY o HAVING o.s = 'x'
+-- !query analysis
+Project [a#x, count(1)#xL]
++- Filter (o#x.s = x)
+   +- Aggregate [o#x], [o#x.a AS a#x, count(1) AS count(1)#xL, o#x]
+      +- SubqueryAlias object_groups
+         +- View (`object_groups`, [v#x, o#x])
+            +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+               +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT o.a, count(*) FROM object_groups GROUP BY o.a
+-- !query analysis
+Aggregate [o#x.a], [o#x.a AS a#x, count(1) AS count(1)#xL]
++- SubqueryAlias object_groups
+   +- View (`object_groups`, [v#x, o#x])
+      +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+         +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+            +- SubqueryAlias t
+               +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT DISTINCT o FROM object_groups
+-- !query analysis
+Distinct
++- Project [o#x]
+   +- SubqueryAlias object_groups
+      +- View (`object_groups`, [v#x, o#x])
+         +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+            +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT count(DISTINCT o), count(DISTINCT v) FROM object_groups
+-- !query analysis
+Aggregate [count(distinct o#x) AS count(DISTINCT o)#xL, count(distinct v#x) AS count(DISTINCT v)#xL]
++- SubqueryAlias object_groups
+   +- View (`object_groups`, [v#x, o#x])
+      +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+         +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+            +- SubqueryAlias t
+               +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT o FROM object_groups UNION SELECT o FROM object_groups
+-- !query analysis
+Distinct
++- Union false, false
+   :- Project [o#x]
+   :  +- SubqueryAlias object_groups
+   :     +- View (`object_groups`, [v#x, o#x])
+   :        +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+   :           +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+   :              +- SubqueryAlias t
+   :                 +- LocalRelation [v#x, s#x]
+   +- Project [o#x]
+      +- SubqueryAlias object_groups
+         +- View (`object_groups`, [v#x, o#x])
+            +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+               +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT array(o), count(*) FROM object_groups GROUP BY array(o)
+-- !query analysis
+Aggregate [array(o#x)], [array(o#x) AS array(o)#x, count(1) AS count(1)#xL]
++- SubqueryAlias object_groups
+   +- View (`object_groups`, [v#x, o#x])
+      +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+         +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+            +- SubqueryAlias t
+               +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT hash(o) = hash(named_struct('a', o.a, 's', o.s)) FROM object_groups WHERE v = 1
+-- !query analysis
+Project [(hash(o#x, 42) = hash(named_struct(a, o#x.a, s, o#x.s), 42)) AS (hash(o) = hash(named_struct(a, o.a, s, o.s)))#x]
++- Filter (v#x = 1)
+   +- SubqueryAlias object_groups
+      +- View (`object_groups`, [v#x, o#x])
+         +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+            +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT o, count(*)
+  FROM VALUES (object('a', CAST(NULL AS INT))), (NULL), (NULL) AS t(o) GROUP BY o
+-- !query analysis
+Aggregate [o#x], [o#x, count(1) AS count(1)#xL]
++- SubqueryAlias t
+   +- LocalRelation [o#x]
+
+
+-- !query
+SELECT o, count(*) FROM (SELECT object('d', d) AS o FROM VALUES (0.0D), (-0.0D) AS t(d)) GROUP BY o
+-- !query analysis
+Aggregate [o#x], [o#x, count(1) AS count(1)#xL]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [object(d, d#x) AS o#x]
+      +- SubqueryAlias t
+         +- LocalRelation [d#x]
+
+
+-- !query
+SELECT o, count(*) FROM (SELECT object('m', m) AS o
+  FROM VALUES (map('a', 1, 'b', 2)), (map('b', 2, 'a', 1)) AS t(m)) GROUP BY o
+-- !query analysis
+Aggregate [o#x], [o#x, count(1) AS count(1)#xL]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [object(m, m#x) AS o#x]
+      +- SubqueryAlias t
+         +- LocalRelation [m#x]
+
+
+-- !query
+SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
+  FROM VALUES ('a'), ('A') AS t(s)) GROUP BY o
+-- !query analysis
+Aggregate [o#x], [lower(o#x.s) AS lower(o.s)#x, count(1) AS count(1)#xL]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [object(s, collate(s#x, UTF8_LCASE)) AS o#x]
+      +- SubqueryAlias t
+         +- LocalRelation [s#x]
+
+
+-- !query
+SELECT o FROM object_groups GROUP BY o.a
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"o\"",
+    "expressionAnyValue" : "\"any_value(o)\""
+  }
+}
+
+
+-- !query
+SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+  "sqlState" : "42822",
+  "messageParameters" : {
+    "dataType" : "\"OBJECT<v: VARIANT NOT NULL>\"",
+    "sqlExpr" : "\"o\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 74,
+    "stopIndex" : 74,
+    "fragment" : "o"
+  } ]
+}
+
+
+-- !query
+SELECT count(*) OVER (PARTITION BY o) FROM object_groups
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+  "sqlState" : "42822",
+  "messageParameters" : {
+    "expr" : "\"o\"",
+    "exprType" : "\"OBJECT<a: INT NOT NULL, s: STRING>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 36,
+    "stopIndex" : 36,
+    "fragment" : "o"
+  } ]
+}
+
+
+-- !query
+DROP VIEW object_groups
+-- !query analysis
+DropTempViewCommand object_groups, false
+
+
+-- !query
 SELECT NULLIF(object('a', 1), object('a', 1)), NULLIF(object('a', 1), object('a', 2))
 -- !query analysis
 Project [nullif(object(a, 1), object(a, 1)) AS nullif(object(a, 1), object(a, 1))#x, nullif(object(a, 1), object(a, 2)) AS nullif(object(a, 1), object(a, 2))#x]
