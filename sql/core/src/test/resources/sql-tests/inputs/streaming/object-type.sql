@@ -82,6 +82,20 @@ SELECT v, b FROM streaming_sql_golden_object_pick_sink ORDER BY v;
 
 DROP TABLE streaming_sql_golden_object_pick_sink;
 
+-- A CAST that only makes an attribute nullable.
+DROP TABLE IF EXISTS streaming_sql_golden_object_cast_sink;
+CREATE TABLE streaming_sql_golden_object_cast_sink (v INT, a INT) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_cast_flow AS
+INSERT INTO streaming_sql_golden_object_cast_sink BY NAME
+SELECT v, CAST(object('a', coalesce(v, 0)) AS OBJECT<a INT>).a AS a
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_cast_flow;
+SELECT v, a FROM streaming_sql_golden_object_cast_sink ORDER BY v;
+
+DROP TABLE streaming_sql_golden_object_cast_sink;
+
 DROP TABLE streaming_sql_golden_object_eq_sink;
 DROP TABLE streaming_sql_golden_object_eqns_sink;
 

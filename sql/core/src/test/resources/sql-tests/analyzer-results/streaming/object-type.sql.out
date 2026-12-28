@@ -295,6 +295,52 @@ DropTable false, false
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_cast_sink
+-- !query analysis
+DropTable true, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_cast_sink
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_cast_sink (v INT, a INT) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_golden_object_cast_sink`, false
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_cast_flow AS
+INSERT INTO streaming_sql_golden_object_cast_sink BY NAME
+SELECT v, CAST(object('a', coalesce(v, 0)) AS OBJECT<a INT>).a AS a
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+-- !query analysis
+~Project [v#x, cast(object(a, coalesce(v#x, 0)) as object<a:int>).a AS a#x]
++- ~SubqueryAlias spark_catalog.default.streaming_sql_golden_object_enabled_source
+   +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_golden_object_enabled_source], [v#x], name=<Unassigned>
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_cast_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT v, a FROM streaming_sql_golden_object_cast_sink ORDER BY v
+-- !query analysis
+Sort [v#x ASC NULLS FIRST], true
++- Project [v#x, a#x]
+   +- SubqueryAlias spark_catalog.default.streaming_sql_golden_object_cast_sink
+      +- Relation spark_catalog.default.streaming_sql_golden_object_cast_sink[v#x,a#x] parquet
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_cast_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_cast_sink
+
+
+-- !query
 DROP TABLE streaming_sql_golden_object_eq_sink
 -- !query analysis
 DropTable false, false

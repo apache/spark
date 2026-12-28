@@ -250,6 +250,14 @@ class SqlObjectOrderingSuite
         }
       }
     }
+    // The attribute of the column is nullable, the attributes of the listed values are not.
+    withAttributes("a")(Some("2"), Some("1"), Some("2"), Some("NULL")) {
+      withAndWithoutCodegen {
+        checkAnswer(
+          sql("SELECT * FROM t PIVOT (count(id) FOR o IN (object('a', 1), object('a', 2) AS two))"),
+          Row(1, 2))
+      }
+    }
   }
 
   test("SPARK-62161: range partitioning by OBJECT values") {
