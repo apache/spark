@@ -67,6 +67,19 @@ SELECT v, b FROM streaming_sql_golden_object_pick_sink ORDER BY v;
 
 DROP TABLE streaming_sql_golden_object_pick_sink;
 
+DROP TABLE IF EXISTS streaming_sql_golden_object_delete_sink;
+CREATE TABLE streaming_sql_golden_object_delete_sink (v INT, b BOOLEAN) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_delete_flow AS
+INSERT INTO streaming_sql_golden_object_delete_sink BY NAME
+SELECT v, object_delete(object('a', v, 'b', v * 10), 'a') = object('b', 10) AS b
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_delete_flow;
+SELECT v, b FROM streaming_sql_golden_object_delete_sink ORDER BY v;
+
+DROP TABLE streaming_sql_golden_object_delete_sink;
+
 DROP TABLE streaming_sql_golden_object_eq_sink;
 DROP TABLE streaming_sql_golden_object_eqns_sink;
 
