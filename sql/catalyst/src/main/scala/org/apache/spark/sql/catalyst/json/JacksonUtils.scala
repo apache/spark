@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.errors.QueryErrorsBase
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 object JacksonUtils extends QueryErrorsBase {
@@ -38,6 +39,7 @@ object JacksonUtils extends QueryErrorsBase {
 
   def verifyType(name: String, dataType: DataType): TypeCheckResult = {
     dataType match {
+      case UuidType if !SQLConf.get.isUuidTypeEnabled => cannotConvertToJson(name, dataType)
       case NullType | _: AtomicType | CalendarIntervalType => TypeCheckSuccess
 
       case st: StructType =>

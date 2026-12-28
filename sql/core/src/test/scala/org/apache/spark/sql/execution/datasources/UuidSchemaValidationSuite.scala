@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType,
@@ -133,6 +134,98 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
         DataSource.validateSchema("JSON", schema, SQLConf.get)
       }
       assert(error.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+    }
+  }
+
+  test("SPARK-62609: JSON output through RDDs uses the driver's UUID preview setting") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { path =>
+        val id = "00112233-4455-6677-8899-aabbccddeeff"
+        val expected = s"""{"id":"$id"}"""
+        sql(s"SELECT UUID '$id' AS id").write.parquet(path.getCanonicalPath)
+        for (dt <- Seq(UuidType, new ParquetUuidTestUDT)) {
+          val df = spark.read.schema(new StructType().add("id", dt)).parquet(path.getCanonicalPath)
+          val json = df.toJSON
+          assert(json.rdd.collect().toSeq == Seq(expected))
+          assert(json.toJavaRDD.collect().get(0) == expected)
+        }
+        val rows = spark.read.parquet(path.getCanonicalPath).selectExpr(
+          "to_json(named_struct('id', id))", "json_array(id)", "json_object('id': id)")
+        val expectedRow = Row(expected, s"""["$id"]""", expected)
+        assert(rows.rdd.collect().toSeq == Seq(expectedRow))
+        assert(rows.toJavaRDD.collect().get(0) == expectedRow)
+      }
+    }
+  }
+
+  test("SPARK-62609: JSON functions reject disabled UUIDs before overwriting files") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { path =>
+        val id = "00112233-4455-6677-8899-aabbccddeeff"
+        sql(s"SELECT UUID '$id' AS id").write.parquet(path.getCanonicalPath)
+        val df = spark.read.parquet(path.getCanonicalPath)
+        val enabled = df.toJSON
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+          for (expr <- Seq("to_json(named_struct('id', id))", "json_array(id)",
+              "json_object('id': id)")) {
+            val e = intercept[AnalysisException](df.selectExpr(expr).queryExecution.analyzed)
+            assert(e.getCondition == "DATATYPE_MISMATCH.CANNOT_CONVERT_TO_JSON", e)
+          }
+          withTempPath { existing =>
+            spark.range(2).write.parquet(existing.getCanonicalPath)
+            val e = intercept[AnalysisException] {
+              df.selectExpr("to_json(named_struct('id', id)) AS j")
+                .write.mode("overwrite").parquet(existing.getCanonicalPath)
+            }
+            assert(e.getCondition == "DATATYPE_MISMATCH.CANNOT_CONVERT_TO_JSON", e)
+            checkAnswer(spark.read.parquet(existing.getCanonicalPath), spark.range(2).toDF())
+          }
+          assert(enabled.collect().toSeq == Seq(s"""{"id":"$id"}"""))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: Dataset.toJSON preserves disabled UUID errors for plain and UDT inputs") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { path =>
+        sql("SELECT UUID '00112233-4455-6677-8899-aabbccddeeff' AS id")
+          .write.parquet(path.getCanonicalPath)
+        val df = spark.read.parquet(path.getCanonicalPath)
+        val schema = new StructType().add("id", new ParquetUuidTestUDT)
+        val wrapped = spark.read.schema(schema).parquet(path.getCanonicalPath)
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+          checkError(
+            exception = intercept[AnalysisException](df.toJSON),
+            condition = "UNSUPPORTED_UUID_TYPE")
+          val json = wrapped.toJSON
+          checkError(
+            exception = intercept[SparkRuntimeException](json.collect()),
+            condition = "UNSUPPORTED_JSON_VALUE_TYPE",
+            parameters = Map("dataType" -> "\"UUID\""))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: JSON Dataset and RDD readers reject disabled UUID schemas immediately") {
+    import testImplicits._
+    val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    val input = Seq(s"""{"id":"$id"}""").toDS()
+    for (dt <- Seq(UuidType, new ParquetUuidTestUDT)) {
+      val schema = new StructType().add("id", dt)
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        checkError(
+          exception = intercept[AnalysisException](spark.read.schema(schema).json(input)),
+          condition = "UNSUPPORTED_UUID_TYPE")
+        checkError(
+          exception = intercept[AnalysisException](spark.read.schema(schema).json(input.rdd)),
+          condition = "UNSUPPORTED_UUID_TYPE")
+      }
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+        checkAnswer(spark.read.schema(schema).json(input), Row(id))
+        checkAnswer(spark.read.schema(schema).json(input.rdd), Row(id))
+      }
     }
   }
 

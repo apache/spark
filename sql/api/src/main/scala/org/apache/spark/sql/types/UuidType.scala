@@ -24,8 +24,8 @@ import org.apache.spark.annotation.Unstable
  *
  * The external JVM value is `java.util.UUID`. Internally, all 128 bits are stored as 16
  * big-endian bytes. Enable the preview with `spark.sql.uuidType.enabled` before using UUID values
- * in schemas or queries. See the SQL data source documentation for supported formats. Use the
- * singleton `DataTypes.UuidType`.
+ * in schemas or queries. Only Parquet and JSON support UUID data columns. UUID partition columns
+ * are unsupported. Use the singleton `DataTypes.UuidType`.
  *
  * @since 4.5.0
  */

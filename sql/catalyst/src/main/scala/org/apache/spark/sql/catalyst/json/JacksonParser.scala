@@ -260,9 +260,13 @@ class JacksonParser(
   private val decimalParser = ExprUtils.getDecimalParser(options.locale)
 
   private def invalidString(parser: JsonParser, dataType: DataType): Nothing = {
-    // An array element has no field name. Identify it by its JSON pointer in FAILFAST.
-    val name = Option(parser.currentName).getOrElse(
-      parser.getParsingContext.pathAsPointer().toString)
+    // Only FAILFAST reports the field name. An array element has no name, so use its pointer.
+    val field = parser.currentName
+    val name = if (field == null && options.parseMode == FailFastMode) {
+      parser.getParsingContext.pathAsPointer().toString
+    } else {
+      field
+    }
     throw StringAsDataTypeException(name, parser.getText, dataType)
   }
 

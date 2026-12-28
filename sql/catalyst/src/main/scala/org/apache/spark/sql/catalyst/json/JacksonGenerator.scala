@@ -27,7 +27,6 @@ import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.VariantVal
 
@@ -41,7 +40,13 @@ import org.apache.spark.unsafe.types.VariantVal
 class JacksonGenerator(
     dataType: DataType,
     writer: Writer,
-    options: JSONOptions) {
+    options: JSONOptions,
+    allowUuid: Boolean) {
+  // JSON expressions and file writes validate their input on the driver. Dataset.toJSON
+  // passes its own decision because an RDD action need not propagate the session SQLConf.
+  def this(dataType: DataType, writer: Writer, options: JSONOptions) =
+    this(dataType, writer, options, allowUuid = true)
+
   // A `ValueWriter` is responsible for writing a field of an `InternalRow` to appropriate
   // JSON data. Here we are using `SpecializedGetters` rather than `InternalRow` so that
   // we can directly access data in `ArrayData` without the help of `SpecificMutableRow`.
@@ -217,7 +222,7 @@ class JacksonGenerator(
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeBinary(row.getBinary(ordinal))
 
-    case UuidType if SQLConf.get.isUuidTypeEnabled =>
+    case UuidType if allowUuid =>
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeString(UuidUtils.fromBytes(row.getBinary(ordinal)).toString)
 

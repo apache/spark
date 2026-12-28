@@ -124,6 +124,7 @@ abstract class JsonSuite
       assert(error.getCondition == "MALFORMED_RECORD_IN_PARSING.CANNOT_PARSE_STRING_AS_DATATYPE")
       for ((json, schema, field) <- Seq(
           ("""["bad"]""", "ARRAY<UUID>", "`/0`"),
+          ("""["bad"]""", "ARRAY<FLOAT>", "`/0`"),
           ("""["bad"]""", "ARRAY<DOUBLE>", "`/0`"),
           ("""{"a..b":"bad"}""", "`a..b` UUID", "`a..b`"),
           ("""{"a`b":"bad"}""", "`a``b` UUID", "`a``b`"))) {

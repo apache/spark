@@ -1023,8 +1023,8 @@ object SQLConf {
       .internal()
       .doc("When true, enables the SQL functions uuidv4, uuidv7, uuid_extract_version and " +
         "uuid_extract_timestamp, as well as preview UUID schemas, JVM values, SQL typed literals " +
-        "and explicit character casts. See the SQL data source documentation for UUID support " +
-        "in each file format. " +
+        "and explicit character casts. Only Parquet and JSON support UUID data columns. " +
+        "UUID partition columns are unsupported. " +
         "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
