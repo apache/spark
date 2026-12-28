@@ -90,7 +90,8 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
       case _ => super.inputToSQLNoBool(input)
     }
 
-    private def booleanInAsBit: Boolean = !SQLConf.get.legacyMsSqlServerBooleanInPushdownEnabled
+    // Read once, so every guard of one compilation sees the same value.
+    private val booleanInAsBit = !SQLConf.get.legacyMsSqlServerBooleanInPushdownEnabled
 
     // Matches an IN with any predicate operand, boolean literals included (they are predicates).
     private def hasInWithPredicateOperand(e: Expression): Boolean = e match {
