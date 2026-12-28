@@ -1880,11 +1880,12 @@ class Dataset[T] private[sql](
   override def toJSON: Dataset[String] = {
     val rowSchema = exprEnc.schema
     val sessionLocalTimeZone = sparkSession.sessionState.conf.sessionLocalTimeZone
+    val allowUuid = sparkSession.sessionState.conf.isUuidTypeEnabled
     mapPartitions { iter =>
       val writer = new CharArrayWriter()
       // create the Generator without separator inserted between 2 records
       val gen = new JacksonGenerator(rowSchema, writer,
-        new JSONOptions(Map.empty[String, String], sessionLocalTimeZone))
+        new JSONOptions(Map.empty[String, String], sessionLocalTimeZone), allowUuid)
 
       new NextIterator[String] {
         private val toRow = exprEnc.createSerializer()
