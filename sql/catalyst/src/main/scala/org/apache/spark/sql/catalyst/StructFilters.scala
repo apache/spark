@@ -22,7 +22,7 @@ import scala.util.Try
 import org.apache.spark.sql.catalyst.StructFilters._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{BooleanType, StructType}
+import org.apache.spark.sql.types.{BooleanType, StructType, UserDefinedType, UuidType}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -63,7 +63,9 @@ abstract class StructFilters(pushedFilters: Seq[sources.Filter], schema: StructT
     val reducedExpr = filters
       .sortBy(_.references.length)
       .flatMap(filterToExpression(_, toRef))
-      .reduce(And)
+      // If no predicate can run in the parser, let Spark evaluate the original filter.
+      .reduceOption(And)
+      .getOrElse(Literal.TrueLiteral)
     Predicate.create(reducedExpr)
   }
 
@@ -78,9 +80,19 @@ abstract class StructFilters(pushedFilters: Seq[sources.Filter], schema: StructT
 }
 
 object StructFilters {
-  private def checkFilterRefs(filter: sources.Filter, fieldNames: Set[String]): Boolean = {
+  private def checkFilterRefs(filter: sources.Filter, schema: StructType): Boolean = {
     // The names have been normalized and case sensitivity is not a concern here.
-    filter.references.forall(fieldNames.contains)
+    filter.references.forall { name =>
+      schema.getFieldIndex(name).exists { index =>
+        schema(index).dataType match {
+          // FileScanBuilder also converts pushed filters to V2 predicates on the driver.
+          // Reconstructing a UDT value as a native UUID there can fail before the scan.
+          case udt: UserDefinedType[_] if udt.userClass == classOf[java.util.UUID] =>
+            filter.isInstanceOf[sources.IsNull] || filter.isInstanceOf[sources.IsNotNull]
+          case _ => true
+        }
+      }
+    }
   }
 
   /**
@@ -90,16 +102,20 @@ object StructFilters {
    * @return a sub-set of `filters` that can be handled by the datasource.
    */
   def pushedFilters(filters: Array[sources.Filter], schema: StructType): Array[sources.Filter] = {
-    val fieldNames = schema.fieldNames.toSet
-    filters.filter(checkFilterRefs(_, fieldNames))
+    filters.filter(checkFilterRefs(_, schema))
   }
 
   private def zip[A, B](a: Option[A], b: Option[B]): Option[(A, B)] = {
     a.zip(b)
   }
 
-  private def toLiteral(value: Any): Option[Literal] = {
-    Try(Literal(value)).toOption
+  private def toLiteral(ref: BoundReference, value: Any): Option[Literal] = {
+    // A UDT can expose java.util.UUID while storing text or a different byte order.
+    // Only a native UUID field can be compared directly with the native literal.
+    value match {
+      case _: java.util.UUID if ref.dataType != UuidType => None
+      case _ => Try(Literal(value)).toOption
+    }
   }
 
   /**
@@ -114,7 +130,7 @@ object StructFilters {
       filter: sources.Filter,
       toRef: String => Option[BoundReference]): Option[Expression] = {
     def zipAttributeAndValue(name: String, value: Any): Option[(BoundReference, Literal)] = {
-      zip(toRef(name), toLiteral(value))
+      toRef(name).flatMap(ref => toLiteral(ref, value).map(ref -> _))
     }
     def translate(filter: sources.Filter): Option[Expression] = filter match {
       case sources.And(left, right) =>
@@ -132,11 +148,9 @@ object StructFilters {
       case sources.IsNotNull(attribute) =>
         toRef(attribute).map(IsNotNull)
       case sources.In(attribute, values) =>
-        val literals = values.toImmutableArraySeq.flatMap(toLiteral)
-        if (literals.length == values.length) {
-          toRef(attribute).map(In(_, literals))
-        } else {
-          None
+        toRef(attribute).flatMap { ref =>
+          val literals = values.toImmutableArraySeq.flatMap(toLiteral(ref, _))
+          Option.when(literals.length == values.length)(In(ref, literals))
         }
       case sources.GreaterThan(attribute, value) =>
         zipAttributeAndValue(attribute, value).map(GreaterThan.tupled)
