@@ -11093,6 +11093,11 @@
           "Update column nullability for MySQL and MS SQL Server."
         ]
       },
+      "WINDOW_PARTITION_BY_OBJECT" : {
+        "message" : [
+          "Cannot use expressions that contain OBJECT values in the PARTITION BY clause of a window, but the type of expression <expr> is <dataType>."
+        ]
+      },
       "WRITE_FOR_BINARY_SOURCE" : {
         "message" : [
           "Write for the binary file data source."
