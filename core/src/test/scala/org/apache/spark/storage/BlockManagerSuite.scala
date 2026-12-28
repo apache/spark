@@ -2069,24 +2069,58 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
   test("fetch remote block to local disk if block size is larger than threshold") {
     conf.set(MAX_REMOTE_BLOCK_SIZE_FETCH_TO_MEM, 1000L)
 
-    val mockBlockManagerMaster = mock(classOf[BlockManagerMaster])
-    val mockBlockTransferService = new MockBlockTransferService(0)
-    val blockLocations = Seq(BlockManagerId("id-0", "host-0", 1))
-    val blockStatus = BlockStatus(StorageLevel.DISK_ONLY, 0L, 2000L)
+    Seq(
+      BlockStatus(StorageLevel.DISK_ONLY, 0L, 2000L),
+      BlockStatus(StorageLevel.MEMORY_ONLY, 2000L, 0L),
+      BlockStatus(StorageLevel.MEMORY_AND_DISK, 800L, 2000L),
+      BlockStatus(StorageLevel.MEMORY_AND_DISK_SER, 2000L, 800L),
+    ).foreach { blockStatus =>
+      val mockBlockManagerMaster = mock(classOf[BlockManagerMaster])
+      val mockBlockTransferService = new MockBlockTransferService(0)
+      val blockLocations = Seq(BlockManagerId("id-0", "host-0", 1))
 
-    when(mockBlockManagerMaster.getLocationsAndStatus(mc.any[BlockId], mc.any[String])).thenReturn(
-      Option(BlockLocationsAndStatus(blockLocations, blockStatus, None)))
-    when(mockBlockManagerMaster.getLocations(mc.any[BlockId])).thenReturn(blockLocations)
+      when(mockBlockManagerMaster.getLocationsAndStatus(mc.any[BlockId], mc.any[String]))
+        .thenReturn(Option(BlockLocationsAndStatus(blockLocations, blockStatus, None)))
+      when(mockBlockManagerMaster.getLocations(mc.any[BlockId])).thenReturn(blockLocations)
 
-    val store = makeBlockManager(8000, "executor1", mockBlockManagerMaster,
-      transferService = Option(mockBlockTransferService))
-    val block = store.getRemoteBytes("item")
-      .asInstanceOf[Option[ByteBuffer]]
+      val store = makeBlockManager(8000, "executor1", mockBlockManagerMaster,
+        transferService = Option(mockBlockTransferService))
+      val block = store.getRemoteBytes("item")
+        .asInstanceOf[Option[ByteBuffer]]
 
-    assert(block.isDefined)
-    assert(mockBlockTransferService.numCalls === 1)
-    // assert FileManager is not null if the block size is larger than threshold.
-    assert(mockBlockTransferService.tempFileManager === store.remoteBlockTempFileManager)
+      assert(block.isDefined)
+      assert(mockBlockTransferService.numCalls === 1)
+      // assert FileManager is not null if the block size is larger than threshold.
+      assert(mockBlockTransferService.tempFileManager === store.remoteBlockTempFileManager)
+    }
+  }
+
+  test("fetch remote block directly if block size is smaller or equal than threshold") {
+    conf.set(MAX_REMOTE_BLOCK_SIZE_FETCH_TO_MEM, 1000L)
+
+    Seq(
+      BlockStatus(StorageLevel.DISK_ONLY, 0L, 800L),
+      BlockStatus(StorageLevel.MEMORY_ONLY, 800L, 0L),
+      BlockStatus(StorageLevel.MEMORY_AND_DISK, 2000L, 800L),
+      BlockStatus(StorageLevel.MEMORY_AND_DISK_SER, 800L, 2000L),
+    ).foreach { blockStatus =>
+      val mockBlockManagerMaster = mock(classOf[BlockManagerMaster])
+      val mockBlockTransferService = new MockBlockTransferService(0)
+      val blockLocations = Seq(BlockManagerId("id-0", "host-0", 1))
+
+      when(mockBlockManagerMaster.getLocationsAndStatus(mc.any[BlockId], mc.any[String]))
+        .thenReturn(Option(BlockLocationsAndStatus(blockLocations, blockStatus, None)))
+      when(mockBlockManagerMaster.getLocations(mc.any[BlockId])).thenReturn(blockLocations)
+
+      val store = makeBlockManager(8000, "executor1", mockBlockManagerMaster,
+        transferService = Option(mockBlockTransferService))
+      val block = store.getRemoteBytes("item")
+        .asInstanceOf[Option[ByteBuffer]]
+
+      assert(block.isDefined)
+      assert(mockBlockTransferService.numCalls === 1)
+      assert(mockBlockTransferService.tempFileManager === null)
+    }
   }
 
   test("query locations of blockIds") {
