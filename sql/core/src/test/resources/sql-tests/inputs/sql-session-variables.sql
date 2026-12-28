@@ -430,6 +430,21 @@ DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', CAS
 DECLARE OR REPLACE VARIABLE var1 ARRAY<STRUCT<a: INT NOT NULL>>;
 SET VARIABLE var1 = array(named_struct('a', CAST(NULL AS INT)));
 SET VARIABLE var1 = array(named_struct('a', 1), NULL);
+DECLARE OR REPLACE VARIABLE var1 MAP<STRUCT<a: INT NOT NULL>, INT>;
+SET VARIABLE var1 = map(named_struct('a', nullif(1, 2)), 1);
+SET VARIABLE var1 = map(named_struct('a', nullif(1, 1)), 1);
+
+-- A TRY_CAST that fails in the field; the message names the column of the query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1);
+SET VARIABLE (var1) =
+  (SELECT try_cast(named_struct('a', id + 3000000000) AS STRUCT<a: INT>) FROM range(1));
+SELECT var1.a, var1 IS NULL;
+
+-- A NOT NULL field of type VARIANT
+DECLARE OR REPLACE VARIABLE var1 STRUCT<v: VARIANT NOT NULL, i: BIGINT NOT NULL>
+  = named_struct('v', CAST(1 AS VARIANT), 'i', 1);
+SELECT CAST(var1.v AS INT), var1.i;
+SET VARIABLE var1 = named_struct('v', CAST(2 AS VARIANT), 'i', 2);
 
 -- One of several targets
 DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1);

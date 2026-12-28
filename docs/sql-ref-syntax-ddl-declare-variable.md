@@ -60,7 +60,9 @@ DECLARE [ OR REPLACE ] [ VAR | VARIABLE ]
     An optional expression used to initialize the value of the variable after declaration.
     The expression is re-evaluated whenever the variable is reset to `DEFAULT` using
     [SET VAR](sql-ref-syntax-aux-set-var.html).
-    If `data_type` is specified `default_expr` must be castable to the variable type.
+    If `data_type` is specified `default_expr` must be castable to the variable type, ignoring
+    `NOT NULL` on nested fields, and the declaration fails if the value is `NULL` in a nested field
+    that is declared as `NOT NULL` in the variable type.
     If `data_type` is not specified you must specify a default and its type will become the type of
     the variable. All fields, array elements and map values of such a type can be `NULL`, even if
     those of the default cannot.

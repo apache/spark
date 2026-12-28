@@ -2565,6 +2565,87 @@ SetVariable [variablereference(system.session.var1=NULL)]
 
 
 -- !query
+DECLARE OR REPLACE VARIABLE var1 MAP<STRUCT<a: INT NOT NULL>, INT>
+-- !query analysis
+CreateVariable default(null, sql='null'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var1
+
+
+-- !query
+SET VARIABLE var1 = map(named_struct('a', nullif(1, 2)), 1)
+-- !query analysis
+SetVariable [variablereference(system.session.var1=NULL)]
++- Project [assertnestednotnull(var1#x) AS var1#x]
+   +- Project [map(named_struct(a, nullif(1, 2)), 1) AS var1#x]
+      +- OneRowRelation
+
+
+-- !query
+SET VARIABLE var1 = map(named_struct('a', nullif(1, 1)), 1)
+-- !query analysis
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\nkey\na\n"
+  }
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1)
+-- !query analysis
+CreateVariable default(assertnestednotnull(cast(named_struct(a, 1) as struct<a:int>)), sql='named_struct('a', 1)'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var1
+
+
+-- !query
+SET VARIABLE (var1) =
+  (SELECT try_cast(named_struct('a', id + 3000000000) AS STRUCT<a: INT>) FROM range(1))
+-- !query analysis
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+SELECT var1.a, var1 IS NULL
+-- !query analysis
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', 1)).a AS a#x, isnull(variablereference(system.session.var1=NAMED_STRUCT('a', 1))) AS (variablereference(system.session.var1=NAMED_STRUCT('a', 1)) IS NULL)#x]
++- OneRowRelation
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<v: VARIANT NOT NULL, i: BIGINT NOT NULL>
+  = named_struct('v', CAST(1 AS VARIANT), 'i', 1)
+-- !query analysis
+CreateVariable default(assertnestednotnull(cast(named_struct(v, cast(1 as variant), i, 1) as struct<v:variant,i:bigint>)), sql='named_struct('v', CAST(1 AS VARIANT), 'i', 1)'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var1
+
+
+-- !query
+SELECT CAST(var1.v AS INT), var1.i
+-- !query analysis
+Project [cast(variablereference(system.session.var1=NAMED_STRUCT('v', PARSE_JSON('1'), 'i', 1L)).v as int) AS CAST(variablereference(system.session.var1=NAMED_STRUCT('v', PARSE_JSON('1'), 'i', 1L)).v AS INT)#x, variablereference(system.session.var1=NAMED_STRUCT('v', PARSE_JSON('1'), 'i', 1L)).i AS i#xL]
++- OneRowRelation
+
+
+-- !query
+SET VARIABLE var1 = named_struct('v', CAST(2 AS VARIANT), 'i', 2)
+-- !query analysis
+SetVariable [variablereference(system.session.var1=NAMED_STRUCT('v', PARSE_JSON('1'), 'i', 1L))]
++- Project [assertnestednotnull(cast(var1#x as struct<v:variant,i:bigint>)) AS var1#x]
+   +- Project [named_struct(v, cast(2 as variant), i, 2) AS var1#x]
+      +- OneRowRelation
+
+
+-- !query
 DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1)
 -- !query analysis
 CreateVariable default(assertnestednotnull(cast(named_struct(a, 1) as struct<a:int>)), sql='named_struct('a', 1)'), true

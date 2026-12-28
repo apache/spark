@@ -2766,6 +2766,94 @@ struct<>
 
 
 -- !query
+DECLARE OR REPLACE VARIABLE var1 MAP<STRUCT<a: INT NOT NULL>, INT>
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = map(named_struct('a', nullif(1, 2)), 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = map(named_struct('a', nullif(1, 1)), 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\nkey\na\n"
+  }
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE (var1) =
+  (SELECT try_cast(named_struct('a', id + 3000000000) AS STRUCT<a: INT>) FROM range(1))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+SELECT var1.a, var1 IS NULL
+-- !query schema
+struct<a:int,(variablereference(system.session.var1=NAMED_STRUCT('a', 1)) IS NULL):boolean>
+-- !query output
+1	false
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<v: VARIANT NOT NULL, i: BIGINT NOT NULL>
+  = named_struct('v', CAST(1 AS VARIANT), 'i', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT CAST(var1.v AS INT), var1.i
+-- !query schema
+struct<CAST(variablereference(system.session.var1=NAMED_STRUCT('v', PARSE_JSON('1'), 'i', 1L)).v AS INT):int,i:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SET VARIABLE var1 = named_struct('v', CAST(2 AS VARIANT), 'i', 2)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1)
 -- !query schema
 struct<>

@@ -381,6 +381,7 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       .add("i", IntegerType, nullable = false)
       .add("a", ArrayType(new StructType().add("x", IntegerType, nullable = false)))
       .add("m", MapType(StringType, ArrayType(IntegerType, containsNull = false)))
+      .add("k", MapType(new StructType().add("x", IntegerType, nullable = false), IntegerType))
     val nullableTarget = AssertNestedNotNull.withNullableFields(target)
     assert(nullableTarget == target.asNullable)
 
@@ -392,16 +393,17 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
     Seq(
       null,
-      Row(1, null, null),
-      Row(1, Seq(Row(2), null), Map("k" -> null, "l" -> Seq(3)))
+      Row(1, null, null, null),
+      Row(1, Seq(Row(2), null), Map("k" -> null, "l" -> Seq(3)), Map(Row(4) -> null))
     ).foreach { value =>
       checkEvaluation(assertNotNull(value), CatalystTypeConverters.createToCatalystConverter(
         nullableTarget)(value))
     }
     Seq(
-      Row(null, null, null) -> "\nv\ni\n",
-      Row(1, Seq(Row(2), Row(null)), null) -> "\nv\na\nelement\nx\n",
-      Row(1, null, Map("k" -> Seq(1, null))) -> "\nv\nm\nvalue\nelement\n"
+      Row(null, null, null, null) -> "\nv\ni\n",
+      Row(1, Seq(Row(2), Row(null)), null, null) -> "\nv\na\nelement\nx\n",
+      Row(1, null, Map("k" -> Seq(1, null)), null) -> "\nv\nm\nvalue\nelement\n",
+      Row(1, null, null, Map(Row(null) -> 1)) -> "\nv\nk\nkey\nx\n"
     ).foreach { case (value, path) =>
       checkExceptionInExpression[SparkRuntimeException](assertNotNull(value), path)
     }

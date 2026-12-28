@@ -779,7 +779,8 @@ object ParseSqlResult {
       case f: ForStatement =>
         val analyzed = statement(f.query.parsedPlan, f.query.origin, scopes)
         val loopScope = new LocalScope(f.variableName.getOrElse(UUID.randomUUID().toString))
-        analyzed.foreach(_.output.foreach(a => loopScope.declare(a.name, a.dataType)))
+        // As in `CreateVariable.variableType`, an inferred type has nullable nested values.
+        analyzed.foreach(_.output.foreach(a => loopScope.declare(a.name, a.dataType.asNullable)))
         restore(stableDuring { walk(f.body, loopScope :: scopes) })
         joinJumps(f.label)
       case l: LeaveStatement => jump(l.label)

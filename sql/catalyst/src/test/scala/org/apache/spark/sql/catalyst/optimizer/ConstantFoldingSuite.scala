@@ -510,7 +510,7 @@ class ConstantFoldingSuite extends PlanTest {
 
   test("SPARK-63364: Remove AssertNestedNotNull if the value cannot fail the check") {
     val target = new StructType().add("a", IntegerType, nullable = false)
-    def optimize(e: Expression): Expression = {
+    def optimize(e: Expression, target: DataType = target): Expression = {
       val check = AssertNestedNotNull(e, target)
       NullPropagation(testRelation.select(check.as("c"))).expressions.head.children.head
     }
@@ -520,6 +520,48 @@ class ConstantFoldingSuite extends PlanTest {
     }
     val notNull = CreateNamedStruct(Seq(Literal("a"), Coalesce(Seq($"a".int, Literal(1)))))
     assert(optimize(notNull) == notNull)
+    // The type of the value is stricter than the target.
+    val twoFields = target.add("b", IntegerType)
+    val stricter = CreateNamedStruct(notNull.children ++ Seq(Literal("b"), Literal(1)))
+    assert(optimize(stricter, twoFields) == stricter)
+
+    // A cast to the target is enough if it never returns NULL.
+    def castTo(fieldType: DataType, ansi: Boolean, value: Expression): (Cast, DataType) = {
+      val target = ArrayType(new StructType().add("a", fieldType, nullable = false))
+      val array = CreateArray(Seq(CreateNamedStruct(Seq(Literal("a"), value))))
+      Cast(array, target.asNullable, Some("UTC"), ansi) -> target
+    }
+    val notNullInt = Coalesce(Seq($"a".int, Literal(1)))
+    for (ansi <- Seq(true, false); fieldType <- Seq(IntegerType, LongType, StringType)) {
+      val (cast, target) = castTo(fieldType, ansi, notNullInt)
+      cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+      val optimized = optimize(cast, target)
+      assert(optimized == cast.copy(dataType = target))
+      assert(optimized.containsTag(Cast.BY_VARIABLE_ASSIGNMENT))
+    }
+    // These casts can return NULL for a value that is not NULL, some of them also in ANSI mode.
+    for {
+      ansi <- Seq(true, false)
+      (fieldType, value) <- Seq(
+        CalendarIntervalType -> Cast(notNullInt, StringType),
+        DecimalType(5, 2) -> Cast(notNullInt, DoubleType),
+        IntegerType -> Cast(notNullInt, StringType))
+    } {
+      val (cast, target) = castTo(fieldType, ansi, value)
+      assert(optimize(cast, target) == AssertNestedNotNull(cast, target))
+    }
+    // With a NOT NULL field, a TRY_CAST that fails returns NULL instead of the array.
+    val (ansiCast, longTarget) = castTo(LongType, ansi = true, notNullInt)
+    val tryCast = ansiCast.copy(evalMode = EvalMode.TRY)
+    assert(optimize(tryCast, longTarget) == AssertNestedNotNull(tryCast, longTarget))
+    // An ANSI cast to a type with a NOT NULL VARIANT field is invalid, unless the types are equal.
+    val variantTarget = new StructType()
+      .add("v", VariantType, nullable = false)
+      .add("a", LongType, nullable = false)
+    val variantStruct =
+      CreateNamedStruct(Seq(Literal("v"), Cast(Literal(1), VariantType), Literal("a"), notNullInt))
+    val variantCast = Cast(variantStruct, variantTarget.asNullable, Some("UTC"), ansiEnabled = true)
+    assert(optimize(variantCast, variantTarget) == AssertNestedNotNull(variantCast, variantTarget))
 
     // These can fail, which must only happen at run time.
     Seq(

@@ -24,10 +24,12 @@ import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.SQLFunctionExpression
 import org.apache.spark.sql.catalyst.catalog.SQLFunction
-import org.apache.spark.sql.catalyst.expressions.{Explode, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Cast, Explode, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.ArrayType
 
 /**
  * Test suite for SQL user-defined functions (UDFs).
@@ -846,6 +848,35 @@ class SQLFunctionSuite extends SharedSparkSession {
         val e = intercept[AnalysisException](sql(ddl))
         assert(e.getCondition == "CYCLIC_FUNCTION_REFERENCE", s"$ddl: ${e.getMessage}")
       }
+    }
+  }
+
+  test("SPARK-63364: no check for nested NULLs that the type of the value rules out") {
+    withUserDefinedFunction("f_struct" -> true, "f_array" -> true, "f_cast" -> true) {
+      sql("CREATE TEMPORARY FUNCTION f_struct(s STRUCT<a: INT NOT NULL, b: INT>) " +
+        "RETURNS INT RETURN s.a")
+      sql("CREATE TEMPORARY FUNCTION f_array(l ARRAY<STRUCT<a: INT NOT NULL>>) " +
+        "RETURNS INT RETURN size(l)")
+      sql("CREATE TEMPORARY FUNCTION f_cast(l ARRAY<STRUCT<a: BIGINT NOT NULL>>) " +
+        "RETURNS BIGINT RETURN l[0].a")
+      def expressions(query: String): Seq[Expression] = {
+        val df = sql(s"SELECT $query FROM (SELECT CAST(id AS INT) AS i FROM range(1, 2))")
+        checkAnswer(df, Row(1))
+        df.queryExecution.optimizedPlan.flatMap(_.expressions.flatMap(_.collect { case e => e }))
+      }
+      Seq(
+        "f_struct(named_struct('a', i, 'b', i))",
+        "f_array(array(named_struct('a', i)))",
+        "f_cast(array(named_struct('a', i)))").foreach { call =>
+        assert(!expressions(call).exists(_.isInstanceOf[AssertNestedNotNull]), call)
+      }
+      assert(!expressions("f_array(array(named_struct('a', i)))").exists {
+        case c: Cast => c.dataType.isInstanceOf[ArrayType]
+        case _ => false
+      })
+      // Here, the type allows NULL.
+      assert(expressions("f_array(array(named_struct('a', nullif(i, 5))))")
+        .exists(_.isInstanceOf[AssertNestedNotNull]))
     }
   }
 

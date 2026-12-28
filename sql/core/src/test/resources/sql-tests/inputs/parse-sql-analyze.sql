@@ -78,3 +78,15 @@ SELECT parse_sql(
    END',
   'ANALYZE');
 --QUERY-DELIMITER-END
+
+-- As during execution, variables without a declared type have nullable nested values.
+--QUERY-DELIMITER-START
+SELECT parse_sql(
+'BEGIN
+   DECLARE v = array(1);
+   FOR r AS SELECT named_struct(''x'', 1) AS s DO
+     SELECT v, s;
+   END FOR;
+ END',
+ 'ANALYZE');
+--QUERY-DELIMITER-END
