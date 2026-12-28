@@ -263,6 +263,10 @@ public class ArrowColumnVector extends ColumnVector {
       accessor = new StringAccessor(varCharVector);
     } else if (vector instanceof LargeVarCharVector largeVarCharVector) {
       accessor = new LargeStringAccessor(largeVarCharVector);
+    } else if (vector instanceof UuidVector uuidVector) {
+      accessor = new UuidAccessor(uuidVector, uuidVector.getUnderlyingVector());
+    } else if (vector instanceof FixedSizeBinaryVector fixed && dataType() instanceof UuidType) {
+      accessor = new UuidAccessor(fixed, fixed);
     } else if (vector instanceof VarBinaryVector varBinaryVector) {
       accessor = new BinaryAccessor(varBinaryVector);
     } else if (vector instanceof LargeVarBinaryVector largeVarBinaryVector) {
@@ -776,6 +780,20 @@ public class ArrowColumnVector extends ColumnVector {
           // A single string cannot be larger than the max integer size, so the conversion is safe
           (int)(stringResult.end - stringResult.start));
       }
+    }
+  }
+
+  static class UuidAccessor extends ArrowVectorAccessor {
+    private final FixedSizeBinaryVector accessor;
+
+    UuidAccessor(ValueVector vector, FixedSizeBinaryVector storage) {
+      super(vector);
+      this.accessor = storage;
+    }
+
+    @Override
+    final byte[] getBinary(int rowId) {
+      return accessor.getObject(rowId);
     }
   }
 

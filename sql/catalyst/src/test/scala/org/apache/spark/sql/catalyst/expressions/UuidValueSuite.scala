@@ -592,10 +592,9 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
 
       def toJson(dt: DataType): TypeCheckResult =
         StructsToJson(Map.empty, Literal.create(null, dt), tz).checkInputDataTypes()
-      assert(toJson(struct) == cannotConvertToJson("id", UuidType))
-      assert(toJson(nested) == cannotConvertToJson("id", UuidType))
-      assert(toJson(array) == cannotConvertToJson("ids", UuidType))
-      assert(toJson(ArrayType(UuidType)) == cannotConvertToJson("to_json", UuidType))
+      Seq(struct, nested, array, ArrayType(UuidType)).foreach { dt =>
+        assert(toJson(dt).isSuccess)
+      }
       assert(toJson(mapKey) == cannotConvertToJson("m", MapType(UuidType, IntegerType)))
       assert(toJson(structKey) == cannotConvertToJson("m", MapType(struct, IntegerType)))
       assert(toJson(MapType(UuidType, IntegerType)) ==

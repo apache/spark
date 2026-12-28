@@ -1006,10 +1006,11 @@ object SQLConf {
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
-      .doc("When true, enables the object constructor function, and OBJECT in SQL type " +
-        "declarations, CAST targets and schema strings written as DDL or JSON. This setting does " +
-        "not affect reading a stored schema from its JSON form. While it is off, a user function " +
-        "named object takes precedence over the constructor. While it is on, the lexer treats a " +
+      .doc("When true, enables the object constructor function, the object_append and " +
+        "object_pick functions, and OBJECT in SQL type declarations, CAST targets and schema " +
+        "strings written as DDL or JSON. This setting does not affect reading a stored schema " +
+        "from its JSON form. While it is off, a user function named object, object_append or " +
+        "object_pick takes precedence over the builtin. While it is on, the lexer treats a " +
         "'<' after OBJECT as opening a type list, so SQL that compares an identifier named " +
         "object with '<' and later uses a shift '>>' or '>>>', with no '>' comparison in " +
         "between, fails to parse.")
@@ -1022,15 +1023,15 @@ object SQLConf {
     buildConf("spark.sql.uuidType.enabled")
       .internal()
       .doc("When true, enables the SQL functions uuidv4, uuidv7, uuid_extract_version and " +
-        "uuid_extract_timestamp, as well as preview UUID schemas, JVM values, SQL typed literals " +
-        "and explicit casts between UUID and character types or VARIANT. The preview supports " +
+        "uuid_extract_timestamp. The preview supports explicit casts between UUID and VARIANT, " +
         "UUID extraction with variant_get and try_variant_get, and UUID values in " +
         "to_variant_object, variant_from_arrays, variant_from_entries, variant_insert, " +
         "variant_set, variant_array_append, try_variant_insert, try_variant_set and " +
         "try_variant_array_append. A stored existence default containing native VARIANT UUIDs " +
         "can be decoded regardless of this setting if the column type contains VARIANT " +
-        "and declares no UUID. Spark can read and write UUID data columns in Parquet. " +
-        "Partition columns and other file formats do not support UUID yet. " +
+        "and declares no UUID. It also enables UUID schemas, JVM values, SQL typed literals " +
+        "and explicit character casts. Only Parquet and JSON support UUID data columns. " +
+        "UUID partition columns are unsupported. " +
         "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
