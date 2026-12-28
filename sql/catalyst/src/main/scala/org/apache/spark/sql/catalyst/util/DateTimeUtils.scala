@@ -1617,8 +1617,8 @@ object DateTimeUtils extends SparkDateTimeUtils {
 
   /**
    * Makes the result of [[searchDayBucket]] from the index of the bucket, its start and the start
-   * of the next bucket. Each caller passes a shared instance, so the search allocates only the
-   * result that its caller returns.
+   * of the next bucket. Callers pass a shared instance whose apply takes longs, so the search
+   * creates no builder, boxes nothing to call it and builds no tuple besides the one it returns.
    */
   private trait DayBucketResult[R] {
     def apply(index: Long, start: Long, next: Long): R
