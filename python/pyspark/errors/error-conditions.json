@@ -113,6 +113,12 @@
     ],
     "sqlState": "42K09"
   },
+  "CANNOT_INFER_TYPE_FOR_MIXED_VALUES": {
+    "message": [
+      "Cannot infer a Spark data type for column `<column_name>` because it contains values of mixed types: <data_types>. All values in a column or an index must be compatible with a single data type. Convert them to a common type first, for example with pandas' astype()."
+    ],
+    "sqlState": "42K09"
+  },
   "CANNOT_MERGE_TYPE": {
     "message": [
       "Can not merge type `<data_type1>` and `<data_type2>`."
@@ -618,6 +624,39 @@
       "Local relation size (<actualSize> bytes) exceeds the limit (<sizeLimit> bytes)."
     ],
     "sqlState": "54000"
+  },
+  "MALFORMED_FILE_REF": {
+    "message": [
+      "FileType value is malformed."
+    ],
+    "sub_class": {
+      "MISSING_URI_KEY": {
+        "message": [
+          "The dict is missing the required 'uri' key."
+        ]
+      },
+      "UNKNOWN_FIELD": {
+        "message": [
+          "The dict has unknown keys: <fields>. The FILE fields are: <expected>."
+        ]
+      },
+      "URI_NOT_STRING": {
+        "message": [
+          "The 'uri' field must be a string, but got <actualType>."
+        ]
+      },
+      "WRONG_ARITY": {
+        "message": [
+          "Expected <expected> fields, but got <actual>."
+        ]
+      },
+      "WRONG_TYPE": {
+        "message": [
+          "Expected <expected>, but got <actualType>."
+        ]
+      }
+    },
+    "sqlState": "22023"
   },
   "MALFORMED_GEOGRAPHY": {
     "message": [

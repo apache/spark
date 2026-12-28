@@ -17,11 +17,11 @@
 
 import unittest
 
-from pyspark.sql.tests.test_udf import BaseUDFTestsMixin
+from pyspark.sql.tests.test_udf import BaseUDFTestsMixin, FileRefUDFTestsMixin
 from pyspark.testing.connectutils import ReusedConnectTestCase
 
 
-class UDFParityTests(BaseUDFTestsMixin, ReusedConnectTestCase):
+class UDFParityTests(BaseUDFTestsMixin, FileRefUDFTestsMixin, ReusedConnectTestCase):
     @classmethod
     def setUpClass(cls):
         # test_udf uses UserDefinedFunction so we need to monkeypatch it

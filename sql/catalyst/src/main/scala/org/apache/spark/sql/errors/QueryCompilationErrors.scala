@@ -811,7 +811,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def fieldNumberMismatchForDeserializerError(
-      schema: StructType, maxOrdinal: Int): Throwable = {
+      schema: DataType, maxOrdinal: Int): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_DESERIALIZER.FIELD_NUMBER_MISMATCH",
       messageParameters = Map(
@@ -1080,6 +1080,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
       messageParameters = Map("prettyName" -> toSQLId(prettyName), "syntax" -> toSQLStmt(syntax)))
+  }
+
+  def pythonUDFInLambdaError(udf: Expression, origin: Origin): AnalysisException = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF",
+      messageParameters = Map("funcName" -> toSQLExpr(udf)),
+      origin = origin)
   }
 
   def subqueryExpressionInLambdaOrHigherOrderFunctionNotAllowedError(): Throwable = {
@@ -1886,7 +1893,7 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def dataTypeUnsupportedByExtractValueError(
       dataType: DataType, extraction: Expression, child: Expression): Throwable = {
     dataType match {
-      case StructType(_) =>
+      case StructLike(_) =>
         new AnalysisException(
           errorClass = "INVALID_EXTRACT_FIELD_TYPE",
           messageParameters = Map("extraction" -> toSQLExpr(extraction)))
@@ -2683,19 +2690,28 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map.empty)
   }
 
-  def unexpectedInputDataTypeError(
+  /** Like `unexpectedInputDataTypeError`, for a required type given by its rendered name. */
+  def unexpectedInputTypeNameError(
       functionName: String,
       paramIndex: Int,
-      dataType: DataType,
+      typeName: String,
       expression: Expression): Throwable = {
     new AnalysisException(
       errorClass = "UNEXPECTED_INPUT_TYPE",
       messageParameters = Map(
         "paramIndex" -> ordinalNumber(paramIndex - 1),
         "functionName" -> toSQLId(functionName),
-        "requiredType" -> toSQLType(dataType),
+        "requiredType" -> typeName,
         "inputSql" -> toSQLExpr(expression),
         "inputType" -> toSQLType(expression.dataType)))
+  }
+
+  def unexpectedInputDataTypeError(
+      functionName: String,
+      paramIndex: Int,
+      dataType: DataType,
+      expression: Expression): Throwable = {
+    unexpectedInputTypeNameError(functionName, paramIndex, toSQLType(dataType), expression)
   }
 
   def unexpectedNullError(exprName: String, expression: Expression): Throwable = {
@@ -4845,6 +4861,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = origin)
   }
 
+  def materializedCTEInTimeTravelTimestampError(cteName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.MATERIALIZED_CTE_IN_TIME_TRAVEL_TIMESTAMP",
+      messageParameters = Map("cteName" -> toSQLId(cteName)),
+      origin = origin)
+  }
+
   def optionalReferenceInDmlNotSupportedError(statement: String, origin: Origin): Throwable = {
     new AnalysisException(
       errorClass = "OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML",
@@ -5622,6 +5645,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def unsupportedTimeTypeError(): Throwable = {
     new AnalysisException(
       errorClass = "UNSUPPORTED_TIME_TYPE",
+      messageParameters = Map.empty)
+  }
+
+  def unsupportedUuidTypeError(): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_UUID_TYPE",
       messageParameters = Map.empty)
   }
 

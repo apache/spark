@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.PythonUDF.{correctEvalType, isScalarPythonUDF}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression.hasCorrelatedSubquery
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -40,6 +41,7 @@ import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils._
 import org.apache.spark.util.Utils
@@ -140,6 +142,7 @@ abstract class Optimizer(catalogManager: CatalogManager)
         EliminateAggregateFilter,
         ReorderAssociativeOperator,
         LikeSimplification,
+        RLikeSimplification,
         BooleanSimplification,
         SimplifyConditionals,
         PushFoldableIntoBranches,
@@ -234,6 +237,10 @@ abstract class Optimizer(catalogManager: CatalogManager)
       ReplaceExceptWithFilter,
       ReplaceExceptWithAntiJoin,
       ReplaceDistinctWithAggregate),
+    // "Replace Operators" turns Intersect and Except into joins on null-safe equalities. Those
+    // equalities are canonicalized here, before operator optimization can fold or evaluate them.
+    Batch("Insert Variant Canonicalization after Replace Operators", Once,
+      InsertVariantCanonicalizationInExpressions),
     Batch("Aggregate", fixedPoint,
       RemoveLiteralFromGroupExpressions,
       RemoveRepetitionFromGroupExpressions),
@@ -299,6 +306,15 @@ abstract class Optimizer(catalogManager: CatalogManager)
       CollapseProject,
       RemoveRedundantAliases,
       RemoveNoopOperators),
+    // This batch must run after "Replace Operators", "Distinct Aggregate Rewrite" and
+    // "RewriteSubquery". They turn Distinct, Deduplicate and set operations into Aggregates,
+    // split distinct aggregates into an Expand with two Aggregates, and turn subqueries into
+    // joins, with the Aggregates and equalities of their domain joins. Here every grouping key,
+    // partitioning key and join equality exists in its final form.
+    Batch("Insert Variant Canonicalization", Once,
+      InsertVariantCanonicalizationInExpressions,
+      InsertVariantCanonicalizationInAggregate,
+      InsertVariantCanonicalizationInKeys),
     // This batch must be executed after the `RewriteSubquery` batch, which creates joins.
     Batch("NormalizeFloatingNumbers", Once, NormalizeFloatingNumbers),
     Batch("ReplaceUpdateFieldsExpression", Once, ReplaceUpdateFieldsExpression),
@@ -335,6 +351,9 @@ abstract class Optimizer(catalogManager: CatalogManager)
       RewriteExceptAll.ruleName,
       RewriteIntersectAll.ruleName,
       ReplaceDistinctWithAggregate.ruleName,
+      InsertVariantCanonicalizationInExpressions.ruleName,
+      InsertVariantCanonicalizationInAggregate.ruleName,
+      InsertVariantCanonicalizationInKeys.ruleName,
       PullupCorrelatedPredicates.ruleName,
       RewriteCorrelatedScalarSubquery.ruleName,
       RewritePredicateSubquery.ruleName,
@@ -375,6 +394,13 @@ abstract class Optimizer(catalogManager: CatalogManager)
       SpecialDatetimeValues,
       RewriteAsOfJoin,
       RewriteNearestByJoin,
+      // Canonicalize the Variant comparisons a query writes before a later rule, such as
+      // EvalInlineTables, ConvertToLocalRelation or ConstantFolding, can evaluate them. Analysis
+      // has already evaluated the constant expressions of an inline table, so a comparison in
+      // them is not canonicalized. The exception is a table that holds a CURRENT_LIKE expression
+      // and no expression that only the running query can evaluate: EvalInlineTables evaluates
+      // it, after this rule.
+      InsertVariantCanonicalizationInExpressions,
       EvalInlineTables,
       EvalGapFillCurrentTimeValues,
       ReplaceTranspose,
@@ -1711,22 +1737,19 @@ object ColumnPruning extends Rule[LogicalPlan] {
         !w.query.outputSet.subsetOf(w.references) =>
       w.withPrunedQuery(prunedChild(w.query, w.references))
 
-    // prune unrequired references. This also prunes a child column that neither the Project nor
-    // the generator reads when the Project reads the whole Generate output, as after
-    // FoldablePropagation frees a generator input. The generic Project case below would keep the
-    // old pass-through positions for the pruned child.
-    case p @ Project(_, g: Generate) if p.references != g.outputSet ||
-        g.child.output.exists(column =>
-          !p.references.contains(column) && !g.generator.references.contains(column)) =>
-      val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
-      val newChild = prunedChild(g.child, requiredAttrs)
-      val unrequired = g.generator.references -- p.references
-      val unrequiredIndices = newChild.output.zipWithIndex.filter(t => unrequired.contains(t._1))
-        .map(_._2)
-      p.copy(child = g.copy(child = newChild, unrequiredChildIndex = unrequiredIndices))
+    // prune unrequired references
+    case p @ Project(_, g: Generate) if p.references != g.outputSet => prunedGenerate(p, g)
 
     // prune unrequired nested fields from `Generate`.
     case GeneratorNestedColumnAliasing(rewrittenPlan) => rewrittenPlan
+
+    // prune child columns the generator no longer reads, as the generic case below would
+    case p @ Project(_, g: Generate)
+        if !g.child.outputSet.subsetOf(p.references ++ g.generator.references) =>
+      prunedGenerate(p, g)
+
+    // Nothing left to prune: the Generate cases above already ran the generic case's check.
+    case p @ Project(_, _: Generate) => p
 
     // Pass through only the columns of the child of a Python UDF evaluation that the parent uses,
     // and prune the child to those and the arguments of the UDFs. The child is pruned here, as
@@ -1851,6 +1874,16 @@ object ColumnPruning extends Rule[LogicalPlan] {
       c
     }
 
+  /** Prunes a Generate's child to the columns its generator or `p` reads, recomputing the index. */
+  private def prunedGenerate(p: Project, g: Generate): Project = {
+    val requiredAttrs = p.references -- g.producedAttributes ++ g.generator.references
+    val newChild = prunedChild(g.child, requiredAttrs)
+    val unrequired = g.generator.references -- p.references
+    val unrequiredIndices = newChild.output.zipWithIndex.filter(t => unrequired.contains(t._1))
+      .map(_._2)
+    p.copy(child = g.copy(child = newChild, unrequiredChildIndex = unrequiredIndices))
+  }
+
   /**
    * The Project before Filter is not necessary but conflict with PushPredicatesThroughProject,
    * so remove it. Since the Projects have been added top-down, we need to remove in bottom-up
@@ -1972,7 +2005,9 @@ object CollapseProject extends Rule[LogicalPlan] with AliasHelper {
     // avoid perf regression. As an example:
     //   Project(s.a, s.b, Project(create_struct(a, b, c) as s, child))
     // We should collapse these two projects and eventually get Project(a, b, child)
-    case e @ (_: CreateNamedStruct | _: UpdateFields | _: CreateMap | _: CreateArray) =>
+    // An OBJECT built by `object(...)` is read in the same way.
+    case e @ (_: CreateNamedStruct | _: CreateSqlObject | _: UpdateFields | _: CreateMap |
+        _: CreateArray) =>
       // We can inline the collection creation producer if at most one of its access
       // is non-cheap. Cheap access here means the access can be optimized by
       // `SimplifyExtractValueOps` and become a cheap expression. For example,
@@ -2504,21 +2539,98 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   private def inferFilters(
       plan: LogicalPlan, acrossAsOfJoins: Boolean): LogicalPlan = plan.transformWithPruning(
     _.containsAnyPattern(FILTER, JOIN, AS_OF_JOIN)) {
-    // The new filters go ahead of the condition, or, with
+    // The new filters over columns that cannot fail go ahead of the condition, or, with
     // `spark.sql.optimizer.evaluateNotNullChecksInOrder`, each just before the first conjunct at
     // which the conjuncts so far imply it, see `withInferredPredicates`. Either way, one over a
-    // column that can fail (see `failableOutput`) would compute that column on rows that the
-    // conjuncts after it drop, so such a column gets none.
+    // column that can fail (see `failableOutput`) may compute that column on rows that the
+    // condition does not compute it on, e.g. ones that the conjuncts after it drop, so such a
+    // column gets none (SPARK-61823), except `isnotnull` (SPARK-62394) over a column that `child`,
+    // a `Project`, computes with an expensive expression, e.g. a UDF, by the test of
+    // `PushPredicateThroughNonJoin`, with `spark.sql.optimizer.avoidDoubleFilterEval` on. With it,
+    // the filter reads the column twice, so that `PhysicalOperation` and `ScanOperation` keep it
+    // above the `Project`, which then evaluates the expression only once.
+    // `PushPredicateThroughNonJoin` keeps the `isnotnull` above the `Project` too, with the
+    // conjunct that reads the column; over another column, a later rule could move it away from
+    // that conjunct, e.g. below a projection or into the input of an outer join. The `isnotnull`
+    // always goes just before the first conjunct at which the conjuncts so far imply it, whatever
+    // the configuration, which is never before the first conjunct that reads the column, as a
+    // constraint of `child` is not added. The filter kept above the `Project` computes the column
+    // for every row that reaches that conjunct (without whole-stage codegen, the `Project`
+    // computes all its columns on every row it gets), while a filter in-lined below it computes
+    // the column only where that conjunct evaluates it. So the `isnotnull` is added only where
+    // keeping the filter above the `Project` gives up nothing that in-lining it gains: the filter
+    // reads the column once (for one that reads it more often, the check would not change whether
+    // it is in-lined, except that a later rule could simplify, e.g., `u = u` to `true` once the
+    // column is known not to be NULL, so that the filter would read it once and be in-lined with
+    // the check); that conjunct evaluates the column on every row it is evaluated on (see
+    // `evaluatesOnEveryRow`); the column is the only expensive one of the `Project`, and is not a
+    // struct that the `Project` builds, which the planner, by the test of `CollapseProject`,
+    // in-lines into a filter on a cheap field of it with the check too, no other projection is
+    // below the `Project` with only filters and hints between them (the planner would collapse it
+    // with the `Project`), `spark.sql.optimizer.collapseProjectAlwaysInline` is off (with which the
+    // filter is in-lined with the check too), and its other columns cannot fail and are not nested,
+    // so that the `Project` cannot fail on, or spend much on, the rows the filter removes, and
+    // nested schema pruning still applies; no relation below, a `LogicalRelation` over files or a
+    // `HiveTableRelation` (see `ExposesPruningColumns`; a DSv2 file scan does not prune partitions
+    // by such a filter), has partition, bucket or file metadata columns, over which the in-lined
+    // filter, or another one that the planner collects with it, also one that a later rule puts
+    // above it, could prune partitions, buckets or files; and every other conjunct goes below the
+    // `Project` with `PushPredicateThroughNonJoin` (a non-deterministic `Project` is not in-lined
+    // either), which pushes the ones before the conjunct on an expensive column (it runs before
+    // this rule, so those are already below unless it is excluded) and the ones after it that are
+    // not `throwable` (ANSI arithmetic errors do not count), so that the in-lined filter would not
+    // take them into a scan, which can hand them to the source, e.g. a `CatalystScan`. No conjunct
+    // may hold a subquery, which can stop that rule from pushing any of them. Nor is any added with
+    // `spark.sql.legacy.inferFailableFiltersFromConstraints`, with which a filter that this rule
+    // infers above, e.g. from a join, can be `throwable` and be combined with this one later.
     case filter @ Filter(condition, child) =>
       val canAdd: Expression => Boolean =
         if (filter.getTagValue(asOfInputFilterTag).isDefined) canBeAsOfFilter else canBeFilter
       lazy val failable = failableOutput(child)
-      val newFilters = (filter.constraints --
-        (child.constraints ++ splitConjunctivePredicates(condition))).toSeq.filter { c =>
-          canAdd(c) && !c.references.exists(failable.contains)
+      val conjuncts = splitConjunctivePredicates(condition)
+      val (newFilters, overFailable) = (filter.constraints -- (child.constraints ++ conjuncts))
+        .toSeq.filter(canAdd).partition(c => !c.references.exists(failable.contains))
+      // The only column of `child` that makes `PushPredicateThroughNonJoin` keep a conjunct that
+      // reads it, and so an `isnotnull` over it, above `child`, if the other columns allow it (see
+      // above).
+      lazy val heldColumn: Option[Attribute] = child match {
+        case Project(projectList, grandChild)
+            if conf.avoidDoubleFilterEval && !conf.legacyInferFailableFiltersFromConstraints &&
+              !conf.getConf(SQLConf.COLLAPSE_PROJECT_ALWAYS_INLINE) && noProjectBelow(grandChild) =>
+          val (expensive, others) = projectList.partition {
+            case a: Alias => PushPredicateThroughNonJoin.isExpensive(a.child)
+            case _ => false
+          }
+          val othersAllow = others.forall {
+            case a: Alias => ExprUtils.canEvaluateUnconditionally(a.child)
+            case _ => true
+          } && !others.exists(_.dataType.existsRecursively(_.isInstanceOf[StructType]))
+          val prunable = child.collectLeaves().exists {
+            case r: ExposesPruningColumns => r.pruningAttributes.nonEmpty
+            case _ => false
+          }
+          expensive match {
+            case Seq(e: Alias)
+                if othersAllow && !prunable && !buildsStruct(e.child) =>
+              Some(e.toAttribute)
+            case _ => None
+          }
+        case _ => None
+      }
+      lazy val noSubquery = !conjuncts.exists(SubqueryExpression.hasSubquery)
+      def readsOnce(a: Attribute): Boolean =
+        condition.collect { case r: Attribute if r.semanticEquals(a) => r }.length == 1
+      val inOrder = overFailable.filter {
+        case IsNotNull(e) => e.references.forall { a =>
+          val reader = conjuncts.indexWhere(_.references.contains(a))
+          heldColumn.exists(_.semanticEquals(a)) && reader >= 0 && readsOnce(a) &&
+            evaluatesOnEveryRow(conjuncts(reader), a) && noSubquery &&
+            conjuncts.drop(reader + 1).forall(!_.throwable)
         }
-      if (newFilters.nonEmpty) {
-        Filter(withInferredPredicates(newFilters, condition, child), child)
+        case _ => false
+      }
+      if (newFilters.nonEmpty || inOrder.nonEmpty) {
+        Filter(withInferredPredicates(newFilters, inOrder, condition, conjuncts, child), child)
       } else {
         filter
       }
@@ -2577,26 +2689,30 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
   }
 
   /**
-   * Adds the predicates inferred from the conjuncts of `condition` to it: at the front, or, with
-   * `spark.sql.optimizer.evaluateNotNullChecksInOrder`, each just before the first conjunct at
-   * which the conjuncts so far, with the constraints of `child`, imply it, so that evaluating the
-   * condition in its order does not evaluate it before the conjuncts that precede that one, whose
-   * errors it would hide, e.g. `isnotnull(x)` from `x > 0` in `y + 1 > 0 AND x > 0`. With
-   * whole-stage codegen, a check is still generated before the first conjunct that references its
-   * column, see `GeneratePredicateHelper.precedingNotNullChecks`, so for `coalesce(x, 1) + y > 0
-   * AND x > 0` only the order of the plan changes. The constraints are assumed to only grow with
+   * Adds the predicates inferred from the conjuncts of `condition` to it: `inferred` at the
+   * front, and `inOrder` each just before the first conjunct at which the conjuncts so far, with
+   * the constraints of `child`, imply it. With `spark.sql.optimizer.evaluateNotNullChecksInOrder`,
+   * `inferred` is placed in the same way, so that evaluating the condition in its order does not
+   * evaluate it before the conjuncts that precede that one, whose errors it would hide, e.g.
+   * `isnotnull(x)` from `x > 0` in `y + 1 > 0 AND x > 0`. With whole-stage codegen, a check is
+   * still generated before the first conjunct that references its column, see
+   * `GeneratePredicateHelper.precedingNotNullChecks`, so for `coalesce(x, 1) + y > 0 AND x > 0`
+   * only the order of the plan changes. The constraints are assumed to only grow with
    * the prefix, so the first implying prefix of each predicate is found by a search that doubles
    * the prefix until it implies the predicate, then halves the last range; the constraints of each
    * prefix are computed once. If a longer prefix lost a constraint, a predicate would only be
    * placed later. The prefixes and the condition are built as balanced trees, as the parser builds
-   * a long chain of `AND`.
+   * a long chain of `AND`. `conjuncts` are those of `condition`.
    */
   private def withInferredPredicates(
       inferred: Seq[Expression],
+      inOrder: Seq[Expression],
       condition: Expression,
+      conjuncts: Seq[Expression],
       child: LogicalPlan): Expression = {
-    if (conf.evaluateNotNullChecksInOrder) {
-      val conjuncts = splitConjunctivePredicates(condition)
+    val (ahead, toPlace) =
+      if (conf.evaluateNotNullChecksInOrder) (Nil, inferred ++ inOrder) else (inferred, inOrder)
+    val placedCondition = if (toPlace.isEmpty) condition else {
       val implied = mutable.HashMap.empty[Int, ExpressionSet]
       def impliedBy(k: Int): ExpressionSet = implied.getOrElseUpdate(k,
         Filter(buildBalancedPredicate(conjuncts.take(k + 1), And), child).constraints)
@@ -2612,10 +2728,12 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
           place(after, mid + 1, hi)
         }
       }
+      val atReader = placedAtReaders(toPlace.filter(inOrder.contains), conjuncts, child)
+      val toSearch = toPlace.filterNot(p => atReader.exists(_._1 eq p))
       // The whole condition implies every inferred predicate, since they come from the
       // constraints of the filter, so the last range ends at the last conjunct.
       val last = conjuncts.length - 1
-      var remaining = inferred
+      var remaining = toSearch
       var lo = 0
       var hi = 0
       while (remaining.nonEmpty) {
@@ -2626,10 +2744,88 @@ object InferFiltersFromConstraints extends Rule[LogicalPlan]
         lo = hi + 1
         hi = math.min(2 * hi + 1, last)
       }
+      atReader.foreach { case (p, i) => placed(i) = placed(i) :+ p }
       buildBalancedPredicate(conjuncts.zip(placed).flatMap { case (c, ps) => ps :+ c }, And)
-    } else {
-      And(inferred.reduce(And), condition)
     }
+    if (ahead.isEmpty) placedCondition else And(ahead.reduce(And), placedCondition)
+  }
+
+  /**
+   * The predicates of `preds` that the first conjunct of `conjuncts` that reads their column
+   * implies alone, with the constraints of `child`, each with the index of that conjunct. Such a
+   * predicate of `inOrder` in `withInferredPredicates` goes just before that conjunct without the
+   * constraints of a prefix: the conjuncts before it do not read the column, and the constraints
+   * of `child` do not imply the predicate, so no shorter prefix does. That does not hold for
+   * every inferred predicate, e.g. `b > 5` from `e > 5 AND b = d` over `b = e AND d > 5`.
+   */
+  private[optimizer] def placedAtReaders(
+      preds: Seq[Expression],
+      conjuncts: Seq[Expression],
+      child: LogicalPlan): Seq[(Expression, Int)] = preds.flatMap { p =>
+    val reader = conjuncts.indexWhere(c => p.references.subsetOf(c.references))
+    if (reader >= 0 && Filter(conjuncts(reader), child).constraints.contains(p)) {
+      Some((p, reader))
+    } else {
+      None
+    }
+  }
+
+  /**
+   * Whether `plan`, below the `Project` under a filter, reaches no other `Project` through filters
+   * and hints, so that `PhysicalOperation` and `ScanOperation` collapse no other projection with
+   * that `Project`, whose columns are then the ones the planner computes.
+   */
+  private def noProjectBelow(plan: LogicalPlan): Boolean = plan match {
+    case _: Project => false
+    case Filter(_, child) => noProjectBelow(child)
+    case h: ResolvedHint => noProjectBelow(h.child)
+    case _ => true
+  }
+
+  /**
+   * Whether `e` builds a struct or an OBJECT, which the planner, by the test of `CollapseProject`,
+   * in-lines into a filter that reads only cheap fields of it, also with the check. An array or a
+   * map that `e` builds would never be NULL, and `evaluatesOnEveryRow` does not count an element
+   * of one, so that no check is inferred over it anyway.
+   */
+  private def buildsStruct(e: Expression): Boolean = e match {
+    case _: CreateNamedStruct | _: CreateSqlObject | _: UpdateFields => true
+    case _ => false
+  }
+
+  /**
+   * Whether evaluating `e` evaluates `a` whenever it is evaluated. Only expressions whose order of
+   * evaluating their children is known count: `Cast`, `UnaryMinus`, `Abs`, `Not`, `IsNull`,
+   * `IsNotNull`, `GetStructField`, `Upper`, `Lower` and `Length`, which evaluate their child;
+   * comparisons, arithmetic and the string predicates and patterns (e.g. `StartsWith`, `Like` with
+   * a pattern that is not a NULL constant), which evaluate the left side and, except `<=>`, skip
+   * the right one when the left one is NULL; division and modulo, which evaluate the right side and
+   * may skip the left one; and `Substring`, which evaluates its string first. Any other expression,
+   * e.g. `CaseWhen`, `Coalesce`, `And`, `StringTrim` or a UDF, does not count, even if it evaluates
+   * the column. For example, `u > 0`, `0 < u`, `k / u > 0` and `upper(u) = 'A'` evaluate `u`, but
+   * `when(x > 5, x) + u > 0` does not on a row where `x` is at most 5, nor `u / k > 0` on a row
+   * where `k` is NULL, or 0 without ANSI mode.
+   */
+  private[optimizer] def evaluatesOnEveryRow(e: Expression, a: Attribute): Boolean = e match {
+    case r: Attribute => r.semanticEquals(a)
+    case u @ (_: Cast | _: UnaryMinus | _: Abs | _: Not | _: IsNull | _: IsNotNull |
+        _: GetStructField | _: Upper | _: Lower | _: Length) =>
+      evaluatesOnEveryRow(u.children.head, a)
+    // The generated code of `Like` and `RLike` skips the string for a NULL constant pattern.
+    case r: StringRegexExpression if ExprUtils.tryEvalFoldable(r.right).contains(null) => false
+    case b @ (_: BinaryComparison | _: Add | _: Subtract | _: Multiply | _: BitwiseAnd |
+        _: BitwiseOr | _: BitwiseXor | _: StringPredicate | _: StringRegexExpression) =>
+      val Seq(left, right) = b.children
+      if (left.references.contains(a)) {
+        evaluatesOnEveryRow(left, a)
+      } else {
+        !left.nullable && evaluatesOnEveryRow(right, a)
+      }
+    case b @ (_: DivModLike | _: Pmod) =>
+      val Seq(_, right) = b.children
+      evaluatesOnEveryRow(right, a)
+    case s: Substring => evaluatesOnEveryRow(s.str, a)
+    case _ => false
   }
 
   private def getAllConstraints(
@@ -2940,6 +3136,15 @@ object PruneFilters extends Rule[LogicalPlan] with PredicateHelper {
       LocalRelation(child.output, data = Seq.empty, isStreaming = child.isStreaming)
     case Filter(Literal(false, BooleanType), child) if shouldApply(child) =>
       LocalRelation(child.output, data = Seq.empty, isStreaming = child.isStreaming)
+    // Unwrap literals only in filter conditions to preserve typed inferred scan metadata.
+    // Simplify and prune immediately, since this rule also runs in Once batches.
+    case f @ Filter(fc, _) if fc.containsPattern(INFERRED_FILTER) && fc.exists {
+        case InferredFilter(_: Literal, _) => true
+        case _ => false
+      } =>
+      val unwrapped = fc.transform { case InferredFilter(l: Literal, _) => l }
+      val simplified = unwrapped.transformUp(BooleanSimplification.actualExprTransformer)
+      apply(f.copy(condition = simplified))
     // If any deterministic condition is guaranteed to be true given the constraints on the child's
     // output, remove the condition
     case f @ Filter(fc, p: LogicalPlan) =>
@@ -3216,6 +3421,19 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
         .filter(e => NormalizeFloatingNumbers.needNormalize(e.dataType))
         .map(trimAliases)
     }
+    val variantKeys = if (aggregate.isStreaming || !conf.insertVariantCanonicalizationEnabled) {
+      Nil
+    } else {
+      val candidates = aggregate.groupingExpressions
+        .filter(InsertVariantCanonicalization.variantTypeExistsRecursively)
+        .map(trimAliases)
+      if (candidates.isEmpty) {
+        Nil
+      } else {
+        val known = InsertVariantCanonicalization.canonicalizedOutputAttributes(aggregate.child)
+        candidates.filterNot(InsertVariantCanonicalization.isCanonicalized(_, known))
+      }
+    }
     val mayChangeKeyForm = NormalizeFloatingNumbers.mayChangeKeyForm(aggregate)
     // (condition, condition with aliases expanded, pushed form or None if it cannot be pushed)
     val candidates = conds.map { cond =>
@@ -3227,7 +3445,9 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       } else {
         replaced
       }
-      val canPush = pushable && (!mayChangeKeyForm || normalized.fastEquals(replaced))
+      val canPush = pushable &&
+        (!mayChangeKeyForm || normalized.fastEquals(replaced)) &&
+        (variantKeys.isEmpty || !readsRawVariantKey(replaced, variantKeys))
       (cond, replaced, if (canPush) Some(normalized) else None)
     }
     // The aliases are expanded in the pushed conjunct, so a conjunct over a throwable alias is
@@ -3236,6 +3456,20 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       canPush = _._3.isDefined,
       throwable = { case (_, replaced, _) => replaced.throwable })
     (pushDown.map(_._3.get), stayUp.map(_._1))
+  }
+
+  // Returns true if `e` reads a Variant grouping key outside of its canonicalized form or a
+  // null check. Pushing such a conjunct below the aggregate would evaluate it on the raw bytes
+  // before grouping merges equal Variants into one canonical value.
+  private def readsRawVariantKey(e: Expression, variantKeys: Seq[Expression]): Boolean = e match {
+    case _: CanonicalizeVariant | _: KnownVariantCanonicalized
+        if variantKeys.exists(k =>
+          InsertVariantCanonicalization.canonicalizeVariantsRecursively(k)
+            .semanticEquals(e)) => false
+    case IsNull(child) if variantKeys.exists(_.semanticEquals(child)) => false
+    case IsNotNull(child) if variantKeys.exists(_.semanticEquals(child)) => false
+    case _ if variantKeys.exists(_.semanticEquals(e)) => true
+    case _ => e.children.exists(readsRawVariantKey(_, variantKeys))
   }
 
   // Rewrites `e` so that it gives the same result on the raw values of `grouping` as `e` gives on
@@ -3325,9 +3559,10 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
    * Whether `e` is expensive. Version 0 of the regex pattern cost estimate treats every LIKE and
    * RLIKE as expensive, and with `avoidDoubleFilterEvalForPythonUDF` off a Python UDF is only as
    * expensive as its arguments. Both are checked here rather than in `expensive`, because
-   * `hasExpensiveChild` caches the answer of a parent expression.
+   * `hasExpensiveChild` caches the answer of a parent expression. `InferFiltersFromConstraints`
+   * uses the same test to infer an `isnotnull` only where this rule keeps it above a projection.
    */
-  private def isExpensive(e: Expression): Boolean = {
+  private[optimizer] def isExpensive(e: Expression): Boolean = {
     // The stand-in below can only make `e` cheaper, so a cheap `e` needs no rewrite.
     val classified =
       if (!e.expensive || conf.getConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF)) {
@@ -3690,8 +3925,12 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
  *    expressions into one single expression.
  */
 object EliminateLimits extends Rule[LogicalPlan] {
+  // A limit over a streaming plan is a stateful operator. The plan of a micro-batch can have at
+  // most as many rows as the limit, such as the empty relation of a source without data, so
+  // removing the limit by it would change the stateful operators between micro-batches.
   private def canEliminate(limitExpr: Expression, child: LogicalPlan): Boolean = {
-    limitExpr.foldable && child.maxRows.exists { _ <= limitExpr.eval().asInstanceOf[Int] }
+    limitExpr.foldable && child.maxRows.exists { _ <= limitExpr.eval().asInstanceOf[Int] } &&
+      (!child.isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT))
   }
 
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformDownWithPruning(
@@ -3890,8 +4129,11 @@ object DecimalAggregates extends Rule[LogicalPlan] {
 object ConvertToLocalRelation extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsPattern(LOCAL_RELATION), ruleId) {
+    // An expression that reads a file is evaluated by the tasks, never while planning, as it is
+    // for the other evaluators on the driver, see LoadFileContent.readsFile.
     case Project(projectList, LocalRelation(output, data, isStreaming, stream))
-        if !projectList.exists(hasUnevaluableExpr) =>
+        if !projectList.exists(hasUnevaluableExpr) &&
+          !projectList.exists(_.containsPattern(LOAD_FILE_CONTENT)) =>
       val freshProjectList = projectList.map(
         _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
       val projection = new InterpretedMutableProjection(freshProjectList, output)
@@ -3899,14 +4141,17 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
       LocalRelation(freshProjectList.map(_.toAttribute), data.map(projection(_).copy()),
         isStreaming, stream)
 
-    case Limit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream)) =>
+    // A limit over a streaming relation is a stateful operator, see EliminateLimits.
+    case Limit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream))
+        if canEvaluateLimit(isStreaming) =>
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
-    case LocalLimit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream)) =>
+    case LocalLimit(IntegerLiteral(limit), LocalRelation(output, data, isStreaming, stream))
+        if canEvaluateLimit(isStreaming) =>
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
     case Filter(condition, LocalRelation(output, data, isStreaming, stream))
-        if !hasUnevaluableExpr(condition) =>
+        if !hasUnevaluableExpr(condition) && !condition.containsPattern(LOAD_FILE_CONTENT) =>
       val freshCondition = condition.freshCopyIfContainsStatefulExpression()
       val predicate = Predicate.create(freshCondition, output)
       predicate.initialize(0)
@@ -3916,6 +4161,9 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
   def hasUnevaluableExpr(expr: Expression): Boolean = {
     expr.exists(e => e.isInstanceOf[Unevaluable] && !e.isInstanceOf[AttributeReference])
   }
+
+  private def canEvaluateLimit(isStreaming: Boolean): Boolean =
+    !isStreaming || conf.getConf(SQLConf.CAN_REMOVE_STREAMING_LIMIT)
 }
 
 /**

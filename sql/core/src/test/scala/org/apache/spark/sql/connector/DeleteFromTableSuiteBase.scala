@@ -475,6 +475,42 @@ abstract class DeleteFromTableSuiteBase extends RowLevelOperationSuiteBase {
     }
   }
 
+  Seq("true", "false").foreach { groupFilterEnabled =>
+    test("SPARK-62939: delete with an IN subquery returning a CHAR column of another length " +
+      s"(group filter enabled: $groupFilterEnabled)") {
+      withSQLConf(
+          SQLConf.RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED.key -> groupFilterEnabled) {
+        sql(s"CREATE TABLE $sourceNameAsString (v CHAR(5))")
+        sql(s"INSERT INTO $sourceNameAsString VALUES ('hr'), ('zz')")
+
+        // the target column is compared with the source column, both padded to the longer
+        // length, whether it is the longer or the shorter one and whether its values are padded
+        // in the storage
+        def checkDelete(targetType: String, condition: String, expected: Seq[Row]): Unit = {
+          createTable(s"pk INT NOT NULL, c $targetType, dep STRING")
+          withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+            append("pk INT NOT NULL, c STRING, dep STRING",
+              """{ "pk": 1, "c": "hr", "dep": "hr" }
+                |{ "pk": 2, "c": "sw", "dep": "software" }
+                |""".stripMargin)
+          }
+          append("pk INT NOT NULL, c STRING, dep STRING", """{ "pk": 3, "c": "hr", "dep": "hr" }""")
+
+          sql(s"DELETE FROM $tableNameAsString WHERE $condition")
+
+          checkAnswer(sql(s"SELECT pk FROM $tableNameAsString"), expected)
+          catalog.dropTable(ident)
+        }
+
+        Seq("CHAR(8)", "CHAR(3)").foreach { targetType =>
+          checkDelete(targetType, s"c IN (SELECT v FROM $sourceNameAsString)", Row(2) :: Nil)
+          checkDelete(
+            targetType, s"c NOT IN (SELECT v FROM $sourceNameAsString)", Row(1) :: Row(3) :: Nil)
+        }
+      }
+    }
+  }
+
   test("SPARK-60673: delete with metadata columns in the condition") {
     // the metadata columns must be read even if the operation does not require them
     createAndInitTable("pk INT NOT NULL, id INT, dep STRING",

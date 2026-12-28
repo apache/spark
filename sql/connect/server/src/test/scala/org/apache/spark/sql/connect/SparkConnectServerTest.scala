@@ -25,6 +25,7 @@ import org.scalatest.concurrent.{Eventually, TimeLimits}
 import org.scalatest.time.Span
 import org.scalatest.time.SpanSugar._
 
+import org.apache.spark.SparkConf
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.ScalaReflection
@@ -37,6 +38,7 @@ import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.dsl.MockRemoteSession
 import org.apache.spark.sql.connect.dsl.plans._
 import org.apache.spark.sql.connect.service.{ExecuteHolder, SessionKey, SparkConnectService}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.util.CloseableIterator
 
@@ -53,6 +55,11 @@ trait SparkConnectServerTest extends SharedSparkSession {
   val eventuallyTimeout = 30.seconds
 
   val allocator = new RootAllocator()
+
+  // Connect sessions are created via newSession(), which doesn't inherit
+  // TestSQLContext.overrideConfs, so set shuffle partitions on sparkConf to match Classic tests.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.SHUFFLE_PARTITIONS.key, "5")
 
   // Additional server-side confs to set (via withSparkEnvConfs) before starting the real
   // service. Override in subclasses that need to exercise non-default Connect server behavior

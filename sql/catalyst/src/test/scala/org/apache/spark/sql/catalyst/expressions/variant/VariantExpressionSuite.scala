@@ -765,7 +765,8 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("VariantCastArgs builds each scalar cast once") {
-    val args = VariantCastArgs(failOnError = false, Some("UTC"), ZoneOffset.UTC)
+    val args = VariantCastArgs(failOnError = false, Some("UTC"), ZoneOffset.UTC,
+      allowDuplicateMapKeys = false)
     val cast = args.scalarCast(LongType, IntegerType)
     assert(cast.isDefined)
     assert(args.scalarCast(LongType, IntegerType) eq cast)
@@ -774,7 +775,8 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     // The cache is not serialized, and a deserialized copy builds its own casts.
     val serializer = new JavaSerializer(new SparkConf()).newInstance()
     assert(serializer.serialize(args) ==
-      serializer.serialize(VariantCastArgs(failOnError = false, Some("UTC"), ZoneOffset.UTC)))
+      serializer.serialize(VariantCastArgs(failOnError = false, Some("UTC"), ZoneOffset.UTC,
+        allowDuplicateMapKeys = false)))
     val copy = serializer.deserialize[VariantCastArgs](serializer.serialize(args))
     assert(copy == args)
     assert(copy.scalarCast(LongType, IntegerType).get.eval(InternalRow(1L)) == 1)
@@ -871,6 +873,13 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkInvalidPath("""$['a\']""")
     checkInvalidPath("""$["a\"]""")
 
+    checkInvalidPath("$[*")
+    checkInvalidPath("$*]")
+    checkInvalidPath("$[**]")
+    checkInvalidPath("$[ * ]")
+    checkInvalidPath("$[*]]")
+    checkInvalidPath("$.a[*]b")
+
     // scalastyle:off nonascii
     Seq("variant_get" -> true, "try_variant_get" -> false).foreach {
       case (name, failOnError) =>
@@ -881,6 +890,121 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
           Map("path" -> "$['a\uFFFD", "functionName" -> s"`$name`"))
     }
     // scalastyle:on nonascii
+  }
+
+  test("variant_get path with [*]") {
+    for (legacy <- Seq(false, true)) {
+      assert(VariantPathParser.parse("$.a[*][0]['b'][*]", legacy).get.toSeq == Seq(
+        ObjectExtraction("a"), ArrayWildcardExtraction, ArrayExtraction(0), ObjectExtraction("b"),
+        ArrayWildcardExtraction))
+      // `.*` and `['*']` are object keys.
+      assert(VariantPathParser.parse("$.*['*']", legacy).get.toSeq ==
+        Seq(ObjectExtraction("*"), ObjectExtraction("*")))
+    }
+
+    val json = """{"a":[{"b":1},{"c":2},5,{"b":null},{"b":[3,4]}],"s":5,"e":[]}"""
+    // A value with no match is skipped, and a variant null is a match.
+    testVariantGet(json, "$.a[*]", StringType, """[{"b":1},{"c":2},5,{"b":null},{"b":[3,4]}]""")
+    testVariantGet(json, "$.a[*].b", StringType, "[1,null,[3,4]]")
+    // One match or none.
+    testVariantGet(json, "$.a[*].c", StringType, "[2]")
+    testVariantGet(json, "$.a[*].x", StringType, "[]")
+    testVariantGet(json, "$.e[*]", StringType, "[]")
+    testVariantGet(json, "$.e[*].b", StringType, "[]")
+    // No array at the first `[*]`.
+    testVariantGet(json, "$[*]", StringType, null)
+    testVariantGet(json, "$.s[*]", StringType, null)
+    testVariantGet(json, "$.x[*]", StringType, null)
+    testVariantGet(json, "$.x[*].b", StringType, null)
+    testVariantGet(json, "$.a[9][*]", StringType, null)
+    testVariantGet(json, "$.a[0][*]", StringType, null)
+    testVariantGet("null", "$[*]", StringType, null)
+    // Several `[*]`.
+    testVariantGet(json, "$.a[*].b[*]", StringType, "[3,4]")
+    testVariantGet("""{"a":[{"b":[1,2]},{"b":[3]},{"c":4},{"b":[]}]}""", "$.a[*].b[*]", StringType,
+      "[1,2,3]")
+    testVariantGet("[[1,2],[3],4,[[5]]]", "$[*][*]", StringType, "[1,2,3,[5]]")
+    testVariantGet("[[1,2],[3],4,[[5]]]", "$[*][*][*]", StringType, "[5]")
+    testVariantGet("[[1,2],[3],4,[]]", "$[*][0]", StringType, "[1,3]")
+    testVariantGet("[[1,2],[3],4,[]]", "$[*][1]", StringType, "[2]")
+    testVariantGet("""[[{"a":1}],[{"b":2}],[{"a":1}]]""", "$[*][0].a", StringType, "[1,1]")
+    testVariantGet("""[{"a":[1,2]},{"a":[3]}]""", "$[1].a[*]", StringType, "[3]")
+    testVariantGet("""[{"a.b":1},{"*":2}]""", "$[*]['a.b']", StringType, "[1]")
+    testVariantGet("""[{"a.b":1},{"*":2}]""", """$[*]["*"]""", StringType, "[2]")
+    testVariantGet("""{"*":[1,2]}""", "$.*[*]", StringType, "[1,2]")
+    testVariantGet("""[{"a":{"x":1,"y":2}},{"b":{"z":3}},{"a":{"y":4}}]""", "$[*].a", StringType,
+      """[{"x":1,"y":2},{"y":4}]""")
+
+    // Casts.
+    testVariantGet("[1,2,null]", "$[*]", ArrayType(IntegerType), Array(1, 2, null))
+    testVariantGet(json, "$.a[*].c", ArrayType(StringType), Array("2"))
+    testVariantGet(json, "$.e[*]", ArrayType(IntegerType), Array())
+    testVariantGet(json, "$.s[*]", ArrayType(IntegerType), null)
+    checkEvaluation(
+      variantGet("""[1,"bad",null]""", "$[*]", VariantType), parseJson("""[1,"bad",null]"""))
+    testInvalidVariantGet("""[1,"bad",null]""", "$[*]", ArrayType(IntegerType),
+      Map("value" -> "\"bad\"", "dataType" -> "\"INT\""), Array(1, null, null))
+    testInvalidVariantGet("""[1,"bad",null]""", "$[*]", IntegerType)
+    testInvalidVariantGet("[1]", "$[*]", IntegerType)
+
+    // The matches of several `[*]` can need more space than the input.
+    val nested =
+      Seq.fill(60000)(Seq.fill(80)("1").mkString("[", ",", "]")).mkString("[", ",", "]")
+    Seq(
+      variantGet(nested, "$[*][*]", VariantType) -> "variant_get",
+      tryVariantGet(nested, "$[*][*]", VariantType) -> "try_variant_get"
+    ).foreach { case (expr, name) =>
+      checkErrorInExpression[SparkRuntimeException](
+        expr,
+        "VARIANT_SIZE_LIMIT",
+        Map("sizeLimit" -> "16.0 MiB", "functionName" -> s"`$name`"))
+    }
+
+    // A constant path that fails to evaluate.
+    val failingPath = Cast(Cast(Literal("a"), IntegerType, None, EvalMode.ANSI), StringType)
+    assert(!VariantGet(Literal(parseJson("1")), failingPath, StringType, failOnError = true)
+      .hasWildcardPath)
+
+    // Non-literal path.
+    val path = BoundReference(0, StringType, nullable = true)
+    for (failOnError <- Seq(true, false)) {
+      checkEvaluation(
+        VariantGet(Literal(parseJson(json)), path, StringType, failOnError),
+        "[1,null,[3,4]]",
+        InternalRow(UTF8String.fromString("$.a[*].b")))
+    }
+  }
+
+  gridTest("variant manipulation functions reject a path with [*]")(Seq(false, true)) { legacy =>
+    withSQLConf(SQLConf.LEGACY_VARIANT_PATH_BACKSLASH_AS_LITERAL.key -> legacy.toString) {
+      val v = Literal(parseJson("""{"a":[{"b":[1]}],"[*]":2}"""))
+      val value = Literal(1)
+      val pathStr = "$.a[*].b"
+      val row = InternalRow(UTF8String.fromString(pathStr))
+      for (path <- Seq(Literal(pathStr), BoundReference(0, StringType, nullable = true))) {
+        Seq(
+          VariantDelete(Seq(v, path)) -> "variant_delete",
+          VariantPick(Seq(v, path)) -> "variant_pick",
+          VariantInsert(v, path, value, failOnError = true) -> "variant_insert",
+          VariantInsert(v, path, value, failOnError = false) -> "try_variant_insert",
+          VariantSet(v, path, value, Literal(true), failOnError = true) -> "variant_set",
+          VariantSet(v, path, value, Literal(true), failOnError = false) -> "try_variant_set",
+          VariantArrayAppend(v, path, value, failOnError = true) -> "variant_array_append",
+          VariantArrayAppend(v, path, value, failOnError = false) -> "try_variant_array_append"
+        ).foreach { case (expr, name) =>
+          checkErrorInExpression[SparkRuntimeException](
+            ResolveTimeZone.resolveTimeZones(expr),
+            row,
+            "INVALID_VARIANT_PATH",
+            Map("path" -> pathStr, "functionName" -> s"`$name`"))
+        }
+      }
+      // A quoted key named `[*]` is an object key.
+      checkEvaluation(
+        ResolveTimeZone.resolveTimeZones(
+          Cast(VariantDelete(Seq(v, Literal("$['[*]']"))), StringType)),
+        """{"a":[{"b":[1]}]}""")
+    }
   }
 
   test("legacy Variant paths treat backslashes literally") {
@@ -1020,6 +1144,112 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       ArrayType(IntegerType),
       Array(null, null, 1)
     )
+  }
+
+  test("SPARK-62948: casts from variant to a map with collated keys apply the dedup policy") {
+    val lcaseMap = MapType(StringType("UTF8_LCASE"), IntegerType)
+    // The fields of a variant object are sorted by name, so 'A' comes before 'a', which UTF8_LCASE
+    // compares equal to it.
+    val v = Literal(parseJson("""{"a": 1, "A": 2}"""))
+    // Built for each config, as an expression reads the configs once.
+    def strict(input: Expression, dataType: DataType): Seq[Expression] = Seq(
+      Cast(input, dataType, evalMode = EvalMode.ANSI),
+      Cast(input, dataType, evalMode = EvalMode.LEGACY),
+      VariantGet(input, Literal("$"), dataType, failOnError = true))
+    def nonStrict(input: Expression, dataType: DataType): Seq[Expression] = Seq(
+      Cast(input, dataType, evalMode = EvalMode.TRY),
+      VariantGet(input, Literal("$"), dataType, failOnError = false))
+    def all(input: Expression, dataType: DataType): Seq[Expression] =
+      strict(input, dataType) ++ nonStrict(input, dataType)
+
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      strict(v, lcaseMap).foreach { expr =>
+        checkErrorInExpression[SparkRuntimeException](
+          expr,
+          "DUPLICATED_MAP_KEY",
+          Map("key" -> "a", "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+      }
+      nonStrict(v, lcaseMap).foreach(checkEvaluation(_, null))
+      // A map nested in an array becomes NULL in its own element.
+      val array = Literal(parseJson("""[{"a": 1, "A": 2}, {"b": 3}]"""))
+      nonStrict(array, ArrayType(lcaseMap)).foreach(
+        checkEvaluation(_, Array(null, Map("b" -> 3))))
+      // Field names that stay distinct under the collation keep every entry, and so do keys whose
+      // collation has binary equality.
+      all(Literal(parseJson("""{"a": 1, "b": 2}""")), lcaseMap).foreach(
+        checkEvaluation(_, Map("a" -> 1, "b" -> 2)))
+      all(v, MapType(StringType, IntegerType)).foreach(checkEvaluation(_, Map("A" -> 2, "a" -> 1)))
+    }
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+      // The first key is kept, with the last value.
+      all(v, lcaseMap).foreach(checkEvaluation(_, Map("A" -> 1)))
+    }
+    withSQLConf(
+      SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+      SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+      all(v, lcaseMap).foreach(checkEvaluation(_, Map("A" -> 2, "a" -> 1)))
+    }
+  }
+
+  test("SPARK-62175: cast from variant preserves OBJECT targets") {
+    val nestedObject = SqlObjectType(Array(StructField("y", IntegerType)))
+    val objectType = SqlObjectType(
+      Array(
+        StructField("b", StringType),
+        StructField("a", IntegerType),
+        StructField("nested", nestedObject),
+        StructField("missing", IntegerType)))
+    val emptyObject = SqlObjectType(Array.empty)
+    val input = parseJson("""{"a":1,"b":"x","nested":{"y":2},"extra":true}""")
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      for (mode <- Seq(EvalMode.LEGACY, EvalMode.ANSI, EvalMode.TRY)) {
+        val cast = Cast(Literal(input), objectType, evalMode = mode)
+        assert(cast.checkInputDataTypes().isSuccess)
+        assert(cast.dataType === objectType)
+        checkEvaluation(cast, Row("x", 1, Row(2), null))
+        checkEvaluation(Cast(Literal(parseJson("{}")), emptyObject, evalMode = mode), Row.empty)
+        checkEvaluation(Cast(Literal(parseJson("null")), objectType, evalMode = mode), null)
+      }
+      testVariantGet(
+        """{"a":1,"b":"x","nested":{"y":2},"extra":true}""",
+        "$",
+        objectType,
+        Row("x", 1, Row(2), null))
+      testInvalidVariantGet(
+        """{"a":"bad","b":"x"}""",
+        "$",
+        objectType,
+        Map("value" -> "\"bad\"", "dataType" -> "\"INT\""),
+        Row("x", null, null, null))
+
+      val wrappedType = StructType(
+        Array(
+          StructField("array", ArrayType(objectType)),
+          StructField("map", MapType(StringType, objectType)),
+          StructField("struct", StructType(Array(StructField("o", objectType))))))
+      checkEvaluation(
+        Cast(
+          Literal(
+            parseJson("""{"array":[{"a":3,"b":"z"}],"map":{"k":{"a":4,"b":"w"}},""" +
+              """"struct":{"o":{"a":5,"b":"v"}}}""")),
+          wrappedType),
+        Row(
+          Seq(Row("z", 3, null, null)),
+          Map("k" -> Row("w", 4, null, null)),
+          Row(Row("v", 5, null, null))))
+
+      val incompatible = Literal(parseJson("""{"a":"bad"}"""))
+      Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+        checkExceptionInExpression[SparkRuntimeException](
+          Cast(incompatible, objectType, evalMode = mode),
+          "INVALID_VARIANT_CAST")
+      }
+      checkEvaluation(
+        Cast(incompatible, objectType, evalMode = EvalMode.TRY),
+        Row(null, null, null, null))
+      checkEvaluation(Cast(Literal(parseJson("[]")), objectType, evalMode = EvalMode.TRY), null)
+    }
   }
 
   test("nested variant to string uses the session time zone") {
@@ -1265,6 +1495,29 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       """"d":{"a":{"i":132}}}""",
       toVariantObject = true)
 
+    val nestedObject = SqlObjectType(Array(StructField("x", IntegerType)))
+    val objectType = SqlObjectType(
+      Array(
+        StructField("a", IntegerType),
+        StructField("nested", nestedObject),
+        StructField("array", ArrayType(nestedObject)),
+        StructField("map", MapType(StringType, nestedObject)),
+        StructField("struct", StructType(Array(StructField("o", nestedObject)))),
+        StructField("n", StringType)))
+    val objectValue = Row(1, Row(2), Seq(Row(3), null), Map("k" -> Row(4)), Row(Row(5)), null)
+    val objectExpression = ToVariantObject(Literal.create(objectValue, objectType))
+    assert(objectExpression.checkInputDataTypes().isSuccess)
+    checkEvaluation(
+      StructsToJson(Map.empty, objectExpression),
+      """{"a":1,"array":[{"x":3},null],"map":{"k":{"x":4}},"n":null,""" +
+        """"nested":{"x":2},"struct":{"o":{"x":5}}}""")
+    checkEvaluation(
+      StructsToJson(
+        Map.empty,
+        ToVariantObject(Literal.create(Row.empty, SqlObjectType(Array.empty)))),
+      "{}")
+    checkEvaluation(ToVariantObject(Literal.create(null, objectType)), null)
+
     // to_variant_object - failure cases - non-nested types or map with non-string key
     checkFailure(1, toVariantObject = true)
     checkFailure(true, toVariantObject = true)
@@ -1373,10 +1626,11 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkErrorInSchemaOf(Array(primitiveHeader(25)), 25)
   }
 
-  test("schema_of_variant - non-spark types") {
+  test("schema_of_variant - native UUID metadata") {
     val emptyMetadata = Array[Byte](VERSION, 0, 0)
 
-    // UUID
+    // Schema inspection recognizes UUID, but native Variant UUID casts remain unsupported.
+    assert(!VariantGet.checkDataType(UuidType))
     val uuidVal = Array(primitiveHeader(UUID)) ++ createArray[Byte](16, 1.toByte)
     val uuid = Literal(new VariantVal(uuidVal, emptyMetadata))
     checkEvaluation(SchemaOfVariant(uuid), s"UUID")
@@ -1388,6 +1642,18 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     val variantString = Literal(new VariantVal(Array(shortStrHeader(1), 'x'), emptyMetadata))
     val array2 = Cast(CreateArray(Seq(uuid, variantString)), VariantType)
     checkEvaluation(SchemaOfVariant(array2), s"ARRAY<VARIANT>")
+  }
+
+  test("SPARK-62609: schema_of_variant_agg keeps UUID across buffer serialization") {
+    val emptyMetadata = Array[Byte](VERSION, 0, 0)
+    val uuidVal = Array(primitiveHeader(UUID)) ++ createArray[Byte](16, 1.toByte)
+    val agg = new SchemaOfVariantAgg(Literal(new VariantVal(uuidVal, emptyMetadata)))
+    val buffer = agg.update(agg.createAggregationBuffer(), InternalRow.empty)
+    val deserialized = agg.deserialize(agg.serialize(buffer))
+    Seq(agg.merge(buffer, deserialized), agg.merge(deserialized, buffer)).foreach { merged =>
+      assert(agg.eval(merged) === UTF8String.fromString("UUID"))
+    }
+    assert(buffer === UuidType)
   }
 
   test("schema_of_variant - schema merge") {

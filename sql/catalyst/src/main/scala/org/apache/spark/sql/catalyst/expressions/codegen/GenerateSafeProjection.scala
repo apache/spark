@@ -46,7 +46,7 @@ object GenerateSafeProjection extends CodeGenerator[Seq[Expression], Projection]
   private def createCodeForStruct(
       ctx: CodegenContext,
       input: String,
-      schema: StructType): ExprCode = {
+      fields: Array[StructField]): ExprCode = {
     // Puts `input` in a local variable to avoid to re-evaluate it if it's a statement.
     val tmpInput = ctx.freshName("tmpInput")
     val output = ctx.freshName("safeRow")
@@ -54,7 +54,7 @@ object GenerateSafeProjection extends CodeGenerator[Seq[Expression], Projection]
 
     val rowClass = classOf[GenericInternalRow].getName
 
-    val fieldWriters = schema.map(_.dataType).zipWithIndex.map { case (dt, i) =>
+    val fieldWriters = fields.map(_.dataType).zipWithIndex.map { case (dt, i) =>
       val converter = convertToSafe(
         ctx,
         JavaCode.expression(CodeGenerator.getValue(tmpInput, dt, i.toString), dt),
@@ -67,14 +67,14 @@ object GenerateSafeProjection extends CodeGenerator[Seq[Expression], Projection]
       """
     }
     val allFields = ctx.splitExpressions(
-      expressions = fieldWriters,
+      expressions = fieldWriters.toIndexedSeq,
       funcName = "writeFields",
       arguments = Seq("InternalRow" -> tmpInput, "Object[]" -> values)
     )
     val code =
       code"""
          |final InternalRow $tmpInput = $input;
-         |final Object[] $values = new Object[${schema.length}];
+         |final Object[] $values = new Object[${fields.length}];
          |$allFields
          |final InternalRow $output = new $rowClass($values);
        """.stripMargin
@@ -146,7 +146,7 @@ object GenerateSafeProjection extends CodeGenerator[Seq[Expression], Projection]
       ctx: CodegenContext,
       input: ExprValue,
       dataType: DataType): ExprCode = dataType match {
-    case s: StructType => createCodeForStruct(ctx, input, s)
+    case StructLike(fields) => createCodeForStruct(ctx, input, fields)
     case ArrayType(elementType, _) => createCodeForArray(ctx, input, elementType)
     case MapType(keyType, valueType, _) => createCodeForMap(ctx, input, keyType, valueType)
     case udt: UserDefinedType[_] => convertToSafe(ctx, input, udt.sqlType)

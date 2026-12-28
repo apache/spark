@@ -36,7 +36,7 @@ import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation, DataSourceV2Strategy, FileScan, V2ScanRelationPushDown}
 import org.apache.spark.sql.execution.vectorized.{ConstantColumnVector, OnHeapColumnVector}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.{SimpleTableProvider, SupportsPushDownCatalystFilters}
+import org.apache.spark.sql.internal.connector.{InferredFilter, SimpleTableProvider, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -541,23 +541,26 @@ class CharVarcharBatchScanNormalizationSuite extends QueryTest with SharedSparkS
     }
   }
 
-  test("partition pruning keeps the cached input type of a V1 fallback") {
+  test("partition pruning keeps the analyzed input type of a V1 fallback") {
     val preserve = SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key
     withSQLConf(scanOff, SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
       val options = new CaseInsensitiveStringMap(java.util.Map.of("prunePartitions", "true"))
       val table = new CharVarcharPartitionedRowTableProvider().getTable(options)
-      val cached = withSQLConf(preserve -> "false") {
+      val analyzed = withSQLConf(preserve -> "false") {
         DataSourceV2Relation.create(table, None, None, options)
       }
       withSQLConf(preserve -> "true") {
-        val fresh = DataSourceV2Relation.newInstanceForRead(cached)
-        val query = Dataset.ofRows(spark, fresh).filter("octet_length(c) = 3").select("id")
+        val query = Dataset.ofRows(spark, analyzed).filter("octet_length(c) = 3").select("id")
         // The non-pruning reader still encodes STRING, so pruning must not trim "abc ".
         checkAnswer(query, Seq(Row(0), Row(2)))
         val pushed = query.queryExecution.optimizedPlan.collectFirst {
           case r: DataSourceV2ScanRelation => r.pushedFilters
         }.get
         assert(pushed.exists(_.references.exists(_.name == "c")))
+        // A fresh read of the relation, as from a cache, is built again with the current types.
+        val fresh = DataSourceV2Relation.newInstanceForRead(analyzed)
+        assert(fresh.output.map(_.dataType) ===
+          DataSourceV2Relation.create(table, None, None, options).output.map(_.dataType))
       }
     }
   }
@@ -1921,11 +1924,17 @@ class CharVarcharInferredFilterTableProvider extends SimpleTableProvider {
   override def getTable(options: CaseInsensitiveStringMap): Table = new CharVarcharColumnarTable {
     override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
       new ScanBuilder with SupportsPushDownCatalystFilters {
-        override def pushFilters(filters: Seq[Expression]): Seq[Expression] = filters
+        private var originalFilters = Seq.empty[Expression]
 
-        override def inferredFilters: Seq[Expression] = Seq(
+        override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+          originalFilters = filters
+          filters
+        }
+
+        override def inferredFilters: Seq[InferredFilter] = Seq(
           IsNotNull(AttributeReference("id", IntegerType)()),
           IsNotNull(AttributeReference("c", StringType)()))
+          .map(InferredFilter(_, originalFilters))
 
         override def pushedFilters: Array[Predicate] = Array.empty
 

@@ -257,6 +257,12 @@ case class DataSource(
         SourceInfo(name, schema, Nil)
 
       case format: FileFormat =>
+        // Both readStream.table and readStream.schema supply a declared schema here. Reject a
+        // declared UUID when the streaming DataFrame is built, as a batch read does.
+        // ResolveWriteToStream checks the source again at start(), before any offset is written.
+        if (!conf.isUuidTypeEnabled && userSpecifiedSchema.exists(TypeUtils.containsUuid)) {
+          throw QueryCompilationErrors.unsupportedUuidTypeError()
+        }
         val path = caseInsensitiveOptions.getOrElse("path", {
           throw QueryExecutionErrors.dataPathNotSpecifiedError()
         })
@@ -347,7 +353,7 @@ case class DataSource(
         disallowWritingIntervals(schema, fileFormat.toString, forbidAnsiIntervals = false)
         // Like batch writes, check empty schemas only when writing to a path, not to a table.
         if (catalogTable.isEmpty) {
-          DataSource.validateSchema(fileFormat.toString, schema, conf)
+          DataSource.validateSchema(fileFormat, schema, conf)
         }
         val path = makeQualified(new Path(caseInsensitiveOptions.getOrElse("path", {
           throw QueryExecutionErrors.dataPathNotSpecifiedError()
@@ -602,7 +608,7 @@ case class DataSource(
         SaveIntoDataSourceCommand(data, dataSource, caseInsensitiveOptions, mode)
       case format: FileFormat =>
         disallowWritingIntervals(data.schema, format.toString, forbidAnsiIntervals = false)
-        DataSource.validateSchema(format.toString, data.schema, conf)
+        DataSource.validateSchema(format, data.schema, conf)
         planForWritingFileFormat(format, mode, data)
       case _ => throw SparkException.internalError(
         s"${providingClass.getCanonicalName} does not allow create table as select.")
@@ -930,12 +936,25 @@ object DataSource extends Logging {
   }
 
   /**
-   * Called before writing into a FileFormat based data source to validate whether
-   * the supplied schema is not empty.
+   * Called before writing into a FileFormat based data source to validate that the supplied
+   * schema supports UUID storage where needed and is not empty.
    * @param schema
    * @param conf
    */
   def validateSchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
+    DataSourceUtils.checkUuidWrite(formatName, schema, conf)
+    checkEmptySchema(formatName, schema, conf)
+  }
+
+  private[datasources] def validateSchema(
+      format: FileFormat,
+      schema: StructType,
+      conf: SQLConf): Unit = {
+    DataSourceUtils.checkUuidWrite(format.toString, schema, conf, Some(format.getClass))
+    checkEmptySchema(format.toString, schema, conf)
+  }
+
+  private def checkEmptySchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
     val shouldAllowEmptySchema = conf.getConf(SQLConf.ALLOW_EMPTY_SCHEMAS_FOR_WRITES)
     def hasEmptySchema(schema: StructType): Boolean = {
       schema.isEmpty || schema.exists {
