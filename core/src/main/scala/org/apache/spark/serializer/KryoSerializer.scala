@@ -50,6 +50,7 @@ import org.apache.spark.storage._
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 import org.apache.spark.util.{BoundedPriorityQueue, ByteBufferInputStream, NextIterator, SerializableConfiguration, SerializableJobConf, Utils}
 import org.apache.spark.util.collection.{BitSet, CompactBuffer}
+import org.apache.spark.util.collection.streamlib.stream.cardinality.HyperLogLogPlus
 import org.apache.spark.util.io.ChunkedByteBuffer
 
 /**
@@ -569,6 +570,19 @@ private[serializer] object KryoSerializer {
         ret.deserialize(new KryoInputObjectInputBridge(kryo, input))
         ret
       }
+    },
+    classOf[HyperLogLogPlus] -> new KryoClassSerializer[HyperLogLogPlus]() {
+      override def write(kryo: Kryo, output: KryoOutput, hll: HyperLogLogPlus): Unit = {
+        val bytes = hll.getBytes
+        output.writeInt(bytes.length, true)
+        output.writeBytes(bytes)
+      }
+      override def read(
+          kryo: Kryo,
+          input: KryoInput,
+          cls: Class[HyperLogLogPlus]): HyperLogLogPlus = {
+        HyperLogLogPlus.Builder.build(input.readBytes(input.readInt(true)))
+      }
     }
   )
 
@@ -618,6 +632,10 @@ private[serializer] object KryoSerializer {
       "org.apache.spark.sql.execution.joins.LongHashedRelation",
       "org.apache.spark.sql.execution.joins.LongToUnsafeRowMap",
       "org.apache.spark.sql.execution.joins.UnsafeHashedRelation",
+      "org.apache.spark.sql.execution.joins.IntervalIndex",
+      "org.apache.spark.sql.execution.joins.PointIndex",
+      "org.apache.spark.sql.execution.joins.LongIntervalIndex",
+      "org.apache.spark.sql.execution.joins.LongPointIndex",
       "org.apache.spark.sql.columnar.CachedBatch",
       "org.apache.spark.sql.columnar.SimpleMetricsCachedBatch",
       "org.apache.spark.sql.execution.columnar.DefaultCachedBatch",

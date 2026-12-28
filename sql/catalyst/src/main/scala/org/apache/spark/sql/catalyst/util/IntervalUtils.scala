@@ -682,6 +682,19 @@ object IntervalUtils extends SparkIntervalUtils {
   }
 
   /**
+   * Unary minus, returns the negated calendar interval value, or null if negating any field
+   * overflows, that is when it is the minimum value of its type.
+   */
+  def negateOrNull(interval: CalendarInterval): CalendarInterval = {
+    if (interval.months == Int.MinValue || interval.days == Int.MinValue ||
+        interval.microseconds == Long.MinValue) {
+      null
+    } else {
+      negate(interval)
+    }
+  }
+
+  /**
    * Unary minus, return the negated the calendar interval value.
    */
   def negate(interval: CalendarInterval): CalendarInterval = {
@@ -853,8 +866,15 @@ object IntervalUtils extends SparkIntervalUtils {
   def decimalToYearMonthInterval(
       d: Decimal, p: Int, s: Int, startField: Byte, endField: Byte): Int = {
     try {
-      val months = if (endField == YEAR) d.toBigDecimal * MONTHS_PER_YEAR else d.toBigDecimal
-      months.setScale(0, BigDecimal.RoundingMode.HALF_UP).toIntExact
+      // Multiply exactly: Scala's `*` rounds to the decimal's math context (34 digits by
+      // default), so HALF_UP below would round a product with more digits twice.
+      val value = d.toJavaBigDecimal
+      val months = if (endField == YEAR) {
+        value.multiply(java.math.BigDecimal.valueOf(MONTHS_PER_YEAR))
+      } else {
+        value
+      }
+      months.setScale(0, java.math.RoundingMode.HALF_UP).intValueExact()
     } catch {
       case _: ArithmeticException =>
         throw QueryExecutionErrors.castingCauseOverflowError(
@@ -951,13 +971,15 @@ object IntervalUtils extends SparkIntervalUtils {
   def decimalToDayTimeInterval(
       d: Decimal, p: Int, s: Int, startField: Byte, endField: Byte): Long = {
     try {
-      val micros = endField match {
-        case DAY => d.toBigDecimal * MICROS_PER_DAY
-        case HOUR => d.toBigDecimal * MICROS_PER_HOUR
-        case MINUTE => d.toBigDecimal * MICROS_PER_MINUTE
-        case SECOND => d.toBigDecimal * MICROS_PER_SECOND
+      // Multiply exactly, as in decimalToYearMonthInterval, so HALF_UP rounds only once.
+      val microsPerUnit = endField match {
+        case DAY => MICROS_PER_DAY
+        case HOUR => MICROS_PER_HOUR
+        case MINUTE => MICROS_PER_MINUTE
+        case SECOND => MICROS_PER_SECOND
       }
-      micros.setScale(0, BigDecimal.RoundingMode.HALF_UP).toLongExact
+      val micros = d.toJavaBigDecimal.multiply(java.math.BigDecimal.valueOf(microsPerUnit))
+      micros.setScale(0, java.math.RoundingMode.HALF_UP).longValueExact()
     } catch {
       case _: ArithmeticException =>
         throw QueryExecutionErrors.castingCauseOverflowError(

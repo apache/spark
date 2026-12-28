@@ -26,6 +26,7 @@ import org.apache.spark.connect.proto.{Expression, OutputType, PipelineCommand, 
 import org.apache.spark.connect.proto.PipelineCommand.{DefineFlow, DefineOutput}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.connect.service.{SessionKey, SparkConnectService}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.autocdc.{ColumnSelection, UnqualifiedColumnName}
 import org.apache.spark.sql.pipelines.graph.AutoCdcFlow
 
@@ -163,6 +164,60 @@ class SparkDeclarativePipelinesServerSuite
       .setTargetDatasetName("target")
       .setAutoCdcFlowDetails(autoCdcDetails)
       .build()
+  }
+
+  private def expressionString(sql: String): Expression =
+    Expression
+      .newBuilder()
+      .setExpressionString(Expression.ExpressionString.newBuilder().setExpression(sql))
+      .build()
+
+  test("AutoCDC: optional references in the change arguments are rejected server-side") {
+    // Like the SQL form of the flow: a column that the source does not have must not silently
+    // change which rows the flow deletes, or how it sequences them.
+    withRawBlockingStub { implicit stub =>
+      val graphId = createDataflowGraph
+      val session = getDefaultSessionHolder.session
+      session.conf.set(SQLConf.OPTIONAL_REFERENCES_ENABLED.key, "true")
+      try {
+        Seq[DefineFlow.AutoCdcFlowDetails.Builder => Unit](
+          _.setApplyAsDeletes(expressionString("deleted? = true")),
+          _.setSequenceBy(expressionString("ts?")),
+          _.setApplyAsDeletes(expressionString("(SELECT max(deleted?) FROM src) = true")),
+          // In the common table expression of a subquery, which is not a child of the subquery
+          // plan, also when nested in another subquery.
+          _.setApplyAsDeletes(
+            expressionString(
+              "(WITH c AS (SELECT max(deleted?) AS d FROM src) SELECT d FROM c) = true")),
+          _.setApplyAsDeletes(expressionString(
+            "(SELECT (WITH c AS (SELECT max(deleted?) AS d FROM src) SELECT d FROM c)) = true")),
+          _.addKeys(expressionString("other_key?")),
+          _.addColumnList(expressionString("other_column?"))).foreach { addArgument =>
+          val flow = autoCdcDefineFlow(graphId, DefineFlow.SCDType.SCD_TYPE_1).toBuilder
+          addArgument(flow.getAutoCdcFlowDetailsBuilder)
+          val ex = intercept[Exception] {
+            sendPlan(
+              buildPlanFromPipelineCommand(
+                PipelineCommand.newBuilder().setDefineFlow(flow.build()).build()))
+          }
+          assert(ex.getMessage.contains("OPTIONAL_REFERENCE_NOT_SUPPORTED.IN_DML"), ex.getMessage)
+          assert(ex.getMessage.contains("AUTO CDC"), ex.getMessage)
+        }
+        // The same kinds of argument without `?` are accepted.
+        Seq(
+          "deleted = true",
+          "(WITH c AS (SELECT max(deleted) AS d FROM src) SELECT d FROM c) = true").foreach {
+          condition =>
+            val flow = autoCdcDefineFlow(graphId, DefineFlow.SCDType.SCD_TYPE_1).toBuilder
+            flow.getAutoCdcFlowDetailsBuilder.setApplyAsDeletes(expressionString(condition))
+            sendPlan(
+              buildPlanFromPipelineCommand(
+                PipelineCommand.newBuilder().setDefineFlow(flow.build()).build()))
+        }
+      } finally {
+        session.conf.unset(SQLConf.OPTIONAL_REFERENCES_ENABLED.key)
+      }
+    }
   }
 
   test("AutoCDC: specifying both column_list and except_column_list is rejected server-side") {
@@ -486,6 +541,79 @@ class SparkDeclarativePipelinesServerSuite
       assert(spark.table("spark_catalog.default.tableA").count() == 5)
       assert(spark.table("spark_catalog.default.tableB").count() == 5)
       assert(spark.table("spark_catalog.default.tableC").count() == 5)
+    }
+  }
+
+  test("rerun of a flow that reads a dataset through withColumns depends on it") {
+    withRawBlockingStub { implicit stub =>
+      // `downstream` adds a column to a read of `src`, so it analyzes the read when the
+      // relation is transformed, as `withColumn` in a client does.
+      val downstreamQuery = Relation
+        .newBuilder()
+        .setWithColumns(
+          proto.WithColumns
+            .newBuilder()
+            .setInput(Relation
+              .newBuilder()
+              .setRead(proto.Read
+                .newBuilder()
+                .setNamedTable(proto.Read.NamedTable.newBuilder().setUnparsedIdentifier("src"))))
+            .addAliases(
+              Expression.Alias
+                .newBuilder()
+                .addName("doubled")
+                .setExpr(Expression
+                  .newBuilder()
+                  .setExpressionString(
+                    Expression.ExpressionString.newBuilder().setExpression("id * 2")))))
+        .build()
+
+      // Each run defines the pipeline in a new dataflow graph, as the CLI does.
+      def definePipeline(srcValues: String): String = {
+        val graphId = createDataflowGraph
+        registerPipelineOutputs(new TestPipelineDefinition(graphId) {
+          createTable(
+            name = "src",
+            outputType = OutputType.MATERIALIZED_VIEW,
+            sql = Some(s"SELECT * FROM VALUES $srcValues AS t(id)"))
+          createTable(
+            name = "downstream",
+            outputType = OutputType.MATERIALIZED_VIEW,
+            query = Some(downstreamQuery))
+        })
+        graphId
+      }
+      def downstreamRows(): Set[(Int, Int)] = {
+        spark.catalog.refreshTable("spark_catalog.default.downstream")
+        spark
+          .table("spark_catalog.default.downstream")
+          .collect()
+          .map(r => (r.getInt(0), r.getInt(1)))
+          .toSet
+      }
+
+      startPipelineAndWaitForCompletion(definePipeline("(1), (2)"))
+      assert(downstreamRows() == Set((1, 2), (2, 4)))
+      SparkConnectService.sessionManager
+        .getIsolatedSessionIfPresent(SessionKey(defaultUserId, defaultSessionId))
+        .foreach(_.removeAllPipelineExecutions())
+
+      // The second run defines the pipeline with `src` already materialized in the catalog, and
+      // changes the data of `src`, so that `downstream` only sees the new rows if it runs after
+      // `src` is refreshed.
+      val graphId = definePipeline("(3), (4)")
+      val graph = getDefaultSessionHolder.dataflowGraphRegistry
+        .getDataflowGraphOrThrow(graphId)
+        .toDataflowGraph
+        .resolve(sessionCaseSensitive)
+      assert(
+        graph.resolvedFlows
+          .find(_.identifier.unquotedString == "spark_catalog.default.downstream")
+          .get
+          .inputs
+          .map(_.unquotedString) == Set("spark_catalog.default.src"))
+      startPipelineAndWaitForCompletion(graphId)
+      assert(downstreamRows() == Set((3, 6), (4, 8)))
     }
   }
 

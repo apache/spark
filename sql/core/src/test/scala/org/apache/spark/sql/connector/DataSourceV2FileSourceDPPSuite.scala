@@ -26,7 +26,7 @@ import org.apache.spark.sql.{DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.ProjectingInternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, DynamicPruningExpression, DynamicPruningSubquery, EqualTo, EvalMode, Expression, GreaterThanOrEqual, In, Literal, Not}
 import org.apache.spark.sql.catalyst.planning.{DeltaBasedRowLevelOperation, GroupBasedRowLevelOperation}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, ReplaceData, WriteDelta}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, ReplaceData, V2CommandOutputs, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.{ReplaceDataProjections, WriteDeltaProjections}
 import org.apache.spark.sql.connector.catalog.{Column, InMemoryTableCatalog, SupportsRowLevelOperations, Table, TableCapability}
@@ -44,6 +44,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, LongType, StringType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.tags.DataSourceV2Test
 
 /**
  * Tests for SPARK-30628: subquery partition pruning and DPP for V2 file sources.
@@ -961,10 +962,12 @@ abstract class DataSourceV2FileSourceDPPSuiteBase extends QueryTest
             val write = operation match {
               case _: SupportsDelta =>
                 WriteDelta(rowLevelRead.relation, cond, query, read.relation,
-                  WriteDeltaProjections(None, projection, None), groupFilterCondition = Some(cond))
+                  WriteDeltaProjections(None, projection, None), V2CommandOutputs.deleteOutput,
+                  groupFilterCondition = Some(cond))
               case _ =>
                 ReplaceData(rowLevelRead.relation, cond, query, read.relation,
-                  ReplaceDataProjections(projection, None), groupFilterCondition = Some(cond))
+                  ReplaceDataProjections(projection, None), V2CommandOutputs.deleteOutput,
+                  groupFilterCondition = Some(cond))
             }
             // The rule's patterns match this plan, so only the guard for a built-in file scan
             // keeps it from injecting a group filter.
@@ -1026,8 +1029,10 @@ private class DeleteOnlyDeltaOperation extends SupportsDelta {
   override def rowId(): Array[NamedReference] = Array(FieldReference.column("id"))
 }
 
+@DataSourceV2Test
 class DataSourceV2FileSourceDPPSuiteAEOff extends DataSourceV2FileSourceDPPSuiteBase
   with DisableAdaptiveExecutionSuite
 
+@DataSourceV2Test
 class DataSourceV2FileSourceDPPSuiteAEOn extends DataSourceV2FileSourceDPPSuiteBase
   with EnableAdaptiveExecutionSuite

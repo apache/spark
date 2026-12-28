@@ -29,7 +29,8 @@ import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.config.{EXECUTOR_ID, STREAMING_SHUFFLE_CHECKSUM_ENABLED, STREAMING_SHUFFLE_READER_MAX_MEMORY}
 import org.apache.spark.memory.{MemoryConsumer, MemoryMode}
 import org.apache.spark.network.TransportContext
-import org.apache.spark.network.client.{TransportClient, TransportClientFactory}
+import org.apache.spark.network.client.{TransportClient, TransportClientBootstrap, TransportClientFactory}
+import org.apache.spark.network.crypto.AuthClientBootstrap
 import org.apache.spark.network.netty.SparkTransportConf
 import org.apache.spark.network.shuffle.streaming.{DataMessage, ShuffleChecksum, StreamingShuffleMessage, TerminationControlMessage}
 import org.apache.spark.shuffle.{ShuffleHandle, ShuffleReader}
@@ -43,7 +44,8 @@ class StreamingShuffleReaderIteratorFactory {
       messageQueue: LinkedBlockingQueue[StreamingShuffleMessage],
       handleTerminationMessage: TerminationControlMessage => Boolean,
       handleDataMessage: DataMessage => Iterator[(K, C)],
-      checkTaskFailure: () => Unit
+      checkTaskFailure: () => Unit,
+      hasNoShuffleWriters: () => Boolean = () => false
     ): Iterator[Product2[K, C]] = {
     new NextIterator[Product2[K, C]] {
       // Iterator that iterates through multiple rows in data message buffer. When the iterator
@@ -53,6 +55,10 @@ class StreamingShuffleReaderIteratorFactory {
       def getNext(): Product2[K, C] = {
         while (!rowIterator.hasNext) {
           checkTaskFailure()
+          if (hasNoShuffleWriters()) {
+            finished = true
+            return null.asInstanceOf[Product2[K, C]]
+          }
           messageQueue.poll(10, TimeUnit.MILLISECONDS) match {
             case msg: TerminationControlMessage =>
               if (handleTerminationMessage(msg)) {
@@ -80,6 +86,10 @@ class StreamingShuffleReaderIteratorFactory {
 class StreamingShuffleReader[K, C](
     handle: ShuffleHandle,
     val context: TaskContext,
+    // The reduce partition this reader reads, which writers use to route data to it. It differs
+    // from the task's partition when the reduce stage computes other partitions before this
+    // shuffle's, e.g. a Union whose shuffled child is not its first child.
+    private[streaming] val reducePartitionId: Int,
     clientHandler: Option[StreamingShuffleClientHandler] = None,
     private[streaming] val errorNotifier: ErrorNotifier = new ErrorNotifier())
     extends ShuffleReader[K, C] with TaskContextAwareLogging {
@@ -93,22 +103,33 @@ class StreamingShuffleReader[K, C](
   // Track factories so we can close them on shutdown.
   // TODO: refactor to reuse a single client factory across writers.
   private val clientFactories = new ConcurrentLinkedQueue[TransportClientFactory]()
+  private val clientContexts = new ConcurrentLinkedQueue[TransportContext]()
   private val tracker = SparkEnv.get.streamingShuffleOutputTracker.get
 
   private val role = conf.get(EXECUTOR_ID).map { id =>
     if (SparkContext.isDriver(id)) "driver" else "executor"
   }
 
+  private val securityManager = SparkEnv.get.securityManager
+
   private val clientConf = SparkTransportConf.fromSparkConf(
     conf,
-    s"streaming-shuffle-reader-${streamingShuffleHandle.shuffleId}-${context.partitionId()}",
+    s"streaming-shuffle-reader-${streamingShuffleHandle.shuffleId}-$reducePartitionId",
     1, // a client should only need to use 1 thread
-    role)
+    role,
+    Some(securityManager.getRpcSSLOptions()))
+
+  private val clientBootstraps: Seq[TransportClientBootstrap] =
+    if (securityManager.isAuthenticationEnabled()) {
+      Seq(new AuthClientBootstrap(clientConf, securityManager.getSaslUser(), securityManager))
+    } else {
+      Nil
+    }
 
   private[spark] val taskDiscoveryExecutor =
     ThreadUtils.newDaemonSingleThreadExecutor(
       s"streaming-shuffle-task-discovery-thread-" +
-        s"${streamingShuffleHandle.shuffleId}-${context.partitionId()}")
+        s"${streamingShuffleHandle.shuffleId}-$reducePartitionId")
 
   private val totalNumShuffleWriters: AtomicInteger = new AtomicInteger(-1)
   private var perWriterByteLimit: Long = 1
@@ -140,7 +161,7 @@ class StreamingShuffleReader[K, C](
   // thread pool used to perform client creation in parallel
   private[spark] val clientCreationExecutor = ThreadUtils.newDaemonFixedThreadPool(
     Runtime.getRuntime.availableProcessors,
-    s"streaming-shuffle-async-client-creation-${context.partitionId()}")
+    s"streaming-shuffle-async-client-creation-$reducePartitionId")
 
   // Signals to other threads that task discovery should stop. For example, we may receive all
   // the termination messages before we actually put the clients in the client map. In that
@@ -187,6 +208,9 @@ class StreamingShuffleReader[K, C](
     }
     Utils.tryLogNonFatalError {
       clientFactories.forEach(factory => factory.close())
+    }
+    Utils.tryLogNonFatalError {
+      clientContexts.forEach(_.close())
     }
     Utils.tryLogNonFatalError {
       if (currentDataMessage != null) {
@@ -236,16 +260,30 @@ class StreamingShuffleReader[K, C](
           )
       }
 
+      // Number of polls that did not yet find all shuffle writers, used to log progress
+      // periodically. Kept across polls so the progress log actually fires.
+      var retryCount = 0
       while (!shouldStop()) {
         val shuffleLocationResponseOption =
           tracker.getAvailableShuffleWriterTaskLocations(streamingShuffleHandle.shuffleId)
 
-        var retryCount = 0
+        if (shuffleLocationResponseOption.isEmpty) {
+          // The tracker does not know this shuffle, e.g. it was unregistered while this task is
+          // still running. Back off before re-polling: on an executor every poll is an RPC to
+          // the driver. The task is expected to be killed, which stops this loop.
+          Thread.sleep(10)
+          retryCount += 1
+          if (retryCount % 100 == 0) {
+            logWarning(log"Shuffle reader ${MDC(LogKeys.SHUFFLE_READER_ID, reducePartitionId)}" +
+              log" is still waiting: the shuffle is not registered with the streaming shuffle" +
+              log" output tracker.")
+          }
+        }
         shuffleLocationResponseOption.foreach {
           case ShuffleLocationResponse(shuffleWriterLocations, numShuffleWriters) =>
             if (!totalNumShuffleWriters.compareAndSet(-1, numShuffleWriters)) {
               assert(totalNumShuffleWriters.get() == numShuffleWriters)
-            } else {
+            } else if (numShuffleWriters > 0) {
               perWriterByteLimit = Math.max(MAX_MEMORY / numShuffleWriters, 1)
               memoryConsumer.acquireMemory(MAX_MEMORY)
             }
@@ -266,9 +304,14 @@ class StreamingShuffleReader[K, C](
                       }).exceptionally(th => {
                         val errorMsg = s"Error creating transport client to shuffle writer" +
                           s" with id ${mapId} and location ${location}."
-                        // The real exception is likely wrapped in CompletionException
-                        logError(errorMsg, th.getCause)
-                        errorNotifier.markError(th.getCause)
+                        if (taskDiscoveryShouldStop &&
+                            Utils.getRootCause(th).isInstanceOf[InterruptedException]) {
+                          logInfo(log"Client creation was interrupted to stop.")
+                        } else {
+                          // The real exception is likely wrapped in CompletionException
+                          logError(errorMsg, th.getCause)
+                          errorNotifier.markError(th.getCause)
+                        }
                         throw new RuntimeException(errorMsg)
                       })
                     clientFutureMap.put(mapId, future)
@@ -284,7 +327,7 @@ class StreamingShuffleReader[K, C](
               retryCount += 1
               if (retryCount % 100 == 0) {
                 logInfo(log"Still attempting to get shuffle writer locations." +
-                  log" Got the location of ${MDC(LogKeys.NUM_CONNECTED_SHUFFLE_WRITERS,
+                  log" Got the location of ${MDC(LogKeys.NUM_LOCATED_SHUFFLE_WRITERS,
                     clientFutureMap.size)} / ${MDC(LogKeys.NUM_SHUFFLE_WRITERS,
                     numShuffleWriters)} shuffle writers")
               }
@@ -306,6 +349,11 @@ class StreamingShuffleReader[K, C](
         )
       }
     } catch {
+      // stopTaskDiscovery interrupts this thread to stop it, which is not a failure. On an
+      // executor, the RPC to the tracker wraps the InterruptedException in a SparkException.
+      case th: Throwable if taskDiscoveryShouldStop &&
+          Utils.getRootCause(th).isInstanceOf[InterruptedException] =>
+        logInfo(log"Task discovery thread was interrupted to stop.")
       case th: Throwable =>
         logError(log"Task discovery thread failed.", th)
         errorNotifier.markError(th)
@@ -381,7 +429,7 @@ class StreamingShuffleReader[K, C](
   protected def createClient(mapId: Int, remoteHost: String, remotePort: Int): TransportClient = {
     val handler = clientHandler.getOrElse(new StreamingShuffleClientHandler(
       mapId,
-      context.partitionId(),
+      reducePartitionId,
       messageQueue,
       streamingShuffleHandle.shuffleId,
       perWriterByteLimit,
@@ -391,10 +439,13 @@ class StreamingShuffleReader[K, C](
     handler.setOnTermAckResponseHandler(onTermAckResponse)
     val clientContext =
       new TransportContext(clientConf, handler)
+    clientContexts.add(clientContext)
 
-    val factory = clientContext.createClientFactory()
+    val factory = clientContext.createClientFactory(clientBootstraps.asJava)
     clientFactories.add(factory)
-    factory.createClient(remoteHost, remotePort)
+    val client = factory.createClient(remoteHost, remotePort)
+    handler.register(client)
+    client
   }
 
   private def checkTaskFailure(): Unit = {
@@ -487,7 +538,8 @@ class StreamingShuffleReader[K, C](
       messageQueue,
       handleTerminationMessage,
       handleDataMessage,
-      checkTaskFailure
+      checkTaskFailure,
+      () => totalNumShuffleWriters.get() == 0
     )
   }
 }

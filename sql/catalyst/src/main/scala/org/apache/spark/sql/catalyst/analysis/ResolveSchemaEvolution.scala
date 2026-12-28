@@ -32,7 +32,7 @@ import org.apache.spark.sql.connector.catalog.TableChange.ColumnChange
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2CatalogAndIdentifier, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, AtomicType, DataType, MapType, NullType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, AtomicType, DataType, MapType, NullType, SqlObjectType, StructField, StructType}
 import org.apache.spark.util.ArrayImplicits.SparkArrayOps
 
 
@@ -52,7 +52,7 @@ object ResolveSchemaEvolution extends Rule[LogicalPlan] {
         case relation @ ExtractV2CatalogAndIdentifier(catalog, ident) =>
           // A table cannot store a FILE without a qualifier, so schema evolution cannot add one.
           // This is checked before the catalog changes the table.
-          TypeUtils.checkNoUnknownFileTypeInColumns(write.pendingSchemaChanges.collect {
+          TypeUtils.checkNoUnknownFileTypeWrite(write.pendingSchemaChanges.collect {
             case add: TableChange.AddColumn =>
               add.fieldNames.toImmutableArraySeq -> add.dataType
             case update: TableChange.UpdateColumnType =>
@@ -216,6 +216,10 @@ object ResolveSchemaEvolution extends Rule[LogicalPlan] {
             fieldPath,
             throwError)
         }
+
+      case (_: SqlObjectType, _: SqlObjectType) =>
+        // The attributes of an OBJECT do not evolve. Resolving the write checks that they match.
+        Seq.empty
 
       case (ArrayType(currentElementType, _), ArrayType(newElementType, _)) =>
         computeSchemaChanges(

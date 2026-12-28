@@ -18,14 +18,13 @@ import filecmp
 import os
 import sys
 import warnings
-from collections.abc import Sized
+from collections.abc import Callable, Sized
 from functools import cached_property, reduce
 from threading import RLock
 from types import TracebackType
 from typing import (
     TYPE_CHECKING,
     Any,
-    Callable,
     ClassVar,
     Dict,
     Generic,
@@ -56,11 +55,16 @@ from pyspark.sql.sql_formatter import SQLStringFormatter
 from pyspark.sql.streaming import DataStreamReader
 from pyspark.sql.types import (
     AtomicType,
+    BinaryType,
     DataType,
+    FileRef,
+    StringType,
     StructType,
+    UuidType,
     VariantVal,
     _create_converter,
     _has_nulltype,
+    _has_type,
     _infer_schema,
     _make_type_verifier,
     _merge_type,
@@ -97,6 +101,33 @@ if TYPE_CHECKING:
 
 
 __all__ = ["SparkSession"]
+
+
+def _local_input_stats(rows: List[Tuple], schema: StructType) -> Tuple[int, ...]:
+    """Report row count, measured columns and their padded UnsafeRow payload bytes."""
+    columns = payload_bytes = 0
+    for i, field in enumerate(schema.fields):
+        if not isinstance(field.dataType, (StringType, BinaryType)):
+            continue
+        is_string = isinstance(field.dataType, StringType)
+        expected_type = str if is_string else bytes
+        for row in rows:
+            if row is None or i >= len(row):
+                return ()
+            value = row[i]
+            if value is None:
+                continue
+            if type(value) is not expected_type:
+                return ()
+            if is_string and not value.isascii():
+                try:
+                    value = value.encode("utf-8")
+                except UnicodeEncodeError:
+                    return ()
+            # UnsafeRow aligns each variable-width value to an eight-byte boundary.
+            payload_bytes += (len(value) + 7) // 8 * 8
+        columns += 1
+    return len(rows), columns, payload_bytes
 
 
 def _monkey_patch_RDD(sparkSession: "SparkSession") -> None:
@@ -1224,6 +1255,12 @@ class SparkSession(SparkConversionMixin):
             ).reduce(_merge_type)
         return schema
 
+    def _create_inferred_converter(self, schema: StructType) -> Callable:
+        # Sampling can miss a UUID even when the inferred schema has no UUID fields.
+        # With the preview off, check UUID fields before toInternal reads a value's bytes.
+        check_uuid = self._jconf.isUuidTypeEnabled() or _has_type(schema, UuidType)
+        return _create_converter(schema, check_uuid=check_uuid)
+
     def _createFromRDD(
         self,
         rdd: "RDD[Any]",
@@ -1235,7 +1272,7 @@ class SparkSession(SparkConversionMixin):
         """
         if schema is None or isinstance(schema, (list, tuple)):
             struct = self._inferSchema(rdd, samplingRatio, names=schema)
-            converter = _create_converter(struct)
+            converter = self._create_inferred_converter(struct)
             tupled_rdd = rdd.map(converter)
             if isinstance(schema, (list, tuple)):
                 for i, name in enumerate(schema):
@@ -1262,22 +1299,33 @@ class SparkSession(SparkConversionMixin):
 
     def _createFromLocal(
         self, data: Iterable[Any], schema: Optional[Union[DataType, List[str]]]
-    ) -> Tuple["RDD[Tuple]", StructType]:
-        """
-        Create an RDD for DataFrame from a list or pandas.DataFrame, returns
-        the RDD and schema.
-        """
+    ) -> Tuple["RDD[Tuple]", StructType, Tuple[int, ...]]:
+        """Build the local RDD and optionally measure its input for query planning."""
         # make sure data could consumed multiple times
         if not isinstance(data, list):
             data = list(data)
 
-        if any(isinstance(d, VariantVal) for d in data):
-            raise PySparkValueError("Rows cannot be of type VariantVal")
+        has_file_ref = False
+        for d in data:
+            if isinstance(d, VariantVal):
+                raise PySparkValueError("Rows cannot be of type VariantVal")
+            if isinstance(d, FileRef):
+                has_file_ref = True
+        if has_file_ref:
+            raise PySparkValueError("Rows cannot be of type FileRef")
 
         tupled_data: Iterable[Tuple]
         if schema is None or isinstance(schema, (list, tuple)):
             struct = self._inferSchemaFromList(data, names=schema)
-            converter = _create_converter(struct)
+            # Inference merges Rows and namedtuples by name, but conversion pairs values
+            # by position. When the preview is on or the schema contains UUIDs, reject
+            # non-null values of the wrong type in UUID fields, a UUID in place of a
+            # struct, and UUIDs (alone or in collections scanned by _contains_uuid) in
+            # other built-in scalar fields, including STRING. Also reject wrong array or
+            # map containers, struct tuples or lists of the wrong width, and null keys
+            # in maps containing UUIDs.
+            # Other misplaced values still convert by position.
+            converter = self._create_inferred_converter(struct)
             tupled_data = map(converter, data)
             if isinstance(schema, (list, tuple)):
                 for i, name in enumerate(schema):
@@ -1301,7 +1349,13 @@ class SparkSession(SparkConversionMixin):
 
         # convert python objects to sql data
         internal_data = [struct.toInternal(row) for row in tupled_data]
-        return self._sc.parallelize(internal_data), struct
+        rdd = self._sc.parallelize(internal_data)
+        stats = (
+            _local_input_stats(internal_data, struct)
+            if self._jconf.pysparkLocalDataFrameStatsEnabled()
+            else ()
+        )
+        return rdd, struct, stats
 
     @staticmethod
     def _create_shell_session() -> "SparkSession":
@@ -1720,16 +1774,18 @@ class SparkSession(SparkConversionMixin):
 
         if not is_remote_only():
             from pyspark.core.rdd import RDD
+
+        stats_args: Tuple[int, ...] = ()
         if not is_remote_only() and isinstance(data, RDD):
             rdd, struct = self._createFromRDD(data.map(prepare), schema, samplingRatio)
         else:
-            rdd, struct = self._createFromLocal(
+            rdd, struct, stats_args = self._createFromLocal(
                 map(prepare, data),  # type: ignore[arg-type]
                 schema,
             )
         assert self._jvm is not None
-        jrdd = self._jvm.SerDeUtil.toJavaArray(rdd._to_java_object_rdd())
-        jdf = self._jsparkSession.applySchemaToPythonRDD(jrdd.rdd(), struct.json())
+        jrdd = self._jvm.SerDeUtil.toJavaArray(rdd._to_java_object_rdd()).rdd()
+        jdf = self._jsparkSession.applySchemaToPythonRDD(jrdd, struct.json(), *stats_args)
         df = DataFrame(jdf, self)
         df._schema = struct
         return df
@@ -1989,6 +2045,49 @@ class SparkSession(SparkConversionMixin):
             )
 
         return DataFrame(self._jsparkSession.table(tableName), self)
+
+    def getOrCreateDataFrame(self, path: str, create: Callable[[], DataFrame]) -> DataFrame:
+        """Returns the :class:`DataFrame` stored at ``path``, computing and storing it first if
+        it is not already there. The dataset is stored as Parquet.
+
+        .. versionadded:: 4.5.0
+
+        Parameters
+        ----------
+        path : str
+            Directory holding the dataset. The caller supplies it, so a scheduled pipeline can
+            keep its runs apart by including a run identifier in it.
+        create : function
+            Zero-argument function returning the :class:`DataFrame` to store. It is called only
+            when ``path`` does not already hold a complete dataset.
+
+        Returns
+        -------
+        :class:`DataFrame`
+
+        Notes
+        -----
+        Supports Spark Classic only.
+
+        This API is experimental.
+
+        Completeness is tracked with a marker file written under ``path`` once the data is
+        stored, so a path left behind by an interrupted write is recomputed rather than read
+        back as if it were finished.
+
+        Examples
+        --------
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as d:
+        ...     path = os.path.join(d, "ids")
+        ...     spark.getOrCreateDataFrame(path, lambda: spark.range(3)).count()
+        ...     spark.getOrCreateDataFrame(path, lambda: spark.range(100)).count()
+        3
+        3
+        """
+        if not self._jsparkSession.isDataFrameMaterialized(path):
+            self._jsparkSession.materializeDataFrame(create()._jdf, path)
+        return self.read.parquet(path)
 
     @property
     def read(self) -> DataFrameReader:
@@ -2344,6 +2443,93 @@ class SparkSession(SparkConversionMixin):
                 self._sc.addFile(p)
 
     addArtifact = addArtifacts
+
+    def listFiles(self) -> List[str]:
+        """
+        Returns the paths of the files added to resources, as :attr:`SparkContext.listFiles`.
+
+        These are the files added with :meth:`SparkSession.addArtifacts` with ``file`` or
+        ``pyfile`` set, or with the ``ADD FILE`` SQL statement, and those added to the
+        :class:`SparkContext`, such as with ``--files``. Without Spark Connect, these are all the
+        files added to the :class:`SparkContext`, also by other sessions. With Spark Connect, these
+        are the files added to this session and those added to the server outside of any session,
+        but not those of the other sessions, which servers before Spark 4.5 also list. A file
+        uploaded with :meth:`SparkSession.addArtifacts` is listed as the URI of its copy on the
+        server, and one added with ``ADD FILE`` as :attr:`SparkContext.listFiles` lists it, such as
+        by the path it was added with when the server runs in local mode.
+
+        .. versionadded:: 4.5.0
+
+        Returns
+        -------
+        list of str
+            The paths of the files, in no particular order.
+
+        See Also
+        --------
+        :meth:`SparkSession.addArtifacts`
+        :meth:`SparkSession.listArchives`
+
+        Examples
+        --------
+        With Spark Classic in local mode, a file is listed by the path it was added with.
+
+        >>> spark.addArtifacts("/tmp/my_file.txt", file=True)  # doctest: +SKIP
+        >>> spark.listFiles()  # doctest: +SKIP
+        ['file:/tmp/my_file.txt']
+
+        With Spark Connect, the file is uploaded, and listed as the URI of its copy on the server.
+
+        >>> spark.addArtifacts("/tmp/my_file.txt", file=True)  # doctest: +SKIP
+        >>> spark.listFiles()  # doctest: +SKIP
+        ['spark://<host>:<port>/artifacts/<uuid>/files/my_file.txt']
+        """
+        return self._sc.listFiles
+
+    def listArchives(self) -> List[str]:
+        """
+        Returns the paths of the archives added to resources, as
+        :attr:`SparkContext.listArchives`.
+
+        These are the archives added with :meth:`SparkSession.addArtifacts` with ``archive`` set,
+        or with the ``ADD ARCHIVE`` SQL statement, and those added to the :class:`SparkContext`,
+        such as with ``--archives``. A path keeps the fragment, such as ``#name``, that it was
+        added with. Without Spark Connect, these are all the archives added to the
+        :class:`SparkContext`, also by other sessions. With Spark Connect, these are the archives
+        added to this session and those added to the server outside of any session, but not those
+        of the other sessions, which servers before Spark 4.5 also list. An archive uploaded with
+        :meth:`SparkSession.addArtifacts` is listed as the URI of its copy on the server, and one
+        added with ``ADD ARCHIVE`` as :attr:`SparkContext.listArchives` lists it, such as by the
+        path it was added with when the server runs in local mode.
+
+        .. versionadded:: 4.5.0
+
+        Returns
+        -------
+        list of str
+            The paths of the archives, in no particular order.
+
+        See Also
+        --------
+        :meth:`SparkSession.addArtifacts`
+        :meth:`SparkSession.listFiles`
+
+        Examples
+        --------
+        With Spark Classic in local mode, an archive is listed by the path it was added with.
+
+        >>> spark.addArtifacts("/tmp/my_archive.zip#my_files", archive=True)  # doctest: +SKIP
+        >>> spark.listArchives()  # doctest: +SKIP
+        ['file:/tmp/my_archive.zip#my_files']
+
+        With Spark Connect, the archive is uploaded, and listed as the URI of its copy on the
+        server.
+
+        >>> spark.addArtifacts("/tmp/my_archive.zip#my_files", archive=True)  # doctest: +SKIP
+        >>> spark.listArchives()  # doctest: +SKIP
+        ['spark://<host>:<port>/artifacts/<uuid>/archives/my_archive.zip#my_files']
+        """
+        return self._sc.listArchives
 
     @remote_only
     def registerProgressHandler(self, handler: "ProgressHandler") -> None:

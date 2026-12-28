@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.DataSourceScanExec
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, InsertIntoHadoopFsRelationCommand, LogicalRelationWithTable}
 import org.apache.spark.sql.hive.execution.HiveTableScanExec
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * A suite to test the automatic conversion of metastore tables with parquet data to use the
@@ -33,6 +34,21 @@ import org.apache.spark.sql.hive.execution.HiveTableScanExec
 class HiveParquetMetastoreSuite extends ParquetPartitioningTest {
   import hiveContext._
   import spark.implicits._
+
+  override def beforeEach(): Unit = {
+    super.beforeEach()
+    // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+    // analyzer.
+    spark.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+  }
+
+  override def afterEach(): Unit = {
+    try {
+      spark.conf.unset(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key)
+    } finally {
+      super.afterEach()
+    }
+  }
 
   override def beforeAll(): Unit = {
     super.beforeAll()

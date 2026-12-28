@@ -709,6 +709,20 @@ def factorial(col: "ColumnOrName") -> Column:
 factorial.__doc__ = pysparkfuncs.factorial.__doc__
 
 
+def gcd(col1: "ColumnOrName", col2: "ColumnOrName") -> Column:
+    return _invoke_function_over_columns("gcd", col1, col2)
+
+
+gcd.__doc__ = pysparkfuncs.gcd.__doc__
+
+
+def lcm(col1: "ColumnOrName", col2: "ColumnOrName") -> Column:
+    return _invoke_function_over_columns("lcm", col1, col2)
+
+
+lcm.__doc__ = pysparkfuncs.lcm.__doc__
+
+
 def floor(col: "ColumnOrName", scale: Optional[Union[Column, int]] = None) -> Column:
     if scale is None:
         return _invoke_function_over_columns("floor", col)
@@ -955,6 +969,13 @@ def sqrt(col: "ColumnOrName") -> Column:
 sqrt.__doc__ = pysparkfuncs.sqrt.__doc__
 
 
+def try_abs(col: "ColumnOrName") -> Column:
+    return _invoke_function_over_columns("try_abs", col)
+
+
+try_abs.__doc__ = pysparkfuncs.try_abs.__doc__
+
+
 def try_add(left: "ColumnOrName", right: "ColumnOrName") -> Column:
     return _invoke_function_over_columns("try_add", left, right)
 
@@ -988,6 +1009,13 @@ def try_multiply(left: "ColumnOrName", right: "ColumnOrName") -> Column:
 
 
 try_multiply.__doc__ = pysparkfuncs.try_multiply.__doc__
+
+
+def try_negative(col: "ColumnOrName") -> Column:
+    return _invoke_function_over_columns("try_negative", col)
+
+
+try_negative.__doc__ = pysparkfuncs.try_negative.__doc__
 
 
 def try_subtract(left: "ColumnOrName", right: "ColumnOrName") -> Column:
@@ -4740,6 +4768,36 @@ def uuid(seed: Optional[Union[Column, int]] = None) -> Column:
         return _invoke_function("uuid", lit(seed))
 
 
+def uuidv4(seed: Optional[Union[Column, int]] = None) -> Column:
+    if seed is None:
+        seed = py_random.randint(0, sys.maxsize)
+    return _invoke_function("uuidv4", lit(seed))
+
+
+uuidv4.__doc__ = pysparkfuncs.uuidv4.__doc__
+
+
+def uuidv7() -> Column:
+    return _invoke_function("uuidv7")
+
+
+uuidv7.__doc__ = pysparkfuncs.uuidv7.__doc__
+
+
+def uuid_extract_version(col: "ColumnOrName") -> Column:
+    return _invoke_function_over_columns("uuid_extract_version", col)
+
+
+uuid_extract_version.__doc__ = pysparkfuncs.uuid_extract_version.__doc__
+
+
+def uuid_extract_timestamp(col: "ColumnOrName") -> Column:
+    return _invoke_function_over_columns("uuid_extract_timestamp", col)
+
+
+uuid_extract_timestamp.__doc__ = pysparkfuncs.uuid_extract_timestamp.__doc__
+
+
 def assert_true(col: "ColumnOrName", errMsg: Optional[Union[Column, str]] = None) -> Column:
     errMsg = _enum_to_value(errMsg)
     if errMsg is None:
@@ -4816,6 +4874,13 @@ def xxh3_128(col: "ColumnOrName") -> Column:
 
 
 xxh3_128.__doc__ = pysparkfuncs.xxh3_128.__doc__
+
+
+def farm_fingerprint(col: "ColumnOrName") -> Column:
+    return _invoke_function_over_columns("farm_fingerprint", col)
+
+
+farm_fingerprint.__doc__ = pysparkfuncs.farm_fingerprint.__doc__
 
 
 def sha1(col: "ColumnOrName") -> Column:

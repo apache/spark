@@ -274,7 +274,6 @@ try:
             "pyspark",
             "pyspark.core",
             "pyspark.cloudpickle",
-            "pyspark.inprocess",
             "pyspark.eval_handlers",
             "pyspark.messages",
             "pyspark.messages.socket",
@@ -343,6 +342,7 @@ try:
         },
         package_data={
             "pyspark": ["**/*.pyi", "**/py.typed", "**/*.json"],
+            "pyspark.sql": ["srs_registry.csv"],
             "pyspark.jars": ["**/*.jar"],
             "pyspark.bin": ["**/*"],
             "pyspark.sbin": [

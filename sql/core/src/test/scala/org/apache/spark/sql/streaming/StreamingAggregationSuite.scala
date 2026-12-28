@@ -18,7 +18,7 @@
 package org.apache.spark.sql.streaming
 
 import java.io.File
-import java.util.{Locale, TimeZone}
+import java.util.{Locale, TimeZone, UUID}
 
 import scala.annotation.tailrec
 
@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.classic.{DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.exchange.Exchange
+import org.apache.spark.sql.execution.python.PythonSQLMetrics
 import org.apache.spark.sql.execution.streaming._
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StateStoreRestoreExec, StateStoreSaveExec, StreamingAggregationStateManager}
 import org.apache.spark.sql.execution.streaming.runtime.{LongOffset, MemoryStream, StreamExecution}
@@ -108,6 +109,77 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
       AddData(inputData, 4, 4, 4, 4),
       CheckLastBatch((4, 4))
     )
+  }
+
+  test("UUID checkpoint recovery for grouping keys and first values") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.STREAMING_STATE_STORE_ENCODING_FORMAT.key -> "unsaferow",
+        SQLConf.STREAMING_AGGREGATION_STATE_FORMAT_VERSION.key -> "2",
+        SQLConf.STATE_SCHEMA_CHECK_ENABLED.key -> "true") {
+      val input = MemoryStream[(UUID, String)]
+      val grouped = input.toDS().toDF("key", "raw").groupBy($"key")
+      val result = grouped.agg(count("*"), first($"raw".cast("uuid")))
+      val a = new UUID(Long.MinValue, 1L)
+      val b = new UUID(Long.MinValue, 2L)
+      val nil = new UUID(0L, 0L)
+
+      withTempDir { dir =>
+        val start = StartStream(checkpointLocation = dir.getAbsolutePath)
+        // One row per key per batch makes first deterministic, including a saved null.
+        testStream(result, Complete)(
+          start,
+          AddData(input, (a, b.toString), (b, null), (null, nil.toString)),
+          CheckAnswer(Row(a, 1L, b), Row(b, 1L, null), Row(null, 1L, nil)))
+
+        // testStream unloads the stores. Discard batch 0 so replay cannot rebuild the counts.
+        input.commit(LongOffset(0L))
+        testStream(result, Complete)(
+          start,
+          AddData(input, (a, nil.toString), (b, a.toString), (nil, a.toString)),
+          CheckAnswer(Row(a, 2L, b), Row(b, 2L, null), Row(null, 1L, nil), Row(nil, 1L, a)))
+
+        val binary = grouped.agg(count("*"), first(expr("unhex(replace(raw, '-', ''))")))
+        testStream(binary, Complete)(
+          start,
+          AddData(input, (a, b.toString)),
+          ExpectFailure[StateStoreValueSchemaNotCompatible]())
+      }
+    }
+  }
+
+  test("UUID checkpoint recovery for a struct key and an array value") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.STREAMING_STATE_STORE_ENCODING_FORMAT.key -> "unsaferow",
+        SQLConf.STREAMING_AGGREGATION_STATE_FORMAT_VERSION.key -> "2",
+        SQLConf.STATE_SCHEMA_CHECK_ENABLED.key -> "true") {
+      val input = MemoryStream[(UUID, UUID)]
+      val result = input.toDS().toDF("key", "id")
+        .groupBy(struct(lit(7), $"key"))
+        .agg(count("*"), first(array($"id", lit(null), $"id")))
+      val a = new UUID(Long.MinValue, 1L)
+      val b = new UUID(0L, 1L)
+
+      withTempDir { dir =>
+        val start = StartStream(checkpointLocation = dir.getAbsolutePath)
+        testStream(result, Complete)(
+          start,
+          AddData(input, (a, b), (null, a)),
+          CheckAnswer(
+            Row(Row(7, a), 1L, Seq(b, null, b)),
+            Row(Row(7, null), 1L, Seq(a, null, a))))
+
+        // Only the checkpoint can supply the arrays saved in the first batch.
+        input.commit(LongOffset(0L))
+        testStream(result, Complete)(
+          start,
+          AddData(input, (a, a), (null, b)),
+          CheckAnswer(
+            Row(Row(7, a), 2L, Seq(b, null, b)),
+            Row(Row(7, null), 2L, Seq(a, null, a))))
+      }
+    }
   }
 
   testWithAllStateVersions("approximate percentiles preserve existing streaming checkpoints") {
@@ -862,6 +934,16 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
       StartStream(additionalConfs = Map(SQLConf.SHUFFLE_PARTITIONS.key -> "3")),
       AddData(inputData, 3, 2, 1, 3),
       CheckLastBatch((3, 2), (2, 1), (1, 1)),
+      Execute { query =>
+        val stores = query.lastExecution.executedPlan.collect {
+          case store: StateStoreSaveExec => store
+        }
+        assert(stores.nonEmpty)
+        val phaseMetrics = PythonSQLMetrics.pythonPhaseTimingMetricsDesc.keySet ++
+          PythonSQLMetrics.pythonPhaseCountMetricsDesc.keySet
+        assert(stores.forall(_.metrics.contains("pythonDataSent")))
+        assert(stores.forall(_.metrics.keySet.intersect(phaseMetrics).isEmpty))
+      },
       assertNumStateRows(
         total = Seq(3), updated = Seq(3), droppedByWatermark = Seq(0), removed = Some(Seq(0))),
 
@@ -1322,6 +1404,34 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
           q.lastExecution.executedPlan.collect { case s: StateStoreSaveExec => s }.size == 1
         })
     }
+  }
+
+  test("SPARK-61368: kll_merge_agg keeps a group with only NULL inputs across a restart") {
+    def sketchOf(k: Int, n: Int): Array[Byte] =
+      spark.sql(s"SELECT kll_sketch_agg_bigint(id, $k) FROM range($n)").head().getAs[Array[Byte]](0)
+    val inputData = MemoryStream[(Int, Option[Array[Byte]])]
+    val aggregated = withSQLConf(SQLConf.LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K.key -> "false") {
+      inputData.toDF().toDF("g", "s")
+        .groupBy("g")
+        .agg(expr("kll_merge_agg_bigint(s)").as("m"))
+        .select($"g", expr("kll_sketch_get_n_bigint(m)").as("n"),
+          expr("CAST(regexp_extract(kll_sketch_to_string_bigint(m), 'K +: ([0-9]+)', 1) AS INT)")
+            .as("k"))
+    }
+    val checkpointDir = Utils.createTempDir().getCanonicalFile
+    // Group 1 has only NULL inputs, so its state holds the zero-byte buffer. After the restart, an
+    // empty k 400 input keeps k 400, not the default k 200 of an empty state.
+    testStream(aggregated, Complete)(
+      StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
+      AddData(inputData, (1, None), (2, Some(sketchOf(1000, 10)))),
+      CheckAnswer((1, 0L, 200), (2, 10L, 1000)),
+      StopStream,
+      StartStream(checkpointLocation = checkpointDir.getAbsolutePath),
+      AddData(inputData, (1, Some(sketchOf(400, 0)))),
+      CheckAnswer((1, 0L, 400), (2, 10L, 1000)),
+      AddData(inputData, (1, Some(sketchOf(8, 3)))),
+      CheckAnswer((1, 3L, 8), (2, 10L, 1000))
+    )
   }
 
   // The micro-batch aggregation operator (stateStoreSave) and the streamline operator share the

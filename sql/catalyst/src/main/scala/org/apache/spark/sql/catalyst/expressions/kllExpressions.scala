@@ -19,12 +19,14 @@ package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.datasketches.kll.{KllDoublesSketch, KllFloatsSketch, KllLongsSketch}
 import org.apache.datasketches.memory.Memory
+import org.apache.datasketches.quantilescommon.QuantilesUtil
 
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.expressions.Cast.{toSQLExpr, toSQLId, toSQLType}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData}
 import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AbstractDataType, ArrayType, BinaryType, DataType, DoubleType, FloatType, LongType, StringType, TypeCollection}
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -249,7 +251,8 @@ abstract class KllSketchGetNBase
 // scalastyle:off line.size.limit
 @ExpressionDescription(
   usage = """
-    _FUNC_(left, right) - Merges two sketch buffers together into one.
+    _FUNC_(left, right) - Merges two sketch buffers together into one. The result has the k of
+    `left`.
   """,
   arguments = """
     Arguments:
@@ -287,7 +290,8 @@ case class KllSketchMergeBigint(left: Expression, right: Expression) extends Kll
 // scalastyle:off line.size.limit
 @ExpressionDescription(
   usage = """
-    _FUNC_(left, right) - Merges two sketch buffers together into one.
+    _FUNC_(left, right) - Merges two sketch buffers together into one. The result has the k of
+    `left`.
   """,
   arguments = """
     Arguments:
@@ -325,7 +329,8 @@ case class KllSketchMergeFloat(left: Expression, right: Expression) extends KllS
 // scalastyle:off line.size.limit
 @ExpressionDescription(
   usage = """
-    _FUNC_(left, right) - Merges two sketch buffers together into one.
+    _FUNC_(left, right) - Merges two sketch buffers together into one. The result has the k of
+    `left`.
   """,
   arguments = """
     Arguments:
@@ -377,6 +382,12 @@ abstract class KllSketchMergeBase
     desired quantile given the input rank. The desired quantile can either be a single value
     or an array. In the latter case, the function will return an array of results of equal
     length to the input array.
+    A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that kll_sketch_agg_bigint returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
+    When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
+    the minimum quantile. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL array(0.5D, NULL) is accepted, but array(0.5, NULL) fails.
   """,
   arguments = """
     Arguments:
@@ -392,20 +403,36 @@ abstract class KllSketchMergeBase
   """,
   group = "sketch_funcs",
   since = "4.1.0")
-case class KllSketchGetQuantileBigint(left: Expression, right: Expression)
+case class KllSketchGetQuantileBigint(
+    left: Expression,
+    right: Expression,
+    failOnEmptySketch: Boolean)
     extends KllSketchGetQuantileBase {
+  def this(left: Expression, right: Expression) =
+    this(left, right, SQLConf.get.legacyKllSketchGetQuantileFailOnEmptySketch)
+
   override def withNewChildrenInternal(newLeft: Expression, newRight: Expression): Expression =
     copy(left = newLeft, right = newRight)
   override def prettyName: String = "kll_sketch_get_quantile_bigint"
   override def outputDataType: DataType = LongType
   override def kllSketchGetQuantile(memory: Memory, rank: Double): Any = {
     withQuantileErrorHandling(rank) {
-      KllLongsSketch.wrap(memory).getQuantile(rank)
+      val sketch = KllLongsSketch.wrap(memory)
+      if (!failOnEmptySketch && sketch.isEmpty) {
+        emptySketchResult(Array(rank))
+      } else {
+        sketch.getQuantile(rank)
+      }
     }
   }
   override def kllSketchGetQuantiles(memory: Memory, ranks: Array[Double]): Array[Any] = {
     withQuantileErrorHandling(if (ranks.length > 0) ranks(0) else 0.0) {
-      KllLongsSketch.wrap(memory).getQuantiles(ranks).map(_.asInstanceOf[Any])
+      val sketch = KllLongsSketch.wrap(memory)
+      if (!failOnEmptySketch && sketch.isEmpty) {
+        emptySketchResult(ranks)
+      } else {
+        sketch.getQuantiles(ranks).map(_.asInstanceOf[Any])
+      }
     }
   }
 }
@@ -416,6 +443,12 @@ case class KllSketchGetQuantileBigint(left: Expression, right: Expression)
     desired quantile given the input rank. The desired quantile can either be a single value
     or an array. In the latter case, the function will return an array of results of equal
     length to the input array.
+    A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that kll_sketch_agg_float returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
+    When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
+    the minimum quantile. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL array(0.5D, NULL) is accepted, but array(0.5, NULL) fails.
   """,
   arguments = """
     Arguments:
@@ -431,20 +464,36 @@ case class KllSketchGetQuantileBigint(left: Expression, right: Expression)
   """,
   group = "sketch_funcs",
   since = "4.1.0")
-case class KllSketchGetQuantileFloat(left: Expression, right: Expression)
+case class KllSketchGetQuantileFloat(
+    left: Expression,
+    right: Expression,
+    failOnEmptySketch: Boolean)
     extends KllSketchGetQuantileBase {
+  def this(left: Expression, right: Expression) =
+    this(left, right, SQLConf.get.legacyKllSketchGetQuantileFailOnEmptySketch)
+
   override def withNewChildrenInternal(newLeft: Expression, newRight: Expression): Expression =
     copy(left = newLeft, right = newRight)
   override def prettyName: String = "kll_sketch_get_quantile_float"
   override def outputDataType: DataType = FloatType
   override def kllSketchGetQuantile(memory: Memory, rank: Double): Any = {
     withQuantileErrorHandling(rank) {
-      KllFloatsSketch.wrap(memory).getQuantile(rank)
+      val sketch = KllFloatsSketch.wrap(memory)
+      if (!failOnEmptySketch && sketch.isEmpty) {
+        emptySketchResult(Array(rank))
+      } else {
+        sketch.getQuantile(rank)
+      }
     }
   }
   override def kllSketchGetQuantiles(memory: Memory, ranks: Array[Double]): Array[Any] = {
     withQuantileErrorHandling(if (ranks.length > 0) ranks(0) else 0.0) {
-      KllFloatsSketch.wrap(memory).getQuantiles(ranks).map(_.asInstanceOf[Any])
+      val sketch = KllFloatsSketch.wrap(memory)
+      if (!failOnEmptySketch && sketch.isEmpty) {
+        emptySketchResult(ranks)
+      } else {
+        sketch.getQuantiles(ranks).map(_.asInstanceOf[Any])
+      }
     }
   }
 }
@@ -455,6 +504,12 @@ case class KllSketchGetQuantileFloat(left: Expression, right: Expression)
     desired quantile given the input rank. The desired quantile can either be a single value
     or an array. In the latter case, the function will return an array of results of equal
     length to the input array.
+    A NULL sketch, scalar NULL rank, or NULL rank array returns NULL.
+    An empty sketch, such as the one that kll_sketch_agg_double returns for no non-NULL input
+    values, also returns NULL, but a rank outside [0, 1] still fails.
+    When a rank array already has element type DOUBLE, NULL elements are treated as 0.0, requesting
+    the minimum quantile. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL array(0.5D, NULL) is accepted, but array(0.5, NULL) fails.
   """,
   arguments = """
     Arguments:
@@ -470,40 +525,64 @@ case class KllSketchGetQuantileFloat(left: Expression, right: Expression)
   """,
   group = "sketch_funcs",
   since = "4.1.0")
-case class KllSketchGetQuantileDouble(left: Expression, right: Expression)
+case class KllSketchGetQuantileDouble(
+    left: Expression,
+    right: Expression,
+    failOnEmptySketch: Boolean)
     extends KllSketchGetQuantileBase {
+  def this(left: Expression, right: Expression) =
+    this(left, right, SQLConf.get.legacyKllSketchGetQuantileFailOnEmptySketch)
+
   override def withNewChildrenInternal(newLeft: Expression, newRight: Expression): Expression =
     copy(left = newLeft, right = newRight)
   override def prettyName: String = "kll_sketch_get_quantile_double"
   override def outputDataType: DataType = DoubleType
   override def kllSketchGetQuantile(memory: Memory, rank: Double): Any = {
     withQuantileErrorHandling(rank) {
-      KllDoublesSketch.wrap(memory).getQuantile(rank)
+      val sketch = KllDoublesSketch.wrap(memory)
+      if (!failOnEmptySketch && sketch.isEmpty) {
+        emptySketchResult(Array(rank))
+      } else {
+        sketch.getQuantile(rank)
+      }
     }
   }
   override def kllSketchGetQuantiles(memory: Memory, ranks: Array[Double]): Array[Any] = {
     withQuantileErrorHandling(if (ranks.length > 0) ranks(0) else 0.0) {
-      KllDoublesSketch.wrap(memory).getQuantiles(ranks).map(_.asInstanceOf[Any])
+      val sketch = KllDoublesSketch.wrap(memory)
+      if (!failOnEmptySketch && sketch.isEmpty) {
+        emptySketchResult(ranks)
+      } else {
+        sketch.getQuantiles(ranks).map(_.asInstanceOf[Any])
+      }
     }
   }
 }
 
 /**
  * This is a base class for the above expressions to reduce boilerplate.
- * Each implementor is expected to define three methods: one to specify the output data type,
+ * Each implementor is expected to define four members: one to specify the output data type,
  * one to compute the quantile of an input sketch buffer given a single input rank,
- * and one to compute multiple quantiles given an array of ranks (batch API for performance).
+ * one to compute multiple quantiles given an array of ranks (batch API for performance),
+ * and failOnEmptySketch, the empty-sketch policy, which each implementor's two-argument
+ * constructor reads from spark.sql.legacy.kllSketchGetQuantile.failOnEmptySketch when the
+ * function is built. When failOnEmptySketch is false, the result is always nullable and both
+ * quantile methods must return emptySketchResult for an empty sketch. When it is true, the
+ * result is nullable only when the sketch or the rank is, and both quantile methods call the
+ * DataSketches getters directly, which fail on an empty sketch.
  */
 abstract class KllSketchGetQuantileBase
     extends BinaryExpression
         with CodegenFallback
         with ImplicitCastInputTypes {
+  protected def failOnEmptySketch: Boolean
+
   /**
    * This method accepts a KLL quantiles Memory segment, wraps it with the corresponding
    * Kll*Sketch.wrap method, and then calls getQuantile on the result.
    * @param memory The input KLL quantiles sketch buffer to extract the quantile from
    * @param rank The input rank to use to compute the quantile
-   * @return The result quantile
+   * @return The result quantile, or null for an empty sketch under the default policy
    */
   protected def kllSketchGetQuantile(memory: Memory, rank: Double): Any
 
@@ -512,9 +591,21 @@ abstract class KllSketchGetQuantileBase
    * Kll*Sketch.wrap method, and then calls getQuantiles on the result (batch API).
    * @param memory The input KLL quantiles sketch buffer to extract the quantiles from
    * @param ranks The input ranks array to use to compute the quantiles
-   * @return The result quantiles as an array
+   * @return The result quantiles as an array, or null for an empty sketch under the default policy
    */
   protected def kllSketchGetQuantiles(memory: Memory, ranks: Array[Double]): Array[Any]
+
+  /**
+   * Returns the result for a valid empty sketch, such as the sketch that kll_sketch_agg_*
+   * returns when it has no non-NULL input values: NULL, as its quantiles are undefined. Like the
+   * quantiles of a non-empty sketch, it fails if a rank is not a valid normalized rank.
+   * @param ranks The input ranks to check
+   * @return null
+   */
+  protected def emptySketchResult(ranks: Array[Double]): Null = {
+    ranks.foreach(QuantilesUtil.checkNormalizedRankBounds)
+    null
+  }
 
   /**
    * Helper method to wrap quantile operations with consistent error handling.
@@ -555,6 +646,8 @@ abstract class KllSketchGetQuantileBase
   }
 
   override def nullIntolerant: Boolean = true
+  // The default policy returns NULL for an empty sketch even when both inputs are non-NULL.
+  override def nullable: Boolean = !failOnEmptySketch || super.nullable
   override def inputTypes: Seq[AbstractDataType] =
     Seq(
       BinaryType,
@@ -582,7 +675,7 @@ abstract class KllSketchGetQuantileBase
         // Array case - use batch API for better performance
         val ranks = arrayData.toDoubleArray()
         val results = kllSketchGetQuantiles(memory, ranks)
-        new GenericArrayData(results)
+        if (results == null) null else new GenericArrayData(results)
     }
   }
 }
@@ -594,6 +687,10 @@ abstract class KllSketchGetQuantileBase
     desired rank given the input quantile. The desired rank can either be a single value
     or an array. In the latter case, the function will return an array of results of equal
     length to the input array.
+    A NULL sketch, scalar NULL quantile, or NULL quantile array returns NULL.
+    When a quantile array already has element type BIGINT, NULL elements are treated as zero,
+    returning the rank of zero. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL array(3L, NULL) is accepted, but array(3, NULL) fails.
   """,
   arguments = """
     Arguments:
@@ -629,6 +726,10 @@ case class KllSketchGetRankBigint(left: Expression, right: Expression)
     desired rank given the input quantile. The desired rank can either be a single value
     or an array. In the latter case, the function will return an array of results of equal
     length to the input array.
+    A NULL sketch, scalar NULL quantile, or NULL quantile array returns NULL.
+    When a quantile array already has element type FLOAT, NULL elements are treated as zero,
+    returning the rank of zero. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL array(3.0F, NULL) is accepted, but array(3.0, NULL) fails.
   """,
   arguments = """
     Arguments:
@@ -664,6 +765,10 @@ case class KllSketchGetRankFloat(left: Expression, right: Expression)
     desired rank given the input quantile. The desired rank can either be a single value
     or an array. In the latter case, the function will return an array of results of equal
     length to the input array.
+    A NULL sketch, scalar NULL quantile, or NULL quantile array returns NULL.
+    When a quantile array already has element type DOUBLE, NULL elements are treated as zero,
+    returning the rank of zero. A NULL-containing array that needs an implicit element cast fails
+    analysis. For example, SQL array(3.0D, NULL) is accepted, but array(3.0, NULL) fails.
   """,
   arguments = """
     Arguments:
@@ -696,6 +801,12 @@ case class KllSketchGetRankDouble(left: Expression, right: Expression)
  * This is a base class for the above expressions to reduce boilerplate.
  * Each implementor is expected to define two methods, one to specify the input argument data type,
  * and another to compute the rank of an input sketch buffer given the input quantile.
+ *
+ * TODO: On a valid empty sketch, these rank getters still fail with KLL_INVALID_INPUT_SKETCH_BUFFER
+ * for scalar or nonempty-array requests; a typed empty quantile array returns an empty array.
+ * By default, the quantile getters return NULL for an empty sketch (see
+ * KllSketchGetQuantileBase.emptySketchResult). The rank getters' behavior is deliberately left
+ * unchanged for now, because their result for an empty sketch has not been decided.
  */
 abstract class KllSketchGetRankBase
     extends BinaryExpression

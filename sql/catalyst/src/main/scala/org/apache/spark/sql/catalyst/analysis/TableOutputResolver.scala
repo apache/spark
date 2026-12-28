@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, StoredSqlText}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getDefaultValueExprOrNullLit
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
@@ -37,7 +37,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig.AnsiStoreAssignmentCastCheck
-import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, IntegralType, MapType, StructType, UserDefinedType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, IntegralType, MapType, NullType, SqlObjectType, StructLike, StructType, UserDefinedType}
 
 object TableOutputResolver extends SQLConfHelper with Logging {
 
@@ -96,6 +96,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
             expectedVariable.dataType,
             Option(conf.sessionLocalTimeZone),
             ansiEnabled = true)
+          Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, conf)
           newAlias(cast, expectedVariable.identifier.name)
         }
       }
@@ -119,11 +120,12 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         AnsiStoreAssignmentCastCheck.DEFAULT): LogicalPlan = {
     resolveOutputColumnsInternal(
       tableName, expected, query, byName, conf, defaultValueFillMode,
-      ansiStoreAssignmentCastCheck, CatalystSqlParser.parseExpression)._1
+      ansiStoreAssignmentCastCheck, readGenerationExpression)._1
   }
 
   /**
-   * @param readGenerationExpr reads the stored text of a generation expression.
+   * @param readGenerationExpr returns a deferred reader for a target column's generation expression
+   *                           if present, so presence checks do not parse or convert the expression
    * @return a tuple of:
    *   - the resolved write plan (same as [[resolveOutputColumns]]); and
    *   - the names of the generated columns that were auto-filled, i.e. computed from their
@@ -137,7 +139,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       conf: SQLConf,
       defaultValueFillMode: DefaultValueFillMode.Value = NONE,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
-      readGenerationExpr: String => Expression
+      readGenerationExpr: Attribute => Option[() => Expression]
   ): (LogicalPlan, Set[String]) = {
     resolveOutputColumnsInternal(
       tableName, expected, query, byName, conf, defaultValueFillMode,
@@ -152,7 +154,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       conf: SQLConf,
       defaultValueFillMode: DefaultValueFillMode.Value,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
-      readGenerationExpr: String => Expression
+      readGenerationExpr: Attribute => Option[() => Expression]
   ): (LogicalPlan, Set[String]) = {
 
     if (expected.size < query.output.size) {
@@ -280,7 +282,13 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
     if (canWriteValue) {
       val nullCheckedValue = checkNullability(value, attr, conf, colPath)
-      val casted = cast(nullCheckedValue, attrTypeWithoutCharVarchar, conf, colPath.quoted)
+      // The other nested types are resolved field by field in `checkField`, which unwraps UDTs. An
+      // OBJECT is converted as one value, so its UDTs are unwrapped here.
+      val unwrapped = value.dataType match {
+        case _: SqlObjectType => unwrapUDT(nullCheckedValue, attrTypeWithoutCharVarchar)
+        case _ => nullCheckedValue
+      }
+      val casted = cast(unwrapped, attrTypeWithoutCharVarchar, conf, colPath.quoted)
       val exprWithStrLenCheck = if (!attrTypeHasCharVarchar ||
           !CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
         casted
@@ -378,7 +386,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       defaultExpr: Expression,
       expectedCol: Attribute,
       conf: SQLConf): NamedExpression = {
-    val rawType = CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
+    val rawType = CharVarcharUtils.getRawType(expectedCol.dataType, expectedCol.metadata)
+      .getOrElse(expectedCol.dataType)
     val checked = if (CharVarcharUtils.hasCharVarchar(rawType) &&
         CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
       val value = defaultExpr match {
@@ -407,6 +416,10 @@ object TableOutputResolver extends SQLConfHelper with Logging {
           tableName, valueType, expectedType, byName, conf.resolver, colPath.quoted,
           conf.storeAssignmentPolicy, addError, ansiStoreAssignmentCastCheck)
       case _ =>
+        if (byName) {
+          DataTypeUtils.checkStructNamesInObjects(
+            tableName, valueType, expectedType, conf.resolver, colPath.quoted)
+        }
         true
     }
   }
@@ -421,7 +434,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       defaultValueFillMode: DefaultValueFillMode.Value,
       enforceFullOutput: Boolean = false,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
-      readGenerationExpr: String => Expression = CatalystSqlParser.parseExpression
+      readGenerationExpr: Attribute => Option[() => Expression] = readGenerationExpression
   ): (Seq[NamedExpression], Set[String]) = {
     // Names of generated columns that were auto-filled (not provided by the user). Only populated
     // for top-level columns, since generated columns cannot be nested.
@@ -433,16 +446,16 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       if (matched.isEmpty) {
         // Check for generated column expression first, before falling back to defaults,
         // since getDefaultValueExprOrNullLit may return null for nullable columns.
-        GeneratedColumn.getGenerationExpression(expectedCol.metadata) match {
-          case Some(genExprSql) =>
+        readGenerationExpr(expectedCol) match {
+          case Some(readExpr) =>
             autoFilledGenCols += expectedCol.name
             // The references are left unresolved here. `resolveOutputColumnsInternal` resolves them
             // against the stored columns, so the generated value is computed from the values as
             // they will be written. References to other generated columns are not allowed.
-            val genExpr = readGenerationExpr(genExprSql)
-            Some(applyColumnMetadata(genExpr, expectedCol))
+            Some(applyColumnMetadata(readExpr(), expectedCol))
           case None =>
-            val useNullAsDefault = useNullAsDefaultForMissingColumn(expectedCols, conf)
+            val useNullAsDefault =
+              useNullAsDefaultForMissingColumn(expectedCols, conf, readGenerationExpr)
             val defaultExpr = if (Set(FILL, RECURSE).contains(defaultValueFillMode)) {
               getDefaultValueExprOrNullLit(expectedCol, useNullAsDefault)
             } else {
@@ -464,7 +477,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         matchedCols += matched.head.name
         val matchedCol = matched.head
         val actualExpectedCol = expectedCol.withDataType {
-          CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
+          CharVarcharUtils.getRawTypeWithNullability(expectedCol).getOrElse(expectedCol.dataType)
         }
         val childFillDefaultValue = defaultValueFillMode == RECURSE
         (matchedCol.dataType, actualExpectedCol.dataType) match {
@@ -525,13 +538,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       colPath: Seq[String] = Nil,
       fillDefaultValue: Boolean = false,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
-      readGenerationExpr: String => Expression = CatalystSqlParser.parseExpression
+      readGenerationExpr: Attribute => Option[() => Expression] = readGenerationExpression
   ): (Seq[NamedExpression], Set[String]) = {
     // Names of generated columns that were auto-filled (not provided by the user). Only populated
     // for top-level columns, since generated columns cannot be nested.
     val autoFilledGenCols = mutable.Set.empty[String]
     val actualExpectedCols = expectedCols.map { attr =>
-      attr.withDataType { CharVarcharUtils.getRawType(attr.metadata).getOrElse(attr.dataType) }
+      attr.withDataType {
+        CharVarcharUtils.getRawTypeWithNullability(attr).getOrElse(attr.dataType)
+      }
     }
     if (inputCols.size > actualExpectedCols.size) {
       val extraColsStr = inputCols.takeRight(inputCols.size - actualExpectedCols.size)
@@ -586,7 +601,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
     val trailingCols = actualExpectedCols.drop(inputCols.size)
     if (colPath.isEmpty &&
-        trailingCols.exists(col => GeneratedColumn.isGeneratedColumn(col.metadata))) {
+        trailingCols.exists(col => readGenerationExpr(col).isDefined)) {
       throw QueryCompilationErrors.cannotWriteNotEnoughColumnsToTableError(
         tableName, actualExpectedCols.map(_.name), inputCols.map(_.toAttribute))
     }
@@ -594,15 +609,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     val defaults = if (fillDefaultValue || trailingCols.nonEmpty) {
       trailingCols.map { expectedCol =>
         // Check for generated column expression first, before falling back to defaults.
-        GeneratedColumn.getGenerationExpression(expectedCol.metadata) match {
-          case Some(genExprSql) =>
+        readGenerationExpr(expectedCol) match {
+          case Some(readExpr) =>
             autoFilledGenCols += expectedCol.name
             // The references are resolved as in the by-name path. The stored columns have the
             // names of the table columns, even when the query uses different names.
-            val genExpr = readGenerationExpr(genExprSql)
-            applyColumnMetadata(genExpr, expectedCol)
+            applyColumnMetadata(readExpr(), expectedCol)
           case None =>
-            val useNullAsDefault = useNullAsDefaultForMissingColumn(actualExpectedCols, conf)
+            val useNullAsDefault =
+              useNullAsDefaultForMissingColumn(actualExpectedCols, conf, readGenerationExpr)
             val defaultExpr = if (fillDefaultValue) {
               getDefaultValueExprOrNullLit(
                 expectedCol, useNullAsDefault)
@@ -665,8 +680,19 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       enforceFullOutput: Boolean,
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Option[NamedExpression] = {
     val nullCheckedInput = checkNullability(input, expected, conf, colPath)
+    // Under LEGACY store assignment policy, `requiresNullChecks` skips `AssertNotNull`, which
+    // would otherwise downgrade a NOT NULL field inside a nullable struct to nullable via
+    // `GetStructField`. Since `struct` is only evaluated in the non-null branch of
+    // `If(IsNull(nullCheckedInput), ...)`, wrap `nullCheckedInput` in `KnownNotNull` there.
+    val structInput =
+      if (conf.storeAssignmentPolicy == StoreAssignmentPolicy.LEGACY &&
+          nullCheckedInput.nullable && inputType.fields.exists(!_.nullable)) {
+        KnownNotNull(nullCheckedInput)
+      } else {
+        nullCheckedInput
+      }
     val fields = inputType.zipWithIndex.map { case (f, i) =>
-      Alias(GetStructField(nullCheckedInput, i, Some(f.name)), f.name)()
+      Alias(GetStructField(structInput, i, Some(f.name)), f.name)()
     }
     val defaultValueMode = if (fillDefaultValue) RECURSE else NONE
     // Generated columns cannot be nested, so the auto-filled set is always empty here.
@@ -816,10 +842,16 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
   private def useNullAsDefaultForMissingColumn(
       expectedCols: Seq[Attribute],
-      conf: SQLConf): Boolean = {
+      conf: SQLConf,
+      readGenerationExpr: Attribute => Option[() => Expression]): Boolean = {
     conf.useNullsForMissingDefaultColumnValues &&
       (conf.generatedColumnAllowNullableIngest ||
-        !expectedCols.exists(c => GeneratedColumn.isGeneratedColumn(c.metadata)))
+        !expectedCols.exists(c => readGenerationExpr(c).isDefined))
+  }
+
+  private def readGenerationExpression(attr: Attribute): Option[() => Expression] = {
+    GeneratedColumn.getGenerationExpression(attr.metadata)
+      .map(sql => () => StoredSqlText.withStoredText(CatalystSqlParser.parseExpression(sql)))
   }
 
   // For table insertions, capture the overflow errors and show proper message.
@@ -851,8 +883,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     case a: ArrayType => containsIntegralOrDecimalType(a.elementType)
     case m: MapType =>
       containsIntegralOrDecimalType(m.keyType) || containsIntegralOrDecimalType(m.valueType)
-    case s: StructType =>
-      s.fields.exists(sf => containsIntegralOrDecimalType(sf.dataType))
+    case StructLike(fields) =>
+      fields.exists(f => containsIntegralOrDecimalType(f.dataType))
     case _ => false
   }
 
@@ -890,7 +922,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
           // table char/varchar types must be met.
           queryExpr
         } else {
-          val udtUnwrapped = unwrapUDT(queryExpr)
+          val udtUnwrapped = unwrapUDT(queryExpr, attrTypeWithoutCharVarchar)
           val casted = cast(udtUnwrapped, attrTypeWithoutCharVarchar, conf, colPath.quoted)
           if (!attrTypeHasCharVarchar ||
               !CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
@@ -906,24 +938,45 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     }
   }
 
-  private def unwrapUDT(expr: Expression): Expression = expr.dataType match {
+  /**
+   * Replaces the UDT values in `expr` with their SQL values. Inside an OBJECT, which is converted
+   * as one value, a UDT is kept where `expected`, the type of the column, also has a UDT, and a
+   * value without a UDT to replace is used as it is.
+   */
+  private def unwrapUDT(
+      expr: Expression,
+      expected: DataType,
+      inObject: Boolean = false): Expression = expr.dataType match {
+    case dt if inObject && !hasUDTToUnwrap(dt, expected) => expr
+
     case ArrayType(et, containsNull) =>
       val param = NamedLambdaVariable("element", et, containsNull)
-      val func = LambdaFunction(unwrapUDT(param), Seq(param))
+      val expectedElement = expected match {
+        case ArrayType(elementType, _) => elementType
+        case _ => NullType
+      }
+      val func = LambdaFunction(unwrapUDT(param, expectedElement, inObject), Seq(param))
       ArrayTransform(expr, func)
 
     case MapType(kt, vt, valueContainsNull) =>
       val keyParam = NamedLambdaVariable("key", kt, nullable = false)
       val valueParam = NamedLambdaVariable("value", vt, valueContainsNull)
-      val keyFunc = LambdaFunction(unwrapUDT(keyParam), Seq(keyParam))
-      val valueFunc = LambdaFunction(unwrapUDT(valueParam), Seq(valueParam))
+      val (expectedKey, expectedValue) = expected match {
+        case MapType(keyType, valueType, _) => (keyType, valueType)
+        case _ => (NullType, NullType)
+      }
+      val keyFunc = LambdaFunction(unwrapUDT(keyParam, expectedKey, inObject), Seq(keyParam))
+      val valueFunc =
+        LambdaFunction(unwrapUDT(valueParam, expectedValue, inObject), Seq(valueParam))
       val newKeys = ArrayTransform(MapKeys(expr), keyFunc)
       val newValues = ArrayTransform(MapValues(expr), valueFunc)
       MapFromArrays(newKeys, newValues)
 
     case st: StructType =>
+      // Inside an OBJECT, the cast checks the nullability of the fields, so keep it here.
+      val nonNull = if (inObject) KnownNotNull(expr) else expr
       val newFieldExprs = st.indices.map { i =>
-        unwrapUDT(GetStructField(expr, i))
+        unwrapUDT(GetStructField(nonNull, i), fieldType(expected, i), inObject)
       }
       val struct = CreateNamedStruct(st.zip(newFieldExprs).flatMap {
         case (field, newExpr) => Seq(Literal(field.name), newExpr)
@@ -934,9 +987,50 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         struct
       }
 
+    case o: SqlObjectType if !expr.deterministic && hasUDTToUnwrap(o, expected) =>
+      // The null check and each attribute below read the value, so evaluate it only once.
+      With(expr) { case Seq(value) => unwrapUDT(value, expected, inObject) }
+
+    case o: SqlObjectType if hasUDTToUnwrap(o, expected) =>
+      val newFields = o.fields.toSeq.zipWithIndex.map { case (field, i) =>
+        field -> unwrapUDT(
+          GetStructField(KnownNotNull(expr), i), fieldType(expected, i), inObject = true)
+      }
+      val struct = CreateNamedStruct(newFields.flatMap {
+        case (field, newExpr) => Seq(Literal(field.name), newExpr)
+      })
+      val nullChecked = if (expr.nullable) {
+        If(IsNull(expr), Literal(null, struct.dataType), struct)
+      } else {
+        struct
+      }
+      CreateObjectValue(nullChecked, SqlObjectType(newFields.map { case (field, newExpr) =>
+        field.copy(dataType = newExpr.dataType)
+      }.toArray))
+
     case _: UserDefinedType[_] => UnwrapUDT(expr)
 
     case _ => expr
+  }
+
+  /** Whether `dataType`, inside an OBJECT, has a UDT where `expected` does not. */
+  private def hasUDTToUnwrap(dataType: DataType, expected: DataType): Boolean =
+    (dataType, expected) match {
+      case (_: UserDefinedType[_], _) => !expected.isInstanceOf[UserDefinedType[_]]
+      case (ArrayType(et, _), ArrayType(expectedElement, _)) =>
+        hasUDTToUnwrap(et, expectedElement)
+      case (MapType(kt, vt, _), MapType(expectedKey, expectedValue, _)) =>
+        hasUDTToUnwrap(kt, expectedKey) || hasUDTToUnwrap(vt, expectedValue)
+      case (StructLike(fields), _) =>
+        fields.zipWithIndex.exists { case (field, i) =>
+          hasUDTToUnwrap(field.dataType, fieldType(expected, i))
+        }
+      case _ => dataType.existsRecursively(_.isInstanceOf[UserDefinedType[_]])
+    }
+
+  private def fieldType(dataType: DataType, ordinal: Int): DataType = dataType match {
+    case StructLike(fields) if ordinal < fields.length => fields(ordinal).dataType
+    case _ => NullType
   }
 
   private def cast(
@@ -948,14 +1042,19 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     conf.storeAssignmentPolicy match {
       case StoreAssignmentPolicy.ANSI =>
         val cast = Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = true)
-        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, conf)
         checkCastOverflowInTableInsert(cast, colName)
 
       case StoreAssignmentPolicy.LEGACY =>
-        Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = false)
+        val cast =
+          Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = false)
+        Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, conf)
+        cast
 
       case _ =>
-        Cast(expr, expectedType, Option(conf.sessionLocalTimeZone))
+        val cast = Cast(expr, expectedType, Option(conf.sessionLocalTimeZone))
+        Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, conf)
+        cast
     }
   }
 }

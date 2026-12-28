@@ -17,9 +17,11 @@
 
 package org.apache.spark.sql
 
-import java.time.LocalDateTime
+import java.time.{LocalDate, LocalDateTime, ZoneId}
 
 import org.apache.spark.sql.catalyst.expressions.IntegralLiteralTestUtils.{negativeInt, positiveInt}
+import org.apache.spark.sql.catalyst.util.DateTimeTestUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.Decimal
 
@@ -286,6 +288,60 @@ class UnwrapCastInComparisonEndToEndSuite extends SharedSparkSession {
       checkAnswer(df.where(s"cast(dt as timestamp) = $ts2"), Seq(d2).map(Row(_)))
       checkAnswer(df.where(s"cast(dt as timestamp) < $ts2"), Seq(d1).map(Row(_)))
       checkAnswer(df.where(s"cast(dt as timestamp) <= $ts2"), Seq(d1, d2).map(Row(_)))
+    }
+  }
+
+  test("SPARK-62378: Support unwrap string type to date type") {
+    withTable(t) {
+      val d1 = java.sql.Date.valueOf("2023-06-15")
+      val d2 = java.sql.Date.valueOf("2024-01-01")
+      Seq(d1, d2).toDF("d").write.saveAsTable(t)
+      val df = spark.table(t)
+
+      checkAnswer(df.where("cast(d as string) = '2023-06-15'"), Row(d1))
+      checkAnswer(df.where("cast(d as string) <= '2023-06-15'"), Row(d1))
+      checkAnswer(df.where("cast(d as string) > '2023-06-15'"), Row(d2))
+
+      // Out-of-range literal '+10000-04-09' sorts before in-range dates as a string.
+      checkAnswer(df.where("cast(d as string) <= '+10000-04-09'"), Seq.empty)
+      checkAnswer(df.where("cast(d as string) < '+10000-04-09'"), Seq.empty)
+      checkAnswer(df.where("cast(d as string) >= '+10000-04-09'"), Seq(Row(d1), Row(d2)))
+      checkAnswer(df.where("cast(d as string) > '+10000-04-09'"), Seq(Row(d1), Row(d2)))
+
+      // Implicit Cast(Date, String) inserted by legacy datetimeToString type coercion.
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "false",
+          SQLConf.LEGACY_CAST_DATETIME_TO_STRING.key -> "true") {
+        checkAnswer(df.where("d = '2023-06-15'"), Row(d1))
+        checkAnswer(df.where("d <= '2023-06-15'"), Row(d1))
+        checkAnswer(df.where("d > '2023-06-15'"), Row(d2))
+      }
+    }
+  }
+
+  test("SPARK-62378: pushdown must not corrupt non-round-tripping dates") {
+    def checkDate(d: LocalDate, s: String): Unit = {
+      withSQLConf(
+          SQLConf.DATETIME_JAVA8API_ENABLED.key -> "false",
+          SQLConf.PARQUET_FILTER_PUSHDOWN_DATE_ENABLED.key -> "true") {
+        withTable(t) {
+          Seq(d).toDF("d").write.saveAsTable(t)
+          val df = spark.table(t)
+          // Assert on cast(d as string), since collecting raw `d` goes through toJavaDate.
+          for (op <- Seq("=", "<=", ">=")) {
+            checkAnswer(
+              df.where(s"cast(d as string) $op '$s'").selectExpr("cast(d as string)"),
+              Row(s))
+          }
+        }
+      }
+    }
+
+    // Julian/Gregorian cutover gap (1582-10-05..1582-10-14).
+    checkDate(LocalDate.of(1582, 10, 10), "1582-10-10")
+    // Day skipped by the JVM default time zone (Pacific/Apia skipped 2011-12-30).
+    DateTimeTestUtils.withDefaultTimeZone(ZoneId.of("Pacific/Apia")) {
+      checkDate(LocalDate.of(2011, 12, 30), "2011-12-30")
     }
   }
 

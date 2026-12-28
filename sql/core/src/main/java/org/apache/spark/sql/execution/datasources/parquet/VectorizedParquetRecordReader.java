@@ -294,11 +294,15 @@ public class VectorizedParquetRecordReader extends SpecificParquetRecordReaderBa
 
     columnarBatch = new ColumnarBatch(vectors);
 
+    Object[] defaultValues = null;
+    if (sparkRequestedSchema != null) {
+      defaultValues = ResolveDefaultColumns.existenceDefaultValues(sparkRequestedSchema);
+    }
     columnVectors = new ParquetColumnVector[sparkSchema.fields().length];
     for (int i = 0; i < columnVectors.length; i++) {
       Object defaultValue = null;
-      if (sparkRequestedSchema != null) {
-        defaultValue = ResolveDefaultColumns.existenceDefaultValues(sparkRequestedSchema)[i];
+      if (defaultValues != null) {
+        defaultValue = defaultValues[i];
       }
       columnVectors[i] = new ParquetColumnVector(parquetColumn.children().apply(i),
         (WritableColumnVector) vectors[i], capacity, missingColumns, /* isTopLevel= */ true,
@@ -345,17 +349,22 @@ public class VectorizedParquetRecordReader extends SpecificParquetRecordReaderBa
       requestedType = requestedUDT.sqlType();
     }
 
-    if (readType instanceof StructType readStruct &&
-        requestedType instanceof StructType requestedStruct) {
-      StructType result = new StructType();
-      for (int i = 0; i < requestedStruct.fields().length; i++) {
-        StructField readField = readStruct.fields()[i];
-        StructField requestedField = requestedStruct.fields()[i];
+    Option<StructField[]> readStructFields = StructLike.unapply(readType);
+    Option<StructField[]> requestedStructFields = StructLike.unapply(requestedType);
+    if (readStructFields.isDefined() && requestedStructFields.isDefined()) {
+      StructField[] readFields = readStructFields.get();
+      StructField[] requestedFields = requestedStructFields.get();
+      StructField[] resultFields = new StructField[requestedFields.length];
+      for (int i = 0; i < requestedFields.length; i++) {
+        StructField readField = readFields[i];
+        StructField requestedField = requestedFields[i];
         DataType truncatedType = truncateType(readField.dataType(), requestedField.dataType());
-        result = result.add(readField.copy(
-          readField.name(), truncatedType, readField.nullable(), readField.metadata()));
+        resultFields[i] = readField.copy(
+          readField.name(), truncatedType, readField.nullable(), readField.metadata());
       }
-      return result;
+      return requestedType instanceof SqlObjectType
+        ? new SqlObjectType(resultFields)
+        : new StructType(resultFields);
     }
 
     if (readType instanceof ArrayType readArray &&

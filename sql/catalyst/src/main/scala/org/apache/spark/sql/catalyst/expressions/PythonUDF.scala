@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PYTHON_UDF, TRANSPILED_PYTHON_UDF,
   TRANSPILED_UDF_PARAMETER, TreePattern}
-import org.apache.spark.sql.catalyst.util.toPrettySQL
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, TypeUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.types._
 import org.apache.spark.util.Utils
@@ -44,6 +44,7 @@ object PythonUDF {
     // UDF; only the Python worker treats them element-wise. One eval type per lifted flavor keeps
     // the worker's pandas- vs. Arrow-shaped batching and the iterator contract distinct.
     PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
+    PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF,
     PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF,
     PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF,
     PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF,
@@ -51,23 +52,11 @@ object PythonUDF {
     PythonEvalType.SQL_SCALAR_PANDAS_UDF,
     PythonEvalType.SQL_SCALAR_PANDAS_ITER_UDF,
     PythonEvalType.SQL_SCALAR_ARROW_UDF,
-    PythonEvalType.SQL_SCALAR_ARROW_ITER_UDF,
-    PythonEvalType.SQL_SCALAR_ARROW_INPROCESS_UDF
+    PythonEvalType.SQL_SCALAR_ARROW_ITER_UDF
   )
 
   def isScalarPythonUDF(e: Expression): Boolean = {
     e.isInstanceOf[PythonUDF] && SCALAR_TYPES.contains(e.asInstanceOf[PythonUDF].evalType)
-  }
-
-  /**
-   * Whether `e` is a scalar Python UDF that runs in a Python worker, where it can be chained
-   * with the scalar Python UDFs around it. In-process UDFs never are: a nested in-process call
-   * is extracted into a separate operator, although sibling calls may share one. Rules that
-   * keep or build such chains use this rather than [[isScalarPythonUDF]].
-   */
-  def chainsInWorker(e: Expression): Boolean = {
-    isScalarPythonUDF(e) &&
-      e.asInstanceOf[PythonUDF].evalType != PythonEvalType.SQL_SCALAR_ARROW_INPROCESS_UDF
   }
 
   /**
@@ -107,8 +96,8 @@ object PythonUDF {
    *     supported: the lift keeps each `NamedArgumentExpression` as a direct child of the lifted
    *     UDF (only its value becomes an aligned array), so the runner still derives the kwargs map;
    *   - a UDF whose argument or return type involves a UDT: the lift forces an Arrow element-wise
-   *     eval type, which has no UDT fallback (unlike `correctEvalType`'s Arrow -> pickle path), so
-   *     it would fail at runtime instead of at analysis.
+   *     eval type, which cannot fall back to pickle for UDTs or UUIDs as `correctEvalType` does.
+   *     The lift excludes UDTs. A lifted UDF over UUID still needs Arrow UUID support at runtime.
    * All keep the previous behavior (an analysis error) rather than being rewritten.
    *
    * This is shared with `CheckAnalysis` so that the shapes analysis accepts are exactly those the
@@ -155,14 +144,18 @@ object PythonUDF {
 
   /**
    * The eval type a rewritable UDF runs under once lifted out of the lambda. Each maps to the
-   * element-wise flavor that preserves its worker contract: the row-at-a-time types share the one
-   * pickle-based element-wise path, while each vectorized scalar type keeps its own pandas- vs.
-   * Arrow-shaped batching and iterator behavior. An already-lifted element-wise type maps to itself
-   * (re-lifting for a nested lambda keeps the flavor and only bumps the nesting depth). `evalType`
-   * must satisfy [[isElementwiseRewritableEvalType]].
+   * element-wise flavor that preserves its worker contract: a pickled and an Arrow-optimized
+   * row-at-a-time UDF each keep their own type conversion semantics (the pickled one coerces a
+   * result of the wrong type to NULL, the Arrow-optimized one follows Arrow's casting rules and
+   * the legacy pandas conversion setting), while each vectorized scalar type keeps its own pandas-
+   * vs. Arrow-shaped batching and iterator behavior. An already-lifted element-wise type maps to
+   * itself (re-lifting for a nested lambda keeps the flavor and only bumps the nesting depth).
+   * `evalType` must satisfy [[isElementwiseRewritableEvalType]].
    */
   def liftedElementwiseEvalType(evalType: Int): Int = evalType match {
-    case PythonEvalType.SQL_BATCHED_UDF | PythonEvalType.SQL_ARROW_BATCHED_UDF =>
+    case PythonEvalType.SQL_BATCHED_UDF =>
+      PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF
+    case PythonEvalType.SQL_ARROW_BATCHED_UDF =>
       PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF
     case PythonEvalType.SQL_SCALAR_PANDAS_UDF =>
       PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF
@@ -281,8 +274,10 @@ object PythonUDF {
 
   def correctEvalType(udf: PythonUDF, pythonUDFArrowFallbackOnUDT: Boolean): Int = {
     if (udf.evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF) {
-      if (pythonUDFArrowFallbackOnUDT &&
-        (containsUDT(udf.dataType) || udf.children.exists(expr => containsUDT(expr.dataType)))) {
+      // UUID values require pickle even when the legacy UDT fallback is off.
+      def needsPickle(dt: DataType): Boolean =
+        TypeUtils.containsUuid(dt) || (pythonUDFArrowFallbackOnUDT && containsUDT(dt))
+      if (needsPickle(udf.dataType) || udf.children.exists(expr => needsPickle(expr.dataType))) {
         PythonEvalType.SQL_BATCHED_UDF
       } else {
         PythonEvalType.SQL_ARROW_BATCHED_UDF
@@ -459,13 +454,12 @@ case class TranspiledPythonUDF(
     case other => other.children
   }
 
-  // True when every argument is a plain PythonUDF (not a TranspiledPythonUDF) that runs in a
-  // worker. Used to decide whether to preserve the UDF batch pipeline rather than inserting a
-  // Catalyst node in the middle of a Python UDF chain; an in-process argument is not part of one.
-  // Reads `arguments`, not `pythonUDFExpr.children`: for an aggregate UDF the latter is the
-  // aggregate function and its filter, so this said false for every UDAF.
+  // True when every argument is a plain PythonUDF (not a TranspiledPythonUDF). Used to decide
+  // whether to preserve the UDF batch pipeline rather than inserting a Catalyst node in the middle
+  // of a Python UDF chain. Reads `arguments`, not `pythonUDFExpr.children`: for an aggregate UDF
+  // the latter is the aggregate function and its filter, so this said false for every UDAF.
   def hasOnlyPythonUDFInputs: Boolean =
-    arguments.nonEmpty && arguments.forall(PythonUDF.chainsInWorker)
+    arguments.nonEmpty && arguments.forall(_.isInstanceOf[PythonUDF])
 }
 
 /**

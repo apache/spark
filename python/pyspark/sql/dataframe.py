@@ -120,6 +120,76 @@ def _validate_approx_quantile_probabilities(probabilities: Any) -> List[float]:
     return [float(p) for p in probabilities]
 
 
+def _validate_approx_quantile_relative_error(relativeError: Any) -> float:
+    """
+    Validate the ``relativeError`` argument of ``DataFrame.approxQuantile``, shared by the
+    classic and Connect implementations so both stay in sync. Returns it as a ``float``.
+    """
+    from pyspark.errors import PySparkTypeError, PySparkValueError
+
+    if isinstance(relativeError, bool) or not isinstance(relativeError, (float, int)):
+        raise PySparkTypeError(
+            errorClass="NOT_EXPECTED_TYPE",
+            messageParameters={
+                "expected_type": "float or int",
+                "arg_name": "relativeError",
+                "arg_type": type(relativeError).__name__,
+            },
+        )
+    if not relativeError >= 0:
+        raise PySparkValueError(
+            errorClass="NEGATIVE_VALUE",
+            messageParameters={
+                "arg_name": "relativeError",
+                "arg_value": str(relativeError),
+            },
+        )
+    return float(relativeError)
+
+
+def _validate_random_split_weights(weights: Any) -> List[float]:
+    """
+    Validate the ``weights`` argument of ``DataFrame.randomSplit``, shared by the classic and
+    Connect implementations so both stay in sync. Returns it as a ``list`` of ``float``, since
+    classic passes it to a JVM method that expects ``Double`` elements.
+    """
+    import numbers
+
+    from pyspark.errors import PySparkTypeError, PySparkValueError
+
+    # Read the weights once, so that a one-shot iterable is not exhausted by the checks below.
+    weights = list(weights)
+    for w in weights:
+        # numbers.Real also covers the NumPy scalars, which Connect has always accepted.
+        if isinstance(w, bool) or not isinstance(w, numbers.Real):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "weights",
+                    "expected_type": "list[float, int]",
+                    "arg_type": type(w).__name__,
+                },
+            )
+    for w in weights:
+        if w < 0:
+            raise PySparkValueError(
+                errorClass="VALUE_NOT_POSITIVE",
+                messageParameters={"arg_name": "weights", "arg_value": str(w)},
+            )
+    total = sum(weights)
+    if total <= 0:
+        raise PySparkValueError(
+            errorClass="VALUE_NOT_POSITIVE",
+            messageParameters={"arg_name": "sum(weights)", "arg_value": str(total)},
+        )
+    try:
+        return [float(w) for w in weights]
+    except OverflowError:
+        # An int beyond the range of a double. The weights are normalized anyway, so dividing
+        # them by their exact sum first keeps their proportions, as Connect always did.
+        return [w / total for w in weights]
+
+
 class DataFrame:
     """A distributed collection of data grouped into named columns.
 
@@ -2308,7 +2378,7 @@ class DataFrame:
         Parameters
         ----------
         weights : list
-            list of doubles as weights with which to split the :class:`DataFrame`.
+            list of floats or ints as weights with which to split the :class:`DataFrame`.
             Weights will be normalized if they don't sum up to 1.0.
         seed : int, optional
             The seed for sampling.
@@ -3067,7 +3137,8 @@ class DataFrame:
             an asof tolerance within this range; must be compatible
             with the merge index.
         allowExactMatches : bool, optional
-            default ``True``.
+            default ``True``. If ``False``, a right row with an equal key is not matched.
+            The ``tolerance`` bound stays inclusive.
         direction : str, optional
             default ``backward``. Must be one of: ``backward``, ``forward``, and ``nearest``.
 
@@ -3109,6 +3180,14 @@ class DataFrame:
         ... ).select(left.a, 'left_val', 'right_val').sort("a").collect()
         [Row(a=1, left_val='a', right_val=1),
          Row(a=5, left_val='b', right_val=6)]
+
+        A batch join on column names returns each of these columns once, first, as in SQL
+        ``ASOF JOIN ... USING``. A join with a streaming side keeps the column of both sides.
+
+        >>> left_k = spark.createDataFrame([(1, "x"), (5, "y")], ["a", "k"])
+        >>> right_k = spark.createDataFrame([(1, "x", 1), (3, "y", 2)], ["a", "k", "v"])
+        >>> left_k._joinAsOf(right_k, leftAsOfColumn="a", rightAsOfColumn="a", on="k").columns
+        ['k', 'a', 'a', 'v']
         """
         ...
 

@@ -116,7 +116,7 @@ private[sql] trait CompilationErrors extends DataTypeErrorsBase {
 
   def operationNotSupportPartitioningError(operation: String): Throwable = {
     new AnalysisException(
-      errorClass = "_LEGACY_ERROR_TEMP_1197",
+      errorClass = "PARTITIONING_NOT_SUPPORTED",
       messageParameters = Map("operation" -> operation))
   }
 
@@ -148,12 +148,6 @@ private[sql] trait CompilationErrors extends DataTypeErrorsBase {
     new AnalysisException(
       errorClass = "CANNOT_MODIFY_CONFIG",
       messageParameters = Map("key" -> toSQLConf(key), "docroot" -> docroot))
-  }
-
-  def fileTypeMissingQualifierError(): Throwable = {
-    new AnalysisException(
-      errorClass = "FILE_TYPE_MISSING_QUALIFIER",
-      messageParameters = Map.empty)
   }
 }
 

@@ -24,7 +24,7 @@ import org.apache.spark.sql.execution.streaming.state.{AlsoTestWithEncodingTypes
 import org.apache.spark.sql.functions.{col, timestamp_seconds}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 
 case class InitInputRow(key: String, action: String, value: Double)
 case class InputRowForInitialState(
@@ -361,7 +361,7 @@ class StatefulProcessorWithInitialStateEventTimerClass
  * Class that adds tests for transformWithState stateful
  * streaming operator with user-defined initial state
  */
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithStateInitialStateSuite extends StateStoreMetricsTest
   with AlsoTestWithEncodingTypes with AlsoTestWithRocksDBFeatures {
 
@@ -756,7 +756,7 @@ class TransformWithStateInitialStateSuite extends StateStoreMetricsTest
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithStateInitialStateSuiteCheckpointV2
   extends TransformWithStateInitialStateSuite {
   override def beforeAll(): Unit = {
@@ -768,6 +768,6 @@ class TransformWithStateInitialStateSuiteCheckpointV2
 /**
  * Test suite that runs all TransformWithStateInitialStateSuite tests with row checksum enabled.
  */
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithStateInitialStateSuiteWithRowChecksum
   extends TransformWithStateInitialStateSuite with EnableStateStoreRowChecksum

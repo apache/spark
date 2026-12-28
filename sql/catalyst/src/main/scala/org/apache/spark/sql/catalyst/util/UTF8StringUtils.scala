@@ -19,11 +19,11 @@ package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.QueryContext
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{ByteType, DataType, IntegerType, LongType, ShortType}
+import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, IntegerType, LongType, ShortType, StringType, UuidType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
- * Helper functions for casting string to primitive values under ANSI mode.
+ * Helper functions for casting strings to atomic values.
  */
 object UTF8StringUtils {
 
@@ -42,7 +42,21 @@ object UTF8StringUtils {
   def toBooleanExact(s: UTF8String, context: QueryContext): Boolean = {
     if (StringUtils.isTrueString(s)) true
     else if (StringUtils.isFalseString(s)) false
-    else throw QueryExecutionErrors.invalidInputSyntaxForBooleanError(s, context)
+    else throw QueryExecutionErrors.invalidInputSyntaxForCastError(
+      s, StringType, BooleanType, context)
+  }
+
+  /** Parse like a UUID literal, retaining the original type and text for CAST_INVALID_INPUT. */
+  def toUuid(
+      s: UTF8String,
+      from: DataType,
+      failOnError: Boolean,
+      context: QueryContext): Array[Byte] = {
+    val bytes = UuidUtils.parse(s)
+    if (bytes == null && failOnError) {
+      throw QueryExecutionErrors.invalidInputSyntaxForCastError(s, from, UuidType, context)
+    }
+    bytes
   }
 
   private def withException[A](

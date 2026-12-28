@@ -21,13 +21,26 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.util.quoteIdentifier
 import org.apache.spark.sql.execution.command
+import org.apache.spark.tags.DataSourceV2Test
 
 /**
  * The class contains tests for the `TRUNCATE TABLE` command to check V2 table catalogs.
  */
+@DataSourceV2Test
 class TruncateTableSuite extends command.TruncateTableSuiteBase with CommandSuiteBase {
 
   override val invalidPartColumnError = "not a valid partition column in table"
+
+  test("truncate returns an empty result") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (c0 INT) $defaultUsing")
+      sql(s"INSERT INTO $t VALUES (1)")
+      val result = sql(s"TRUNCATE TABLE $t")
+      assert(result.schema.isEmpty)
+      checkAnswer(result, Seq.empty)
+      checkAnswer(sql(s"SELECT * FROM $t"), Seq.empty)
+    }
+  }
 
   test("truncate a partition of a table which does not support partitions") {
     withNamespaceAndTable("ns", "tbl", s"non_part_$catalog") { t =>

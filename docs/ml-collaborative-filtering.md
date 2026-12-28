@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Collaborative Filtering
-displayTitle: Collaborative Filtering
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -192,13 +191,6 @@ ALS als = new ALS()
   .setRatingCol("rating");
 {% endhighlight %}
 
-</div>
-
-<div data-lang="r" markdown="1">
-
-Refer to the [R API docs](api/R/reference/spark.als.html) for more details.
-
-{% include_example r/ml/als.R %}
 </div>
 
 </div>

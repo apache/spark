@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, Attri
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, InsertAction, LogicalPlan, MergeIntoTable, UpdateAction, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.COMMAND
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
@@ -49,7 +49,7 @@ object ResolveRowLevelCommandAssignments extends Rule[LogicalPlan] {
     case u: UpdateTable if !u.skipSchemaResolution && u.resolved && u.rewritable && !u.aligned =>
       validateStoreAssignmentPolicy()
       val (newTable, metadataAttrMap) = cleanAttrMetadata(u.table)
-      val padded = padTargetReferences(u, u.table)
+      val padded = padTargetReferences(u, u.table, plan)
       val newAssignments = AssignmentUtils.alignUpdateAssignments(u.table.output,
         padded.assignments, fromStar = false, coerceNestedTypes = false,
         ansiStoreAssignmentCastCheck = ansiStoreAssignmentCastCheck(u.table))
@@ -63,7 +63,7 @@ object ResolveRowLevelCommandAssignments extends Rule[LogicalPlan] {
       val coerceNestedTypes = conf.coerceMergeNestedTypes && m.withSchemaEvolution
       val castCheck = ansiStoreAssignmentCastCheck(m.targetTable)
       val (newTargetTable, metadataAttrMap) = cleanAttrMetadata(m.targetTable)
-      val padded = padTargetReferences(m, m.targetTable)
+      val padded = padTargetReferences(m, m.targetTable, plan)
       padded.copy(
         targetTable = newTargetTable,
         matchedActions = RowLevelAssignmentResolution.alignActions(
@@ -161,10 +161,11 @@ object ResolveRowLevelCommandAssignments extends Rule[LogicalPlan] {
   // place. This is done before alignment, which adds references to the columns that are not
   // assigned, and after padding the comparisons, as ApplyCharTypePadding cannot match them once
   // their references are padded.
-  private def padTargetReferences[T <: LogicalPlan](command: T, target: LogicalPlan): T = {
-    // standardSemantics takes precedence over legacy charVarcharAsString.
-    val readSidePadding = conf.charVarcharStandardSemantics ||
-      (conf.readSideCharPadding && !conf.charVarcharAsString)
+  private def padTargetReferences[T <: LogicalPlan](
+      command: T,
+      target: LogicalPlan,
+      statement: LogicalPlan): T = {
+    val readSidePadding = CharVarcharReadMode.fromConf(conf).isDefined
     val paddedAttrs = if (readSidePadding) {
       AttributeMap(target.output.map(attr => attr -> CharVarcharUtils.addPaddingForScan(attr))
         .filter { case (attr, padded) => padded != attr })
@@ -191,7 +192,8 @@ object ResolveRowLevelCommandAssignments extends Rule[LogicalPlan] {
     if (paddedAttrs.isEmpty) {
       command
     } else {
-      ApplyCharTypePaddingHelper.paddingForStringComparison(command, padCharCol = false)
+      ApplyCharTypePaddingHelper.paddingForStringComparison(
+          command, padCharCol = false, statement = Some(statement))
         .mapExpressions(padReferences).asInstanceOf[T]
     }
   }

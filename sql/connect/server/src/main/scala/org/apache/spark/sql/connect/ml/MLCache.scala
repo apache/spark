@@ -18,6 +18,7 @@ package org.apache.spark.sql.connect.ml
 
 import java.io.File
 import java.nio.file.{Files, Path, Paths}
+import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentMap, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
@@ -101,7 +102,9 @@ private[connect] class MLCache(sessionHolder: SessionHolder) extends Logging {
         .weigher((key: String, value: CacheItem) => {
           Math.ceil(value.sizeBytes.toDouble / 1024).toInt
         })
-        .expireAfterAccess(getOffloadingTimeoutMinute, TimeUnit.MINUTES)
+        // TimeUnit.toNanos saturates at Long.MaxValue instead of throwing on overflow, matching
+        // the behavior of the old expireAfterAccess(duration, unit) overload.
+        .expireAfterAccess(Duration.ofNanos(TimeUnit.MINUTES.toNanos(getOffloadingTimeoutMinute)))
         .build[String, CacheItem]()
         .asMap()
     } else {

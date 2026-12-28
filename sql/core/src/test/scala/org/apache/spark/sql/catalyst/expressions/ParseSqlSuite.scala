@@ -123,6 +123,69 @@ class ParseSqlSuite extends SparkFunSuite with ExpressionEvalHelper with SQLHelp
     }
   }
 
+  test("parse_sql classifies CREATE and DROP PROCEDURE as routine statements") {
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
+      val create = evalStatement("CREATE PROCEDURE p() BEGIN SELECT 1; END")
+      assert(create \ "parse_success" === JBool(true))
+      assert(create \ "statement_identifier" === JString("CREATE ROUTINE"))
+      assert(create \ "statement_code" === JInt(14))
+      val drop = evalStatement("DROP PROCEDURE p")
+      assert(drop \ "parse_success" === JBool(true))
+      assert(drop \ "statement_identifier" === JString("DROP ROUTINE"))
+      assert(drop \ "statement_code" === JInt(30))
+    }
+  }
+
+  test("parse_sql classifies CREATE PROCEDURE with an IDENTIFIER() name") {
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
+      val create = evalStatement(
+        "CREATE PROCEDURE IDENTIFIER('p' || '1')() SQL SECURITY INVOKER AS BEGIN END")
+      assert(create \ "parse_success" === JBool(true))
+      assert(create \ "statement_identifier" === JString("CREATE ROUTINE"))
+      assert(create \ "statement_code" === JInt(14))
+    }
+  }
+
+  test("parse_sql classifies DROP PROCEDURE with an IDENTIFIER() name") {
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") {
+      val drop = evalStatement("DROP PROCEDURE IDENTIFIER('p' || '1')")
+      assert(drop \ "parse_success" === JBool(true))
+      assert(drop \ "statement_identifier" === JString("DROP ROUTINE"))
+      assert(drop \ "statement_code" === JInt(30))
+    }
+  }
+
+  test("parse_sql does not report the parameter markers of a CREATE PROCEDURE body") {
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.SQL_SCRIPTING_ENABLED.key -> "true",
+        SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true",
+        SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> "false") {
+      // A script reports the markers it needs.
+      val script = evalStatement("BEGIN SELECT :v; END")
+      assert(script \ "parameter_markers" ===
+        JObject(List("named" -> JArray(List(JString("v"))))))
+      // The body of a procedure is validated and kept as text, so its markers are not reported,
+      // as for a view, where markers in the query are rejected altogether. The markers of a
+      // cursor query are bound at OPEN.
+      val create = evalStatement(
+        "CREATE PROCEDURE p() SQL SECURITY INVOKER AS BEGIN SELECT :v; END")
+      assert(create \ "parse_success" === JBool(true))
+      assert(create \ "parameter_markers" === JNothing)
+      val view = evalStatement("CREATE VIEW v AS SELECT :v")
+      assert(view \ "parse_success" === JBool(false))
+    }
+  }
+
   test("parse_sql returns a JSON array for a SQL batch") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val statements = evalStatements("SELECT 1; SELECT 2")

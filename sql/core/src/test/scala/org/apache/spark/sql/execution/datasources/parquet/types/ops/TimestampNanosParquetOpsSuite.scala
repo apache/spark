@@ -367,17 +367,17 @@ class TimestampNanosParquetOpsSuite extends SparkFunSuite {
   test("ParquetTypeOps.filterOpsFor resolves each nanos encoding and nothing else") {
     // The LTZ and NTZ encodings differ only in isAdjustedToUTC; each resolves to its own ops.
     assert(ParquetTypeOps.filterOpsFor(
-      LogicalTypeAnnotation.timestampType(true, TimeUnit.NANOS), INT64)
+      LogicalTypeAnnotation.timestampType(true, TimeUnit.NANOS), INT64, 0)
       .contains(TimestampNanosParquetOps.ltzFilterOps))
     assert(ParquetTypeOps.filterOpsFor(
-      LogicalTypeAnnotation.timestampType(false, TimeUnit.NANOS), INT64)
+      LogicalTypeAnnotation.timestampType(false, TimeUnit.NANOS), INT64, 0)
       .contains(TimestampNanosParquetOps.ntzFilterOps))
     // MICROS unit, or an INT32 primitive, is not a nanos-timestamp encoding (pushdown falls
     // through to no framework ops).
     assert(ParquetTypeOps.filterOpsFor(
-      LogicalTypeAnnotation.timestampType(true, TimeUnit.MICROS), INT64).isEmpty)
+      LogicalTypeAnnotation.timestampType(true, TimeUnit.MICROS), INT64, 0).isEmpty)
     assert(ParquetTypeOps.filterOpsFor(
-      LogicalTypeAnnotation.timestampType(false, TimeUnit.NANOS), INT32).isEmpty)
+      LogicalTypeAnnotation.timestampType(false, TimeUnit.NANOS), INT32, 0).isEmpty)
   }
 
   // ---------- helpers ----------

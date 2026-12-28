@@ -32,9 +32,11 @@ import org.apache.spark.sql.types.{
   StructField, StructType, VariantType
 }
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils, SchemaValidationMode}
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.types.variant.VariantBuilder
 import org.apache.spark.unsafe.types.VariantVal
 
+@DataSourceV2Test
 class AnalyzedSchemaProjectionSuite extends SparkFunSuite with ExpressionEvalHelper {
 
   test("rebind a root-level addition without inspecting unchanged column types") {
@@ -79,6 +81,32 @@ class AnalyzedSchemaProjectionSuite extends SparkFunSuite with ExpressionEvalHel
     val rebound = AnalyzedSchemaProjection.rebindToAnalyzedSchema(padded)
     assert(rebound eq padded)
     assert(CharVarcharUtils.getRawType(rebound.output.head.metadata).isEmpty)
+  }
+
+  test("SPARK-62530: only scan-owned reads restore a STRING column's declared collation") {
+    val char = CharType(3, "UTF8_LCASE")
+    val metadata = new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, char.sql).build()
+    val c = Column.builderFor("c", StringType).metadata(metadata.json).build()
+    val table = new TestTable(Array(c))
+    val extended = new TestTable(Array(c, Column.create("i", IntegerType)))
+    val scanKey = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
+    val typeKey = SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key
+    for (inScan <- Seq(false, true); firstClass <- Seq(false, true)) {
+      withSQLConf(scanKey -> inScan.toString, typeKey -> firstClass.toString,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        val captured = DataSourceV2Relation.create(table, None, None)
+        val expected = if (!inScan) StringType else if (firstClass) char else char.toStringType
+        assert(captured.output.head.dataType == expected)
+        assert(CharVarcharUtils.getRawType(captured.output.head.metadata).contains(char))
+        withSQLConf(scanKey -> (!inScan).toString, typeKey -> (!firstClass).toString) {
+          val project = AnalyzedSchemaProjection.rebindToAnalyzedSchema(
+            captured.copy(table = extended)).asInstanceOf[Project]
+          assert(project.child.output.head.dataType == expected)
+          assert(project.output.head == captured.output.head)
+        }
+      }
+    }
   }
 
   test("keep cleaned CHAR metadata when rebinding around a new column") {

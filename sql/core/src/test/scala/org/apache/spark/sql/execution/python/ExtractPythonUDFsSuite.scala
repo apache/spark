@@ -17,15 +17,21 @@
 
 package org.apache.spark.sql.execution.python
 
-import org.apache.spark.sql.{DataFrame, Row}
-import org.apache.spark.sql.catalyst.plans.logical.{ArrowEvalPython, BatchEvalPython, Limit, LocalLimit}
-import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
+import scala.util.control.NonFatal
+
+import org.apache.spark.api.python.PythonEvalType
+import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.{Column, DataFrame, Row}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, EvalOnlyWhen, Expression, ExprId, If, Literal, PythonUDF}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, ArrowEvalPython, BaseEvalPython, BatchEvalPython, Join, Limit, LocalLimit, LocalRelation, LogicalPlan, Project}
+import org.apache.spark.sql.execution.{FileSourceScanExec, LeafExecNode, SparkPlan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
-import org.apache.spark.sql.functions.{col, count}
+import org.apache.spark.sql.functions.{col, count, sum}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DoubleType, LongType, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DoubleType, IntegerType, LongType, StringType, StructType}
 
 class ExtractPythonUDFsSuite extends SharedSparkSession {
   import testImplicits._
@@ -40,6 +46,50 @@ class ExtractPythonUDFsSuite extends SharedSparkSession {
 
   private def collectArrowExec(plan: SparkPlan): Seq[ArrowEvalPythonExec] = plan.collect {
     case b: ArrowEvalPythonExec => b
+  }
+
+  test("SPARK-61482: a UDF inside an EvalOnlyWhen marker gets the condition, " +
+      "others do not, and they are planned in separate nodes") {
+    val a = AttributeReference("a", LongType)()
+    val b = AttributeReference("b", LongType)()
+    val flag = AttributeReference("flag", BooleanType)()
+    val rel = LocalRelation(a, b, flag)
+    val marked = batchedPythonUDF.builder(Seq(b))
+    val plain = batchedPythonUDF.builder(Seq(a))
+    // flag ? EvalOnlyWhen(flag, dummy(b)) : null  (marked), and dummy(a) unmarked.
+    val proj = Project(
+      Seq(
+        Alias(plain, "p")(),
+        Alias(If(flag, EvalOnlyWhen(flag, marked), Literal.create(null, BooleanType)), "m")()),
+      rel)
+    val extracted = ExtractPythonUDFs(proj)
+    val conds = extracted.collect { case e: BatchEvalPython => e.evalCondition }
+    // Two eval nodes (different conditions), one with the marker's condition, one without.
+    assert(conds.length == 2)
+    assert(conds.count(_.isEmpty) == 1)
+    assert(conds.count(_.contains(flag)) == 1)
+  }
+
+  test("SPARK-61482: the eval condition reaches the physical node and disables columnar input") {
+    val a = AttributeReference("a", LongType)()
+    val flag = AttributeReference("flag", BooleanType)()
+    val rel = LocalRelation(a, flag)
+    val udf = batchedPythonUDF.builder(Seq(a)).asInstanceOf[PythonUDF]
+    val resultAttr = AttributeReference("pythonUDF0", udf.dataType)()
+    // A BatchEvalPython with a condition plans to a BatchEvalPythonExec that keeps it.
+    val batch = BatchEvalPython(Seq(udf), rel.output, Seq(resultAttr), rel, Some(flag))
+    val batchExec = spark.sessionState.planner.plan(batch).next()
+    val batchConds = batchExec.collect { case b: BatchEvalPythonExec => b.evalCondition }.flatten
+    assert(batchConds == Seq(flag))
+    // An ArrowEvalPython with a condition does not take columnar input. Use a columnar-capable
+    // child so that `supportsColumnar` turns on `evalCondition.isEmpty` rather than on the
+    // child (a LocalRelation plans to a row-based scan).
+    val columnarChild = ColumnarLeafExec(Seq(a))
+    def arrowExec(cond: Option[Expression]): ArrowEvalPythonExec =
+      ArrowEvalPythonExec(Seq(udf), Seq(a), Seq(resultAttr), columnarChild,
+        PythonEvalType.SQL_ARROW_BATCHED_UDF, cond)(columnarInputEnabled = true)
+    assert(arrowExec(None).supportsColumnar)
+    assert(!arrowExec(Some(flag)).supportsColumnar)
   }
 
   test("Chained Batched Python UDFs should be combined to a single physical node") {
@@ -170,6 +220,29 @@ class ExtractPythonUDFsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-61614: A filter on the result of a Python UDF over a scan does not evaluate it " +
+      "again") {
+    withClue("V2 scan") {
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+        withTempPath { f =>
+          spark.range(10).select($"id".as("a"), $"id".as("b")).write.parquet(f.getCanonicalPath)
+          val query = spark.read.parquet(f.getCanonicalPath)
+            .select(batchedPythonUDF($"a").as("u"), $"b").where($"u")
+          assert(collectBatchExec(query.queryExecution.executedPlan).length == 1)
+        }
+      }
+    }
+    withClue("V1 partition pruning") {
+      withTable("t") {
+        spark.range(10).select($"id".as("a"), ($"id" % 2).as("p"))
+          .write.partitionBy("p").saveAsTable("t")
+        val query = spark.table("t")
+          .select(batchedPythonUDF($"a").as("u"), $"p").where($"u" && $"p" === 1)
+        assert(collectBatchExec(query.queryExecution.executedPlan).length == 1)
+      }
+    }
+  }
+
   test("SPARK-33303: Deterministic UDF calls are deduplicated") {
     val df = Seq("Hello").toDF("a")
 
@@ -195,6 +268,29 @@ class ExtractPythonUDFsSuite extends SharedSparkSession {
     val pythonEvalNodes5 = collectBatchExec(df5.queryExecution.executedPlan)
     assert(pythonEvalNodes5.size == 1)
     assert(pythonEvalNodes5.head.udfs.size == 2)
+  }
+
+  test("SPARK-62106: A nondeterministic UDF call that is selected twice is evaluated once") {
+    val call = batchedNondeterministicPythonUDF(col("a"))
+    val df = Seq("Hello").toDF("a").select(call.as("c"), call.as("d"))
+    val pythonEvalNodes = collectBatchExec(df.queryExecution.executedPlan)
+    assert(pythonEvalNodes.size == 1)
+    assert(pythonEvalNodes.head.udfs.size == 1)
+  }
+
+  test("SPARK-62106: Equal UDF calls over an aggregate function are evaluated once") {
+    val df = Seq(("Hello", 4)).toDF("a", "b")
+    // The numbers of aggregate expressions and of evaluated UDF calls in the optimized plan.
+    def sizes(agg: () => Column): Seq[Int] = {
+      val plan = df.agg(batchedPythonUDF(agg()).as("c"), batchedPythonUDF(agg()).as("d"))
+        .queryExecution.optimizedPlan
+      plan.collect { case a: Aggregate => a.aggregateExpressions.size } ++
+        plan.collect { case b: BatchEvalPython => b.udfs.size }
+    }
+    assert(sizes(() => sum(col("b"))) == Seq(1, 1))
+    // Calls of a nondeterministic aggregate function are kept apart.
+    val nondeterministic = new MyDummyGroupedAggPandasUDF().copy(udfDeterministic = false)
+    assert(sizes(() => nondeterministic(col("b"))) == Seq(2, 2))
   }
 
   test("Infers LocalLimit for Python evaluator") {
@@ -300,4 +396,100 @@ class ExtractPythonUDFsSuite extends SharedSparkSession {
     // The child is pruned to the columns passed through and the arguments.
     assert(evals.head.child.output.map(_.name).toSet == Set("a", "b"))
   }
+
+  test("SPARK-63031: Python UDFs in a join condition read a UDF with no input under their " +
+      "own join side") {
+    def register(name: String, evalType: Int): Unit = spark.udf.registerPython(name,
+      UserDefinedPythonFunction(name, new DummyUDF, IntegerType, evalType, udfDeterministic = true))
+    // The Python evaluation nodes of a plan, each as the sorted names of its UDFs, in sorted order.
+    def evalNodes(plan: LogicalPlan): Seq[Seq[String]] = plan.collect {
+      case e: BaseEvalPython => e.udfs.map(_.name).sorted
+    }.sortBy(_.mkString(","))
+    // The result ids of the UDFs with no input that the evaluation nodes of a plan evaluate.
+    def noInputResults(plan: LogicalPlan): Set[ExprId] = plan.collect {
+      case e: BaseEvalPython => e.udfs.zip(e.resultAttrs)
+    }.flatten.collect { case (udf, result) if udf.references.isEmpty => result.exprId }.toSet
+
+    withUserDefinedFunction("foo" -> true, "bar" -> true, "baz" -> true, "pbaz" -> true) {
+      Seq("foo", "bar", "baz").foreach(register(_, PythonEvalType.SQL_BATCHED_UDF))
+      register("pbaz", PythonEvalType.SQL_SCALAR_PANDAS_UDF)
+      withTempView("l", "r") {
+        Seq((1, 10)).toDF("id", "v").createOrReplaceTempView("l")
+        Seq((1, 10)).toDF("id", "v").createOrReplaceTempView("r")
+        val barFoo = Seq(Seq("bar"), Seq("foo"))
+        val foo = Seq(Seq("foo"))
+        val barBaz = Seq(Seq("bar"), Seq("baz"))
+        val barBazFoo = Seq(Seq("bar"), Seq("baz", "foo"))
+        // The join type, the condition, and the evaluation nodes under the left and right child.
+        val rows = Seq(
+          // Readers on both sides, and a reader on the left side only.
+          ("FULL OUTER", "l.id = r.id AND bar(foo(1), l.v) > 0 AND bar(foo(1), r.v) > 0",
+            barFoo, barFoo),
+          ("INNER", "l.id = r.id OR (bar(foo(1), l.v) > 0 AND bar(foo(1), r.v) > 0)",
+            barFoo, barFoo),
+          ("FULL OUTER", "l.id = r.id AND bar(foo(1), l.v) > 0", barFoo, foo),
+          ("LEFT OUTER", "l.id = r.id AND bar(foo(1), l.v) > 0", barFoo, foo),
+          ("LEFT ANTI", "l.id = r.id AND bar(foo(1), l.v) > 0", barFoo, foo),
+          // The UDF with no input below another expression, in a chain, and in one node with a
+          // UDF with input. Then the UDF in an inner reader of another eval type.
+          ("FULL OUTER",
+            "l.id = r.id AND bar(foo(1) + 1, l.v) > 0 AND bar(foo(1) + 1, r.v) > 0",
+            barFoo, barFoo),
+          ("FULL OUTER",
+            "l.id = r.id AND bar(baz(foo(1)), l.v) > 0 AND bar(baz(foo(1)), r.v) > 0",
+            barBaz, barBaz),
+          ("FULL OUTER",
+            "l.id = r.id AND bar(foo(1), baz(l.v)) > 0 AND bar(foo(1), baz(r.v)) > 0",
+            barBazFoo, barBazFoo),
+          ("FULL OUTER", "l.id = r.id AND bar(pbaz(foo(1)), l.v) > 0",
+            Seq(Seq("bar"), Seq("foo"), Seq("pbaz")), foo),
+          // Only the result under the right child is read. A reader on the right side, a reader
+          // with no input, or the condition itself reads it.
+          ("FULL OUTER", "l.id = r.id AND bar(foo(1), r.v) > 0", foo, barFoo),
+          ("FULL OUTER", "l.id = r.id AND bar(foo(1), 2) > 0", foo, barFoo),
+          ("FULL OUTER", "l.id = r.id AND r.id = baz(foo(1))", Seq(Seq("baz")), Seq(Seq("baz"))))
+
+        def mismatch(
+            i: Int,
+            query: String,
+            left: Seq[Seq[String]],
+            right: Seq[Seq[String]]): Option[String] =
+          try {
+            val plan = sql(query).queryExecution.optimizedPlan
+            plan.collectFirst { case j: Join => j } match {
+              case Some(join) =>
+                val actual = (evalNodes(join.left), evalNodes(join.right))
+                val udfInCondition = join.condition.exists(_.exists(_.isInstanceOf[PythonUDF]))
+                val leftCopies = noInputResults(join.left)
+                // Reading a left copy would still plan and return the same rows, because both
+                // copies hold equal values. So only this check catches it.
+                val readsLeftCopy =
+                  join.condition.exists(_.references.exists(a => leftCopies.contains(a.exprId)))
+                if (actual != ((left, right)) || udfInCondition || readsLeftCopy ||
+                    evalNodes(plan).length != left.length + right.length) {
+                  Some(s"row $i: $query\ngot $actual, udfInCondition=$udfInCondition, " +
+                    s"readsLeftCopy=$readsLeftCopy\n$plan")
+                } else {
+                  None
+                }
+              case None => Some(s"row $i: $query\nno join\n$plan")
+            }
+          } catch {
+            case NonFatal(e) => Some(s"row $i: $query\n$e")
+          }
+
+        val failures = rows.zipWithIndex.flatMap { case ((joinType, condition, left, right), i) =>
+          mismatch(i, s"SELECT l.id FROM l $joinType JOIN r ON $condition", left, right)
+        }
+        assert(failures.isEmpty, failures.mkString("\n"))
+      }
+    }
+  }
+}
+
+/** A leaf whose output supports columnar input; it is never executed. */
+private case class ColumnarLeafExec(output: Seq[Attribute]) extends LeafExecNode {
+  override def supportsColumnar: Boolean = true
+  override protected def doExecute(): RDD[InternalRow] =
+    throw new UnsupportedOperationException()
 }

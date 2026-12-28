@@ -2153,8 +2153,9 @@ package object config {
       .internal()
       .doc("When true, before co-scheduling a pipelined-shuffle stage group the DAGScheduler " +
         "checks that the group's total task demand fits in the currently free slots of its " +
-        "resource profile (total capacity minus the outstanding -- running plus enqueued -- " +
-        "tasks of other work), and fails the job with CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT " +
+        "resource profile (the slots of the executors that accept tasks, minus the outstanding " +
+        "tasks of other work: enqueued, plus running except on a decommissioning executor), " +
+        "and fails the job with CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT " +
         "rather than co-scheduling a group that cannot fit and deadlocking. Set to false for " +
         "deployments that admit capacity out-of-band (e.g. a slot reservation), which then own " +
         "admission. Only applies to jobs that use a pipelined shuffle dependency.")
@@ -2933,6 +2934,19 @@ package object config {
       .intConf
       .checkValue(_ >= 0, "needs to be a non-negative value")
       .createWithDefault(0)
+
+  private[spark] val LEGACY_RANGE_PARTITIONER_RDD_ID_SEED =
+    ConfigBuilder("spark.rdd.rangePartitioner.legacySeedWithRddId")
+      .internal()
+      .doc("When true, RangePartitioner seeds the samples that pick its range bounds with the " +
+        "RDD id, so the bounds of the same data can change on every execution. When false, the " +
+        "sketch uses partition indexes and the re-sampling seed does not depend on the RDD id; " +
+        "bounds repeat when the input data, partition membership, and row order within each " +
+        "partition are unchanged.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
 
   private[spark] val PUSH_BASED_SHUFFLE_ENABLED =
     ConfigBuilder("spark.shuffle.push.enabled")

@@ -21,7 +21,8 @@ import java.io.{DataInputStream, DataOutputStream, EOFException, File, InputStre
 import java.net.{InetAddress, InetSocketAddress, SocketException, StandardProtocolFamily, UnixDomainSocketAddress}
 import java.net.SocketTimeoutException
 import java.nio.channels._
-import java.util.Arrays
+import java.nio.file.Files
+import java.util.{Arrays, Locale}
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.annotation.concurrent.GuardedBy
@@ -33,7 +34,8 @@ import org.apache.spark._
 import org.apache.spark.errors.SparkCoreErrors
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
-import org.apache.spark.internal.config.Python.PYTHON_FACTORY_IDLE_WORKER_MAX_POOL_SIZE
+import org.apache.spark.internal.config.{JARS, SUBMIT_PYTHON_FILES}
+import org.apache.spark.internal.config.Python.{PYTHON_FACTORY_IDLE_WORKER_MAX_POOL_SIZE, PYTHON_ISOLATED_SESSION_GLOBAL_PY_FILES_ENABLED}
 import org.apache.spark.security.SocketAuthHelper
 import org.apache.spark.util.{RedirectThread, Utils}
 
@@ -139,15 +141,60 @@ private[spark] class PythonWorkerFactory(
     conf.get(PYTHON_FACTORY_IDLE_WORKER_MAX_POOL_SIZE)
   @GuardedBy("self")
   private var lastActivityNs = 0L
-  new MonitorThread().start()
-
-  @GuardedBy("self")
-  private val simpleWorkers = new mutable.WeakHashMap[PythonWorker, Process]()
 
   private val pythonPath = PythonUtils.mergePythonPaths(
     PythonUtils.sparkPythonPath,
     envVars.getOrElse("PYTHONPATH", ""),
     sys.env.getOrElse("PYTHONPATH", ""))
+
+  // Before the monitor thread starts, because it can fail.
+  private val globalPythonPath = globalPythonFilesPath
+
+  new MonitorThread().start()
+
+  @GuardedBy("self")
+  private val simpleWorkers = new mutable.WeakHashMap[PythonWorker, Process]()
+
+  /**
+   * SPARK-62000: The Python path of the Python files that the application was started with, for
+   * the workers of a session with artifact isolation, like the global JARs that the class loader
+   * of such a session inherits (SPARK-51537). The workers get it in `SPARK_GLOBAL_PYTHON_PATH`
+   * and add it when they set up the files of a task. They add the session's folder and archives
+   * after it, each in front of the entries already added, so the session's own files come first.
+   * It is not on the PYTHONPATH that the workers start with, so a file named like a module of the
+   * standard library cannot stop them from starting.
+   *
+   * It takes the copies of these files in the default files directory, so that it works on every
+   * host that has them; the core migration guide lists the deployments that do. It adds only the
+   * modules and the archives with PySpark's extensions, not the rest of that directory, which
+   * PySpark puts on its path. It leaves out a `.jar` that is also a JVM jar of the application
+   * (`spark.jars`), which is almost always for the JVM only and would cost each worker the time
+   * and memory to read its index. It also leaves out an archive that the PYTHONPATH the workers
+   * start with already names, as YARN's does on its executors, so that the workers read it once.
+   */
+  private def globalPythonFilesPath: String = {
+    val jobArtifactUUID = envVars.getOrElse("SPARK_JOB_ARTIFACT_UUID", "default")
+    if (jobArtifactUUID == "default" ||
+        !conf.get(PYTHON_ISOLATED_SESSION_GLOBAL_PY_FILES_ENABLED)) {
+      ""
+    } else {
+      val files = globalPythonFiles(conf, new File(SparkFiles.getRootDirectory()))
+      val startPath = pythonPath.split(File.pathSeparator).map(new File(_))
+        .filter(_.isAbsolute).map(_.getCanonicalPath).toSet
+      // Such as the jars that --packages resolves for the Spark Connect server.
+      val jvmJars = conf.get(JARS).map(fileName).toSet
+      val packages = files.filter { file =>
+        val name = file.getName.toLowerCase(Locale.ROOT)
+        Seq(".zip", ".egg", ".jar").exists(name.endsWith) &&
+          !(name.endsWith(".jar") && jvmJars.contains(file.getName)) &&
+          !startPath.contains(file.getCanonicalPath)
+      }
+      // A package is imported from its archive, and a module from a directory, which holds
+      // only the modules.
+      PythonUtils.mergePythonPaths(
+        packages.map(_.getPath) ++ SparkEnv.get.globalPythonModulesDirectory.map(_.getPath): _*)
+    }
+  }
 
   def create(): (PythonWorker, Option[PythonWorkerHandle]) = {
     if (useDaemon) {
@@ -278,6 +325,9 @@ private[spark] class PythonWorkerFactory(
       val workerEnv = pb.environment()
       workerEnv.putAll(envVars.asJava)
       workerEnv.put("PYTHONPATH", pythonPath)
+      if (globalPythonPath.nonEmpty) {
+        workerEnv.put("SPARK_GLOBAL_PYTHON_PATH", globalPythonPath)
+      }
       // This is equivalent to setting the -u flag; we use it because ipython doesn't support -u:
       workerEnv.put("PYTHONUNBUFFERED", "YES")
       if (isUnixDomainSock) {
@@ -355,6 +405,9 @@ private[spark] class PythonWorkerFactory(
         val workerEnv = pb.environment()
         workerEnv.putAll(envVars.asJava)
         workerEnv.put("PYTHONPATH", pythonPath)
+        if (globalPythonPath.nonEmpty) {
+          workerEnv.put("SPARK_GLOBAL_PYTHON_PATH", globalPythonPath)
+        }
         if (isUnixDomainSock) {
           workerEnv.put(
             "PYTHON_WORKER_FACTORY_SOCK_DIR",
@@ -571,4 +624,34 @@ private[spark] object PythonWorkerFactory {
   val IDLE_WORKER_TIMEOUT_NS = TimeUnit.MINUTES.toNanos(1)  // kill idle workers after 1 minute
 
   private[spark] val defaultDaemonModule = "pyspark.daemon"
+
+  private def fileName(path: String): String = new File(Utils.resolveURI(path).getPath).getName
+
+  /**
+   * The copies in the default files directory `rootDir` of the Python files that the application
+   * was started with (`spark.submit.pyFiles`), for those that have one.
+   */
+  private[spark] def globalPythonFiles(conf: SparkConf, rootDir: File): Seq[File] = {
+    val dir = rootDir.getAbsoluteFile
+    conf.get(SUBMIT_PYTHON_FILES).map(path => new File(dir, fileName(path))).distinct
+      .filter(_.isFile)
+  }
+
+  /**
+   * Creates a directory under the local directory that holds copies of `modules`, the
+   * application's Python modules, and nothing else, like `__pyfiles__` on YARN.
+   */
+  private[spark] def copyGlobalPythonModules(conf: SparkConf, modules: Seq[File]): File = {
+    val dir = Utils.createTempDir(Utils.getLocalDir(conf), "pyfiles")
+    try {
+      modules.foreach { module =>
+        Files.copy(module.toPath, dir.toPath.resolve(module.getName))
+      }
+    } catch {
+      case e: Throwable =>
+        try Utils.deleteRecursively(dir) catch { case d: Throwable => e.addSuppressed(d) }
+        throw e
+    }
+    dir
+  }
 }

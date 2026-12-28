@@ -17,14 +17,14 @@
 
 package org.apache.spark.api.python
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, Closeable, DataInputStream, DataOutputStream, EOFException}
-import java.net.{InetAddress, InetSocketAddress}
+import java.io.{BufferedInputStream, BufferedOutputStream, ByteArrayInputStream, ByteArrayOutputStream, Closeable, DataInputStream, DataOutputStream, EOFException, IOException}
+import java.net.{InetAddress, InetSocketAddress, SocketException, SocketTimeoutException, StandardSocketOptions}
 import java.nio.ByteBuffer
-import java.nio.channels.{Channels, ClosedByInterruptException, ServerSocketChannel, SocketChannel}
+import java.nio.channels.{AsynchronousCloseException, Channels, ClosedByInterruptException, ClosedChannelException, SelectionKey, ServerSocketChannel, SocketChannel}
 import java.nio.charset.StandardCharsets
 import java.util.Collections
-import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.{CompletableFuture, CountDownLatch, FutureTask, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong, AtomicReference}
 
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration._
@@ -34,10 +34,14 @@ import com.google.common.util.concurrent.Uninterruptibles
 import org.apache.logging.log4j.Level
 import org.scalatest.concurrent.Eventually.{eventually, timeout}
 
-import org.apache.spark.{SharedSparkContext, SparkEnv, SparkException, SparkFunSuite, TaskContext}
-import org.apache.spark.util.TaskCompletionListener
+import org.apache.spark.{SharedSparkContext, SparkConf, SparkEnv, SparkException, SparkFunSuite, TaskContext}
+import org.apache.spark.internal.config.Python.PYTHON_UNIX_DOMAIN_SOCKET_ENABLED
+import org.apache.spark.util.{AccumulatorV2, TaskCompletionListener}
 
 class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
+
+  // The socket peers in this suite use TCP, including its read-timeout support.
+  conf.set(PYTHON_UNIX_DOMAIN_SOCKET_ENABLED, false)
 
   test("SPARK-58192: pipelined writer pool admits more concurrent writers than processors") {
     // A fractional spark.task.cpus admits more concurrent tasks -- each holding one writer
@@ -538,6 +542,29 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
   }
 
   /**
+   * Runs `f` with a runner, and with a writer of it whose input is written by `writeNextInput`
+   * and that writes nothing else. By default it has no input.
+   */
+  private def withRunnerAndWriter(
+      worker: PythonWorker,
+      context: TaskContext,
+      writeNextInput: DataOutputStream => Boolean = _ => false)(
+      f: (PythonRunner, BasePythonRunner[Array[Byte], Array[Byte]]#Writer) => Unit): Unit = {
+    val func = SimplePythonFunction(
+      Seq.empty, Collections.emptyMap(), Collections.emptyList(), "python3", "3",
+      Collections.emptyList(), null)
+    val runner = new PythonRunner(Seq(ChainedPythonFunctions(Seq(func))), None)
+    val writer = new runner.Writer(SparkEnv.get, worker, Iterator.empty, 0, context) {
+      override def open(dataOut: DataOutputStream): Unit = {}
+      override protected def writeCommand(dataOut: DataOutputStream): Unit = {}
+      override def writeNextInputToStream(dataOut: DataOutputStream): Boolean =
+        writeNextInput(dataOut)
+      override def close(dataOut: DataOutputStream): Unit = {}
+    }
+    f(runner, writer)
+  }
+
+  /**
    * Runs a real `PipelinedWriterRunnable` whose input is written by `writeNextInput`, against a
    * socket pair standing in for the Python worker, using the suite's shared SparkContext. Reads
    * from the Python side of the socket through its input stream time out after a minute. Then
@@ -548,10 +575,6 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
       writeNextInput: DataOutputStream => Boolean)(
       run: Runnable => Unit)(
       check: (BasePythonRunner[Array[Byte], Array[Byte]]#Writer, SocketChannel) => Unit): Unit = {
-    val func = SimplePythonFunction(
-      Seq.empty, Collections.emptyMap(), Collections.emptyList(), "python3", "3",
-      Collections.emptyList(), null)
-    val runner = new PythonRunner(Seq(ChainedPythonFunctions(Seq(func))), None)
     val server = ServerSocketChannel.open()
     try {
       server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress, 0))
@@ -562,15 +585,12 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
         pythonSide.socket().setSoTimeout(TimeUnit.MINUTES.toMillis(1).toInt)
         val context = TaskContext.empty()
         val worker = PythonWorker(channel)
-        val writer = new runner.Writer(SparkEnv.get, worker, Iterator.empty, 0, context) {
-          override def open(dataOut: DataOutputStream): Unit = {}
-          override protected def writeCommand(dataOut: DataOutputStream): Unit = {}
-          override def writeNextInputToStream(dataOut: DataOutputStream): Boolean =
-            writeNextInput(dataOut)
-          override def close(dataOut: DataOutputStream): Unit = {}
+        withRunnerAndWriter(worker, context, writeNextInput) { (runner, writer) =>
+          run(new runner.PipelinedWriterRunnable(
+            worker, writer.asInstanceOf[runner.Writer], 1024, context,
+            CompletableFuture.completedFuture(true)))
+          check(writer, pythonSide)
         }
-        run(new runner.PipelinedWriterRunnable(worker, writer, 1024, context))
-        check(writer, pythonSide)
       } finally {
         pythonSide.close()
         channel.close()
@@ -657,7 +677,8 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
           startSizes.length < 20
         }
       }
-      new runner.PipelinedWriterRunnable(worker, writer, 1024, context).run()
+      new runner.PipelinedWriterRunnable(
+        worker, writer, 1024, context, CompletableFuture.completedFuture(true)).run()
       assert(writer.exception.isEmpty)
       // The runners measure pythonDataSent with DataOutputStream.size(), which saturates at
       // Int.MaxValue. Like ReaderInputStream, every buffer of about 1024 bytes gets a new stream.
@@ -839,6 +860,443 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
     "{\"error\":{\"message\":\"bad\",\"traceback\":\"Traceback ...\\nValueError: bad\"," +
       "\"errorClass\":\"ValueError\",\"isPayloadError\":true}}"
 
+  private class TimingAccumulator extends AccumulatorV2[Long, Long] {
+    private var total = 0L
+    override def isZero: Boolean = total == 0L
+    override def value: Long = total
+    override def add(v: Long): Unit = total += v
+    override def reset(): Unit = total = 0L
+    override def merge(other: AccumulatorV2[Long, Long]): Unit = add(other.value)
+    override def copy(): TimingAccumulator = {
+      val result = new TimingAccumulator
+      result.add(total)
+      result
+    }
+  }
+
+  private class InitTimingPythonRunner(
+      command: Seq[Byte] = Seq.empty,
+      timeoutSeconds: Long = 0L,
+      killOnTimeout: Boolean = false) extends PythonRunner(Seq(ChainedPythonFunctions(Seq(
+      SimplePythonFunction(command, Collections.emptyMap(), Collections.emptyList(),
+        "python3", "3", Collections.emptyList(), null)))), None) {
+    override protected val idleTimeoutSeconds: Long = timeoutSeconds
+    override protected val killOnIdleTimeout: Boolean = killOnTimeout
+    val recordedMetrics: Map[String, TimingAccumulator] = Seq(
+      "pythonBootTime", "pythonInitTime", "pythonTotalTime", "pythonProcessingTime")
+      .map(_ -> new TimingAccumulator).toMap
+    override protected val metrics: Map[String, AccumulatorV2[Long, Long]] = recordedMetrics
+
+    def writer(
+        worker: PythonWorker,
+        input: Iterator[Array[Byte]],
+        context: TaskContext): Writer = newWriter(SparkEnv.get, worker, input, 0, context)
+
+    def reader(
+        stream: DataInputStream,
+        startTime: Long,
+        context: TaskContext,
+        worker: PythonWorker = null,
+        inputWriter: Writer = null,
+        readerInput: Option[ReaderInputStream] = None,
+        handle: Option[PythonWorkerHandle] = None): ReaderIterator = {
+      val writer = if (inputWriter == null) {
+        newWriter(SparkEnv.get, worker, Iterator.empty, 0, context)
+      } else {
+        inputWriter
+      }
+      newReaderIterator(stream, writer, startTime,
+        SparkEnv.get, worker, handle, new AtomicBoolean(true), context, readerInput)
+    }
+  }
+
+  private def initTimingStream(bootTime: Long, finishTime: Long): DataInputStream = {
+    val buffer = new ByteArrayOutputStream()
+    val output = new DataOutputStream(buffer)
+    output.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
+    PythonWorkerUtils.writeUTF("{}", output)
+    output.writeInt(0) // An empty result lets the consumer pause before the metrics report.
+    output.writeInt(SpecialLengths.METRICS_DATA)
+    val report = metricsReport.replace("\"bootTimestampMs\":1250",
+      "\"bootTimestampMs\":" + bootTime)
+      .replace("\"initTimestampMs\":2500", "\"initTimestampMs\":" + (finishTime - 20L))
+      .replace("\"finishTimestampMs\":3750", "\"finishTimestampMs\":" + finishTime)
+    PythonWorkerUtils.writeUTF(report, output)
+    output.writeInt(SpecialLengths.END_OF_DATA_SECTION)
+    output.writeInt(0) // No accumulator updates.
+    output.writeInt(SpecialLengths.END_OF_STREAM)
+    new DataInputStream(new BufferedInputStream(new ByteArrayInputStream(buffer.toByteArray)))
+  }
+
+  gridTest("captured init time survives later buffered output reads")(Seq(20L, -500L)) {
+      bootOffset =>
+    val runner = new InitTimingPythonRunner
+    val context = TaskContext.empty()
+    val startTime = System.currentTimeMillis() - 1000L
+    val initializationStartTime = startTime + math.max(0L, bootOffset)
+    val stream = initTimingStream(startTime + bootOffset, startTime + 50L)
+    val reader = runner.reader(stream, startTime, context)
+    val beforeInitResponse = System.currentTimeMillis()
+    assert(reader.initialize())
+    val afterInitResponse = System.currentTimeMillis()
+    Thread.sleep(100L)
+    assert(reader.next().isEmpty)
+    Thread.sleep(100L)
+    val logAppender = new LogAppender("Python worker lifecycle timings")
+    withLogAppender(logAppender, level = Some(Level.INFO)) {
+      assert(!reader.hasNext)
+    }
+    assert(logAppender.loggingEvents.exists { event =>
+      event.getMessage.getFormattedMessage.contains("finish = 20 - ")
+    })
+
+    val init = runner.recordedMetrics("pythonInitTime").value
+    assert(init >= beforeInitResponse - initializationStartTime)
+    assert(init <= afterInitResponse - initializationStartTime)
+    assert(runner.recordedMetrics("pythonBootTime").value == math.max(0L, bootOffset))
+    assert(runner.recordedMetrics("pythonTotalTime").value == 50L)
+    assert(runner.recordedMetrics("pythonProcessingTime").value == 42L)
+    assert(context.taskMetrics.memoryBytesSpilled == 7L)
+    assert(context.taskMetrics.diskBytesSpilled == 9L)
+  }
+
+  gridTest("init response is read before row production in both modes")(
+      Seq(false, true)) { pipelined =>
+    val runner = new InitTimingPythonRunner
+    val server = ServerSocketChannel.open()
+    server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress, 0))
+    val channel = SocketChannel.open(server.getLocalAddress)
+    val pythonSide = server.accept()
+    val worker = PythonWorker(channel).refreshNonBlocking()
+    val context = TaskContext.empty()
+    val allowInput = new CountDownLatch(1)
+    val inputPulls = new AtomicInteger(0)
+    val initReadComplete = new AtomicBoolean(false)
+    val responseSentAt = new AtomicLong(0L)
+    val firstInputPullTime = new AtomicLong(0L)
+    val startTime = System.currentTimeMillis()
+    pythonSide.socket().setSoTimeout(10000)
+
+    val peer = new FutureTask[Unit](() => {
+      try {
+        val input = new DataInputStream(new BufferedInputStream(pythonSide.socket().getInputStream))
+        val output = new DataOutputStream(
+          new BufferedOutputStream(pythonSide.socket().getOutputStream))
+        assert(input.readInt() == SpecialLengths.START_OF_INIT_MESSAGE)
+        val command = new Array[Byte](input.readInt())
+        input.readFully(command)
+        val pythonInitTime = System.currentTimeMillis()
+        output.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
+        output.flush()
+        Thread.sleep(20L)
+        responseSentAt.set(System.currentTimeMillis())
+        PythonWorkerUtils.writeUTF("{}", output)
+        output.flush()
+
+        assert(input.readInt() == 1)
+        assert(input.readByte() == 1)
+        assert(input.readInt() == SpecialLengths.END_OF_DATA_SECTION)
+        assert(input.readInt() == SpecialLengths.END_OF_STREAM)
+        val finishTime = System.currentTimeMillis()
+        val report = metricsReport.replace("\"bootTimestampMs\":1250",
+          "\"bootTimestampMs\":" + startTime)
+          .replace("\"initTimestampMs\":2500", "\"initTimestampMs\":" + pythonInitTime)
+          .replace("\"finishTimestampMs\":3750", "\"finishTimestampMs\":" + finishTime)
+        output.writeInt(0)
+        output.writeInt(SpecialLengths.METRICS_DATA)
+        PythonWorkerUtils.writeUTF(report, output)
+        output.writeInt(SpecialLengths.END_OF_DATA_SECTION)
+        output.writeInt(0)
+        output.writeInt(SpecialLengths.END_OF_STREAM)
+        output.flush()
+      } finally {
+        pythonSide.close()
+      }
+    })
+    val peerThread = startThread(peer.run())
+    try {
+      val rows = Iterator.single(Array[Byte](1)).map { row =>
+        assert(responseSentAt.get() != 0L, "Row input was pulled before the init response")
+        firstInputPullTime.set(System.currentTimeMillis())
+        if (!pipelined) {
+          assert(initReadComplete.get(), "Row input was pulled during the init response read")
+        }
+        inputPulls.incrementAndGet()
+        assert(allowInput.await(10, TimeUnit.SECONDS))
+        row
+      }
+      val writer = runner.writer(worker, rows, context)
+      val readerInput = if (pipelined) {
+        None
+      } else {
+        Some(new runner.ReaderInputStream(worker, writer, None,
+          idleTimeoutSeconds = 0L, killOnIdleTimeout = false, context = context,
+          inputEnabled = false))
+      }
+      val stream = readerInput match {
+        case Some(input) => new DataInputStream(new BufferedInputStream(input))
+        case None => runner.createPipelinedDataIn(worker, writer, None, context)
+      }
+      val reader = runner.reader(stream, startTime, context, worker, writer, readerInput)
+      if (pipelined) {
+        runner.initializePipelinedWorker(worker, writer, reader, context)
+      } else {
+        assert(responseSentAt.get() == 0L)
+      }
+      assert(reader.initialize())
+      val initializedAt = System.currentTimeMillis()
+      initReadComplete.set(true)
+      if (!pipelined) {
+        assert(inputPulls.get() == 0)
+      }
+      Thread.sleep(100L)
+      allowInput.countDown()
+      assert(reader.next().isEmpty)
+      assert(!reader.hasNext)
+      peer.get(10, TimeUnit.SECONDS)
+
+      val init = runner.recordedMetrics("pythonInitTime").value
+      assert(init >= responseSentAt.get() - startTime)
+      assert(init <= initializedAt - startTime)
+      assert(inputPulls.get() == 1)
+      assert(firstInputPullTime.get() >= startTime + init)
+      assert(runner.recordedMetrics("pythonBootTime").value == 0L)
+      assert(runner.recordedMetrics("pythonProcessingTime").value == 42L)
+      assert(context.taskMetrics.memoryBytesSpilled == 7L)
+      assert(context.taskMetrics.diskBytesSpilled == 9L)
+    } finally {
+      allowInput.countDown()
+      context.markTaskCompleted(None)
+      worker.stop()
+      pythonSide.close()
+      server.close()
+      peerThread.join(10000)
+      assert(!peerThread.isAlive)
+    }
+  }
+
+  gridTest("pipelined init failures do not start row input")(Seq(false, true)) { truncated =>
+    val runner = new InitTimingPythonRunner
+    val server = ServerSocketChannel.open()
+    server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress, 0))
+    val channel = SocketChannel.open(server.getLocalAddress)
+    val pythonSide = server.accept()
+    val worker = PythonWorker(channel).refreshNonBlocking()
+    val context = TaskContext.empty()
+    val inputPulls = new AtomicInteger(0)
+    pythonSide.socket().setSoTimeout(10000)
+    val peer = new FutureTask[Unit](() => {
+      try {
+        val input = new DataInputStream(pythonSide.socket().getInputStream)
+        assert(input.readInt() == SpecialLengths.START_OF_INIT_MESSAGE)
+        input.readFully(new Array[Byte](input.readInt()))
+        val output = new DataOutputStream(pythonSide.socket().getOutputStream)
+        output.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
+        if (truncated) {
+          output.writeInt(2)
+          output.writeByte('{')
+        } else {
+          PythonWorkerUtils.writeUTF(initErrorJson, output)
+        }
+        output.flush()
+      } finally {
+        pythonSide.close()
+      }
+    })
+    val peerThread = startThread(peer.run())
+    try {
+      val rows = Iterator.single(Array[Byte](1)).map { row =>
+        inputPulls.incrementAndGet()
+        row
+      }
+      val writer = runner.writer(worker, rows, context)
+      val stream = runner.createPipelinedDataIn(worker, writer, None, context)
+      val reader = runner.reader(stream, System.currentTimeMillis(), context, worker, writer)
+      runner.initializePipelinedWorker(worker, writer, reader, context)
+      assert(!reader.initialize())
+      if (truncated) {
+        val error = intercept[SparkException](reader.hasNext)
+        assert(error.getCause.isInstanceOf[EOFException])
+      } else {
+        val error = intercept[PythonException](reader.hasNext)
+        assert(error.getMessage.contains("ValueError: bad"))
+      }
+      peer.get(10, TimeUnit.SECONDS)
+      context.markTaskCompleted(None)
+      assert(inputPulls.get() == 0)
+      assert(runner.recordedMetrics.values.forall(_.value == 0L))
+    } finally {
+      context.markTaskCompleted(None)
+      worker.stop()
+      pythonSide.close()
+      server.close()
+      peerThread.join(10000)
+      assert(!peerThread.isAlive)
+    }
+  }
+
+  test("pipelined idle timeout covers a blocked init command write") {
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      worker.channel.socket().setSendBufferSize(1024)
+      peer.socket().setReceiveBufferSize(1024)
+      // The peer never reads this command, which exceeds both socket buffers.
+      val command = new Array[Byte](4 * 1024 * 1024).toIndexedSeq
+      assert(command.length > worker.channel.socket().getSendBufferSize)
+      assert(command.length > peer.socket().getReceiveBufferSize)
+      val runner = new InitTimingPythonRunner(command, timeoutSeconds = 1L, killOnTimeout = true)
+      val context = TaskContext.empty()
+      val inputPulls = new AtomicInteger(0)
+      val rows = Iterator.single(Array[Byte](1)).map { row =>
+        inputPulls.incrementAndGet()
+        row
+      }
+      val handle = new RecordingWorkerHandle(onDestroy = () => peer.close())
+      val writer = runner.writer(worker, rows, context)
+      val stream = runner.createPipelinedDataIn(worker, writer, Some(handle), context)
+      val reader = runner.reader(stream, System.currentTimeMillis(), context,
+        worker, writer, handle = Some(handle))
+      val task = new FutureTask[PythonWorkerException](() => {
+        runner.initializePipelinedWorker(worker, writer, reader, context)
+        intercept[PythonWorkerException](reader.hasNext)
+      })
+      val taskThread = startThread(task.run())
+      try {
+        val error = task.get(5, TimeUnit.SECONDS)
+        assert(error.getMessage.contains("terminated due to idle timeout"))
+        assert(handle.destroyCalls.get() == 1)
+        assert(inputPulls.get() == 0)
+      } finally {
+        worker.stop()
+        peer.close()
+        taskThread.join(10000)
+        context.markTaskCompleted(None)
+        assert(!taskThread.isAlive)
+      }
+    }
+  }
+
+  test("pipelined init command failures are reported on the first output pull") {
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val runner = new InitTimingPythonRunner
+      val context = TaskContext.empty()
+      val failure = new IOException("failed to build init command")
+      val inputPulls = new AtomicInteger(0)
+      val writer = new runner.Writer(SparkEnv.get, worker, Iterator.empty, 0, context) {
+        override protected def writeCommand(dataOut: DataOutputStream): Unit = throw failure
+        override def writeNextInputToStream(dataOut: DataOutputStream): Boolean = {
+          inputPulls.incrementAndGet()
+          false
+        }
+      }
+      val stream = runner.createPipelinedDataIn(worker, writer, None, context)
+      val reader = runner.reader(stream, System.currentTimeMillis(), context, worker, writer)
+      peer.socket().setSoTimeout(5000)
+      val peerTask = new FutureTask[Unit](() => {
+        try {
+          assert(peer.socket().getInputStream.read() == -1)
+        } finally {
+          peer.close()
+        }
+      })
+      val peerThread = startThread(peerTask.run())
+      try {
+        runner.initializePipelinedWorker(worker, writer, reader, context)
+        assert(intercept[IOException](reader.hasNext) eq failure)
+        assert(!writer.failedWritingToWorker)
+        assert(inputPulls.get() == 0)
+        peerTask.get(5, TimeUnit.SECONDS)
+      } finally {
+        worker.stop()
+        peer.close()
+        context.markTaskCompleted(None)
+        peerThread.join(10000)
+        assert(!peerThread.isAlive)
+      }
+    }
+  }
+
+  gridTest("task completion stops the pipelined writer waiting for init")(Seq(false, true)) {
+      interrupted =>
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val runner = new InitTimingPythonRunner
+      val context = TaskContext.empty()
+      val inputPulls = new AtomicInteger(0)
+      val rows = Iterator.single(Array[Byte](1)).map { row =>
+        inputPulls.incrementAndGet()
+        row
+      }
+      val writer = runner.writer(worker, rows, context)
+      val stream = runner.createPipelinedDataIn(worker, writer, None, context)
+      val reader = runner.reader(stream, System.currentTimeMillis(), context, worker, writer)
+      val task = new FutureTask[Unit](() =>
+        runner.initializePipelinedWorker(worker, writer, reader, context))
+      val taskThread = startThread(task.run())
+      val completion = new FutureTask[Unit](() => context.markTaskCompleted(None))
+      var completionThread: Thread = null
+      peer.socket().setSoTimeout(5000)
+      try {
+        val input = new DataInputStream(peer.socket().getInputStream)
+        assert(input.readInt() == SpecialLengths.START_OF_INIT_MESSAGE)
+        input.readFully(new Array[Byte](input.readInt()))
+        if (interrupted) {
+          context.markInterrupted("cancelled while waiting for init")
+        }
+        completionThread = startThread(completion.run())
+        // Completion must join the waiting writer even though init has not arrived.
+        completion.get(5, TimeUnit.SECONDS)
+        val output = new DataOutputStream(peer.socket().getOutputStream)
+        output.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
+        PythonWorkerUtils.writeUTF("{}", output)
+        output.flush()
+        task.get(5, TimeUnit.SECONDS)
+        assert(inputPulls.get() == 0)
+      } finally {
+        worker.stop()
+        peer.close()
+        taskThread.join(10000)
+        if (completionThread != null) {
+          completionThread.join(10000)
+          assert(!completionThread.isAlive)
+        }
+        context.markTaskCompleted(None)
+        assert(!taskThread.isAlive)
+      }
+    }
+  }
+
+  test("prefetched init errors are reported through the output reader") {
+    val buffer = new ByteArrayOutputStream()
+    val output = new DataOutputStream(buffer)
+    output.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
+    PythonWorkerUtils.writeUTF(initErrorJson, output)
+    val runner = new InitTimingPythonRunner
+    val stream = new DataInputStream(new ByteArrayInputStream(buffer.toByteArray))
+    val reader = runner.reader(stream, System.currentTimeMillis(), TaskContext.empty())
+    assert(!reader.initialize())
+    val error = intercept[PythonException] {
+      reader.hasNext
+    }
+    assert(error.getMessage.contains("ValueError: bad"))
+    assert(runner.recordedMetrics.values.forall(_.value == 0L))
+  }
+
+  test("prefetched init IO failures use the existing reader exception handling") {
+    val buffer = new ByteArrayOutputStream()
+    val output = new DataOutputStream(buffer)
+    output.writeInt(SpecialLengths.START_OF_INIT_RESPONSE)
+    output.writeInt(2)
+    output.writeByte('{')
+    val stream = new DataInputStream(new ByteArrayInputStream(buffer.toByteArray))
+    val runner = new InitTimingPythonRunner
+    val reader = runner.reader(stream, System.currentTimeMillis(), TaskContext.empty())
+    assert(!reader.initialize())
+    val error = intercept[SparkException] {
+      reader.hasNext
+    }
+    assert(error.getCause.isInstanceOf[EOFException])
+    assert(runner.recordedMetrics.values.forall(_.value == 0L))
+  }
+
   test("SPARK-60613: read an init response and leave the following sections aligned") {
     Seq("{}", "{\"futureField\":1}").foreach { json =>
       val stream = framedMetricsStream(json)
@@ -881,6 +1339,615 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
       intercept[SparkException] {
         BasePythonRunner.readInitResponse(framedMetricsStream("{}", Some(length)))
       }
+    }
+  }
+
+  /** A worker handle that records how often it was asked to terminate the worker. */
+  private class RecordingWorkerHandle(
+      alive: Boolean = true,
+      destroyIssued: Boolean = true,
+      diagnostics: Option[String] = None,
+      onDestroy: () => Unit = () => ()) extends PythonWorkerHandle {
+    val destroyCalls = new AtomicInteger(0)
+    override def isAlive(): Boolean = alive
+    override def destroy(): Boolean = {
+      destroyCalls.incrementAndGet()
+      onDestroy()
+      destroyIssued
+    }
+    override def terminationDiagnostics(): Option[String] = diagnostics
+  }
+
+  /**
+   * Runs `f` with a worker whose channel is one end of a loopback connection, and with the
+   * other end. With `blocking`, the worker is set up like in pipelined mode, without a selector.
+   * Otherwise the worker only waits for output, like a worker whose input was sent completely.
+   */
+  private def withIdleWorker(blocking: Boolean)(f: (PythonWorker, SocketChannel) => Unit): Unit = {
+    val server = ServerSocketChannel.open()
+    try {
+      server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress, 0))
+      val worker = PythonWorker(SocketChannel.open(server.getLocalAddress))
+      try {
+        val accepted = server.accept()
+        try {
+          worker.channel.configureBlocking(blocking)
+          worker.refresh()
+          if (!blocking) {
+            worker.selectionKey.interestOps(SelectionKey.OP_READ)
+          }
+          f(worker, accepted)
+        } finally {
+          accepted.close()
+        }
+      } finally {
+        worker.stop()
+      }
+    } finally {
+      server.close()
+    }
+  }
+
+  private val idleTimeoutLoggerName = "org.apache.spark.api.python.IdleTimeoutTestRunner"
+
+  /** Runs `f` and returns the warnings logged under `idleTimeoutLoggerName`. */
+  private def idleTimeoutWarnings(f: => Unit): Seq[String] = {
+    val logAppender = new LogAppender("idle timeout")
+    withLogAppender(logAppender, loggerNames = Seq(idleTimeoutLoggerName)) {
+      f
+    }
+    logAppender.loggingEvents.toSeq.map { event =>
+      assert(event.getLevel === Level.WARN)
+      assert(event.getLoggerName === idleTimeoutLoggerName)
+      event.getMessage.getFormattedMessage
+    }
+  }
+
+  private val nonBlockingWorkerStatus = "handle.map(_.isAlive) = Some(true), " +
+    "channel.isConnected = true, channel.isBlocking = false, selector.isOpen = true, " +
+    "selectionKey.isValid = true, selectionKey.interestOps = 1, "
+
+  test("idle timeout on the selector kills the worker once and fails the read at the end " +
+      "of the stream") {
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val handle = new RecordingWorkerHandle(diagnostics = Some("worker stack"))
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 1, killOnIdleTimeout = true,
+        Some(TaskContext.empty()), idleTimeoutLoggerName)
+      val task = "task 0.0 in stage 0 (TID 0)"
+
+      val firstTimeout = idleTimeoutWarnings {
+        handler.select(hasInputs = false)
+      }
+      assert(firstTimeout === Seq(
+        "Idle timeout reached for Python worker (timeout: 1 seconds). " +
+          "No data received from the worker process - " + nonBlockingWorkerStatus +
+          s"hasInputs = false - $task",
+        s"Terminating Python worker process due to idle timeout (timeout: 1 seconds) - $task"))
+      assert(handle.destroyCalls.get() === 1)
+
+      // Until the worker closes the connection, later timeouts are only logged.
+      val secondTimeout = idleTimeoutWarnings {
+        handler.onIdleTimeout(hasInputs = true)
+      }
+      assert(secondTimeout === Seq(
+        "Waiting for Python worker process to terminate after idle timeout: " +
+          nonBlockingWorkerStatus + "hasInputs = true"))
+      assert(handle.destroyCalls.get() === 1)
+
+      // A read that returns no data yet, or data, does not fail; the end of the stream does.
+      val buf = ByteBuffer.allocate(8)
+      assert(handler.read(buf) === 0)
+      peer.write(ByteBuffer.wrap(new Array[Byte](1)))
+      handler.select(hasInputs = false)
+      assert(handler.read(buf) === 1)
+      peer.close()
+      handler.select(hasInputs = false)
+      val e = intercept[PythonWorkerException] {
+        handler.read(buf)
+      }
+      assert(e.getMessage ===
+        "Python worker process terminated due to idle timeout (timeout: 1 seconds): worker stack")
+      assert(e.getCause === null)
+    }
+  }
+
+  test("idle timeout on the selector is not handled when the worker has output or when " +
+      "there is no idle timeout") {
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val handle = new RecordingWorkerHandle()
+      val warnings = idleTimeoutWarnings {
+        peer.write(ByteBuffer.wrap(new Array[Byte](1)))
+        new BasePythonRunner.IdleTimeoutHandler(
+          worker, Some(handle), idleTimeoutSeconds = 1, killOnIdleTimeout = true,
+          Some(TaskContext.empty()), idleTimeoutLoggerName).select(hasInputs = false)
+        assert(worker.selectionKey.isReadable)
+        // Without an idle timeout the wait has no limit, so the pending output ends it.
+        val noTimeoutHandler = new BasePythonRunner.IdleTimeoutHandler(
+          worker, Some(handle), idleTimeoutSeconds = 0, killOnIdleTimeout = true,
+          Some(TaskContext.empty()), idleTimeoutLoggerName)
+        noTimeoutHandler.select(hasInputs = false)
+        // With no kill, the end of the stream is returned as is.
+        val buf = ByteBuffer.allocate(8)
+        assert(noTimeoutHandler.read(buf) === 1)
+        peer.close()
+        noTimeoutHandler.select(hasInputs = false)
+        assert(noTimeoutHandler.read(buf) === -1)
+      }
+      assert(warnings.isEmpty)
+      assert(handle.destroyCalls.get() === 0)
+    }
+  }
+
+  test("idle timeout without killOnIdleTimeout only logs, without a task and with another " +
+      "worker name") {
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val handle = new RecordingWorkerHandle()
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 1, killOnIdleTimeout = false,
+        None, idleTimeoutLoggerName, workerName = "Python planner worker")
+      val expected = "Idle timeout reached for Python planner worker (timeout: 1 seconds). " +
+        "No data received from the worker process: " + nonBlockingWorkerStatus +
+        "hasInputs = true"
+      // Every timeout is logged the same way, since the worker is never killed.
+      assert(idleTimeoutWarnings(handler.onIdleTimeout(hasInputs = true)) === Seq(expected))
+      assert(idleTimeoutWarnings(handler.onIdleTimeout(hasInputs = true)) === Seq(expected))
+      assert(handle.destroyCalls.get() === 0)
+      peer.close()
+      handler.select(hasInputs = false)
+      assert(handler.read(ByteBuffer.allocate(8)) === -1)
+    }
+
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val handle = new RecordingWorkerHandle()
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 1, killOnIdleTimeout = true,
+        None, idleTimeoutLoggerName, workerName = "Python planner worker")
+      assert(idleTimeoutWarnings(handler.onIdleTimeout(hasInputs = false)) === Seq(
+        "Idle timeout reached for Python planner worker (timeout: 1 seconds). " +
+          "No data received from the worker process: " + nonBlockingWorkerStatus +
+          "hasInputs = false",
+        "Terminating Python planner worker process due to idle timeout (timeout: 1 seconds)"))
+      assert(idleTimeoutWarnings(handler.onIdleTimeout(hasInputs = false)) === Seq(
+        "Waiting for Python planner worker process to terminate after idle timeout: " +
+          nonBlockingWorkerStatus + "hasInputs = false"))
+      assert(handle.destroyCalls.get() === 1)
+      peer.close()
+      handler.select(hasInputs = false)
+      val e = intercept[PythonWorkerException] {
+        handler.read(ByteBuffer.allocate(8))
+      }
+      assert(e.getMessage ===
+        "Python worker process terminated due to idle timeout (timeout: 1 seconds)")
+      assert(e.getCause === null)
+    }
+  }
+
+  test("idle timeout reported by a blocking read, as in pipelined mode") {
+    val blockingWorkerStatus =
+      "channel.isConnected = true, channel.isBlocking = true, hasInputs = true"
+    val task = "task 0.0 in stage 0 (TID 0)"
+    withIdleWorker(blocking = true) { (worker, _) =>
+      val handle = new RecordingWorkerHandle()
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 3, killOnIdleTimeout = true,
+        Some(TaskContext.empty()), idleTimeoutLoggerName)
+      assert(idleTimeoutWarnings(handler.onIdleTimeout(hasInputs = true)) === Seq(
+        "Idle timeout reached for Python worker (timeout: 3 seconds). " +
+          "No data received from the worker process - handle.map(_.isAlive) = Some(true), " +
+          s"$blockingWorkerStatus - $task",
+        s"Terminating Python worker process due to idle timeout (timeout: 3 seconds) - $task"))
+      assert(idleTimeoutWarnings(handler.onIdleTimeout(hasInputs = true)) === Seq(
+        "Waiting for Python worker process to terminate after idle timeout: " +
+          s"handle.map(_.isAlive) = Some(true), $blockingWorkerStatus"))
+      assert(handle.destroyCalls.get() === 1)
+      val e = intercept[PythonWorkerException] {
+        handler.readBlocking(-1)
+      }
+      assert(e.getMessage ===
+        "Python worker process terminated due to idle timeout (timeout: 3 seconds)")
+    }
+
+    // The worker does not count as killed if no termination request was issued, so the next
+    // timeout tries again and the end of the stream is not attributed to the idle timeout.
+    withIdleWorker(blocking = true) { (worker, _) =>
+      val handle = new RecordingWorkerHandle(destroyIssued = false)
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 3, killOnIdleTimeout = true,
+        Some(TaskContext.empty()), idleTimeoutLoggerName)
+      assert(idleTimeoutWarnings(handler.onIdleTimeout(hasInputs = true)).length === 2)
+      assert(idleTimeoutWarnings(handler.onIdleTimeout(hasInputs = true)).length === 2)
+      assert(handle.destroyCalls.get() === 2)
+      assert(handler.readBlocking(-1) === -1)
+    }
+
+    // A worker that has already exited is not asked to terminate and does not count as killed.
+    withIdleWorker(blocking = true) { (worker, _) =>
+      val handle = new RecordingWorkerHandle(alive = false)
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 3, killOnIdleTimeout = true,
+        Some(TaskContext.empty()), idleTimeoutLoggerName)
+      assert(idleTimeoutWarnings(handler.onIdleTimeout(hasInputs = true)) === Seq(
+        "Idle timeout reached for Python worker (timeout: 3 seconds). " +
+          "No data received from the worker process - handle.map(_.isAlive) = Some(false), " +
+          s"$blockingWorkerStatus - $task"))
+      assert(handle.destroyCalls.get() === 0)
+      assert(handler.readBlocking(-1) === -1)
+    }
+
+    // Without a handle there is nothing to kill.
+    withIdleWorker(blocking = true) { (worker, _) =>
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, None, idleTimeoutSeconds = 3, killOnIdleTimeout = true,
+        Some(TaskContext.empty()), idleTimeoutLoggerName)
+      assert(idleTimeoutWarnings(handler.onIdleTimeout(hasInputs = true)) === Seq(
+        "Idle timeout reached for Python worker (timeout: 3 seconds). " +
+          "No data received from the worker process - handle.map(_.isAlive) = None, " +
+          s"$blockingWorkerStatus - $task"))
+      assert(handler.readBlocking(-1) === -1)
+    }
+  }
+
+  /**
+   * Closes `peer` so that the other end of the connection sees a reset instead of the end of
+   * the stream, like the connection of a worker that is killed while it has unread input.
+   */
+  private def reset(peer: SocketChannel): Unit = {
+    peer.setOption[Integer](StandardSocketOptions.SO_LINGER, 0)
+    peer.close()
+  }
+
+  private val idleTimeoutError =
+    "Python worker process terminated due to idle timeout (timeout: 1 seconds)"
+
+  test("a read that fails after the idle timeout killed the worker reports the idle timeout") {
+    // Pipelined mode: the read times out, the worker is killed, and the read that is tried
+    // again fails with a connection reset.
+    withIdleWorker(blocking = true) { (worker, peer) =>
+      val handle = new RecordingWorkerHandle(
+        diagnostics = Some("worker stack"), onDestroy = () => reset(peer))
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 1, killOnIdleTimeout = true,
+        Some(TaskContext.empty()), idleTimeoutLoggerName)
+      // The handler does not measure how long the read waited, so a short timeout is enough.
+      worker.channel.socket().setSoTimeout(10)
+      val in = worker.channel.socket().getInputStream
+      val e = intercept[PythonWorkerException] {
+        handler.readBlocking(in.read())
+      }
+      assert(e.getMessage === s"$idleTimeoutError: worker stack")
+      assert(e.getCause.isInstanceOf[SocketException], e.getCause)
+      assert(handle.destroyCalls.get() === 1)
+    }
+
+    // Selector based streams: the worker is killed, and the read from the channel fails with
+    // a connection reset.
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val handle = new RecordingWorkerHandle(onDestroy = () => reset(peer))
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 1, killOnIdleTimeout = true,
+        None, idleTimeoutLoggerName)
+      handler.onIdleTimeout(hasInputs = false)
+      assert(handle.destroyCalls.get() === 1)
+      handler.select(hasInputs = false)
+      assert(worker.selectionKey.isReadable)
+      val e = intercept[PythonWorkerException] {
+        handler.read(ByteBuffer.allocate(8))
+      }
+      assert(e.getMessage === idleTimeoutError)
+      assert(e.getCause.isInstanceOf[IOException], e.getCause)
+    }
+  }
+
+  test("a read that times out after the idle timeout killed the worker is tried again") {
+    withIdleWorker(blocking = true) { (worker, _) =>
+      val handle = new RecordingWorkerHandle()
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 1, killOnIdleTimeout = true,
+        Some(TaskContext.empty()), idleTimeoutLoggerName)
+      var reads = 0
+      var e: PythonWorkerException = null
+      val warnings = idleTimeoutWarnings {
+        e = intercept[PythonWorkerException] {
+          handler.readBlocking {
+            reads += 1
+            if (reads <= 2) throw new SocketTimeoutException("Read timed out") else -1
+          }
+        }
+      }
+      // The second timeout comes while the killed worker is still terminating. It neither
+      // fails the read nor kills the worker again.
+      assert(reads === 3)
+      assert(handle.destroyCalls.get() === 1)
+      assert(warnings.length === 3)
+      assert(warnings(0).startsWith("Idle timeout reached for Python worker"))
+      assert(warnings(1).startsWith("Terminating Python worker process due to idle timeout"))
+      assert(warnings(2).startsWith(
+        "Waiting for Python worker process to terminate after idle timeout"))
+      assert(e.getMessage === idleTimeoutError)
+      assert(e.getCause === null)
+    }
+  }
+
+  test("a write that fails after the idle timeout killed the worker reports the idle timeout") {
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val handle = new RecordingWorkerHandle(onDestroy = () => reset(peer))
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 1, killOnIdleTimeout = true,
+        None, idleTimeoutLoggerName)
+      assert(handler.write(ByteBuffer.wrap(new Array[Byte](4))) === 4)
+      handler.onIdleTimeout(hasInputs = true)
+      // Wait for the reset to arrive.
+      handler.select(hasInputs = true)
+      val e = intercept[PythonWorkerException] {
+        handler.write(ByteBuffer.wrap(new Array[Byte](4)))
+      }
+      assert(e.getMessage === idleTimeoutError)
+      assert(e.getCause.isInstanceOf[IOException], e.getCause)
+    }
+  }
+
+  test("a failure that is not caused by the idle timeout kill is not attributed to it") {
+    // No timeout was reached: the worker closed the connection on its own.
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val handle = new RecordingWorkerHandle()
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(handle), idleTimeoutSeconds = 60, killOnIdleTimeout = true,
+        Some(TaskContext.empty()), idleTimeoutLoggerName)
+      reset(peer)
+      handler.select(hasInputs = false)
+      val e = intercept[IOException] {
+        handler.read(ByteBuffer.allocate(8))
+      }
+      assert(!e.isInstanceOf[SocketTimeoutException], e)
+      intercept[IOException] {
+        handler.write(ByteBuffer.wrap(new Array[Byte](4)))
+      }
+      assert(handle.destroyCalls.get() === 0)
+    }
+
+    // The timeout was reached but the worker is not killed, so the read is tried again and
+    // its failure is not attributed to the idle timeout.
+    Seq(
+      (new RecordingWorkerHandle(), false),
+      (new RecordingWorkerHandle(destroyIssued = false), true),
+      (new RecordingWorkerHandle(alive = false), true)
+    ).foreach { case (handle, killOnIdleTimeout) =>
+      withIdleWorker(blocking = true) { (worker, _) =>
+        val handler = new BasePythonRunner.IdleTimeoutHandler(
+          worker, Some(handle), idleTimeoutSeconds = 1, killOnIdleTimeout = killOnIdleTimeout,
+          Some(TaskContext.empty()), idleTimeoutLoggerName)
+        val failure = new IOException("Connection reset")
+        var reads = 0
+        val e = intercept[IOException] {
+          handler.readBlocking {
+            reads += 1
+            throw (if (reads == 1) new SocketTimeoutException("Read timed out") else failure)
+          }
+        }
+        assert(e eq failure)
+        assert(reads === 2)
+      }
+    }
+
+    // After the kill, a failure that is not an I/O failure, or that comes from this side
+    // closing the channel or interrupting the thread, is thrown as is.
+    withIdleWorker(blocking = false) { (worker, _) =>
+      val handler = new BasePythonRunner.IdleTimeoutHandler(
+        worker, Some(new RecordingWorkerHandle()), idleTimeoutSeconds = 1,
+        killOnIdleTimeout = true, None, idleTimeoutLoggerName)
+      handler.onIdleTimeout(hasInputs = false)
+      Seq(
+        new IllegalStateException("not I/O"),
+        new ClosedByInterruptException(),
+        new AsynchronousCloseException(),
+        new ClosedChannelException()
+      ).foreach { failure =>
+        assert(intercept[Exception](handler.readBlocking(throw failure)) eq failure)
+      }
+      worker.channel.close()
+      intercept[ClosedChannelException] {
+        handler.read(ByteBuffer.allocate(8))
+      }
+      intercept[ClosedChannelException] {
+        handler.write(ByteBuffer.wrap(new Array[Byte](4)))
+      }
+    }
+  }
+
+  test("ReaderInputStream reports the idle timeout when the read from the killed worker " +
+      "fails") {
+    withIdleWorker(blocking = false) { (worker, peer) =>
+      val context = TaskContext.empty()
+      withRunnerAndWriter(worker, context) { (runner, writer) =>
+        val handle = new RecordingWorkerHandle(onDestroy = () => reset(peer))
+        val in = new runner.ReaderInputStream(
+          worker, writer.asInstanceOf[runner.Writer], Some(handle), idleTimeoutSeconds = 1,
+          killOnIdleTimeout = true, context)
+        val e = intercept[PythonWorkerException] {
+          in.read(new Array[Byte](8))
+        }
+        assert(e.getMessage === idleTimeoutError)
+        assert(e.getCause.isInstanceOf[IOException], e.getCause)
+        assert(handle.destroyCalls.get() === 1)
+      }
+    }
+  }
+
+  test("the idle timeout is reported when the pipelined writer fails because of the kill") {
+    // What the reader does with `readerFailure` when the writer failed with `writerFailure`.
+    def handle(
+        readerFailure: Exception,
+        writerFailure: Throwable,
+        whileWritingToWorker: Boolean): Throwable = {
+      var thrown: Throwable = null
+      withIdleWorker(blocking = true) { (worker, _) =>
+        val context = TaskContext.empty()
+        withRunnerAndWriter(worker, context) { (runner, anyWriter) =>
+          val writer = anyWriter.asInstanceOf[runner.Writer]
+          writer.setException(writerFailure, whileWritingToWorker)
+          class TestReaderIterator extends runner.ReaderIterator(
+              new DataInputStream(new ByteArrayInputStream(Array.emptyByteArray)), writer, 0L,
+              SparkEnv.get, worker, None, new AtomicBoolean(false), context, None) {
+            override protected def read(): Array[Byte] = null
+            def handleFailure(e: Exception): Array[Byte] = {
+              try throw e catch handleException
+            }
+          }
+          thrown = intercept[Throwable] {
+            new TestReaderIterator().handleFailure(readerFailure)
+          }
+        }
+      }
+      thrown
+    }
+
+    val idleTimeout = new PythonWorkerException(idleTimeoutError)
+    val brokenPipe = new IOException("Broken pipe")
+    // The writer failed to write to the killed worker: the idle timeout is the error.
+    assert(handle(idleTimeout, brokenPipe, whileWritingToWorker = true) eq idleTimeout)
+    assert(idleTimeout.getSuppressed === Array(brokenPipe))
+    // A read that calls itself handles the same exception once per level. The failure of the
+    // writer is added only once.
+    assert(handle(idleTimeout, brokenPipe, whileWritingToWorker = true) eq idleTimeout)
+    assert(idleTimeout.getSuppressed === Array(brokenPipe))
+    // The writer failed to produce the input: its failure stays the error, also when the
+    // worker was killed afterwards because it no longer responded.
+    val inputFailure = new IOException("failed to read the input")
+    assert(handle(new PythonWorkerException(idleTimeoutError), inputFailure,
+      whileWritingToWorker = false) eq inputFailure)
+    // A failed write to a worker that was not killed stays the error as well.
+    assert(handle(new EOFException(), brokenPipe, whileWritingToWorker = true) eq brokenPipe)
+  }
+
+  test("a failure of the pipelined writer that is found before a read reports the idle " +
+      "timeout after the kill") {
+    // What a read throws when the writer failed with `writerFailure` before it, without
+    // reading from the worker. With `nested`, the read is one that a read calls itself.
+    def read(
+        killed: Boolean,
+        writerFailure: Throwable,
+        whileWritingToWorker: Boolean,
+        nested: Boolean = false): Throwable = {
+      var thrown: Throwable = null
+      withIdleWorker(blocking = true) { (worker, _) =>
+        val context = TaskContext.empty()
+        withRunnerAndWriter(worker, context) { (runner, anyWriter) =>
+          val writer = anyWriter.asInstanceOf[runner.Writer]
+          val handler = new BasePythonRunner.IdleTimeoutHandler(
+            worker, Some(new RecordingWorkerHandle()), idleTimeoutSeconds = 1,
+            killOnIdleTimeout = killed, Some(context), idleTimeoutLoggerName)
+          handler.onIdleTimeout(hasInputs = true)
+          writer.pipelinedIdleTimeoutHandler = Some(handler)
+          writer.setException(writerFailure, whileWritingToWorker)
+          class TestReaderIterator extends runner.ReaderIterator(
+              new DataInputStream(new ByteArrayInputStream(Array.emptyByteArray)), writer, 0L,
+              SparkEnv.get, worker, None, new AtomicBoolean(false), context, None) {
+            override protected def read(): Array[Byte] = null
+            def checkWriter(): Array[Byte] = {
+              throwIfWriterFailed()
+              null
+            }
+            def checkWriterInNestedRead(): Array[Byte] = {
+              try checkWriter() catch handleException
+            }
+          }
+          val iter = new TestReaderIterator()
+          thrown = intercept[Throwable] {
+            if (nested) iter.checkWriterInNestedRead() else iter.checkWriter()
+          }
+        }
+      }
+      thrown
+    }
+
+    val brokenPipe = new IOException("Broken pipe")
+    // The writer failed to write to the killed worker: the idle timeout is the error.
+    Seq(false, true).foreach { nested =>
+      val e = read(killed = true, brokenPipe, whileWritingToWorker = true, nested)
+      assert(e.isInstanceOf[PythonWorkerException], e)
+      assert(e.getMessage === idleTimeoutError)
+      assert(e.getCause === null)
+      assert(e.getSuppressed === Array(brokenPipe))
+    }
+    // The same failure with no kill stays the error.
+    Seq(false, true).foreach { nested =>
+      assert(read(killed = false, brokenPipe, whileWritingToWorker = true, nested) eq brokenPipe)
+    }
+    // So does a writer that failed to produce the input, also after the kill.
+    val inputFailure = new IOException("failed to read the input")
+    assert(read(killed = true, inputFailure, whileWritingToWorker = false) eq inputFailure)
+  }
+
+  test("the pipelined writer records whether it failed writing to the worker") {
+    // The worker stops reading and resets the connection while the writer still has input.
+    val reachedInput = new CountDownLatch(1)
+    val writerThread = new AtomicReference[Thread]()
+    withPipelinedWriterRunnable { dataOut =>
+      reachedInput.countDown()
+      dataOut.write(new Array[Byte](1024))
+      true
+    } { runnable =>
+      writerThread.set(startThread(runnable.run()))
+    } { (writer, pythonSide) =>
+      assert(reachedInput.await(1, TimeUnit.MINUTES))
+      reset(pythonSide)
+      writerThread.get().join(TimeUnit.MINUTES.toMillis(1))
+      assert(!writerThread.get().isAlive)
+      assert(writer.exception.exists(_.isInstanceOf[IOException]), writer.exception)
+      assert(writer.failedWritingToWorker)
+    }
+
+    // The writer fails to produce the input.
+    withPipelinedWriterRunnable { _ =>
+      throw new IOException("failed to read the input")
+    } { runnable =>
+      runnable.run()
+    } { (writer, _) =>
+      assert(writer.exception.map(_.getMessage) === Some("failed to read the input"))
+      assert(!writer.failedWritingToWorker)
+    }
+
+    // The write fails because this side shut down the output, not because of the worker.
+    withIdleWorker(blocking = true) { (worker, _) =>
+      val context = TaskContext.empty()
+      withRunnerAndWriter(worker, context, { dataOut =>
+        worker.channel.shutdownOutput()
+        dataOut.write(new Array[Byte](2048))
+        true
+      }) { (runner, writer) =>
+        new runner.PipelinedWriterRunnable(
+          worker, writer.asInstanceOf[runner.Writer], 1024, context,
+          CompletableFuture.completedFuture(true)).run()
+        assert(writer.exception.exists(_.isInstanceOf[ClosedChannelException]), writer.exception)
+        assert(!writer.failedWritingToWorker)
+      }
+    }
+  }
+
+  test("SPARK-61764: the idle timeout is limited to what fits in an Int of milliseconds") {
+    import org.apache.spark.internal.config.Python._
+
+    val maxSeconds = PYTHON_WORKER_MAX_IDLE_TIMEOUT_SECONDS
+    assert(maxSeconds === 2147483L)
+    // The largest idle timeout converts to a socket read timeout without overflow.
+    assert(Math.toIntExact(TimeUnit.SECONDS.toMillis(maxSeconds)) === 2147483000)
+
+    def idleTimeout(value: String): Long =
+      new SparkConf(false).set(PYTHON_WORKER_IDLE_TIMEOUT_SECONDS.key, value)
+        .get(PYTHON_WORKER_IDLE_TIMEOUT_SECONDS)
+
+    assert(idleTimeout("0") === 0L)
+    assert(idleTimeout("120") === 120L)
+    assert(idleTimeout("2m") === 120L)
+    assert(idleTimeout(maxSeconds.toString) === maxSeconds)
+
+    // With Int arithmetic, the first two of these gave a negative socket read timeout, which
+    // fails the task, the third gave 704 milliseconds, and the last gave 0, no timeout.
+    Seq((maxSeconds + 1).toString, "30d", "4294968", "4294967296").foreach { value =>
+      val e = intercept[IllegalArgumentException](idleTimeout(value))
+      assert(e.getMessage.contains(PYTHON_WORKER_IDLE_TIMEOUT_SECONDS.key))
+      assert(e.getMessage.contains(s"at most $maxSeconds seconds"))
     }
   }
 }

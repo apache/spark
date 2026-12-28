@@ -26,6 +26,7 @@ import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.{CatalogFileIndex, HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.hive.test.TestHiveSingleton
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.storage.RDDBlockId
 import org.apache.spark.storage.StorageLevel.{DISK_ONLY, MEMORY_ONLY}
@@ -274,23 +275,28 @@ class CachedTableSuite extends QueryTest with TestHiveSingleton {
   }
 
   test("Cache/Uncache Qualified Tables") {
-    withTempDatabase { db =>
-      withTempView("cachedTable") {
-        sql(s"CREATE TABLE $db.cachedTable STORED AS PARQUET AS SELECT 1")
-        sql(s"CACHE TABLE $db.cachedTable")
-        assertCached(spark.table(s"$db.cachedTable"))
+    // Single-pass does not yet apply Hive Parquet metastore conversion; pin to the fixed-point
+    // analyzer.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      withTempDatabase { db =>
+        withTempView("cachedTable") {
+          sql(s"CREATE TABLE $db.cachedTable STORED AS PARQUET AS SELECT 1")
+          sql(s"CACHE TABLE $db.cachedTable")
+          assertCached(spark.table(s"$db.cachedTable"))
 
-        activateDatabase(db) {
-          assertCached(spark.table("cachedTable"))
-          sql("UNCACHE TABLE cachedTable")
-          assert(!spark.catalog.isCached("cachedTable"), "Table 'cachedTable' should not be cached")
-          sql(s"CACHE TABLE cachedTable")
-          assert(spark.catalog.isCached("cachedTable"), "Table 'cachedTable' should be cached")
+          activateDatabase(db) {
+            assertCached(spark.table("cachedTable"))
+            sql("UNCACHE TABLE cachedTable")
+            assert(!spark.catalog.isCached("cachedTable"),
+              "Table 'cachedTable' should not be cached")
+            sql(s"CACHE TABLE cachedTable")
+            assert(spark.catalog.isCached("cachedTable"), "Table 'cachedTable' should be cached")
+          }
+
+          sql(s"UNCACHE TABLE $db.cachedTable")
+          assert(!spark.catalog.isCached(s"$db.cachedTable"),
+            "Table 'cachedTable' should not be cached")
         }
-
-        sql(s"UNCACHE TABLE $db.cachedTable")
-        assert(!spark.catalog.isCached(s"$db.cachedTable"),
-          "Table 'cachedTable' should not be cached")
       }
     }
   }
@@ -298,11 +304,17 @@ class CachedTableSuite extends QueryTest with TestHiveSingleton {
   test("Cache Table As Select - having database name") {
     withTempDatabase { db =>
       withTempView("cachedTable") {
-        val e = intercept[ParseException] {
-          sql(s"CACHE TABLE $db.cachedTable AS SELECT 1")
-        }.getMessage
-        assert(e.contains("It is not allowed to add catalog/namespace prefix ") &&
-          e.contains("to the table name in CACHE TABLE AS SELECT"))
+        val sqlText = s"CACHE TABLE $db.cachedTable AS SELECT 1"
+        checkError(
+          exception = intercept[ParseException] {
+            sql(sqlText)
+          },
+          condition = "INVALID_SQL_SYNTAX.MULTI_PART_NAME",
+          sqlState = "42000",
+          parameters = Map(
+            "statement" -> "CACHE TABLE ... AS SELECT",
+            "name" -> s"`$db`.`cachedTable`"),
+          context = ExpectedContext(fragment = sqlText, start = 0, stop = sqlText.length - 1))
       }
     }
   }

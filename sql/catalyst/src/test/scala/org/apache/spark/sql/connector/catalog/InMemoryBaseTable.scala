@@ -32,7 +32,7 @@ import org.apache.spark.sql.catalyst.{InternalRow, ProjectingInternalRow, Struct
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BoundReference, Cast, EvalMode, Expression => CatalystExpression, GenericInternalRow, GetStructField, JoinedRow, Literal, MetadataStructFieldWithLogicalName, Predicate => CatalystPredicate}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, CaseInsensitiveMap, CharVarcharUtils, DateTimeUtils, GenericArrayData, MapData, ResolveDefaultColumns}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
-import org.apache.spark.sql.connector.catalog.functions.{FlipLowBitFunction, SelfReduceFunction}
+import org.apache.spark.sql.connector.catalog.functions.{DoubleBitsFunction, FlipLowBitFunction, PlainTagFunction, PointBitsFunction, SelfReduceFunction, SignFlipFunction, TagFunction, XorFunction}
 import org.apache.spark.sql.connector.distributions.{Distribution, Distributions}
 import org.apache.spark.sql.connector.expressions._
 import org.apache.spark.sql.connector.expressions.{Literal => V2Literal}
@@ -152,10 +152,13 @@ abstract class InMemoryBaseTable(
 
   protected def recordScanEvent(filters: Array[Filter]): Unit = {}
 
+  private val nullableMetadataColumns =
+    properties.getOrDefault("nullable-metadata-columns", "false").toBoolean
+
   protected object PartitionKeyColumn extends MetadataColumn {
     override def name: String = "_partition"
     override def dataType: DataType = StringType
-    override def isNullable: Boolean = false
+    override def isNullable: Boolean = nullableMetadataColumns
     override def comment: String = "Partition key used to store the row"
     override def metadataInJSON(): String = {
       val metadata = new MetadataBuilder()
@@ -169,7 +172,7 @@ abstract class InMemoryBaseTable(
   protected object IndexColumn extends MetadataColumn {
     override def name: String = "index"
     override def dataType: DataType = IntegerType
-    override def isNullable: Boolean = false
+    override def isNullable: Boolean = nullableMetadataColumns
     override def comment: String = "Metadata column used to conflict with a data column"
     override def metadataInJSON(): String = {
       val metadata = new MetadataBuilder()
@@ -250,7 +253,13 @@ abstract class InMemoryBaseTable(
     case NamedTransform("truncate", Seq(_: NamedReference, _: V2Literal[_])) =>
     case NamedTransform("signed_zeros", Seq(_: NamedReference)) =>
     case NamedTransform("flip_low_bit", Seq(_: NamedReference)) =>
+    case NamedTransform("xor", Seq(_: NamedReference, _: V2Literal[_])) =>
+    case NamedTransform("sign_flip", Seq(_: NamedReference, _: V2Literal[_])) =>
     case NamedTransform("self_reduce", Seq(_: NamedReference)) =>
+    case NamedTransform("tag", Seq(_: NamedReference, _: V2Literal[_])) =>
+    case NamedTransform("plain_tag", Seq(_: NamedReference)) =>
+    case NamedTransform("double_bits", Seq(_: NamedReference, _: V2Literal[_])) =>
+    case NamedTransform("point_bits", Seq(_: NamedReference, _: V2Literal[_])) =>
     case t if !allowUnsupportedTransforms =>
       throw new IllegalArgumentException(s"Transform $t is not a supported transform")
   }
@@ -363,10 +372,17 @@ abstract class InMemoryBaseTable(
           acc + valueHash
         }
         Math.floorMod(hash, numBuckets)
+      // the result should be consistent with TruncateFunction and IntegerTruncateFunction defined
+      // at transformFunctions.scala
       case NamedTransform("truncate", Seq(ref: NamedReference, length: V2Literal[_])) =>
         extractor(ref.fieldNames, cleanedSchema, row) match {
-          case (str: UTF8String, StringType) =>
+          case (null, _) => null
+          // Any collation: the key is the prefix as stored, without the collation.
+          case (str: UTF8String, _: StringType) =>
             str.substring(0, length.value.asInstanceOf[Int])
+          case (v: Int, IntegerType) =>
+            val width = length.value.asInstanceOf[Int]
+            v - Math.floorMod(v, width)
           case (v, t) =>
             throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
         }
@@ -387,9 +403,54 @@ abstract class InMemoryBaseTable(
           case (v, t) =>
             throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
         }
+      case NamedTransform("xor", Seq(ref: NamedReference, mask: V2Literal[_])) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: Long, LongType) =>
+            XorFunction.produceResult(
+              InternalRow(value, mask.value.asInstanceOf[Number].longValue()))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
+      case NamedTransform("sign_flip", Seq(ref: NamedReference, zero: V2Literal[_])) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: Int, IntegerType) =>
+            SignFlipFunction.produceResult(
+              InternalRow(value, zero.value.asInstanceOf[Number].doubleValue()))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
       case NamedTransform("self_reduce", Seq(ref: NamedReference)) =>
         extractor(ref.fieldNames, cleanedSchema, row) match {
           case (value: Long, LongType) => SelfReduceFunction.produceResult(InternalRow(value))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
+      case NamedTransform("tag", Seq(ref: NamedReference, n: V2Literal[_])) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: Int, IntegerType) =>
+            TagFunction.produceResult(InternalRow(value, n.value.asInstanceOf[Number].intValue()))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
+      case NamedTransform("plain_tag", Seq(ref: NamedReference)) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: Int, IntegerType) => PlainTagFunction.produceResult(InternalRow(value))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
+      case NamedTransform("double_bits", Seq(ref: NamedReference, n: V2Literal[_])) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: Double, DoubleType) =>
+            DoubleBitsFunction.produceResult(
+              InternalRow(value, n.value.asInstanceOf[Number].intValue()))
+          case (v, t) =>
+            throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
+        }
+      case NamedTransform("point_bits", Seq(ref: NamedReference, n: V2Literal[_])) =>
+        extractor(ref.fieldNames, cleanedSchema, row) match {
+          case (value: ArrayData, _: UserDefinedType[_]) =>
+            PointBitsFunction.produceResult(
+              InternalRow(value, n.value.asInstanceOf[Number].intValue()))
           case (v, t) =>
             throw new IllegalArgumentException(s"Match: unsupported argument(s) type - ($v, $t)")
         }
@@ -1067,11 +1128,16 @@ abstract class InMemoryBaseTable(
 
       override def toBatch: BatchWrite = {
         val newSchema = info.schema()
+        val oldColumns = columns()
         val mergedSchema = mergeSchema(
-          oldType = CatalogV2Util.v2ColumnsToStructType(columns()),
+          oldType = CatalogV2Util.v2ColumnsToStructType(oldColumns),
           newType = newSchema)
-        tableColumns = InMemoryBaseTable.assignMissingIds(
-          CatalogV2Util.structTypeToV2Columns(mergedSchema))
+        // Keep the existing columns as they are and convert only the appended fields: converting
+        // a column to a StructField and back loses what a StructField does not hold, such as a
+        // connector expression or an identity column spec.
+        val newColumns = CatalogV2Util.structTypeToV2Columns(
+          StructType(mergedSchema.fields.drop(oldColumns.length)))
+        tableColumns = oldColumns ++ InMemoryBaseTable.assignMissingIds(newColumns)
         writer
       }
 
@@ -1515,7 +1581,7 @@ private class BufferedRowsReader(
             }
             val childRow = row.toSeq(writeSchema)(writeIndex).asInstanceOf[InternalRow]
             val childWriteSchema = writeSchema.fields(writeIndex).dataType.asInstanceOf[StructType]
-            val childReadSchema = readSchema.fields(writeIndex).dataType.asInstanceOf[StructType]
+            val childReadSchema = readSchema.fields(readIndex).dataType.asInstanceOf[StructType]
             val resultValue = new Array[Any](fields.length)
             fields.zipWithIndex.foreach { case (childField, idx) =>
               val childValue = extractFieldValue(childField, childReadSchema,
@@ -1715,6 +1781,7 @@ case class Commit(id: Long, writeSummary: Option[WriteSummary] = None)
 
 sealed trait Operation
 case object Write extends Operation
+case object WriteColumnUpdate extends Operation
 case object Delete extends Operation
 case object Update extends Operation
 case object Reinsert extends Operation

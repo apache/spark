@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Geospatial (Geometry/Geography) Types
-displayTitle: Geospatial (Geometry/Geography) Types
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

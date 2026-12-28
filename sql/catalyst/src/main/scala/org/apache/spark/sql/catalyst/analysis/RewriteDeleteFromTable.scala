@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, EqualNullSafe, Expression, Literal, Not}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, EqualNullSafe, Expression, Literal, Not}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, Filter, LogicalPlan, Project, ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.trees.TreePattern.DELETE_FROM_TABLE
@@ -39,7 +39,7 @@ object RewriteDeleteFromTable extends RewriteRowLevelCommand {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsWithPruning(
     _.containsPattern(DELETE_FROM_TABLE)) {
-    case d @ DeleteFromTable(aliasedTable, cond) if d.resolved =>
+    case d @ DeleteFromTable(aliasedTable, cond, _) if d.resolved =>
       EliminateSubqueryAliases(aliasedTable) match {
         case ExtractV2Table(_: TruncatableTable) if cond == TrueLiteral =>
           // don't rewrite as the table supports truncation
@@ -49,9 +49,9 @@ object RewriteDeleteFromTable extends RewriteRowLevelCommand {
           val table = buildOperationTable(t, DELETE, r.options)
           table.operation match {
             case _: SupportsDelta =>
-              buildWriteDeltaPlan(r, table, cond)
+              buildWriteDeltaPlan(r, table, cond, d.output)
             case _ =>
-              buildReplaceDataPlan(r, table, cond)
+              buildReplaceDataPlan(r, table, cond, d.output)
           }
 
         case ExtractV2Table(_: SupportsDeleteV2) =>
@@ -67,7 +67,8 @@ object RewriteDeleteFromTable extends RewriteRowLevelCommand {
   private def buildReplaceDataPlan(
       relation: DataSourceV2Relation,
       operationTable: RowLevelOperationTable,
-      cond: Expression): ReplaceData = {
+      cond: Expression,
+      output: Seq[Attribute]): ReplaceData = {
 
     // resolve all required metadata attrs that may be used for grouping data on write
     // for instance, JDBC data source may cluster data by shard/host before writing
@@ -93,14 +94,15 @@ object RewriteDeleteFromTable extends RewriteRowLevelCommand {
     val query = addOperationColumn(COPY_OPERATION, remainingRowsPlan)
     val projections = buildReplaceDataProjections(query, relation.output, metadataAttrs)
     val groupFilterCond = if (groupFilterEnabled) Some(cond) else None
-    ReplaceData(writeRelation, cond, query, relation, projections, groupFilterCond)
+    ReplaceData(writeRelation, cond, query, relation, projections, output, groupFilterCond)
   }
 
   // build a rewrite plan for sources that support row deltas
   private def buildWriteDeltaPlan(
       relation: DataSourceV2Relation,
       operationTable: RowLevelOperationTable,
-      cond: Expression): WriteDelta = {
+      cond: Expression,
+      output: Seq[Attribute]): WriteDelta = {
 
     // resolve all needed attrs (e.g. row ID and any required metadata attrs)
     val operation = operationTable.operation.asInstanceOf[SupportsDelta]
@@ -122,6 +124,6 @@ object RewriteDeleteFromTable extends RewriteRowLevelCommand {
     // build a plan to write deletes to the table
     val writeRelation = relation.copy(table = operationTable)
     val projections = buildWriteDeltaProjections(project, Nil, rowIdAttrs, metadataAttrs)
-    WriteDelta(writeRelation, cond, project, relation, projections)
+    WriteDelta(writeRelation, cond, project, relation, projections, output)
   }
 }

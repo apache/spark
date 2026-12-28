@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.datasources.orc
 import java.io.File
 
 import org.apache.hadoop.fs.Path
+import org.apache.hadoop.hive.ql.exec.vector.{LongColumnVector, StructColumnVector}
 import org.apache.hadoop.mapreduce.{JobID, TaskAttemptID, TaskID, TaskType}
 import org.apache.hadoop.mapreduce.lib.input.FileSplit
 import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
@@ -43,6 +44,33 @@ class OrcColumnarBatchReaderSuite extends SharedSparkSession {
   private val dataSchema = StructType.fromDDL("col1 int, col2 int")
   private val partitionSchema = StructType.fromDDL("p1 string, p2 string")
   private val partitionValues = InternalRow(fromString("partValue1"), fromString("partValue2"))
+
+  test("OBJECT nested nullable values retain requested type in ORC vectors") {
+    val innerObject = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val outerObject = SqlObjectType(Array(StructField("nested", innerObject)))
+    val leafVector = new LongColumnVector(4)
+    leafVector.noNulls = false
+    leafVector.isNull(2) = true
+    leafVector.vector(3) = 7
+    val nestedVector = new StructColumnVector(4, leafVector)
+    nestedVector.noNulls = false
+    nestedVector.isNull(1) = true
+    val outerVector = new StructColumnVector(4, nestedVector)
+    outerVector.noNulls = false
+    outerVector.isNull(0) = true
+
+    val vector = OrcColumnVectorUtils.toOrcColumnVector(outerObject, outerVector)
+    vector.setBatchSize(4)
+    assert(vector.dataType() === outerObject)
+    assert(vector.getChild(0).dataType() === innerObject)
+    assert(vector.isNullAt(0))
+    assert(vector.getStruct(1).isNullAt(0))
+    assert(vector.getStruct(2).getStruct(0, 1).isNullAt(0))
+    assert(vector.getStruct(3).getStruct(0, 1).getInt(0) === 7)
+    assert(OrcUtils.supportColumnarReads(outerObject, nestedColumnEnabled = true))
+    assert(!OrcUtils.supportColumnarReads(outerObject, nestedColumnEnabled = false))
+  }
+
   private val orcFileSchemaList = Seq(
     "struct<col1:int,col2:int>", "struct<col1:int,col2:int,p1:string,p2:string>",
     "struct<col1:int,col2:int,p1:string>", "struct<col1:int,col2:int,p2:string>")
@@ -158,5 +186,52 @@ class OrcColumnarBatchReaderSuite extends SharedSparkSession {
       Array(-1, -1, -1),
       InternalRow.empty)
     assert(reader.columnarBatch.column(2).isInstanceOf[OffHeapColumnVector])
+  }
+
+  test("SPARK-62797: getArray and getMap of null slots") {
+    withTempPath { dir =>
+      val data: Seq[(Seq[Int], Map[Int, Int])] =
+        Seq((Seq(1, 2), Map(1 -> 2)), (null, null), (Seq(3), Map(3 -> 4)))
+      data.toDF("a", "m").coalesce(1).write.orc(dir.getCanonicalPath)
+
+      val schema = StructType.fromDDL("a array<int>, m map<int, int>")
+      val file = new File(TestUtils.listDirectory(dir).head)
+      val fileSplit = new FileSplit(new Path(file.getCanonicalPath), 0L, file.length, Array.empty)
+      val attemptId = new TaskAttemptID(new TaskID(new JobID(), TaskType.MAP, 0), 0)
+      val reader = new OrcColumnarBatchReader(4096, MemoryMode.ON_HEAP)
+      try {
+        reader.initialize(
+          fileSplit, new TaskAttemptContextImpl(spark.sessionState.newHadoopConf(), attemptId))
+        reader.initBatch(
+          TypeDescription.fromString(schema.simpleString),
+          schema.fields,
+          Array(0, 1),
+          Array(-1, -1),
+          InternalRow.empty)
+        assert(reader.nextKeyValue())
+        val batch = reader.getCurrentValue
+        assert(batch.column(0).getArray(1) == null)
+        assert(batch.column(1).getMap(1) == null)
+      } finally {
+        reader.close()
+      }
+    }
+  }
+
+  test("OrcUtils.requestedColumnIds checks timestamp compatibility inside OBJECT") {
+    val orcSchema = TypeDescription.fromString("struct<o:struct<ts:timestamp>>")
+    val objectDataSchema = StructType(Seq(
+      StructField("o", SqlObjectType(Array(StructField("ts", TimestampNTZType))))))
+    checkError(
+      exception = intercept[org.apache.spark.SparkUnsupportedOperationException] {
+        OrcUtils.requestedColumnIds(
+          isCaseSensitive = true,
+          dataSchema = objectDataSchema,
+          requiredSchema = objectDataSchema,
+          orcSchema = orcSchema,
+          conf = spark.sessionState.newHadoopConf())
+      },
+      condition = "UNSUPPORTED_FEATURE.ORC_TYPE_CAST",
+      parameters = Map("orcType" -> "\"TIMESTAMP\"", "toType" -> "\"TIMESTAMP_NTZ\""))
   }
 }

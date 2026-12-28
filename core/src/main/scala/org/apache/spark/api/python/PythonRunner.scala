@@ -20,9 +20,9 @@ package org.apache.spark.api.python
 import java.io._
 import java.net._
 import java.nio.ByteBuffer
-import java.nio.channels.{AsynchronousCloseException, Channels, SelectionKey, ServerSocketChannel, SocketChannel}
+import java.nio.channels.{AsynchronousCloseException, Channels, ClosedChannelException, SelectionKey, ServerSocketChannel, SocketChannel}
 import java.util.UUID
-import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.jdk.CollectionConverters._
@@ -56,13 +56,15 @@ private[spark] object PythonEvalType {
   val SQL_ARROW_BATCHED_UDF = 101
   // A scalar Python UDF applied element-wise over the elements of an array column, used to
   // support Python UDFs inside higher-order function lambdas. See ExtractPythonUDFFromLambda.
-  // 102 lifts a row-at-a-time UDF (SQL_BATCHED_UDF / SQL_ARROW_BATCHED_UDF); 103-106 lift the
+  // 102 lifts an Arrow-optimized row-at-a-time UDF (SQL_ARROW_BATCHED_UDF) and 107 a pickled one
+  // (SQL_BATCHED_UDF), so that each keeps its own type conversion semantics; 103-106 lift the
   // vectorized scalar UDFs, preserving pandas- vs. Arrow-shaped batches and the iterator contract.
   val SQL_ARROW_ELEMENTWISE_UDF = 102
   val SQL_SCALAR_PANDAS_ELEMENTWISE_UDF = 103
   val SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF = 104
   val SQL_SCALAR_ARROW_ELEMENTWISE_UDF = 105
   val SQL_SCALAR_ARROW_ITER_ELEMENTWISE_UDF = 106
+  val SQL_BATCHED_ELEMENTWISE_UDF = 107
 
   val SQL_SCALAR_PANDAS_UDF = 200
   val SQL_GROUPED_MAP_PANDAS_UDF = 201
@@ -98,13 +100,13 @@ private[spark] object PythonEvalType {
   val SQL_GROUPED_AGG_ARROW_INCREMENTAL_PARTIAL_UDF = 255
   val SQL_GROUPED_AGG_ARROW_INCREMENTAL_FINAL_UDF = 256
 
-  // Window aggregation with an incremental Arrow aggregator. A window has no shuffle, so it needs
-  // neither the PARTIAL nor the FINAL eval type above: the operator sends each frame's rows to the
-  // worker, which folds them with `reduce` (from `zero`) and produces the value with `finish`.
+  // Window aggregation with an incremental Arrow aggregator. A window partition is evaluated within
+  // one task after the exchange, so it needs neither the PARTIAL nor the FINAL eval type above and
+  // never calls `merge`: the operator streams each partition, and the worker folds each frame with
+  // `reduce` and produces its value with `finish`. An unbounded frame is the whole partition and is
+  // folded once. For a bounded frame, the operator also sends per-row frame bounds, and the worker
+  // folds each row's frame, extending the previous row's buffer while the lower bound stays fixed.
   val SQL_WINDOW_AGG_ARROW_INCREMENTAL_UDF = 257
-
-  // Scalar Arrow UDF evaluated by embedded CPython in the executor JVM.
-  val SQL_SCALAR_ARROW_INPROCESS_UDF = 258
 
   val SQL_TABLE_UDF = 300
   val SQL_ARROW_TABLE_UDF = 301
@@ -115,6 +117,7 @@ private[spark] object PythonEvalType {
     case SQL_BATCHED_UDF => "SQL_BATCHED_UDF"
     case SQL_ARROW_BATCHED_UDF => "SQL_ARROW_BATCHED_UDF"
     case SQL_ARROW_ELEMENTWISE_UDF => "SQL_ARROW_ELEMENTWISE_UDF"
+    case SQL_BATCHED_ELEMENTWISE_UDF => "SQL_BATCHED_ELEMENTWISE_UDF"
     case SQL_SCALAR_PANDAS_ELEMENTWISE_UDF => "SQL_SCALAR_PANDAS_ELEMENTWISE_UDF"
     case SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF => "SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF"
     case SQL_SCALAR_ARROW_ELEMENTWISE_UDF => "SQL_SCALAR_ARROW_ELEMENTWISE_UDF"
@@ -154,7 +157,6 @@ private[spark] object PythonEvalType {
     case SQL_GROUPED_AGG_ARROW_INCREMENTAL_FINAL_UDF =>
       "SQL_GROUPED_AGG_ARROW_INCREMENTAL_FINAL_UDF"
     case SQL_WINDOW_AGG_ARROW_INCREMENTAL_UDF => "SQL_WINDOW_AGG_ARROW_INCREMENTAL_UDF"
-    case SQL_SCALAR_ARROW_INPROCESS_UDF => "SQL_SCALAR_ARROW_INPROCESS_UDF"
   }
 
   // The eval types produced by ExtractPythonUDFFromLambda: a scalar UDF lifted out of a
@@ -162,6 +164,7 @@ private[spark] object PythonEvalType {
   // applied element-wise inside the Python worker. See ExtractPythonUDFFromLambda.
   def isElementwiseUDF(evalType: Int): Boolean = evalType match {
     case SQL_ARROW_ELEMENTWISE_UDF |
+         SQL_BATCHED_ELEMENTWISE_UDF |
          SQL_SCALAR_PANDAS_ELEMENTWISE_UDF |
          SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF |
          SQL_SCALAR_ARROW_ELEMENTWISE_UDF |
@@ -553,6 +556,17 @@ private[spark] object BasePythonRunner extends Logging {
     }
   }
 
+  private[python] def readInitResponseFrame(
+      stream: DataInputStream): Option[PythonWorkerInitError] = {
+    stream.readInt() match {
+      case SpecialLengths.START_OF_INIT_RESPONSE =>
+        readInitResponse(stream)
+      case other =>
+        throw SparkException.internalError(
+          s"Expected the Python worker init response, but got $other")
+    }
+  }
+
   /**
    * Creates a task identifier string for logging following Spark's standard format.
    * Format: "task <partition>.<attempt> in stage <stageId> (TID <taskAttemptId>)"
@@ -591,6 +605,214 @@ private[spark] object BasePythonRunner extends Logging {
         })
       } else log"") +
     log"hasInputs = ${MDC(LogKeys.PYTHON_WORKER_HAS_INPUTS, hasInputs)}"
+  }
+
+  /**
+   * Whether `e`, thrown by a read from or a write to the channel of a Python worker, can come
+   * from the worker closing or resetting the connection. A ClosedChannelException, which
+   * includes ClosedByInterruptException and AsynchronousCloseException, does not: it means
+   * that this side closed the channel, shut down its output or interrupted the thread.
+   */
+  private[spark] def isFailureOfPeer(e: IOException): Boolean = {
+    !e.isInstanceOf[ClosedChannelException]
+  }
+
+  /**
+   * Returns `message`, followed by the post-mortem diagnostics of the terminated worker if
+   * `handle` has any.
+   */
+  private[spark] def withTerminationDiagnostics(
+      message: String,
+      handle: Option[PythonWorkerHandle]): String = {
+    handle.flatMap(_.terminationDiagnostics())
+      .map(error => s"$message: $error")
+      .getOrElse(message)
+  }
+
+  /**
+   * Handles the idle timeout of a Python worker on behalf of one stream that reads from it:
+   * logs every timeout, kills the worker if `killOnIdleTimeout` is set, trying again on later
+   * timeouts until a termination request has been issued, and fails the read or the write once
+   * the killed worker has closed or reset the connection.
+   *
+   * The caller decides how a timeout is detected. Streams that wait on the worker's selector
+   * use `select`, and then `read` and `write` for the channel of the worker; a stream that
+   * relies on the socket read timeout uses `readBlocking`, which handles the timeout. Either
+   * way, every read from the worker, and every write to it on the same thread, goes through
+   * this class, so that a read or a write that fails because the worker was killed is reported
+   * as the idle timeout and not as a crash of the worker.
+   *
+   * This class is not thread-safe. Use an instance only from the thread that reads from the
+   * worker.
+   *
+   * @param context the task that reads from the worker, or None on the driver. It only affects
+   *                the log messages: with a task, they end with the task and separate the worker
+   *                status with " - "; without one, the status follows ": ".
+   * @param loggerName the name of the logger to use, so that the messages stay under the logger
+   *                   of the runner that owns the stream.
+   * @param workerName how the log messages refer to the worker.
+   */
+  private[spark] class IdleTimeoutHandler(
+      worker: PythonWorker,
+      handle: Option[PythonWorkerHandle],
+      idleTimeoutSeconds: Long,
+      killOnIdleTimeout: Boolean,
+      context: Option[TaskContext],
+      loggerName: String,
+      workerName: String = "Python worker") extends Logging {
+
+    private[this] val idleTimeoutMillis: Long = TimeUnit.SECONDS.toMillis(idleTimeoutSeconds)
+    private[this] val workerNameMessage =
+      MessageWithContext(workerName, java.util.Collections.emptyMap[String, String]())
+    private[this] var pythonWorkerKilled: Boolean = false
+
+    override protected def logName: String = loggerName
+
+    /**
+     * Waits on the selector of the worker for at most the idle timeout, or without a limit if
+     * there is no idle timeout, and handles the idle timeout if the wait ran into it.
+     *
+     * @param hasInputs whether there is still input to send to the worker, for the log message.
+     */
+    def select(hasInputs: Boolean): Unit = {
+      val start = System.currentTimeMillis()
+      val selected = worker.selector.select(idleTimeoutMillis)
+      val end = System.currentTimeMillis()
+      if (selected == 0
+        // Avoid logging if no timeout or the selector doesn't wait for the idle timeout
+        // as it can return 0 in some case.
+        && idleTimeoutMillis > 0 && (end - start) >= idleTimeoutMillis) {
+        onIdleTimeout(hasInputs)
+      }
+    }
+
+    /**
+     * Called when no data arrived from the worker within the idle timeout.
+     *
+     * @param hasInputs whether there is still input to send to the worker, for the log message.
+     */
+    def onIdleTimeout(hasInputs: Boolean): Unit = {
+      if (pythonWorkerKilled) {
+        logWarning(
+          log"Waiting for " + workerNameMessage +
+          log" process to terminate after idle timeout: " +
+          pythonWorkerStatusMessageWithContext(handle, worker, hasInputs))
+      } else {
+        logWarning(
+          log"Idle timeout reached for " + workerNameMessage + log" (timeout: " +
+          log"${MDC(PYTHON_WORKER_IDLE_TIMEOUT, idleTimeoutSeconds)} seconds). " +
+          log"No data received from the worker process" +
+          (context match {
+            case Some(c) =>
+              log" - " + pythonWorkerStatusMessageWithContext(handle, worker, hasInputs) +
+              log" - ${MDC(TASK_NAME, taskIdentifier(c))}"
+            case None =>
+              log": " + pythonWorkerStatusMessageWithContext(handle, worker, hasInputs)
+          }))
+        if (killOnIdleTimeout) {
+          handle.foreach { handle =>
+            if (handle.isAlive()) {
+              logWarning(
+                log"Terminating " + workerNameMessage +
+                log" process due to idle timeout (timeout: " +
+                log"${MDC(PYTHON_WORKER_IDLE_TIMEOUT, idleTimeoutSeconds)} seconds)" +
+                (context match {
+                  case Some(c) => log" - ${MDC(TASK_NAME, taskIdentifier(c))}"
+                  case None => log""
+                }))
+              pythonWorkerKilled = handle.destroy()
+            }
+          }
+        }
+      }
+    }
+
+    /**
+     * Reads from the channel of the worker into `buf`, like `worker.channel.read(buf)`. Once
+     * the worker has been killed because of the idle timeout, the end of the stream and an
+     * IOException of the read that can come from the worker (see `isFailureOfPeer`) both throw
+     * a [[PythonWorkerException]] for the idle timeout: the connection of a killed worker can
+     * be reset instead of closed, for example when the worker had unread input. Any other
+     * failure of the read, or one with no kill, is thrown as is.
+     */
+    def read(buf: ByteBuffer): Int = {
+      val n = try {
+        worker.channel.read(buf)
+      } catch {
+        case e: IOException if causedByKill(e) =>
+          throw killedException(e)
+      }
+      throwIfKilledAtEndOfStream(n)
+      n
+    }
+
+    /**
+     * Writes `buf` to the channel of the worker, like `worker.channel.write(buf)`. Once the
+     * worker has been killed because of the idle timeout, an IOException of the write that can
+     * come from the worker (see `isFailureOfPeer`) throws a [[PythonWorkerException]] for the
+     * idle timeout. Any other failure of the write, or one with no kill, is thrown as is.
+     */
+    def write(buf: ByteBuffer): Int = {
+      try {
+        worker.channel.write(buf)
+      } catch {
+        case e: IOException if causedByKill(e) =>
+          throw killedException(e)
+      }
+    }
+
+    /**
+     * Runs `op`, a read from the blocking socket of the worker, and returns its result. If the
+     * read times out, the idle timeout is handled and the read is tried again, also while the
+     * killed worker is still terminating. Apart from that, it behaves like `read`.
+     */
+    def readBlocking(op: => Int): Int = {
+      var n = 0
+      var done = false
+      while (!done) {
+        try {
+          n = op
+          done = true
+        } catch {
+          // This case has to come first: SocketTimeoutException is an IOException as well.
+          case _: SocketTimeoutException =>
+            onIdleTimeout(hasInputs = true)
+          case e: IOException if causedByKill(e) =>
+            throw killedException(e)
+        }
+      }
+      throwIfKilledAtEndOfStream(n)
+      n
+    }
+
+    /**
+     * The idle timeout error, if this handler has killed the worker. It is for a caller that
+     * learns that the connection to the worker failed in another way than by a read or a write
+     * through this handler.
+     */
+    def errorIfKilled(): Option[PythonWorkerException] = {
+      if (pythonWorkerKilled) Some(killedException(null)) else None
+    }
+
+    /**
+     * Whether `e`, thrown by a read from or a write to the worker, is attributed to the idle
+     * timeout kill.
+     */
+    private def causedByKill(e: IOException): Boolean = {
+      pythonWorkerKilled && isFailureOfPeer(e)
+    }
+
+    private def throwIfKilledAtEndOfStream(n: Int): Unit = {
+      if (n == -1 && pythonWorkerKilled) {
+        throw killedException(null)
+      }
+    }
+
+    private def killedException(cause: Throwable): PythonWorkerException = {
+      new PythonWorkerException(withTerminationDiagnostics(
+        "Python worker process terminated due to idle timeout " +
+          s"(timeout: $idleTimeoutSeconds seconds)", handle), cause)
+    }
   }
 }
 
@@ -792,25 +1014,55 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       new MonitorThread(SparkEnv.get, worker, context, releasedOrClosed).start()
     }
 
-    // Return an iterator that read lines from the process's stdout
-    val dataIn = if (usePipelined) {
-      createPipelinedDataIn(worker, writer, handle, context)
+    // Both modes withhold row input until successful init receipt, so worker initialization
+    // no longer overlaps upstream input production. Python's init timestamp could preserve
+    // overlap but would lose the JVM receipt boundary; allowing pipelined rows before receipt
+    // would lose the guarantee that failed initialization pulls no rows. Accept this ordering
+    // tradeoff to keep both properties.
+    val readerInput = if (usePipelined) {
+      None
     } else {
-      new DataInputStream(new BufferedInputStream(
-        new ReaderInputStream(worker, writer, handle,
-          idleTimeoutSeconds, killOnIdleTimeout, context),
-        bufferSize))
+      Some(new ReaderInputStream(worker, writer, handle,
+        idleTimeoutSeconds, killOnIdleTimeout, context, inputEnabled = false))
+    }
+    val dataIn = readerInput match {
+      case Some(input) => new DataInputStream(new BufferedInputStream(input, bufferSize))
+      case None => createPipelinedDataIn(worker, writer, handle, context)
     }
     val stdoutIterator = newReaderIterator(
-      dataIn, writer, startTime, env, worker, handle, releasedOrClosed, context)
+      dataIn, writer, startTime, env, worker, handle, releasedOrClosed, context, readerInput)
+    if (usePipelined) {
+      initializePipelinedWorker(worker, writer, stdoutIterator, context)
+    }
+    // Return an iterator that reads the process's stdout after initialization.
     new InterruptibleIterator(context, stdoutIterator)
   }
 
+  /** Send setup on the writer thread while the task thread waits for init before allowing rows. */
+  private[python] def initializePipelinedWorker(
+      worker: PythonWorker,
+      writer: Writer,
+      reader: ReaderIterator,
+      context: TaskContext): Unit = {
+    context.killTaskIfInterrupted()
+    val initComplete = new CompletableFuture[Boolean]()
+    try {
+      // Enter the timed read while setup is being sent: SO_TIMEOUT does not bound writes.
+      BasePythonRunner.startPipelinedWriter(
+        new PipelinedWriterRunnable(worker, writer, bufferSize, context, initComplete), context)
+      initComplete.complete(reader.initialize())
+    } finally {
+      // Also release the writer if reading init fails or the task is interrupted.
+      initComplete.complete(false)
+    }
+  }
+
   /**
-   * Sets up pipelined mode: switches the socket to blocking mode, starts the writer
-   * thread, configures idle timeout, and returns a DataInputStream for reading output.
+   * Sets up pipelined mode: switches the socket to blocking mode and configures idle timeout.
+   * Returns a DataInputStream for reading output. The writer thread sends the command while
+   * the task thread reads init, then waits for successful receipt before producing rows.
    */
-  private def createPipelinedDataIn(
+  private[python] def createPipelinedDataIn(
       worker: PythonWorker,
       writer: Writer,
       handle: Option[PythonWorkerHandle],
@@ -832,81 +1084,38 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     worker.channel.configureBlocking(true)
     worker.refresh() // re-initializes (no selector in blocking mode)
 
-    BasePythonRunner.startPipelinedWriter(
-      new PipelinedWriterRunnable(worker, writer, bufferSize, context), context)
-
     // Unix domain socket channels expose no java.net.Socket, so socket() throws
     // UnsupportedOperationException and SO_TIMEOUT-based idle detection is unavailable.
     // Fall back to reading straight from the channel (no idle timeout), matching how sync
     // mode also guards its setSoTimeout calls behind !isUnixDomainSock.
     if (isUnixDomainSock) {
-      return new DataInputStream(
-        new BufferedInputStream(Channels.newInputStream(worker.channel), bufferSize))
+      return new DataInputStream(new BufferedInputStream(
+        Channels.newInputStream(worker.channel), bufferSize))
     }
 
     // Set socket read timeout for idle timeout detection in pipelined mode.
     // Always set explicitly (including 0 = no timeout) because reused workers may
     // retain a stale SO_TIMEOUT from a previous task that had a different setting.
+    // The config limits the idle timeout to what fits in an Int of milliseconds; toIntExact
+    // fails instead of wrapping around if that ever stops holding.
     worker.channel.socket().setSoTimeout(
-      if (idleTimeoutSeconds > 0) idleTimeoutSeconds.toInt * 1000 else 0)
+      Math.toIntExact(TimeUnit.SECONDS.toMillis(idleTimeoutSeconds)))
 
     // Wrap the socket InputStream to handle idle timeout, matching sync mode behavior:
     // - Log warning on each timeout
-    // - If killOnIdleTimeout=true: kill worker, then throw PythonWorkerException
+    // - If killOnIdleTimeout=true: kill worker, then throw PythonWorkerException once the
+    //   read ends or fails
     // - If killOnIdleTimeout=false: log only, retry read (continue waiting)
+    val idleTimeoutHandler = new IdleTimeoutHandler(
+      worker, handle, idleTimeoutSeconds, killOnIdleTimeout, Some(context), logName)
+    // So that the reader can tell a writer that failed because of the kill; see
+    // `ReaderIterator.throwIfWriterFailed`.
+    writer.pipelinedIdleTimeoutHandler = Some(idleTimeoutHandler)
     val socketInput = new InputStream {
       private val inner = worker.channel.socket().getInputStream
-      private var pythonWorkerKilled = false
-      override def read(): Int = doRead(() => inner.read())
+      override def read(): Int = idleTimeoutHandler.readBlocking(inner.read())
       override def read(b: Array[Byte], off: Int, len: Int): Int =
-        doRead(() => inner.read(b, off, len))
-      private def doRead(op: () => Int): Int = {
-        var result = 0
-        var retry = true
-        while (retry) {
-          try {
-            result = op()
-            retry = false
-          } catch {
-            case _: java.net.SocketTimeoutException =>
-              if (pythonWorkerKilled) {
-                logWarning(
-                  log"Waiting for Python worker process to terminate after idle timeout: " +
-                  pythonWorkerStatusMessageWithContext(
-                    handle, worker, hasInputs = true))
-              } else {
-                logWarning(
-                  log"Idle timeout reached for Python worker (timeout: " +
-                  log"${MDC(PYTHON_WORKER_IDLE_TIMEOUT, idleTimeoutSeconds)} seconds). " +
-                  log"No data received from the worker process - " +
-                  pythonWorkerStatusMessageWithContext(
-                    handle, worker, hasInputs = true) +
-                  log" - ${MDC(TASK_NAME, taskIdentifier(context))}")
-                if (killOnIdleTimeout) {
-                  handle.foreach { h =>
-                    if (h.isAlive()) {
-                      logWarning(
-                        log"Terminating Python worker process due to idle timeout " +
-                        log"(timeout: " +
-                        log"${MDC(PYTHON_WORKER_IDLE_TIMEOUT, idleTimeoutSeconds)} " +
-                        log"seconds) - ${MDC(TASK_NAME, taskIdentifier(context))}")
-                      pythonWorkerKilled = h.destroy()
-                    }
-                  }
-                }
-              }
-          }
-        }
-        if (result == -1 && pythonWorkerKilled) {
-          val base = "Python worker process terminated due to idle timeout " +
-            s"(timeout: $idleTimeoutSeconds seconds)"
-          val msg = handle.flatMap(_.terminationDiagnostics())
-            .map(error => s"$base: $error")
-            .getOrElse(base)
-          throw new PythonWorkerException(msg)
-        }
-        result
-      }
+        idleTimeoutHandler.readBlocking(inner.read(b, off, len))
     }
     new DataInputStream(new BufferedInputStream(socketInput, bufferSize))
   }
@@ -926,7 +1135,8 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       worker: PythonWorker,
       handle: Option[PythonWorkerHandle],
       releasedOrClosed: AtomicBoolean,
-      context: TaskContext): Iterator[OUT]
+      context: TaskContext,
+      readerInput: Option[ReaderInputStream]): ReaderIterator
 
   /**
    * Responsible for writing the data from the PythonRDD's parent iterator to the
@@ -940,6 +1150,7 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       context: TaskContext) {
 
     @volatile private var _exception: Throwable = _
+    @volatile private var _failedWritingToWorker: Boolean = false
 
     private val pythonIncludes = funcs.flatMap(_.funcs.flatMap(_.pythonIncludes.asScala)).toSet
     private val broadcastVars = funcs.flatMap(_.funcs.flatMap(_.broadcastVars.asScala))
@@ -947,10 +1158,30 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     /** Contains the throwable thrown while writing the parent iterator to the Python process. */
     def exception: Option[Throwable] = Option(_exception)
 
-    /** Records a throwable observed by an external collaborator (e.g. the pipelined writer). */
-    private[python] def setException(t: Throwable): Unit = {
+    /**
+     * Whether `exception` is an I/O failure of a write to the socket of the Python worker, as
+     * opposed to a failure to produce the input or a write to a channel that this side closed.
+     * Used to attribute pipelined writer failures to an idle-timeout kill.
+     */
+    def failedWritingToWorker: Boolean = _failedWritingToWorker
+
+    /**
+     * Records a throwable observed by an external collaborator (e.g. the pipelined writer).
+     *
+     * @param whileWritingToWorker whether `t` is an I/O failure of a write to the socket of the
+     *                             Python worker.
+     */
+    private[python] def setException(t: Throwable, whileWritingToWorker: Boolean): Unit = {
+      // Set the flag first, so that a reader that sees the exception also sees the flag.
+      _failedWritingToWorker = whileWritingToWorker
       _exception = t
     }
+
+    /**
+     * The handler of the idle timeout of the stream that reads from the worker in pipelined
+     * mode, if it has one. It is set and used only on the thread that reads from the worker.
+     */
+    private[python] var pipelinedIdleTimeoutHandler: Option[IdleTimeoutHandler] = None
 
     /**
      * Writes a command section to the stream connected to the Python worker.
@@ -964,6 +1195,7 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     def writeNextInputToStream(dataOut: DataOutputStream): Boolean
 
     def open(outputStream: DataOutputStream): Unit = Utils.logUncaughtExceptions {
+      var writingToWorker = false
       val isUnixDomainSock = authHelper.conf.get(PYTHON_UNIX_DOMAIN_SOCKET_ENABLED)
       lazy val sockPath = new File(
         authHelper.conf.get(PYTHON_UNIX_DOMAIN_SOCKET_DIR)
@@ -1077,6 +1309,7 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
 
         // The initialization message is complete, write it to the stream with its length.
         val messageBytes = buffer.toByteArray
+        writingToWorker = true
         outputStream.writeInt(SpecialLengths.START_OF_INIT_MESSAGE)
         outputStream.writeInt(messageBytes.length)
         outputStream.write(messageBytes)
@@ -1093,7 +1326,11 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
             // We must avoid throwing exceptions/NonFatals here, because the thread uncaught
             // exception handler will kill the whole executor (see
             // org.apache.spark.executor.Executor).
-            _exception = t
+            val peerFailure = t match {
+              case e: IOException => writingToWorker && isFailureOfPeer(e)
+              case _ => false
+            }
+            setException(t, whileWritingToWorker = peerFailure)
             if (worker.channel.isConnected) {
               Utils.tryLog(worker.channel.shutdownOutput())
             }
@@ -1146,12 +1383,23 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       worker: PythonWorker,
       handle: Option[PythonWorkerHandle],
       releasedOrClosed: AtomicBoolean,
-      context: TaskContext)
+      context: TaskContext,
+      readerInput: Option[ReaderInputStream])
     extends Iterator[OUT] {
 
     private var nextObj: OUT = _
     private var eos = false
     private var initialized = false
+    private var initResponseTimeMs = 0L
+
+    private lazy val initResponse = Try {
+      val error = BasePythonRunner.readInitResponseFrame(stream)
+      initResponseTimeMs = System.currentTimeMillis()
+      if (error.isEmpty) {
+        readerInput.foreach(_.enableInput())
+      }
+      error
+    }
 
     // Track batches and data size for logging
     protected var batchesProcessed: Long = 0
@@ -1186,25 +1434,20 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
      */
     protected def read(): OUT
 
+    /** Complete init before row production; report failures on the consumer's first pull. */
+    private[python] def initialize(): Boolean = initResponse.toOption.exists(_.isEmpty)
+
     /**
      * Waits for the worker's init response, which precedes all of its output, and throws the
      * error the worker reports if it failed to initialize. No output follows an init error.
      */
     private def handleInitResponse(): Unit = {
-      if (writer.exception.isDefined) {
-        throw writer.exception.get
-      }
+      throwIfWriterFailed()
       try {
-        stream.readInt() match {
-          case SpecialLengths.START_OF_INIT_RESPONSE =>
-            BasePythonRunner.readInitResponse(stream).foreach { error =>
-              logDebug(s"Python worker failed to initialize with ${error.errorClass} " +
-                s"(payload error: ${error.isPayloadError}) - ${taskIdentifier(context)}")
-              throw newPythonException(error.traceback)
-            }
-          case other =>
-            throw SparkException.internalError(
-              s"Expected the Python worker init response, but got $other")
+        initResponse.get.foreach { error =>
+          logDebug(s"Python worker failed to initialize with ${error.errorClass} " +
+            s"(payload error: ${error.isPayloadError}) - ${taskIdentifier(context)}")
+          throw newPythonException(error.traceback)
         }
       } catch handleException
       initialized = true
@@ -1227,7 +1470,7 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       // startTime. Use the later timestamp to exclude the worker's idle time from initialization.
       val pythonWorkerInitializationStartTime = math.max(startTime, bootTime)
       val boot = pythonWorkerInitializationStartTime - startTime
-      val init = initTime - pythonWorkerInitializationStartTime
+      val init = initResponseTimeMs - pythonWorkerInitializationStartTime
       val total = finishTime - startTime
       val finish = finishTime - initTime
       val calculatedMetrics = Map(
@@ -1288,18 +1531,66 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       eos = true
     }
 
+    /**
+     * Throws the failure of the writer, if it has recorded one. A `read()` calls this before
+     * it reads from the worker, so that it does not read on after the writer failed: the
+     * writer shuts down its output then, and a worker that takes the end of its input as the
+     * end of the data could finish normally.
+     *
+     * No read has failed at this point, so the idle timeout kill cannot show up as the failure
+     * of the reader the way it does in `handleException`. A read can also return output that
+     * the worker sent just before it was killed. If the pipelined writer failed writing to the
+     * worker and the idle timeout handler of the stream has killed the worker, this throws the
+     * idle timeout error instead, with the failure of the writer as suppressed.
+     */
+    protected def throwIfWriterFailed(): Unit = {
+      writer.exception.foreach { writerException =>
+        // As in `handleException`, the flag is read only after the exception was seen.
+        val idleTimeout = if (writer.failedWritingToWorker) {
+          writer.pipelinedIdleTimeoutHandler.flatMap(_.errorIfKilled())
+        } else {
+          None
+        }
+        idleTimeout match {
+          case Some(killed) =>
+            killed.addSuppressed(writerException)
+            throw killed
+          case None =>
+            throw writerException
+        }
+      }
+    }
+
     protected val handleException: PartialFunction[Throwable, OUT] = {
       case e: Exception if context.isInterrupted() =>
         logDebug("Exception thrown after task interruption", e)
         throw new TaskKilledException(context.getKillReason().getOrElse("unknown reason"))
 
       case e: Exception if writer.exception.isDefined =>
-        logError(log"Python worker exited unexpectedly (crashed) - " +
-          log"${MDC(TASK_NAME, taskIdentifier(context))}", e)
-        logError(log"This may have been caused by a prior exception - " +
-          log"${MDC(TASK_NAME, taskIdentifier(context))}",
-          writer.exception.get)
-        throw writer.exception.get
+        val writerException = writer.exception.get
+        e match {
+          // The flag is read only after the exception was seen, which makes this consistent
+          // with a writer that fails concurrently; see `Writer.setException`.
+          case killed: PythonWorkerException if writer.failedWritingToWorker =>
+            // The worker was killed because of the idle timeout while the pipelined writer
+            // was still sending input to it, so the writer failed as well. That failure is a
+            // result of the kill and not its cause: report the idle timeout. A writer that
+            // failed to produce the input takes precedence instead, since the worker may have
+            // stopped responding because of it.
+            // A read that calls itself passes the same exception through here once per level.
+            if (!killed.getSuppressed.contains(writerException)) {
+              killed.addSuppressed(writerException)
+            }
+            throw killed
+
+          case _ =>
+            logError(log"Python worker exited unexpectedly (crashed) - " +
+              log"${MDC(TASK_NAME, taskIdentifier(context))}", e)
+            logError(log"This may have been caused by a prior exception - " +
+              log"${MDC(TASK_NAME, taskIdentifier(context))}",
+              writerException)
+            throw writerException
+        }
 
       case e: IOException if !faultHandlerEnabled =>
         throw new SparkException(
@@ -1309,11 +1600,8 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
             "the better Python traceback.", e)
 
       case e: IOException =>
-        val base = "Python worker exited unexpectedly (crashed)"
-        val msg = handle.flatMap(_.terminationDiagnostics())
-          .map(error => s"$base: $error")
-          .getOrElse(base)
-        throw new SparkException(msg, e)
+        throw new SparkException(
+          withTerminationDiagnostics("Python worker exited unexpectedly (crashed)", handle), e)
     }
   }
 
@@ -1375,7 +1663,8 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       handle: Option[PythonWorkerHandle],
       idleTimeoutSeconds: Long,
       killOnIdleTimeout: Boolean,
-      context: TaskContext) extends InputStream {
+      context: TaskContext,
+      private var inputEnabled: Boolean = true) extends InputStream {
     private[this] var writerIfbhThreadLocalValue: Object = null
     private[this] val temp = new Array[Byte](1)
     private[this] val bufferStream = new DirectByteBufferOutputStream()
@@ -1397,6 +1686,11 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     writer.open(new DataOutputStream(writerStream))
     buffer = bufferStream.toByteBuffer
 
+    /** Allow row production after the caller finishes reading the init response. */
+    private[python] def enableInput(): Unit = {
+      inputEnabled = true
+    }
+
     override def read(): Int = {
       val n = read(temp)
       if (n <= 0) {
@@ -1407,8 +1701,8 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       }
     }
 
-    private[this] val idleTimeoutMillis: Long = TimeUnit.SECONDS.toMillis(idleTimeoutSeconds)
-    private[this] var pythonWorkerKilled: Boolean = false
+    private[this] val idleTimeoutHandler = new IdleTimeoutHandler(
+      worker, handle, idleTimeoutSeconds, killOnIdleTimeout, Some(context), logName)
 
     override def read(b: Array[Byte], off: Int, len: Int): Int = {
       // The code below manipulates the InputFileBlockHolder thread local in order
@@ -1441,43 +1735,21 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       //
       // This issue is subtle and several other alternative approaches were considered
       val buf = ByteBuffer.wrap(b, off, len)
+      if (inputEnabled && hasInput &&
+          (worker.selectionKey.interestOps() & SelectionKey.OP_WRITE) == 0) {
+        worker.selectionKey.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE)
+      }
       var n = 0
       while (n == 0) {
-        val start = System.currentTimeMillis()
-        val selected = worker.selector.select(idleTimeoutMillis)
-        val end = System.currentTimeMillis()
-        if (selected == 0
-          // Avoid logging if no timeout or the selector doesn't wait for the idle timeout
-          // as it can return 0 in some case.
-          && idleTimeoutMillis > 0 && (end - start) >= idleTimeoutMillis) {
-          if (pythonWorkerKilled) {
-            logWarning(
-              log"Waiting for Python worker process to terminate after idle timeout: " +
-              pythonWorkerStatusMessageWithContext(handle, worker, hasInput || buffer.hasRemaining))
-          } else {
-            logWarning(
-              log"Idle timeout reached for Python worker (timeout: " +
-              log"${MDC(PYTHON_WORKER_IDLE_TIMEOUT, idleTimeoutSeconds)} seconds). " +
-              log"No data received from the worker process - " +
-              pythonWorkerStatusMessageWithContext(
-                handle, worker, hasInput || buffer.hasRemaining) +
-              log" - ${MDC(TASK_NAME, taskIdentifier(context))}")
-            if (killOnIdleTimeout) {
-              handle.foreach { handle =>
-                if (handle.isAlive()) {
-                  logWarning(log"Terminating Python worker process due to idle timeout " +
-                    log"(timeout: ${MDC(PYTHON_WORKER_IDLE_TIMEOUT, idleTimeoutSeconds)} " +
-                    log"seconds) - ${MDC(TASK_NAME, taskIdentifier(context))}")
-                  pythonWorkerKilled = handle.destroy()
-                }
-              }
-            }
+        idleTimeoutHandler.select(hasInput || buffer.hasRemaining)
+        if (worker.selectionKey.isReadable) {
+          n = idleTimeoutHandler.read(buf)
+          if (!inputEnabled && n != 0) {
+            worker.selectionKey.interestOps(SelectionKey.OP_READ)
           }
         }
-        if (worker.selectionKey.isReadable) {
-          n = worker.channel.read(buf)
-        }
-        if (worker.selectionKey.isWritable) {
+        if (worker.selectionKey.isWritable && (inputEnabled ||
+            (n == 0 && (worker.selectionKey.interestOps() & SelectionKey.OP_WRITE) != 0))) {
           val mainIfbhThreadLocalValue = InputFileBlockHolder.getThreadLocalValue()
           // Check whether the writer's thread local value has diverged from its parent's value:
           if (writerIfbhThreadLocalValue eq null) {
@@ -1518,14 +1790,6 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
           }
         }
       }
-      if (n == -1 && pythonWorkerKilled) {
-        val base = "Python worker process terminated due to idle timeout " +
-          s"(timeout: $idleTimeoutSeconds seconds)"
-        val msg = handle.flatMap(_.terminationDiagnostics())
-          .map(error => s"$base: $error")
-          .getOrElse(base)
-        throw new PythonWorkerException(msg)
-      }
       n
     }
 
@@ -1556,7 +1820,14 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
 
     private def writeAdditionalInputToPythonWorker(): Unit = {
       try {
-        writeBufferedInputToPythonWorker()
+        if (!inputEnabled) {
+          idleTimeoutHandler.write(buffer)
+          if (!buffer.hasRemaining) {
+            worker.selectionKey.interestOps(SelectionKey.OP_READ)
+          }
+        } else {
+          writeBufferedInputToPythonWorker()
+        }
       } catch {
         case t: Throwable =>
           // Writing failed or the task was killed mid-write, so the close at the end of
@@ -1598,7 +1869,7 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
 
         // Try to write as much buffered data as possible to the socket.
         while (buffer.hasRemaining && acceptsInput) {
-          val n = worker.channel.write(buffer)
+          val n = idleTimeoutHandler.write(buffer)
           acceptsInput = n > 0
         }
       }
@@ -1616,8 +1887,9 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
    * socket in blocking mode. The task main thread simultaneously reads output from the same
    * socket. TCP sockets are full-duplex, so concurrent read() and write() from different
    * threads is safe -- they operate on independent OS-level buffers.
+   * This writer sends setup, then waits for the task thread's successful init receipt before rows.
    *
-   * This design achieves true pipeline parallelism without any inter-thread queues or locks:
+   * After initialization, input and output run in parallel without inter-thread queues or locks:
    *   Writer Thread:  serialize batch N  ->  channel.write(batch N)    [blocking]
    *   Reader Thread:  channel.read(output N-1)                        [blocking]
    *   Python:         read batch N-1  ->  compute  ->  write output  ->  read batch N
@@ -1637,7 +1909,8 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
       worker: PythonWorker,
       writer: Writer,
       bufferSize: Int,
-      context: TaskContext)
+      context: TaskContext,
+      initComplete: CompletableFuture[Boolean])
     extends Runnable {
 
     // Capture InputFileBlockHolder from the task thread so we can propagate it
@@ -1646,6 +1919,9 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     // don't inherit from the task thread.
     private val parentInputFileBlockHolder = InputFileBlockHolder.getThreadLocalValue()
 
+    // Whether a write to the socket of the worker failed. Only the writer thread uses it.
+    private var failedInSocketWrite = false
+
     override def run(): Unit = {
       var bufferStream: DirectByteBufferOutputStream = null
       try {
@@ -1653,6 +1929,13 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
         // upstream operators work correctly.
         TaskContext.setTaskContext(context)
         InputFileBlockHolder.setThreadLocalValue(parentInputFileBlockHolder)
+        context.killTaskIfInterrupted()
+        writer.open(new DataOutputStream(
+          new BufferedOutputStream(Channels.newOutputStream(worker.channel), bufferSize)))
+        if (writer.exception.isDefined || !initComplete.get() || context.isCompleted() ||
+            context.isInterrupted()) {
+          return
+        }
         bufferStream = new DirectByteBufferOutputStream(bufferSize)
         // The writer writes through a stream that does not close bufferStream: the Arrow writers
         // write through an interruptible channel, which the thread stopping this writer would
@@ -1660,10 +1943,6 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
         // CloseShieldOutputStream). bufferStream is closed only in the finally below.
         val writerStream = new CloseShieldOutputStream(bufferStream)
         var dataOut = new DataOutputStream(writerStream)
-
-        // Write command/metadata (partition index, task context, broadcasts, UDF definition).
-        writer.open(dataOut)
-        flushToSocket(bufferStream)
 
         // Write input data in a loop, batching into buffers of ~bufferSize.
         var hasInput = true
@@ -1693,7 +1972,7 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
           // InterruptedException and ClosedByInterruptException are matched above; what
           // remains here is genuine failure that needs to be propagated to the
           // reader through writer.exception + a socket EOF.
-          writer.setException(t)
+          writer.setException(t, whileWritingToWorker = failedInSocketWrite)
           // Shut down the socket output so Python receives EOF and terminates.
           // This unblocks the reader thread which is waiting on socket input:
           // Python will exit, closing its end of the socket, causing the reader's
@@ -1730,8 +2009,14 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
      */
     private def flushToSocket(bufferStream: DirectByteBufferOutputStream): Unit = {
       val buf = bufferStream.toByteBuffer
-      while (buf.hasRemaining) {
-        worker.channel.write(buf) // blocking write
+      try {
+        while (buf.hasRemaining) {
+          worker.channel.write(buf) // blocking write
+        }
+      } catch {
+        case e: IOException if isFailureOfPeer(e) =>
+          failedInSocketWrite = true
+          throw e
       }
       bufferStream.reset()
     }
@@ -1793,14 +2078,13 @@ private[spark] class PythonRunner(
       worker: PythonWorker,
       handle: Option[PythonWorkerHandle],
       releasedOrClosed: AtomicBoolean,
-      context: TaskContext): Iterator[Array[Byte]] = {
+      context: TaskContext,
+      readerInput: Option[ReaderInputStream]): ReaderIterator = {
     new ReaderIterator(
-      stream, writer, startTime, env, worker, handle, releasedOrClosed, context) {
+      stream, writer, startTime, env, worker, handle, releasedOrClosed, context, readerInput) {
 
       protected override def read(): Array[Byte] = {
-        if (writer.exception.isDefined) {
-          throw writer.exception.get
-        }
+        throwIfWriterFailed()
         try {
           stream.readInt() match {
             case length if length >= 0 =>

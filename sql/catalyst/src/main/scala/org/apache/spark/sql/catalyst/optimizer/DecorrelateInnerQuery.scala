@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.OUTER_REFERENCE
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DecimalType, IntegralType}
+import org.apache.spark.sql.types.{DecimalType, IntegralType, SqlObjectType}
 import org.apache.spark.util.collection.Utils
 
 /**
@@ -204,6 +204,15 @@ object DecorrelateInnerQuery extends PredicateHelper {
       } else {
         newExpr
       }
+    }
+  }
+
+  private[optimizer] def rejectObjectCorrelationKeys(keys: Iterable[Expression]): Unit = {
+    keys.find(_.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])).foreach { expr =>
+      throw QueryCompilationErrors.unsupportedCorrelatedReferenceDataTypeError(
+        expr = expr,
+        dataType = expr.dataType,
+        origin = expr.origin)
     }
   }
 
@@ -434,6 +443,8 @@ object DecorrelateInnerQuery extends PredicateHelper {
       // can be found from the join condition.
       if (domainAttrMap.size == domainAttrs.size) {
         val groupingExprs = domainAttrs.map(domainAttrMap)
+        // Domain joins group outer references, which OBJECT hashing does not support.
+        rejectObjectCorrelationKeys(groupingExprs)
         val aggregateExprs = groupingExprs.zip(domainAttrs).map {
           // Rebuild the aliases.
           case (inputAttr, outputAttr) => Alias(inputAttr, outputAttr.name)(outputAttr.exprId)
@@ -692,6 +703,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
               // In this case, offset can be computed over the inner query directly.
               (Offset(offset, newChild), joinCond, outerReferenceMap)
             } else {
+              rejectObjectCorrelationKeys(partitionFields)
               val orderByFields = replaceOuterReferences(ordering, outerReferenceMap)
 
               val rowNumber = WindowExpression(RowNumber(),
@@ -754,6 +766,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
                   (Limit(limit, Offset(offsetExpr, orderedChild)), joinCond, outerReferenceMap)
               }
             } else {
+              rejectObjectCorrelationKeys(partitionFields)
               val orderByFields = replaceOuterReferences(ordering, outerReferenceMap)
 
               val rowNumber = WindowExpression(RowNumber(),
@@ -794,6 +807,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
             val newPartitionSpec = replaceOuterReferences(partitionSpec, outerReferenceMap)
             val newOrderSpec = replaceOuterReferences(orderSpec, outerReferenceMap)
             val referencesToAdd = missingReferences(newProjectList, joinCond)
+            rejectObjectCorrelationKeys(referencesToAdd)
 
             val newWindow = Window(newProjectList ++ referencesToAdd,
               partitionSpec = newPartitionSpec ++ referencesToAdd,
@@ -811,6 +825,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
             val newAggExpr = replaceOuterInNamedExpressions(aggregateExpressions, outerReferenceMap)
             // Add all required domain attributes to both grouping and aggregate expressions.
             val referencesToAdd = missingReferences(newAggExpr, joinCond)
+            rejectObjectCorrelationKeys(referencesToAdd)
             val newAggregate = a.copy(
               groupingExpressions = newGroupingExpr ++ referencesToAdd,
               aggregateExpressions = newAggExpr ++ referencesToAdd,
@@ -856,7 +871,8 @@ object DecorrelateInnerQuery extends PredicateHelper {
             // 1) add a column `true AS alwaysTrue` to the result of the aggregate
             // 2) insert a left outer domain join between the outer query and this aggregate
             // 3) rewrite the original aggregate's output column using the default value of the
-            //    aggregate function and the alwaysTrue column.
+            //    aggregate function and the alwaysTrue column (wrapping the default in an
+            //    `EvalOnlyWhen` marker when it holds a lifted Python or external UDF; see below).
             //
             // For example, T1 left outer join T2' with `alwaysTrue` marker:
             // +---+------+------------+--------------------------------+
@@ -868,11 +884,15 @@ object DecorrelateInnerQuery extends PredicateHelper {
             if (groupingExpressions.isEmpty && handleCountBug) {
               // Evaluate the aggregate expressions with zero tuples.
               val resultMap = RewriteCorrelatedScalarSubquery.evalAggregateOnZeroTups(newAggregate)
+              val evalUdfConditionally = SQLConf.get.getConf(
+                SQLConf.DECORRELATE_INNER_QUERY_COUNT_BUG_EVAL_UDF_CONDITIONALLY_ENABLED)
               val alwaysTrue = Alias(Literal.TrueLiteral, "alwaysTrue")()
               val alwaysTrueRef = alwaysTrue.toAttribute.withNullability(true)
               val expressions = ArrayBuffer.empty[NamedExpression]
               // Create new aliases for aggregate expressions that have non-null default
-              // values and reconstruct the output with the `alwaysTrue` marker.
+              // values, or default values that can't be evaluated statically (see
+              // `RewriteCorrelatedScalarSubquery.tryEvalExpr`), and reconstruct the output with
+              // the `alwaysTrue` marker.
               val projectList = newAggregate.aggregateExpressions.map { a =>
                 resultMap.get(a.exprId) match {
                   // Aggregate expression is not subject to the count bug.
@@ -883,11 +903,21 @@ object DecorrelateInnerQuery extends PredicateHelper {
                     a.toAttribute.withNullability(true)
                   case Some(default) =>
                     assert(a.isInstanceOf[Alias], s"Cannot have non-aliased expression $a in " +
-                      s"aggregate that evaluates to non-null value with zero tuples.")
+                      s"aggregate that may not evaluate to null with zero tuples.")
                     val newAttr = a.newInstance()
                     val ref = newAttr.toAttribute.withNullability(true)
                     expressions += newAttr
-                    Alias(If(IsNull(alwaysTrueRef), default, ref), a.name)(a.exprId)
+                    val noMatch = IsNull(alwaysTrueRef)
+                    // Python and external UDFs are evaluated before this Project for every row
+                    // of the join, outside the If. Mark them so that they are evaluated only for
+                    // the rows that take this branch (unless turned off by the config above).
+                    val onZeroTups =
+                      if (evalUdfConditionally && EvalOnlyWhen.hasLiftedUDF(default)) {
+                        EvalOnlyWhen(noMatch, default)
+                      } else {
+                        default
+                      }
+                    Alias(If(noMatch, onZeroTups, ref), a.name)(a.exprId)
                 }
               }
               // Insert a placeholder left outer domain join between the outer query and
@@ -947,6 +977,9 @@ object DecorrelateInnerQuery extends PredicateHelper {
           case d: Distinct =>
             val (newChild, joinCond, outerReferenceMap) =
               decorrelate(d.child, parentOuterReferences, aggregated = true, underSetOp)
+            val addedReferences = (newChild.outputSet -- d.child.outputSet)
+              .intersect(AttributeSet(joinCond.flatMap(_.references)))
+            rejectObjectCorrelationKeys(addedReferences)
             (d.copy(child = newChild), joinCond, outerReferenceMap)
 
           case j @ Join(left, right, joinType, condition, _) =>

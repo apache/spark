@@ -1,0 +1,28 @@
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 9V74 80-Core Processor
+Short input, 4 alternatives:              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+Disabled: original RLIKE                             45             52           9          0.0       45129.3       1.0X
+Enabled: simplified Contains                         18             24           6          0.1       18358.4       2.5X
+
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 9V74 80-Core Processor
+Long input, 4 alternatives:               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+Disabled: original RLIKE                            908            917          10          0.0      908478.9       1.0X
+Enabled: simplified Contains                         15             16           1          0.1       14622.6      62.1X
+
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 9V74 80-Core Processor
+Short input, 32 alternatives:             Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+Disabled: original RLIKE                            119            122           2          0.0      119325.9       1.0X
+Enabled: simplified Contains                         19             20           1          0.1       19311.4       6.2X
+
+OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS on Linux 7.0.0-1020-azure
+AMD EPYC 9V74 80-Core Processor
+Long input, 32 alternatives:              Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+Disabled: original RLIKE                           5408           5437          41          0.0     5408166.3       1.0X
+Enabled: simplified Contains                         23             27           5          0.0       23165.0     233.5X
+

@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.microsToMillis
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.unsafe.types.CalendarInterval
 import org.apache.spark.util.AccumulatorV2
 
@@ -102,9 +103,13 @@ case class EventTimeWatermarkExec(
 
   sparkContext.register(eventTimeStats)
 
+  // Read when the plan is built, as in WatermarkSupport.
+  private val readWindowEnd: Boolean = conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
+
   override protected def doExecute(): RDD[InternalRow] = {
+    val eventTimeMicros = EventTimeWatermarkExec.eventTimeValue(eventTime, readWindowEnd)
     child.execute().mapPartitions { iter =>
-      val getEventTime = UnsafeProjection.create(eventTime :: Nil, child.output)
+      val getEventTime = UnsafeProjection.create(eventTimeMicros :: Nil, child.output)
       iter.map { row =>
         eventTimeStats.add(microsToMillis(getEventTime(row).getLong(0)))
         row
@@ -120,6 +125,20 @@ case class EventTimeWatermarkExec(
 
   override protected def withNewChildInternal(newChild: SparkPlan): EventTimeWatermarkExec =
     copy(child = newChild)
+}
+
+object EventTimeWatermarkExec {
+  /**
+   * The event time, in microseconds, that a watermark on `eventTime` tracks. With
+   * `readWindowEnd`, the value of [[SQLConf.STREAMING_WATERMARK_READ_WINDOW_END]], it is the end
+   * of the window for a window struct column, as for state eviction in [[WatermarkSupport]].
+   * dropDuplicatesWithinWatermark reads here the event time from which it computes the expiry it
+   * stores, so that its expiries move with the conf as the watermark does. State eviction,
+   * late-row predicates and stream-stream join state format V4 also follow the conf through
+   * [[WatermarkSupport.windowEndOrdinal]] and [[WatermarkSupport.windowEndField]].
+   */
+  def eventTimeValue(eventTime: Attribute, readWindowEnd: Boolean): Expression =
+    if (readWindowEnd) WatermarkSupport.eventTimeValue(eventTime, readWindowEnd) else eventTime
 }
 
 /**
@@ -138,10 +157,14 @@ case class UpdateEventTimeColumnExec(
     eventTimeWatermarkForLateEvents: Option[Long],
     child: SparkPlan) extends UnaryExecNode {
 
+  // Read when the plan is built, as in WatermarkSupport.
+  private val readWindowEnd: Boolean = conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
+
   override protected def doExecute(): RDD[InternalRow] = {
+    val eventTimeMicros = EventTimeWatermarkExec.eventTimeValue(eventTime, readWindowEnd)
     child.execute().mapPartitions[InternalRow] { dataIterator =>
       val watermarkExpression = WatermarkSupport.watermarkExpression(
-        Some(eventTime), eventTimeWatermarkForLateEvents)
+        Some(eventTime), eventTimeWatermarkForLateEvents, readWindowEnd)
 
       if (watermarkExpression.isEmpty) {
         // watermark should always be defined in this node.
@@ -157,7 +180,8 @@ case class UpdateEventTimeColumnExec(
           if (predicate.eval(row)) {
             // child node emitted a row which is older than current watermark
             // this is not allowed
-            val boundEventTimeExpression = bindReference[Expression](eventTime, child.output)
+            val boundEventTimeExpression =
+              bindReference[Expression](eventTimeMicros, child.output)
             val eventTimeProjection = UnsafeProjection.create(boundEventTimeExpression)
             val rowEventTime = eventTimeProjection(row)
             throw QueryExecutionErrors.emittedRowsAreOlderThanWatermark(

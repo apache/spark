@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeUtils;
 import org.apache.spark.sql.catalyst.util.STUtils;
 import org.apache.spark.sql.util.ArrowUtils;
 import org.apache.spark.sql.types.*;
+import org.apache.spark.unsafe.Platform;
 import org.apache.spark.unsafe.types.BinaryView;
 import org.apache.spark.unsafe.types.CalendarInterval;
 import org.apache.spark.unsafe.types.TimestampNanosVal;
@@ -58,6 +59,10 @@ public class ArrowColumnVector extends ColumnVector {
   @Override
   public int numNulls() {
     return accessor.getNullCount();
+  }
+
+  boolean hasNull(int rowId, int count) {
+    return accessor.hasNull(rowId, count);
   }
 
   @Override
@@ -110,6 +115,48 @@ public class ArrowColumnVector extends ColumnVector {
   @Override
   public double getDouble(int rowId) {
     return accessor.getDouble(rowId);
+  }
+
+  @Override
+  public boolean[] getBooleans(int rowId, int count) {
+    if (getClass() != ArrowColumnVector.class) return super.getBooleans(rowId, count);
+    return accessor.getBooleans(rowId, count);
+  }
+
+  @Override
+  public byte[] getBytes(int rowId, int count) {
+    if (getClass() != ArrowColumnVector.class) return super.getBytes(rowId, count);
+    return accessor.getBytes(rowId, count);
+  }
+
+  @Override
+  public short[] getShorts(int rowId, int count) {
+    if (getClass() != ArrowColumnVector.class) return super.getShorts(rowId, count);
+    return accessor.getShorts(rowId, count);
+  }
+
+  @Override
+  public int[] getInts(int rowId, int count) {
+    if (getClass() != ArrowColumnVector.class) return super.getInts(rowId, count);
+    return accessor.getInts(rowId, count);
+  }
+
+  @Override
+  public long[] getLongs(int rowId, int count) {
+    if (getClass() != ArrowColumnVector.class) return super.getLongs(rowId, count);
+    return accessor.getLongs(rowId, count);
+  }
+
+  @Override
+  public float[] getFloats(int rowId, int count) {
+    if (getClass() != ArrowColumnVector.class) return super.getFloats(rowId, count);
+    return accessor.getFloats(rowId, count);
+  }
+
+  @Override
+  public double[] getDoubles(int rowId, int count) {
+    if (getClass() != ArrowColumnVector.class) return super.getDoubles(rowId, count);
+    return accessor.getDoubles(rowId, count);
   }
 
   @Override
@@ -287,6 +334,39 @@ public class ArrowColumnVector extends ColumnVector {
       return vector.getNullCount();
     }
 
+    final boolean hasNull(int rowId, int count) {
+      if (count == 0) {
+        return false;
+      }
+      ArrowBuf validity = vector.getValidityBuffer();
+      int end = rowId + count - 1;
+      int first = rowId >> 3;
+      int last = end >> 3;
+      validity.checkBytes(first, last + 1);
+      long address = validity.memoryAddress();
+      int firstMask = (0xFF << (rowId & 7)) & 0xFF;
+      int lastMask = 0xFF >> (7 - (end & 7));
+      if (first == last) {
+        int mask = firstMask & lastMask;
+        return (Platform.getByte(null, address + first) & mask) != mask;
+      }
+      if ((Platform.getByte(null, address + first) & firstMask) != firstMask) {
+        return true;
+      }
+      int i = first + 1;
+      for (; i + 8 <= last; i += 8) {
+        if (Platform.getLong(null, address + i) != -1L) {
+          return true;
+        }
+      }
+      for (; i < last; i++) {
+        if (Platform.getByte(null, address + i) != (byte) -1) {
+          return true;
+        }
+      }
+      return (Platform.getByte(null, address + last) & lastMask) != lastMask;
+    }
+
     final void close() {
       vector.close();
     }
@@ -317,6 +397,81 @@ public class ArrowColumnVector extends ColumnVector {
 
     double getDouble(int rowId) {
       throw SparkUnsupportedOperationException.apply();
+    }
+
+    // Arrow's get(int) throws for a null slot, so the accessors that read with it override
+    // these to read only the non-null slots.
+    boolean[] getBooleans(int rowId, int count) {
+      boolean[] res = new boolean[count];
+      for (int i = 0; i < count; i++) {
+        res[i] = getBoolean(rowId + i);
+      }
+      return res;
+    }
+
+    byte[] getBytes(int rowId, int count) {
+      byte[] res = new byte[count];
+      for (int i = 0; i < count; i++) {
+        res[i] = getByte(rowId + i);
+      }
+      return res;
+    }
+
+    short[] getShorts(int rowId, int count) {
+      short[] res = new short[count];
+      for (int i = 0; i < count; i++) {
+        res[i] = getShort(rowId + i);
+      }
+      return res;
+    }
+
+    int[] getInts(int rowId, int count) {
+      int[] res = new int[count];
+      for (int i = 0; i < count; i++) {
+        res[i] = getInt(rowId + i);
+      }
+      return res;
+    }
+
+    long[] getLongs(int rowId, int count) {
+      long[] res = new long[count];
+      for (int i = 0; i < count; i++) {
+        res[i] = getLong(rowId + i);
+      }
+      return res;
+    }
+
+    float[] getFloats(int rowId, int count) {
+      float[] res = new float[count];
+      for (int i = 0; i < count; i++) {
+        res[i] = getFloat(rowId + i);
+      }
+      return res;
+    }
+
+    double[] getDoubles(int rowId, int count) {
+      double[] res = new double[count];
+      for (int i = 0; i < count; i++) {
+        res[i] = getDouble(rowId + i);
+      }
+      return res;
+    }
+
+    // The address of a bitmap, after checking that it holds the bits of the rows.
+    static long bitmapAddress(ArrowBuf bitmap, int rowId, int count) {
+      bitmap.checkBytes(rowId >> 3, (rowId + count + 7L) >> 3);
+      return bitmap.memoryAddress();
+    }
+
+    // The address of the value of rowId, after checking that the buffer holds the values of the
+    // rows.
+    static long dataAddress(ArrowBuf data, int rowId, int count, int width) {
+      data.checkBytes((long) rowId * width, ((long) rowId + count) * width);
+      return data.memoryAddress() + (long) rowId * width;
+    }
+
+    static boolean isSet(long bitmap, int index) {
+      return (Platform.getByte(null, bitmap + (index >> 3)) & (1 << (index & 7))) != 0;
     }
 
     CalendarInterval getInterval(int rowId) {
@@ -361,6 +516,17 @@ public class ArrowColumnVector extends ColumnVector {
     final boolean getBoolean(int rowId) {
       return accessor.get(rowId) == 1;
     }
+
+    @Override
+    final boolean[] getBooleans(int rowId, int count) {
+      boolean[] res = new boolean[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = bitmapAddress(accessor.getDataBuffer(), rowId, count);
+      for (int i = 0; i < count; i++) {
+        res[i] = isSet(validity, rowId + i) && isSet(data, rowId + i);
+      }
+      return res;
+    }
   }
 
   static class ByteAccessor extends ArrowVectorAccessor {
@@ -375,6 +541,17 @@ public class ArrowColumnVector extends ColumnVector {
     @Override
     final byte getByte(int rowId) {
       return accessor.get(rowId);
+    }
+
+    @Override
+    final byte[] getBytes(int rowId, int count) {
+      byte[] res = new byte[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 1);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getByte(null, data + i);
+      }
+      return res;
     }
   }
 
@@ -391,6 +568,17 @@ public class ArrowColumnVector extends ColumnVector {
     final short getShort(int rowId) {
       return accessor.get(rowId);
     }
+
+    @Override
+    final short[] getShorts(int rowId, int count) {
+      short[] res = new short[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 2);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getShort(null, data + 2L * i);
+      }
+      return res;
+    }
   }
 
   static class IntAccessor extends ArrowVectorAccessor {
@@ -405,6 +593,17 @@ public class ArrowColumnVector extends ColumnVector {
     @Override
     final int getInt(int rowId) {
       return accessor.get(rowId);
+    }
+
+    @Override
+    final int[] getInts(int rowId, int count) {
+      int[] res = new int[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 4);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getInt(null, data + 4L * i);
+      }
+      return res;
     }
   }
 
@@ -421,6 +620,17 @@ public class ArrowColumnVector extends ColumnVector {
     final long getLong(int rowId) {
       return accessor.get(rowId);
     }
+
+    @Override
+    final long[] getLongs(int rowId, int count) {
+      long[] res = new long[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 8);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getLong(null, data + 8L * i);
+      }
+      return res;
+    }
   }
 
   static class FloatAccessor extends ArrowVectorAccessor {
@@ -436,6 +646,17 @@ public class ArrowColumnVector extends ColumnVector {
     final float getFloat(int rowId) {
       return accessor.get(rowId);
     }
+
+    @Override
+    final float[] getFloats(int rowId, int count) {
+      float[] res = new float[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 4);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getFloat(null, data + 4L * i);
+      }
+      return res;
+    }
   }
 
   static class DoubleAccessor extends ArrowVectorAccessor {
@@ -450,6 +671,17 @@ public class ArrowColumnVector extends ColumnVector {
     @Override
     final double getDouble(int rowId) {
       return accessor.get(rowId);
+    }
+
+    @Override
+    final double[] getDoubles(int rowId, int count) {
+      double[] res = new double[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 8);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getDouble(null, data + 8L * i);
+      }
+      return res;
     }
   }
 
@@ -616,6 +848,17 @@ public class ArrowColumnVector extends ColumnVector {
     final int getInt(int rowId) {
       return accessor.get(rowId);
     }
+
+    @Override
+    final int[] getInts(int rowId, int count) {
+      int[] res = new int[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 4);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getInt(null, data + 4L * i);
+      }
+      return res;
+    }
   }
 
   static class TimestampAccessor extends ArrowVectorAccessor {
@@ -630,6 +873,17 @@ public class ArrowColumnVector extends ColumnVector {
     @Override
     final long getLong(int rowId) {
       return accessor.get(rowId);
+    }
+
+    @Override
+    final long[] getLongs(int rowId, int count) {
+      long[] res = new long[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 8);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getLong(null, data + 8L * i);
+      }
+      return res;
     }
   }
 
@@ -646,6 +900,17 @@ public class ArrowColumnVector extends ColumnVector {
     final long getLong(int rowId) {
       return accessor.get(rowId);
     }
+
+    @Override
+    final long[] getLongs(int rowId, int count) {
+      long[] res = new long[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 8);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getLong(null, data + 8L * i);
+      }
+      return res;
+    }
   }
 
   static class TimeNanoAccessor extends ArrowVectorAccessor {
@@ -660,6 +925,17 @@ public class ArrowColumnVector extends ColumnVector {
     @Override
     final long getLong(int rowId) {
       return accessor.get(rowId);
+    }
+
+    @Override
+    final long[] getLongs(int rowId, int count) {
+      long[] res = new long[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 8);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getLong(null, data + 8L * i);
+      }
+      return res;
     }
   }
 
@@ -847,6 +1123,17 @@ public class ArrowColumnVector extends ColumnVector {
     int getInt(int rowId) {
       return accessor.get(rowId);
     }
+
+    @Override
+    final int[] getInts(int rowId, int count) {
+      int[] res = new int[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 4);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getInt(null, data + 4L * i);
+      }
+      return res;
+    }
   }
 
   static class DurationAccessor extends ArrowVectorAccessor {
@@ -861,6 +1148,17 @@ public class ArrowColumnVector extends ColumnVector {
     @Override
     final long getLong(int rowId) {
       return DurationVector.get(accessor.getDataBuffer(), rowId);
+    }
+
+    @Override
+    final long[] getLongs(int rowId, int count) {
+      long[] res = new long[count];
+      long validity = bitmapAddress(accessor.getValidityBuffer(), rowId, count);
+      long data = dataAddress(accessor.getDataBuffer(), rowId, count, 8);
+      for (int i = 0; i < count; i++) {
+        if (isSet(validity, rowId + i)) res[i] = Platform.getLong(null, data + 8L * i);
+      }
+      return res;
     }
   }
 

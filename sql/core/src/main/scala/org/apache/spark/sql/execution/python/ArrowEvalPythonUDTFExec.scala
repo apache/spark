@@ -46,7 +46,7 @@ case class ArrowEvalPythonUDTFExec(
     resultAttrs: Seq[Attribute],
     child: SparkPlan,
     evalType: Int)
-  extends EvalPythonUDTFExec with PythonSQLMetrics {
+  extends EvalPythonUDTFExec with PythonPhaseMetrics {
 
   private val batchSize = conf.arrowMaxRecordsPerBatch
   private val sessionLocalTimeZone = conf.sessionLocalTimeZone
@@ -101,6 +101,10 @@ case class ArrowEvalPythonUDTFExec(
       flattenedBatch.rowIterator().asScala
     }
   }
+
+  override def withRequiredChildOutput(
+      requiredChildOutput: Seq[Attribute]): ArrowEvalPythonUDTFExec =
+    copy(requiredChildOutput = requiredChildOutput)
 
   override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
     copy(child = newChild)

@@ -84,6 +84,43 @@ object DataTypeUtils {
   }
 
   /**
+   * Checks that the fields of every STRUCT inside an OBJECT have the names that `read` declares, as
+   * [[canWrite]] does for a write that matches columns by name. The LEGACY store assignment policy
+   * does not call [[canWrite]], and the cast of an OBJECT converts such a STRUCT by position.
+   * No types are compared. The names of the OBJECT attributes are left to the assignment cast.
+   */
+  def checkStructNamesInObjects(
+      tableName: String,
+      write: DataType,
+      read: DataType,
+      resolver: Resolver,
+      context: String,
+      inObject: Boolean = false): Unit = {
+    def check(w: DataType, r: DataType, name: String, inObject: Boolean): Unit =
+      checkStructNamesInObjects(tableName, w, r, resolver, s"$context.$name", inObject)
+
+    (write, read) match {
+      case (ArrayType(w, _), ArrayType(r, _)) => check(w, r, "element", inObject)
+      case (MapType(wKey, wValue, _), MapType(rKey, rValue, _)) =>
+        check(wKey, rKey, "key", inObject)
+        check(wValue, rValue, "value", inObject)
+      case (SqlObjectType(writeFields), SqlObjectType(readFields)) =>
+        writeFields.zip(readFields).foreach { case (w, r) =>
+          check(w.dataType, r.dataType, r.name, inObject = true)
+        }
+      case (StructType(writeFields), StructType(readFields)) =>
+        writeFields.zip(readFields).zipWithIndex.foreach { case ((w, r), i) =>
+          if (inObject && !resolver(w.name, r.name) && !isSparkGeneratedName(w.name)) {
+            throw QueryCompilationErrors.incompatibleDataToTableUnexpectedColumnNameError(
+              tableName, context, i, r.name, w.name)
+          }
+          check(w.dataType, r.dataType, r.name, inObject)
+        }
+      case _ =>
+    }
+  }
+
+  /**
    * Returns true if the write data type can be read using the read data type.
    *
    * The write type is compatible with the read type if:
@@ -151,6 +188,18 @@ object DataTypeUtils {
           keyCompatible && valueCompatible
         }
 
+      // The attribute names of an OBJECT are checked also when the columns are matched by position.
+      case (SqlObjectType(writeFields), SqlObjectType(readFields)) =>
+        writeFields.zip(readFields).zipWithIndex.foreach { case ((wField, rField), i) =>
+          if (!resolver(wField.name, rField.name)) {
+            throw QueryCompilationErrors.incompatibleDataToTableUnexpectedColumnNameError(
+              tableName, context, i, rField.name, wField.name)
+          }
+        }
+        canWrite(
+          tableName, StructType(writeFields), StructType(readFields), byName, resolver, context,
+          storeAssignmentPolicy, addError, ansiStoreAssignmentCastCheck)
+
       case (StructType(writeFields), StructType(readFields)) =>
         var fieldCompatible = true
         readFields.zip(writeFields).zipWithIndex.foreach {
@@ -215,6 +264,11 @@ object DataTypeUtils {
       case (w, r) if DataTypeUtils.sameType(w, r) && !w.isInstanceOf[NullType] =>
         true
 
+      // A FILE of any mode is stored as a FILE EXTERNAL: the file is external to the table that
+      // stores it, and the value does not change.
+      case (_: FileType, FileType(FileTypeMode.EXTERNAL)) =>
+        true
+
       // If write-side data type is a user-defined type, check with its underlying data type.
       case (w, r) if w.isInstanceOf[UserDefinedType[_]] && !r.isInstanceOf[UserDefinedType[_]] =>
         canWrite(tableName, w.asInstanceOf[UserDefinedType[_]].sqlType, r, byName, resolver,
@@ -235,7 +289,7 @@ object DataTypeUtils {
           // - Long/decimal -> timestamp can silently overflow.
           // - Variant -> complex types doesn't enforce nested field non-nullability.
           case (LongType | _: DecimalType, TimestampType) |
-               (VariantType, _: StructType | _: ArrayType | _: MapType) =>
+               (VariantType, StructLike(_) | _: ArrayType | _: MapType) =>
             throw QueryCompilationErrors.incompatibleDataToTableCannotSafelyCastError(
               tableName, context, w.catalogString, r.catalogString)
           // - Building a variant from TIME or nanosecond timestamps isn't supported, whether the

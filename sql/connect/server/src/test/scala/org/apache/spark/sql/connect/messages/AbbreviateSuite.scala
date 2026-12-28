@@ -16,6 +16,8 @@
  */
 package org.apache.spark.sql.connect.messages
 
+import java.util.Locale
+
 import scala.jdk.CollectionConverters._
 
 import com.google.protobuf.ByteString
@@ -328,6 +330,24 @@ class AbbreviateSuite extends SparkFunSuite {
           }
         }
       }
+    }
+  }
+
+  test("SPARK-62755: Abbreviator should not depend on the default locale") {
+    val sql = proto.SQL.newBuilder().setQuery("x".repeat(2000)).build()
+    val udf = proto.PythonUDF
+      .newBuilder()
+      .setCommand(ByteString.copyFromUtf8("x".repeat(2000)))
+      .build()
+    val originalLocale = Locale.getDefault
+    try {
+      Locale.setDefault(Locale.GERMANY)
+      val truncatedSql = ProtoUtils.abbreviate(sql, 16)
+      val truncatedUdf = ProtoUtils.abbreviate(udf)
+      assert(truncatedSql.getQuery === "x".repeat(16) + "[truncated(size=2,000)]")
+      assert(truncatedUdf.getCommand.toStringUtf8 === "x".repeat(8) + "[truncated(size=2,000)]")
+    } finally {
+      Locale.setDefault(originalLocale)
     }
   }
 }
