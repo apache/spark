@@ -225,12 +225,14 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
   @volatile private var lostStageId: Option[Int] = None
   private val deferredStageIds = new HashSet[Int]()
   private val deferredReplays = new ArrayBuffer[StageFailed]()
+  private val classifiedStageSets = new ArrayBuffer[Set[Int]]()
 
   val taskScheduler = new TaskScheduler() {
     val executorsPendingDecommission = new HashMap[String, ExecutorDecommissionState]
     override private[scheduler] def classifyPipelinedFailure(
         stageIds: scala.collection.Set[Int],
         failure: Option[StageFailed]): PipelinedFailure = {
+      classifiedStageSets += stageIds.toSet
       if (lostStageId.exists(stageIds.contains)) {
         PipelinedFailure.GroupLost
       } else if (deferredStageIds.exists(stageIds.contains)) {
@@ -494,6 +496,7 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     cancelledStages.clear()
     deferredStageIds.clear()
     deferredReplays.clear()
+    classifiedStageSets.clear()
     cacheLocations.clear()
     results.clear()
     securityMgr = new SecurityManager(sc.getConf)
@@ -9215,41 +9218,50 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
   }
 
-  for (lostIdx <- 0 until 3) {
-    test("SPARK-63032: peer failure deferral classifies all dependent jobs and preserves " +
-        s"GroupLost on replay (lost job index: $lostIdx)") {
-      // Three jobs share producerRdd across distinct pipelined shuffles. Varying lostIdx across
-      // all three guarantees GroupLost is visited both before and after Deferred regardless of
-      // activeJobs HashSet order, while two Deferred jobs verify a single replay is queued.
+  for (lostVisitIdx <- 0 until 3) {
+    test("SPARK-63032: pipelined peer failure deferral classifies all dependent jobs and " +
+        s"preserves GroupLost on replay (lost visit index: $lostVisitIdx)") {
+      // Three jobs share producerRdd across distinct pipelined shuffles. activeJobs is a HashSet
+      // over identity hashCode, so pick the GroupLost job by abortStage's actual visit order to
+      // cover GroupLost visited before, between, and after Deferred jobs, and assert the visit
+      // sequence directly.
       val producerRdd = new MyRDD(sc, 2, Nil)
-      val jobs = (0 until 3).map { _ =>
+      val listeners = new HashMap[Int, SimpleListener]()
+      for (_ <- 0 until 3) {
         val dep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
         val consumerRdd = new MyRDD(sc, 2, List(dep), tracker = mapOutputTracker)
         val listener = new SimpleListener
-        submit(consumerRdd, Array(0, 1), listener = listener)
-        val consumerTs =
-          taskSets.find(ts => scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd).get
-        (consumerTs.stageId, listener)
+        listeners(submit(consumerRdd, Array(0, 1), listener = listener)) = listener
       }
       val producerTs = taskSets.head
-      lostStageId = Some(jobs(lostIdx)._1)
-      deferredStageIds ++= jobs.indices.filter(_ != lostIdx).map(i => jobs(i)._1)
+      val visitOrder = scheduler.activeJobs.filter(j => listeners.contains(j.jobId)).toSeq
+      assert(visitOrder.size === 3)
+      val expectedSets = visitOrder.map(j => scheduler.jobIdToStageIds(j.jobId).toSet)
+      val lostJob = visitOrder(lostVisitIdx)
+      val deferredJobs = visitOrder.patch(lostVisitIdx, Nil, 1)
+      lostStageId = Some(lostJob.finalStage.id)
+      deferredStageIds ++= deferredJobs.map(_.finalStage.id)
+      classifiedStageSets.clear()
       try {
         failed(producerTs, "Connection reset by peer")
-        assert(jobs.forall(_._2.failure == null))
+        assert(listeners.values.forall(_.failure == null))
+        assert(classifiedStageSets.toSeq === expectedSets)
         assert(deferredReplays.size === 1)
         lostStageId = None
         deferredStageIds.clear()
+        classifiedStageSets.clear()
         runEvent(deferredReplays.head)
-        assert(jobs(lostIdx)._2.failure.isInstanceOf[PipelinedGroupLostException])
-        for (i <- jobs.indices if i != lostIdx) {
-          assert(jobs(i)._2.failure.getClass == classOf[SparkException])
-          assert(jobs(i)._2.failure.getMessage.contains("Connection reset by peer"))
+        assert(classifiedStageSets.toSeq === expectedSets.patch(lostVisitIdx, Nil, 1))
+        assert(listeners(lostJob.jobId).failure.isInstanceOf[PipelinedGroupLostException])
+        for (job <- deferredJobs) {
+          assert(listeners(job.jobId).failure.getClass == classOf[SparkException])
+          assert(listeners(job.jobId).failure.getMessage.contains("Connection reset by peer"))
         }
       } finally {
         lostStageId = None
         deferredStageIds.clear()
         deferredReplays.clear()
+        classifiedStageSets.clear()
       }
       sc.listenerBus.waitUntilEmpty(10000)
       assertDataStructuresEmpty()
