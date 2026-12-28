@@ -247,6 +247,7 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
 
       val rdd2 = sc.parallelize(1Lto 2L, 2).map { _ => new Array[Byte](halfStorageSize) }
       rdd2.persist(StorageLevels.MEMORY_ONLY).count()
+      sc.listenerBus.waitUntilEmpty(1000L)
 
       val ui = sc.ui.get
       var storageJson = getJson(ui, "storage/rdd")
@@ -268,6 +269,8 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
       // rdd1 keeps 2 blocks in disk and loads 1 block into memory.
       // rdd2 drops 1 block from memory.
       rdd1.count()
+      sc.listenerBus.waitUntilEmpty(1000L)
+
       storageJson = getJson(ui, "storage/rdd")
       storageJson.children.length should be (1)
       assert((storageJson.children.head \ "id").extract[Int] == rdd1Id)
@@ -277,6 +280,8 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
       // rdd1 keeps 2 blocks in disk and drops 1 block from memory.
       // rdd2 loads 1 block into memory.
       rdd2.count()
+      sc.listenerBus.waitUntilEmpty(1000L)
+
       storageJson = getJson(ui, "storage/rdd")
       storageJson.children.length should be (2)
       assert((storageJson.children.head \ "id").extract[Int] == rdd1Id)
