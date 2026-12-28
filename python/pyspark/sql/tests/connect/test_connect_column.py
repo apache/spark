@@ -499,14 +499,20 @@ class SparkConnectColumnTests(ReusedMixedTestCase, PandasOnSparkTestUtils):
         with self.connect_conf({"spark.sql.uuidType.enabled": "true"}):
             for data, schema in [
                 (ids.storage, UuidType()),
-                (ids, BinaryType()),
                 (ids, StringType()),
-                (nested, ArrayType(BinaryType())),
             ]:
                 with self.assertRaisesRegex(PySparkTypeError, "CANNOT_CONVERT_TYPE"):
                     self.connect.createDataFrame(
                         pa.table({"id": data}), StructType().add("id", schema)
                     )
+            for data, schema, expected in [
+                (ids, BinaryType(), bytes(16)),
+                (nested, ArrayType(BinaryType()), [bytes(16)]),
+            ]:
+                df = self.connect.createDataFrame(
+                    pa.table({"id": data}), StructType().add("id", schema)
+                )
+                self.assertEqual(df.first()[0], expected)
 
     def test_literal_integers(self):
         cdf = self.connect.range(0, 1)

@@ -21,7 +21,7 @@ from typing import IO, Any, Callable, Iterable, Iterator, List, Tuple, Union
 
 import pyarrow as pa
 
-from pyspark.errors import PySparkAssertionError, PySparkRuntimeError
+from pyspark.errors import PySparkAssertionError, PySparkNotImplementedError, PySparkRuntimeError
 from pyspark.logger.worker_io import capture_outputs
 from pyspark.serializers import (
     read_bool,
@@ -41,6 +41,8 @@ from pyspark.sql.pandas.types import to_arrow_schema
 from pyspark.sql.types import (
     BinaryType,
     StructType,
+    UuidType,
+    _has_type,
     _parse_datatype_json_string,
 )
 from pyspark.sql.worker.utils import check_pushdown_not_disabled, worker_run
@@ -69,6 +71,11 @@ class RowsToArrowConverter:
         supported_types: str = "tuple, list, `pyspark.sql.types.Row`, `pyarrow.RecordBatch`",
         method: str = "read",
     ):
+        if _has_type(return_type, UuidType):
+            raise PySparkNotImplementedError(
+                errorClass="NOT_IMPLEMENTED",
+                messageParameters={"feature": "Returning UUID values from Python data sources"},
+            )
         self.pa_schema = to_arrow_schema(return_type, timezone="UTC")
         self.column_names = return_type.fieldNames()
         self.column_converters = [

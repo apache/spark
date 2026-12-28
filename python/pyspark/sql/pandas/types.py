@@ -410,10 +410,10 @@ def to_arrow_type(
 
 
 def _uuid_storage_type(at: "pa.DataType", *, for_pandas: bool = False) -> "pa.DataType":
-    """Replace arrow.uuid leaves with their storage type for PyArrow's nested builders.
+    """Replace arrow.uuid leaves with binary types PyArrow can build or convert.
 
-    PyArrow 18+ supports the extension in IPC, but cannot build nested extension arrays
-    from Python values or convert lists of extension values directly to pandas.
+    The default uses fixed_size_binary(16) storage for nested builders. With for_pandas=True
+    use variable-width binary, since pandas cannot convert lists of fixed-size binary values.
     """
     import pyarrow as pa
 
@@ -432,23 +432,85 @@ def _uuid_storage_type(at: "pa.DataType", *, for_pandas: bool = False) -> "pa.Da
     return at
 
 
+def _has_arrow_uuid(at: "pa.DataType") -> bool:
+    import pyarrow as pa
+
+    if pa.types.is_dictionary(at):
+        return _has_arrow_uuid(at.value_type)
+    return isinstance(at, pa.UuidType) or any(
+        _has_arrow_uuid(at.field(i).type) for i in range(at.num_fields)
+    )
+
+
+def _align_arrow_uuid_containers(source: "pa.DataType", target: "pa.DataType") -> "pa.DataType":
+    """Match the pandas column's containers to the Spark schema before localizing timestamps.
+
+    Keep the original leaf types, including timestamp units and time zones, until localization.
+    """
+    import pyarrow as pa
+
+    if source == target:
+        return source
+    if pa.types.is_dictionary(source):
+        return pa.dictionary(
+            source.index_type,
+            _align_arrow_uuid_containers(source.value_type, target),
+            ordered=source.ordered,
+        )
+    if pa.types.is_list(target) and (
+        pa.types.is_list(source)
+        or pa.types.is_large_list(source)
+        or pa.types.is_fixed_size_list(source)
+    ):
+        child = _align_arrow_uuid_containers(source.value_type, target.value_type)
+        return pa.list_(target.value_field.with_type(child))
+    if pa.types.is_map(source) and pa.types.is_map(target):
+        return pa.map_(
+            target.key_field.with_type(
+                _align_arrow_uuid_containers(source.key_type, target.key_type)
+            ),
+            target.item_field.with_type(
+                _align_arrow_uuid_containers(source.item_type, target.item_type)
+            ),
+            keys_sorted=source.keys_sorted,
+        )
+    if pa.types.is_struct(source) and pa.types.is_struct(target):
+        fields = []
+        for field in target:
+            index = source.get_field_index(field.name)
+            if index < 0:
+                return source
+            fields.append(
+                field.with_type(_align_arrow_uuid_containers(source[index].type, field.type))
+            )
+        return pa.struct(fields)
+    return source
+
+
 def _check_arrow_uuid_conversion(source: "pa.DataType", target: "pa.DataType") -> None:
-    """Prevent Arrow casts from silently adding or dropping the UUID extension."""
+    """Allow UUID storage to be read as binary, but never infer UUIDs from a binary cast."""
     import pyarrow as pa
 
     if source == target or pa.types.is_null(source):
         return
     if pa.types.is_dictionary(source):
         _check_arrow_uuid_conversion(source.value_type, target)
+    elif isinstance(source, pa.UuidType) and (
+        pa.types.is_binary(target) or pa.types.is_large_binary(target)
+    ):
+        # An explicit binary schema was supported before Spark had a UUID type.
+        return
     elif isinstance(source, pa.UuidType) or isinstance(target, pa.UuidType):
         raise PySparkTypeError(
             errorClass="CANNOT_CONVERT_TYPE",
             messageParameters={"from_type": str(source), "to_type": str(target)},
         )
+    elif pa.types.is_map(source) and pa.types.is_map(target):
+        _check_arrow_uuid_conversion(source.key_type, target.key_type)
+        _check_arrow_uuid_conversion(source.item_type, target.item_type)
     elif pa.types.is_struct(source) and pa.types.is_struct(target):
         for field in target:
-            index = source.get_field_index(field.name)
-            if index >= 0:
+            for index in source.get_all_field_indices(field.name):
                 _check_arrow_uuid_conversion(source[index].type, field.type)
     else:
         for i in range(min(source.num_fields, target.num_fields)):

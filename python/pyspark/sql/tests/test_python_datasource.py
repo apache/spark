@@ -843,6 +843,26 @@ class BasePythonDataSourceTestsMixin:
 
         self.spark.dataSource.register(TestDataSource)
 
+    @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+    def test_uuid_data_source_results(self):
+        import uuid
+
+        from pyspark.sql.types import ArrayType, UuidType
+
+        with mock.patch.dict(os.environ, {"SPARK_PYTHON_RUNTIME": "PYTHON_WORKER"}):
+            from pyspark.sql.worker.plan_data_source_read import RowsToArrowConverter
+
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            schema = StructType().add("ids", ArrayType(UuidType()))
+            with self.assertRaisesRegex(PySparkNotImplementedError, "NOT_IMPLEMENTED.*UUID"):
+                RowsToArrowConverter(schema, lambda: "test").convert([([uuid.UUID(int=1)],)])
+            self.register_data_source(
+                read_func=lambda schema, partition: iter([(uuid.UUID(int=1),)]), output="id uuid"
+            )
+            with self.assertRaisesRegex(PythonException, "NOT_IMPLEMENTED.*UUID"):
+                # Keep the output schema readable by older Connect clients.
+                self.spark.read.format("test").load().selectExpr("CAST(id AS STRING)").collect()
+
     def test_data_source_read_output_tuple(self):
         self.register_data_source(read_func=lambda schema, partition: iter([(0, 1)]))
         df = self.spark.read.format("test").load()

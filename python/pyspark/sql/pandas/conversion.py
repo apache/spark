@@ -35,9 +35,11 @@ from pyspark.errors import AnalysisException, PySparkTypeError, PySparkValueErro
 from pyspark.errors.exceptions.captured import unwrap_spark_exception
 from pyspark.sql.pandas.serializers import ArrowCollectSerializer
 from pyspark.sql.pandas.types import (
+    _align_arrow_uuid_containers,
     _check_arrow_array_timestamps_localize,
     _check_arrow_uuid_conversion,
     _dedup_names,
+    _has_arrow_uuid,
     _infer_pandas_special_types,
     _uuid_storage_type,
     _without_file_refs,
@@ -121,9 +123,16 @@ def create_arrow_array_from_pandas(
                 series = pd.Series(pa.Array.from_pandas(series).to_pylist(), dtype=object)
         else:
             _check_arrow_uuid_conversion(source_type, arrow_type)
-            if spark_type is not None and _has_type(spark_type, UuidType):
+            if spark_type is not None and (
+                _has_type(spark_type, UuidType) or _has_arrow_uuid(source_type)
+            ):
+                # Keep UUID-to-binary conversions in Arrow. Pandas cannot materialize
+                # nested UUID extension values on all supported PyArrow versions.
                 array = pa.Array.from_pandas(series, safe=safecheck)
-                # Apply the same session time zone as direct Arrow input before the cast.
+                # The localizer traverses plain lists and matches struct fields by position.
+                aligned_type = _align_arrow_uuid_containers(array.type, arrow_type)
+                if array.type != aligned_type:
+                    array = array.cast(aligned_type, safe=safecheck)
                 return _check_arrow_array_timestamps_localize(
                     array, spark_type, True, timezone
                 ).cast(arrow_type, safe=safecheck)

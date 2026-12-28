@@ -34,7 +34,12 @@ from abc import ABCMeta, abstractmethod
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional, Tuple
 
-from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueError
+from pyspark.errors import (
+    PySparkNotImplementedError,
+    PySparkRuntimeError,
+    PySparkTypeError,
+    PySparkValueError,
+)
 from pyspark.eval_handlers._base import BatchEvalTypeHandler, EvalTypeHandler
 from pyspark.eval_handlers._typing import UDTF, InputBatch, OutputBatch, UDTFInstance
 from pyspark.eval_handlers.utils import wrap_kwargs_support
@@ -60,7 +65,9 @@ from pyspark.sql.types import (
     Row,
     StructField,
     StructType,
+    UuidType,
     _create_row,
+    _has_type,
 )
 from pyspark.util import PythonEvalType
 
@@ -857,6 +864,11 @@ class ArrowUDTFHandler(
         import pyarrow as pa
 
         super().__init__(udf_descs, runner_conf, eval_conf)
+        if _has_type(self._udtf_desc.return_type, UuidType):
+            raise PySparkNotImplementedError(
+                errorClass="NOT_IMPLEMENTED",
+                messageParameters={"feature": "Returning UUID values from Arrow UDTFs"},
+            )
         arrow_return_type = to_arrow_type(
             self._udtf_desc.return_type,
             timezone="UTC",

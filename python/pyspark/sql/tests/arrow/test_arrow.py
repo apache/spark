@@ -2024,6 +2024,57 @@ class ArrowTests(ArrowTestsMixin, ReusedSQLTestCase):
                     df.selectExpr("s.id", "unix_seconds(s.ts)").first(), (uuid.UUID(int=0), epoch)
                 )
 
+    def test_uuid_arrow_backed_nested_timestamps(self):
+        ids = pa.array([bytes(16)], type=pa.binary(16)).cast(pa.uuid())
+        noon = datetime.datetime(2025, 1, 15, 12)
+        ts = pa.array([noon], type=pa.timestamp("us"))
+        utc = pa.array([noon.replace(tzinfo=datetime.timezone.utc)], type=pa.timestamp("us", "UTC"))
+        nanos = pa.array([1736942400123456789], type=pa.timestamp("ns"))
+
+        def record(times):
+            return pa.StructArray.from_arrays([ids, times], names=["id", "ts"])
+
+        def large(child):
+            return pa.LargeListArray.from_arrays([0, 1], child)
+
+        pairs = "s array<struct<id: uuid, ts: timestamp>>"
+        cases = [
+            (pa.ListArray.from_arrays([0, 1], record(ts)), pairs, "s[0].ts", 1736960400000000),
+            (large(record(ts)), pairs, "s[0].ts", 1736960400000000),
+            (pa.FixedSizeListArray.from_arrays(record(ts), 1), pairs, "s[0].ts", 1736960400000000),
+            (large(record(utc)), pairs, "s[0].ts", 1736942400000000),
+            (large(record(nanos)), pairs, "s[0].ts", 1736960400123456),
+            (
+                record(large(ts)),
+                "s struct<id: uuid, ts: array<timestamp>>",
+                "s.ts[0]",
+                1736960400000000,
+            ),
+        ]
+        reordered = pa.StructArray.from_arrays([ts, ids], names=["ts", "id"])
+        try:
+            reordered.cast(record(ts).type)
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError):
+            # Older PyArrow versions reject reordered structs.
+            pass
+        else:
+            cases.append((reordered, "s struct<id: uuid, ts: timestamp>", "s.ts", 1736960400000000))
+
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.session.timeZone": "America/New_York",
+                "spark.sql.execution.arrow.pyspark.enabled": True,
+                "spark.sql.execution.arrow.pyspark.fallback.enabled": False,
+                "spark.sql.execution.pandas.convertToArrowArraySafely": True,
+            }
+        ):
+            for values, schema, expr, expected in cases:
+                with self.subTest(source=values.type):
+                    pdf = pa.table({"s": values}).to_pandas(types_mapper=pd.ArrowDtype)
+                    df = self.spark.createDataFrame(pdf, schema)
+                    self.assertEqual(df.selectExpr(f"unix_micros({expr})").first()[0], expected)
+
     def test_uuid_pandas_dict_as_map(self):
         ids = pa.array([bytes(16)], type=pa.binary(16)).cast(pa.uuid())
         table = pa.table({"m": pa.StructArray.from_arrays([ids], names=["a"])})
@@ -2140,11 +2191,70 @@ class ArrowTests(ArrowTestsMixin, ReusedSQLTestCase):
             with self.assertRaises(PySparkTypeError):
                 self.spark.createDataFrame(binary, "id UUID")
             ids = pa.table({"id": binary.column(0).cast(pa.uuid())})
-            with self.assertRaises(PySparkTypeError):
-                self.spark.createDataFrame(ids, "id BINARY")
+            with self.assertRaisesRegex(PySparkTypeError, "CANNOT_CONVERT_TYPE"):
+                self.spark.createDataFrame(ids, "id STRING")
             nested = pa.table({"ids": [[value.bytes]]})
             with self.assertRaises(PySparkTypeError):
                 self.spark.createDataFrame(nested, "ids ARRAY<UUID>")
+
+    def test_uuid_arrow_explicit_binary_schema(self):
+        value = uuid.UUID(int=1)
+        ids = pa.array([value.bytes], type=pa.binary(16)).cast(pa.uuid())
+        nested = pa.ListArray.from_arrays([0, 1], ids)
+        for enabled in (True, False):
+            with self.sql_conf(
+                {
+                    "spark.sql.uuidType.enabled": enabled,
+                    "spark.sql.execution.arrow.pyspark.enabled": True,
+                    "spark.sql.execution.arrow.pyspark.fallback.enabled": False,
+                }
+            ):
+                for array, schema, expected in [
+                    (ids, "id BINARY", value.bytes),
+                    (nested, "id ARRAY<BINARY>", [value.bytes]),
+                ]:
+                    table = pa.table({"id": array})
+                    for data in (table, table.to_pandas(types_mapper=pd.ArrowDtype)):
+                        with self.subTest(enabled=enabled, schema=schema, source=type(data)):
+                            self.assertEqual(
+                                self.spark.createDataFrame(data, schema).first()[0], expected
+                            )
+
+    def test_uuid_arrow_backed_pandas_rejects_coercion(self):
+        raw = pa.array([bytes(16)], type=pa.binary(16))
+        with self.sql_conf(
+            {
+                "spark.sql.uuidType.enabled": True,
+                "spark.sql.execution.arrow.pyspark.enabled": True,
+                "spark.sql.execution.arrow.pyspark.fallback.enabled": False,
+            }
+        ):
+            for data, schema in [
+                (raw, "id UUID"),
+                (raw.cast(pa.uuid()), "id STRING"),
+                (pa.StructArray.from_arrays([raw], names=["a"]), "id MAP<STRING, UUID>"),
+            ]:
+                with self.subTest(schema=schema):
+                    pdf = pa.table({"id": data}).to_pandas(types_mapper=pd.ArrowDtype)
+                    with self.assertRaisesRegex(PySparkTypeError, "CANNOT_CONVERT_TYPE"):
+                        self.spark.createDataFrame(pdf, schema)
+
+    def test_uuid_arrow_map_and_struct_names(self):
+        raw = pa.array([bytes(16)], type=pa.binary(16))
+
+        def named_map(values):
+            t = pa.map_(pa.field("k", pa.string(), nullable=False), pa.field("v", values.type))
+            return pa.MapArray.from_arrays([0, 1], pa.array(["a"]), values, type=t)
+
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            for data, schema in [
+                (named_map(raw), "m MAP<STRING, UUID>"),
+                (named_map(raw.cast(pa.uuid())), "m MAP<STRING, STRING>"),
+                (pa.StructArray.from_arrays([raw, raw], names=["id", "id"]), "m STRUCT<id: UUID>"),
+            ]:
+                with self.subTest(schema=schema):
+                    with self.assertRaisesRegex(PySparkTypeError, "CANNOT_CONVERT_TYPE"):
+                        self.spark.createDataFrame(pa.table({"m": data}), schema)
 
     def test_uuid_arrow_udf_results(self):
         from pyspark.sql.functions import pandas_udf

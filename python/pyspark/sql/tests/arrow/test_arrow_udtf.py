@@ -33,6 +33,17 @@ if have_pyarrow:
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
 class ArrowUDTFTestsMixin:
+    def test_arrow_udtf_uuid_result(self):
+        @arrow_udtf(returnType="id uuid")
+        class BinaryId:
+            def eval(self) -> Iterator["pa.Table"]:
+                yield pa.table({"id": pa.array([bytes(16)], type=pa.binary(16))})
+
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            with self.assertRaisesRegex(PythonException, "NOT_IMPLEMENTED.*UUID"):
+                # Keep the output schema readable by older Connect clients.
+                BinaryId().selectExpr("CAST(id AS STRING)").collect()
+
     def test_arrow_udtf_data_conversion_error(self):
         from pyspark.sql.functions import udtf
 

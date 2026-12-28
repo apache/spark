@@ -2111,6 +2111,8 @@ class ArrowToPandasConversion:
         if schema is None:
             schema = from_arrow_schema(batch.schema)
 
+        # Check each batch here so every pandas conversion path shares the same guard,
+        # including stateful handlers and Arrow-optimized Python UDFs and UDTFs.
         if _has_type(schema, UuidType):
             raise PySparkNotImplementedError(
                 errorClass="NOT_IMPLEMENTED",
