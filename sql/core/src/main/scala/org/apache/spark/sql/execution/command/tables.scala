@@ -43,10 +43,11 @@ import org.apache.spark.sql.connector.catalog.{TableCatalog, V1Table, V1View}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.TableIdentifierHelper
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.CommandExecutionMode
-import org.apache.spark.sql.execution.datasources.{DataSource, DataSourceUtils}
+import org.apache.spark.sql.execution.datasources.{DataSource, DataSourceUtils, FileFormat}
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
 import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
+import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.execution.datasources.v2.csv.CSVDataSourceV2
 import org.apache.spark.sql.execution.datasources.v2.json.JsonDataSourceV2
 import org.apache.spark.sql.execution.datasources.v2.orc.OrcDataSourceV2
@@ -135,8 +136,13 @@ case class CreateTableLikeCommand(
       val providerClass = if (DDLUtils.isHiveTable(newProvider)) None else {
         newProvider.map(DataSource.lookupDataSource(_, conf))
       }
+      val isFileSource = providerClass.exists { cls =>
+        classOf[FileFormat].isAssignableFrom(cls) ||
+          classOf[FileDataSourceV2].isAssignableFrom(cls)
+      }
+      val writeSchema = if (isFileSource) sourceTableDesc.dataSchema else newTableSchema
       DataSourceUtils.checkUuidWrite(
-        newProvider.getOrElse(DDLUtils.HIVE_PROVIDER), newTableSchema, conf, providerClass)
+        newProvider.getOrElse(DDLUtils.HIVE_PROVIDER), writeSchema, conf, providerClass)
     }
     val newTableDesc =
       CatalogTable(

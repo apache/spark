@@ -96,6 +96,8 @@ object Cast extends QueryErrorsBase {
     case (NullType, _) => true
 
     case (UuidType, _: StringType) | (_: StringType, UuidType) => true
+    case (UuidType, VariantType) | (VariantType, UuidType) =>
+      variant.VariantGet.checkDataType(UuidType)
     case (UuidType, _) | (_, UuidType) => false
 
     // Geospatial types cannot be cast to/from other data types.
@@ -199,6 +201,9 @@ object Cast extends QueryErrorsBase {
               resolvableNullability(fromField.nullable || (fromField.dataType == VariantType),
                 toField.nullable)
         }
+
+    // Other casts between OBJECT types need a tag, see `canCastMatchingObjects`.
+    case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
     // A FILE casts to a FILE of unknown mode: the value does not change.
@@ -408,17 +413,15 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
-   * Whether casting `from` to `to` converts a UUID: true for a cast from UUID to any other type
-   * or from a character type (STRING, CHAR or VARCHAR) to UUID, at any nesting level inside
-   * arrays, maps and structs, and for a cast from a type containing UUID to a type of another
-   * shape. It reports no other conversion to UUID: the cast predicates allow NULL to UUID and
-   * reject the rest, such as INT or BINARY to UUID. Every implicit conversion to a declared type
-   * (table insertion, DECLARE, SET, FETCH INTO and SQL function binding) must reject the casts
-   * this method reports.
+   * Whether a cast converts a UUID to another type, parses character data as a UUID, or
+   * extracts a UUID from a VARIANT, including inside arrays, maps and structs. NULL to UUID
+   * is allowed. Every implicit conversion to a declared type (table insertion, DECLARE, SET,
+   * FETCH INTO and SQL function binding) must reject the casts this method reports.
    */
   private[sql] def convertsUuid(from: DataType, to: DataType): Boolean = (from, to) match {
     case (UuidType, t) => t != UuidType
     case (_: StringType, UuidType) => true
+    case (VariantType, t) => t.existsRecursively(_ == UuidType)
     case (ArrayType(s, _), ArrayType(t, _)) => convertsUuid(s, t)
     case (MapType(sk, sv, _), MapType(tk, tv, _)) =>
       convertsUuid(sk, tk) || convertsUuid(sv, tv)
@@ -441,7 +444,9 @@ object Cast extends QueryErrorsBase {
    * types. Names are compared case-insensitively whatever `spark.sql.caseSensitive` is set to:
    * the coercion already matched them under the session's setting, and a plan analyzed under one
    * setting, such as a view body, must stay valid when this check runs again under the other.
-   * This is not part of `canCast`, which implicit casts also use.
+   * This is not part of `canCast`, which implicit casts also use and which only accepts OBJECT
+   * types that differ in field metadata and in values that become nullable, also nested ones
+   * (`UpCastRule.onlyWidensNullability`).
    */
   private def canCastForObjectEquality(from: DataType, to: DataType): Boolean =
     (from, to) match {
@@ -558,6 +563,8 @@ object Cast extends QueryErrorsBase {
     case (NullType, _) => true
 
     case (UuidType, _: StringType) | (_: StringType, UuidType) => true
+    case (UuidType, VariantType) | (VariantType, UuidType) =>
+      variant.VariantGet.checkDataType(UuidType)
     case (UuidType, _) | (_, UuidType) => false
 
     // Geospatial types cannot be cast to/from other data types.
@@ -669,6 +676,9 @@ object Cast extends QueryErrorsBase {
                 fromField.nullable || forceNullable(fromField.dataType, toField.dataType),
                 toField.nullable)
         }
+
+    // Other casts between OBJECT types need a tag, see `canCastMatchingObjects`.
+    case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
     // A FILE casts to a FILE of unknown mode: the value does not change.
@@ -2293,7 +2303,8 @@ case class Cast(
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
         case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
         // OBJECT values are struct-shaped rows. Only a user CAST (SPARK-62168), an assignment
-        // (SPARK-62167) or the equality coercion (SPARK-62160) casts between OBJECTs, and
+        // (SPARK-62167), the equality coercion (SPARK-62160) or a change of field metadata or
+        // nullability, also of nested values (SPARK-62183), casts between OBJECTs, and
         // `checkInputDataTypes` checks that the attributes match by name and order.
         case SqlObjectType(fields) if from.isInstanceOf[SqlObjectType] =>
           castStruct(StructType(from.asInstanceOf[SqlObjectType].fields), StructType(fields))

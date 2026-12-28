@@ -1835,6 +1835,22 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT CAST(object('a', 1) AS OBJECT<a INT>) AS o
+-- !query schema
+struct<o:object<a:int>>
+-- !query output
+{"a":1}
+
+
+-- !query
+SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT>>) AS l
+-- !query schema
+struct<l:array<object<a:int>>>
+-- !query output
+[{"a":1}]
+
+
+-- !query
 SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>)
 -- !query schema
 struct<CAST(object(a, 1) AS OBJECT<a: BIGINT>):object<a:bigint>>

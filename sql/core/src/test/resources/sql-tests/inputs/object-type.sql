@@ -212,6 +212,9 @@ SELECT object('a', 1) > object('a', 2);
 SELECT object('a', 1) >= object('a', 2);
 SELECT o FROM (SELECT object('a', 1) AS o) ORDER BY o;
 
+-- A CAST can make attributes nullable.
+SELECT CAST(object('a', 1) AS OBJECT<a INT>) AS o;
+SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT>>) AS l;
 -- Explicit CAST between OBJECT types with the same attribute names in the same order.
 SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>);
