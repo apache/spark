@@ -238,14 +238,19 @@ class UISeleniumSuite extends SparkFunSuite with WebBrowser with Matchers {
 
   test("SPARK-29319: loading rdd on and off memory using disk is reflected") {
     withSpark(newSparkContext(master = "local-cluster[1,1,1024]")) { sc =>
-      val halfStorageSize = 256 * 1024 * 1024
+      def halfStorageSize: Int = {
+        SparkEnv.get.memoryManager.maxOnHeapStorageMemory.toInt / 2
+      }
 
       // Create 2 similar RDDs with 2 partitions each. Each partition memory size is slightly larger
-      // than half of total storage meaning that no 2 partitions can be in memory at the same time.
-      val rdd1 = sc.parallelize(1Lto 2L, 2).map { _ => new Array[Byte](halfStorageSize) }
+      // than half of the maximum storage size meaning that no 2 partitions can be in memory at the
+      // same time. In fact, the memory store reserves UNROLL_MEMORY_GROWTH_FACTOR times the
+      // required memory size for each partition, which for the default factor of 1.5 is still less
+      // than the maximum storage size.
+      val rdd1 = sc.parallelize(1L to 2L, 2).map { _ => new Array[Byte](halfStorageSize) }
       rdd1.persist(StorageLevels.MEMORY_AND_DISK).count()
 
-      val rdd2 = sc.parallelize(1Lto 2L, 2).map { _ => new Array[Byte](halfStorageSize) }
+      val rdd2 = sc.parallelize(1L to 2L, 2).map { _ => new Array[Byte](halfStorageSize) }
       rdd2.persist(StorageLevels.MEMORY_ONLY).count()
       sc.listenerBus.waitUntilEmpty(1000L)
 
