@@ -19,14 +19,17 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 from pyspark import pandas as ps
+from pyspark.errors import PySparkTypeError
 from pyspark.pandas.typedef.typehints import (
     extension_dtypes_available,
     extension_float_dtypes_available,
     extension_object_dtypes_available,
 )
 from pyspark.pandas.utils import is_testing
+from pyspark.sql.types import DoubleType
 from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
@@ -486,6 +489,55 @@ class FrameConstructorMixin:
         with self.assertRaisesRegex(ValueError, err_msg):
             # test ps.DataFrame with pd.MultiIndex
             ps.DataFrame(data=psdf, index=pdf.index)
+
+    def test_creation_mixed_types(self):
+        # SPARK-63117: mixed Python types that Arrow fails to convert raise a clear error.
+        for data, type_names in [
+            ([True, 0], "bool, int"),
+            ([0, True], "bool, int"),
+            ([True, None, 0], "bool, int"),
+            ([True, 0.5], "bool, float"),
+            ([1, "a"], "int, str"),
+            (["a", 1], "int, str"),
+        ]:
+            with self.subTest(data=data):
+                for column_name, create in [
+                    ("c0", lambda: ps.DataFrame({"c0": data})),
+                    ("c0", lambda: ps.Series(data, name="c0")),
+                    ("__index_level_0__", lambda: ps.Index(data)),
+                    (
+                        "__index_level_0__",
+                        lambda: ps.from_pandas(pd.DataFrame({"a": range(len(data))}, index=data)),
+                    ),
+                ]:
+                    with self.assertRaises(PySparkTypeError) as pe:
+                        create()
+                    self.check_error(
+                        exception=pe.exception,
+                        errorClass="CANNOT_INFER_TYPE_FOR_MIXED_VALUES",
+                        messageParameters={
+                            "column_name": column_name,
+                            "data_types": type_names,
+                        },
+                    )
+
+        # Object columns that Arrow can convert are still supported.
+        for data in [[True, False], [True, None], [1, 2.5]]:
+            with self.subTest(data=data):
+                psser = ps.Series(pd.Series(data, dtype="object"))
+                self.assertEqual(psser.to_pandas().tolist(), data)
+
+        # A boolean after a float is still converted to float. Check the types as well, because
+        # 1.0 == True in Python.
+        psser = ps.Series([0.5, True])
+        self.assertEqual(psser.spark.data_type, DoubleType())
+        values = psser.to_pandas().tolist()
+        self.assertEqual(values, [0.5, 1.0])
+        self.assertEqual([type(value) for value in values], [float, float])
+
+        # The Arrow error is kept when all non-null values have the same Python type.
+        with self.assertRaises(pa.ArrowInvalid):
+            ps.Series([[1, "a"], [2, "b"]])
 
     @unittest.skipIf(not extension_dtypes_available, "pandas extension dtypes are not available")
     def test_extension_dtypes(self):

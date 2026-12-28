@@ -1170,8 +1170,15 @@ abstract class BinaryComparison extends BinaryOperator with Predicate {
   override def inputType: AbstractDataType = AnyDataType
 
   // For value comparison, the struct field name and nullability does not matter.
-  protected override def sameType(left: DataType, right: DataType): Boolean = {
-    DataType.equalsStructurally(left, right, ignoreNullability = true)
+  // For OBJECT, attribute names must match in order, while attribute nullability does not matter.
+  protected override def sameType(left: DataType, right: DataType): Boolean = (left, right) match {
+    case (SqlObjectType(lFields), SqlObjectType(rFields)) =>
+      lFields.length == rFields.length &&
+        lFields.zip(rFields).forall { case (l, r) =>
+          l.name == r.name && sameType(l.dataType, r.dataType)
+        }
+    case _ =>
+      DataType.equalsStructurally(left, right, ignoreNullability = true)
   }
 
   final override val nodePatterns: Seq[TreePattern] = Seq(BINARY_COMPARISON)
@@ -1191,9 +1198,32 @@ abstract class BinaryComparison extends BinaryOperator with Predicate {
     }
   }
 
+  // OBJECT attributes compare like STRUCT fields, including recursively through nested OBJECTs.
+  private def objectEqualityComparable(dataType: DataType): Boolean = dataType match {
+    case o: SqlObjectType => o.fields.forall(f => objectEqualityComparable(f.dataType))
+    case other => RowOrdering.isOrderable(other)
+  }
+
   override def checkInputDataTypes(): TypeCheckResult = super.checkInputDataTypes() match {
     case TypeCheckResult.TypeCheckSuccess =>
-      TypeUtils.checkForOrderingExpr(left.dataType, symbol)
+      (left.dataType, right.dataType) match {
+        // OBJECT supports the equality predicates only (SPARK-62160): matching values compare
+        // their attributes positionally like STRUCT fields. Ordering comparisons keep rejecting
+        // OBJECT (SPARK-62161), and the name/order compatibility itself is enforced by the
+        // analyzer's equality-only coercion plus the sameType check above.
+        case (o: SqlObjectType, _: SqlObjectType) if Equality.unapply(this).isDefined =>
+          if (objectEqualityComparable(o)) {
+            TypeCheckResult.TypeCheckSuccess
+          } else {
+            DataTypeMismatch(
+              errorSubClass = "INVALID_ORDERING_TYPE",
+              messageParameters = Map(
+                "functionName" -> toSQLId(symbol),
+                "dataType" -> toSQLType(o)))
+          }
+        case _ =>
+          TypeUtils.checkForOrderingExpr(left.dataType, symbol)
+      }
     case failure => failure
   }
 

@@ -210,6 +210,9 @@ message Expression {
       // arms so the literal kind is self-describing.
       TimestampNTZNanos timestamp_ntz_nanos = 29;
       TimestampLTZNanos timestamp_ltz_nanos = 30;
+
+      // Exactly 16 bytes in RFC 9562 network byte order, distinct from BINARY.
+      bytes uuid = 31;
     }
 
     // Reserved for Geometry and Geography.

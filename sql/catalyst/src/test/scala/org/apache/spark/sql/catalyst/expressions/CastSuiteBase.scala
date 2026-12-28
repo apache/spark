@@ -2540,6 +2540,60 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("exact decimal to timestamp and ANSI interval casts for 33 to 38 digit decimals") {
+    // A decimal built from java.math.BigDecimal, as values read from data are, has Scala's
+    // default 34-digit math context, which used to round the product before HALF_UP. That can
+    // change the result from 33 digits for DAY, HOUR and YEAR, from 34 for MINUTE, and from 35
+    // for SECOND and TIMESTAMP.
+    def dec(value: String): Literal = Literal(Decimal(new java.math.BigDecimal(value)))
+    def micros(value: Long): Duration = Duration.of(value, ChronoUnit.MICROS)
+
+    // 33 digits: the exact products are 8639999999999999982.4999..., 10000000000007.4999...
+    // microseconds and 1000000001.4999... months.
+    checkEvaluation(cast(dec("99999999.9999999997974537037037037"), DayTimeIntervalType(DAY)),
+      micros(8639999999999999982L))
+    checkEvaluation(cast(dec("2777.77777777986111111111111111111"), DayTimeIntervalType(HOUR)),
+      micros(10000000000007L))
+    checkEvaluation(cast(dec("83333333.4583333333333333333333333"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(1000000001))
+
+    // MINUTE, 34 digits and negative: the exact product is -100000001.4999...96 microseconds,
+    // while the 34-digit one was -100000001.5, which HALF_UP rounded to -100000002.
+    checkEvaluation(
+      cast(dec("-1.666666691666666666666666666666666"), DayTimeIntervalType(MINUTE)),
+      micros(-100000001L))
+
+    // SECOND: 34 digits was already exact, while 35 and 38 digits used to round up to ...679.
+    Seq("123456789012.3456784999999999999999", "123456789012.34567849999999999999999",
+      "123456789012.34567849999999999999999999").foreach { seconds =>
+      checkEvaluation(cast(dec(seconds), DayTimeIntervalType(SECOND)), micros(123456789012345678L))
+    }
+    checkEvaluation(
+      cast(dec("1.0416666666666666666666666666666666625"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(12))
+
+    // The exact products fit, while the 34-digit ones were ...807.5 microseconds and
+    // 2147483647.5 and -2147483648.5 months, which rounded past the limits and raised
+    // CAST_OVERFLOW.
+    checkEvaluation(
+      cast(dec("9223372036854.7758074999999999999999999"), DayTimeIntervalType(SECOND)),
+      micros(Long.MaxValue))
+    checkEvaluation(
+      cast(dec("178956970.62499999999999999999999999999"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(Int.MaxValue))
+    checkEvaluation(
+      cast(dec("-178956970.7083333333333333333333333"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(Int.MinValue))
+
+    val justUnderOneSecond = "0." + "9" * 38
+    checkEvaluation(cast(dec(justUnderOneSecond), TimestampType), 999999L)
+    // SPARK-45438 negates exactly, which resets a string literal's 38-digit math context.
+    checkEvaluation(
+      cast(UnaryMinus(Literal(Decimal(justUnderOneSecond))), TimestampType), -999999L)
+    checkEvaluation(
+      cast(Abs(Literal(Decimal("-" + justUnderOneSecond))), TimestampType), 999999L)
+  }
+
   test("SPARK-39865: toString() and sql() methods of CheckOverflowInTableInsert") {
     val cast = Cast(Literal(1.0), IntegerType)
     val expr = CheckOverflowInTableInsert(cast, "column_1")

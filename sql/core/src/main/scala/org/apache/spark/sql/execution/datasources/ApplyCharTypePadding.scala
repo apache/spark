@@ -61,9 +61,12 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
   }
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    // standardSemantics takes precedence over legacy charVarcharAsString.
-    if (conf.charVarcharAsString && !conf.charVarcharStandardSemantics) {
-      return plan
+    // standardSemantics takes precedence over legacy charVarcharAsString. The single-pass
+    // resolver makes the same decision when it pads the comparisons with an outer reference of a
+    // subquery it resolves.
+    val padCharCol = ApplyCharTypePaddingHelper.stringComparisonPadCharCol(conf) match {
+      case Some(padCharCol) => padCharCol
+      case None => return plan
     }
 
     if (conf.charVarcharStandardSemantics && !conf.readSideCharPadding) {
@@ -88,11 +91,9 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         val newPlan = padRelations(plan, mode, scanOwned = flagOn)
         padRowLevelConditions(padDeleteConditions(
           ApplyCharTypePaddingHelper.paddingForStringComparison(
-            narrowCharColumns(newPlan), padCharCol = false)))
+            narrowCharColumns(newPlan), padCharCol)))
       case None =>
-        ApplyCharTypePaddingHelper.paddingForStringComparison(
-          narrowCharColumns(plan),
-          padCharCol = !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
+        ApplyCharTypePaddingHelper.paddingForStringComparison(narrowCharColumns(plan), padCharCol)
     }
   }
 

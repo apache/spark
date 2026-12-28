@@ -21,7 +21,7 @@ import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, Collate, CreateArray, Expression, GetArrayItem, Literal, PythonUDF, Rand, ResolvedCollation, Substring, UpdateFields}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Collate, CreateArray, CreateSqlObject, Expression, GetArrayItem, Literal, PythonUDF, Rand, ResolvedCollation, Substring, UpdateFields}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -135,6 +135,23 @@ class CollapseProjectSuite extends PlanTest {
 
     val optimized = Optimize.execute(query)
     comparePlans(optimized, query)
+  }
+
+  test("SPARK-62158: collapse project with an OBJECT creation expression") {
+    val base = testRelation.select(
+      CreateSqlObject(Seq("a", $"a", "b", $"b", "c", $"a" + 1)).as("o"))
+    def query(reads: String*): LogicalPlan =
+      base.select(reads.map(r => $"o".getField(r).as(s"x$r")): _*).analyze
+
+    comparePlans(
+      Optimize.execute(query("a", "b")),
+      testRelation.select($"a".as("xa"), $"b".as("xb")).analyze)
+
+    // Two reads of an attribute that is not cheap would compute it twice.
+    val repeated = base
+      .select(($"o".getField("c") + $"o".getField("c")).as("x"))
+      .analyze
+    comparePlans(Optimize.execute(repeated), repeated)
   }
 
   test("SPARK-39699: collapse project with collection creation expressions") {

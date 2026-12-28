@@ -742,6 +742,10 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
           kv => s"'${kv._1}', ${kv._2}"
         }
       s"NAMED_STRUCT(${structFields.mkString(", ")})"
+    case (row: GenericInternalRow, objectType: SqlObjectType) =>
+      objectType.fields.zip(row.values).map { case (field, value) =>
+        s"${Literal(field.name).sql}, ${Literal(value, field.dataType).sql}"
+      }.mkString("OBJECT(", ", ", ")")
     case (data: ArrayBasedMapData, mapType: MapType) =>
       val keyData = data.keyArray.asInstanceOf[GenericArrayData]
       val valueData = data.valueArray.asInstanceOf[GenericArrayData]
