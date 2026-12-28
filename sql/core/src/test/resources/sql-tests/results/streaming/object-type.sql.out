@@ -275,6 +275,58 @@ struct<>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_cast_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_cast_sink (v INT, a INT) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_cast_flow AS
+INSERT INTO streaming_sql_golden_object_cast_sink BY NAME
+SELECT v, CAST(object('a', coalesce(v, 0)) AS OBJECT<a INT>).a AS a
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_cast_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT v, a FROM streaming_sql_golden_object_cast_sink ORDER BY v
+-- !query schema
+struct<v:int,a:int>
+-- !query output
+1	1
+2	2
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_cast_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE streaming_sql_golden_object_eq_sink
 -- !query schema
 struct<>
