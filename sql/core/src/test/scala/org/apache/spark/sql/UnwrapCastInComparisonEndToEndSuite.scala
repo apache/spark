@@ -20,6 +20,7 @@ package org.apache.spark.sql
 import java.time.LocalDateTime
 
 import org.apache.spark.sql.catalyst.expressions.IntegralLiteralTestUtils.{negativeInt, positiveInt}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.Decimal
 
@@ -286,6 +287,48 @@ class UnwrapCastInComparisonEndToEndSuite extends SharedSparkSession {
       checkAnswer(df.where(s"cast(dt as timestamp) = $ts2"), Seq(d2).map(Row(_)))
       checkAnswer(df.where(s"cast(dt as timestamp) < $ts2"), Seq(d1).map(Row(_)))
       checkAnswer(df.where(s"cast(dt as timestamp) <= $ts2"), Seq(d1, d2).map(Row(_)))
+    }
+  }
+
+  test("SPARK-63330: unwrapped date and timestamp casts keep the results around clock changes") {
+    val rule = "org.apache.spark.sql.catalyst.optimizer.UnwrapCastInBinaryComparison"
+    // Clocks go back across midnight, go back, go forward, go forward at midnight, skip a date.
+    Seq(
+      "America/St_Johns" -> "2010-11-07",
+      "America/Los_Angeles" -> "2024-11-03",
+      "America/Los_Angeles" -> "2024-03-10",
+      "America/Sao_Paulo" -> "2018-11-04",
+      "Pacific/Apia" -> "2011-12-30").foreach { case (tz, day) =>
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> tz) {
+        withTable(t) {
+          // Every 15 minutes of the 36 hours before and after noon UTC.
+          spark.range(-144, 145).selectExpr(
+            "id",
+            s"timestamp'$day 12:00:00Z' + make_dt_interval(0, 0, int(id) * 15) AS ts",
+            s"timestamp_ntz'$day 12:00:00' + make_dt_interval(0, 0, int(id) * 15) AS ntz",
+            s"date_add(date'$day', int(id % 4)) AS dt").write.saveAsTable(t)
+          val conditions = for {
+            op <- Seq("=", "<", "<=", ">", ">=")
+            (cast, literals) <- Seq(
+              "cast(ts as date)" -> Seq(-1, 0, 1).map(i => s"date_add(date'$day', $i)"),
+              "cast(ts as timestamp_ntz)" ->
+                Seq("00:00", "01:30", "03:00").map(h => s"timestamp_ntz'$day $h:00'"),
+              "cast(ntz as timestamp_ltz)" ->
+                Seq("01:30", "02:45", "10:30").map(h => s"timestamp_ltz'$day $h:00Z'"),
+              "cast(dt as timestamp_ltz)" ->
+                Seq("02:45", "07:00", "10:00").map(h => s"timestamp_ltz'$day $h:00Z'"))
+            literal <- literals
+          } yield s"$cast $op $literal"
+          def results(): Seq[Row] =
+            spark.table(t).selectExpr("id" +: conditions: _*).orderBy("id").collect().toSeq
+          val expected = withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> rule)(results())
+          results().zip(expected).foreach { case (actual, row) =>
+            conditions.zipWithIndex.foreach { case (c, i) =>
+              assert(actual.get(i + 1) === row.get(i + 1), s"$tz id=${row.get(0)}: $c")
+            }
+          }
+        }
+      }
     }
   }
 
