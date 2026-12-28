@@ -1100,6 +1100,42 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
         assert(exec.info.memoryUsed === 0)
         assert(exec.info.diskUsed === 0)
       }
+
+      // SPARK-29319 - the listener used to double count disk size when a broadcast block is dropped
+      // from memory. Additionally, when a block is read back from disk, during a remote fetch, the
+      // `BlockManager` would not report a block status change. Reporting such status change leads
+      // to a second double count of disk size. Both scenarios are fixed by using `memDelta` and
+      // `diskDelta` in `BlockUpdatedInfo`.
+      val broadcast2 = BroadcastBlockId(2L)
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, broadcast2, StorageLevel.MEMORY_AND_DISK_SER, 1L, 1L,
+          useDelta.map(_ => 1L), useDelta.map(_ => 1L))))
+
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.memoryUsed === 1L)
+        assert(exec.info.diskUsed === 1L)
+      }
+
+      // Drop from memory only.
+      val broadcastDiskDoubleCount = if (useDelta.isDefined) 0L else 1L
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, broadcast2, StorageLevel.DISK_ONLY, 1L, 1L, useDelta.map(_ => -1L),
+          useDelta.map(_ => 0L))))
+
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.memoryUsed === 0L)
+        assert(exec.info.diskUsed === 1L + broadcastDiskDoubleCount)
+      }
+
+      // Read back to memory from disk.
+      listener.onBlockUpdated(SparkListenerBlockUpdated(
+        BlockUpdatedInfo(bm1, broadcast2, StorageLevel.MEMORY_AND_DISK_SER, 1L, 1L,
+          useDelta.map(_ => 1L), useDelta.map(_ => 0L))))
+
+      check[ExecutorSummaryWrapper](bm1.executorId) { exec =>
+        assert(exec.info.memoryUsed === 1L)
+        assert(exec.info.diskUsed === 1L + 2 * broadcastDiskDoubleCount)
+      }
     }
   }
 
