@@ -791,12 +791,7 @@ private[parquet] class ParquetRowConverter(
     private[this] val currentArray = ArrayBuffer.empty[Any]
 
     private[this] val elementConverter: Converter = {
-      ParquetSchemaConverter.checkConversionRequirement(
-        parquetSchema.getFieldCount == 1 &&
-          parquetSchema.getType(0).isRepetition(Type.Repetition.REPEATED),
-        s"Invalid list type $parquetSchema")
-
-      val repeatedType = parquetSchema.getType(0)
+      val repeatedType = schemaConverter.listRepeatedType(parquetSchema)
       val elementType = catalystSchema.elementType
 
       // At this stage, we need to figure out if the repeated field maps to the element type or is
@@ -900,7 +895,7 @@ private[parquet] class ParquetRowConverter(
     private[this] val currentValues = ArrayBuffer.empty[Any]
 
     private[this] val keyValueConverter = {
-      val repeatedType = parquetType.getType(0).asGroupType()
+      val repeatedType = schemaConverter.mapEntryType(parquetType)
       new KeyValueConverter(
         repeatedType.getType(0),
         repeatedType.getType(1),
@@ -1021,6 +1016,8 @@ private[parquet] class ParquetRowConverter(
   private final class ParquetVariantConverter(
      targetType: DataType, parquetType: GroupType, updater: ParentContainerUpdater)
     extends ParquetGroupConverter(updater) {
+
+    ParquetSchemaConverter.checkNoUuidInVariant(parquetType)
 
     private[this] var currentRow: Any = _
     private[this] val parquetSparkType = SparkShreddingUtils.parquetTypeToSparkType(parquetType)

@@ -28,10 +28,10 @@ import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{existenceDefaul
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumnsUtils.{CURRENT_DEFAULT_COLUMN_METADATA_KEY, EXISTS_DEFAULT_COLUMN_METADATA_KEY}
 import org.apache.spark.sql.connector.catalog.{Column => V2Column, ColumnDefaultValue, DefaultValue, IdentityColumnSpec}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
-import org.apache.spark.sql.connector.expressions.LiteralValue
+import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, LiteralValue}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.connector.ColumnImpl
-import org.apache.spark.sql.types.{DataType, Metadata, MetadataBuilder, StructField}
+import org.apache.spark.sql.types.{DataType, Metadata, MetadataBuilder, SqlObjectType, StructField}
 import org.apache.spark.sql.util.SchemaUtils
 
 /**
@@ -278,15 +278,32 @@ case class DefaultValueExpression(
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
 
-  // Convert the default expression to ColumnDefaultValue, which is required by DS v2 APIs. The
-  // V2 expression describes the default rather than a source evaluation, so it keeps its
-  // time-zone-dependent casts and datetime fields (`checkTimeZone = false`).
+  // The V2 expression describes the default rather than a source evaluation, so it keeps its
+  // time-zone-dependent casts and datetime fields (`checkTimeZone = false`) and its rounded
+  // decimal arithmetic (`checkResultScale = false`). A cast between two different OBJECT types
+  // is valid only with the tag of an assignment, unless they differ only in field metadata and in
+  // values that become nullable, also nested ones, and a V2 cast cannot keep the tag. To keep it
+  // simple, a default whose V2 expression has any cast from or to a type with an OBJECT, even one
+  // that is valid without the tag, reaches the catalog with only its SQL text, from which Spark
+  // builds the assignment again.
+  private def v2Expression: Option[V2Expression] =
+    analyzedChild
+      .flatMap(new V2ExpressionBuilder(_, checkTimeZone = false, checkResultScale = false).build())
+      .filterNot(castsObject)
+
+  private def castsObject(e: V2Expression): Boolean = e match {
+    case c: V2Cast if hasObject(c.expressionDataType) || hasObject(c.dataType) => true
+    case _ => e.children().exists(castsObject)
+  }
+
+  private def hasObject(dataType: DataType): Boolean =
+    dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
+
+  // Convert the default expression to ColumnDefaultValue, which is required by DS v2 APIs.
   def toV2(statement: String, colName: String): ColumnDefaultValue = child match {
     case Literal(value, dataType) =>
-      val currentDefault =
-        analyzedChild.flatMap(new V2ExpressionBuilder(_, checkTimeZone = false).build())
       val existsDefault = LiteralValue(value, dataType)
-      new ColumnDefaultValue(originalSQL, currentDefault.orNull, existsDefault)
+      new ColumnDefaultValue(originalSQL, v2Expression.orNull, existsDefault)
     case _ =>
       throw QueryCompilationErrors.defaultValueNotConstantError(statement, colName, originalSQL)
   }
@@ -294,9 +311,7 @@ case class DefaultValueExpression(
   // Convert the default expression to DefaultValue, which is required by DS v2 APIs.
   def toV2CurrentDefault(statement: String, colName: String): DefaultValue = child match {
     case Literal(_, _) =>
-      val currentDefault =
-        analyzedChild.flatMap(new V2ExpressionBuilder(_, checkTimeZone = false).build())
-      new DefaultValue(originalSQL, currentDefault.orNull)
+      new DefaultValue(originalSQL, v2Expression.orNull)
     case _ =>
       throw QueryCompilationErrors.defaultValueNotConstantError(statement, colName, originalSQL)
   }
