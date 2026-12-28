@@ -934,8 +934,8 @@ case class EnsureRequirements(
             // in it could give each copy different rows, and the rows of one key on the other side
             // would disagree on their matches.
             val side = if (replicateLeftSide) "Left" else "Right"
-            logInfo(s"$side-hand side is picked but is not deterministic. Skipping partially " +
-              "clustered distribution.")
+            logInfo(log"${MDC(LogKeys.JOIN_SIDE, side)}-hand side is picked but is not " +
+              log"deterministic. Skipping partially clustered distribution.")
             replicateLeftSide = false
             replicateRightSide = false
           } else {
