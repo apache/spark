@@ -166,9 +166,11 @@ object CollationTypeCoercion extends SQLConfHelper {
 
   /**
    * True when `from` and `to` differ inside an OBJECT type at any depth of nesting.
-   * An implicit cast does not convert between distinct OBJECT types, unless they differ only in
-   * field metadata and in values that become nullable, also nested ones, so collation coercion
-   * leaves non-literal / non-null-cast OBJECT operands unchanged.
+   * A cast without a tag, such as one that collation coercion adds, does not convert between
+   * distinct OBJECT types unless they differ only in field metadata and in values that become
+   * nullable, also nested ones, so collation coercion leaves non-literal / non-null-cast OBJECT
+   * operands unchanged. This includes a user CAST, although a retargeted copy of it would keep its
+   * user CAST tags.
    */
   private def objectTypeChanged(from: DataType, to: DataType): Boolean = (from, to) match {
     case (f: SqlObjectType, t: SqlObjectType) => f != t

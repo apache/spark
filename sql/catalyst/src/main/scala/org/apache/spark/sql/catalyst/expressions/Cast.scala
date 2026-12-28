@@ -374,8 +374,9 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Whether an assignment or a user CAST compares the attribute names of an OBJECT
-   * case-sensitively. It records the setting that the cast was analyzed under: such a plan, e.g.
-   * the body of a view, must stay valid when the cast is checked again under another setting.
+   * case-sensitively. It records the setting that the cast was analyzed under: a plan that
+   * contains the cast, e.g. the body of a view, must stay valid when the cast is checked again
+   * under another setting.
    */
   private val OBJECT_CASE_SENSITIVE = TreeNodeTag[Boolean]("object_case_sensitive")
 
@@ -1501,6 +1502,8 @@ case class Cast(
   // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it is
   // a user CAST or a variable assignment, such as a DECLARE default, between types that contain an
   // OBJECT, only once its case sensitivity is recorded. Otherwise behave like Expression.resolved.
+  // A canonicalized cast to a type with NOT NULL nested values, which carries CANONICALIZED_FROM,
+  // skips these checks: it is resolved when its children and the cast it comes from are resolved.
   override lazy val resolved: Boolean = childrenResolved &&
     getTagValue(Cast.CANONICALIZED_FROM).map(_.resolved).getOrElse {
       checkInputDataTypes().isSuccess &&

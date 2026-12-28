@@ -3553,22 +3553,6 @@ class CachedTableSuite extends SharedSparkSession
     }
   }
 
-  private def cacheManager = spark.sharedState.cacheManager
-
-  private def pinTable(
-      catalogName: String,
-      ident: Identifier,
-      version: String): Unit = {
-    catalog(catalogName) match {
-      case inMemory: BasicInMemoryTableCatalog => inMemory.pinTable(ident, version)
-      case _ => fail(s"can't pin $ident in $catalogName")
-    }
-  }
-
-  private def catalog(name: String): CatalogPlugin = {
-    spark.sessionState.catalogManager.catalog(name)
-  }
-
   test("SPARK-62168: a cached cast to a type that another session disables does not fail there") {
     val time = "CAST(CAST(id AS STRING) || ':00:00' AS TIME)"
     val notNull = s"coalesce($time, TIME'00:00:00')"
@@ -3591,5 +3575,21 @@ class CachedTableSuite extends SharedSparkSession
         }
       }
     }
+  }
+
+  private def cacheManager = spark.sharedState.cacheManager
+
+  private def pinTable(
+      catalogName: String,
+      ident: Identifier,
+      version: String): Unit = {
+    catalog(catalogName) match {
+      case inMemory: BasicInMemoryTableCatalog => inMemory.pinTable(ident, version)
+      case _ => fail(s"can't pin $ident in $catalogName")
+    }
+  }
+
+  private def catalog(name: String): CatalogPlugin = {
+    spark.sessionState.catalogManager.catalog(name)
   }
 }
