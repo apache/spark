@@ -380,8 +380,8 @@ class JacksonParser(
               Utils.tryWithResource(factory.createGenerator(writer, JsonEncoding.UTF8)) {
                 generator =>
                   if (exactStringParsing) {
-                    // The source text is not available, e.g. when parsing from a `Reader`, but the
-                    // parser still has the text of each number.
+                    // The input cannot be sliced like above, e.g. when parsing from a `Reader`,
+                    // so rebuild the value from its tokens, keeping the source text of each number.
                     copyCurrentStructureWithNumberText(generator, parser)
                   } else {
                     generator.copyCurrentStructure(parser)
