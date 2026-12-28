@@ -2070,6 +2070,213 @@ struct<id:bigint>
 
 
 -- !query
+SET spark.sql.objectType.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.objectType.enabled	true
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	false
+
+
+-- !query
+CREATE TEMPORARY VIEW object_groups AS
+  SELECT v, object('a', v, 's', s) AS o
+  FROM VALUES (1, 'x'), (1, 'x'), (2, NULL), (2, NULL), (2, 'x') AS t(v, s)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT o, count(*) FROM object_groups GROUP BY o
+-- !query schema
+struct<o:object<a:int,s:string>,count(1):bigint>
+-- !query output
+{"a":1,"s":"x"}	2
+{"a":2,"s":"x"}	1
+{"a":2,"s":null}	2
+
+
+-- !query
+SELECT o.a, count(*) FROM object_groups GROUP BY o HAVING o.s = 'x'
+-- !query schema
+struct<a:int,count(1):bigint>
+-- !query output
+1	2
+2	1
+
+
+-- !query
+SELECT o.a, count(*) FROM object_groups GROUP BY o.a
+-- !query schema
+struct<a:int,count(1):bigint>
+-- !query output
+1	2
+2	3
+
+
+-- !query
+SELECT DISTINCT o FROM object_groups
+-- !query schema
+struct<o:object<a:int,s:string>>
+-- !query output
+{"a":1,"s":"x"}
+{"a":2,"s":"x"}
+{"a":2,"s":null}
+
+
+-- !query
+SELECT count(DISTINCT o), count(DISTINCT v) FROM object_groups
+-- !query schema
+struct<count(DISTINCT o):bigint,count(DISTINCT v):bigint>
+-- !query output
+3	2
+
+
+-- !query
+SELECT o FROM object_groups UNION SELECT o FROM object_groups
+-- !query schema
+struct<o:object<a:int,s:string>>
+-- !query output
+{"a":1,"s":"x"}
+{"a":2,"s":"x"}
+{"a":2,"s":null}
+
+
+-- !query
+SELECT array(o), count(*) FROM object_groups GROUP BY array(o)
+-- !query schema
+struct<array(o):array<object<a:int,s:string>>,count(1):bigint>
+-- !query output
+[{"a":1,"s":"x"}]	2
+[{"a":2,"s":"x"}]	1
+[{"a":2,"s":null}]	2
+
+
+-- !query
+SELECT hash(o) = hash(named_struct('a', o.a, 's', o.s)) FROM object_groups WHERE v = 1
+-- !query schema
+struct<(hash(o) = hash(named_struct(a, o.a, s, o.s))):boolean>
+-- !query output
+true
+true
+
+
+-- !query
+SELECT o, count(*)
+  FROM VALUES (object('a', CAST(NULL AS INT))), (NULL), (NULL) AS t(o) GROUP BY o
+-- !query schema
+struct<o:object<a:int>,count(1):bigint>
+-- !query output
+NULL	2
+{"a":null}	1
+
+
+-- !query
+SELECT o, count(*) FROM (SELECT object('d', d) AS o FROM VALUES (0.0D), (-0.0D) AS t(d)) GROUP BY o
+-- !query schema
+struct<o:object<d:double>,count(1):bigint>
+-- !query output
+{"d":0.0}	2
+
+
+-- !query
+SELECT o, count(*) FROM (SELECT object('m', m) AS o
+  FROM VALUES (map('a', 1, 'b', 2)), (map('b', 2, 'a', 1)) AS t(m)) GROUP BY o
+-- !query schema
+struct<o:object<m:map<string,int>>,count(1):bigint>
+-- !query output
+{"m":{"a":1,"b":2}}	2
+
+
+-- !query
+SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
+  FROM VALUES ('a'), ('A') AS t(s)) GROUP BY o
+-- !query schema
+struct<lower(o.s):string collate UTF8_LCASE,count(1):bigint>
+-- !query output
+a	2
+
+
+-- !query
+SELECT o FROM object_groups GROUP BY o.a
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"o\"",
+    "expressionAnyValue" : "\"any_value(o)\""
+  }
+}
+
+
+-- !query
+SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+  "sqlState" : "42822",
+  "messageParameters" : {
+    "dataType" : "\"OBJECT<v: VARIANT NOT NULL>\"",
+    "sqlExpr" : "\"o\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 74,
+    "stopIndex" : 74,
+    "fragment" : "o"
+  } ]
+}
+
+
+-- !query
+SELECT count(*) OVER (PARTITION BY o) FROM object_groups
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+  "sqlState" : "42822",
+  "messageParameters" : {
+    "expr" : "\"o\"",
+    "exprType" : "\"OBJECT<a: INT NOT NULL, s: STRING>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 36,
+    "stopIndex" : 36,
+    "fragment" : "o"
+  } ]
+}
+
+
+-- !query
+DROP VIEW object_groups
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SELECT NULLIF(object('a', 1), object('a', 1)), NULLIF(object('a', 1), object('a', 2))
 -- !query schema
 struct<nullif(object(a, 1), object(a, 1)):object<a:int>,nullif(object(a, 1), object(a, 2)):object<a:int>>

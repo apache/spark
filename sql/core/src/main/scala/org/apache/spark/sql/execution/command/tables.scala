@@ -132,14 +132,11 @@ case class CreateTableLikeCommand(
     if (TypeUtils.containsUuid(newTableSchema)) {
       val conf = sparkSession.sessionState.conf
       TypeUtils.failUnsupportedDataType(newTableSchema, conf)
-      val isParquet = !DDLUtils.isHiveTable(newProvider) && newProvider.exists { p =>
-        val cls = DataSource.lookupDataSource(p, conf)
-        cls == classOf[ParquetFileFormat] || cls == classOf[ParquetDataSourceV2]
+      val providerClass = if (DDLUtils.isHiveTable(newProvider)) None else {
+        newProvider.map(DataSource.lookupDataSource(_, conf))
       }
-      if (!isParquet) {
-        DataSourceUtils.checkNoUuidWrite(newProvider.getOrElse(DDLUtils.HIVE_PROVIDER),
-          newTableSchema)
-      }
+      DataSourceUtils.checkUuidWrite(
+        newProvider.getOrElse(DDLUtils.HIVE_PROVIDER), newTableSchema, conf, providerClass)
     }
     val newTableDesc =
       CatalogTable(
@@ -288,22 +285,21 @@ case class AlterTableAddColumnsCommand(
     }
 
     if (DDLUtils.isDatasourceTable(catalogTable)) {
-      val supportsUuid = DataSource.lookupDataSource(catalogTable.provider.get, conf).
-        getConstructor().newInstance() match {
+      val source = DataSource.lookupDataSource(catalogTable.provider.get, conf)
+        .getConstructor().newInstance()
+      source match {
         // For datasource table, this command can only support the following File format.
         // TextFileFormat only default to one column "value"
         // Hive type is already considered as hive serde table, so the logic will not
         // come in here.
-        case _: ParquetFileFormat | _: ParquetDataSourceV2 => conf.isUuidTypeEnabled
-        case _: CSVFileFormat | _: JsonFileFormat | _: JsonDataSourceV2 | _: CSVDataSourceV2 |
-             _: OrcDataSourceV2 => false
-        case s if s.getClass.getCanonicalName.endsWith("OrcFileFormat") => false
+        case _: ParquetFileFormat | _: ParquetDataSourceV2 | _: CSVFileFormat | _: JsonFileFormat |
+             _: JsonDataSourceV2 | _: CSVDataSourceV2 | _: OrcDataSourceV2 =>
+        case s if s.getClass.getCanonicalName.endsWith("OrcFileFormat") =>
         case s =>
           throw QueryCompilationErrors.alterAddColNotSupportDatasourceTableError(s, table)
       }
-      if (!supportsUuid) {
-        DataSourceUtils.checkNoUuidWrite(catalogTable.provider.get, StructType(colsToAdd))
-      }
+      DataSourceUtils.checkUuidWrite(
+        catalogTable.provider.get, StructType(colsToAdd), conf, Some(source.getClass))
     }
     catalogTable
   }
