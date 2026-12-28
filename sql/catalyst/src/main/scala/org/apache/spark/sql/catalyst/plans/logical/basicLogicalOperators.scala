@@ -3100,14 +3100,7 @@ object AsOfJoin extends PredicateHelper {
     val residuals =
       new scala.collection.mutable.ArrayBuffer[Expression]()
 
-    // OBJECT values are not join keys yet, also when nested in another type (SPARK-62163).
-    def hasObjectType(e: Expression): Boolean = e match {
-      case c: Cast => TypeUtils.hasObjectType(c.dataType)
-      case _ => e.resolved && TypeUtils.hasObjectType(e.dataType)
-    }
     splitConjunctivePredicates(condition).foreach {
-      case e @ EqualTo(l, r) if hasObjectType(l) || hasObjectType(r) =>
-        residuals += e
       case EqualTo(l, r)
           if l.references.subsetOf(left.outputSet) &&
             r.references.subsetOf(right.outputSet) =>

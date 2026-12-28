@@ -227,6 +227,60 @@ DropTable false, false
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_object_join_sink
+-- !query analysis
+DropTable true, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_object_join_sink
+
+
+-- !query
+CREATE TABLE streaming_sql_object_join_sink (id INT, other INT) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_object_join_sink`, false
+
+
+-- !query
+CREATE FLOW streaming_sql_object_join_flow AS
+INSERT INTO streaming_sql_object_join_sink BY NAME
+SELECT l.id AS id, r.id AS other
+FROM STREAM(streaming_sql_object_constructor_source) AS l
+JOIN STREAM(streaming_sql_object_constructor_source) AS r
+  ON object('id', l.id) = object('ID', CAST(r.id AS BIGINT))
+  AND object('id', IF(1 = 1, l.id, NULL)) = object('id', IF(r.id = 9, NULL, r.id))
+-- !query analysis
+~Project [id#x AS id#x, id#x AS other#x]
++- ~Join Inner, ((cast(object(id, id#x) as object<id:bigint>) = cast(object(ID, cast(id#x as bigint)) as object<id:bigint>)) AND (object(id, if ((1 = 1)) id#x else cast(null as int)) = object(id, if ((id#x = 9)) cast(null as int) else id#x)))
+   :- ~SubqueryAlias l
+   :  +- ~SubqueryAlias spark_catalog.default.streaming_sql_object_constructor_source
+   :     +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_object_constructor_source], [id#x], name=<Unassigned>
+   +- ~SubqueryAlias r
+      +- ~SubqueryAlias spark_catalog.default.streaming_sql_object_constructor_source
+         +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_object_constructor_source], [id#x], name=<Unassigned>
+
+
+-- !query
+REFRESH FLOW streaming_sql_object_join_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT * FROM streaming_sql_object_join_sink ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x, other#x]
+   +- SubqueryAlias spark_catalog.default.streaming_sql_object_join_sink
+      +- Relation spark_catalog.default.streaming_sql_object_join_sink[id#x,other#x] parquet
+
+
+-- !query
+DROP TABLE streaming_sql_object_join_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_object_join_sink
+
+
+-- !query
 DROP TABLE streaming_sql_object_constructor_source
 -- !query analysis
 DropTable false, false

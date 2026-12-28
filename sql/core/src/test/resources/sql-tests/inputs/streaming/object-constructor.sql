@@ -70,6 +70,21 @@ REFRESH FLOW streaming_sql_object_variant_flow;
 SELECT * FROM streaming_sql_object_variant_sink ORDER BY id;
 DROP TABLE streaming_sql_object_variant_sink;
 
+-- OBJECT values are the keys of a join of two streams.
+DROP TABLE IF EXISTS streaming_sql_object_join_sink;
+CREATE TABLE streaming_sql_object_join_sink (id INT, other INT) USING parquet;
+CREATE FLOW streaming_sql_object_join_flow AS
+INSERT INTO streaming_sql_object_join_sink BY NAME
+SELECT l.id AS id, r.id AS other
+FROM STREAM(streaming_sql_object_constructor_source) AS l
+JOIN STREAM(streaming_sql_object_constructor_source) AS r
+  ON object('id', l.id) = object('ID', CAST(r.id AS BIGINT))
+  -- The optimizer simplifies the first IF only.
+  AND object('id', IF(1 = 1, l.id, NULL)) = object('id', IF(r.id = 9, NULL, r.id));
+REFRESH FLOW streaming_sql_object_join_flow;
+SELECT * FROM streaming_sql_object_join_sink ORDER BY id;
+DROP TABLE streaming_sql_object_join_sink;
+
 DROP TABLE streaming_sql_object_constructor_source;
 DROP TABLE streaming_sql_object_constructor_sink;
 

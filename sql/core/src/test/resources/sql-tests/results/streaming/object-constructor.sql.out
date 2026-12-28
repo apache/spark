@@ -256,6 +256,61 @@ struct<>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_object_join_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_object_join_sink (id INT, other INT) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_object_join_flow AS
+INSERT INTO streaming_sql_object_join_sink BY NAME
+SELECT l.id AS id, r.id AS other
+FROM STREAM(streaming_sql_object_constructor_source) AS l
+JOIN STREAM(streaming_sql_object_constructor_source) AS r
+  ON object('id', l.id) = object('ID', CAST(r.id AS BIGINT))
+  AND object('id', IF(1 = 1, l.id, NULL)) = object('id', IF(r.id = 9, NULL, r.id))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_object_join_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT * FROM streaming_sql_object_join_sink ORDER BY id
+-- !query schema
+struct<id:int,other:int>
+-- !query output
+1	1
+2	2
+
+
+-- !query
+DROP TABLE streaming_sql_object_join_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE streaming_sql_object_constructor_source
 -- !query schema
 struct<>

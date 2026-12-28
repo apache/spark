@@ -304,7 +304,7 @@ class SortMergeAsOfJoinSuite extends QueryTest
     }
   }
 
-  test("SPARK-62160: OBJECT equality is a residual AS-OF predicate") {
+  test("SPARK-62163: only a null-intolerant OBJECT equality is an AS-OF join key") {
     withSQLConf(
         SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
@@ -324,9 +324,9 @@ class SortMergeAsOfJoinSuite extends QueryTest
             |""".stripMargin)
           checkAnswer(df, Row(2L, 1L))
           val join = assertAsOfJoinCodegen(df, codegen)
-          assert(join.leftKeys.isEmpty && join.rightKeys.isEmpty)
-          assert(join.condition.nonEmpty)
-          assert(join.metrics("numAsOfCursorTasks").value == 0)
+          val isKey = op == "="
+          assert(join.leftKeys.nonEmpty == isKey && join.rightKeys.nonEmpty == isKey)
+          assert(join.condition.isEmpty == isKey)
         }
       }
     }

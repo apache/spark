@@ -82,37 +82,41 @@ class ExtractEquiJoinKeysSuite extends SparkFunSuite with SQLConfHelper {
       ((Seq(CollationKey(c)), Seq(CollationKey(t)), Some(throwing))))
   }
 
-  test("SPARK-62160: OBJECT equalities remain residual join predicates") {
+  test("SPARK-62163: OBJECT equalities are join keys") {
     val objectType = SqlObjectType(Array(StructField("x", IntegerType)))
-    // SPARK-62161: also when the OBJECT is nested in another type, or the storage of a UDT.
+    // Also when the OBJECT is nested in another type, or the storage of a UDT.
     val udt = new ExampleObjectUDT
     Seq(objectType, ArrayType(objectType), new StructType().add("o", objectType), udt,
-      ArrayType(udt)).foreach(checkResidual)
+      ArrayType(udt)).foreach(checkKeys)
   }
 
-  private def checkResidual(dt: DataType): Unit = {
+  private def checkKeys(dt: DataType): Unit = {
     val l = AttributeReference("l", dt)()
     val r = AttributeReference("r", dt)()
     val leftWithObject = LocalRelation(a, l)
     val rightWithObject = LocalRelation(z, r)
-    for (equality <- Seq(EqualTo(l, r), EqualNullSafe(l, r))) {
-      val only = leftWithObject.join(rightWithObject, Inner, Some(equality)).asInstanceOf[Join]
-      assert(ExtractEquiJoinKeys.unapply(only).isEmpty)
-      assert(ExtractAllEquiJoinKeys.unapply(only).isEmpty)
-      val mixed = leftWithObject.join(rightWithObject, Inner, Some(a === z && equality))
-        .asInstanceOf[Join]
-      assert(keysOf(mixed) === ((Seq(a), Seq(z), Some(equality))))
-      assert(ExtractAllEquiJoinKeys.unapply(mixed).get._4.contains(equality))
-      assert(AsOfJoin.extractEquiJoinKeys(equality, leftWithObject, rightWithObject) ===
-        ((Seq.empty, Seq.empty, Some(equality))))
-      assert(AsOfJoin.extractEquiJoinKeys(a === z && equality, leftWithObject, rightWithObject) ===
-        ((Seq(a), Seq(z), Some(equality))))
-    }
+    def join(condition: Expression): Join =
+      leftWithObject.join(rightWithObject, Inner, Some(condition)).asInstanceOf[Join]
+
+    assert(keysOf(join(EqualTo(l, r))) === ((Seq(l), Seq(r), None)))
+    assert(keysOf(join(EqualTo(r, l) && a === z)) === ((Seq(l, a), Seq(r, z), None)))
+    val default = Literal.default(dt)
+    assert(keysOf(join(EqualNullSafe(l, r))) ===
+      ((Seq(Coalesce(Seq(l, default)), IsNull(l)), Seq(Coalesce(Seq(r, default)), IsNull(r)),
+        None)))
+
+    // Only `=` gives a key of an AS OF join.
+    assert(AsOfJoin.extractEquiJoinKeys(EqualTo(l, r), leftWithObject, rightWithObject) ===
+      ((Seq(l), Seq(r), None)))
+    val nullSafe = EqualNullSafe(l, r)
+    assert(AsOfJoin.extractEquiJoinKeys(a === z && nullSafe, leftWithObject, rightWithObject) ===
+      ((Seq(a), Seq(z), Some(nullSafe))))
+
     val equality = EqualTo(l, r)
     val anti = leftWithObject.join(rightWithObject, LeftAnti,
       Some(Or(equality, IsNull(equality)))).asInstanceOf[Join]
     withSQLConf(SQLConf.OPTIMIZE_NULL_AWARE_ANTI_JOIN.key -> "true") {
-      assert(ExtractSingleColumnNullAwareAntiJoin.unapply(anti).isEmpty)
+      assert(ExtractSingleColumnNullAwareAntiJoin.unapply(anti) === Some((Seq(l), Seq(r))))
     }
   }
 }

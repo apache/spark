@@ -36,7 +36,7 @@ import org.apache.spark.sql.connector.catalog.{BufferedRows, CatalogV2Util, Iden
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
-import org.apache.spark.sql.execution.joins.{BroadcastNestedLoopJoinExec, CartesianProductExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -169,7 +169,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62160: OBJECT joins use residual equality") {
+  test("SPARK-62163: OBJECT joins use equality keys") {
     withSQLConf(
         SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         SQLConf.ANSI_ENABLED.key -> "true",
@@ -189,7 +189,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
           |""".stripMargin)
         checkAnswer(df, Row(0L, 0L))
         assert(df.queryExecution.executedPlan.collect {
-          case c: CartesianProductExec => c
+          case j: SortMergeJoinExec => j
         }.nonEmpty)
       }
       val nullSafe = sql("""
@@ -217,7 +217,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         |""".stripMargin)
       checkAnswer(anti, Seq.empty[Row])
       assert(anti.queryExecution.executedPlan.collect {
-        case b: BroadcastNestedLoopJoinExec => b
+        case b: BroadcastHashJoinExec if b.isNullAwareAntiJoin => b
       }.nonEmpty)
     }
   }
