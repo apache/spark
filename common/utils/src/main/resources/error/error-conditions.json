@@ -2839,7 +2839,8 @@
   "DUPLICATE_PARTITION_DIRECTORIES" : {
     "message" : [
       "Cannot repair table <tableName> because directories <firstPath> and <secondPath> both map to partition <partitionSpec>.",
-      "Move the files into one directory and remove the empty directory before retrying."
+      "Move the files into the first directory and remove the empty second directory before retrying.",
+      "If the first directory no longer exists, retry with MSCK REPAIR TABLE ... SYNC PARTITIONS."
     ],
     "sqlState" : "428FT"
   },

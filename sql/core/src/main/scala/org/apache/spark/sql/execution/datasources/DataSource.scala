@@ -420,10 +420,16 @@ case class DataSource(
           caseInsensitiveOptions, userSpecifiedSchema)
         val partitionSchema = fileCatalog.partitionSchema
         val dataSchema = userSpecifiedSchema.map { schema =>
-          // A file sink stores the UUID in the directory. Passing it to the file reader as
-          // well would put a second UUID slot in a positional ORC read schema.
-          StructType(schema.filterNot(f => f.dataType == UuidType &&
-            partitionSchema.exists(p => equality(p.name, f.name))))
+          // A UUID partition belongs in neither the positional ORC file schema nor the file
+          // format's UUID data check. In that case remove all partitions together so they are
+          // appended in directory order. Keep the declared order for other sink reads.
+          def isPartition(field: StructField): Boolean =
+            partitionSchema.exists(p => equality(p.name, field.name))
+          if (schema.exists(f => f.dataType == UuidType && isPartition(f))) {
+            StructType(schema.filterNot(isPartition))
+          } else {
+            schema
+          }
         }.orElse {
           // Remove "path" option so that it is not added to the paths returned by
           // `fileCatalog.allFiles()`.
@@ -608,6 +614,11 @@ case class DataSource(
       })
     } else {
       schema
+    }
+    if (fileSchema.isEmpty && schema.nonEmpty) {
+      // Report an all-partition write before the format's empty-schema check.
+      PartitioningUtils.validatePartitionColumn(
+        schema, partitionColumns, conf.caseSensitiveAnalysis)
     }
     DataSource.validateSchema(format.toString, fileSchema, conf)
   }

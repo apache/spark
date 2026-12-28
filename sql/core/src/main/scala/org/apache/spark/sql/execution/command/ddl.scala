@@ -822,14 +822,24 @@ case class RepairTableCommand(
           discovered
         } else {
           val seen = scala.collection.mutable.HashMap.empty[TablePartitionSpec, Path]
+          // Check both registered locations and directories discovered by this repair.
+          // SYNC has already dropped entries whose locations no longer exist.
+          catalog.listPartitions(tableName).foreach { partition =>
+            partition.storage.locationUri.foreach { uri =>
+              val location = new Path(uri).makeQualified(fs.getUri, fs.getWorkingDirectory)
+              seen.put(partition.spec, location)
+            }
+          }
           discovered.map { case (spec, path) =>
             val normalized = uuidKeys.foldLeft(spec) { (result, key) =>
               result.updated(key, PartitioningUtils.canonicalUuidPartition(spec(key)))
             }
-            // Do not let ignoreIfExists silently hide rows from a second spelling of the key.
-            seen.put(normalized, path).foreach { previous =>
-              throw QueryCompilationErrors.duplicatePartitionDirectoriesError(
-                tableIdentWithDB, normalized, previous, path)
+            val qualified = fs.makeQualified(path)
+            seen.put(normalized, qualified).foreach { previous =>
+              if (previous != qualified) {
+                throw QueryCompilationErrors.duplicatePartitionDirectoriesError(
+                  tableIdentWithDB, normalized, previous, qualified)
+              }
             }
             normalized -> path
           }

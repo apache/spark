@@ -1023,8 +1023,8 @@ object SQLConf {
       .internal()
       .doc("When true, enables the SQL functions uuidv4, uuidv7, uuid_extract_version and " +
         "uuid_extract_timestamp, as well as preview UUID schemas, JVM values, SQL typed literals " +
-        "and explicit character casts. Only Parquet supports UUID data columns. Spark file " +
-        "tables support UUID directory partition columns regardless of file format. " +
+        "and explicit character casts. Among file formats, only Parquet supports UUID data " +
+        "columns. Spark file tables support UUID directory partitions regardless of file format. " +
         "Hive SerDe tables do not support UUID partition columns. " +
         "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")

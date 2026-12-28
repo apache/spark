@@ -153,6 +153,96 @@ abstract class FileStreamSinkSuite extends StreamTest {
     }
   }
 
+  test("SPARK-62609: a UUID partition keeps the order of other sink partitions") {
+    val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.FILESTREAM_SINK_METADATA_IGNORED.key -> "false") {
+      for (format <- Seq("parquet", "orc")) {
+        withTempDir { output =>
+          withTempDir { checkpoint =>
+            val input = MemoryStream[Int]
+            val df = input.toDF().selectExpr("value AS _col0", s"UUID '$id' AS p", "'x' AS q")
+            val query = df.writeStream.format(format).partitionBy("p", "q")
+              .option("checkpointLocation", checkpoint.getCanonicalPath)
+              .start(output.getCanonicalPath)
+            try {
+              input.addData(1)
+              failAfter(streamingTimeout) { query.processAllAvailable() }
+              def read: DataFrame =
+                spark.read.schema(df.schema).format(format).load(output.getCanonicalPath)
+              val fromLog = read
+              assert(fromLog.columns.toSeq == Seq("_col0", "p", "q"))
+              checkAnswer(fromLog, Row(1, id, "x"))
+              withSQLConf(SQLConf.FILESTREAM_SINK_METADATA_IGNORED.key -> "true") {
+                assert(read.columns.toSeq == fromLog.columns.toSeq)
+                checkAnswer(read, Row(1, id, "x"))
+              }
+            } finally {
+              query.stop()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: mixed UUID partitions keep catalog column order after toTable") {
+    val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.FILESTREAM_SINK_METADATA_IGNORED.key -> "false") {
+      withTable("uuid_sink") {
+        withTempDir { checkpoint =>
+          spark.sql("CREATE TABLE uuid_sink (i INT, p UUID, q STRING) " +
+            "USING parquet PARTITIONED BY (p, q)")
+          val input = MemoryStream[Int]
+          val df = input.toDF().selectExpr("value AS i", s"UUID '$id' AS p", "'x' AS q")
+          val query = df.writeStream.format("parquet")
+            .option("checkpointLocation", checkpoint.getCanonicalPath)
+            .toTable("uuid_sink")
+          try {
+            input.addData(1)
+            failAfter(streamingTimeout) { query.processAllAvailable() }
+            val result = spark.sql("SELECT * FROM uuid_sink")
+            assert(result.columns.toSeq == Seq("i", "p", "q"))
+            checkAnswer(result, Row(1, id, "x"))
+          } finally {
+            query.stop()
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: preserve existing string partition column order for each sink reader") {
+    withSQLConf(SQLConf.FILESTREAM_SINK_METADATA_IGNORED.key -> "false") {
+      withTempDir { output =>
+        withTempDir { checkpoint =>
+          val input = MemoryStream[Int]
+          val df = input.toDF().selectExpr("'x' AS p", "value AS i")
+          val query = df.writeStream.format("parquet").partitionBy("p")
+            .option("checkpointLocation", checkpoint.getCanonicalPath)
+            .start(output.getCanonicalPath)
+          try {
+            input.addData(1)
+            failAfter(streamingTimeout) { query.processAllAvailable() }
+            val result = spark.read.schema(df.schema).parquet(output.getCanonicalPath)
+            if (spark.conf.get(SQLConf.USE_V1_SOURCE_LIST.key).split(",").contains("parquet")) {
+              assert(result.columns.toSeq == Seq("p", "i"))
+              checkAnswer(result, Row("x", 1))
+            } else {
+              assert(result.columns.toSeq == Seq("i", "p"))
+              checkAnswer(result, Row(1, "x"))
+            }
+          } finally {
+            query.stop()
+          }
+        }
+      }
+    }
+  }
+
   test("partitioned writing and batch reading") {
     val inputData = MemoryStream[Int]
     val ds = inputData.toDS()

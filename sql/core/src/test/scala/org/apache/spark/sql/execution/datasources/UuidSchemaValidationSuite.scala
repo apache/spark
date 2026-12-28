@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.datasources
 
+import java.nio.file.Files
+
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -30,6 +32,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.util.Utils
 
 class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
 
@@ -244,6 +247,29 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62609: reject writes with only UUID partition columns") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.ALLOW_EMPTY_SCHEMAS_FOR_WRITES.key -> "false") {
+      val df = sql(s"SELECT UUID '$partitionId' AS p")
+      for (format <- Seq("csv", "parquet")) {
+        withTempPath { path =>
+          val error = intercept[AnalysisException] {
+            df.write.partitionBy("p").format(format).save(path.getCanonicalPath)
+          }
+          assert(error.getCondition == "ALL_PARTITION_COLUMNS_NOT_ALLOWED", error)
+          assert(!path.exists())
+        }
+      }
+      withTempPath { path =>
+        val error = intercept[AnalysisException] {
+          df.selectExpr("struct() AS s", "p").write.partitionBy("p").parquet(path.getCanonicalPath)
+        }
+        assert(error.getCondition == "EMPTY_SCHEMA_NOT_SUPPORTED_FOR_DATASOURCE", error)
+      }
+    }
+  }
+
   test("SPARK-62609: malformed static UUID partitions never write a null partition") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       withTable("t") {
@@ -382,6 +408,7 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
                  |LOCATION '${dir.toURI}'""".stripMargin)
           sql("MSCK REPAIR TABLE recovered")
           checkAnswer(sql("SHOW PARTITIONS recovered"), Row(s"p=$partitionId"))
+          sql("MSCK REPAIR TABLE recovered")
           checkAnswer(sql(s"SELECT id FROM recovered WHERE p = UUID '$partitionId'"), Row(0L))
           sql(s"INSERT OVERWRITE recovered PARTITION (p='$compact') SELECT 42L")
           checkAnswer(sql("SELECT id FROM recovered"), Row(42L))
@@ -389,17 +416,57 @@ class UuidSchemaValidationSuite extends QueryTest with SharedSparkSession {
           spark.range(1).write.parquet(s"${dir.getCanonicalPath}/p=$partitionId")
           val repair = "MSCK REPAIR TABLE recovered"
           val recover = "ALTER TABLE recovered RECOVER PARTITIONS"
-          for (cmd <- Seq(repair, recover)) {
+          val registered = dir.getCanonicalFile.toPath.resolve(s"p=$compact")
+          val canonical = dir.getCanonicalFile.toPath.resolve(s"p=$partitionId")
+          def checkConflict(cmd: String): Unit = {
             val error = intercept[AnalysisException](sql(cmd))
             assert(error.getCondition == "DUPLICATE_PARTITION_DIRECTORIES", error)
             val params = error.getMessageParameters
             assert(params.get("tableName") == "`spark_catalog`.`default`.`recovered`")
             assert(params.get("partitionSpec") == s"(`p` = '$partitionId')")
-            val paths = Set(params.get("firstPath"), params.get("secondPath"))
-            assert(paths.map(java.net.URI.create(_).getPath) ==
-              Set(s"${dir.getCanonicalPath}/p=$compact", s"${dir.getCanonicalPath}/p=$partitionId"))
+            assert(java.net.URI.create(params.get("firstPath")).getPath == registered.toString)
+            assert(java.net.URI.create(params.get("secondPath")).getPath == canonical.toString)
           }
+          checkConflict(repair)
+          checkConflict(recover)
+          // Consolidating into the second directory leaves a stale catalog location.
+          registered.toFile.listFiles().filter(_.getName.endsWith(".parquet")).foreach { file =>
+            Files.move(file.toPath, canonical.resolve(file.getName))
+          }
+          Utils.deleteRecursively(registered.toFile)
+          checkConflict(repair)
           checkAnswer(sql("SHOW PARTITIONS recovered"), Row(s"p=$partitionId"))
+          sql("MSCK REPAIR TABLE recovered SYNC PARTITIONS")
+          checkAnswer(sql(s"SELECT id FROM recovered WHERE p = UUID '$partitionId'"),
+            Seq(Row(0L), Row(42L)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: repair checks registered locations only for UUID partitions") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "true") {
+      for (dt <- Seq("STRING", "UUID")) {
+        withTempDir { root =>
+          withTempDir { custom =>
+            withTable("locations") {
+              sql(s"""CREATE TABLE locations (id BIGINT, p $dt) USING parquet
+                     |PARTITIONED BY (p) LOCATION '${root.toURI}'""".stripMargin)
+              sql(s"""ALTER TABLE locations ADD PARTITION (p='$partitionId')
+                     |LOCATION '${custom.toURI}'""".stripMargin)
+              spark.range(1).write.parquet(s"${root.getCanonicalPath}/p=$partitionId")
+              val repair = "MSCK REPAIR TABLE locations"
+              if (dt == "UUID") {
+                val error = intercept[AnalysisException](sql(repair))
+                assert(error.getCondition == "DUPLICATE_PARTITION_DIRECTORIES", error)
+              } else {
+                sql(repair)
+              }
+              checkAnswer(sql("SHOW PARTITIONS locations"), Row(s"p=$partitionId"))
+            }
+          }
         }
       }
     }
