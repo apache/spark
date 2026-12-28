@@ -102,6 +102,41 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62183: a write stays valid when the optimizer makes an attribute NOT NULL") {
+    withObjectAssignmentConf() {
+      // `nullif(id, NULL)` is nullable in the analyzed plan, and `id` in the optimized one.
+      val values = "object('a', nullif(id, NULL)) AS o, array(object('a', nullif(id, NULL))) AS l"
+      val columns = "(id BIGINT, o OBJECT<a: BIGINT>, l ARRAY<OBJECT<a: BIGINT>>)"
+      def row(id: Long, a: Long): Row = Row(id, Row(a), Seq(Row(a)))
+
+      withTable("testcat.t") {
+        sql(s"CREATE TABLE testcat.t $columns")
+        sql(s"INSERT INTO testcat.t SELECT id, $values FROM range(2)")
+        sql(s"INSERT INTO testcat.t BY NAME SELECT $values, id FROM range(2, 3)")
+        checkAnswer(spark.table("testcat.t"), Seq(row(0, 0), row(1, 1), row(2, 2)))
+        sql(s"INSERT OVERWRITE testcat.t SELECT id, $values FROM range(3, 4)")
+        checkAnswer(spark.table("testcat.t"), row(3, 3))
+      }
+
+      withTable("rowcat.ns.t") {
+        sql(s"CREATE TABLE rowcat.ns.t $columns")
+        sql(s"INSERT INTO rowcat.ns.t SELECT id, $values FROM range(2)")
+        sql("UPDATE rowcat.ns.t SET o = object('a', nullif(5L, NULL)) WHERE id = 1")
+        checkAnswer(
+          spark.table("rowcat.ns.t"),
+          Seq(row(0, 0), Row(1L, Row(5L), Seq(Row(1L)))))
+        sql(
+          s"""MERGE INTO rowcat.ns.t t
+             |USING (SELECT id, $values FROM range(1, 3)) s
+             |ON t.id = s.id
+             |WHEN MATCHED THEN UPDATE SET o = s.o
+             |WHEN NOT MATCHED THEN INSERT *
+             |""".stripMargin)
+        checkAnswer(spark.table("rowcat.ns.t"), Seq(row(0, 0), row(1, 1), row(2, 2)))
+      }
+    }
+  }
+
   test("SPARK-62167: OBJECT assignment uses the active resolver") {
     withTable("testcat.case_insensitive", "testcat.case_sensitive") {
       withObjectAssignmentConf(caseSensitive = false) {

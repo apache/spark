@@ -634,6 +634,8 @@ trait AlterTableTests extends SharedSparkSession with QueryErrorsBase {
             sql(s"ALTER TABLE $t ALTER COLUMN $name TYPE OBJECT<a: INT>")
           }
           assert(e.getCondition === "NOT_SUPPORTED_CHANGE_COLUMN", name)
+          // The type that the column has already is accepted, as for other types.
+          sql(s"ALTER TABLE $t ALTER COLUMN $name TYPE OBJECT<a: INT NOT NULL COMMENT 'c'>")
         }
         assert(getTableMetadata(t).columns sameElements columns)
       }
