@@ -17,13 +17,12 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import scala.collection.mutable.ArrayBuffer
-
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.TypeCoercion.PromoteStrings.conf
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   ArrayJoin,
+  BinaryComparison,
   BinaryOperator,
   CaseWhen,
   Cast,
@@ -34,8 +33,6 @@ import org.apache.spark.sql.catalyst.expressions.{
   DateAdd,
   DateSub,
   Elt,
-  EqualNullSafe,
-  EqualTo,
   ExpectsInputTypes,
   Expression,
   Greatest,
@@ -748,7 +745,7 @@ abstract class TypeCoercionHelper {
 
     private def implicitlyCast(expression: Expression): Expression = expression match {
       case b: BinaryOperator if canHandleTypeCoercion(b.left.dataType, b.right.dataType) =>
-        objectEqualityCasts(b).getOrElse {
+        objectComparisonCasts(b).getOrElse {
           findTightestCommonType(b.left.dataType, b.right.dataType) match {
             case Some(commonType) if b.inputType.acceptsType(commonType) =>
               // If the expression accepts the tightest common type, cast to that.
@@ -834,49 +831,63 @@ abstract class TypeCoercionHelper {
     }
 
     /**
-     * SPARK-62160 equality-only OBJECT compatibility: `=`, `<=>`, and their negations compare
-     * two OBJECT values only when their attribute names match in order, after unifying
-     * corresponding attribute types field-wise like STRUCT. Returns the equality with both
-     * operands cast to the common OBJECT type, or None to leave the comparison unchanged (the
-     * type check then rejects a name/order mismatch). The inserted casts carry the
-     * [[Cast.OBJECT_EQUALITY]] tag so only this path validates them; user-facing CAST between
-     * OBJECT types (SPARK-62168), unless they differ only in field metadata and in values that
-     * become nullable, also nested ones, and OBJECT ordering (SPARK-62161) stay rejected.
+     * OBJECT compatibility in comparisons: `=`, `<=>`, `<`, `<=`, `>` and `>=` compare two OBJECT
+     * values only when their attribute names match in order, after unifying corresponding
+     * attribute types field-wise like STRUCT. The same holds for OBJECTs nested in the ARRAYs and
+     * STRUCTs that are compared. Returns the comparison with both operands cast to the common type,
+     * or None to leave the comparison unchanged (the type check then rejects a name/order
+     * mismatch). The inserted casts carry the [[Cast.OBJECT_COMPARISON]] tag so only this path
+     * validates them; user-facing CAST between OBJECT types (SPARK-62168) stays rejected, unless
+     * they differ only in field metadata and in values that become nullable, also nested ones.
      */
-    private def objectEqualityCasts(b: BinaryOperator): Option[Expression] = b match {
-      case _: EqualTo | _: EqualNullSafe =>
-        (b.left.dataType, b.right.dataType) match {
-          case (l: SqlObjectType, r: SqlObjectType) if l.fields.length == r.fields.length =>
-            val resolver = SQLConf.get.resolver
-            def commonType(left: DataType, right: DataType): Option[DataType] =
-                (left, right) match {
-              case (lo: SqlObjectType, ro: SqlObjectType) if lo.fields.length == ro.fields.length =>
-                lo.fields.zip(ro.fields).foldLeft(Option(ArrayBuffer.empty[StructField])) {
-                  case (Some(fields), (lf, rf)) if resolver(lf.name, rf.name) =>
-                    commonType(lf.dataType, rf.dataType).map { dt =>
-                      fields += lf.copy(dataType = dt,
-                        nullable = lf.nullable || rf.nullable ||
-                          Cast.forceNullable(lf.dataType, dt) ||
-                          Cast.forceNullable(rf.dataType, dt))
-                    }
-                  case _ => None
-                }.map(fields => SqlObjectType(fields.toArray))
-              case (_: SqlObjectType, _: SqlObjectType) => None
-              case _ => findTightestCommonType(left, right)
-            }
-            commonType(l, r).map { t =>
-              def cast(e: Expression): Expression = e.dataType match {
-                case `t` => e
-                case _ =>
-                  val c = Cast(e, t)
-                  c.setTagValue(Cast.OBJECT_EQUALITY, ())
-                  c
-              }
-              b.withNewChildren(Seq(cast(b.left), cast(b.right)))
-            }
-          case _ => None
+    private def objectComparisonCasts(b: BinaryOperator): Option[Expression] = b match {
+      case _: BinaryComparison if hasObject(b.left.dataType) && hasObject(b.right.dataType) =>
+        objectComparisonType(b.left.dataType, b.right.dataType).map { t =>
+          def cast(e: Expression): Expression = e.dataType match {
+            case `t` => e
+            case _ =>
+              val c = Cast(e, t)
+              c.setTagValue(Cast.OBJECT_COMPARISON, ())
+              c
+          }
+          b.withNewChildren(Seq(cast(b.left), cast(b.right)))
         }
       case _ => None
+    }
+
+    private def hasObject(dataType: DataType): Boolean =
+      dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
+
+    /** The common type of two operands with OBJECTs, which may be nested in ARRAYs and STRUCTs. */
+    private def objectComparisonType(left: DataType, right: DataType): Option[DataType] = {
+      def nullable(from: DataType, to: DataType, isNullable: Boolean): Boolean =
+        isNullable || Cast.forceNullable(from, to)
+      def commonFields(
+          left: Array[StructField], right: Array[StructField]): Option[Array[StructField]] = {
+        val resolver = SQLConf.get.resolver
+        if (left.length != right.length ||
+            !left.zip(right).forall { case (l, r) => resolver(l.name, r.name) }) {
+          None
+        } else {
+          val fields = left.zip(right).flatMap { case (l, r) =>
+            objectComparisonType(l.dataType, r.dataType).map { dt =>
+              l.copy(dataType = dt, nullable =
+                nullable(l.dataType, dt, l.nullable) || nullable(r.dataType, dt, r.nullable))
+            }
+          }
+          Option.when(fields.length == left.length)(fields)
+        }
+      }
+      (left, right) match {
+        case (SqlObjectType(l), SqlObjectType(r)) => commonFields(l, r).map(SqlObjectType(_))
+        case (StructType(l), StructType(r)) if hasObject(left) && hasObject(right) =>
+          commonFields(l, r).map(StructType(_))
+        case (ArrayType(l, lNull), ArrayType(r, rNull)) if hasObject(l) && hasObject(r) =>
+          objectComparisonType(l, r).map { dt =>
+            ArrayType(dt, nullable(l, dt, lNull) || nullable(r, dt, rNull))
+          }
+        case _ => findTightestCommonType(left, right)
+      }
     }
 
     private def canHandleTypeCoercion(leftType: DataType, rightType: DataType): Boolean = {

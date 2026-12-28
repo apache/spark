@@ -1915,108 +1915,233 @@ Project [(named_struct(a, cast(null as int)) = named_struct(a, cast(null as int)
 -- !query
 SELECT object('a', 1) < object('a', 2)
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
-    "functionName" : "`<`",
-    "sqlExpr" : "\"(object(a, 1) < object(a, 2))\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 38,
-    "fragment" : "object('a', 1) < object('a', 2)"
-  } ]
-}
+Project [(object(a, 1) < object(a, 2)) AS (object(a, 1) < object(a, 2))#x]
++- OneRowRelation
 
 
 -- !query
 SELECT object('a', 1) <= object('a', 2)
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
-    "functionName" : "`<=`",
-    "sqlExpr" : "\"(object(a, 1) <= object(a, 2))\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 39,
-    "fragment" : "object('a', 1) <= object('a', 2)"
-  } ]
-}
+Project [(object(a, 1) <= object(a, 2)) AS (object(a, 1) <= object(a, 2))#x]
++- OneRowRelation
 
 
 -- !query
 SELECT object('a', 1) > object('a', 2)
 -- !query analysis
+Project [(object(a, 1) > object(a, 2)) AS (object(a, 1) > object(a, 2))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object('a', 1) >= object('a', 2)
+-- !query analysis
+Project [(object(a, 1) >= object(a, 2)) AS (object(a, 1) >= object(a, 2))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT o FROM (SELECT object('a', 1) AS o) ORDER BY o
+-- !query analysis
+Sort [o#x ASC NULLS FIRST], true
++- Project [o#x]
+   +- SubqueryAlias __auto_generated_subquery_name
+      +- Project [object(a, 1) AS o#x]
+         +- OneRowRelation
+
+
+-- !query
+SELECT object('a', 1, 'b', 'z') < object('A', 2L, 'B', 'a'), object('a', 1) < NULL
+-- !query analysis
+Project [(cast(object(a, 1, b, z) as object<a:bigint,b:string>) < cast(object(A, 2, B, a) as object<a:bigint,b:string>)) AS (object(a, 1, b, z) < object(A, 2, B, a))#x, (object(a, 1) < cast(null as object<a:int>)) AS (object(a, 1) < NULL)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT object('a', 2) BETWEEN object('a', 1) AND object('a', 3L)
+-- !query analysis
+Project [between(object(a, 2), object(a, 1), object(a, 3)) AS between(object(a, 2), object(a, 1), object(a, 3))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT IF(id = 0, NULL, object('a', a, 'b', b)) AS o
+  FROM VALUES (1, 2, 'x'), (2, 1, NULL), (0, 0, ''), (3, 1, 'y'), (4, NULL, 'z') AS t(id, a, b)
+  ORDER BY o
+-- !query analysis
+Sort [o#x ASC NULLS FIRST], true
++- Project [if ((id#x = 0)) cast(null as object<a:int,b:string>) else object(a, a#x, b, b#x) AS o#x]
+   +- SubqueryAlias t
+      +- LocalRelation [id#x, a#x, b#x]
+
+
+-- !query
+SELECT IF(id = 0, NULL, object('a', a)) AS o
+  FROM VALUES (1, 2), (0, 0), (2, NULL), (3, 1) AS t(id, a)
+  ORDER BY o DESC NULLS FIRST LIMIT 3
+-- !query analysis
+GlobalLimit 3
++- LocalLimit 3
+   +- Sort [o#x DESC NULLS FIRST], true
+      +- Project [if ((id#x = 0)) cast(null as object<a:int>) else object(a, a#x) AS o#x]
+         +- SubqueryAlias t
+            +- LocalRelation [id#x, a#x]
+
+
+-- !query
+SELECT sort_array(l), sort_array(l, false), array_max(l), array_sort(l)
+  FROM (SELECT array(object('a', 2), object('a', 1), object('a', 3)) AS l)
+-- !query analysis
+Project [sort_array(l#x, true) AS sort_array(l, true)#x, sort_array(l#x, false) AS sort_array(l, false)#x, array_max(l#x) AS array_max(l)#x, array_sort(l#x, lambdafunction(if ((isnull(lambda left#x) AND isnull(lambda right#x))) 0 else if (isnull(lambda left#x)) 1 else if (isnull(lambda right#x)) -1 else if ((lambda left#x < lambda right#x)) -1 else if ((lambda left#x > lambda right#x)) 1 else 0, lambda left#x, lambda right#x, false), false) AS array_sort(l, lambdafunction((IF(((namedlambdavariable() IS NULL) AND (namedlambdavariable() IS NULL)), 0, (IF((namedlambdavariable() IS NULL), 1, (IF((namedlambdavariable() IS NULL), -1, (IF((namedlambdavariable() < namedlambdavariable()), -1, (IF((namedlambdavariable() > namedlambdavariable()), 1, 0)))))))))), namedlambdavariable(), namedlambdavariable()))#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [array(object(a, 2), object(a, 1), object(a, 3)) AS l#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT greatest(object('a', 1), object('a', 2)), least(object('a', 1), object('a', 2))
+-- !query analysis
+Project [greatest(object(a, 1), object(a, 2)) AS greatest(object(a, 1), object(a, 2))#x, least(object(a, 1), object(a, 2)) AS least(object(a, 1), object(a, 2))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT o, rank() OVER (ORDER BY o) FROM VALUES (object('a', 2)), (object('a', 1)) AS t(o)
+-- !query analysis
+Project [o#x, RANK() OVER (ORDER BY o ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x]
++- Project [o#x, RANK() OVER (ORDER BY o ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x, RANK() OVER (ORDER BY o ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x]
+   +- Window [rank(o#x) windowspecdefinition(o#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS RANK() OVER (ORDER BY o ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x], [o#x ASC NULLS FIRST]
+      +- Project [o#x]
+         +- SubqueryAlias t
+            +- LocalRelation [o#x]
+
+
+-- !query
+SELECT object('a', 1) < object('b', 2)
+-- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
   "sqlState" : "42K09",
   "messageParameters" : {
-    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
-    "functionName" : "`>`",
-    "sqlExpr" : "\"(object(a, 1) > object(a, 2))\""
+    "left" : "\"OBJECT<a: INT NOT NULL>\"",
+    "right" : "\"OBJECT<b: INT NOT NULL>\"",
+    "sqlExpr" : "\"(object(a, 1) < object(b, 2))\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
     "stopIndex" : 38,
-    "fragment" : "object('a', 1) > object('a', 2)"
+    "fragment" : "object('a', 1) < object('b', 2)"
   } ]
 }
 
 
 -- !query
-SELECT object('a', 1) >= object('a', 2)
+SELECT object('a', 1, 'b', 2) < object('b', 2, 'a', 1)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
   "sqlState" : "42K09",
   "messageParameters" : {
-    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
-    "functionName" : "`>=`",
-    "sqlExpr" : "\"(object(a, 1) >= object(a, 2))\""
+    "left" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\"",
+    "right" : "\"OBJECT<b: INT NOT NULL, a: INT NOT NULL>\"",
+    "sqlExpr" : "\"(object(a, 1, b, 2) < object(b, 2, a, 1))\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
-    "stopIndex" : 39,
-    "fragment" : "object('a', 1) >= object('a', 2)"
+    "stopIndex" : 54,
+    "fragment" : "object('a', 1, 'b', 2) < object('b', 2, 'a', 1)"
   } ]
 }
 
 
 -- !query
-SELECT o FROM (SELECT object('a', 1) AS o) ORDER BY o
+SELECT object('a', 1) < named_struct('a', 2)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"OBJECT<a: INT NOT NULL>\"",
+    "right" : "\"STRUCT<a: INT NOT NULL>\"",
+    "sqlExpr" : "\"(object(a, 1) < named_struct(a, 2))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 44,
+    "fragment" : "object('a', 1) < named_struct('a', 2)"
+  } ]
+}
+
+
+-- !query
+SELECT o FROM (SELECT object('m', map('k', 1)) AS o) ORDER BY o
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
   "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
   "sqlState" : "42K09",
   "messageParameters" : {
-    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "dataType" : "\"OBJECT<m: MAP<STRING, INT> NOT NULL>\"",
     "functionName" : "`sortorder`",
     "sqlExpr" : "\"o ASC NULLS FIRST\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 53,
-    "stopIndex" : 53,
+    "startIndex" : 63,
+    "stopIndex" : 63,
+    "fragment" : "o"
+  } ]
+}
+
+
+-- !query
+SELECT object('v', parse_json('1')) < object('v', parse_json('2'))
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "dataType" : "\"OBJECT<v: VARIANT NOT NULL>\"",
+    "functionName" : "`<`",
+    "sqlExpr" : "\"(object(v, parse_json(1)) < object(v, parse_json(2)))\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 66,
+    "fragment" : "object('v', parse_json('1')) < object('v', parse_json('2'))"
+  } ]
+}
+
+
+-- !query
+SELECT rank() OVER (PARTITION BY o ORDER BY o) FROM (SELECT object('a', 1) AS o)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "expr" : "\"o\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 34,
+    "stopIndex" : 34,
     "fragment" : "o"
   } ]
 }
@@ -2335,11 +2460,11 @@ SELECT count(*) OVER (PARTITION BY o) FROM object_groups
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
-  "sqlState" : "42822",
+  "errorClass" : "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "expr" : "\"o\"",
-    "exprType" : "\"OBJECT<a: INT NOT NULL, s: STRING>\""
+    "dataType" : "\"OBJECT<a: INT NOT NULL, s: STRING>\"",
+    "expr" : "\"o\""
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -2381,21 +2506,42 @@ Project [o#x]
 -- !query
 SELECT array(object('a', 1)) = array(object('a', 1))
 -- !query analysis
+Project [(array(object(a, 1)) = array(object(a, 1))) AS (array(object(a, 1)) = array(object(a, 1)))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT named_struct('o', object('a', 1)) < named_struct('o', object('a', 2))
+-- !query analysis
+Project [(named_struct(o, object(a, 1)) < named_struct(o, object(a, 2))) AS (named_struct(o, object(a, 1)) < named_struct(o, object(a, 2)))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT array(object('a', 1)) = array(object('A', 1L))
+-- !query analysis
+Project [(cast(array(object(a, 1)) as array<object<a:bigint>>) = cast(array(object(A, 1)) as array<object<a:bigint>>)) AS (array(object(a, 1)) = array(object(A, 1)))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT array(object('a', 1)) = array(object('b', 1))
+-- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
   "sqlState" : "42K09",
   "messageParameters" : {
-    "dataType" : "\"ARRAY<OBJECT<a: INT NOT NULL>>\"",
-    "functionName" : "`=`",
-    "sqlExpr" : "\"(array(object(a, 1)) = array(object(a, 1)))\""
+    "left" : "\"ARRAY<OBJECT<a: INT NOT NULL>>\"",
+    "right" : "\"ARRAY<OBJECT<b: INT NOT NULL>>\"",
+    "sqlExpr" : "\"(array(object(a, 1)) = array(object(b, 1)))\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
     "stopIndex" : 52,
-    "fragment" : "array(object('a', 1)) = array(object('a', 1))"
+    "fragment" : "array(object('a', 1)) = array(object('b', 1))"
   } ]
 }
 

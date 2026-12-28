@@ -1398,10 +1398,38 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
       EqualTo(lit(objectTwo, Row(1, "x")), lit(objectReordered, Row("x", 1))),
       EqualTo(lit(objectTwo, Row(1, "x")), lit(objectReordered, Row("x", 1))))
 
-    // Ordering comparisons are not part of the OBJECT equality path.
-    ruleTest(implicitTypeCastsRule,
-      GreaterThan(lit(objectInt, Row(1)), lit(objectLong, Row(1L))),
-      GreaterThan(lit(objectInt, Row(1)), lit(objectLong, Row(1L))))
+    // Ordering comparisons coerce their operands in the same way (SPARK-62161).
+    Seq[(Expression, Expression) => Expression](
+      LessThan(_, _), LessThanOrEqual(_, _), GreaterThan(_, _), GreaterThanOrEqual(_, _)
+    ).foreach { comparison =>
+      ruleTest(implicitTypeCastsRule,
+        comparison(lit(objectInt, Row(1)), lit(objectLong, Row(1L))),
+        comparison(Cast(lit(objectInt, Row(1)), objectLong), lit(objectLong, Row(1L))))
+      ruleTest(implicitTypeCastsRule,
+        comparison(lit(objectTwo, Row(1, "x")), lit(objectReordered, Row("x", 1))),
+        comparison(lit(objectTwo, Row(1, "x")), lit(objectReordered, Row("x", 1))))
+    }
+
+    // OBJECTs nested in an ARRAY or STRUCT follow the same rules.
+    Seq[DataType => DataType](
+      ArrayType(_, containsNull = false), new StructType().add("o", _, nullable = false)
+    ).foreach { nest =>
+      def value(dt: DataType): Expression = Literal.create(null, nest(dt))
+      Seq(objectLong -> objectLong, objectNullableInt -> objectNullableInt,
+          objectCased -> objectInt).foreach { case (right, common) =>
+        def cast(dt: DataType): Expression =
+          if (dt == common) value(dt) else Cast(value(dt), nest(common))
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+          Seq[(Expression, Expression) => Expression](EqualTo(_, _), LessThan(_, _)).foreach { c =>
+            ruleTest(implicitTypeCastsRule, c(value(objectInt), value(right)),
+              c(cast(objectInt), cast(right)))
+          }
+        }
+      }
+      ruleTest(implicitTypeCastsRule,
+        EqualTo(value(objectTwo), value(objectReordered)),
+        EqualTo(value(objectTwo), value(objectReordered)))
+    }
 
     // OBJECT and STRUCT remain incompatible types.
     ruleTest(implicitTypeCastsRule,
