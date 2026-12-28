@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, QuotingUtils}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, QuotingUtils, TypeUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.DDLUtils
 import org.apache.spark.sql.execution.datasources.{PartitioningUtils, SourceOptions}
@@ -1620,14 +1620,15 @@ object HiveExternalCatalog {
   }
 
   /**
-   * Hive has no TIMESTAMP_NTZ or FILE type. So, this throws an error if the given Hive serde table
-   * has a TIMESTAMP_NTZ or FILE data column, including the nested types.
+   * Reject TIMESTAMP_NTZ, FILE and UUID in Hive SerDe data columns before calling the
+   * metastore. For UUID, also check the storage type that Hive sees for a UDT.
    */
   private[hive] def verifyHiveSerdeDataColumnTypes(table: CatalogTable): Unit = {
     table.schema
       .filterNot(f => table.partitionColumnNames.contains(f.name))
       .find(_.dataType.existsRecursively {
-        case _: TimestampNTZType | _: FileType => true
+        case _: TimestampNTZType | _: FileType | _: UuidType => true
+        case udt: UserDefinedType[_] => TypeUtils.containsUuid(udt.sqlType)
         case _ => false
       })
       .foreach { f =>
