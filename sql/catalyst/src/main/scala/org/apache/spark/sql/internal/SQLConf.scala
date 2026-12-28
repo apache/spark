@@ -8882,6 +8882,7 @@ object SQLConf {
       .doc("When true, boolean literals in IN are pushed down to MsSqlServer as (1 = 1) and " +
         "(1 = 0), which MsSqlServer rejects; otherwise, they are pushed down as 1 and 0.")
       .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
