@@ -1949,11 +1949,11 @@ struct<>
 -- !query output
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
-  "sqlState" : "42822",
+  "errorClass" : "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "expr" : "\"o\"",
-    "exprType" : "\"OBJECT<a: INT NOT NULL>\""
+    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
+    "expr" : "\"o\""
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -2247,11 +2247,11 @@ struct<>
 -- !query output
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
-  "sqlState" : "42822",
+  "errorClass" : "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
+  "sqlState" : "0A000",
   "messageParameters" : {
-    "expr" : "\"o\"",
-    "exprType" : "\"OBJECT<a: INT NOT NULL, s: STRING>\""
+    "dataType" : "\"OBJECT<a: INT NOT NULL, s: STRING>\"",
+    "expr" : "\"o\""
   },
   "queryContext" : [ {
     "objectType" : "",

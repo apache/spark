@@ -422,10 +422,11 @@ object Cast extends QueryErrorsBase {
 
   /**
    * A tag to identify an internal OBJECT comparison coercion (SPARK-62160, SPARK-62161): a cast
-   * the analyzer adds between OBJECTs with matching attribute names, in order, for the operands of
-   * a comparison only. Unlike [[BY_TABLE_INSERTION]] it validates through
-   * `canCastForObjectComparison`, so a user-facing CAST between OBJECT types stays rejected unless
-   * they differ only as `UpCastRule.onlyWidensNullability` allows.
+   * the analyzer adds, for the operands of a comparison only, between OBJECTs with matching
+   * attribute names, in order, or between ARRAYs and STRUCTs that contain such OBJECTs. Unlike
+   * [[BY_TABLE_INSERTION]] it validates through `canCastForObjectComparison`, so a user-facing
+   * CAST between OBJECT types stays rejected unless they differ only as
+   * `UpCastRule.onlyWidensNullability` allows.
    */
   val OBJECT_COMPARISON = TreeNodeTag[Unit]("object_comparison")
 

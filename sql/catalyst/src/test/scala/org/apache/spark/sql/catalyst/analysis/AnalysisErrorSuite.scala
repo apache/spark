@@ -1333,19 +1333,27 @@ class AnalysisErrorSuite extends AnalysisTest with DataTypeErrorsBase {
       "exprType" -> "\"MAP<STRING, STRING>\""))
 
   test("SPARK-62161: OBJECT is orderable, but not supported in PARTITION BY") {
+    def window(partition: Seq[Attribute], order: Attribute): LogicalPlan =
+      LocalRelation((partition :+ order).distinct).select(WindowExpression(new Rank(),
+        WindowSpecDefinition(
+          partition, SortOrder(order, Ascending) :: Nil, UnspecifiedFrame)).as("window"))
     val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
     Seq(objectType, ArrayType(objectType), new ExampleObjectUDT).foreach { dataType =>
       val o = AttributeReference("o", dataType)()
-      def window(partition: Seq[Expression], order: Expression): LogicalPlan =
-        LocalRelation(o).select(WindowExpression(new Rank(), WindowSpecDefinition(
-          partition, SortOrder(order, Ascending) :: Nil, UnspecifiedFrame)).as("window"))
       assertAnalysisSuccess(window(Nil, o))
       assertAnalysisErrorCondition(
         window(Seq(o), o),
-        expectedErrorCondition = "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+        expectedErrorCondition = "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
         expectedMessageParameters =
-          Map("expr" -> "\"o\"", "exprType" -> toSQLType(dataType)))
+          Map("expr" -> "\"o\"", "dataType" -> toSQLType(dataType)))
     }
+    // An OBJECT that has no ordering keeps the error of other such types.
+    val notOrderable = SqlObjectType(Array(StructField("m", MapType(StringType, StringType))))
+    assertAnalysisErrorCondition(
+      window(Seq(AttributeReference("o", notOrderable)()), AttributeReference("i", IntegerType)()),
+      expectedErrorCondition = "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+      expectedMessageParameters =
+        Map("expr" -> "\"o\"", "exprType" -> toSQLType(notOrderable)))
   }
 
   test("MATERIALIZED CTE cannot reference the outer query") {

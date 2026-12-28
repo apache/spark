@@ -65,16 +65,12 @@ object TypeUtils extends QueryErrorsBase {
 
   def tryThrowNotOrderableExpression(expression: Expression): Unit = {
     if (!RowOrdering.isOrderable(expression.dataType)) {
-      throwNotOrderableExpression(expression)
+      expression.failAnalysis(
+        errorClass = "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+        messageParameters =
+          Map("expr" -> toSQLExpr(expression), "exprType" -> toSQLType(expression.dataType))
+      )
     }
-  }
-
-  def throwNotOrderableExpression(expression: Expression): Nothing = {
-    expression.failAnalysis(
-      errorClass = "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
-      messageParameters =
-        Map("expr" -> toSQLExpr(expression), "exprType" -> toSQLType(expression.dataType))
-    )
   }
 
   def checkForSameTypeInputExpr(types: Seq[DataType], caller: String): TypeCheckResult = {
