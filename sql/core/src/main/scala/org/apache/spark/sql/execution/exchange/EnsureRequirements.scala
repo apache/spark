@@ -929,6 +929,15 @@ case class EnsureRequirements(
               log"'${MDC(LogKeys.JOIN_TYPE, joinType)}'. Skipping partially clustered " +
               log"distribution.")
             replicateRightSide = false
+          } else if (!(if (replicateLeftSide) rawLeft else rawRight).deterministic) {
+            // A replicated side is read again for every copy, so a non-deterministic expression
+            // in it could give each copy different rows, and the rows of one key on the other side
+            // would disagree on their matches.
+            val side = if (replicateLeftSide) "Left" else "Right"
+            logInfo(s"$side-hand side is picked but is not deterministic. Skipping partially " +
+              "clustered distribution.")
+            replicateLeftSide = false
+            replicateRightSide = false
           } else {
             // In partially clustered distribution, we should use un-grouped partition values.
             // The child that keeps its splits and the positions projecting its keys both come
@@ -969,9 +978,10 @@ case class EnsureRequirements(
       //
       // Where `applyPartialClustering` holds, exactly one side repeats: `replicateRightSide` is
       // the negation of `replicateLeftSide`, and the branch above is taken only when the side it
-      // picked may replicate for the join type. That split is the whole of the pairing's
-      // soundness: for a key, a partition holding part of it on the spread side holds all of it
-      // on the repeating side, so pairing the two index by index loses no match, and
+      // picked may replicate for the join type and is deterministic, so every copy reads the same
+      // rows. With that, the split is the whole of the pairing's soundness: for a key, a
+      // partition holding part of it on the spread side holds all of it on the repeating side,
+      // so pairing the two index by index loses no match, and
       // `ValidateRequirements` cannot tell such a pair from two sides that split the key between
       // them. Each side stamps why it is left ungrouped (`UngroupingOrigin`), so a reader of the
       // finished plan judges the pair on the layouts it holds; the stamp also decides the node's
@@ -979,8 +989,8 @@ case class EnsureRequirements(
 
       def canSkipIdentityGroup(gpe: GroupPartitionsExec): Boolean = {
         val child = gpe.child
-        // Keep both nodes when a replicate side is chosen, including when the join type declines
-        // it, so a re-run can peel the local sorts and reproduce the choice. This also guards a
+        // Keep both nodes when a replicate side is chosen, including when it is declined, so a
+        // re-run can peel the local sorts and reproduce the choice. This also guards a
         // plan with existing keyed shuffle stages: the planner does not create keyed shuffles when
         // partially clustered distribution is enabled.
         // Shuffle stages report their exchanges' fixed partitioning. Keep the node when any leaf

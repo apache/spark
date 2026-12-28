@@ -24,7 +24,7 @@ import scala.collection.immutable.BitSet
 import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.core.LogEvent
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkConf, SparkException, TaskContext}
 import org.apache.spark.rdd.SortedMergeCoalescedRDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -57,7 +57,7 @@ import org.apache.spark.sql.execution.metric.SQLMetricsTestUtils
 import org.apache.spark.sql.execution.ui.SparkPlanGraphNode
 import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitExec, WindowGroupLimitMode}
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, count, lit, max, row_number}
+import org.apache.spark.sql.functions.{col, count, lit, max, row_number, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
@@ -2614,6 +2614,43 @@ class KeyGroupedPartitioningSuite
             assert(metricValue(metricValues, distributeSide,
               "number of coalesced partitions") === "0")
             assert(metricValue(metricValues, distributeSide, "max partitions per group") === "1")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63362: partial clustering does not replicate a nondeterministic side") {
+    withUserDefinedFunction("keep_in_first_task" -> true) {
+      // The filter keeps a row only in the task of partition 0. A replicated side runs its scan
+      // and filter again in every task that holds a copy, so copies outside partition 0 would
+      // drop the row, and the rows of the other side in those tasks would lose their match.
+      spark.udf.register("keep_in_first_task",
+        udf(() => TaskContext.get().partitionId() == 0).asNondeterministic())
+      withSQLConf(
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
+        withTable(s"testcat.ns.$items", s"testcat.ns.$purchases") {
+          createTable(items, itemsColumns, Array(identity("id")))
+          sql(s"INSERT INTO testcat.ns.$items VALUES " +
+              s"(1, 'aa', 40.0, cast('2020-01-01' as timestamp))")
+          // One split per row: purchases holds 8 splits of key 1. Items is the smaller side, so
+          // partial clustering picks it to replicate, on either side of the join.
+          createTable(purchases, purchasesColumns, Array(identity("item_id")))
+          sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
+              (1 to 8).map(i => s"(1, $i.0, cast('2020-01-01' as timestamp))").mkString(", "))
+
+          val filteredItems = s"(SELECT id FROM testcat.ns.$items WHERE keep_in_first_task())"
+          Seq(
+            s"SELECT p.price FROM testcat.ns.$purchases p JOIN $filteredItems i " +
+              "ON p.item_id = i.id",
+            s"SELECT p.price FROM $filteredItems i JOIN testcat.ns.$purchases p " +
+              "ON i.id = p.item_id"
+          ).foreach { query =>
+            val df = sql(query)
+            checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
+            assert(collectShuffles(df.queryExecution.executedPlan).isEmpty,
+              "the join stays storage-partitioned")
           }
         }
       }
