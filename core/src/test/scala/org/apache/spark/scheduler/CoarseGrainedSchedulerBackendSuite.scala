@@ -971,10 +971,53 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
       }
       assert(outstandingTasksOfDecommissionTest(backend) === 2)
     }
+    assert(backend.heldSchedulerLockForPipelinedCapacity,
+      "admission must still hold the task scheduler lock when it reads capacity")
     backend.driverEndpoint.send(ReviveOffers)
     val tasks = Seq(executor1.nextTask(), executor2.nextTask())
     tasks.foreach(completeDecommissionTestTask(backend, _))
     ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+  }
+
+  test("pipelined slot check: expiry restores both a running task and its executor's slot") {
+    val conf = new SparkConf()
+      .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_KILL_ENABLED, false)
+      .set(SHUFFLE_SERVICE_ENABLED, false)
+    val backend = createDecommissionBackend(conf)
+    val executor1 = registerDecommissionExecutor(backend, "1")
+    val otherJob = submitDecommissionTestJob(new MyRDD(sc, 1, Nil))
+    eventually(timeout(10.seconds)) {
+      assert(outstandingTasksOfDecommissionTest(backend) === 1)
+    }
+    backend.driverEndpoint.send(ReviveOffers)
+    val otherTask = executor1.nextTask()
+    registerDecommissionExecutor(backend, "2")
+
+    val scheduler = backend.taskScheduler
+    scheduler.synchronized {
+      val tracker = scheduler.healthTrackerOpt.get
+      tracker.updateExcludedForFetchFailure("localhost", "1")
+      scheduler.exclusionClock.advance(tracker.EXCLUDE_ON_FAILURE_TIMEOUT_MILLIS + 1)
+      assert(tracker.isExecutorExcluded("1"))
+    }
+    // With no intervening offers, admission must expire the exclusion before counting the
+    // running task. Expiring only before the capacity read would report two free slots.
+    val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+    val failure = withClue("the group was admitted against the still-running task's slot: ") {
+      intercept[SparkException] {
+        ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+      }
+    }
+    checkError(
+      exception = failure.getCause.asInstanceOf[SparkException],
+      condition = "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT",
+      parameters = Map("numTasks" -> "2", "numSlots" -> "1"))
+
+    completeDecommissionTestTask(backend, otherTask)
+    ThreadUtils.awaitResult(otherJob, 10.seconds)
   }
 
   test("SPARK-62875: pipelined slot check: a running task is left out only while its " +
@@ -1489,6 +1532,14 @@ private class DecommissionTestSchedulerBackend(
   val taskScheduler = scheduler
   @volatile var beforeOffers: () => Unit = () => ()
   @volatile var beforeDecommission: (Seq[String], Boolean, Boolean) => Unit = (_, _, _) => ()
+  @volatile var heldSchedulerLockForPipelinedCapacity = false
+
+  override private[scheduler] def maxNumConcurrentTasksForPipelinedGroup(
+      rp: ResourceProfile): Int = {
+    // Record the state before the real capacity method takes its own locks.
+    heldSchedulerLockForPipelinedCapacity = Thread.holdsLock(taskScheduler)
+    super.maxNumConcurrentTasksForPipelinedGroup(rp)
+  }
 
   // Tests drive the real offer paths explicitly, without periodic or scheduler-triggered offers.
   override protected def createDriverEndpoint(): DriverEndpoint = new DriverEndpoint {
