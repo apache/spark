@@ -1492,15 +1492,22 @@ case class Cast(
 
   override lazy val canonicalized: Expression = {
     val basic = withNewChildren(Seq(child.canonicalized)).asInstanceOf[Cast]
-    if (timeZoneId.isDefined && !needsTimeZone) {
-      // The tags must stay, as a cast between OBJECT types is only valid with them, and
-      // canonicalized plans need resolved casts.
-      val withoutTimeZone = basic.withTimeZone(null)
-      withoutTimeZone.copyTagsFrom(basic)
-      withoutTimeZone
+    val withoutTimeZone = if (timeZoneId.isDefined && !needsTimeZone) {
+      basic.copy(timeZoneId = None)
     } else {
       basic
     }
+    // A canonicalized attribute is nullable, which can make a nested value of the child nullable
+    // and a cast to a type where this value is NOT NULL invalid.
+    val result = if (resolved && !withoutTimeZone.resolved) {
+      withoutTimeZone.copy(dataType = dataType.asNullable)
+    } else {
+      withoutTimeZone
+    }
+    // The tags must stay, as a cast between OBJECT types is only valid with them, and
+    // canonicalized plans need resolved casts.
+    if (result ne basic) result.copyTagsFrom(basic)
+    result
   }
 
   private lazy val castArgs = variant.VariantCastArgs(

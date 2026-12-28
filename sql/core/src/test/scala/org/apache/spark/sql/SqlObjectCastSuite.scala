@@ -127,6 +127,13 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
         checkAnswer(
           sql("SELECT count(DISTINCT object('a', id % 2) = object('a', 1)) FROM range(4)"),
           Row(2))
+        // The canonicalized `id` is nullable, also where the type of the cast is NOT NULL.
+        Seq("CAST(object('a', id & 1) AS OBJECT<a STRING NOT NULL>)",
+            "CAST(named_struct('a', id & 1) AS STRUCT<a: STRING NOT NULL>)",
+            "CAST(array(named_struct('a', id & 1)) AS ARRAY<STRUCT<a: STRING NOT NULL>>)"
+        ).foreach { notNull =>
+          checkAnswer(sql(s"SELECT count(DISTINCT $notNull) FROM range(4)"), Row(2))
+        }
       }
     }
   }
