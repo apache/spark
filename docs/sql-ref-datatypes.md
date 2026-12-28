@@ -307,7 +307,8 @@ The existing `uuid([seed])` function still returns `STRING`. To generate a `UUID
 Version 7 includes the current Unix time in milliseconds but does not guarantee increasing
 values. `uuid_extract_version` returns the RFC version (1 through 8) as a `SMALLINT`.
 `uuid_extract_timestamp` returns a `TIMESTAMP` for versions 1, 6 and 7. Each extractor
-returns `NULL` if the requested information is unavailable.
+returns `NULL` if the requested information is unavailable. The timestamp extractor also
+returns `NULL` if a version 7 UUID encodes an instant beyond year 9999.
 
 The DataFrame examples use an existing classic `SparkSession` named `spark`.
 
@@ -390,8 +391,11 @@ assert value.equals(id);
 schema to read them as UUIDs. Native UUID columns are unsupported in ORC, Avro and Protobuf.
 
 The Python and JVM Spark Connect clients cannot round-trip UUID columns in this preview.
-For Spark Connect and JDBC or Thrift clients, return `CAST(id AS STRING)` from the server
-query. For input, send canonical text and apply `CAST(... AS UUID)` on the server.
+Return `CAST(id AS STRING)` from the server query. For input, send canonical text and
+apply `CAST(... AS UUID)` on the server.
+
+Spark Thrift Server reports top-level UUID result columns as `STRING` and returns canonical
+UUID text without an explicit cast.
 
 ### Floating Point Special Values
 

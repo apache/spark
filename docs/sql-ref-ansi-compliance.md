@@ -217,8 +217,10 @@ Assignment pads CHAR, trims only excess trailing spaces, and otherwise raises
 CHAR/VARCHAR applies the same checks as assignment. See
 [Character String Types](sql-ref-character-string-types.html#assignment-and-reading).
 
-For the UUID preview, use an explicit cast when assigning a string to a UUID column or a UUID
+Use an explicit cast when assigning a string expression to a UUID column or a UUID expression
 to a string column. This also applies to comparisons between UUIDs and strings.
+Spark parses static UUID partition values directly from text. Malformed text raises
+`CAST_INVALID_INPUT` even with ANSI mode disabled.
 
 | Source\Target | Numeric | String | Date | Time | Timestamp | Timestamp_NTZ | Interval | Boolean | Binary | Array | Map | Struct |
 |:-------------:|:-------:|:------:|:----:|:----:|:---------:|---------------|:--------:|:-------:|:------:|:-----:|:---:|:------:|

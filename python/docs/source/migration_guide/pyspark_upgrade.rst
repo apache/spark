@@ -24,16 +24,22 @@ Upgrading from PySpark 4.4 to 4.5
 * In Spark 4.5, classic PySpark can infer ``UuidType`` from Python ``uuid.UUID`` objects.
   Set ``spark.sql.uuidType.enabled`` to ``true`` to use UUID columns. For an existing string
   schema, pass ``str(value)`` for each non-null UUID. For a binary schema, pass ``value.bytes``.
-  Use ``useArrow=False`` for a regular Python UDF that returns UUIDs. Cast UUID columns to
-  strings before passing them to pandas or Arrow UDFs or collecting them with Spark Connect.
+  Cast UUID columns to strings before collecting them with Spark Connect.
+* Regular Python UDFs that return UUIDs use pickle by default, even when Arrow optimization
+  is enabled. UUID results are unsupported with explicit ``useArrow=True`` or inside
+  higher-order function lambdas. Cast UUID inputs to strings for pandas UDFs. Scalar
+  Arrow UDFs can receive native UUID inputs when PyArrow recognizes ``arrow.uuid``.
 * The JVM uses the ``arrow.uuid`` extension for Arrow IPC. Classic PySpark cannot infer a
   Spark UUID column from a PyArrow table with this extension. Inference raises
   ``UNSUPPORTED_DATA_TYPE_FOR_ARROW_CONVERSION``. To read the 16 bytes in either preview mode, use
   ``spark.createDataFrame(table, "id BINARY")`` for a single column named ``id``.
   Avoid supplying ``"id STRING"``. PyArrow can interpret the bytes as UTF-8, which can
-  raise ``ArrowInvalid`` or produce unrelated text. For canonical text, convert the UUIDs
-  to strings before creating the table, or cast a Spark UUID column to ``STRING`` before
-  calling ``toArrow()`` or ``toPandas()``.
+  raise ``ArrowInvalid`` or produce unrelated text. For canonical text, convert UUIDs to
+  strings before creating the table.
+* In classic PySpark, ``toArrow()`` raises ``UNSUPPORTED_DATA_TYPE_FOR_ARROW_CONVERSION``
+  for UUID columns. With Arrow enabled, ``toPandas()`` raises the same error if fallback
+  is disabled. With Arrow disabled or after fallback, ``toPandas()`` preserves ``uuid.UUID``
+  objects. Cast to ``STRING`` before export for canonical text.
 * In Spark 4.5, pandas API on Spark raises ``PySparkTypeError`` with the error condition ``CANNOT_INFER_TYPE_FOR_MIXED_VALUES``, instead of PyArrow's ``ArrowInvalid`` or ``ArrowTypeError``, when PyArrow fails with one of those errors to infer the type of an object column or index whose non-null values have more than one Python type, such as ``bool`` and ``int``. Code that catches ``ValueError`` or the PyArrow exceptions for such data should catch ``TypeError`` or ``PySparkTypeError`` instead.
 
 Upgrading from PySpark 4.2 to 4.3
