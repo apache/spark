@@ -145,6 +145,15 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     MapFilter(expr, createLambda(kt, false, vt, vcn, f)).bind(validateBinding)
   }
 
+  def zipWith(
+      left: Expression,
+      right: Expression,
+      f: (Expression, Expression) => Expression): Expression = {
+    val ArrayType(leftT, _) = left.dataType
+    val ArrayType(rightT, _) = right.dataType
+    ZipWith(left, right, createLambda(leftT, true, rightT, true, f)).bind(validateBinding)
+  }
+
   test("ArrayTransform") {
     val ai0 = Literal.create(Seq(1, 2, 3), ArrayType(IntegerType, containsNull = false))
     val ai1 = Literal.create(Seq[Integer](1, null, 3), ArrayType(IntegerType, containsNull = true))
@@ -947,15 +956,6 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
   }
 
   test("ZipWith") {
-    def zip_with(
-        left: Expression,
-        right: Expression,
-        f: (Expression, Expression) => Expression): Expression = {
-      val ArrayType(leftT, _) = left.dataType
-      val ArrayType(rightT, _) = right.dataType
-      ZipWith(left, right, createLambda(leftT, true, rightT, true, f)).bind(validateBinding)
-    }
-
     val ai0 = Literal.create(Seq(1, 2, 3), ArrayType(IntegerType, containsNull = false))
     val ai1 = Literal.create(Seq(1, 2, 3, 4), ArrayType(IntegerType, containsNull = false))
     val ai2 = Literal.create(Seq[Integer](1, null, 3), ArrayType(IntegerType, containsNull = true))
@@ -965,12 +965,12 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     val add: (Expression, Expression) => Expression = (x, y) => x + y
     val plusOne: Expression => Expression = x => x + 1
 
-    checkEvaluation(zip_with(ai0, ai1, add), Seq(2, 4, 6, null))
-    checkEvaluation(zip_with(ai3, ai2, add), Seq(2, null, null))
-    checkEvaluation(zip_with(ai2, ai3, add), Seq(2, null, null))
-    checkEvaluation(zip_with(ain, ain, add), null)
-    checkEvaluation(zip_with(ai1, ain, add), null)
-    checkEvaluation(zip_with(ain, ai1, add), null)
+    checkEvaluation(zipWith(ai0, ai1, add), Seq(2, 4, 6, null))
+    checkEvaluation(zipWith(ai3, ai2, add), Seq(2, null, null))
+    checkEvaluation(zipWith(ai2, ai3, add), Seq(2, null, null))
+    checkEvaluation(zipWith(ain, ain, add), null)
+    checkEvaluation(zipWith(ai1, ain, add), null)
+    checkEvaluation(zipWith(ain, ai1, add), null)
 
     val as0 = Literal.create(Seq("a", "b", "c"), ArrayType(StringType, containsNull = false))
     val as1 = Literal.create(Seq("a", null, "c"), ArrayType(StringType, containsNull = true))
@@ -979,18 +979,18 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
 
     val concat: (Expression, Expression) => Expression = (x, y) => Concat(Seq(x, y))
 
-    checkEvaluation(zip_with(as0, as1, concat), Seq("aa", null, "cc"))
-    checkEvaluation(zip_with(as0, as2, concat), Seq("aa", null, null))
+    checkEvaluation(zipWith(as0, as1, concat), Seq("aa", null, "cc"))
+    checkEvaluation(zipWith(as0, as2, concat), Seq("aa", null, null))
 
     val aai1 = Literal.create(Seq(Seq(1, 2, 3), null, Seq(4, 5)),
       ArrayType(ArrayType(IntegerType, containsNull = false), containsNull = true))
     val aai2 = Literal.create(Seq(Seq(1, 2, 3)),
       ArrayType(ArrayType(IntegerType, containsNull = false), containsNull = true))
     checkEvaluation(
-      zip_with(aai1, aai2, (a1, a2) =>
-        Cast(zip_with(transform(a1, plusOne), transform(a2, plusOne), add), StringType)),
+      zipWith(aai1, aai2, (a1, a2) =>
+        Cast(zipWith(transform(a1, plusOne), transform(a2, plusOne), add), StringType)),
       Seq("[4, 6, 8]", null, null))
-    checkEvaluation(zip_with(aai1, aai1, (a1, a2) => Cast(transform(a1, plusOne), StringType)),
+    checkEvaluation(zipWith(aai1, aai1, (a1, a2) => Cast(transform(a1, plusOne), StringType)),
       Seq("[2, 3, 4]", null, "[5, 6]"))
   }
 
@@ -1093,7 +1093,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
   test("SPARK-60508: semanticEquals between higher-order functions capturing lambda variables") {
     val ys = Literal.create(Seq(1, 2, 3, 4, 5), ArrayType(IntegerType, containsNull = true))
     // Variables of an enclosing lambda function with the same data type and nullability, like
-    // `x1` and `x2` of `zip_with(xs1, xs2, (x1, x2) -> ...)`.
+    // `x1` and `x2` of `zipWith(xs1, xs2, (x1, x2) -> ...)`.
     val x1 = NamedLambdaVariable("x1", IntegerType, nullable = true)
     val x2 = NamedLambdaVariable("x2", IntegerType, nullable = true)
 
@@ -1197,6 +1197,105 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
       )))
   }
 
+  test("ZipWith codegen") {
+    def ints(containsNull: Boolean, values: Integer*): Literal =
+      Literal.create(values, ArrayType(IntegerType, containsNull))
+    val add: (Expression, Expression) => Expression = (x, y) => x + y
+    val pair: (Expression, Expression) => Expression = (x, y) => CreateStruct(Seq(x, y))
+
+    val expr = zipWith(ints(false, 1, 2), ints(false, 10, 20), add)
+    assert(!expr.isInstanceOf[CodegenFallback])
+    checkEvaluation(expr, Seq(11, 22))
+
+    // Elements past the end of the shorter array are null, on either side.
+    val (short, long) = (ints(false, 1), ints(false, 10, 20, 30))
+    val empty = ints(false)
+    checkEvaluation(zipWith(empty, empty, add), Seq.empty)
+    checkEvaluation(zipWith(empty, short, pair), Seq(create_row(null, 1)))
+    checkEvaluation(zipWith(short, long, pair),
+      Seq(create_row(1, 10), create_row(null, 20), create_row(null, 30)))
+    checkEvaluation(zipWith(long, short, pair),
+      Seq(create_row(10, 1), create_row(20, null), create_row(30, null)))
+    checkEvaluation(zipWith(short, long, (x, y) => Coalesce(Seq(x, y))), Seq(1, 20, 30))
+
+    // A null element does not leak into the next one.
+    checkEvaluation(zipWith(ints(true, null, 2, null), ints(true, 10, null, null), pair),
+      Seq(create_row(null, 10), create_row(2, null), create_row(null, null)))
+
+    // The arrays may have different element types.
+    Seq[(DataType, Any)](
+      BooleanType -> true, ByteType -> 1.toByte, ShortType -> 1.toShort, LongType -> 1L,
+      FloatType -> -0.0f, DoubleType -> Double.NaN, StringType -> "a",
+      DecimalType(38, 18) -> Decimal("1.5"), BinaryType -> Array[Byte](1, 2),
+      MapType(IntegerType, IntegerType, valueContainsNull = false) -> create_map(1 -> 2)
+    ).foreach { case (dt, value) =>
+      val array = Literal.create(Seq(value, null), ArrayType(dt, containsNull = true))
+      checkEvaluation(zipWith(array, long, (x, _) => x), Seq(value, null, null))
+      checkEvaluation(zipWith(long, array, (_, y) => y), Seq(value, null, null))
+    }
+
+    // The lambda function can read the input row and the variables of an enclosing one.
+    val outer = BoundReference(0, IntegerType, nullable = true)
+    checkEvaluation(zipWith(short, long, (_, y) => y + outer), Seq(11, 21, 31), create_row(1))
+    checkEvaluation(zipWith(short, long, (_, y) => y + outer), Seq(null, null, null),
+      create_row(null))
+    val nested = Literal.create(Seq(Seq(1, 2), null, Seq(3)),
+      ArrayType(ArrayType(IntegerType, containsNull = false), containsNull = true))
+    checkEvaluation(
+      zipWith(nested, long, (xs, y) => zipWith(xs, xs, (a, b) => a + b + y)),
+      Seq(Seq(12, 14), null, Seq(36)))
+
+    // An expression without codegen reads the lambda variables through their references.
+    checkEvaluation(zipWith(short, long, (x, y) => CodegenFallbackExpr(Coalesce(Seq(x, y)))),
+      Seq(1, 20, 30))
+  }
+
+  test("ZipWith codegen with every nullability of its arguments") {
+    val arrayType = ArrayType(IntegerType, containsNull = false)
+    for (leftNullable <- Seq(true, false); rightNullable <- Seq(true, false)) {
+      val expr = zipWith(
+        BoundReference(0, arrayType, leftNullable),
+        BoundReference(1, arrayType, rightNullable),
+        (x, y) => x + y)
+      assert(expr.nullable === (leftNullable || rightNullable))
+      checkEvaluation(expr, Seq(11, null), create_row(Seq(1, 2), Seq(10)))
+      if (leftNullable) checkEvaluation(expr, null, create_row(null, Seq(10)))
+      if (rightNullable) checkEvaluation(expr, null, create_row(Seq(1), null))
+      if (leftNullable && rightNullable) checkEvaluation(expr, null, create_row(null, null))
+    }
+  }
+
+  test("ZipWith codegen does not read the values of null elements") {
+    val input = new GenericArrayData(Array[Any](null, 1)) {
+      override def getInt(ordinal: Int): Int = {
+        assert(!isNullAt(ordinal))
+        super.getInt(ordinal)
+      }
+    }
+    val array = Literal(input, ArrayType(IntegerType, containsNull = true))
+    checkEvaluation(zipWith(array, array, (x, y) => x + y), Seq(null, 2))
+  }
+
+  test("ZipWith does not evaluate the right array when the left one is null") {
+    val arrayType = ArrayType(IntegerType, containsNull = false)
+    val left = BoundReference(0, arrayType, nullable = true)
+    val int = BoundReference(1, IntegerType, nullable = false)
+    withSQLConf(
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+      // `right` overflows. It is common to both expressions, so subexpression elimination must
+      // not evaluate it up front.
+      val right = CreateArray(Seq(Literal(Int.MaxValue) + int))
+      val exprs = Seq(zipWith(left, right, (x, y) => x + y), zipWith(left, right, (x, y) => x - y))
+      Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+        withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+          val result = UnsafeProjection.create(exprs).apply(create_row(null, 1))
+          assert(result.isNullAt(0) && result.isNullAt(1))
+        }
+      }
+    }
+  }
+
   test("NamedLambdaVariable is stateful and produces a fresh copy") {
     val lv = NamedLambdaVariable("x", IntegerType, nullable = false)
     assert(lv.stateful, "NamedLambdaVariable.stateful should be true")
@@ -1209,12 +1308,14 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
 
   test("SPARK-60760: The generated code does not hold the names of lambda variables") {
     val name = "lambdaName*/b"
-    def v(): NamedLambdaVariable = NamedLambdaVariable(name, IntegerType, nullable = false)
+    def v(nullable: Boolean = false): NamedLambdaVariable =
+      NamedLambdaVariable(name, IntegerType, nullable)
     val array = Literal.create(Seq(1, 2), ArrayType(IntegerType, containsNull = false))
     val map = Literal.create(
       create_map(1 -> 2, 3 -> 4), MapType(IntegerType, IntegerType, valueContainsNull = false))
     val (e1, i1, e2, i2, e3, e4, e5, acc1, acc2, mk, mv) =
       (v(), v(), v(), v(), v(), v(), v(), v(), v(), v(), v())
+    val (z1, z2) = (v(nullable = true), v(nullable = true))
     Seq[(Expression, Any)](
       ArrayTransform(array, LambdaFunction(e1 + i1, Seq(e1, i1))) -> Seq(1, 3),
       ArrayFilter(array, LambdaFunction(e2 > i2, Seq(e2, i2))) -> Seq(1, 2),
@@ -1222,7 +1323,8 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
       ArrayForAll(array, LambdaFunction(e4 > 0, Seq(e4))) -> true,
       ArrayAggregate(array, Literal(0), LambdaFunction(acc1 + e5, Seq(acc1, e5)),
         LambdaFunction(acc2, Seq(acc2))) -> 3,
-      MapFilter(map, LambdaFunction(mk < mv, Seq(mk, mv))) -> create_map(1 -> 2, 3 -> 4)
+      MapFilter(map, LambdaFunction(mk < mv, Seq(mk, mv))) -> create_map(1 -> 2, 3 -> 4),
+      ZipWith(array, array, LambdaFunction(z1 + z2, Seq(z1, z2))) -> Seq(2, 4)
     ).foreach { case (expr, expected) =>
       checkEvaluation(expr, expected)
       val code = expr.genCode(new CodegenContext).code.toString

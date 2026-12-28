@@ -5029,7 +5029,9 @@ class WholeStageCodegenSuite extends SharedSparkSession
         s"aggregate(a, 0L, (acc, e) -> acc + e, `$name` -> `$name`)" ->
           Seq(Row(1), Row(3), Row(5)),
         s"map_filter(m, (`$name`, v) -> v > 0)" ->
-          Seq(Row(Map("y" -> 1)), Row(Map("x" -> 1, "y" -> 2)), Row(Map("x" -> 2, "y" -> 3)))
+          Seq(Row(Map("y" -> 1)), Row(Map("x" -> 1, "y" -> 2)), Row(Map("x" -> 2, "y" -> 3))),
+        s"zip_with(a, a, (`$name`, e) -> `$name` + e)" ->
+          Seq(Row(Seq(0, 2)), Row(Seq(2, 4)), Row(Seq(4, 6)))
       ).foreach { case (expr, expected) =>
         val df = sql(s"SELECT $expr AS r FROM t")
         genCode(df).foreach(code => assert(!code.body.contains("lambdaName")))

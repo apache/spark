@@ -6667,6 +6667,37 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     )
   }
 
+  test("arrays zip_with function - codegen") {
+    val df = Seq(
+      (Some(Seq(1, 2, 3)), Some(Seq(10, 20)), 1),
+      (Some(Seq.empty[Int]), Some(Seq(10)), 2),
+      (None, Some(Seq(10)), 3),
+      (Some(Seq(1)), None, 4)
+    ).toDF("a1", "a2", "c")
+
+    def query: DataFrame = df.selectExpr(
+      "zip_with(a1, a2, (x, y) -> x * y + c)",
+      "zip_with(a1, a2, (x, y) -> concat_ws('-', x, y))",
+      "zip_with(transform(a1, x -> x + 1), a2, (x, y) -> coalesce(x, 0) + coalesce(y, 0))")
+
+    val expected = Seq(
+      Row(Seq(11, 41, null), Seq("1-10", "2-20", "3"), Seq(12, 23, 4)),
+      Row(Seq(null), Seq("10"), Seq(10)),
+      Row(null, null, null),
+      Row(null, null, null))
+
+    withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+      val codegenQuery = query
+      assert(codegenQuery.queryExecution.executedPlan.exists(_.isInstanceOf[WholeStageCodegenExec]))
+      checkAnswer(codegenQuery, expected)
+    }
+    withSQLConf(
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      SQLConf.CODEGEN_FACTORY_MODE.key -> "NO_CODEGEN") {
+      checkAnswer(query, expected)
+    }
+  }
+
   test("arrays zip_with function - invalid") {
     val df = Seq(
       (Seq("c", "a", "b"), Seq("x", "y", "z"), 1),

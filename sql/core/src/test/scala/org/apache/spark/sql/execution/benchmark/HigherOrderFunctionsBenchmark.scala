@@ -68,6 +68,7 @@ object HigherOrderFunctionsBenchmark extends SqlBasedBenchmark {
       benchFunction("exists - fast", exists(col("arr"), x => x >= 0))
       benchFunction("exists - slow", exists(col("arr"), x => x < 0))
       benchFunction("aggregate", aggregate(col("arr"), lit(0L), (acc, x) => acc + x))
+      benchFunction("zip_with", zip_with(col("arr"), col("arr"), (x, y) => x + y))
     }
   }
 }
