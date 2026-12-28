@@ -376,6 +376,41 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       "The 0th field 'c0' of input row cannot be null.")
   }
 
+  test("SPARK-63364: AssertNestedNotNull rejects only an actual NULL") {
+    val target = new StructType()
+      .add("i", IntegerType, nullable = false)
+      .add("a", ArrayType(new StructType().add("x", IntegerType, nullable = false)))
+      .add("m", MapType(StringType, ArrayType(IntegerType, containsNull = false)))
+    val nullableTarget = AssertNestedNotNull.withNullableFields(target)
+    assert(nullableTarget == target.asNullable)
+
+    def assertNotNull(value: Any): Expression = {
+      val literal = Literal.create(value, nullableTarget)
+      val result = AssertNestedNotNull.assign(target, Seq("v"))(_ => literal)
+      assert(result.dataType == target)
+      result
+    }
+    Seq(
+      null,
+      Row(1, null, null),
+      Row(1, Seq(Row(2), null), Map("k" -> null, "l" -> Seq(3)))
+    ).foreach { value =>
+      checkEvaluation(assertNotNull(value), CatalystTypeConverters.createToCatalystConverter(
+        nullableTarget)(value))
+    }
+    Seq(
+      Row(null, null, null) -> "\nv\ni\n",
+      Row(1, Seq(Row(2), Row(null)), null) -> "\nv\na\nelement\nx\n",
+      Row(1, null, Map("k" -> Seq(1, null))) -> "\nv\nm\nvalue\nelement\n"
+    ).foreach { case (value, path) =>
+      checkExceptionInExpression[SparkRuntimeException](assertNotNull(value), path)
+    }
+
+    // Nothing to check
+    val nullable = Literal.create(Row(1), new StructType().add("i", IntegerType))
+    assert(AssertNestedNotNull.assign(nullable.dataType, Nil)(_ => nullable) eq nullable)
+  }
+
   test("SPARK-23591: EncodeUsingSerializer should support interpreted execution") {
     val cls = ObjectType(classOf[java.lang.Integer])
     val inputObject = BoundReference(0, cls, nullable = true)

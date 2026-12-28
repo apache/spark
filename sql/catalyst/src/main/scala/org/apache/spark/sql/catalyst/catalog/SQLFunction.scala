@@ -27,12 +27,13 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction._
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, ExpressionInfo, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.StoredSqlText
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, ExplicitUTF8BinaryStringType, StructType}
+import org.apache.spark.sql.types.{DataType, ExplicitUTF8BinaryStringType, StructField, StructType}
 
 /**
  * Represent a SQL function.
@@ -319,6 +320,17 @@ object SQLFunction {
   }
 
   /**
+   * Binds an argument or a default to `param`. As for a variable, only an actual NULL in a nested
+   * field that is declared as NOT NULL fails.
+   */
+  private[sql] def bindParameter(
+      child: Expression,
+      param: StructField,
+      conf: SQLConf = SQLConf.get): Expression = {
+    AssertNestedNotNull.assign(param.dataType, Seq(param.name))(bindingCast(child, _, conf))
+  }
+
+  /**
    * Pads `arguments` with the trailing parameters' declared defaults so the result aligns
    * one-to-one with `param`'s fields, parsing each default and casting it to the parameter type.
    * A missing parameter without a default raises [[QueryCompilationErrors.wrongNumArgsError]].
@@ -331,7 +343,7 @@ object SQLFunction {
     arguments ++ param.takeRight(param.size - arguments.size).map { field =>
       field.getDefault() match {
         case Some(default) =>
-          bindingCast(parseDefault(default, parser), field.dataType)
+          bindParameter(parseDefault(default, parser), field)
         case None =>
           throw QueryCompilationErrors.wrongNumArgsError(
             functionName, param.size.toString, arguments.size)

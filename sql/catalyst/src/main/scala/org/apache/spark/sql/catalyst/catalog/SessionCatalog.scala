@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst._
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FunctionBuilder
 import org.apache.spark.sql.catalyst.analysis.TableFunctionRegistry.TableFunctionBuilder
-import org.apache.spark.sql.catalyst.catalog.SQLFunction.{bindingCast, padArgumentsWithDefaults, parseDefault}
+import org.apache.spark.sql.catalyst.catalog.SQLFunction.{bindingCast, bindParameter, padArgumentsWithDefaults, parseDefault}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Cast, Expression, ExpressionInfo, LateralSubquery, NamedArgumentExpression, NamedExpression, OuterReference, ScalarSubquery, UpCast}
 import org.apache.spark.sql.catalyst.expressions.NamedLambdaVariable
 import org.apache.spark.sql.catalyst.expressions.UnresolvedNamedLambdaVariable
@@ -2021,7 +2021,7 @@ class SessionCatalog(
             }
             // Mark the alias as function input so name resolution can give a parameterless
             // built-in function precedence over a same-named UDF parameter.
-            Alias(bindingCast(outer, param.dataType), param.name)(
+            Alias(bindParameter(outer, param), param.name)(
               qualifier = qualifier,
               explicitMetadata = Some(funcInputMetadata))
         }
@@ -2123,7 +2123,7 @@ class SessionCatalog(
           // its parameter as an outer reference (the param lives in the lateral join's left
           // child), so resolveColumnByName returns None and a parameterless built-in function
           // already wins via the pre-existing "function beats outer reference" precedence.
-          Alias(bindingCast(outer, param.dataType), param.name)(qualifier = qualifier)
+          Alias(bindParameter(outer, param), param.name)(qualifier = qualifier)
       }
       val inputPlan = Project(inputCast, OneRowRelation())
       LateralJoin(inputPlan, LateralSubquery(query.get), Inner, None)
@@ -2395,7 +2395,7 @@ class SessionCatalog(
             case Some(defaultExpr) =>
               val parsed = StoredSqlText.withStoredText(parseDefault(defaultExpr, parser))
               // This cast is needed to ensure the default value is of the target data type.
-              InputParameter(p.name, Some(bindingCast(parsed, p.dataType, functionConf)))
+              InputParameter(p.name, Some(bindParameter(parsed, p, functionConf)))
             case None =>
               InputParameter(p.name)
           }

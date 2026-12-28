@@ -151,7 +151,7 @@ case class CreateSQLFunctionCommand(
                       "UNRESOLVED_COLUMN", a.sql, Seq.empty, a.origin)
                 }
               }
-              bindingCast(defaultPlan, p.dataType)
+              bindParameter(defaultPlan, p)
             }
           }, p.name)(qualifier = qualifier, explicitMetadata = funcInputMetadata))
         Project(input, OneRowRelation())

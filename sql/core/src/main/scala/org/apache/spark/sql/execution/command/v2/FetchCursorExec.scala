@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.{InternalRow, SqlScriptingContextManager}
 import org.apache.spark.sql.catalyst.analysis.{AnalysisErrorAt, FakeLocalCatalog, FakeSystemCatalog}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, CursorReference, Expression, GenericInternalRow, Literal, VariableReference}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.errors.DataTypeErrorsBase
 import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -145,7 +146,8 @@ case class FetchCursorExec(
     // Prepare the assignment of each column to its corresponding variable
     targetVariables.zipWithIndex.map { case (varRef, idx) =>
       val sourceValue = currentRow.get(idx, outputSchema(idx).dataType)
-      val castedValue = applyCastIfNeeded(sourceValue, outputSchema(idx), varRef.dataType)
+      val castedValue = applyCastIfNeeded(
+        sourceValue, outputSchema(idx), varRef.dataType, Seq(varRef.identifier.name))
 
       prepareAssignment(varRef, castedValue)
     }
@@ -157,23 +159,21 @@ case class FetchCursorExec(
   private def applyCastIfNeeded(
       sourceValue: Any,
       source: Attribute,
-      targetType: DataType): Any = {
+      targetType: DataType,
+      path: Seq[String]): Any = {
     if (source.dataType == targetType) {
       sourceValue
     } else {
       val cast = Cast(
         Literal(sourceValue, source.dataType),
-        targetType,
+        AssertNestedNotNull.withNullableFields(targetType),
         Option(session.sessionState.conf.sessionLocalTimeZone),
         ansiEnabled = true)
       // FETCH evaluates casts directly, bypassing the analyzer's assignment checks.
       if (Cast.convertsUuid(source.dataType, targetType)) {
         source.dataTypeMismatch(source, cast.castWithoutSuggestion)
       }
-      // Without the check, a NULL could get into a nested field that is declared as NOT NULL.
-      val mayViolateNotNull = targetType != targetType.asNullable &&
-        !DataType.equalsIgnoreNameAndCompatibleNullability(source.dataType, targetType)
-      if (mayViolateNotNull || Seq(source.dataType, targetType).exists(
+      if (Seq(source.dataType, targetType).exists(
           _.existsRecursively(_.isInstanceOf[SqlObjectType]))) {
         Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, session.sessionState.conf)
         cast.checkInputDataTypes() match {
@@ -181,7 +181,7 @@ case class FetchCursorExec(
           case _ =>
         }
       }
-      cast.eval(InternalRow.empty)
+      AssertNestedNotNull.assign(targetType, path)(_ => cast).eval(InternalRow.empty)
     }
   }
 
@@ -264,9 +264,9 @@ case class FetchCursorExec(
 
     val fields = structType.fields.zipWithIndex.map { case (field, idx) =>
       val sourceValue = currentRow.get(idx, outputSchema(idx).dataType)
-      val castedValue = applyCastIfNeeded(sourceValue, outputSchema(idx), field.dataType)
+      val path = Seq(targetVar.identifier.name, field.name)
+      val castedValue = applyCastIfNeeded(sourceValue, outputSchema(idx), field.dataType, path)
       if (castedValue == null && !field.nullable) {
-        val path = Seq(targetVar.identifier.name, field.name)
         throw QueryExecutionErrors.notNullAssertViolation(path.mkString("\n", "\n", "\n"))
       }
       castedValue

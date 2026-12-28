@@ -2017,6 +2017,143 @@ case class AssertNotNull(child: Expression, walkedTypePath: Seq[String] = Nil)
 }
 
 /**
+ * Checks that a value has no NULL in a nested field, array element or map value that `target`
+ * declares as NOT NULL. It is what [[AssertNotNull]] is for the value itself, which may be NULL
+ * here. The attributes of an OBJECT are not checked: whether they can be assigned depends on their
+ * types only.
+ *
+ * @param target a type that differs from the one of `child` only in nullability and field names
+ * @param path the name of the value, shown in the error in front of the name of the field
+ */
+case class AssertNestedNotNull(child: Expression, target: DataType, path: Seq[String] = Nil)
+  extends UnaryExpression with NonSQLExpression {
+
+  // Other than nullability, the type is the one of the child, as rules can change that one, for
+  // example to apply a default collation.
+  override def dataType: DataType = AssertNestedNotNull.withNullabilityOf(child.dataType, target)
+  // As for `AssertNotNull`, the optimizer must not fail for a value that no row needs.
+  override def foldable: Boolean = false
+  override def nullable: Boolean = child.nullable
+  override def nullIntolerant: Boolean = true
+
+  override def flatArguments: Iterator[Any] = Iterator(child)
+
+  @transient private lazy val checkValue: Any => Unit =
+    AssertNestedNotNull.checker(target, path).getOrElse(_ => ())
+
+  /** Throws an error if `value`, which is not NULL, has a NULL that `target` does not allow. */
+  def check(value: Any): Unit = checkValue(value)
+
+  override protected def nullSafeEval(value: Any): Any = {
+    check(value)
+    value
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val self = ctx.addReferenceObj("assertNestedNotNull", this)
+    nullSafeCodeGen(ctx, ev, value => s"""
+      $self.check($value);
+      ${ev.value} = $value;
+    """)
+  }
+
+  override protected def withNewChildInternal(newChild: Expression): AssertNestedNotNull =
+    copy(child = newChild)
+}
+
+object AssertNestedNotNull {
+
+  /**
+   * Assigns a value to `target`, so that only an actual NULL in a nested NOT NULL field fails.
+   *
+   * @param convert converts the value to the given type, which is `target` with nullable fields
+   */
+  def assign(target: DataType, path: Seq[String])(convert: DataType => Expression): Expression = {
+    val nullableTarget = withNullableFields(target)
+    val converted = convert(nullableTarget)
+    if (nullableTarget == target) converted else AssertNestedNotNull(converted, target, path)
+  }
+
+  /** Makes all nested values nullable, except for those in an OBJECT or a UDT. */
+  def withNullableFields(dataType: DataType): DataType = dataType match {
+    case StructType(fields) =>
+      StructType(fields.map { f =>
+        f.copy(dataType = withNullableFields(f.dataType), nullable = true)
+      })
+    case ArrayType(elementType, _) =>
+      ArrayType(withNullableFields(elementType), containsNull = true)
+    case MapType(keyType, valueType, _) =>
+      MapType(withNullableFields(keyType), withNullableFields(valueType), valueContainsNull = true)
+    case other => other
+  }
+
+  private def withNullabilityOf(from: DataType, target: DataType): DataType = {
+    (from, target) match {
+      case (StructType(fromFields), StructType(targetFields)) =>
+        StructType(fromFields.zip(targetFields).map { case (f, t) =>
+          f.copy(dataType = withNullabilityOf(f.dataType, t.dataType), nullable = t.nullable)
+        })
+      case (ArrayType(f, _), ArrayType(t, containsNull)) =>
+        ArrayType(withNullabilityOf(f, t), containsNull)
+      case (MapType(fromKey, fromValue, _), MapType(targetKey, targetValue, containsNull)) =>
+        MapType(withNullabilityOf(fromKey, targetKey), withNullabilityOf(fromValue, targetValue),
+          containsNull)
+      case _ => from
+    }
+  }
+
+  /** Returns the check for a value of type `dataType` that is not NULL, if it needs one. */
+  private def checker(dataType: DataType, path: Seq[String]): Option[Any => Unit] = {
+    dataType match {
+      case StructType(fields) =>
+        val checks = fields.zipWithIndex.flatMap { case (f, i) =>
+          slotChecker(f.dataType, f.nullable, path :+ f.name).map(check => (i, check))
+        }
+        Option.when(checks.nonEmpty) { value =>
+          checks.foreach { case (i, check) => check(value.asInstanceOf[InternalRow], i) }
+        }
+      case ArrayType(elementType, containsNull) =>
+        arrayChecker(elementType, containsNull, path :+ "element").map { check =>
+          value => check(value.asInstanceOf[ArrayData])
+        }
+      case MapType(keyType, valueType, valueContainsNull) =>
+        val checkKeys = arrayChecker(keyType, containsNull = true, path :+ "key")
+        val checkValues = arrayChecker(valueType, valueContainsNull, path :+ "value")
+        Option.when(checkKeys.isDefined || checkValues.isDefined) { value =>
+          val map = value.asInstanceOf[MapData]
+          checkKeys.foreach(_(map.keyArray()))
+          checkValues.foreach(_(map.valueArray()))
+        }
+      case _ => None
+    }
+  }
+
+  private def arrayChecker(
+      elementType: DataType,
+      containsNull: Boolean,
+      path: Seq[String]): Option[ArrayData => Unit] = {
+    slotChecker(elementType, containsNull, path).map { check =>
+      array => (0 until array.numElements()).foreach(check(array, _))
+    }
+  }
+
+  /** Returns the check for a field of a struct or an element of an array, if it needs one. */
+  private def slotChecker(
+      dataType: DataType,
+      nullable: Boolean,
+      path: Seq[String]): Option[(SpecializedGetters, Int) => Unit] = {
+    val nested = checker(dataType, path)
+    Option.when(!nullable || nested.isDefined) { (container, i) =>
+      if (!container.isNullAt(i)) {
+        nested.foreach(_(container.get(i, dataType)))
+      } else if (!nullable) {
+        throw QueryExecutionErrors.notNullAssertViolation(path.mkString("\n", "\n", "\n"))
+      }
+    }
+  }
+}
+
+/**
  * Returns the value of field at index `index` from the external row `child`.
  * This class can be viewed as [[GetStructField]] for [[Row]]s instead of [[InternalRow]]s.
  *

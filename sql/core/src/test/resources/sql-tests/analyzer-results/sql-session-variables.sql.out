@@ -2362,7 +2362,7 @@ SetVariable [variablereference(system.session.title='NULL in nested values -- ty
 -- !query
 DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL, b: INT> = named_struct('a', 1, 'b', 1)
 -- !query analysis
-CreateVariable default(cast(named_struct(a, 1, b, 1) as struct<a:int,b:int>), sql='named_struct('a', 1, 'b', 1)'), true
+CreateVariable default(assertnestednotnull(cast(named_struct(a, 1, b, 1) as struct<a:int,b:int>)), sql='named_struct('a', 1, 'b', 1)'), true
 +- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var1
 
 
@@ -2385,7 +2385,7 @@ Project [variablereference(system.session.var1=[2,2,0]) AS var1#x]
 SET VARIABLE var1 = named_struct('x', 3, 'y', 3)
 -- !query analysis
 SetVariable [variablereference(system.session.var1=[2,2,0])]
-+- Project [cast(var1#x as struct<a:int,b:int>) AS var1#x]
++- Project [assertnestednotnull(cast(var1#x as struct<a:int,b:int>)) AS var1#x]
    +- Project [named_struct(x, 3, y, 3) AS var1#x]
       +- OneRowRelation
 
@@ -2401,7 +2401,7 @@ Project [variablereference(system.session.var1=[0,3,3]) AS var1#x]
 SET VARIABLE var1 = NULL
 -- !query analysis
 SetVariable [variablereference(system.session.var1=[0,3,3])]
-+- Project [cast(var1#x as struct<a:int,b:int>) AS var1#x]
++- Project [assertnestednotnull(cast(var1#x as struct<a:int,b:int>)) AS var1#x]
    +- Project [null AS var1#x]
       +- OneRowRelation
 
@@ -2414,90 +2414,101 @@ Project [variablereference(system.session.var1=NULL) AS var1#x]
 
 
 -- !query
+SET VARIABLE var1 = (SELECT named_struct('a', a, 'b', 1) FROM VALUES (1), (NULL) AS t(a) WHERE a = 1)
+-- !query analysis
+SetVariable [variablereference(system.session.var1=NULL)]
++- Project [assertnestednotnull(var1#x) AS var1#x]
+   +- Project [scalar-subquery#x [] AS var1#x]
+      :  +- Project [named_struct(a, a#x, b, 1) AS named_struct(a, a, b, 1)#x]
+      :     +- Filter (a#x = 1)
+      :        +- SubqueryAlias t
+      :           +- LocalRelation [a#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT var1
+-- !query analysis
+Project [variablereference(system.session.var1=[0,1,1]) AS var1#x]
++- OneRowRelation
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL, b: INT> = named_struct('a', nullif(4, 5), 'b', 1)
+-- !query analysis
+CreateVariable default(assertnestednotnull(cast(named_struct(a, nullif(4, 5), b, 1) as struct<a:int,b:int>)), sql='named_struct('a', nullif(4, 5), 'b', 1)'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var1
+
+
+-- !query
+SELECT var1
+-- !query analysis
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', 4, 'b', 1)) AS var1#x]
++- OneRowRelation
+
+
+-- !query
 SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', 1)
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.SparkRuntimeException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
   "messageParameters" : {
-    "sqlExpr" : "\"var1\"",
-    "srcType" : "\"STRUCT<a: INT, b: INT NOT NULL>\"",
-    "targetType" : "\"STRUCT<a: INT NOT NULL, b: INT>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 64,
-    "fragment" : "SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', 1)"
-  } ]
+    "walkedTypePath" : "\nvar1\na\n"
+  }
 }
 
 
 -- !query
-SET VARIABLE var1 = (SELECT named_struct('a', a, 'b', 1) FROM VALUES (1), (NULL) AS t(a) LIMIT 1)
+SET VARIABLE var1 = named_struct('a', CAST(NULL AS STRING), 'b', 1)
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.SparkRuntimeException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
   "messageParameters" : {
-    "sqlExpr" : "\"var1\"",
-    "srcType" : "\"STRUCT<a: INT, b: INT NOT NULL>\"",
-    "targetType" : "\"STRUCT<a: INT NOT NULL, b: INT>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 97,
-    "fragment" : "SET VARIABLE var1 = (SELECT named_struct('a', a, 'b', 1) FROM VALUES (1), (NULL) AS t(a) LIMIT 1)"
-  } ]
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+SET VARIABLE var1 = (SELECT named_struct('a', a, 'b', 1) FROM VALUES (1), (NULL) AS t(a) WHERE a IS NULL)
+-- !query analysis
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
 }
 
 
 -- !query
 EXECUTE IMMEDIATE 'SELECT named_struct(\'a\', CAST(NULL AS INT), \'b\', 1)' INTO var1
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.SparkRuntimeException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
   "messageParameters" : {
-    "sqlExpr" : "\"named_struct(a, CAST(NULL AS INT), b, 1)\"",
-    "srcType" : "\"STRUCT<a: INT, b: INT NOT NULL>\"",
-    "targetType" : "\"STRUCT<a: INT NOT NULL, b: INT>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 85,
-    "fragment" : "EXECUTE IMMEDIATE 'SELECT named_struct(\\'a\\', CAST(NULL AS INT), \\'b\\', 1)' INTO var1"
-  } ]
+    "walkedTypePath" : "\nvar1\na\n"
+  }
 }
 
 
 -- !query
 DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', CAST(NULL AS INT))
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.SparkRuntimeException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
   "messageParameters" : {
-    "sqlExpr" : "\"named_struct(a, CAST(NULL AS INT))\"",
-    "srcType" : "\"STRUCT<a: INT>\"",
-    "targetType" : "\"STRUCT<a: INT NOT NULL>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 95,
-    "fragment" : "DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', CAST(NULL AS INT))"
-  } ]
+    "walkedTypePath" : "\na\n"
+  }
 }
 
 
@@ -2511,22 +2522,13 @@ CreateVariable default(null, sql='null'), true
 -- !query
 SET VARIABLE var1 = array(named_struct('a', CAST(NULL AS INT)))
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.SparkRuntimeException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
   "messageParameters" : {
-    "sqlExpr" : "\"var1\"",
-    "srcType" : "\"ARRAY<STRUCT<a: INT>>\"",
-    "targetType" : "\"ARRAY<STRUCT<a: INT NOT NULL>>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 63,
-    "fragment" : "SET VARIABLE var1 = array(named_struct('a', CAST(NULL AS INT)))"
-  } ]
+    "walkedTypePath" : "\nvar1\nelement\na\n"
+  }
 }
 
 
@@ -2541,7 +2543,7 @@ SetVariable [variablereference(system.session.var1=NULL)]
 -- !query
 DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1)
 -- !query analysis
-CreateVariable default(cast(named_struct(a, 1) as struct<a:int>), sql='named_struct('a', 1)'), true
+CreateVariable default(assertnestednotnull(cast(named_struct(a, 1) as struct<a:int>)), sql='named_struct('a', 1)'), true
 +- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var1
 
 
@@ -2555,22 +2557,13 @@ CreateVariable default(1, sql='1'), true
 -- !query
 SET VARIABLE (var2, var1) = (SELECT 2, named_struct('a', CAST(NULL AS INT)))
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.SparkRuntimeException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
   "messageParameters" : {
-    "sqlExpr" : "\"named_struct(a, CAST(NULL AS INT))\"",
-    "srcType" : "\"STRUCT<a: INT>\"",
-    "targetType" : "\"STRUCT<a: INT NOT NULL>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 76,
-    "fragment" : "SET VARIABLE (var2, var1) = (SELECT 2, named_struct('a', CAST(NULL AS INT)))"
-  } ]
+    "walkedTypePath" : "\nvar1\na\n"
+  }
 }
 
 
@@ -2589,40 +2582,136 @@ CreateVariable default(named_struct(a, 2), sql='named_struct('a', 2)'), true
 
 
 -- !query
-SET VARIABLE var1 = var2
+CREATE TEMPORARY FUNCTION not_null_a(s STRUCT<a: INT NOT NULL>) RETURNS INT RETURN s.a
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"var2\"",
-    "srcType" : "\"STRUCT<a: INT>\"",
-    "targetType" : "\"STRUCT<a: INT NOT NULL>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 24,
-    "fragment" : "SET VARIABLE var1 = var2"
-  } ]
-}
+CreateSQLFunctionCommand not_null_a, s STRUCT<a: INT NOT NULL>, INT, s.a, false, true, false, false
 
 
 -- !query
-SET VARIABLE var1 = named_struct('a', coalesce(var2.a, 0))
+CREATE TEMPORARY FUNCTION not_null_t(s STRUCT<a: INT NOT NULL>) RETURNS TABLE(a INT) RETURN SELECT s.a
+-- !query analysis
+CreateSQLFunctionCommand not_null_t, s STRUCT<a: INT NOT NULL>, a INT, SELECT s.a, true, true, false, false
+
+
+-- !query
+SET VARIABLE var1 = var2
 -- !query analysis
 SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 1))]
-+- Project [named_struct(a, coalesce(variablereference(system.session.var2=NAMED_STRUCT('a', 2)).a, 0)) AS var1#x]
++- Project [assertnestednotnull(var2#x) AS var1#x]
+   +- Project [variablereference(system.session.var2=NAMED_STRUCT('a', 2)) AS var2#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT var1, not_null_a(var2)
+-- !query analysis
+Project [variablereference(system.session.var1=[0,2]) AS var1#x, not_null_a(s#x) AS not_null_a(variablereference(system.session.var2=NAMED_STRUCT('a', 2)))#x]
++- Project [assertnestednotnull(cast(variablereference(system.session.var2=NAMED_STRUCT('a', 2)) as struct<a:int>)) AS s#x]
    +- OneRowRelation
 
 
 -- !query
-SELECT var1
+SELECT * FROM not_null_t(var2)
 -- !query analysis
-Project [variablereference(system.session.var1=[0,2]) AS var1#x]
+Project [a#x]
++- SQLFunctionNode not_null_t
+   +- SubqueryAlias not_null_t
+      +- Project [cast(a#x as int) AS a#x]
+         +- Project [assertnestednotnull(cast(variablereference(system.session.var2=NAMED_STRUCT('a', 2)) as struct<a:int>)).a AS a#x]
+            +- OneRowRelation
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2
+-- !query analysis
+CreateVariable default(assertnestednotnull(cast(variablereference(system.session.var2=NAMED_STRUCT('a', 2)) as struct<a:int>)), sql='var2'), true
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var3
+
+
+-- !query
+SELECT var3
+-- !query analysis
+Project [variablereference(system.session.var3=NAMED_STRUCT('a', 2)) AS var3#x]
 +- OneRowRelation
+
+
+-- !query
+SET VARIABLE var2 = named_struct('a', CAST(NULL AS INT))
+-- !query analysis
+SetVariable [variablereference(system.session.var2=NAMED_STRUCT('a', 2))]
++- Project [named_struct(a, cast(null as int)) AS var2#x]
+   +- OneRowRelation
+
+
+-- !query
+SET VARIABLE var1 = var2
+-- !query analysis
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+SELECT not_null_a(var2)
+-- !query analysis
+Project [not_null_a(s#x) AS not_null_a(variablereference(system.session.var2=[1,0]))#x]
++- Project [assertnestednotnull(cast(variablereference(system.session.var2=[1,0]) as struct<a:int>)) AS s#x]
+   +- OneRowRelation
+
+
+-- !query
+SELECT * FROM not_null_t(var2)
+-- !query analysis
+Project [a#x]
++- SQLFunctionNode not_null_t
+   +- SubqueryAlias not_null_t
+      +- Project [cast(a#x as int) AS a#x]
+         +- Project [assertnestednotnull(cast(variablereference(system.session.var2=[1,0]) as struct<a:int>)).a AS a#x]
+            +- OneRowRelation
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2
+-- !query analysis
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\na\n"
+  }
+}
+
+
+-- !query
+SELECT var1, var3
+-- !query analysis
+Project [variablereference(system.session.var1=[0,2]) AS var1#x, variablereference(system.session.var3=NAMED_STRUCT('a', 2)) AS var3#x]
++- OneRowRelation
+
+
+-- !query
+DROP TEMPORARY FUNCTION not_null_a
+-- !query analysis
+DropFunctionCommand not_null_a, false, true
+
+
+-- !query
+DROP TEMPORARY FUNCTION not_null_t
+-- !query analysis
+DropFunctionCommand not_null_t, false, true
+
+
+-- !query
+DROP TEMPORARY VARIABLE var3
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.var3
 
 
 -- !query

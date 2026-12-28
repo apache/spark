@@ -1305,29 +1305,34 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
          |END;""".stripMargin)
 
     val struct = "STRUCT<a: INT NOT NULL, b: INT>"
-    // One column of the type of the variable: the type of the column must not allow the NULL.
+    // Only an actual NULL is rejected, like for the columns of an INSERT.
+    def rejectsNull(varType: String, query: String, path: String): Unit = withClue(s"$query: ") {
+      checkError(
+        exception = intercept[SparkRuntimeException](fetch(varType, query)),
+        condition = "NOT_NULL_ASSERT_VIOLATION",
+        parameters = Map("walkedTypePath" -> path))
+    }
+
+    // One column of the type of the variable
     checkAnswer(fetch(struct, "named_struct('a', 1, 'b', CAST(NULL AS INT))"), Row(Row(1, null)))
+    checkAnswer(fetch(struct, "named_struct('a', nullif(1, 2), 'b', 1)"), Row(Row(1, 1)))
     checkAnswer(fetch(struct, s"CAST(NULL AS $struct)"), Row(null))
+    rejectsNull(struct, "named_struct('a', CAST(NULL AS INT), 'b', 1)", "\nv\na\n")
+    rejectsNull(s"ARRAY<$struct>",
+      "array(named_struct('a', nullif(1, 1), 'b', 1))", "\nv\nelement\na\n")
     // The names of the fields do not matter, also for a type that cannot be cast to NOT NULL.
     checkAnswer(fetch("STRUCT<a: INT NOT NULL>", "named_struct('x', 1)"), Row(Row(1)))
     assert(fetch("STRUCT<a: VARIANT NOT NULL>", "named_struct('x', parse_json('1'))")
       .head().getStruct(0).get(0).toString === "1")
-    val e = intercept[AnalysisException] {
-      fetch(struct, "named_struct('a', CAST(NULL AS INT), 'b', 1) AS c")
-    }
-    assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
-    assert(e.getMessageParameters.get("srcType") === "\"STRUCT<a: INT, b: INT NOT NULL>\"")
-    assert(e.getMessageParameters.get("targetType") === "\"STRUCT<a: INT NOT NULL, b: INT>\"")
+    assert(fetch("STRUCT<a: VARIANT NOT NULL, b: BIGINT>",
+      "named_struct('a', parse_json('1'), 'b', 1)").head().getStruct(0).getLong(1) === 1L)
 
-    // One column per field: only an actual NULL is rejected, like for the columns of an INSERT.
+    // One column per field
     checkAnswer(fetch(struct, "id, NULL FROM (SELECT IF(id = 0, 7, NULL) AS id FROM range(1))"),
       Row(Row(7, null)))
-    checkError(
-      exception = intercept[SparkRuntimeException] {
-        fetch(struct, "CAST(NULL AS INT), 1")
-      },
-      condition = "NOT_NULL_ASSERT_VIOLATION",
-      parameters = Map("walkedTypePath" -> "\nv\na\n"))
+    rejectsNull(struct, "CAST(NULL AS INT), 1", "\nv\na\n")
+    rejectsNull(s"STRUCT<s: $struct, c: INT>",
+      "named_struct('a', nullif(1, 1), 'b', 1), 2", "\nv\ns\na\n")
   }
 
   test("Test 54: FETCH INTO non-STRUCT single variable with multiple columns") {
