@@ -840,8 +840,8 @@ abstract class TypeCoercionHelper {
      * operands cast to the common OBJECT type, or None to leave the comparison unchanged (the
      * type check then rejects a name/order mismatch). The inserted casts carry the
      * [[Cast.OBJECT_EQUALITY]] tag so only this path validates them; user-facing CAST between
-     * OBJECT types (SPARK-62168), except to make attributes nullable, and OBJECT ordering
-     * (SPARK-62161) stay rejected.
+     * OBJECT types (SPARK-62168), unless they differ only in field metadata and in values that
+     * become nullable, also nested ones, and OBJECT ordering (SPARK-62161) stay rejected.
      */
     private def objectEqualityCasts(b: BinaryOperator): Option[Expression] = b match {
       case _: EqualTo | _: EqualNullSafe =>

@@ -1,4 +1,4 @@
--- Session-scoped temporary views over OBJECT columns.
+-- Temporary views over OBJECT columns.
 SET spark.sql.objectType.enabled=true;
 
 CREATE TEMPORARY VIEW v AS

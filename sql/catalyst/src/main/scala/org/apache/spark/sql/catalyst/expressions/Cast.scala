@@ -424,8 +424,8 @@ object Cast extends QueryErrorsBase {
    * A tag to identify an internal OBJECT equality coercion (SPARK-62160): a cast the analyzer
    * adds between OBJECTs with matching attribute names, in order, for `=`, `<=>`, and their
    * negations only. Unlike [[BY_TABLE_INSERTION]] it validates through
-   * `canCastForObjectEquality`, so a user-facing CAST that changes the attribute types of an
-   * OBJECT stays rejected.
+   * `canCastForObjectEquality`, so a user-facing CAST between OBJECT types stays rejected unless
+   * they differ only as `UpCastRule.onlyWidensNullability` allows.
    */
   val OBJECT_EQUALITY = TreeNodeTag[Unit]("object_equality")
 
@@ -435,8 +435,9 @@ object Cast extends QueryErrorsBase {
    * types. Names are compared case-insensitively whatever `spark.sql.caseSensitive` is set to:
    * the coercion already matched them under the session's setting, and a plan analyzed under one
    * setting, such as a view body, must stay valid when this check runs again under the other.
-   * A user-facing CAST that changes the attribute types remains unsupported (SPARK-62168), so this
-   * is not part of `canCast`, which only accepts attributes that become nullable.
+   * Other user-facing CASTs between OBJECT types remain unsupported (SPARK-62168), so this is not
+   * part of `canCast`, which only accepts OBJECT types that differ in field metadata and in values
+   * that become nullable, also nested ones (`UpCastRule.onlyWidensNullability`).
    */
   private def canCastForObjectEquality(from: DataType, to: DataType): Boolean =
     (from, to) match {
@@ -489,7 +490,9 @@ object Cast extends QueryErrorsBase {
    * Whether a cast that assigns a value of type `from` to a declared type `to` is valid. An
    * assignment converts an OBJECT to another OBJECT whose attributes have the same names in the
    * same order, if a STRUCT with these fields could be cast. An explicit cast only accepts
-   * attributes that become nullable. No assignment converts between OBJECT and STRUCT.
+   * OBJECTs whose attributes have the same names and types, apart from field metadata and from
+   * values that become nullable, also nested ones (`UpCastRule.onlyWidensNullability`). No
+   * assignment converts between OBJECT and STRUCT.
    */
   private def canCastForAssignment(
       from: DataType,
@@ -2285,8 +2288,9 @@ case class Cast(
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
         case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
         // OBJECT values are struct-shaped rows. Only an assignment (SPARK-62167), the equality
-        // coercion (SPARK-62160) or a change of nullability (SPARK-62183) casts between OBJECTs,
-        // and `checkInputDataTypes` checks that the attributes match by name and order.
+        // coercion (SPARK-62160) or a change of field metadata or nullability, also of nested
+        // values (SPARK-62183), casts between OBJECTs, and `checkInputDataTypes` checks that the
+        // attributes match by name and order.
         case SqlObjectType(fields) if from.isInstanceOf[SqlObjectType] =>
           castStruct(StructType(from.asInstanceOf[SqlObjectType].fields), StructType(fields))
         case udt: UserDefinedType[_] if udt.acceptsType(from) =>
