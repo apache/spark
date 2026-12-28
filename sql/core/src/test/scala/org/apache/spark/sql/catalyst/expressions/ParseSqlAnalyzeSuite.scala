@@ -428,6 +428,16 @@ class ParseSqlAnalyzeSuite extends ParseSqlAnalyzeSuiteBase {
     }
   }
 
+  test("SPARK-62159: ANALYZE shows the fields of an OBJECT") {
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val field = JObject("name" -> JString("a"), "type" -> jsonInt, "nullable" -> JBool(false))
+      assert(evalBatch("SELECT object('a', 1) AS o").head \ "select_list" === typedColumns(
+        "o" -> JObject("name" -> JString("object"), "fields" -> JArray(List(field)))))
+    }
+  }
+
   test("ANALYZE CREATE VIEW preserves the schema on conflict and changes it on replacement") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val v = "parse_sql_conflict_v"

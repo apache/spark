@@ -52,7 +52,7 @@ private[parquet] class ParquetRecordMaterializer(
   private val rootConverter = new ParquetRowConverter(
     schemaConverter,
     parquetSchema,
-    catalystSchema,
+    catalystSchema.fields,
     convertTz,
     datetimeRebaseSpec,
     int96RebaseSpec,

@@ -1301,6 +1301,30 @@ abstract class SQLViewSuite extends QueryTest {
     }
   }
 
+  test("SPARK-62156: views with case-sensitive OBJECT attributes work with legacy view configs") {
+    withView("v_obj_cs", "v_obj_plain", "v_obj_bad") {
+      withSQLConf(
+          OBJECT_TYPE_ENABLED.key -> "true",
+          CASE_SENSITIVE.key -> "true") {
+        sql("CREATE VIEW v_obj_cs AS SELECT CAST(NULL AS OBJECT<a: INT, A: INT>) AS o")
+        sql("CREATE VIEW v_obj_plain AS SELECT CAST(NULL AS OBJECT<a: INT, b: INT>) AS o")
+      }
+      Seq("true", "false").foreach { useCurrentConfigs =>
+        withSQLConf(
+            OBJECT_TYPE_ENABLED.key -> "true",
+            CASE_SENSITIVE.key -> "false",
+            USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> useCurrentConfigs) {
+          checkAnswer(sql("SELECT o IS NULL FROM v_obj_cs"), Row(true))
+          checkAnswer(sql("SELECT o IS NULL FROM v_obj_plain"), Row(true))
+          val e = intercept[AnalysisException] {
+            sql("CREATE VIEW v_obj_bad AS SELECT CAST(NULL AS OBJECT<a: INT, A: INT>) AS o")
+          }
+          assert(e.getCondition === "OBJECT_DUPLICATE_ATTRIBUTE")
+        }
+      }
+    }
+  }
+
   test("CurrentOrigin is correctly set in and out of the View") {
     withTable("t") {
       Seq((1, 1), (2, 2)).toDF("a", "b").write.format("parquet").saveAsTable("t")
@@ -1818,6 +1842,18 @@ abstract class SQLViewSuite extends QueryTest {
             checkAnswer(sql("SELECT c FROM v WHERE c = 'ab'"), Row("ab"))
           }
         }
+      }
+    }
+  }
+
+  test("SPARK-62183: a view over a DataFrame view whose OBJECT attribute becomes NOT NULL") {
+    withSQLConf(OBJECT_TYPE_ENABLED.key -> "true") {
+      withTempView("d", "w") {
+        spark.range(3).selectExpr("object('a', nullif(id, 1)) AS o").createOrReplaceTempView("d")
+        sql("CREATE TEMPORARY VIEW w AS SELECT o FROM d")
+        checkAnswer(sql("SELECT o.a FROM w"), Seq(Row(0), Row(null), Row(2)))
+        spark.range(3).selectExpr("object('a', id) AS o").createOrReplaceTempView("d")
+        checkAnswer(sql("SELECT o.a FROM w"), Seq(Row(0), Row(1), Row(2)))
       }
     }
   }

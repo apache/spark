@@ -24,11 +24,14 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.expressions.{Cast, CodegenObjectFactoryMode, ExpressionEvalHelper, Literal, SpecificInternalRow}
 import org.apache.spark.sql.catalyst.expressions.aggregate.CollectList
+import org.apache.spark.sql.execution.{InputAdapter, SortExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetTest
+import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 private[sql] case class MyLabeledPoint(label: Double, features: TestUDT.MyDenseVector) {
   def getLabel: Double = label
@@ -51,6 +54,33 @@ private[sql] class YearUDT extends UserDefinedType[Year] {
   override def userClass: Class[Year] = classOf[Year]
 
   private[spark] override def asNullable: YearUDT = this
+}
+
+private[sql] class StringUDT extends UserDefinedType[String] {
+  override def sqlType: DataType = StringType
+
+  override def serialize(obj: String): Any = UTF8String.fromString(obj)
+
+  override def deserialize(datum: Any): String = datum.toString
+
+  override def userClass: Class[String] = classOf[String]
+}
+
+/** A UDT whose SQL type is another UDT, which is stored as a STRING. */
+private[sql] class NestedStringUDT extends StringUDT {
+  override def sqlType: DataType = new StringUDT
+}
+
+/** A UDT whose SQL type is another UDT, which is stored as an ARRAY. */
+private[sql] class NestedDenseVectorUDT extends TestUDT.MyDenseVectorUDT {
+  override def sqlType: DataType = new TestUDT.MyDenseVectorUDT
+}
+
+/** A UDT whose SQL type is another UDT, which is stored as a STRUCT. */
+private[sql] class NestedIntRowUDT extends ExampleIntRowUDT(1) {
+  override def sqlType: DataType = new ExampleIntRowUDT(1)
+
+  override def deserialize(datum: Any): Row = new ExampleIntRowUDT(1).deserialize(datum)
 }
 
 class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
@@ -396,6 +426,51 @@ class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
     withSQLConf(SQLConf.MAX_TO_STRING_FIELDS.key -> "3") {
       val string = new ExampleIntRowUDT(4).catalogString
       assert(string == "struct<col0:int,col1:int,col2:int,col3:int>")
+    }
+  }
+
+  test("SPARK-63361: sort merge join on a UDT whose SQL type is another UDT") {
+    val numRows = 3000L
+    def joinIsGenerated(plan: SparkPlan): Boolean = plan match {
+      case _: SortMergeJoinExec => true
+      case _: InputAdapter => false
+      case other => other.children.exists(joinIsGenerated)
+    }
+    withSQLConf(
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ENABLE_FULL_OUTER_SORT_MERGE_JOIN_CODEGEN.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PREFER_SORTMERGEJOIN.key -> "true",
+        // The test changes the sorts of the executed plan.
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      val keys = Seq[(DataType, Long => Any)](
+        (new NestedStringUDT, id => s"key$id"),
+        (new NestedDenseVectorUDT, id => new TestUDT.MyDenseVector(Array(id.toDouble))),
+        (new NestedIntRowUDT, id => Row(id.toInt)))
+      // A full outer join keeps its own copy of the join keys.
+      for ((keyType, key) <- keys; joinType <- Seq("inner", "full_outer")) {
+        def side(idColumn: String): DataFrame = spark.createDataFrame(
+          spark.sparkContext.range(0L, numRows, numSlices = 4).map(id => Row(id, key(id))),
+          new StructType().add(idColumn, LongType).add("key", keyType, nullable = false))
+        val plan = side("left_id").join(side("right_id"), Seq("key"), joinType)
+          .select("left_id", "right_id").queryExecution.executedPlan
+        assert(plan.exists {
+          case stage: WholeStageCodegenExec => joinIsGenerated(stage.child)
+          case _ => false
+        }, plan)
+        // After a spill, a sort reads its rows into reused buffers, so a join key that is not
+        // copied can change when the sort reads the next row.
+        val spilled = plan.transform {
+          case sort: SortExec => sort.copy(testSpillFrequency = 50)
+        }
+        val rows = spilled.executeCollectPublic()
+        assert(spilled.collect { case s: SortExec => s.metrics("spillSize").value }.sum > 0)
+        assert(rows.length == numRows, s"$joinType join on $keyType")
+        // An outer join returns NULL for the id of a side where it found no equal key.
+        val numWrongRows = rows.count(row => row.get(0) != row.get(1))
+        assert(numWrongRows == 0, s"$joinType join on $keyType")
+      }
     }
   }
 }

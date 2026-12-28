@@ -37,8 +37,10 @@ import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, RebaseDateTime, T
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
-import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
-import org.apache.spark.sql.execution.datasources.parquet.ParquetOptions
+import org.apache.spark.sql.execution.datasources.json.{JsonFileFormat, JsonUtils}
+import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat, ParquetOptions}
+import org.apache.spark.sql.execution.datasources.v2.json.JsonDataSourceV2
+import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetDataSourceV2
 import org.apache.spark.sql.execution.datasources.xml.XmlFileFormat
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.sources.BaseRelation
@@ -134,7 +136,7 @@ object DataSourceUtils extends PredicateHelper {
   def verifySchema(format: FileFormat, schema: StructType, readOnly: Boolean = false): Unit = {
     TypeUtils.failUnsupportedDataType(schema, SQLConf.get)
     if (!readOnly) {
-      checkNoUuidWrite(format.toString, schema)
+      checkUuidWrite(format.toString, schema, SQLConf.get, Some(format.getClass))
     }
     schema.foreach { field =>
       val supported = if (readOnly) {
@@ -148,13 +150,36 @@ object DataSourceUtils extends PredicateHelper {
     }
   }
 
-  // Data sources cannot persist UUID values yet. Even formats that accept arbitrary AtomicTypes
-  // must not silently persist it (for example, as an all-null column).
+  // Formats accepting arbitrary AtomicTypes must not silently write all-null UUID columns.
   private[sql] def checkNoUuidWrite(format: String, schema: StructType): Unit = {
     schema.foreach { field =>
-      if (field.dataType.existsRecursively(_.isInstanceOf[UuidType])) {
+      if (TypeUtils.containsUuid(field.dataType)) {
         throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format, field)
       }
+    }
+  }
+
+  // Use the resolved provider when available. The V2 file write API only has a format name.
+  private[sql] def checkUuidWrite(
+      format: String,
+      schema: StructType,
+      conf: SQLConf,
+      provider: Option[Class[_]] = None): Unit = {
+    def matches(name: String, v1: Class[_], v2: Class[_]): Boolean =
+      provider.fold(format.equalsIgnoreCase(name))(c => v1.isAssignableFrom(c) || v2 == c)
+
+    if (!conf.isUuidTypeEnabled) {
+      checkNoUuidWrite(format, schema)
+    } else if (matches("json", classOf[JsonFileFormat], classOf[JsonDataSourceV2])) {
+      if (TypeUtils.containsUuid(schema)) {
+        schema.foreach { field =>
+          if (!JsonUtils.supportsDataType(field.dataType)) {
+            throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format, field)
+          }
+        }
+      }
+    } else if (!matches("parquet", classOf[ParquetFileFormat], classOf[ParquetDataSourceV2])) {
+      checkNoUuidWrite(format, schema)
     }
   }
 

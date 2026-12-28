@@ -1006,11 +1006,14 @@ object SQLConf {
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
-      .doc("When true, enables OBJECT in SQL type declarations, CAST targets and schema strings " +
-        "written as DDL or JSON. This setting does not affect reading a stored schema from its " +
-        "JSON form. While it is on, the lexer treats a '<' after OBJECT as opening a type list, " +
-        "so SQL that compares an identifier named object with '<' and later uses a shift '>>' " +
-        "or '>>>', with no '>' comparison in between, fails to parse.")
+      .doc("When true, enables the object constructor function, the object_append, " +
+        "object_delete and object_pick functions, and OBJECT in SQL type declarations, CAST " +
+        "targets and schema strings written as DDL or JSON. This setting does not affect reading " +
+        "a stored schema from its JSON form. While it is off, a user function named object, " +
+        "object_append, object_delete or object_pick takes precedence over the builtin. While " +
+        "it is on, the lexer treats a '<' after OBJECT as opening a type list, so SQL that " +
+        "compares an identifier named object with '<' and later uses a shift '>>' or '>>>', " +
+        "with no '>' comparison in between, fails to parse.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -1019,9 +1022,18 @@ object SQLConf {
   val UUID_TYPE_ENABLED =
     buildConf("spark.sql.uuidType.enabled")
       .internal()
-      .doc("When true, enables preview UUID schemas and JVM values. Data source read/write " +
-        "support and SQL text input are not yet implemented. Schema JSON can always be " +
-        "decoded, regardless of this setting.")
+      .doc("When true, enables the SQL functions uuidv4, uuidv7, uuid_extract_version and " +
+        "uuid_extract_timestamp. The preview supports explicit casts between UUID and VARIANT, " +
+        "UUID extraction with variant_get and try_variant_get, and UUID values in " +
+        "to_variant_object, variant_from_arrays, variant_from_entries, variant_insert, " +
+        "variant_set, variant_array_append, try_variant_insert, try_variant_set and " +
+        "try_variant_array_append. A stored existence default containing native VARIANT UUIDs " +
+        "can be decoded regardless of this setting if the column type contains VARIANT " +
+        "and declares no UUID. It also enables UUID schemas, JVM values, SQL typed literals " +
+        "and explicit character casts. Only Parquet and JSON support UUID data columns. " +
+        "Spark file tables support UUID directory partitions regardless of file format. " +
+        "Hive SerDe tables do not support UUID partition columns. " +
+        "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -2252,7 +2264,12 @@ object SQLConf {
         "codegen, a check is evaluated just before the first conjunct that references its " +
         "column, or after all conjuncts, except after a conjunct that can be NULL (see " +
         s"${LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key}), so a conjunct before that " +
-        "position can raise an error on a row that the check rejects.")
+        "position can raise an error on a row that the check rejects. Either way, an " +
+        "`isnotnull` inferred over a column that can raise an error and that the projection " +
+        "right below the filter computes with an expensive expression, e.g. a user-defined " +
+        "function, is placed just before the first conjunct at which the conjuncts so far " +
+        "imply it, which needs the constraints of prefixes only when the first conjunct that " +
+        "reads the column does not imply it alone.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -2285,7 +2302,14 @@ object SQLConf {
         "query does not evaluate the expression on, so the query can raise an error that it " +
         "does not raise without the filter. When false, only a filter that `ExprUtils." +
         "canEvaluateUnconditionally` accepts is inferred, which also leaves out some " +
-        "expressions that cannot fail, such as `upper(s) = 'A'`.")
+        "expressions that cannot fail, such as `upper(s) = 'A'`. Either way, from the condition " +
+        "of a filter right above a projection, nothing is inferred over a column that the " +
+        "projection computes with a deterministic expression that can fail or with a " +
+        "deterministic user-defined function, " +
+        "except, when false, an `isnotnull` check in some cases, which keeps the filter above " +
+        "the projection so that the projection evaluates such a function only once. So when " +
+        "true, a filter such as `u >= 0` on `f(id) AS u` over a scan evaluates the " +
+        "user-defined function `f` twice for each row that passes it.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -3182,6 +3206,22 @@ object SQLConf {
         "row-level operations or an overwrite by condition (DataFrameWriterV2.overwrite, " +
         "INSERT INTO ... REPLACE WHERE), fails to plan with the cannot-translate-expression " +
         "error when the session time zone keeps such an expression from being pushed.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE =
+    buildConf("spark.sql.legacy.dataSource.pushDownDecimalArithmeticIgnoringResultScale")
+      .internal()
+      .doc("When true (legacy behavior), the Data Source V2 push-down framework pushes decimal " +
+        "division, and decimal addition, subtraction and multiplication whose result Spark " +
+        "rounds to a smaller scale, without their result type, so a source computes them with " +
+        "its own scale. When false, Spark evaluates them. A command whose condition has to " +
+        "reach the source, a DELETE on a Data Source V2 table without row-level operations or " +
+        "an overwrite by condition (DataFrameWriterV2.overwrite, INSERT INTO ... REPLACE WHERE), " +
+        "fails to plan with the cannot-translate-expression error when its condition contains " +
+        "such arithmetic.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -7362,6 +7402,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT =
+    buildConf("spark.sql.sqlStoredProcedure.nestedCallsLimit")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("Maximum nested SQL procedure calls. Values from 1 to 64 set the limit; " +
+        "non-positive values and values above 64 use the hard limit of 64 calls.")
+      .version("4.5.0")
+      .intConf
+      .createWithDefault(64)
+
   val SQL_SCRIPTING_CONTINUE_HANDLER_ENABLED =
     buildConf("spark.sql.scripting.continueHandlerEnabled")
       .internal()
@@ -7671,8 +7721,7 @@ object SQLConf {
   val GAP_FILL_ENABLED =
     buildConf("spark.sql.gapFillRelationOperator.enabled")
       .doc("Gate for the GAP FILL relation operator, which is under development. When false, " +
-        "GAP FILL queries are rejected during analysis. When true, a GAP FILL with a BFILL or " +
-        "LINEAR column is still rejected when it is planned.")
+        "GAP FILL queries are rejected during analysis.")
       .internal()
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -8164,6 +8213,25 @@ object SQLConf {
         "flag restores the prior behavior: a streaming query restarted from a checkpoint " +
         "written before this flag existed reads it as true.")
       .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val REMOVE_NOOP_UNION_CAN_REMOVE_STATEFUL_STREAMING_CHILDREN =
+    buildConf("spark.sql.optimizer.removeNoopUnionCanRemoveStatefulStreamingChildren")
+      .internal()
+      .doc("Allow RemoveNoopUnion to remove a child of a streaming Union that holds a stateful " +
+        "operator because it equals another child in a micro-batch in which the sources that " +
+        "the two do not share have no data. Each such child owns its own state, so the " +
+        "stateful operators of the query then change from one micro-batch to the next. When " +
+        "false, the plan that " +
+        "replaces a source without data in a micro-batch names its source, so that children " +
+        "over different sources are not equal. This also keeps stateless children over " +
+        "different sources from being merged, which does not change the rows, but can add " +
+        "scans of a static table that they join. This flag " +
+        "restores the prior behavior: a streaming query restarted from a checkpoint written " +
+        "before this flag existed reads it as true.")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -9754,6 +9822,22 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST =
+    buildConf("spark.sql.legacy.noCharPaddingInMixedInList")
+      .internal()
+      .doc("When true, `value IN (list)` whose value is a CHAR column, or a struct or array " +
+        "column whose type contains CHAR, is padded as Spark 4.3 pads it, apart from the fixes " +
+        "of SPARK-59278 to the padding of struct values, if its comparisons with the elements " +
+        "of the list pad them in different ways, e.g. if the list mixes a CHAR column of " +
+        "another length with a STRING column or a string literal, in which case it is not " +
+        "padded at all. It can then return other results than `value = e1 OR value = e2 OR " +
+        "...`, but an unaliased subquery whose correlated condition is such an IN keeps its " +
+        "column name, e.g. `exists(c)` rather than `exists(c, c)`.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS =
     buildConf("spark.sql.legacy.keepCharVarcharTypesInV2Views")
       .internal()
@@ -9920,6 +10004,19 @@ object SQLConf {
         "When set to true, it restores the legacy behavior of allow reading the data in the" +
         " format, which may return incorrect results.")
       .version("3.5.1")
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_AVRO_DERIVE_SCHEMA_FROM_OPTIMIZED_INPUT =
+    buildConf("spark.sql.legacy.avro.deriveSchemaFromOptimizedInput")
+      .internal()
+      .doc("When true, to_avro without a schema derives its Avro schema from the type its " +
+        "input has after query optimization, so positions that the optimizer or the physical " +
+        "plan makes non-nullable are written without a null union. When false, the schema " +
+        "follows the type and nullability of the input at analysis. The value when to_avro is " +
+        "analyzed applies.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 

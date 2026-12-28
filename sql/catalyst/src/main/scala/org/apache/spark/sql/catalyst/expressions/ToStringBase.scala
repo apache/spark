@@ -182,7 +182,7 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
         builder.append(rightBracket)
         builder.build()
       })
-    case StructType(fields) =>
+    case StructLike(fields) =>
       acceptAny[InternalRow](row => {
         val builder = new UTF8StringBuilder
         builder.append(leftBracket)
@@ -346,7 +346,7 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
              |$evPrim = $buffer.build();
            """.stripMargin
         }
-      case StructType(fields) =>
+      case StructLike(fields) =>
         (c, evPrim) => {
           val row = ctx.freshVariable("row", classOf[InternalRow])
           val buffer = ctx.freshVariable("buffer", classOf[UTF8StringBuilder])

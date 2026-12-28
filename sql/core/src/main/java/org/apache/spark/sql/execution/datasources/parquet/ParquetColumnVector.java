@@ -22,13 +22,13 @@ import java.util.List;
 import java.util.Set;
 
 import org.apache.spark.network.util.JavaUtils;
-import org.apache.spark.sql.catalyst.types.ops.TypeOps$;
+import org.apache.spark.sql.catalyst.types.PhysicalDataType;
+import org.apache.spark.sql.catalyst.types.PhysicalStructType;
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector;
 import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.MapType;
-import org.apache.spark.sql.types.StructType;
 import org.apache.spark.sql.types.VariantType;
 import org.apache.spark.types.variant.VariantSchema;
 
@@ -175,12 +175,12 @@ final class ParquetColumnVector {
   }
 
   /**
-   * Whether a column of `type` is assembled as a struct: a struct, a variant, or a framework type
-   * whose row representation is a struct, such as FILE.
+   * Whether a column of `type` is assembled as a struct: a struct or OBJECT, a variant, or a
+   * framework type whose physical type is a struct, such as FILE.
    */
   private static boolean isStructBacked(DataType type) {
     return type instanceof VariantType ||
-      TypeOps$.MODULE$.rowRepresentationOrSelf(type) instanceof StructType;
+      PhysicalDataType.apply(type) instanceof PhysicalStructType;
   }
 
   /**

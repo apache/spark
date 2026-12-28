@@ -76,6 +76,45 @@ abstract class PrunePartitionSuiteBase extends StatisticsCollectionTestBase {
     }
   }
 
+  test("SPARK-62394: A filter on a Scala UDF over partition columns only prunes partitions") {
+    withSQLConf(ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      withTempView("temp") {
+        withTable("t") {
+          sql(
+            s"""
+               |CREATE TABLE t(i INT, p STRING)
+               |USING $format
+               |PARTITIONED BY (p)""".stripMargin)
+          spark.range(0, 10, 1).selectExpr("id as col").createOrReplaceTempView("temp")
+          for (part <- Seq(1, 2, 3, 4)) {
+            sql(
+              s"""
+                 |INSERT OVERWRITE TABLE t PARTITION (p='$part')
+                 |SELECT col FROM temp""".stripMargin)
+          }
+          withUserDefinedFunction("spark_62394_id" -> true) {
+            spark.udf.register("spark_62394_id", (s: String) => s)
+            // The filter reads the nullable result `u` once. No `isnotnull(u)` is inferred over a
+            // partitioned table, which would keep it above the projection, so it is in-lined and
+            // prunes partitions.
+            val plan = sql(
+              "SELECT * FROM (SELECT i, spark_62394_id(p) AS u FROM t) WHERE u = '1'")
+              .queryExecution.sparkPlan
+            assert(getScanExecPartitionSize(plan) == 1, plan)
+            // Also where `u` reads a data column and a conjunct after the one on `u` can throw and
+            // reads only partition columns: kept above the projection, it would not prune.
+            val throwing = sql(
+              """
+                |SELECT * FROM (SELECT i, p, spark_62394_id(CAST(i AS STRING)) AS u FROM t)
+                |WHERE u > '0' AND (assert_true(p >= '0') IS NULL) = (p = '1')""".stripMargin)
+              .queryExecution.sparkPlan
+            assert(getScanExecPartitionSize(throwing) == 1, throwing)
+          }
+        }
+      }
+    }
+  }
+
   private def getCleanStringRepresentation(exp: Expression): String = exp match {
     case attr: AttributeReference =>
       attr.sql.replaceAll("spark_catalog.default.t.", "")
