@@ -332,6 +332,9 @@ abstract class JdbcDialect extends Serializable with Logging {
   @Since("4.5.0")
   def getJoinValidationQuery(query: String): Option[String] = None
 
+  /** Whether a pushed join can be safely validated with these JDBC options. */
+  private[sql] def canValidateJoin(options: JDBCOptions): Boolean = true
+
   /**
    * The SQL query that should be used to truncate a table. Dialects can override this method to
    * return a query that is suitable for a particular database. For PostgreSQL, for instance,

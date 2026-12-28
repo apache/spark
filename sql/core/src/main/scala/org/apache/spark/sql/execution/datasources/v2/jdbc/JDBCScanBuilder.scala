@@ -285,6 +285,7 @@ case class JDBCScanBuilder(
     val newJdbcOptions = new JDBCOptions(newJdbcOptionsMap)
 
     if (session.sessionState.conf.dataSourceV2JoinPushdownValidation) {
+      if (!dialect.canValidateJoin(newJdbcOptions)) return false
       dialect.getJoinValidationQuery(newJdbcOptions.tableOrQuery) match {
         case Some(query) =>
           val validationQuery = newJdbcOptions.prepareQuery + query

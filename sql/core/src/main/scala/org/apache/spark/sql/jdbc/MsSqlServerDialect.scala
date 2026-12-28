@@ -360,8 +360,14 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
 
   override def supportsJoin: Boolean = true
 
-  override def getJoinValidationQuery(query: String): Option[String] =
-    Some(s"SELECT TOP (0) * FROM $query")
+  override private[sql] def canValidateJoin(options: JDBCOptions): Boolean =
+    !options.parameters.get(JDBCOptions.JDBC_PREPARE_QUERY).exists(_.nonEmpty)
+
+  override def getJoinValidationQuery(query: String): Option[String] = {
+    val validationQuery = s"SET FMTONLY ON; SELECT * FROM $query; SET FMTONLY OFF"
+    // sp_executesql scopes FMTONLY to the validation batch.
+    Some(s"EXEC sys.sp_executesql N'${validationQuery.replace("'", "''")}'")
+  }
 }
 
 private object MsSqlServerDialect {
