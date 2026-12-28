@@ -4,6 +4,7 @@
   "completionTime" : "2018-01-09T10:21:19.062GMT",
   "details" : "org.apache.spark.rdd.RDD.map(RDD.scala:370)\n$line17.$read$$iw$$iw$$iw$$iw$$iw$$iw$$iw$$iw.<init>(<console>:26)\n$line17.$read$$iw$$iw$$iw$$iw$$iw$$iw$$iw.<init>(<console>:34)\n$line17.$read$$iw$$iw$$iw$$iw$$iw$$iw.<init>(<console>:36)\n$line17.$read$$iw$$iw$$iw$$iw$$iw.<init>(<console>:38)\n$line17.$read$$iw$$iw$$iw$$iw.<init>(<console>:40)\n$line17.$read$$iw$$iw$$iw.<init>(<console>:42)\n$line17.$read$$iw$$iw.<init>(<console>:44)\n$line17.$read$$iw.<init>(<console>:46)\n$line17.$read.<init>(<console>:48)\n$line17.$read$.<init>(<console>:52)\n$line17.$read$.<clinit>(<console>)\n$line17.$eval$.$print$lzycompute(<console>:7)\n$line17.$eval$.$print(<console>:6)\n$line17.$eval.$print(<console>)\nsun.reflect.NativeMethodAccessorImpl.invoke0(Native Method)\nsun.reflect.NativeMethodAccessorImpl.invoke(NativeMethodAccessorImpl.java:62)\nsun.reflect.DelegatingMethodAccessorImpl.invoke(DelegatingMethodAccessorImpl.java:43)\njava.lang.reflect.Method.invoke(Method.java:498)\nscala.tools.nsc.interpreter.IMain$ReadEvalPrint.call(IMain.scala:786)",
   "diskBytesSpilled" : 0,
+  "diskSpillWriteTime" : 0,
   "executorCpuTime" : 269916000,
   "executorDeserializeCpuTime" : 225900000,
   "executorDeserializeTime" : 327,
@@ -11,6 +12,7 @@
   "executorSummary" : {
     "0" : {
       "diskBytesSpilled" : 0,
+      "diskSpillWriteTime" : 0,
       "failedTasks" : 2,
       "inputBytes" : 0,
       "inputRecords" : 0,
@@ -54,6 +56,7 @@
     },
     "1" : {
       "diskBytesSpilled" : 0,
+      "diskSpillWriteTime" : 0,
       "failedTasks" : 0,
       "inputBytes" : 0,
       "inputRecords" : 0,
@@ -191,6 +194,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 0,
         "executorDeserializeCpuTime" : 0,
         "executorDeserializeTime" : 0,
@@ -257,6 +261,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 198479000,
         "executorDeserializeCpuTime" : 200029000,
         "executorDeserializeTime" : 301,
@@ -323,6 +328,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 6157000,
         "executorDeserializeCpuTime" : 1803000,
         "executorDeserializeTime" : 2,
@@ -389,6 +395,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 6676000,
         "executorDeserializeCpuTime" : 2017000,
         "executorDeserializeTime" : 3,
@@ -456,6 +463,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 0,
         "executorDeserializeCpuTime" : 0,
         "executorDeserializeTime" : 0,
@@ -522,6 +530,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 9364000,
         "executorDeserializeCpuTime" : 8878000,
         "executorDeserializeTime" : 8,
@@ -588,6 +597,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 9207000,
         "executorDeserializeCpuTime" : 2211000,
         "executorDeserializeTime" : 2,
@@ -654,6 +664,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 9635000,
         "executorDeserializeCpuTime" : 2586000,
         "executorDeserializeTime" : 3,
@@ -720,6 +731,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 9622000,
         "executorDeserializeCpuTime" : 2610000,
         "executorDeserializeTime" : 3,
@@ -786,6 +798,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 8407000,
         "executorDeserializeCpuTime" : 2231000,
         "executorDeserializeTime" : 2,
@@ -852,6 +865,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 6034000,
         "executorDeserializeCpuTime" : 1554000,
         "executorDeserializeTime" : 1,
@@ -918,6 +932,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 6335000,
         "executorDeserializeCpuTime" : 1981000,
         "executorDeserializeTime" : 2,
