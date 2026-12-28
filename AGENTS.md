@@ -83,8 +83,8 @@ Before the first code edit or running test in a session, ensure a clean working 
 
 ## Pull Requests
 
-- Before creating a JIRA ticket or a PR, or writing a PR title or description: read
-  `.agents/pr-workflow.md`.
+- Before creating a JIRA ticket or a PR, or writing a PR title, description, comment, or review
+  reply: read `.agents/pr-workflow.md`.
 - DO NOT push to the upstream repo. Always push to the personal fork. Open PRs against `master` on
   the upstream repo.
 - DO NOT force push or use `--amend` on pushed commits unless the user explicitly asks. If the
