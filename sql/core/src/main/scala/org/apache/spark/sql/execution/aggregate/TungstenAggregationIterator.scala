@@ -116,10 +116,6 @@ class TungstenAggregationIterator(
   // Part 1: Initializing aggregate functions.
   ///////////////////////////////////////////////////////////////////////////
 
-  // Remember spill data size of this task before execute this operator so that we can
-  // figure out how many bytes we spilled for this operator.
-  private val spillSizeBefore = TaskContext.get().taskMetrics().memoryBytesSpilled
-
   ///////////////////////////////////////////////////////////////////////////
   // Part 2: Methods and fields used by setting aggregation buffer values,
   //         processing input rows from inputIter, and generating output
@@ -510,7 +506,9 @@ class TungstenAggregationIterator(
     val maxMemory = Math.max(mapMemory, sorterMemory)
     val metrics = TaskContext.get().taskMetrics()
     peakMemory.set(maxMemory)
-    spillSize.set(metrics.memoryBytesSpilled - spillSizeBefore)
+    // Only this operator's spills count, so that a spill of another operator in the same task
+    // is not reported as this aggregation's spill size. The task metric still includes both.
+    spillSize.set(Option(externalSorter).map(_.getSpillSize).getOrElse(0L))
     metrics.incPeakExecutionMemory(maxMemory)
 
     // Updating average hashmap probe

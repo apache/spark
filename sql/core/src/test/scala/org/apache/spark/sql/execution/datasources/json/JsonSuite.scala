@@ -79,6 +79,83 @@ abstract class JsonSuite
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(SQLConf.ANSI_ENABLED.key, "false")
 
+  test("SPARK-62609: declared UUIDs round trip as canonical JSON strings") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+      val text = "00112233445566778899AABBCCDDEEFF"
+      val df = sql(s"SELECT UUID '$text' AS id, array(UUID '$text', NULL) AS a, " +
+        s"map('k', named_struct('u', UUID '$text')) AS m")
+      val expected = Row(id, Seq(id, null), Map("k" -> Row(id)))
+      val json = s"""{"id":"$id","a":["$id",null],"m":{"k":{"u":"$id"}}}"""
+      withTempPath { path =>
+        df.write.json(path.getCanonicalPath)
+        checkAnswer(spark.read.text(path.getCanonicalPath), Row(json))
+        val read = spark.read.schema(df.schema).json(path.getCanonicalPath)
+        checkAnswer(read, expected)
+        assert(spark.read.json(path.getCanonicalPath).schema("id").dataType == StringType)
+      }
+      val input = Seq(json.replace(id.toString, text)).toDF("s")
+      val parsed = input.select(F.from_json($"s", df.schema).as("v"))
+      checkAnswer(parsed.select("v.*"), expected)
+      checkAnswer(parsed.select(F.to_json($"v")), Row(json))
+      // Enabling the UUID preview must not change how the ordinary decimal option works.
+      val digits = Seq("""{"id":"12345678901234567890123456789012"}""").toDS()
+      assert(spark.read.option("prefersDecimal", "true").json(digits).schema("id").dataType ==
+        DecimalType(32, 0))
+    }
+  }
+
+  test("SPARK-62609: invalid UUID fields follow JSON parse modes") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_ALLOW_EMPTY_STRING_IN_JSON.key -> "false") {
+      val schema = new StructType().add("id", UuidType).add("_corrupt_record", StringType)
+      val malformed = Seq("\"bad\"", "\"\"", "123", "true", "{}", "[]")
+        .map(value => s"""{"id":$value}""")
+      val input = (malformed :+ """{"id":null}""").toDS()
+      def read(mode: String): DataFrame =
+        spark.read.option("mode", mode).schema(schema).json(input)
+      checkAnswer(read("PERMISSIVE"), malformed.map(s => Row(null, s)) :+ Row(null, null))
+      checkAnswer(read("DROPMALFORMED"), Row(null, null))
+      val error = intercept[SparkRuntimeException] {
+        spark.read.option("mode", "FAILFAST").schema(schema).json(Seq(malformed.head).toDS())
+          .collect()
+      }
+      assert(error.getCondition == "MALFORMED_RECORD_IN_PARSING.CANNOT_PARSE_STRING_AS_DATATYPE")
+      for ((json, schema, field) <- Seq(
+          ("""["bad"]""", "ARRAY<UUID>", "`/0`"),
+          ("""["bad"]""", "ARRAY<FLOAT>", "`/0`"),
+          ("""["bad"]""", "ARRAY<DOUBLE>", "`/0`"),
+          ("""{"a..b":"bad"}""", "`a..b` UUID", "`a..b`"),
+          ("""{"a`b":"bad"}""", "`a``b` UUID", "`a``b`"))) {
+        val e = intercept[SparkRuntimeException] {
+          sql(s"SELECT from_json('$json', '$schema', map('mode', 'FAILFAST'))").collect()
+        }
+        assert(e.getCondition == "MALFORMED_RECORD_IN_PARSING.CANNOT_PARSE_STRING_AS_DATATYPE")
+        assert(e.getMessageParameters.get("fieldName") == field)
+      }
+      withSQLConf(SQLConf.LEGACY_ALLOW_EMPTY_STRING_IN_JSON.key -> "true") {
+        checkAnswer(sql("""SELECT from_json('{"id":""}', 'id UUID',
+          |  map('mode', 'FAILFAST')).id""".stripMargin), Row(null))
+      }
+    }
+  }
+
+  test("SPARK-62609: generic JSON reads reject UUID map keys during analysis") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { path =>
+        Seq("""{"m":{"00112233-4455-6677-8899-aabbccddeeff":42}}""").toDS()
+          .write.text(path.getCanonicalPath)
+        for (dt <- Seq("MAP<UUID, INT>", "MAP<INT, UUID>")) {
+          val e = intercept[AnalysisException] {
+            spark.read.format("json").schema(s"m $dt").load(path.getCanonicalPath).schema
+          }
+          assert(e.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+        }
+      }
+    }
+  }
+
   test("Type promotion") {
     def checkTypePromotion(expected: Any, actual: Any): Unit = {
       assert(expected.getClass == actual.getClass,
@@ -3169,6 +3246,19 @@ abstract class JsonSuite
     }
   }
 
+  test("SPARK-62174: read a Dataset of JSON strings with a schema that contains OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val schema = new StructType()
+        .add("o", SqlObjectType(Array(StructField("a", IntegerType), StructField("b", StringType))))
+      val df = spark.read.schema(schema).json(
+        Seq("""{"o":{"b":"x","a":1}}""", """{"o":{"a":2}}""", """{"o":null}""").toDS())
+      assert(df.schema === schema)
+      checkAnswer(
+        df.selectExpr("o.a", "o.b", "o IS NULL"),
+        Row(1, "x", false) :: Row(2, null, false) :: Row(null, null, true) :: Nil)
+    }
+  }
+
   test("SPARK-23094: permissively parse a dataset contains JSON with leading nulls") {
     checkAnswer(
       spark.read.option("mode", "PERMISSIVE").option("encoding", "UTF-8").json(Seq(badJson).toDS()),
@@ -4466,7 +4556,7 @@ abstract class JsonSuite
   }
 
   test("SPARK-40667: validate JSON Options") {
-    assert(JSONOptions.getAllOptions.size == 35)
+    assert(JSONOptions.getAllOptions.size == 36)
     // Please add validation on any new Json options here
     assert(JSONOptions.isValidOption("samplingRatio"))
     assert(JSONOptions.isValidOption("primitivesAsString"))
@@ -4498,6 +4588,7 @@ abstract class JsonSuite
     assert(JSONOptions.isValidOption("timeZone"))
     assert(JSONOptions.isValidOption("writeNonAsciiCharacterAsCodePoint"))
     assert(JSONOptions.isValidOption("singleVariantColumn"))
+    assert(JSONOptions.isValidOption("variantPrimitivesAsString"))
     assert(JSONOptions.isValidOption("explodeEmbeddedArray"))
     assert(JSONOptions.isValidOption("useUnsafeRow"))
     assert(JSONOptions.isValidOption("enableStreamingTopLevelArray"))
@@ -4520,6 +4611,23 @@ abstract class JsonSuite
         val written = spark.read.option("wholetext", "true")
           .text(basePath).map(_.getString(0)).collect().mkString
         assert(written.contains(""""a":1,"b":2,"c":3"""))
+      }
+    }
+  }
+
+  test("write BINARY map keys in base64 or with legacy names") {
+    for (legacy <- Seq(false, true); sortKeys <- Seq(false, true)) {
+      withSQLConf(SQLConf.LEGACY_JSON_BINARY_MAP_KEY_TO_STRING.key -> legacy.toString) {
+        withTempPath { path =>
+          spark.sql("SELECT map(X'CAFE', X'CAFE') AS m")
+            .write.option("sortKeys", sortKeys.toString).json(path.getCanonicalPath)
+          val json = spark.read.text(path.getCanonicalPath).head().getString(0)
+          if (legacy) {
+            assert(json.matches("""[{]"m":[{]"\[B@[0-9a-f]+":"yv4="[}][}]"""))
+          } else {
+            assert(json === """{"m":{"yv4=":"yv4="}}""")
+          }
+        }
       }
     }
   }
@@ -4806,6 +4914,100 @@ abstract class JsonSuite
     )
   }
 
+  test("json variant keeps primitives as strings with variantPrimitivesAsString") {
+    // A 50-digit integer does not fit a variant decimal (38 digits) and an exponent number is
+    // not a plain decimal, so both are normally stored as lossy doubles.
+    val bigInt = "1234567890" * 5
+    val content = Seq(
+      s"""{"i": 1, "big": $bigInt, "e": 1e2, "d": 1.50, "b": true, "f": false, "n": null,
+         |"s": "x", "arr": [1, false, null], "obj": {"x": -0.0}}""".stripMargin.replace("\n", " "),
+      "7",
+      "bad json"
+    ).mkString("\n").getBytes(StandardCharsets.UTF_8)
+    val asStrings = s"""{"arr":["1","false",null],"b":"true","big":"$bigInt","d":"1.50",""" +
+      """"e":"1e2","f":"false","i":"1","n":null,"obj":{"x":"-0.0"},"s":"x"}"""
+
+    withTempDir { dir =>
+      val path = new File(dir, "file.json").getAbsolutePath
+      Files.write(new File(path).toPath, content)
+
+      def readSingleVariant(options: Map[String, String]): DataFrame =
+        spark.read.format("json").options(options ++ Map("singleVariantColumn" -> "var"))
+          .load(path)
+
+      // Number and boolean tokens keep their text exactly as written. Nulls remain variant
+      // nulls, and objects and arrays keep their structure. Malformed records are unaffected.
+      checkAnswer(
+        readSingleVariant(Map("variantPrimitivesAsString" -> "true")).selectExpr("to_json(var)"),
+        Seq(Row(asStrings), Row("\"7\""), Row(null)))
+      checkAnswer(
+        readSingleVariant(Map("variantPrimitivesAsString" -> "true"))
+          .where("var:i is not null")
+          .selectExpr("schema_of_variant(var:big)", "schema_of_variant(var:e)",
+            "schema_of_variant(var:b)", "schema_of_variant(var:n)"),
+        Row("STRING", "STRING", "STRING", "VOID"))
+
+      // Without the option, or with it disabled, numbers and booleans keep their types. The
+      // existing `primitivesAsString` option does not affect variant values. Note that the decimal
+      // 1.50 is normalized to 1.5, dropping the trailing zero that the option preserves.
+      for (options <- Seq(Map.empty[String, String],
+          Map("variantPrimitivesAsString" -> "false"),
+          Map("primitivesAsString" -> "true"))) {
+        checkAnswer(
+          readSingleVariant(options)
+            .where("var:i is not null")
+            .selectExpr("schema_of_variant(var:i)", "schema_of_variant(var:big)",
+              "schema_of_variant(var:e)", "schema_of_variant(var:d)", "schema_of_variant(var:b)"),
+          Row("BIGINT", "DOUBLE", "DOUBLE", "DECIMAL(2,1)", "BOOLEAN"))
+      }
+
+      // Explicit VariantType columns behave the same.
+      checkAnswer(
+        spark.read.format("json").schema("big variant, b variant, n variant")
+          .option("variantPrimitivesAsString", "true")
+          .load(path)
+          .where("big is not null")
+          .selectExpr("to_json(big)", "to_json(b)", "to_json(n)"),
+        Row(s""""$bigInt"""", "\"true\"", "null"))
+    }
+  }
+
+  test("json variantPrimitivesAsString with allowNumericLeadingZeros drops the leading zeros") {
+    // Jackson strips the leading zeros it accepts under ALLOW_LEADING_ZEROS_FOR_NUMBERS before
+    // exposing the token text, so the option cannot preserve them; the docs state this.
+    val record = """{"a": 007, "b": -007.50, "c": 0001e2, "d": 7}"""
+    val expected = """{"a":"7","b":"-7.50","c":"1e2","d":"7"}"""
+    val options = Map("variantPrimitivesAsString" -> "true", "allowNumericLeadingZeros" -> "true")
+    withTempDir { dir =>
+      val path = new File(dir, "file.json").getAbsolutePath
+      Files.write(new File(path).toPath, record.getBytes(StandardCharsets.UTF_8))
+      checkAnswer(
+        spark.read.format("json").options(options ++ Map("singleVariantColumn" -> "var"))
+          .load(path).selectExpr("to_json(var)"),
+        Row(expected))
+    }
+    checkAnswer(
+      Seq(record).toDF("value").select(
+        F.to_json(F.from_json($"value", StructType.fromDDL("var variant"),
+          options ++ Map("singleVariantColumn" -> "var"))("var"))),
+      Row(expected))
+  }
+
+  test("from_json with variant: variantPrimitivesAsString keeps primitives as strings") {
+    val df = Seq("""{"a": 1e2, "b": [true, 2], "c": NaN}""").toDF("value")
+    checkAnswer(
+      df.selectExpr("to_json(from_json(value, 'var variant', map('singleVariantColumn', 'var', " +
+        "'variantPrimitivesAsString', 'true')).var)"),
+      Row("""{"a":"1e2","b":["true","2"],"c":"NaN"}"""))
+    checkAnswer(
+      df.selectExpr("schema_of_variant(from_json(value, 'a variant', " +
+        "map('variantPrimitivesAsString', 'true')).a)"),
+      Row("STRING"))
+    checkAnswer(
+      df.selectExpr("schema_of_variant(from_json(value, 'a variant').a)"),
+      Row("DOUBLE"))
+  }
+
   private def createTestFiles(dir: File, fileFormatWriter: Boolean,
     multiline: Boolean): Seq[Row] = {
     val numRecord = 100
@@ -4909,6 +5111,35 @@ abstract class JsonSuite
     }
   }
 
+  test("SPARK-59546: unusable timeFormat does not break JSON inference") {
+    withSQLConf(SQLConf.TIME_TYPE_ENABLED.key -> "true") {
+      for (multiLine <- Seq(false, true)) {
+        withTempDir { dir =>
+          val path = s"${dir.getCanonicalPath}/time_infer.json"
+          val json = if (multiLine) {
+            """[{"time":"plain"},{"time":"text"}]"""
+          } else {
+            "{\"time\":\"plain\"}\n{\"time\":\"text\"}"
+          }
+          Seq(json).toDF("value").coalesce(1).write.text(path)
+          val df = spark.read
+            .option("inferTimestamp", "true")
+            .option("multiLine", multiLine)
+            .option("timeFormat", "EEE HH:mm")
+            .json(path)
+          assert(df.schema("time").dataType === StringType)
+          assert(!df.schema.fieldNames.contains("_corrupt_record"))
+          checkAnswer(df, Seq(Row("plain"), Row("text")))
+        }
+      }
+      val schema = spark.sql(
+        """SELECT schema_of_json('{"time":"plain"}', """ +
+          "map('inferTimestamp', 'true', 'timeFormat', 'EEE HH:mm'))")
+        .head().getString(0)
+      assert(schema === "STRUCT<time: STRING>")
+    }
+  }
+
   // Writes `data` to `file` compressed with `codec` (a short name; "" means no compression), using
   // Spark's built-in Zstandard codec for zstd (which Hadoop may not be compiled with) and Hadoop's
   // CompressionCodecFactory otherwise. The file name intentionally does NOT carry the codec's
@@ -5003,12 +5234,14 @@ abstract class JsonSuite
   test("SPARK-60217 decompression option rejects an invalid codec") {
     withTempPath { dir =>
       Seq("""{"a": 1}""").toDF().write.text(dir.getCanonicalPath)
-      checkErrorMatchPVals(
+      checkError(
         exception = intercept[SparkIllegalArgumentException] {
           spark.read.option("decompression", "illegal").json(dir.getCanonicalPath).collect()
         },
         condition = "CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION",
-        parameters = Map("codecName" -> "illegal", "availableCodecs" -> ".*zstd.*")
+        sqlState = Some("56038"),
+        parameters = Map("codecName" -> "illegal", "availableCodecs" -> ".*zstd.*"),
+        matchPVals = true
       )
     }
   }

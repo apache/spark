@@ -29,6 +29,7 @@ from typing import (
     List,
     Optional,
     Sequence,
+    Tuple,
     Union,
     overload,
 )
@@ -54,6 +55,8 @@ from pyspark.sql.types import (
     DayTimeIntervalType,
     DecimalType,
     DoubleType,
+    FileRef,
+    FileType,
     FloatType,
     Geography,
     GeographyType,
@@ -649,6 +652,8 @@ class LocalDataToArrowConversion:
             return True
         elif isinstance(dataType, GeographyType):
             return True
+        elif isinstance(dataType, FileType):
+            return True
         else:
             return False
 
@@ -1013,6 +1018,30 @@ class LocalDataToArrowConversion:
 
             return convert_geometry
 
+        elif isinstance(dataType, FileType):
+            from pyspark.sql.pandas.types import _file_ref_dict
+
+            def convert_file_ref(value: Any) -> Any:
+                if value is None:
+                    if not nullable:
+                        raise PySparkValueError(f"input for {dataType} must not be None")
+                    return None
+                elif isinstance(value, FileRef):
+                    # TODO: reject a value with neither a uri nor inline bytes with
+                    # MALFORMED_FILE_REF.EMPTY_VALUE, as the pickle path does. The check is
+                    # deferred.
+                    return _file_ref_dict(value)
+                else:
+                    raise PySparkValueError(
+                        errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                        messageParameters={
+                            "expected": "FileRef",
+                            "actualType": type(value).__name__,
+                        },
+                    )
+
+            return convert_file_ref
+
         elif not nullable:
 
             def convert_other(value: Any) -> Any:
@@ -1053,6 +1082,8 @@ class LocalDataToArrowConversion:
                 return tuple([item.get(col) for col in column_names])
             elif isinstance(item, VariantVal):
                 raise PySparkValueError("Rows cannot be of type VariantVal")
+            elif isinstance(item, FileRef):
+                raise PySparkValueError("Rows cannot be of type FileRef")
             elif hasattr(item, "__dict__"):
                 item = item.__dict__
                 return tuple([item.get(col) for col in column_names])
@@ -1276,6 +1307,8 @@ class ArrowTableToRowsConversion:
         elif isinstance(dataType, GeographyType):
             return True
         elif isinstance(dataType, GeometryType):
+            return True
+        elif isinstance(dataType, FileType):
             return True
         else:
             return False
@@ -1523,6 +1556,36 @@ class ArrowTableToRowsConversion:
 
             return convert_geometry
 
+        elif isinstance(dataType, FileType):
+
+            def convert_file_ref(value: Any) -> Any:
+                if value is None:
+                    return None
+                if isinstance(value, FileRef):
+                    return value
+                if (
+                    isinstance(value, dict)
+                    and "uri" in value
+                    and (value["uri"] is None or isinstance(value["uri"], str))
+                ):
+                    return FileRef(
+                        value["uri"],
+                        value.get("offset"),
+                        value.get("size"),
+                        value.get("content_type"),
+                        value.get("checksum"),
+                        value.get("inline"),
+                    )
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                    messageParameters={
+                        "expected": "FileRef or dict with 'uri'",
+                        "actualType": type(value).__name__,
+                    },
+                )
+
+            return convert_file_ref
+
         else:  # pragma: no cover
             assert False, f"Need converter for {dataType} but failed to find one."
 
@@ -1606,6 +1669,172 @@ class ArrowTableToRowsConversion:
                 return [tuple()] * table.num_rows
             else:
                 return [_create_row(fields, tuple())] * table.num_rows
+
+
+class RowFileRefConversion:
+    """
+    Conversion of the FILE values that the Row transformWithState handlers read and write.
+
+    The handlers read input with ``as_py``, which gives a FILE as a dict of its fields, and write
+    output from ``Row.asDict``, which leaves a :class:`FileRef` as it is. A processor would then
+    get a dict where a ``udf`` or a ``pandas_udf`` gets a FileRef, could not keep that dict in
+    state, and could not return a FileRef, such as one read back from state, which the Arrow
+    conversion of the output rejects. Only FILE is converted. The converters of
+    :class:`ArrowTableToRowsConversion` would also turn nested structs into Rows and maps into
+    dicts, which changes the values that every existing Row processor gets.
+    """
+
+    @staticmethod
+    def input_converter(arrow_type: "pa.DataType") -> Optional[Callable[[Any], Any]]:
+        """A conversion of the FILE values inside a value of ``arrow_type``, as ``as_py``
+        returns it, into FileRef, or None when ``arrow_type`` holds no FILE."""
+        import pyarrow.types as types
+
+        from pyspark.sql.pandas.types import is_file_ref
+
+        if types.is_struct(arrow_type):
+            if is_file_ref(arrow_type):
+                return FileType().fromInternal
+            field_converters = {}
+            for field in arrow_type:
+                converter = RowFileRefConversion.input_converter(field.type)
+                if converter is not None:
+                    field_converters[field.name] = converter
+            if not field_converters:
+                return None
+
+            def convert_struct(value: Any) -> Any:
+                if value is None:
+                    return None
+                return {
+                    name: field_converters[name](v) if name in field_converters else v
+                    for name, v in value.items()
+                }
+
+            return convert_struct
+        if types.is_list(arrow_type) or types.is_large_list(arrow_type):
+            element_converter = RowFileRefConversion.input_converter(arrow_type.value_type)
+            if element_converter is None:
+                return None
+
+            def convert_list(value: Any) -> Any:
+                return None if value is None else [element_converter(v) for v in value]
+
+            return convert_list
+        if types.is_map(arrow_type):
+            # A FILE cannot be a map key.
+            item_converter = RowFileRefConversion.input_converter(arrow_type.item_type)
+            if item_converter is None:
+                return None
+
+            def convert_map(value: Any) -> Any:
+                return None if value is None else [(k, item_converter(v)) for k, v in value]
+
+            return convert_map
+        return None
+
+    @staticmethod
+    def input_converters(
+        arrow_types: Iterable["pa.DataType"],
+    ) -> Optional[List[Optional[Callable[[Any], Any]]]]:
+        """The ``input_converter`` of each column, or None when no column holds a FILE."""
+        converters = [RowFileRefConversion.input_converter(t) for t in arrow_types]
+        return converters if any(c is not None for c in converters) else None
+
+    @staticmethod
+    def cached_input_converters() -> Callable[
+        [Union["pa.Schema", "pa.StructType"]], Optional[List[Optional[Callable[[Any], Any]]]]
+    ]:
+        """A function that gives the ``input_converters`` of the columns of a schema, or of the
+        fields of a struct type, built once for each key: the batches of a stream share one
+        schema, so its types are not walked again for every batch. Pass a key that the batches
+        share, such as a record batch's schema or a struct column's type, rather than one built
+        anew for each batch, so the check against the cached key stays cheap."""
+        import pyarrow as pa
+
+        cache: List[Any] = []
+
+        def converters_for(
+            key: Union["pa.Schema", "pa.StructType"],
+        ) -> Optional[List[Optional[Callable[[Any], Any]]]]:
+            if not cache or not cache[0].equals(key):
+                types = key.types if isinstance(key, pa.Schema) else [f.type for f in key]
+                cache[:] = [key, RowFileRefConversion.input_converters(types)]
+            return cache[1]
+
+        return converters_for
+
+    @staticmethod
+    def convert_row(
+        converters: List[Optional[Callable[[Any], Any]]], values: Iterable[Any]
+    ) -> List[Any]:
+        """Applies ``input_converters`` to the values of one row."""
+        return [v if c is None else c(v) for c, v in zip(converters, values)]
+
+    @staticmethod
+    def output_converter(data_type: DataType) -> Optional[Callable[[Any], Any]]:
+        """A conversion of the FileRef values inside a value of ``data_type``, as
+        ``Row.asDict(True)`` returns it, into the dict an Arrow struct builder takes, or None
+        when ``data_type`` holds no FILE. Any other value is left as it is, so a FILE returned as
+        a dict of its fields still works."""
+        if isinstance(data_type, FileType):
+            from pyspark.sql.pandas.types import _file_ref_dict
+
+            def convert_file_ref(value: Any) -> Any:
+                if not isinstance(value, FileRef):
+                    return value
+                return _file_ref_dict(value)
+
+            return convert_file_ref
+        if isinstance(data_type, StructType):
+            field_converters: List[Tuple[int, str, Callable[[Any], Any]]] = []
+            for i, field in enumerate(data_type.fields):
+                converter = RowFileRefConversion.output_converter(field.dataType)
+                if converter is not None:
+                    field_converters.append((i, field.name, converter))
+            if not field_converters:
+                return None
+
+            def convert_struct(value: Any) -> Any:
+                if isinstance(value, dict):
+                    value = dict(value)
+                    for _, name, converter in field_converters:
+                        if name in value:
+                            value[name] = converter(value[name])
+                elif isinstance(value, (tuple, list)):
+                    values = list(value)
+                    for i, _, converter in field_converters:
+                        if i < len(values):
+                            values[i] = converter(values[i])
+                    value = tuple(values) if isinstance(value, tuple) else values
+                return value
+
+            return convert_struct
+        if isinstance(data_type, ArrayType):
+            element_converter = RowFileRefConversion.output_converter(data_type.elementType)
+            if element_converter is None:
+                return None
+
+            def convert_array(value: Any) -> Any:
+                if isinstance(value, (tuple, list)):
+                    return [element_converter(v) for v in value]
+                return value
+
+            return convert_array
+        if isinstance(data_type, MapType):
+            value_converter = RowFileRefConversion.output_converter(data_type.valueType)
+            if value_converter is None:
+                return None
+
+            def convert_map(value: Any) -> Any:
+                if isinstance(value, dict):
+                    return {k: value_converter(v) for k, v in value.items()}
+                if isinstance(value, (tuple, list)):
+                    return [(k, value_converter(v)) for k, v in value]
+                return value
+
+            return convert_map
+        return None
 
 
 class ArrowArrayConversion:

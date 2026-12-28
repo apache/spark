@@ -17,15 +17,22 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import java.time.{Instant, LocalDate}
+import java.time.zone.ZoneRules
+
 import scala.collection.mutable.ArrayBuffer
 
+import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.FalseLiteral
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, INSET}
 import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType}
+import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils}
+import org.apache.spark.sql.internal.LegacyBehaviorPolicy
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Unwrap casts in binary comparison or `In/InSet` operations with patterns like following:
@@ -39,7 +46,7 @@ import org.apache.spark.sql.types._
  * constructs, or moving the cast from the expression side to the literal side, which enables them
  * to be optimized away later and pushed down to data sources.
  *
- * Currently this only handles cases where:
+ * Currently this handles cases where:
  *   1). `fromType` (of `fromExp`) and `toType` are of numeric types (i.e., short, int, float,
  *     decimal, etc), boolean type or datetime type
  *   2). `fromType` can be safely coerced to `toType` without precision loss (e.g., short to int,
@@ -98,8 +105,16 @@ import org.apache.spark.sql.types._
  *   ...
  * )`
  * and using the same rule with `BinaryComparison` show as before to optimize each `EqualTo`.
+ *
+ * Additionally, for binary comparisons of `Cast(dateExp, StringType)` with a `StringType` literal
+ * (not `In`/`InSet`), see `unwrapStringToDate`.
  */
-object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
+object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper {
+
+  private val minDateDays: Int = DateTimeUtils.localDateToDays(LocalDate.of(1, 1, 1))
+  private val maxDateDays: Int = DateTimeUtils.localDateToDays(LocalDate.of(9999, 12, 31))
+  private val maxDateLit: Literal = Literal(maxDateDays, DateType)
+
   override def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsAnyPattern(BINARY_COMPARISON, IN, INSET), ruleId) {
     case l: LogicalPlan =>
@@ -136,24 +151,34 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
 
     case be @ BinaryComparison(
       Cast(fromExp, _, timeZoneId, evalMode), date @ Literal(value, DateType))
-        if AnyTimestampType.acceptsType(fromExp.dataType) && value != null =>
+        if AnyTimestampType.acceptsType(fromExp.dataType) && value != null &&
+          keepsDateOrder(be, fromExp.dataType, value.asInstanceOf[Int], timeZoneId) =>
       Some(unwrapDateToTimestamp(be, fromExp, date, timeZoneId, evalMode))
 
     case be @ BinaryComparison(
       Cast(fromExp, _, timeZoneId, evalMode), ts @ Literal(value, _))
         if fromExp.dataType == DateType && AnyTimestampType.acceptsType(ts.dataType) &&
-          value != null =>
+          value != null && isWithinOneDate(ts, timeZoneId) =>
       Some(unwrapTimestampToDate(be, fromExp, ts, timeZoneId, evalMode))
+
+    case exp @ BinaryComparison(
+      Cast(fromExp, StringType, _, _), Literal(value: UTF8String, StringType))
+        if fromExp.dataType == DateType &&
+          conf.legacyTimeParserPolicy != LegacyBehaviorPolicy.LEGACY =>
+      unwrapStringToDate(exp, fromExp, value)
 
     // Timestamp/Timestamp_NTZ -> Timestamp_NTZ/Timestamp
     case be @ BinaryComparison(
       c @ Cast(fromExp, _, timeZoneId, evalMode), Literal(value, literalType))
         if AnyTimestampType.acceptsType(fromExp.dataType) &&
           AnyTimestampType.acceptsType(literalType) && value != null =>
-      // datetime with timezone is tricky, do a round trip to check if the rewrite is okay.
+      // datetime with timezone is tricky, do a round trip to check if the rewrite is okay. The
+      // round trip looks at the literal only, so check the other values of the column as well.
       val newCast = Cast(Literal(value, literalType), fromExp.dataType, timeZoneId, evalMode)
       val roundTrip = Cast(newCast, literalType, timeZoneId, evalMode)
-      if (roundTrip.eval().asInstanceOf[Long] == value.asInstanceOf[Long]) {
+      if (roundTrip.eval().asInstanceOf[Long] == value.asInstanceOf[Long] &&
+          keepsTimestampOrder(fromExp.dataType, literalType, value.asInstanceOf[Long],
+            timeZoneId)) {
         val newExpr = be.withNewChildren(Seq(fromExp, newCast))
         Some(newExpr)
       } else {
@@ -316,6 +341,76 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
   }
 
   /**
+   * Whether the bounds that `unwrapDateToTimestamp` produces select the same rows as the cast of
+   * a timestamp to a date. They do not if clocks go back from after the midnight that starts a
+   * bound date to before it, as at 00:01 on 2010-11-07 in America/St_Johns: the instants after
+   * that change are on the previous date again, although they are later than the midnight.
+   */
+  private def keepsDateOrder(
+      exp: BinaryComparison,
+      fromType: DataType,
+      date: Int,
+      tz: Option[String]): Boolean = {
+    def startsOnce(days: Long, rules: ZoneRules): Boolean = {
+      val midnight = LocalDate.ofEpochDay(days).atStartOfDay()
+      val transition = rules.getTransition(midnight)
+      transition == null || !transition.isOverlap ||
+        !midnight.isAfter(transition.getDateTimeAfter)
+    }
+
+    fromType != TimestampType || {
+      val rules = DateTimeUtils.getZoneId(tz.get).getRules
+      exp match {
+        case _: GreaterThanOrEqual | _: LessThan => startsOnce(date, rules)
+        case _: GreaterThan | _: LessThanOrEqual => startsOnce(date + 1L, rules)
+        case _ => startsOnce(date, rules) && startsOnce(date + 1L, rules)
+      }
+    }
+  }
+
+  /**
+   * Whether the date of the timestamp literal is the only one that `unwrapTimestampToDate` has to
+   * look at. It is not if the next date has already started, because clocks went back across
+   * midnight, or if the previous date starts at the same instant, because the time zone skipped
+   * that date, as Pacific/Apia skipped 2011-12-30.
+   */
+  private def isWithinOneDate(ts: Literal, tz: Option[String]): Boolean = {
+    ts.dataType != TimestampType || {
+      val zoneId = DateTimeUtils.getZoneId(tz.get)
+      val instant = DateTimeUtils.microsToInstant(ts.value.asInstanceOf[Long])
+      val date = instant.atZone(zoneId).toLocalDate
+      // Not in microseconds, where the start of a date next to the literal's may overflow.
+      def startOf(date: LocalDate): Instant = date.atStartOfDay(zoneId).toInstant
+      instant.isBefore(startOf(date.plusDays(1))) && instant != startOf(date.minusDays(1))
+    }
+  }
+
+  /**
+   * Whether a cast between TIMESTAMP and TIMESTAMP_NTZ keeps the order of the values around the
+   * literal. It does not in two cases:
+   *  - TIMESTAMP to TIMESTAMP_NTZ, if the literal is a local time that occurs twice, because
+   *    clocks went back.
+   *  - TIMESTAMP_NTZ to TIMESTAMP, if the literal is right after clocks went forward, by no more
+   *    than the size of the change. The cast maps the skipped local times to the same instants.
+   */
+  private def keepsTimestampOrder(
+      fromType: DataType,
+      toType: DataType,
+      value: Long,
+      tz: Option[String]): Boolean = (fromType, toType) match {
+    case (TimestampType, TimestampNTZType) =>
+      val rules = DateTimeUtils.getZoneId(tz.get).getRules
+      rules.getValidOffsets(DateTimeUtils.microsToLocalDateTime(value)).size() == 1
+    case (TimestampNTZType, TimestampType) =>
+      val rules = DateTimeUtils.getZoneId(tz.get).getRules
+      val instant = DateTimeUtils.microsToInstant(value)
+      val transition = rules.previousTransition(instant.plusNanos(1))
+      transition == null || !transition.isGap ||
+        !instant.isBefore(transition.getInstant.plus(transition.getDuration))
+    case _ => true
+  }
+
+  /**
    * Move the cast to the literal side, because we can only get the minimum value of timestamp,
    * so some BinaryComparison needs to be changed,
    * such as CAST(ts AS date) > DATE '2023-01-01' ===> ts >= TIMESTAMP '2023-01-02 00:00:00'
@@ -405,6 +500,38 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
           FalseLiteral
         }
       case _ => exp
+    }
+  }
+
+  /**
+   * Unwraps `Cast(fromExp, StringType) op literal` when `fromExp` is `DateType`
+   * (skipped under `LEGACY` timeParserPolicy, whose formatter is neither order-preserving
+   * nor injective).
+   */
+  private def unwrapStringToDate(
+      exp: BinaryComparison,
+      fromExp: Expression,
+      literal: UTF8String): Option[Expression] = {
+    // Require exact formatting round-trip (e.g. reject "2023-1-1"), [0001-01-01, 9999-12-31]
+    // (for range ordering and `toJavaDate` pushdown), and lossless `toJavaDate` round-trip
+    // (rejecting the 1582 Julian/Gregorian gap and JVM-zone-skipped days).
+    DateTimeUtils.stringToDate(literal).filter { dateDays =>
+      dateDays >= minDateDays && dateDays <= maxDateDays &&
+        DateFormatter().format(dateDays) == literal.toString &&
+        DateTimeUtils.fromJavaDate(DateTimeUtils.toJavaDate(dateDays)) == dateDays
+    }.flatMap { dateDays =>
+      val rewritten = exp.withNewChildren(Seq(fromExp, Literal(dateDays, DateType)))
+      // Range rewrites evaluate `fromExp` twice; years > 9999 format with '+' (< '0'),
+      // so as strings they sort before [0001, 9999] while years <= 0 already match date order.
+      val canRewriteRange = CollapseProject.isCheap(fromExp) && fromExp.deterministic
+      exp match {
+        case Equality(_, _) => Some(rewritten)
+        case _: LessThan | _: LessThanOrEqual if canRewriteRange =>
+          Some(Or(rewritten, GreaterThan(fromExp, maxDateLit)))
+        case _: GreaterThan | _: GreaterThanOrEqual if canRewriteRange =>
+          Some(And(rewritten, LessThanOrEqual(fromExp, maxDateLit)))
+        case _ => None
+      }
     }
   }
 

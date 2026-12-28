@@ -969,17 +969,27 @@ class ClassificationTestsMixin:
             .sortWithinPartitions("weight")
         )
 
+        self.assertEqual(
+            MultilayerPerceptronClassifier().getIntermediateStorageLevel(), "MEMORY_AND_DISK"
+        )
         mlp = MultilayerPerceptronClassifier(
             layers=[2, 2],
             maxIter=1,
             seed=1,
+            intermediateStorageLevel="DISK_ONLY",
         )
         self.assertEqual(mlp.getLayers(), [2, 2])
         self.assertEqual(mlp.getMaxIter(), 1)
         self.assertEqual(mlp.getSeed(), 1)
+        self.assertEqual(mlp.getIntermediateStorageLevel(), "DISK_ONLY")
+        mlp.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(mlp.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        mlp.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(mlp.getIntermediateStorageLevel(), "DISK_ONLY")
 
         model = mlp.fit(df)
         self.assertEqual(mlp.uid, model.uid)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(model.numClasses, 2)
         self.assertEqual(model.numFeatures, 2)
         self.assertTrue(
@@ -1045,10 +1055,12 @@ class ClassificationTestsMixin:
         with tempfile.TemporaryDirectory(prefix="mlpc") as d:
             mlp.write().overwrite().save(d)
             mlp2 = MultilayerPerceptronClassifier.load(d)
+            self.assertEqual(mlp2.getIntermediateStorageLevel(), "DISK_ONLY")
             self.assertEqual(str(mlp), str(mlp2))
 
             model.write().overwrite().save(d)
             model2 = MultilayerPerceptronClassificationModel.load(d)
+            self.assertEqual(model2.getIntermediateStorageLevel(), "DISK_ONLY")
             self.assertEqual(str(model), str(model2))
 
     def test_invalid_load_location(self):

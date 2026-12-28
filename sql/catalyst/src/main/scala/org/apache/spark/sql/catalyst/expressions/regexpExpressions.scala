@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import java.lang.{StringBuilder => JStringBuilder}
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.regex.{Matcher, Pattern, PatternSyntaxException}
 
@@ -34,12 +35,13 @@ import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.trees.BinaryLike
-import org.apache.spark.sql.catalyst.trees.TreePattern.{LIKE_FAMLIY, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, TreePattern}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{LIKE_FAMLIY, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, RLIKE, TreePattern}
 import org.apache.spark.sql.catalyst.util.{CollationSupport, GenericArrayData, StringUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{StringTypeBinaryLcase, StringTypeWithCollation}
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.{Platform, UTF8StringBuilder}
 import org.apache.spark.unsafe.types.UTF8String
 
 abstract class StringRegexExpression extends BinaryExpression
@@ -741,6 +743,7 @@ case class RLike(left: Expression, right: Expression) extends StringRegexExpress
   override def matches(regex: Pattern, str: String): Boolean = regex.matcher(str).find(0)
   override protected def isExpensivePattern(str: String): Boolean =
     StringRegexExpression.isExpensiveRegex(str, matchesWhole = false)
+  final override val nodePatterns: Seq[TreePattern] = Seq(RLIKE)
   override def toString: String = s"RLIKE($left, $right)"
   override def sql: String = s"${prettyName.toUpperCase(Locale.ROOT)}(${left.sql}, ${right.sql})"
 
@@ -971,7 +974,7 @@ case class RegExpReplace(subject: Expression, regexp: Expression, rep: Expressio
       lastReplacementInUTF8 = r.asInstanceOf[UTF8String].clone()
       lastReplacement = lastReplacementInUTF8.toString
     }
-    RegExpUtils.replace(pattern, s.toString, lastReplacement, i.asInstanceOf[Int])
+    RegExpUtils.replace(pattern, s.asInstanceOf[UTF8String], lastReplacement, i.asInstanceOf[Int])
   }
 
   override def dataType: DataType =
@@ -1004,7 +1007,7 @@ case class RegExpReplace(subject: Expression, regexp: Expression, rep: Expressio
           $termLastReplacement = $termLastReplacementInUTF8.toString();
         }
         ${ev.value} = $regExpUtils.replace(
-          $termPattern, $subject.toString(), $termLastReplacement, $pos);
+          $termPattern, $subject, $termLastReplacement, $pos);
         $setEvNotNull
       """
     })
@@ -1033,34 +1036,80 @@ object RegExpExtractBase {
     }
   }
 
-  // Extracts group `idx` of the first match, shared by RegExpExtract's eval and codegen so the
-  // generated Java is a single call rather than an inline match/group block.
-  def extract(matcher: Matcher, idx: Int, prettyName: String): UTF8String = {
+  // Extracts group `idx` of the first match of `pattern` in `subject`, shared by RegExpExtract's
+  // eval and codegen so the generated Java is a single call rather than an inline match/group
+  // block.
+  def extract(
+      pattern: Pattern,
+      subject: UTF8String,
+      idx: Int,
+      prettyName: String): UTF8String = {
+    // The bytes of `subject`, which `new String` decodes as `subject.toString` does, and which a
+    // group with ill-formed input is copied from.
+    val bytes = subject.getBytes
+    val decoded = new String(bytes, StandardCharsets.UTF_8)
+    val matcher = pattern.matcher(decoded)
     if (matcher.find()) {
       checkGroupIndex(prettyName, matcher.groupCount, idx)
       val group = matcher.group(idx)
       // Pattern matched, but it's an optional group
-      if (group == null) UTF8String.EMPTY_UTF8 else UTF8String.fromString(group)
+      if (group == null) {
+        UTF8String.EMPTY_UTF8
+      } else if (hasNoIllFormedInput(group, subject)) {
+        UTF8String.fromString(group)
+      } else {
+        // Only the offsets up to the end of the group are read.
+        val byteOffsets = UTF8String.decodedCharByteOffsets(decoded, bytes, matcher.end(idx))
+        UTF8String.fromDecodedRange(
+          decoded, bytes, byteOffsets, matcher.start(idx), matcher.end(idx))
+      }
     } else {
       UTF8String.EMPTY_UTF8
     }
   }
 
-  // Extracts group `idx` of every match, shared by RegExpExtractAll's eval and codegen.
-  def extractAll(matcher: Matcher, idx: Int, prettyName: String): GenericArrayData = {
+  // Extracts group `idx` of every match of `pattern` in `subject`, shared by RegExpExtractAll's
+  // eval and codegen.
+  def extractAll(
+      pattern: Pattern,
+      subject: UTF8String,
+      idx: Int,
+      prettyName: String): GenericArrayData = {
+    // The bytes of `subject`, which `new String` decodes as `subject.toString` does, and which a
+    // group with ill-formed input is copied from.
+    val bytes = subject.getBytes
+    val decoded = new String(bytes, StandardCharsets.UTF_8)
+    val matcher = pattern.matcher(decoded)
     val matchResults = new ArrayBuffer[UTF8String]()
+    // The char-to-byte offsets of `decoded`, mapped for the first group with ill-formed input.
+    var byteOffsets: Array[Int] = null
     while (matcher.find()) {
       checkGroupIndex(prettyName, matcher.groupCount, idx)
       val group = matcher.group(idx)
       // Pattern matched, but it's an optional group
       if (group == null) {
         matchResults += UTF8String.EMPTY_UTF8
-      } else {
+      } else if (hasNoIllFormedInput(group, subject)) {
         matchResults += UTF8String.fromString(group)
+      } else {
+        if (byteOffsets == null) {
+          byteOffsets = UTF8String.decodedCharByteOffsets(decoded, bytes)
+        }
+        matchResults += UTF8String.fromDecodedRange(
+          decoded, bytes, byteOffsets, matcher.start(idx), matcher.end(idx))
       }
     }
     new GenericArrayData(matchResults.toArray.asInstanceOf[Array[Any]])
   }
+
+  // Whether `text`, a part of `subject` decoded as UTF-8, certainly holds no ill-formed input of
+  // `subject`: true when `text` has no U+FFFD, because the decoder writes one for each
+  // ill-formed subsequence, or when `subject` is valid UTF-8, so that every U+FFFD in it is
+  // encoded in the input. Then encoding `text` gives the bytes that fromDecodedRange would copy
+  // for it, including '?' for a char of a surrogate pair that the range splits. A false result
+  // does not mean that `text` holds ill-formed input.
+  private def hasNoIllFormedInput(text: String, subject: UTF8String): Boolean =
+    text.indexOf(0xFFFD) < 0 || subject.isValid
 }
 
 abstract class RegExpExtractBase
@@ -1086,15 +1135,17 @@ abstract class RegExpExtractBase
 
   final lazy val collationId: Int = subject.dataType.asInstanceOf[StringType].collationId
 
-  protected def getLastMatcher(s: Any, p: Any): Matcher = {
+  protected def getLastPattern(p: Any): Pattern = {
     if (p != lastRegex) {
       // regex value changed
       val patternAndRegex = RegExpUtils.getPatternAndLastRegex(p, prettyName, collationId)
       pattern = patternAndRegex._1
       lastRegex = patternAndRegex._2
     }
-    pattern.matcher(s.toString)
+    pattern
   }
+
+  protected def getLastMatcher(s: Any, p: Any): Matcher = getLastPattern(p).matcher(s.toString)
 }
 
 /**
@@ -1145,7 +1196,8 @@ case class RegExpExtract(subject: Expression, regexp: Expression, idx: Expressio
   def this(s: Expression, r: Expression) = this(s, r, Literal(1))
 
   override def nullSafeEval(s: Any, p: Any, r: Any): Any = {
-    RegExpExtractBase.extract(getLastMatcher(s, p), r.asInstanceOf[Int], prettyName)
+    RegExpExtractBase.extract(
+      getLastPattern(p), s.asInstanceOf[UTF8String], r.asInstanceOf[Int], prettyName)
   }
 
   override def dataType: DataType =
@@ -1154,7 +1206,6 @@ case class RegExpExtract(subject: Expression, regexp: Expression, idx: Expressio
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val classNameRegExpExtractBase = classOf[RegExpExtractBase].getCanonicalName
-    val matcher = ctx.freshName("matcher")
     val setEvNotNull = if (nullable) {
       s"${ev.isNull} = false;"
     } else {
@@ -1162,9 +1213,12 @@ case class RegExpExtract(subject: Expression, regexp: Expression, idx: Expressio
     }
 
     nullSafeCodeGen(ctx, ev, (subject, regexp, idx) => {
+      val (patternCode, termPattern) =
+        RegExpUtils.initLastPatternCode(ctx, regexp, prettyName, collationId)
       s"""
-      ${RegExpUtils.initLastMatcherCode(ctx, subject, regexp, matcher, prettyName, collationId)}
-      ${ev.value} = $classNameRegExpExtractBase.extract($matcher, $idx, "$prettyName");
+      $patternCode
+      ${ev.value} =
+        $classNameRegExpExtractBase.extract($termPattern, $subject, $idx, "$prettyName");
       $setEvNotNull"""
     })
   }
@@ -1222,7 +1276,8 @@ case class RegExpExtractAll(subject: Expression, regexp: Expression, idx: Expres
   def this(s: Expression, r: Expression) = this(s, r, Literal(1))
 
   override def nullSafeEval(s: Any, p: Any, r: Any): Any = {
-    RegExpExtractBase.extractAll(getLastMatcher(s, p), r.asInstanceOf[Int], prettyName)
+    RegExpExtractBase.extractAll(
+      getLastPattern(p), s.asInstanceOf[UTF8String], r.asInstanceOf[Int], prettyName)
   }
 
   override def dataType: DataType =
@@ -1231,18 +1286,18 @@ case class RegExpExtractAll(subject: Expression, regexp: Expression, idx: Expres
 
   override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val classNameRegExpExtractBase = classOf[RegExpExtractBase].getCanonicalName
-    val matcher = ctx.freshName("matcher")
     val setEvNotNull = if (nullable) {
       s"${ev.isNull} = false;"
     } else {
       ""
     }
     nullSafeCodeGen(ctx, ev, (subject, regexp, idx) => {
+      val (patternCode, termPattern) =
+        RegExpUtils.initLastPatternCode(ctx, regexp, prettyName, collationId)
       s"""
-         | ${RegExpUtils.initLastMatcherCode(ctx, subject, regexp, matcher, prettyName,
-        collationId)}
+         | $patternCode
          | ${ev.value} =
-         |   $classNameRegExpExtractBase.extractAll($matcher, $idx, "$prettyName");
+         |   $classNameRegExpExtractBase.extractAll($termPattern, $subject, $idx, "$prettyName");
          | $setEvNotNull
          """
     })
@@ -1477,36 +1532,179 @@ object RegExpUtils {
   /**
    * Runs the regexp_replace loop shared by RegExpReplace's eval and codegen, so the generated
    * Java is a single call rather than an inline matcher build + match/replace loop + error
-   * construction. The matcher is built here from `pattern`. `source` is returned (as a new
-   * UTF8String) when the start position is out of range; `pos` and `pattern.pattern()` (the
+   * construction. The matcher is built here from `pattern`. `source` is returned unchanged when
+   * the start position is out of range or nothing matches; `pos` and `pattern.pattern()` (the
    * original regex string) are only used to build the error message on a failed replacement.
+   *
+   * Matching runs on `source` decoded as UTF-8, where each ill-formed subsequence of bytes is
+   * one U+FFFD. If `source` is not valid UTF-8, the result is built from the bytes of `source`
+   * rather than by re-encoding the decoded string, so that the text outside the matches and the
+   * text of the groups referenced in the replacement keep their original bytes, like the SQL
+   * `replace` function (`UTF8String.replace`). The exception is a supplementary character that
+   * a match boundary splits: as for valid input, its two chars rejoin only when they end up next
+   * to each other, in order, in the result, and otherwise each of them becomes '?'.
    */
   def replace(
       pattern: Pattern,
-      source: String,
+      source: UTF8String,
       replacement: String,
       pos: Int): UTF8String = {
+    // The bytes of `source`, which `new String` decodes as `source.toString` does, and which the
+    // path for input that is not valid UTF-8 copies the result from.
+    val bytes = source.getBytes
+    val sourceString = new String(bytes, StandardCharsets.UTF_8)
     val position = pos - 1
-    if (position == 0 || position < source.codePointCount(0, source.length)) {
-      val matcher = pattern.matcher(source)
-      matcher.region(source.offsetByCodePoints(0, position), source.length)
-      val result = new JStringBuilder
-      while (matcher.find()) {
-        try {
-          matcher.appendReplacement(result, replacement)
-        } catch {
-          case NonFatal(e) =>
-            // pattern.pattern() is the original regexp string: the pattern is compiled from the
-            // raw regexp without escaping (see ExpressionImplUtils.compileRegexPattern), so it
-            // round-trips exactly into the error message.
-            throw QueryExecutionErrors.invalidRegexpReplaceError(
-              source, pattern.pattern(), replacement, pos, e)
-        }
+    if (position == 0 || position < sourceString.codePointCount(0, sourceString.length)) {
+      val matcher = pattern.matcher(sourceString)
+      matcher.region(sourceString.offsetByCodePoints(0, position), sourceString.length)
+      if (!matcher.find()) {
+        source
+      } else if (sourceString.indexOf(0xFFFD) < 0 || source.isValid) {
+        // The UTF-8 decoder writes U+FFFD for each ill-formed subsequence, so a decoded string
+        // without it comes from valid UTF-8; isValid is only needed to tell an encoded U+FFFD
+        // from ill-formed input.
+        val result = new JStringBuilder
+        do {
+          appendReplacement(matcher, result, sourceString, replacement, pos)
+        } while (matcher.find())
+        matcher.appendTail(result)
+        UTF8String.fromString(result.toString)
+      } else {
+        replaceKeepingSourceBytes(matcher, bytes, sourceString, replacement, pos)
       }
-      matcher.appendTail(result)
-      UTF8String.fromString(result.toString)
     } else {
-      UTF8String.fromString(source)
+      source
+    }
+  }
+
+  private def appendReplacement(
+      matcher: Matcher,
+      result: JStringBuilder,
+      sourceString: String,
+      replacement: String,
+      pos: Int): Unit = {
+    try {
+      matcher.appendReplacement(result, replacement)
+    } catch {
+      case NonFatal(e) =>
+        // matcher.pattern().pattern() is the original regexp string: the pattern is compiled
+        // from the raw regexp without escaping (see ExpressionImplUtils.compileRegexPattern), so
+        // it round-trips exactly into the error message.
+        throw QueryExecutionErrors.invalidRegexpReplaceError(
+          sourceString, matcher.pattern().pattern(), replacement, pos, e)
+    }
+  }
+
+  /**
+   * The replace loop for a source that is not valid UTF-8, given its `bytes` and `sourceString`
+   * decoded from them, once `matcher` has found the first match: copies the unmatched spans and
+   * the referenced groups as bytes of the source.
+   */
+  private def replaceKeepingSourceBytes(
+      matcher: Matcher,
+      bytes: Array[Byte],
+      sourceString: String,
+      replacement: String,
+      pos: Int): UTF8String = {
+    val byteOffsets = UTF8String.decodedCharByteOffsets(sourceString, bytes)
+    val result = new UTF8StringBuilder(bytes.length)
+    // The text that is not copied as bytes of the source: the replacement text, and each char of a
+    // surrogate pair that a match boundary splits (the matcher moves on by char, not by code
+    // point, e.g. after an empty match). As in the valid UTF-8 path, this text is encoded as a
+    // whole, so a lone surrogate becomes '?'.
+    val text = new JStringBuilder
+    def flushText(): Unit = {
+      if (text.length > 0) {
+        result.append(text.toString)
+        text.setLength(0)
+      }
+    }
+    def isInsideSurrogatePair(index: Int): Boolean = {
+      index > 0 && index < sourceString.length &&
+        Character.isHighSurrogate(sourceString.charAt(index - 1)) &&
+        Character.isLowSurrogate(sourceString.charAt(index))
+    }
+    def appendSource(startChar: Int, endChar: Int): Unit = {
+      var start = startChar
+      var end = endChar
+      if (start < end && isInsideSurrogatePair(start)) {
+        text.append(sourceString.charAt(start))
+        start += 1
+      }
+      val endsInsideSurrogatePair = start < end && isInsideSurrogatePair(end)
+      if (endsInsideSurrogatePair) {
+        end -= 1
+      }
+      if (start < end) {
+        flushText()
+        result.appendBytes(
+          bytes,
+          Platform.BYTE_ARRAY_OFFSET + byteOffsets(start),
+          byteOffsets(end) - byteOffsets(start))
+      }
+      if (endsInsideSurrogatePair) {
+        text.append(sourceString.charAt(end))
+      }
+    }
+    // Matcher.appendReplacement runs once, for the first match, so that an invalid replacement
+    // fails with the same error; whether it accepts the replacement does not depend on the match.
+    // The text it builds is not used.
+    appendReplacement(matcher, new JStringBuilder, sourceString, replacement, pos)
+    var appendPosition = 0
+    do {
+      appendSource(appendPosition, matcher.start())
+      appendExpandedReplacement(matcher, replacement, text, appendSource)
+      appendPosition = matcher.end()
+    } while (matcher.find())
+    appendSource(appendPosition, sourceString.length)
+    flushText()
+    result.build()
+  }
+
+  /**
+   * Writes the replacement for the current match of `matcher`, with the syntax of
+   * `Matcher.appendReplacement`: `$n` and `${name}` reference a group, and a backslash escapes
+   * the next character. The literal text goes to `literal`, and each group is written by
+   * `appendGroup`, given its char range. `Matcher.appendReplacement` must already have accepted
+   * `replacement` for a match of `matcher`.
+   */
+  private def appendExpandedReplacement(
+      matcher: Matcher,
+      replacement: String,
+      literal: JStringBuilder,
+      appendGroup: (Int, Int) => Unit): Unit = {
+    def isDigit(c: Char): Boolean = c >= '0' && c <= '9'
+    var cursor = 0
+    while (cursor < replacement.length) {
+      val c = replacement.charAt(cursor)
+      if (c == '\\') {
+        literal.append(replacement.charAt(cursor + 1))
+        cursor += 2
+      } else if (c == '$') {
+        val (groupStart, groupEnd) = if (replacement.charAt(cursor + 1) == '{') {
+          val nameEnd = replacement.indexOf('}', cursor)
+          val name = replacement.substring(cursor + 2, nameEnd)
+          cursor = nameEnd + 1
+          (matcher.start(name), matcher.end(name))
+        } else {
+          // The first digit is always part of the group number, and each next digit is too as
+          // long as the number stays a valid group.
+          var group = replacement.charAt(cursor + 1) - '0'
+          cursor += 2
+          while (cursor < replacement.length && isDigit(replacement.charAt(cursor)) &&
+              group * 10 + (replacement.charAt(cursor) - '0') <= matcher.groupCount()) {
+            group = group * 10 + (replacement.charAt(cursor) - '0')
+            cursor += 1
+          }
+          (matcher.start(group), matcher.end(group))
+        }
+        if (groupStart != -1) {
+          appendGroup(groupStart, groupEnd)
+        }
+      } else {
+        literal.append(c)
+        cursor += 1
+      }
     }
   }
 }

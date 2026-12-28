@@ -51,6 +51,20 @@ import org.apache.spark.unsafe.types.UTF8String
 
 @DataSourceV2Test
 class PrepareExternalLookupJoinSuite extends PlanTest {
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    SQLConf.get.setConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED, true)
+  }
+
+  override def afterAll(): Unit = {
+    try {
+      SQLConf.get.unsetConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED)
+    } finally {
+      super.afterAll()
+    }
+  }
+
   private val stream =
     LocalRelation(Seq($"streamId".int, $"streamLabel".string), isStreaming = true)
   private val QUOTED_TABLE_NAME = "`PlanningExternalLookupTable`"

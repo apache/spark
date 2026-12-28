@@ -19,17 +19,21 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.collection.immutable.BitSet
+
 import org.apache.spark.{Partition, SparkConf, SparkContext, SparkException, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.ExecutorCacheTaskLocation
 import org.apache.spark.serializer.JavaSerializer
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, AttributeReference, CodegenObjectFactoryMode, SortOrder, TransformExpression}
-import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, HASH_ROUTING, KeyedPartitioning, KeyedShuffleSpec, KeyReducer, OrderedDistribution, Partitioning, PartitioningCollection, REPLICATED_FOR_JOIN, SPLIT_FOR_JOIN, UnknownPartitioning}
+import org.apache.spark.sql.catalyst.expressions.{Add, Ascending, Attribute, AttributeReference, CodegenObjectFactoryMode, Expression, Literal, SortOrder, TransformExpression, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
+import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, HASH_ROUTING, KeyedPartitioning, KeyedShuffleSpec, KeyReducer, OrderedDistribution, Partitioning, PartitioningCollection, REPLICATED_FOR_JOIN, SPLIT_FOR_JOIN, UngroupingOrigin, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.date
 import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.connector.catalog.functions.{BucketFunction, BucketReducer, DaysFunctionWithToYearsReducerWithLongResult, DaysToYearsReducerWithLongResult, Reducer, YearsFunction, YearsFunctionWithToYearsReducerWithLongResult}
-import org.apache.spark.sql.execution.{DummySparkPlan, InputAdapter, LeafExecNode, SafeForKWayMerge}
+import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.execution.{DummySparkPlan, InputAdapter, LeafExecNode, SafeForKWayMerge, SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, TimestampType}
@@ -96,6 +100,19 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     assert(e.getMessage.contains("more splits"))
   }
 
+  test("SPARK-59575: repeated expected partition keys fail fast") {
+    // A repeated key the child holds would emit one group twice under a grouped report.
+    def keyOf(a: Int): InternalRowComparableWrapper =
+      InternalRowComparableWrapper(row(a), Seq(exprA))
+    val child = DummySparkPlan(
+      outputPartitioning = KeyedPartitioning(Seq(exprA), Seq(row(1), row(2), row(3))))
+    val e = intercept[AssertionError] {
+      GroupPartitionsExec(child,
+        expectedPartitionKeys = Some(Seq(keyOf(1) -> 1, keyOf(1) -> 1, keyOf(2) -> 1)))
+    }
+    assert(e.getMessage.contains("must be distinct"))
+  }
+
   test("SPARK-59234: the replicate branch emits numSplits entries and does not overflow") {
     // The same over-count input as the distribute case, but ungrouped for a replicate rather than a
     // split. REPLICATED_FOR_JOIN takes the else branch, which emits exactly numSplits entries per
@@ -115,8 +132,8 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     // This node re-reports the child's expressions, projected to `joinKeyPositions`. A reduce that
     // happened below it has to survive that, or a further join above reads the reported transform
     // as if it still described the keys.
-    val reducedExpr = TransformExpression(BucketFunction, Seq(exprA), Some(12))
-      .reducedTogetherWith(TransformExpression(BucketFunction, Seq(exprA), Some(8)))
+    val reducedExpr = TransformExpression(BucketFunction, Seq(Literal(12), exprA), BitSet(0))
+      .reducedTogetherWith(TransformExpression(BucketFunction, Seq(Literal(8), exprA), BitSet(0)))
     val child = DummySparkPlan(outputPartitioning =
       KeyedPartitioning(Seq(reducedExpr, exprB), Seq(row(1, 10), row(2, 20), row(1, 30))))
     val gpe = GroupPartitionsExec(child, joinKeyPositions = Some(Seq(0)))
@@ -132,13 +149,67 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     // Same for a node that reduces the other position. The position it does not reduce passes
     // through, marker and all.
     val reducingGpe = GroupPartitionsExec(child, reducers = Some(Seq(None, Some(
-      KeyReducer(BucketReducer(2), TransformExpression(BucketFunction, Seq(exprB), Some(2)))))))
+      KeyReducer(BucketReducer(2),
+        TransformExpression(BucketFunction, Seq(Literal(2), exprB), BitSet(0)))))))
     reducingGpe.outputPartitioning match {
       case kp: KeyedPartitioning =>
         assert(kp.expressions.head === reducedExpr, "the unreduced position keeps its marker")
         assert(!kp.expressionsDescribeKeys)
       case other => fail(s"Expected KeyedPartitioning, got $other")
     }
+  }
+
+  test("SPARK-50593: a reduce keeps an expression member in its partner's key space") {
+    // Two sides reduced together by % 4, each a collection of a column member and an expression
+    // member. Rebuilding the reduced expression over a member's argument must rebuild the partner
+    // it records the same way, or the two expression members stop sharing a key space.
+    val id = AttributeReference("id", IntegerType)()
+    val y = AttributeReference("y", IntegerType)()
+    def bucket(n: Int, arg: Expression): TransformExpression =
+      TransformExpression(BucketFunction, Seq(Literal(n), arg), BitSet(0))
+    def side(n: Int, col: Attribute, other: Int, otherCol: Attribute): GroupPartitionsExec = {
+      val columnMember = KeyedPartitioning(Seq(bucket(n, col)), Seq(row(0), row(1)))
+      val exprMember = columnMember.copy(expressions = Seq(bucket(n, Add(col, Literal(1)))))
+      val child = DummySparkPlan(outputPartitioning =
+        PartitioningCollection(Seq(columnMember, exprMember)))
+      GroupPartitionsExec(child, reducers = Some(Seq(Some(KeyReducer(BucketReducer(4),
+        bucket(n, col).reducedTogetherWith(bucket(other, otherCol)))))))
+    }
+    def members(gpe: GroupPartitionsExec): Seq[TransformExpression] =
+      gpe.outputPartitioning.asInstanceOf[PartitioningCollection].partitionings.map {
+        case kp: KeyedPartitioning => kp.expressions.head.asInstanceOf[TransformExpression]
+        case other => fail(s"Expected KeyedPartitioning, got $other")
+      }
+    val Seq(leftColumn, leftExpr) = members(side(8, id, 12, y))
+    val Seq(rightColumn, rightExpr) = members(side(12, y, 8, id))
+
+    assert(leftColumn.hasSameReducedKeys(rightColumn), "column members")
+    assert(leftExpr.hasSameReducedKeys(rightExpr), "expression members")
+    assert(!leftColumn.hasSameReducedKeys(rightExpr), "a column member and an expression member")
+  }
+
+  test("SPARK-50593: a reduce rebuilds the reduced transform over a member's literal") {
+    // Members [a, b] and [c, 1] share one layout. Projected onto [1, 0] they are [b, a] and
+    // [1, c], and only projected position 0 is reduced, so [1, c] has the reduced transform
+    // rebuilt over its literal there.
+    val kp = KeyedPartitioning(Seq(exprA, exprB), Seq(row(1, 4), row(2, 5)))
+    val literalMember = kp.copy(expressions = Seq(exprC, Literal(1)))
+    val child =
+      DummySparkPlan(outputPartitioning = PartitioningCollection(Seq(kp, literalMember)))
+    val reduced = TransformExpression(BucketFunction, Seq(Literal(2), exprB), BitSet(0))
+    val gpe = GroupPartitionsExec(child, joinKeyPositions = Some(Seq(1, 0)),
+      reducers = Some(Seq(Some(KeyReducer(BucketReducer(2), reduced)), None)))
+    def members(plan: GroupPartitionsExec): Seq[Seq[Expression]] =
+      PartitioningCollection.flatten(plan.outputPartitioning)
+        .collect { case k: KeyedPartitioning => k.expressions }
+    val overLiteral = reduced.rewriteColumnSlots(_ => Literal(1))
+    assert(members(gpe) == Seq(Seq(reduced, exprA), Seq(overLiteral, exprC)))
+    // The reduced transform can be over a literal itself, e.g. where the other side is laid out
+    // on one. Each member's column takes its place there.
+    val ontoLiteral = GroupPartitionsExec(DummySparkPlan(outputPartitioning = kp),
+      joinKeyPositions = Some(Seq(1, 0)),
+      reducers = Some(Seq(Some(KeyReducer(BucketReducer(2), overLiteral)), None)))
+    assert(members(ontoLiteral) == Seq(Seq(reduced, exprA)))
   }
 
   test("SPARK-59285: a reduced key space's type reaches the reported partitioning with no key " +
@@ -148,8 +219,10 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     // key row left there is nothing to read the type off, and the layout has to carry it.
     // `EnsureRequirements` compares the two sides' key types, and a side whose partitions were all
     // pruned is exactly the case that used to need an exception there (SPARK-59176).
-    val daysExpr = TransformExpression(DaysFunctionWithToYearsReducerWithLongResult, Seq(exprA))
-    val yearsExpr = TransformExpression(YearsFunctionWithToYearsReducerWithLongResult, Seq(exprA))
+    val daysExpr = TransformExpression(
+      DaysFunctionWithToYearsReducerWithLongResult, Seq(exprA), BitSet.empty)
+    val yearsExpr = TransformExpression(
+      YearsFunctionWithToYearsReducerWithLongResult, Seq(exprA), BitSet.empty)
     val markedExpr = daysExpr.reducedTogetherWith(yearsExpr)
     val child = DummySparkPlan(outputPartitioning =
       KeyedPartitioning(Seq(daysExpr), Seq(row(1), row(2))))
@@ -247,13 +320,10 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
   }
 
   test("SPARK-59995: the k-way merge ordering falls back to interpreted evaluation") {
-    // The scan drops every sort order over a transform, so none reaches the merge. Here a transform
-    // only stands in for a sort key without generated code. `TransformExpression` generates none,
-    // while `eval` calls its function. The ordering is serialized before any comparison, as the
-    // RDD ships it.
+    // A sort key without generated code, whose `eval` works. The ordering is serialized before any
+    // comparison, as the RDD ships it.
     val ts = AttributeReference("ts", TimestampType)()
-    val ordering = new LazyRowOrdering(
-      Seq(SortOrder(TransformExpression(YearsFunction, Seq(ts)), Ascending)), Seq(ts))
+    val ordering = new LazyRowOrdering(Seq(SortOrder(InterpretedYears(ts), Ascending)), Seq(ts))
     val serializer = new JavaSerializer(new SparkConf()).newInstance()
     def ship(): LazyRowOrdering =
       serializer.deserialize[LazyRowOrdering](serializer.serialize(ordering))
@@ -437,7 +507,8 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     // does not carry is never emitted. When the dropped key is trailing, every kept group
     // still reads as the identity, but the partition count shrank and the hash modulus with
     // it: the child's undeclared rows sit at hash(key) % 3 while the retained claim would
-    // promise hash(key) % 2. The count check catches what the per-group check cannot.
+    // promise hash(key) % 2. The count check catches what the per-group check cannot. The dropped
+    // key's partition is pruned, which is what gives the claim up.
     val child = DummySparkPlan(
       outputPartitioning = KeyedPartitioning(Seq(exprA), Seq(row(1), row(2), row(3)))
         .withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING))))
@@ -454,10 +525,66 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-59575: an expected-key alignment keeps the claim where every group stays whole") {
+    // A join keeps a grouped marked side in its declared order and aligns an ungrouped one, such
+    // as a union's, to the sorted merged keys. An alignment that only reorders or coalesces emits
+    // every input partition once and declares no new key, so each key's rows stay in one group, as
+    // through a plain regrouping. Only the routing is lost. The other shapes give the claim up, as
+    // a prune does above:
+    // - a pad declares a key the child did not, whose rows may sit undeclared in another group;
+    // - a replicated key, or a split one that moves partitions. Partial clustering asks for that,
+    //   and a cached marked layout can meet it.
+    // A split that is the identity leaves every partition where it was, so it keeps even the
+    // routing.
+    def keyOf(a: Int): InternalRowComparableWrapper =
+      InternalRowComparableWrapper(row(a), Seq(exprA))
+    def aligned(
+        childKeys: Seq[Int],
+        expected: Seq[(Int, Int)],
+        ungroupingOrigin: Option[UngroupingOrigin] = None): Partitioning = {
+      val child = DummySparkPlan(
+        outputPartitioning = KeyedPartitioning(Seq(exprA), childKeys.map(row(_)))
+          .withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING))))
+      GroupPartitionsExec(child,
+        expectedPartitionKeys = Some(expected.map { case (k, n) => keyOf(k) -> n }),
+        ungroupingOrigin = ungroupingOrigin).outputPartitioning
+    }
+
+    Seq(
+      // The declared order a one-side shuffle onto a union leaves behind.
+      "reorder" -> aligned(Seq(3, 4, 1, 2), Seq(1 -> 1, 2 -> 1, 3 -> 1, 4 -> 1)),
+      "coalesce" -> aligned(Seq(2, 1, 2), Seq(1 -> 1, 2 -> 1))
+    ).foreach {
+      case (name, kp: KeyedPartitioning) =>
+        assert(kp.isGrouped && kp.mayContainUnknownPartitionKeys && !kp.unknownKeysRouted,
+          s"$name: the alignment keeps the claim and loses the routing, got $kp")
+      case (name, other) =>
+        fail(s"$name: the alignment should keep the keyed claim, got $other")
+    }
+    aligned(Seq(1, 1, 2), Seq(1 -> 2, 2 -> 1), Some(SPLIT_FOR_JOIN)) match {
+      case kp: KeyedPartitioning =>
+        assert(kp.mayContainUnknownPartitionKeys && kp.unknownKeysRouted,
+          s"an identity split keeps the claim and the routing, got $kp")
+      case other =>
+        fail(s"an identity split should keep the keyed claim, got $other")
+    }
+
+    Seq(
+      "pad" -> aligned(Seq(2, 1), Seq(1 -> 1, 2 -> 1, 3 -> 1)),
+      "replicate" -> aligned(Seq(2, 1), Seq(1 -> 2, 2 -> 1)),
+      "split" -> aligned(Seq(2, 1, 1), Seq(1 -> 2, 2 -> 1), Some(SPLIT_FOR_JOIN))
+    ).foreach {
+      case (name, u: UnknownPartitioning) =>
+        assert(u.numPartitions === 3, s"$name: the give-up count must match the physical count")
+      case (name, other) =>
+        fail(s"$name: the alignment should give the keyed claim up, got $other")
+    }
+  }
+
   test("SPARK-59050: unknown-keyed child with reducers gives up the keyed claim at the real " +
     "count") {
-    // The reducer instance of the give-up: a reduction regroups by the reduced keys, a
-    // non-identity grouping, so the unknown-keyed claim is dropped at the physical grouped
+    // The reducer instance of the give-up: a reduction regroups by the reduced keys, a key
+    // rewrite, so the unknown-keyed claim is dropped at the physical grouped
     // count. The node must report `UnknownPartitioning` with its physical grouped count;
     // reporting zero partitions is what threw once a parent join built a
     // `PartitioningCollection` over both sides. (`areKeysCompatible` pairs a marked layout
@@ -473,7 +600,8 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
       override def resultType(): DataType = IntegerType
       override def displayName(): String = "mod2"
     }
-    val reducer = KeyReducer(mod2, TransformExpression(BucketFunction, Seq(exprA), Some(2)))
+    val reducer = KeyReducer(
+      mod2, TransformExpression(BucketFunction, Seq(Literal(2), exprA), BitSet(0)))
     val partitionKeys = Seq(row(1), row(2), row(3))
     val child = DummySparkPlan(
       outputPartitioning = KeyedPartitioning(Seq(exprA), partitionKeys)
@@ -530,8 +658,8 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
 
     // Reordering projection: positions Seq(1, 0) re-label every group into the swapped key
     // space while each group keeps its index and the count, so only the rewrite clause can
-    // catch it. No producer of joinKeyPositions emits anything but ascending positions today;
-    // this pins the predicate directly.
+    // catch it. `KeyedShuffleSpec.pairedProjections` emits such positions to reorder one side of a
+    // storage-partitioned join; this pins the predicate directly.
     val reordered = GroupPartitionsExec(child, joinKeyPositions = Some(Seq(1, 0)))
     assert(reordered.groupedPartitions.size === 2)
     assert(reordered.groupedPartitions.zipWithIndex.forall {
@@ -576,6 +704,23 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
       assert(GroupPartitionsExec(columnarChild).supportsColumnar, "test setup")
       assert(!GroupPartitionsExec(columnarChild, sortedMergeOrdering = Some(childOrdering))
         .supportsColumnar)
+    }
+  }
+
+  test("SPARK-62098: a node outside the whitelist below one inside it keeps the merge from " +
+      "running") {
+    // The node walks down through the nodes that mix in SafeForKWayMerge, so the DummySparkPlan
+    // below one counts too.
+    val partitionKeys = Seq(row(1), row(2), row(1))
+    val childOrdering = Seq(SortOrder(exprA, Ascending))
+    val child = SafePassThrough(DummySparkPlan(
+      outputPartitioning = KeyedPartitioning(Seq(exprA), partitionKeys),
+      outputOrdering = childOrdering))
+    withSQLConf(SQLConf.V2_BUCKETING_PRESERVE_ORDERING_ON_COALESCE_ENABLED.key -> "true") {
+      assert(GroupPartitionsExec(child).tryEnableSortedMerge().isEmpty)
+      val merging = GroupPartitionsExec(child, sortedMergeOrdering = Some(childOrdering))
+      val error = intercept[SparkException](merging.execute())
+      assert(error.getMessage.contains("holds DummySparkPlan"))
     }
   }
 
@@ -1134,6 +1279,16 @@ private case class UnsafeColumnarLeaf(override val outputPartitioning: Partition
   override def output: Seq[Attribute] = Seq.empty
 }
 
+/** A node that returns its child's rows as they are, and mixes in SafeForKWayMerge. */
+private case class SafePassThrough(child: SparkPlan) extends UnaryExecNode with SafeForKWayMerge {
+  override def output: Seq[Attribute] = child.output
+  override def outputPartitioning: Partitioning = child.outputPartitioning
+  override def outputOrdering: Seq[SortOrder] = child.outputOrdering
+  override protected def doExecute(): RDD[InternalRow] = child.execute()
+  override protected def withNewChildInternal(newChild: SparkPlan): SparkPlan =
+    copy(child = newChild)
+}
+
 /** A leaf whose ordering follows a config, the way a V2 scan's key-derived ordering does. */
 private case class ConfOrderedLeaf(
     ordering: Seq[SortOrder],
@@ -1154,6 +1309,17 @@ private case class ExecutableKeyedLeaf(kp: KeyedPartitioning)
     val n = kp.numPartitions
     SparkContext.getActive.get.parallelize(0 until n, n).map(i => InternalRow(i))
   }
+}
+
+/** The years since the epoch of a timestamp, computed by `eval` only. It generates no code. */
+private case class InterpretedYears(child: Expression) extends UnaryExpression {
+  override def dataType: DataType = IntegerType
+  override protected def nullSafeEval(input: Any): Any =
+    YearsFunction.invoke(input.asInstanceOf[Long])
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode =
+    throw QueryExecutionErrors.cannotGenerateCodeForExpressionError(this)
+  override protected def withNewChildInternal(newChild: Expression): InterpretedYears =
+    copy(child = newChild)
 }
 
 /** An RDD that counts how often its preferred locations are looked up. */

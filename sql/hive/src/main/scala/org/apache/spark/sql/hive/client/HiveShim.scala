@@ -424,8 +424,11 @@ private[client] class Shim_v2_0 extends Shim with Logging {
       }
     }
 
+    // Hive has no UUID type. Its raw schema can omit a UUID partition, so binding a predicate
+    // against it fails. HiveExternalCatalog prunes these partitions with the restored schema.
     if ((!forceClientSide && !SQLConf.get.metastorePartitionPruningFastFallback) ||
         predicates.isEmpty ||
+        predicates.exists(_.references.exists(_.dataType == UuidType)) ||
         predicates.exists(hasTimeZoneAwareExpression)) {
       recordHiveCall()
       hive.getAllPartitionsOf(table)

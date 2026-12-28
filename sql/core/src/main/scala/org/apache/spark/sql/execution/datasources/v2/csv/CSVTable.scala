@@ -46,9 +46,7 @@ case class CSVTable(
       columnPruning = sparkSession.sessionState.conf.csvColumnPruning,
       sparkSession.sessionState.conf.sessionLocalTimeZone)
 
-    // The DSv2 scan cannot read archives, so refuse archive inference here.
-    CSVDataSource(parsedOptions)
-      .inferSchema(sparkSession, files, parsedOptions, supportsArchiveScan = false)
+    CSVDataSource(parsedOptions).inferSchema(sparkSession, files, parsedOptions)
   }
 
   override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {

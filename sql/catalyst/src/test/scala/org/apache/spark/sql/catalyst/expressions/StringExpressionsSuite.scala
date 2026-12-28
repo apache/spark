@@ -345,7 +345,35 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(Substring(bytes, -2147483647, Int.MinValue), Array.empty[Byte])
     checkEvaluation(Substring(bytes, Int.MinValue, 2), Array.empty[Byte])
     checkEvaluation(Substring(bytes, 1, Int.MaxValue), Array[Byte](1, 2, 3, 4))
-    checkEvaluation(Substring(bytes, Int.MinValue, Int.MaxValue), Array[Byte](1, 2, 3))
+    checkEvaluation(Substring(bytes, Int.MinValue, Int.MaxValue), Array[Byte](1, 2, 3, 4))
+  }
+
+  test("SPARK-62933: substring without a length from Int.MinValue keeps the last element") {
+    val str = "AB-1234"
+    val s = $"a".string.at(0)
+    val row = create_row(str)
+    val bytes = Literal(Array[Byte](1, 2, 3, 4))
+    // The no-length form, and the explicit (Int.MinValue, Int.MaxValue) pair it stands for, run
+    // to the end of the input. Both used to drop the last character or byte.
+    checkEvaluation(new Substring(s, Literal(Int.MinValue)), str, row)
+    checkEvaluation(new Substring(Literal(str), Literal(Int.MinValue)), str)
+    // scalastyle:off nonascii
+    checkEvaluation(new Substring(Literal("caf\u00e9"), Literal(Int.MinValue)), "caf\u00e9")
+    // scalastyle:on nonascii
+    checkEvaluation(new Substring(Literal(""), Literal(Int.MinValue)), "")
+    checkEvaluation(new Substring(bytes, Literal(Int.MinValue)), Array[Byte](1, 2, 3, 4))
+    checkEvaluation(new Substring(Literal(Array.empty[Byte]), Literal(Int.MinValue)),
+      Array.empty[Byte])
+    checkEvaluation(Substring(s, $"b".int.at(1), $"c".int.at(2)), str,
+      create_row(str, Int.MinValue, Int.MaxValue))
+    // Neighbouring positions and lengths keep their results.
+    checkEvaluation(new Substring(s, Literal(Int.MinValue + 1)), str, row)
+    checkEvaluation(Substring(s, Literal(Int.MinValue), Literal(Int.MaxValue - 1)), "AB-12", row)
+    checkEvaluation(new Substring(s, Literal(-3)), "234", row)
+    checkEvaluation(new Substring(bytes, Literal(Int.MinValue + 1)), Array[Byte](1, 2, 3, 4))
+    checkEvaluation(Substring(bytes, Literal(Int.MinValue), Literal(Int.MaxValue - 1)),
+      Array[Byte](1, 2))
+    checkEvaluation(new Substring(bytes, Literal(-2)), Array[Byte](3, 4))
   }
 
   test("string substring_index function") {
@@ -386,6 +414,65 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       SubstringIndex(Literal("www||apache||org"), Literal( "||"), Literal(2)), "www||apache")
     checkEvaluation(SubstringIndex(
       Literal("www.apache.org"), Literal("."), Literal.create(null, IntegerType)), null)
+  }
+
+  test("split_part keeps invalid UTF-8 bytes in the part it returns") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    val s = $"s".string.at(0)
+    val row = create_row(fromHex("4A6F73E92050E8"))
+    checkEvaluation(SplitPart(s, Literal(" "), Literal(1)), fromHex("4A6F73E9"), row)
+    checkEvaluation(SplitPart(s, Literal(" "), Literal(2)), fromHex("50E8"), row)
+    // The delimiter is a literal string, not a regex.
+    checkEvaluation(
+      SplitPart(s, Literal("."), Literal(2)), fromHex("E8"), create_row(fromHex("E92EE8")))
+  }
+
+  test("translate keeps invalid UTF-8 bytes in the text it copies") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    val s = $"s".string.at(0)
+    val replacementChar = 0xFFFD.toChar.toString
+    // Valid input, including an encoded U+FFFD, keeps its result.
+    checkEvaluation(StringTranslate(s, Literal("-"), Literal(" ")), fromHex("EFBFBD2061"),
+      create_row(fromHex("EFBFBD2D61")))
+    // Two values that differ only in their ill-formed bytes keep different results.
+    checkEvaluation(StringTranslate(s, Literal("-"), Literal(" ")), fromHex("4A6F73E92050E9"),
+      create_row(fromHex("4A6F73E92D50E9")))
+    checkEvaluation(StringTranslate(s, Literal("-"), Literal(" ")), fromHex("4A6F73E82050E8"),
+      create_row(fromHex("4A6F73E82D50E8")))
+    // '-' is mapped to 'b' and 'a' is deleted, between ill-formed bytes.
+    checkEvaluation(StringTranslate(s, Literal("-a"), Literal("b")), fromHex("E962E8"),
+      create_row(fromHex("E92D61E8")))
+    // A mapped U+FFFD is translated, whether it is encoded or decoded from ill-formed bytes.
+    checkEvaluation(StringTranslate(s, Literal(replacementChar), Literal("?")), "?A?",
+      create_row(fromHex("E941EFBFBD")))
+    // A mapped supplementary character (U+1F600, F09F9880) between ill-formed bytes is written
+    // once as its translation, without its original bytes, or is deleted.
+    val grinning = new String(Character.toChars(0x1F600))
+    checkEvaluation(StringTranslate(s, Literal(grinning), Literal("X")), fromHex("E958E8"),
+      create_row(fromHex("E9F09F9880E8")))
+    checkEvaluation(StringTranslate(s, Literal(grinning), Literal("")), fromHex("E9E8"),
+      create_row(fromHex("E9F09F9880E8")))
+  }
+
+  test("mask keeps invalid UTF-8 bytes in the text it copies") {
+    def fromHex(hex: String): UTF8String =
+      UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+    val s = $"s".string.at(0)
+    // Valid input, including an encoded U+FFFD, keeps its result.
+    checkEvaluation(new Mask(s), fromHex("EFBFBD58786E"), create_row(fromHex("EFBFBD416131")))
+    // The ill-formed bytes, which mask leaves unmasked by default, keep their bytes.
+    checkEvaluation(new Mask(s), fromHex("E9"), create_row(fromHex("E9")))
+    checkEvaluation(new Mask(s), fromHex("587878E9"), create_row(fromHex("4A6F73E9")))
+    // A masked U+FFFD is written as its replacement, whether it is encoded or decoded from
+    // ill-formed bytes.
+    checkEvaluation(
+      new Mask(s, Literal('X'), Literal('x'), Literal('n'), Literal('*')), "*X*",
+      create_row(fromHex("E941EFBFBD")))
+    // A masked supplementary upper-case letter (U+1D400, F09D9080) between ill-formed bytes is
+    // written once as 'X', without its original bytes.
+    checkEvaluation(new Mask(s), fromHex("E958E8"), create_row(fromHex("E9F09D9080E8")))
   }
 
   test("SPARK-40213: ascii for Latin-1 Supplement characters") {
@@ -874,16 +961,13 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       Literal.create(Int.MinValue, IntegerType), Literal.create(1, IntegerType)), "_Spark SQL")
     checkEvaluation(new Overlay(Literal("Spark SQL"), Literal("_"),
       Literal.create(Int.MinValue, IntegerType)), "_Spark SQL")
-    // SPARK-58713: with a zero length the tail starts at `Int.MinValue` itself. `substringSQL`
-    // only treats an end offset of exactly `Int.MaxValue` as the rest of the input, so without
-    // clamping the tail position this dropped the last character and disagreed with the binary
-    // overload below.
+    // SPARK-58713: with a zero length the tail starts at `Int.MinValue` itself. This used to
+    // drop the last character and disagree with the binary overload below.
     checkEvaluation(Overlay(Literal("Spark SQL"), Literal("_"),
       Literal.create(Int.MinValue, IntegerType), Literal.create(0, IntegerType)), "_Spark SQL")
     checkEvaluation(Overlay(Literal("Spark SQL"), Literal("_"),
       Literal.create(Int.MinValue + 1, IntegerType), Literal.create(0, IntegerType)), "_Spark SQL")
-    // The tail position is clamped in characters, so a multi-byte input keeps every character,
-    // and an empty input has no tail to keep.
+    // A multi-byte input keeps every character, and an empty input has no tail to keep.
     // scalastyle:off nonascii
     checkEvaluation(Overlay(Literal("caf\u00e9 SQL"), Literal("_"),
       Literal.create(Int.MinValue, IntegerType), Literal.create(0, IntegerType)), "_caf\u00e9 SQL")

@@ -296,6 +296,7 @@ class FilterPushdownSuite extends PlanTest {
     val evalTypes = Seq(
       "regular" -> PythonEvalType.SQL_BATCHED_UDF,
       "Arrow-optimized" -> PythonEvalType.SQL_ARROW_BATCHED_UDF,
+      "regular element-wise" -> PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF,
       "Arrow element-wise" -> PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
       "scalar Pandas element-wise" -> PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF,
       "scalar Pandas iterator element-wise" ->
@@ -491,7 +492,7 @@ class FilterPushdownSuite extends PlanTest {
         .analyze
 
       // A parent expression caches whether its child is expensive, so optimize the same plan
-      // with version 1 first.
+      // with the default estimate version first.
       Optimize.execute(originalQuery)
       withSQLConf(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0") {
         comparePlans(Optimize.execute(originalQuery), originalQuery)

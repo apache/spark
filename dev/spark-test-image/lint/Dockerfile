@@ -88,3 +88,9 @@ RUN python3.12 -m pip install -U pip
 RUN python3.12 -m pip install --group ml_torch --index-url https://download.pytorch.org/whl/cpu && \
     python3.12 -m pip install --group ci_lint && \
     python3.12 -m pip cache purge
+
+# Install actionlint for linting GitHub Actions workflows
+# See https://github.com/rhysd/actionlint/blob/main/docs/install.md#download-script
+ARG ACTIONLINT_VERSION="1.7.12"
+RUN bash -euo pipefail -c \
+    'curl -fsSL "https://raw.githubusercontent.com/rhysd/actionlint/v${ACTIONLINT_VERSION}/scripts/download-actionlint.bash" | bash -s -- "${ACTIONLINT_VERSION}" /usr/local/bin'

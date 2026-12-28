@@ -252,7 +252,12 @@ public abstract class BloomFilter {
    */
   private static int optimalNumOfHashFunctions(long n, long m) {
     // (m / n) * log(2), but avoid truncation due to division!
-    return Math.max(1, (int) Math.round((double) m / n * Math.log(2)));
+    long k = Math.round((double) m / n * Math.log(2));
+    if (k >= Integer.MAX_VALUE) {
+      throw new IllegalArgumentException("Number of hash functions must be less than " +
+        Integer.MAX_VALUE + ", but " + m + " bits for " + n + " expected insertions need " + k);
+    }
+    return Math.max(1, (int) k);
   }
 
   /**

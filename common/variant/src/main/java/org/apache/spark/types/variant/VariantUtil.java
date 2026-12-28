@@ -149,7 +149,7 @@ public class VariantUtil {
   public static final int U32_SIZE = 4;
 
   // Both variant value and variant metadata need to be no longer than 128MiB.
-  // Note: to make tests more reliable, we set the max size to 16Mib to avoid OOM in tests.
+  // Note: to make tests more reliable, we set the max size to 16MiB to avoid OOM in tests.
   public static final int SIZE_LIMIT =
     JavaUtils.isTesting() ? U24_MAX + 1 : 128 * 1024 * 1024;
 

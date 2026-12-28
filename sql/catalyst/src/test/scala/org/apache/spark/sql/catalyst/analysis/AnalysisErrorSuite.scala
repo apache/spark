@@ -331,7 +331,7 @@ class AnalysisErrorSuite extends AnalysisTest with DataTypeErrorsBase {
     messageParameters = Map.empty
   )
 
-  errorTest(
+  errorConditionTest(
     "offset window function",
     testRelation2.select(
       WindowExpression(
@@ -340,7 +340,8 @@ class AnalysisErrorSuite extends AnalysisTest with DataTypeErrorsBase {
           UnresolvedAttribute("a") :: Nil,
           SortOrder(UnresolvedAttribute("b"), Ascending) :: Nil,
           SpecifiedWindowFrame(RangeFrame, Literal(1), Literal(2)))).as("window")),
-    "Cannot specify window frame for lead function" :: Nil)
+    condition = "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+    messageParameters = Map("funcName" -> toSQLId("lead")))
 
   errorConditionTest(
     "the offset of nth_value window function is negative or zero",
@@ -1330,6 +1331,30 @@ class AnalysisErrorSuite extends AnalysisTest with DataTypeErrorsBase {
     messageParameters = Map(
       "expr" -> "\"_w0\"",
       "exprType" -> "\"MAP<STRING, STRING>\""))
+
+  test("SPARK-62161: OBJECT is orderable, but not supported in PARTITION BY") {
+    def window(partition: Seq[Attribute], order: Attribute): LogicalPlan =
+      LocalRelation((partition :+ order).distinct).select(WindowExpression(new Rank(),
+        WindowSpecDefinition(
+          partition, SortOrder(order, Ascending) :: Nil, UnspecifiedFrame)).as("window"))
+    val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
+    Seq(objectType, ArrayType(objectType), new ExampleObjectUDT).foreach { dataType =>
+      val o = AttributeReference("o", dataType)()
+      assertAnalysisSuccess(window(Nil, o))
+      assertAnalysisErrorCondition(
+        window(Seq(o), o),
+        expectedErrorCondition = "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
+        expectedMessageParameters =
+          Map("expr" -> "\"o\"", "dataType" -> toSQLType(dataType)))
+    }
+    // An OBJECT that has no ordering keeps the error of other such types.
+    val notOrderable = SqlObjectType(Array(StructField("m", MapType(StringType, StringType))))
+    assertAnalysisErrorCondition(
+      window(Seq(AttributeReference("o", notOrderable)()), AttributeReference("i", IntegerType)()),
+      expectedErrorCondition = "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+      expectedMessageParameters =
+        Map("expr" -> "\"o\"", "exprType" -> toSQLType(notOrderable)))
+  }
 
   test("MATERIALIZED CTE cannot reference the outer query") {
     val relation = LocalRelation($"a".int)

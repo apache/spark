@@ -111,7 +111,7 @@ The following options must be set for the source.
 <tr>
   <td>path</td>
   <td>string</td>
-  <td>Specify the root directory of the checkpoint location. You can either specify the path via option("path", `path`) or load(`path`).</td>
+  <td>Specify the root directory of the checkpoint location. You can either specify the path via option("path", <code>path</code>) or load(<code>path</code>).</td>
 </tr>
 </table>
 
@@ -352,7 +352,7 @@ The following options must be set for the source:
 <tr>
   <td>path</td>
   <td>string</td>
-  <td>Specify the root directory of the checkpoint location. You can either specify the path via option("path", `path`) or load(`path`).</td>
+  <td>Specify the root directory of the checkpoint location. You can either specify the path via option("path", <code>path</code>) or load(<code>path</code>).</td>
 </tr>
 </table>
 

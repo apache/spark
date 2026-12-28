@@ -81,6 +81,8 @@ from pyspark.sql.pandas.conversion import create_arrow_table_from_pandas
 from pyspark.sql.pandas.types import (
     _check_arrow_table_timestamps_localize,
     _deduplicate_field_names,
+    _file_ref_column_positions,
+    _without_file_refs,
     from_arrow_schema,
     from_arrow_type,
     to_arrow_schema,
@@ -94,6 +96,7 @@ from pyspark.sql.types import (
     CharType,
     DataType,
     DayTimeIntervalType,
+    FileType,
     MapType,
     Row,
     StringType,
@@ -101,6 +104,7 @@ from pyspark.sql.types import (
     StructType,
     TimestampType,
     VarcharType,
+    _from_numpy_type,
     _has_nulltype,
     _infer_schema,
     _merge_type,
@@ -144,6 +148,7 @@ def _replace_char_varchar_with_collation_preserving_string(
 
 if TYPE_CHECKING:
     import pyspark.sql.connect.proto as pb2
+    from pyspark.sql.column import Column
     from pyspark.sql.connect._typing import OptionalPrimitiveType
     from pyspark.sql.connect.catalog import Catalog
     from pyspark.sql.connect.datasource import DataSourceRegistration
@@ -605,6 +610,14 @@ class SparkSession:
             # Logic was borrowed from `_create_from_pandas_with_arrow` in
             # `pyspark.sql.pandas.conversion.py`. Should ideally deduplicate the logics.
 
+            # FileRef-typed pandas columns surface as `dtype=object`, and PyArrow has no
+            # inference rule for FileRef. Without a StructType schema, detect them by position
+            # and infer FileType() (UNKNOWN mode) for them. Pass an explicit schema for
+            # another mode.
+            file_ref_columns = (
+                set() if isinstance(schema, StructType) else set(_file_ref_column_positions(data))
+            )
+
             # If no schema supplied by user then get the names of columns only
             if schema is None:
                 _cols = [str(x) if not isinstance(x, str) else x for x in data.columns]
@@ -618,10 +631,17 @@ class SparkSession:
                 )
                 if infer_pandas_dict_as_map:
                     struct = StructType()
-                    pa_schema = pa.Schema.from_pandas(data)
+                    pa_schema = pa.Schema.from_pandas(
+                        _without_file_refs(data, sorted(file_ref_columns))
+                        if file_ref_columns
+                        else data
+                    )
                     spark_type: Union[MapType, DataType]
-                    for field in pa_schema:
+                    for i, field in enumerate(pa_schema):
                         field_type = field.type
+                        if i in file_ref_columns:
+                            struct.add(field.name, FileType(), nullable=True)
+                            continue
                         if isinstance(field_type, pa.StructType):
                             if len(field_type) == 0:
                                 raise PySparkValueError(
@@ -671,6 +691,8 @@ class SparkSession:
                     )
                     for t in data.dtypes
                 ]
+                for i in file_ref_columns:
+                    spark_types[i] = FileType()
 
             safecheck = configs["spark.sql.execution.pandas.convertToArrowArraySafely"]
 
@@ -862,15 +884,43 @@ class SparkSession:
         args: Optional[Union[Dict[str, Any], List[Any]]] = None,
         **kwargs: Any,
     ) -> "ParentDataFrame":
+        from pyspark.sql.connect.column import Column as ConnectColumn
+        from pyspark.sql.connect.expressions import LiteralExpression
+
+        def has_ndarray(value: Any) -> bool:
+            if isinstance(value, np.ndarray):
+                return True
+            return isinstance(value, list) and any(has_ndarray(v) for v in value)
+
+        def to_arg(value: Any) -> "Column":
+            # `lit` turns a 1-dim NumPy array into a cast of `array(...)`, also when the array
+            # is in a list, and `sql()` does not accept a cast in an argument. Build these
+            # arrays here without the cast, as each element is already a literal of the
+            # array's type. An empty array has no element to carry its type, so send it as
+            # a typed literal.
+            if isinstance(value, np.ndarray) and value.ndim == 1:
+                dt = _from_numpy_type(value.dtype)
+                if dt is not None:
+                    if len(value) == 0:
+                        return ConnectColumn(LiteralExpression([], ArrayType(dt)))
+                    return F.array(*[F.lit(v) for v in value])
+            if (
+                isinstance(value, list)
+                and has_ndarray(value)
+                and not any(isinstance(v, ConnectColumn) for v in value)
+            ):
+                return F.array(*[to_arg(v) for v in value])
+            return F.lit(value)
+
         _args = []
         _named_args = {}
         if args is not None:
             if isinstance(args, Dict):
                 for k, v in args.items():
                     assert isinstance(k, str)
-                    _named_args[k] = F.lit(v)
+                    _named_args[k] = to_arg(v)
             elif isinstance(args, List):
-                _args = [F.lit(v) for v in args]
+                _args = [to_arg(v) for v in args]
             else:
                 raise PySparkTypeError(
                     errorClass="INVALID_TYPE",

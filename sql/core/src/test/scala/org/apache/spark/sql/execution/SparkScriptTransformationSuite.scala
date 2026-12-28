@@ -185,6 +185,25 @@ class SparkScriptTransformationSuite extends BaseScriptTransformationSuite with 
     }
   }
 
+  test("SPARK-61579: TRANSFORM keeps a nested NOT NULL next to a CHAR field") {
+    assume(TestUtils.testCommandAvailable("/bin/bash"))
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      val query = sql(
+        """
+          |SELECT TRANSFORM(value)
+          |USING 'cat' AS (
+          |  s STRUCT<x: STRING, inner: STRUCT<d: CHAR(2), e: STRING NOT NULL> NOT NULL>)
+          |FROM VALUES ('{"x":"x","inner":{"d":"abc","e":"e"}}') t(value)
+          |""".stripMargin)
+      val inner = query.schema.head.dataType.asInstanceOf[StructType]("inner")
+      assert(!inner.nullable)
+      assert(!inner.dataType.asInstanceOf[StructType]("e").nullable)
+      // Reading only `e` does not check the over-length CHAR value of `d`.
+      checkAnswer(query.select("s.inner.e"), Row("e"))
+      checkExceedLimitLength(intercept[Exception](query.collect()), "2")
+    }
+  }
+
   test("SPARK-60090: TRANSFORM view keeps CHAR/VARCHAR Project assignment") {
     assume(TestUtils.testCommandAvailable("/bin/bash"))
     // View SQL is re-parsed on each read. standardSemantics is PERSISTED, so the view

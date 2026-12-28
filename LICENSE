@@ -244,6 +244,7 @@ core/src/main/resources/org/apache/spark/ui/static/*dataTables*
 core/src/main/resources/org/apache/spark/ui/static/graphlib-dot.min.js
 core/src/main/resources/org/apache/spark/ui/static/jquery*
 core/src/main/resources/org/apache/spark/ui/static/sorttable.js
+docs/css/bootstrap*
 docs/js/vendor/bootstrap*
 docs/js/vendor/anchor.min.js
 docs/js/vendor/jquery*
