@@ -104,6 +104,11 @@ case class XmlToStructs(
       timeZoneId = None)
 
   override def checkInputDataTypes(): TypeCheckResult = nullableSchema match {
+    case st: StructType if containsUuid(st) &&
+        new XmlOptions(options).unsupportedUuidField(st).isDefined =>
+      DataTypeMismatch(
+        errorSubClass = "UNSUPPORTED_INPUT_TYPE",
+        messageParameters = Map("functionName" -> toSQLId(prettyName), "dataType" -> toSQLType(st)))
     case _: StructType | _: VariantType =>
       val checkResult = ExprUtils.checkXmlSchema(nullableSchema)
       if (checkResult.isFailure) checkResult else super.checkInputDataTypes()
@@ -305,12 +310,13 @@ case class StructsToXml(
 
   override def checkInputDataTypes(): TypeCheckResult = {
     child.dataType match {
-      case dt if containsUuid(dt) && (!SQLConf.get.isUuidTypeEnabled ||
-          ExprUtils.checkXmlSchema(dt).isFailure) => DataTypeMismatch(
+      case st: StructType if containsUuid(st) && (!SQLConf.get.isUuidTypeEnabled ||
+          ExprUtils.checkXmlSchema(st).isFailure ||
+          new XmlOptions(options).unsupportedUuidField(st).isDefined) => DataTypeMismatch(
         errorSubClass = "UNSUPPORTED_INPUT_TYPE",
         messageParameters = Map(
           "functionName" -> toSQLId(prettyName),
-          "dataType" -> toSQLType(dt)))
+          "dataType" -> toSQLType(st)))
       case _: StructType => TypeCheckSuccess
       case _: VariantType => TypeCheckSuccess
       case _ => DataTypeMismatch(

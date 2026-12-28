@@ -23,9 +23,10 @@ import javax.xml.stream.XMLInputFactory
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.{DataSourceOptions, FileSourceOptions}
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CompressionCodecs, DateFormatter, DateTimeUtils, ParseMode, PermissiveMode, TimeFormatter}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CompressionCodecs, DateFormatter, DateTimeUtils, ParseMode, PermissiveMode, TimeFormatter, TypeUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType, UserDefinedType, UuidType}
 
 /**
  * Options for the XML data source.
@@ -220,6 +221,34 @@ class XmlOptions(
 
   def buildXmlFactory(): XMLInputFactory = {
     XMLInputFactory.newInstance()
+  }
+
+  // Attribute values are scalar. Map keys are supplied by the rows and may themselves
+  // name attributes. Repeated keys also cannot distinguish an array from duplicate keys.
+  private[sql] def unsupportedUuidField(schema: StructType): Option[StructField] = {
+    def unsupported(dt: DataType): Boolean = dt match {
+      case st: StructType => st.exists(invalidField)
+      case ArrayType(element, _) => unsupported(element)
+      case MapType(_, value, _) => complexUuid(value)
+      case u: UserDefinedType[_] => unsupported(u.sqlType)
+      case _ => false
+    }
+
+    def complexUuid(dt: DataType): Boolean =
+      UserDefinedType.sqlType(dt) != UuidType && TypeUtils.containsUuid(dt)
+
+    def invalidField(f: StructField): Boolean = {
+      val isAttribute = f.name.startsWith(attributePrefix) && f.name != valueTag
+      (isAttribute && complexUuid(f.dataType)) || unsupported(f.dataType)
+    }
+
+    if (TypeUtils.containsUuid(schema)) schema.find(invalidField) else None
+  }
+
+  private[sql] def checkUuidFields(schema: StructType): Unit = {
+    unsupportedUuidField(schema).foreach { field =>
+      throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError("XML", field)
+    }
   }
 }
 

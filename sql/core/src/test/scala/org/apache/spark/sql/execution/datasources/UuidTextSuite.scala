@@ -92,6 +92,15 @@ class UuidTextSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  testWithWholeStageCodegenOnAndOff("SPARK-62609: to_csv of a single null integer") { _ =>
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "false",
+        SQLConf.LEGACY_NULL_VALUE_WRITTEN_AS_QUOTED_EMPTY_STRING_CSV.key -> "false") {
+      val data = spark.range(2).selectExpr("to_csv(struct(if(id = 0, 7, NULL)))")
+      checkAnswer(data, Seq(Row("7"), Row(null)))
+    }
+  }
+
   gridTest("SPARK-62609: malformed UUIDs follow the parse mode and preserve siblings")(
       Seq("csv", "xml")) { format =>
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
@@ -218,6 +227,99 @@ class UuidTextSuite extends QueryTest with SharedSparkSession {
           .option("rowTag", "row").option("mode", mode).xml(path)
         checkAnswer(read("PERMISSIVE"), Seq(Row(1, null), Row(2, id)))
         checkAnswer(read("DROPMALFORMED"), Row(2, id))
+      }
+    }
+  }
+
+  test("SPARK-62609: XML rejects complex UUID attributes before overwriting files") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(1).write.parquet(path)
+        for ((prefix, expr) <- Seq(
+            "_" -> s"array(UUID '$id') AS _ids",
+            "attr_" -> "named_struct('attr_ids', CAST(NULL AS ARRAY<UUID>)) AS s",
+            "_" -> s"map('x', array(UUID '$id')) AS m")) {
+          val e = intercept[AnalysisException] {
+            sql(s"SELECT $expr").write.mode("overwrite").option("rowTag", "r")
+              .option("attributePrefix", prefix).xml(path)
+          }
+          assert(e.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+          checkAnswer(spark.read.parquet(path), Row(0L))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: XML UUID attributes and map attributes round trip") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val data = sql(s"SELECT named_struct('m', map('_id', UUID '$id')) AS s")
+      checkAnswer(data.selectExpr("from_xml(to_xml(s), 'm MAP<STRING, UUID>').m"),
+        Row(Map("_id" -> id)))
+      val tags = sql(s"SELECT from_xml('<r><u>  </u><v>$compact</v></r>', " +
+        "'u UUID, v UUID, bad STRING', map('columnNameOfCorruptRecord','bad')) AS s")
+      checkAnswer(tags.select("s.*"), Row(null, id, null))
+    }
+  }
+
+  test("SPARK-62609: XML UUID conversion failures preserve siblings and array positions") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val xml = s"""<r><s id="bad"><n>7</n></s><t n="8">bad</t>""" +
+        s"<m><a>$compact</a><b>bad</b></m><a>bad</a><a>$max</a><tail>9</tail></r>"
+      val schema = "s STRUCT<_id: UUID, n: INT>, t STRUCT<_n: INT, _VALUE: UUID>, " +
+        "m MAP<STRING, UUID>, a ARRAY<UUID>, tail INT, bad STRING"
+      val df = Seq(xml).toDF("xml").selectExpr(
+        s"from_xml(xml, '$schema', map('columnNameOfCorruptRecord', 'bad')) AS v")
+      checkAnswer(df.select("v.*"),
+        Row(Row(null, 7), Row(8, null), Map("a" -> id, "b" -> null), Seq(null, max), 9, xml))
+    }
+  }
+
+  test("SPARK-62609: XML scalar UUID value tags can span text events") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val xml = s"<r>${compact.take(16)}<!-- split -->${compact.drop(16)}</r>"
+      checkAnswer(Seq(xml).toDF("xml").selectExpr("from_xml(xml, '_VALUE UUID')._VALUE"),
+        Row(id))
+    }
+  }
+
+  test("SPARK-62609: XML UUID value tag and custom attribute prefix are respected") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val data = sql(s"SELECT named_struct('x_id', UUID '$id', 'x_val', UUID '$max') AS s")
+      val opts = "map('attributePrefix', 'x_', 'valueTag', 'x_val')"
+      val encoded = data.selectExpr(s"to_xml(s, $opts) AS xml")
+      checkAnswer(encoded.selectExpr(s"from_xml(xml, 'x_id UUID, x_val UUID', $opts) AS s")
+        .select("s.*"), Row(id, max))
+      val invalid = sql(s"SELECT array(UUID '$id') AS x_ids")
+      val error = intercept[AnalysisException] {
+        invalid.selectExpr(s"to_xml(struct(*), $opts)").queryExecution.analyzed
+      }
+      assert(error.getCondition == "DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE")
+    }
+  }
+
+  test("SPARK-62609: a nested XML UUID failure preserves sibling elements and parse mode") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val xml = "<r><s><id>bad</id><n>7</n></s><tail>9</tail></r>"
+      val schema = "s STRUCT<id: UUID, n: INT>, tail INT, bad STRING"
+      val df = Seq(xml).toDF("xml")
+      def parsed(mode: String): DataFrame = df.selectExpr(
+        s"from_xml(xml, '$schema', map('mode', '$mode', 'columnNameOfCorruptRecord', 'bad')) AS v")
+      checkAnswer(parsed("PERMISSIVE").select("v.*"), Row(Row(null, 7), 9, xml))
+      val error = intercept[SparkException](parsed("FAILFAST").collect())
+      assert(error.getMessage.contains("MALFORMED_RECORD_IN_PARSING"), error)
+    }
+  }
+
+  test("SPARK-62609: XML rejects UUID arrays as map values") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      intercept[AnalysisException] {
+        sql(s"SELECT from_xml('<r><m><k>$compact</k></m></r>', " +
+          "'m MAP<STRING, ARRAY<UUID>>')").queryExecution.analyzed
+      }
+      intercept[AnalysisException] {
+        sql(s"SELECT to_xml(named_struct('m', map('k', array(UUID '$id'))))")
+          .queryExecution.analyzed
       }
     }
   }

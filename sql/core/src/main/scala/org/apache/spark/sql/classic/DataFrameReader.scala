@@ -292,6 +292,7 @@ class DataFrameReader private[sql](sparkSession: SparkSession)
 
     userSpecifiedSchema.foreach(checkXmlSchema)
     checkUuidSchema()
+    userSpecifiedSchema.foreach(parsedOptions.checkUuidFields)
 
     val schema = userSpecifiedSchema.map {
       case s if !SQLConf.get.getConf(

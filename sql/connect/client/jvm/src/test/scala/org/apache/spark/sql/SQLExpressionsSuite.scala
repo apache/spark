@@ -34,6 +34,23 @@ class SQLExpressionsSuite extends QueryTest with RemoteSparkSession {
     }
   }
 
+  test("SPARK-62609: CSV and XML UUID round trips through Connect") {
+    withSQLConf("spark.sql.uuidType.enabled" -> "true") {
+      val id = "00112233-4455-6677-8899-aabbccddeeff"
+      val compact = "00112233445566778899AABBCCDDEEFF"
+      val df = spark.sql(s"""SELECT from_csv('$compact', 'id UUID') AS c,
+           |       from_xml('<r><id>$compact</id></r>', 'id UUID') AS x""".stripMargin)
+      // Keep UUIDs on the server so the test also works without native client transport.
+      checkAnswer(
+        df.selectExpr(
+          "typeof(c.id)",
+          "to_csv(c)",
+          "typeof(x.id)",
+          "CAST(from_xml(to_xml(x), 'id UUID').id AS STRING)"),
+        Seq(Row("uuid", id, "uuid", id)))
+    }
+  }
+
   test("variants") {
     val topLevelVariants = spark.sql("select parse_json(id::string) from range(10)")
     checkAnswer(

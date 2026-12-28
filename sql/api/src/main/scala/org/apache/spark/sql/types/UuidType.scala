@@ -27,9 +27,9 @@ import org.apache.spark.annotation.Unstable
  *
  * The external JVM value is `java.util.UUID`. Internally, all 128 bits are stored as 16
  * big-endian bytes. Enable the preview with `spark.sql.uuidType.enabled` before using UUID values
- * in schemas or queries. Parquet, JSON, CSV and XML support UUID data columns.
- * Spark file tables support UUID directory partitions regardless of file format. Hive SerDe
- * tables do not support UUID partition columns. Use the singleton `DataTypes.UuidType`.
+ * in schemas or queries. Parquet, JSON, CSV and XML support UUID data columns. Spark file tables
+ * support UUID directory partitions regardless of file format. Hive SerDe tables do not support
+ * UUID partition columns. Use the singleton `DataTypes.UuidType`.
  *
  * @since 4.5.0
  */

@@ -41,7 +41,7 @@ import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException, S
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ExprUtils, GenericInternalRow, ToStringBase}
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, BadRecordException, CharVarcharUtils, DateFormatter, DropMalformedMode, FailureSafeParser, GenericArrayData, MapData, ParseMode, PartialResultArrayException, PartialResultException, PermissiveMode, TimeFormatter, TimestampFormatter, TypeUtils, UTF8StringUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, BadRecordException, CharVarcharUtils, DateFormatter, DropMalformedMode, FailureSafeParser, GenericArrayData, MapData, ParseMode, PartialMapDataResultException, PartialResultArrayException, PartialResultException, PermissiveMode, TimeFormatter, TimestampFormatter, TypeUtils, UTF8StringUtils}
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
 import org.apache.spark.sql.catalyst.xml.StaxXmlParser.convertStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -84,6 +84,7 @@ class StaxXmlParser(
   private val decimalParser = ExprUtils.getDecimalParser(options.locale)
 
   private val caseSensitive = SQLConf.get.caseSensitiveAnalysis
+  private lazy val hasUuid = TypeUtils.containsUuid(schema)
 
   // CHAR/VARCHAR XML map keys are length-checked without pad or trim under this flag.
   private val charVarcharStandardSemantics = SQLConf.get.charVarcharStandardSemantics
@@ -397,9 +398,11 @@ class StaxXmlParser(
       // Consume the complete field before parsing. A malformed UUID must not leave its
       // end tag in the stream, which would hide the remaining fields of the row.
       case (_: StartElement | _: Characters, dt) if UserDefinedType.sqlType(dt) == UuidType =>
-        convertTo(
-          StaxXmlParserUtils.currentStructureAsString(parser, startElementName, options),
-          UuidType)
+        val text = StaxXmlParserUtils.currentStructureAsString(parser, startElementName, options)
+        if (text.forall(_.isWhitespace)) null else convertTo(text, UuidType)
+      case (_: EndElement, MapType(kt: StringType, vt, _))
+          if attributes.nonEmpty && UserDefinedType.sqlType(vt) == UuidType =>
+        convertMap(parser, vt, attributes, kt)
       case (_: StartElement, dt: DataType) =>
         convertComplicatedType(dt, startElementName, attributes)
       case (_: EndElement, dt: StringType) =>
@@ -474,10 +477,21 @@ class StaxXmlParser(
     val bounded = new ElementBoundedEventReader(parser)
     try {
       val kvPairs = ArrayBuffer.empty[(UTF8String, Any)]
+      var malformed: Option[Throwable] = None
+      def readValue(read: => Any): Any = {
+        try {
+          read
+        } catch {
+          case e: SparkRuntimeException if e.getCondition == "CAST_INVALID_INPUT" &&
+              UserDefinedType.sqlType(valueType) == UuidType =>
+            malformed = malformed.orElse(Some(e))
+            null
+        }
+      }
       attributes.foreach { attr =>
         val key = convertXmlMapKey(
           options.attributePrefix + attr.getName.getLocalPart, keyType)
-        kvPairs += (key -> convertTo(attr.getValue, valueType))
+        kvPairs += (key -> readValue(convertTo(attr.getValue, valueType)))
       }
       var shouldStop = false
       while (!shouldStop) {
@@ -485,18 +499,21 @@ class StaxXmlParser(
           case e: StartElement =>
             val rawName = StaxXmlParserUtils.getName(e.asStartElement.getName, options)
             val key = convertXmlMapKey(rawName, keyType)
-            kvPairs += (key -> convertField(bounded, valueType, rawName))
+            kvPairs += (key -> readValue(convertField(bounded, valueType, rawName)))
           case c: Characters if !c.isWhiteSpace =>
             // Create a value tag field for it
             kvPairs +=
               // TODO: We don't support array value tags in maps yet.
-              (convertXmlMapKey(options.valueTag, keyType) -> convertTo(c.getData, valueType))
+              (convertXmlMapKey(options.valueTag, keyType) ->
+                readValue(convertTo(c.getData, valueType)))
           case _: EndElement | _: EndDocument =>
             shouldStop = true
           case _ => // do nothing
         }
       }
-      ArrayBasedMapData(kvPairs.toMap)
+      val result = ArrayBasedMapData(kvPairs.toMap)
+      malformed.foreach(e => throw PartialMapDataResultException(result, e))
+      result
     } finally {
       bounded.drain()
     }
@@ -615,7 +632,12 @@ class StaxXmlParser(
       attributes: Array[Attribute]): InternalRow = {
     val elementParser = new ElementBoundedEventReader(parser)
     try {
-      convertObjectWithAttributes(elementParser, schema, startElementName, attributes)
+      if (hasUuid && TypeUtils.containsUuid(schema)) {
+        // Parse attributes and children independently so one invalid UUID does not lose both.
+        convertObject(elementParser, schema, attributes)
+      } else {
+        convertObjectWithAttributes(elementParser, schema, startElementName, attributes)
+      }
     } finally {
       elementParser.drain()
     }
@@ -641,6 +663,29 @@ class StaxXmlParser(
     val wildcardColName = options.wildcardColName
     val hasWildcard = schema.exists(_.name == wildcardColName)
 
+    def readElement(dt: DataType, name: String, attrs: Array[Attribute]): Any = {
+      try {
+        dt match {
+          case st: StructType => convertNestedStruct(parser, st, name, attrs)
+          case VariantType => StaxXmlParser.convertVariant(parser, attrs, options)
+          case other => convertField(parser, other, name, attrs)
+        }
+      } catch {
+        case PartialResultException(partial, cause) if TypeUtils.containsUuid(dt) =>
+          badRecordException = badRecordException.orElse(Some(cause))
+          partial
+        case PartialMapDataResultException(partial, cause) =>
+          badRecordException = badRecordException.orElse(Some(cause))
+          partial
+        case e: SparkRuntimeException if e.getCondition == "CAST_INVALID_INPUT" &&
+            UserDefinedType.sqlType(dt) == UuidType =>
+          // Repeated elements must retain their position in the array.
+          badRecordException = badRecordException.orElse(Some(e))
+          null
+      }
+    }
+
+    var uuidText: StringBuilder = null
     var shouldStop = false
     while (!shouldStop) {
       parser.nextEvent match {
@@ -650,28 +695,17 @@ class StaxXmlParser(
 
           getFieldIndex(schema, field) match {
             case Some(index) => schema(index).dataType match {
-              case st: StructType =>
-                row(index) = convertNestedStruct(parser, st, field, attributes)
-
-              case ArrayType(dt: DataType, _) =>
+              case ArrayType(dt, _) =>
                 val values = Option(row(index))
                   .map(_.asInstanceOf[ArrayBuffer[Any]])
                   .getOrElse(ArrayBuffer.empty[Any])
-                val newValue = dt match {
-                  case st: StructType =>
-                    convertNestedStruct(parser, st, field, attributes)
-                  case VariantType =>
-                    StaxXmlParser.convertVariant(parser, attributes, options)
-                  case dt: DataType =>
-                    convertField(parser, dt, field)
+                val attrs = dt match {
+                  case _: StructType | VariantType => attributes
+                  case m: MapType if TypeUtils.containsUuid(m) => attributes
+                  case _ => Array.empty[Attribute]
                 }
-                row(index) = values :+ newValue
-
-              case VariantType =>
-                row(index) = StaxXmlParser.convertVariant(parser, attributes, options)
-
-              case dt: DataType =>
-                row(index) = convertField(parser, dt, field, attributes)
+                row(index) = values :+ readElement(dt, field, attrs)
+              case dt => row(index) = readElement(dt, field, attributes)
             }
 
             case None =>
@@ -696,9 +730,14 @@ class StaxXmlParser(
         } catch {
           case e: SparkUpgradeException => throw e
           case NonFatal(e) =>
-            // TODO: we don't support partial results now
             badRecordException = badRecordException.orElse(Some(e))
         }
+
+        case c: Characters if hasUuid && !c.isWhiteSpace && schema.getFieldIndex(options.valueTag)
+            .exists(i => UserDefinedType.sqlType(schema(i).dataType) == UuidType) =>
+          // Comments and CDATA boundaries can split one UUID into several text events.
+          if (uuidText == null) uuidText = new StringBuilder
+          uuidText.append(c.getData)
 
         case c: Characters if !c.isWhiteSpace =>
           try {
@@ -716,6 +755,15 @@ class StaxXmlParser(
           shouldStop = true
 
         case _ => // do nothing
+      }
+    }
+
+    if (uuidText != null) {
+      try {
+        addOrUpdate(row, schema, options.valueTag, uuidText.toString)
+      } catch {
+        case e: SparkRuntimeException if e.getCondition == "CAST_INVALID_INPUT" =>
+          badRecordException = badRecordException.orElse(Some(e))
       }
     }
 

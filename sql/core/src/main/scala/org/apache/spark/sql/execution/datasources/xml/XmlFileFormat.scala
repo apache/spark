@@ -77,6 +77,8 @@ case class XmlFileFormat() extends TextBasedFileFormat with DataSourceRegister {
     val conf = job.getConfiguration
     val xmlOptions = getXmlOptions(sparkSession, options)
 
+    // prepareWrite runs on the driver before the overwrite callback deletes existing files.
+    xmlOptions.checkUuidFields(dataSchema)
     xmlOptions.compressionCodec.foreach { codec =>
       CompressionCodecs.setCodecConfiguration(conf, codec)
     }
@@ -108,6 +110,7 @@ case class XmlFileFormat() extends TextBasedFileFormat with DataSourceRegister {
 
     val xmlOptions = getXmlOptions(sparkSession, options)
 
+    xmlOptions.checkUuidFields(dataSchema)
     val columnNameOfCorruptRecord = xmlOptions.columnNameOfCorruptRecord
     // Check a field requirement for corrupt records here to throw an exception in a driver side
     ExprUtils.verifyColumnNameOfCorruptRecord(dataSchema, columnNameOfCorruptRecord)
@@ -156,7 +159,8 @@ case class XmlFileFormat() extends TextBasedFileFormat with DataSourceRegister {
 
     case mt @ MapType(keyType, valueType, _) =>
       // XML names are strings. A UUID-bearing map must have keys the reader can recover.
-      (keyType.isInstanceOf[StringType] || !TypeUtils.containsUuid(mt)) &&
+      (!TypeUtils.containsUuid(mt) ||
+        (keyType.isInstanceOf[StringType] && UserDefinedType.sqlType(valueType) == UuidType)) &&
         supportDataType(keyType) && supportDataType(valueType)
 
     case udt: UserDefinedType[_] => supportDataType(udt.sqlType)

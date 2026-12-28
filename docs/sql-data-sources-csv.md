@@ -52,6 +52,10 @@ the CSV parse mode. CSV files require scalar columns. Inference and `schema_of_c
 canonical UUID text as `STRING`. Ordinary numeric inference still applies to all-digit input.
 Declare UUID directory partitions in the schema to read them as UUIDs.
 
+For `to_csv`, cast UUID map keys to strings before serialization. CSV text cannot preserve
+the UUID key type. A struct with a single null field can produce a null CSV result, including
+when Spark generates code for the expression.
+
 ## Data Source Option
 
 Data source options of CSV can be set via:

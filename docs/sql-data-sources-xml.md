@@ -50,7 +50,10 @@ SELECT to_xml(from_xml('<row id="00112233445566778899AABBCCDDEEFF"/>', '_id UUID
 
 The `ignoreSurroundingSpaces` and `nullValue` options apply before UUID parsing. Malformed
 values follow the XML parse mode. For nested UUIDs, use elements for structs and arrays
-and string keys for maps. Inference and `schema_of_xml` keep canonical UUID text as `STRING`.
+and scalar UUIDs for attributes. XML maps support UUIDs as scalar values with string keys.
+The keys can name attributes. Complex map values containing UUIDs, such as arrays of UUIDs,
+are unsupported. Use an array of elements for repeated UUIDs.
+Inference and `schema_of_xml` keep canonical UUID text as `STRING`.
 Declare UUID directory partitions in the schema to read them as UUIDs.
 
 ## Data Source Option
