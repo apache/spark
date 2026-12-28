@@ -278,7 +278,7 @@ SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
 SELECT o FROM object_groups GROUP BY o.a;
 -- ASSERT ERROR: a VARIANT attribute cannot be grouped.
 SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o;
--- ASSERT ERROR: a window partition is sorted, and OBJECT has no ordering.
+-- ASSERT ERROR: an OBJECT cannot be a key of PARTITION BY yet (SPARK-62164).
 SELECT count(*) OVER (PARTITION BY o) FROM object_groups;
 DROP VIEW object_groups;
 

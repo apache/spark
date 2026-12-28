@@ -183,6 +183,28 @@ class SqlObjectOrderingSuite
     }
   }
 
+  test("SPARK-62161: set functions and map lookups with OBJECT values") {
+    withAndWithoutCodegen {
+      withTempView("s") {
+        // OBJECT values are equal if their attributes are, so 0.0 equals -0.0.
+        val o = (d: String) => s"object('d', CAST($d AS DOUBLE))"
+        sql(s"""SELECT array(${o("d")}, ${o("'-0.0'")}, ${o("'NaN'")}, NULL, ${o("'NaN'")}) AS l,
+            |  array(${o("'0.0'")}, ${o("'2.0'")}) AS r, map(${o("d")}, 'x') AS m
+            |FROM VALUES ('0.0'), ('1.0') AS v(d)""".stripMargin).createOrReplaceTempView("s")
+        val (nan, two) = (Row(Double.NaN), Row(2.0))
+        checkAnswer(
+          sql("SELECT size(array_distinct(l)), size(array_union(l, r)), " +
+            "array_except(r, l), array_except(l, r), size(array_intersect(l, r)), " +
+            "arrays_overlap(l, r), arrays_overlap(array(r[1]), l) FROM s"),
+          Seq(Row(3, 4, Seq(two), Seq(nan, null), 1, true, null),
+            Row(4, 5, Seq(two), Seq(Row(1.0), nan, null), 1, true, null)))
+        checkAnswer(
+          sql(s"SELECT m[r[0]], element_at(m, l[1]), map_contains_key(m, l[0]) FROM s"),
+          Seq(Row("x", "x", true), Row(null, null, true)))
+      }
+    }
+  }
+
   test("SPARK-62161: aggregate functions that order OBJECT values") {
     withAttributes("a", "b")(Some("2, 'x'"), Some("1, 'z'"), None, Some("2, 'y'"),
         Some("NULL, 'y'")) {
