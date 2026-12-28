@@ -144,7 +144,7 @@ private[spark] class TaskSchedulerImpl(
     }
 
     def releaseDeferredFailures(): Unit = {
-      if (executorLost || !hasPendingResultOnLostExecutor) {
+      if (deferredFailures.nonEmpty && (executorLost || !hasPendingResultOnLostExecutor)) {
         postDeferredFailures()
       }
     }

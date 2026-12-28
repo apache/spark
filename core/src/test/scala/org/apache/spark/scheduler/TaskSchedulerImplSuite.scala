@@ -3693,6 +3693,29 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     }
   }
 
+  test("SPARK-63032: draining pipelined results without deferred failures skips pending scan") {
+    val scheduler = setupScheduler(numCores = 2)
+    val backend = mockActiveBackend()
+    scheduler.backend = backend
+    scheduler.submitTasks(pipelinedTaskSet(2, stageId = 0))
+    val tsm = scheduler.taskSetManagerForAttempt(0, 0).get
+    val tasks = scheduler.resourceOffers(
+      IndexedSeq(WorkerOffer("A", "hostA", 1), WorkerOffer("B", "hostB", 1))).flatten
+    val serializer = sc.env.closureSerializer.newInstance()
+    val value = sc.env.serializer.newInstance().serialize(42)
+    scheduler.synchronized {
+      tasks.foreach { task =>
+        val result = new DirectTaskResult[Int](value.duplicate(), Nil, Array.emptyLongArray)
+        scheduler.statusUpdate(task.taskId, TaskState.FINISHED, serializer.serialize(result))
+      }
+    }
+    eventually(timeout(10.seconds)) {
+      assert(scheduler.taskSetManagerForAttempt(0, 0).isEmpty)
+    }
+    assert(tsm.tasksSuccessful == 2)
+    verify(backend, never()).isExecutorActive(anyString())
+  }
+
   for (lossFirst <- Seq(false, true); pendingRemoval <- Seq(false, true)) {
     test("SPARK-63032: successful pipelined indirect fetch with " +
         s"executor loss first=$lossFirst, pending removal=$pendingRemoval") {
