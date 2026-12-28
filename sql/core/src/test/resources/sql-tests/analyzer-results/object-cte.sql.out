@@ -279,6 +279,107 @@ org.apache.spark.SparkException
 
 
 -- !query
+CREATE TEMPORARY VIEW v AS
+  WITH t AS (SELECT id, o FROM src) SELECT x.o AS p, y.o.b FROM t x JOIN t y ON x.id = y.id
+-- !query analysis
+CreateViewCommand `v`, WITH t AS (SELECT id, o FROM src) SELECT x.o AS p, y.o.b FROM t x JOIN t y ON x.id = y.id, false, false, LocalTempView, UNSUPPORTED, true
+   +- WithCTE
+      :- CTERelationDef xxxx, false
+      :  +- SubqueryAlias t
+      :     +- Project [id#x, o#x]
+      :        +- SubqueryAlias src
+      :           +- View (`src`, [id#x, o#x])
+      :              +- Project [cast(id#x as int) AS id#x, cast(o#x as object<a:int,b:string>) AS o#x]
+      :                 +- Project [id#x, object(a, id#x, b, cast(id#x as string)) AS o#x]
+      :                    +- SubqueryAlias t
+      :                       +- LocalRelation [id#x]
+      +- Project [o#x AS p#x, o#x.b AS b#x]
+         +- Join Inner, (id#x = id#x)
+            :- SubqueryAlias x
+            :  +- SubqueryAlias t
+            :     +- CTERelationRef xxxx, true, [id#x, o#x], false, false
+            +- SubqueryAlias y
+               +- SubqueryAlias t
+                  +- CTERelationRef xxxx, true, [id#x, o#x], false, false
+
+
+-- !query
+SELECT p, p.a, b FROM v
+-- !query analysis
+Project [p#x, p#x.a AS a#x, b#x]
++- SubqueryAlias v
+   +- View (`v`, [p#x, b#x])
+      +- Project [cast(p#x as object<a:int,b:string>) AS p#x, cast(b#x as string) AS b#x]
+         +- WithCTE
+            :- CTERelationDef xxxx, false
+            :  +- SubqueryAlias t
+            :     +- Project [id#x, o#x]
+            :        +- SubqueryAlias src
+            :           +- View (`src`, [id#x, o#x])
+            :              +- Project [cast(id#x as int) AS id#x, cast(o#x as object<a:int,b:string>) AS o#x]
+            :                 +- Project [id#x, object(a, id#x, b, cast(id#x as string)) AS o#x]
+            :                    +- SubqueryAlias t
+            :                       +- LocalRelation [id#x]
+            +- Project [o#x AS p#x, o#x.b AS b#x]
+               +- Join Inner, (id#x = id#x)
+                  :- SubqueryAlias x
+                  :  +- SubqueryAlias t
+                  :     +- CTERelationRef xxxx, true, [id#x, o#x], false, false
+                  +- SubqueryAlias y
+                     +- SubqueryAlias t
+                        +- CTERelationRef xxxx, true, [id#x, o#x], false, false
+
+
+-- !query
+DROP VIEW v
+-- !query analysis
+DropTempViewCommand v, false
+
+
+-- !query
+CREATE TABLE testcat.tgt (o OBJECT<a: BIGINT, b: STRING>)
+-- !query analysis
+CreateTable [columndefinition(o, SqlObjectType(StructField(a,LongType,true),StructField(b,StringType,true)), true, None, None, None, None, {})], TableSpec(Map(),None,Map(),None,None,None,None,false,List()), false
++- ResolvedIdentifier org.apache.spark.sql.connector.catalog.InMemoryTableCatalog@xxxxxxxx, tgt, [o#x]
+
+
+-- !query
+WITH t AS (SELECT o FROM src WHERE o.a > 0) INSERT INTO testcat.tgt SELECT o FROM t
+-- !query analysis
+AppendData RelationV2[o#x] testcat.tgt, false, false, [num_affected_rows#xL, num_inserted_rows#xL]
++- Project [cast(o#x as object<a:bigint,b:string>) AS o#x]
+   +- WithCTE
+      :- CTERelationDef xxxx, false
+      :  +- SubqueryAlias t
+      :     +- Project [o#x]
+      :        +- Filter (o#x.a > 0)
+      :           +- SubqueryAlias src
+      :              +- View (`src`, [id#x, o#x])
+      :                 +- Project [cast(id#x as int) AS id#x, cast(o#x as object<a:int,b:string>) AS o#x]
+      :                    +- Project [id#x, object(a, id#x, b, cast(id#x as string)) AS o#x]
+      :                       +- SubqueryAlias t
+      :                          +- LocalRelation [id#x]
+      +- Project [o#x]
+         +- SubqueryAlias t
+            +- CTERelationRef xxxx, true, [o#x], false, false
+
+
+-- !query
+SELECT o FROM testcat.tgt
+-- !query analysis
+Project [o#x]
++- SubqueryAlias testcat.tgt
+   +- RelationV2[o#x] testcat.tgt
+
+
+-- !query
+DROP TABLE testcat.tgt
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier org.apache.spark.sql.connector.catalog.InMemoryTableCatalog@xxxxxxxx, tgt
+
+
+-- !query
 DROP VIEW src
 -- !query analysis
 DropTempViewCommand src, false

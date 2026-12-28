@@ -1,4 +1,5 @@
 -- CTEs over OBJECT columns.
+--SET spark.sql.catalog.testcat=org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 SET spark.sql.objectType.enabled=true;
 
 CREATE TEMPORARY VIEW src AS
@@ -29,9 +30,19 @@ SELECT n, o, o.a FROM r;
 WITH RECURSIVE r(o) AS (
   SELECT object('a', nullif(1, 0)) UNION ALL SELECT object('a', o.a + 1) FROM r WHERE o.a < 3)
 SELECT o FROM r;
--- ASSERT ERROR: the attributes of the two parts have different names.
+-- ASSERT ERROR: the attributes of the two parts have different names. STRUCT accepts that.
 WITH RECURSIVE r(o) AS (
   SELECT object('a', nullif(1, 0)) UNION ALL SELECT object('b', o.a + 1) FROM r WHERE o.a < 3)
 SELECT o FROM r;
+
+-- A CTE in a view and in an INSERT.
+CREATE TEMPORARY VIEW v AS
+  WITH t AS (SELECT id, o FROM src) SELECT x.o AS p, y.o.b FROM t x JOIN t y ON x.id = y.id;
+SELECT p, p.a, b FROM v;
+DROP VIEW v;
+CREATE TABLE testcat.tgt (o OBJECT<a: BIGINT, b: STRING>);
+WITH t AS (SELECT o FROM src WHERE o.a > 0) INSERT INTO testcat.tgt SELECT o FROM t;
+SELECT o FROM testcat.tgt;
+DROP TABLE testcat.tgt;
 
 DROP VIEW src;
