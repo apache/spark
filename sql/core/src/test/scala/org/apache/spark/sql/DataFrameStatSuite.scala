@@ -409,11 +409,16 @@ class DataFrameStatSuite extends SharedSparkSession {
   }
 
   test("crosstab with an unknown column fails with an unresolved column error") {
-    val df = Seq(("x", "y")).toDF("a", "b")
-    val error = intercept[AnalysisException] {
-      df.stat.crosstab("missing", "b").collect()
-    }
-    assert(error.getCondition === "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+    val df = Seq(("x", "y", "z")).toDF("a", "missin", "b")
+    checkError(
+      exception = intercept[AnalysisException] {
+        df.stat.crosstab("missing", "b").collect()
+      },
+      condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+      sqlState = "42703",
+      parameters = Map("objectName" -> "`missing`", "proposal" -> "`missin`, `a`, `b`"),
+      context = ExpectedContext(
+        fragment = "crosstab", callSitePattern = getCurrentClassCallSitePattern))
   }
 
   test("SPARK-62938: crosstab counts values that are not valid UTF-8") {

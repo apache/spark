@@ -171,8 +171,7 @@ object StatFunctions extends Logging {
       StringType,
       "crossTabulatePivotValue",
       Seq(ExpressionUtils.expression(col(col2).cast("string")))))
-    // Name a key "null" only when its input value is NULL. A non-NULL FILE cast reads its content
-    // or fails, so FILE needs no special handling.
+    // Name a key "null" only when its input value is NULL.
     def key(name: String, value: Column): Column =
       when(isnull(col(name)), "null").otherwise(value)
     val groupName = s"${col1}_$col2"
