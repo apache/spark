@@ -76,6 +76,11 @@ private[sql] class NestedDenseVectorUDT extends TestUDT.MyDenseVectorUDT {
   override def sqlType: DataType = new TestUDT.MyDenseVectorUDT
 }
 
+/** A UDT whose SQL type is another UDT, which is stored as a STRUCT. */
+private[sql] class NestedIntRowUDT extends ExampleIntRowUDT(1) {
+  override def sqlType: DataType = new ExampleIntRowUDT(1)
+}
+
 class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
     with ExpressionEvalHelper {
   import testImplicits._
@@ -436,15 +441,17 @@ class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
         // The test changes the sorts of the executed plan.
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
-      Seq[(DataType, Long => Any)](
+      val keys = Seq[(DataType, Long => Any)](
         (new NestedStringUDT, id => s"key$id"),
-        (new NestedDenseVectorUDT, id => new TestUDT.MyDenseVector(Array(id.toDouble)))
-      ).foreach { case (keyType, key) =>
+        (new NestedDenseVectorUDT, id => new TestUDT.MyDenseVector(Array(id.toDouble))),
+        (new NestedIntRowUDT, id => Row(id.toInt)))
+      // A full outer join keeps its own copy of the join keys.
+      for ((keyType, key) <- keys; joinType <- Seq("inner", "full_outer")) {
         def side(idColumn: String): DataFrame = spark.createDataFrame(
           spark.sparkContext.range(0L, numRows, numSlices = 4).map(id => Row(id, key(id))),
           new StructType().add(idColumn, LongType).add("key", keyType, nullable = false))
-        val plan = side("left_id").join(side("right_id"), "key").select("left_id", "right_id")
-          .queryExecution.executedPlan
+        val plan = side("left_id").join(side("right_id"), Seq("key"), joinType)
+          .select("left_id", "right_id").queryExecution.executedPlan
         assert(plan.exists {
           case stage: WholeStageCodegenExec => joinIsGenerated(stage.child)
           case _ => false
@@ -454,11 +461,12 @@ class UserDefinedTypeSuite extends SharedSparkSession with ParquetTest
         val spilled = plan.transform {
           case sort: SortExec => sort.copy(testSpillFrequency = 50)
         }
-        val pairs = spilled.executeCollectPublic().map(row => (row.getLong(0), row.getLong(1)))
+        val rows = spilled.executeCollectPublic()
         assert(spilled.collect { case s: SortExec => s.metrics("spillSize").value }.sum > 0)
-        assert(pairs.length == numRows, keyType)
-        val numWrongPairs = pairs.count { case (leftId, rightId) => leftId != rightId }
-        assert(numWrongPairs == 0, s"rows were joined to another key of type $keyType")
+        assert(rows.length == numRows, s"$joinType join on $keyType")
+        // An outer join returns NULL for the id of a side where it found no equal key.
+        val numWrongRows = rows.count(row => row.get(0) != row.get(1))
+        assert(numWrongRows == 0, s"$joinType join on $keyType")
       }
     }
   }
