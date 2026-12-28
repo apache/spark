@@ -19,6 +19,7 @@ package org.apache.spark.sql.connect.service
 
 import java.nio.file.Path
 import java.time.Duration
+import java.util.Collections
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentMap, TimeUnit}
 
 import scala.collection.mutable
@@ -28,7 +29,7 @@ import scala.util.Try
 
 import com.google.common.base.Ticker
 import com.google.common.cache.{Cache, CacheBuilder}
-import com.google.common.collect.Sets
+import com.google.common.collect.{MapMaker, Sets}
 
 import org.apache.spark.{SparkEnv, SparkException, SparkSQLException}
 import org.apache.spark.api.python.PythonFunction.PythonAccumulator
@@ -59,6 +60,10 @@ case class SessionKey(userId: String, sessionId: String)
  */
 case class SessionHolder(userId: String, sessionId: String, session: SparkSession)
     extends Logging {
+
+  // Weak keys compare plans by identity and do not keep a view or cached DataFrame alive.
+  private lazy val uuidFreePlans =
+    Collections.newSetFromMap(new MapMaker().weakKeys().makeMap[LogicalPlan, java.lang.Boolean]())
 
   // Cache which stores recently resolved logical plans to improve the performance of plan analysis.
   // Only plans that explicitly specify "cachePlan = true" in transformRelation will be cached.
@@ -637,8 +642,9 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     // before their arguments resolve. Check other expressions and plan outputs only once
     // they are resolved, including expressions in parsed WITH and WINDOW clauses.
     // If resolution or type inspection throws, require the preview for reuse as for a UUID.
-    // Skip subtrees that this cache has already checked with the preview off. Other plans
-    // retain the preview setting recorded at lookup.
+    // Skip a subtree only if an earlier check with the preview off found that exact plan
+    // instance free of UUID values. A plan whose check found a UUID or threw is checked
+    // again wherever it appears. Other plans retain the preview setting recorded at lookup.
     def uuidEnabled: Boolean = Option(session).exists(_.sessionState.conf.isUuidTypeEnabled)
     lazy val enabledAtLookup = uuidEnabled
 
@@ -660,8 +666,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       planCache match {
         case Some(cache) if planCacheEnabled && hasPlanId && enabledAtLookup == uuidEnabled =>
           val requiresPreview =
-            enabledAtLookup ||
-              Try(SessionHolder.containsUuid(plan, cache.asMap().values())).getOrElse(true)
+            enabledAtLookup || Try(SessionHolder.containsUuid(plan, uuidFreePlans))
+              .getOrElse(true)
           cache.put(rel, (requiresPreview, plan))
         case _ =>
       }
@@ -685,14 +691,11 @@ object SessionHolder {
 
   private def containsUuid(
       plan: LogicalPlan,
-      cached: java.util.Collection[(Boolean, LogicalPlan)]): Boolean = {
-    // A new plan often wraps the exact plan of an earlier request. Structural equality
-    // would traverse it again. Concurrent evictions only affect how much work we skip.
-    val checked = Sets.newIdentityHashSet[LogicalPlan]()
-    cached.asScala.foreach {
-      case (false, child) => checked.add(child)
-      case _ =>
-    }
+      uuidFreePlans: java.util.Set[LogicalPlan]): Boolean = {
+    // A view or server-side DataFrame can share a subtree across requests even if the
+    // subtree is never a cache entry. Remember checked instances for this session only.
+    // Structurally equal copies still need their own check.
+    val visited = Sets.newIdentityHashSet[LogicalPlan]()
 
     def hasUuidValue(expr: Expression): Boolean = expr match {
       // A Scala UDF's output encoder has already checked the preview at this point.
@@ -711,7 +714,7 @@ object SessionHolder {
     // If a resolution or type check throws (e.g. a MERGE action), the caller conservatively
     // treats the plan as holding a UUID instead of failing the request.
     def hasUuid(node: LogicalPlan): Boolean = {
-      if (checked.contains(node)) {
+      if (uuidFreePlans.contains(node) || !visited.add(node)) {
         false
       } else {
         node.expressions.exists(_.exists(hasUuidValue)) ||
@@ -727,7 +730,12 @@ object SessionHolder {
       }
     }
 
-    hasUuid(plan)
+    val found = hasUuid(plan)
+    // Publish nothing from a walk that found a UUID or stopped on an exception.
+    if (!found) {
+      uuidFreePlans.addAll(visited)
+    }
+    found
   }
 
   // The maximum number of distinct errors in the cache.

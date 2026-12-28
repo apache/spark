@@ -1775,6 +1775,31 @@ class UDFInHigherOrderFunctionTestsMixin:
 
 
 class UDFInHigherOrderFunctionTests(UDFInHigherOrderFunctionTestsMixin, ReusedSQLTestCase):
+    def test_uuid_arrow_lambda_rejected_during_analysis(self):
+        with (
+            self.sql_conf(
+                {
+                    "spark.sql.uuidType.enabled": True,
+                    "spark.sql.execution.pythonUDF.inHigherOrderFunction.enabled": True,
+                    "spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled": True,
+                }
+            ),
+            self.temp_func("arrow_type"),
+        ):
+            self.spark.udf.register(
+                "arrow_type", udf(lambda x: type(x).__name__, StringType(), useArrow=True)
+            )
+            # Classic Spark analyzes the query here. An execution-time error would be too late.
+            with self.assertRaises(AnalysisException) as err:
+                self.spark.sql(
+                    "SELECT transform(array(UUID '00112233-4455-6677-8899-aabbccddeeff'), "
+                    "x -> arrow_type(x))"
+                )
+            self.assertEqual(
+                err.exception.getCondition(), "UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF"
+            )
+            self.assertIn("arrow_type", err.exception.getMessageParameters()["funcName"])
+
     def test_uuid_lambda_legacy_conversion_changes(self):
         legacy = "spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled"
         with (

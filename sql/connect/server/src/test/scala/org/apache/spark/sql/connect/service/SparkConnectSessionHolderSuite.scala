@@ -35,7 +35,7 @@ import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, IsNull, LeafExpression, Literal, ScalarSubquery, Unevaluable}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalRelation, Project, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalRelation, LogicalPlan, Project, SubqueryAlias, UnresolvedCTERelation, UnresolvedWith}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.{PythonTestDepsChecker, SparkConnectTestUtils}
 import org.apache.spark.sql.connect.common.InvalidPlanInput
@@ -515,9 +515,12 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
 
   test("SPARK-62609: skip only previously checked plan instances in the UUID cache check") {
     var reads = 0
-    case class CountingPredicate() extends LeafExpression with Unevaluable {
+    case class CountingPredicate(unreadable: Boolean = false)
+        extends LeafExpression
+        with Unevaluable {
       override def nullable: Boolean = false
       override def dataType: DataType = {
+        if (unreadable) throw new UnsupportedOperationException("No data type")
         reads += 1
         BooleanType
       }
@@ -542,6 +545,42 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
           GlobalLimit(Literal(1), copy)
         }
         assert(reads > beforeCopy)
+
+        // The shared filter is never a cache entry, as with a view or a server-side DataFrame.
+        def checkSharedFilter(wrap: Filter => LogicalPlan): Unit = {
+          val shared = Filter(CountingPredicate(), LocalRelation())
+          val before = reads
+          holder.usePlanCache(buildRelation("first"), cachePlan = true)(_ => wrap(shared))
+          assert(reads > before)
+          val afterFirst = reads
+          holder.usePlanCache(buildRelation("second"), cachePlan = true) { _ =>
+            GlobalLimit(Literal(2), shared)
+          }
+          assert(reads == afterFirst)
+        }
+
+        checkSharedFilter(child => GlobalLimit(Literal(1), child))
+        checkSharedFilter { child =>
+          val query = Project(Seq(Alias(Literal(1), "i")()), child)
+          Project(Seq(Alias(ScalarSubquery(query), "nested")()), LocalRelation())
+        }
+        checkSharedFilter { child =>
+          val cte = UnresolvedCTERelation("v", SubqueryAlias("v", child))
+          UnresolvedWith(LocalRelation(), Seq(cte))
+        }
+
+        // A failed walk must not publish even the subtree visited before the failure.
+        val ordinary = Filter(CountingPredicate(), LocalRelation())
+        val bad = Filter(CountingPredicate(unreadable = true), LocalRelation())
+        val cte = UnresolvedCTERelation("bad", SubqueryAlias("bad", bad))
+        val plan = UnresolvedWith(ordinary, Seq(cte))
+        val rel = buildRelation("unreadable")
+        val before = reads
+        holder.usePlanCache(rel, cachePlan = true)(_ => plan)
+        assert(reads > before)
+        val afterFailure = reads
+        assert(holder.usePlanCache(rel, cachePlan = true)(_ => ordinary) eq ordinary)
+        assert(reads > afterFailure)
       }
     } finally {
       holder.close()
@@ -560,10 +599,12 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
         val nested = Project(Seq(Alias(ScalarSubquery(direct), "nested")()), child)
         val directRel = buildRelation("direct")
         val nestedRel = buildRelation("nested")
+        val limitRel = buildRelation("limit")
         holder.usePlanCache(directRel, cachePlan = true)(_ => direct)
         holder.usePlanCache(nestedRel, cachePlan = true)(_ => nested)
-        // The subquery is itself cached, but its tag requires the preview.
-        Seq(directRel, nestedRel).foreach { rel =>
+        holder.usePlanCache(limitRel, cachePlan = true)(_ => GlobalLimit(Literal(1), direct))
+        // The child is itself cached, but its tag requires the preview.
+        Seq(directRel, nestedRel, limitRel).foreach { rel =>
           val replacement = LocalRelation()
           assert(holder.usePlanCache(rel, cachePlan = true)(_ => replacement) eq replacement)
         }
