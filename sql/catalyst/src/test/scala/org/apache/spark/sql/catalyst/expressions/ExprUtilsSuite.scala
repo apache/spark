@@ -738,7 +738,8 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
     always.foreach(c => assert(!Modifier.isAbstract(c.getModifiers), c))
     assert(always.map(_.getSimpleName).sorted === Seq(
       "AbsOrNull", "And", "Coalesce", "Collate", "CollationKey", "Contains", "CreateArray",
-      "CreateNamedStruct", "DayName", "DayOfMonth", "DayOfWeek", "DayOfYear", "EndsWith",
+      "CreateNamedStruct", "CreateSqlObject", "DayName", "DayOfMonth", "DayOfWeek", "DayOfYear",
+      "EndsWith",
       "EqualNullSafe", "EqualTo", "GetArrayStructFields", "GetMapValue", "GetStructField",
       "GreaterThan", "GreaterThanOrEqual", "Hour", "In", "InSet", "InferredFilter", "IsNaN",
       "IsNotNull", "IsNull",

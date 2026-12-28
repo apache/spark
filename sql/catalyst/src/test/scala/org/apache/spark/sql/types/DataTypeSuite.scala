@@ -101,6 +101,31 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       "object<o:object<a:int,b:int,... 1 more fields>>")
   }
 
+  test("SPARK-62159: treeString shows the fields of an OBJECT") {
+    val inner = SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))
+    val schema = new StructType()
+      .add("o", SqlObjectType(Array(
+        StructField("s", new StructType().add("i", inner)),
+        StructField("arr", ArrayType(inner)))))
+      .add("e", SqlObjectType(Array.empty))
+    assert(schema.treeString ===
+      """root
+        | |-- o: object (nullable = true)
+        | |    |-- s: struct (nullable = true)
+        | |    |    |-- i: object (nullable = true)
+        | |    |    |    |-- x: integer (nullable = false)
+        | |    |-- arr: array (nullable = true)
+        | |    |    |-- element: object (containsNull = true)
+        | |    |    |    |-- x: integer (nullable = false)
+        | |-- e: object (nullable = true)
+        |""".stripMargin)
+    assert(schema.treeString(1) ===
+      """root
+        | |-- o: object (nullable = true)
+        | |-- e: object (nullable = true)
+        |""".stripMargin)
+  }
+
   test("SPARK-62155: DataType.fromDDL creates OBJECT only when enabled; fromJson is ungated") {
     val objectType = SqlObjectType(Array(
       StructField("a", IntegerType, nullable = false),

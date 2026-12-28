@@ -1,0 +1,249 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql
+
+import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StringType, StructField}
+
+/** Tests for the operators and functions that compare OBJECT values by hashing them. */
+class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession {
+
+  // The aggregate implementations and evaluation modes that a grouping key can go through.
+  private val aggregatePaths: Seq[(String, Seq[(String, String)])] = Seq(
+    "hash aggregate with codegen" -> Seq(
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+      SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString),
+    "hash aggregate without codegen" -> Seq(
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.NO_CODEGEN.toString),
+    "hash aggregate with sort fallback" -> Seq(
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      "spark.sql.TungstenAggregate.testFallbackStartsAt" -> "0, 1"),
+    "object hash aggregate" -> Seq("spark.sql.test.forceApplyObjectHashAggregate" -> "true"),
+    "sort aggregate" -> Seq(
+      SQLConf.USE_HASH_AGG.key -> "false", SQLConf.USE_OBJECT_HASH_AGG.key -> "false"))
+
+  private def withObjectConf(pairs: (String, String)*)(f: => Unit): Unit = {
+    val conf = Seq(
+      SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+      SQLConf.CASE_SENSITIVE.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "3")
+    withSQLConf(conf ++ pairs: _*)(f)
+  }
+
+  private def onEachPath(f: => Unit): Unit = aggregatePaths.foreach { case (name, conf) =>
+    withClue(s"$name: ")(withObjectConf(conf: _*)(f))
+  }
+
+  /** Creates a view with the columns `id` and `o`, where `o` is `expr` over `id`. */
+  private def withObjects(numRows: Int, expr: String)(f: => Unit): Unit = {
+    withTempView("t") {
+      withObjectConf() {
+        spark.range(0, numRows, 1, 2).selectExpr("CAST(id AS INT) AS id")
+          .selectExpr("id", s"$expr AS o").createOrReplaceTempView("t")
+      }
+      f
+    }
+  }
+
+  test("SPARK-62162: GROUP BY and DISTINCT compare OBJECT values by their attributes") {
+    withObjects(6,
+        "IF(id = 5, NULL, object('a', id % 2, 's', IF(id % 2 = 0, NULL, 'x')))") {
+      onEachPath {
+        val grouped = sql("SELECT o, count(*), sum(id) FROM t GROUP BY o")
+        checkAnswer(grouped, Seq(Row(Row(0, null), 3, 6), Row(Row(1, "x"), 2, 4), Row(null, 1, 5)))
+        assert(grouped.schema.head.dataType === SqlObjectType(Array(
+          StructField("a", IntegerType), StructField("s", StringType))))
+        checkAnswer(sql("SELECT DISTINCT o FROM t"),
+          Seq(Row(Row(0, null)), Row(Row(1, "x")), Row(null)))
+        checkAnswer(spark.table("t").select("o").dropDuplicates("o"),
+          Seq(Row(Row(0, null)), Row(Row(1, "x")), Row(null)))
+        checkAnswer(sql("SELECT count(DISTINCT o) FROM t"), Row(2))
+        checkAnswer(
+          sql("SELECT count(DISTINCT o), count(DISTINCT id % 3), sum(id) FROM t"), Row(2, 3, 15))
+        checkAnswer(
+          sql("SELECT o.a, count(*) FROM t GROUP BY o HAVING o.s = 'x'"), Row(1, 2))
+        checkAnswer(
+          sql("SELECT o, grouping(o), count(*) FROM t GROUP BY ROLLUP (o)"),
+          Seq(Row(Row(0, null), 0, 3), Row(Row(1, "x"), 0, 2), Row(null, 0, 1), Row(null, 1, 6)))
+      }
+    }
+  }
+
+  test("SPARK-62162: GROUP BY compares nested and empty OBJECT values") {
+    Seq(
+      "object('n', object('a', id % 2))" -> Seq(Row(Row(0)), Row(Row(1))),
+      "array(object('a', id % 2), NULL)" -> Seq(Seq(Row(0), null), Seq(Row(1), null)),
+      "named_struct('o', object('a', id % 2))" -> Seq(Row(Row(0)), Row(Row(1)))
+    ).foreach { case (expr, keys) =>
+      withObjects(4, expr) {
+        onEachPath {
+          checkAnswer(sql("SELECT o, count(*) FROM t GROUP BY o"), keys.map(Row(_, 2)))
+        }
+      }
+    }
+    withObjects(4, "object()") {
+      onEachPath {
+        checkAnswer(sql("SELECT o, count(*) FROM t GROUP BY o"), Row(Row(), 4))
+      }
+    }
+  }
+
+  test("SPARK-62162: grouping normalizes FLOAT and DOUBLE attributes") {
+    Seq(
+      "object('d', d, 'f', CAST(d AS FLOAT))",
+      "object('n', object('d', array(d)))",
+      "array(object('d', d))").foreach { expr =>
+      withTempView("t") {
+        withObjectConf() {
+          // An IF over 0.0 and -0.0 would not do: the optimizer replaces it with one of the two.
+          sql(s"SELECT $expr AS o FROM VALUES (0.0D), (-0.0D), (0.0D) AS v(d)")
+            .createOrReplaceTempView("t")
+        }
+        onEachPath {
+          Seq("SELECT count(*) FROM (SELECT o FROM t GROUP BY o)",
+              "SELECT count(DISTINCT o) FROM t",
+              "SELECT size(collect_set(o)) FROM t",
+              "SELECT size(collect_union(array(o))) FROM t").foreach { query =>
+            withClue(s"$expr, $query: ")(checkAnswer(sql(query), Row(1)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62162: normalizing FLOAT and DOUBLE attributes keeps the type of an OBJECT") {
+    withTempView("k") {
+      withObjectConf() {
+        // `s` is nullable and its field is not. Normalizing `s` makes the field nullable.
+        spark.range(3).selectExpr("id", "IF(id = 9, NULL, named_struct('d', id * 0.0D)) AS s")
+          .createOrReplaceTempView("k")
+      }
+      onEachPath {
+        checkAnswer(sql("SELECT count(DISTINCT IF(id = 2, NULL, object('s', s))) FROM k"), Row(1))
+        checkAnswer(sql("SELECT count(DISTINCT array(object('s', s), NULL)) FROM k"), Row(1))
+        checkAnswer(
+          sql("""SELECT count(*) FROM k a JOIN k b
+              |ON IF(a.id = 1, NULL, object('s', a.s)) = object('s', b.s)""".stripMargin),
+          Row(6))
+      }
+    }
+  }
+
+  test("SPARK-62162: grouping compares MAP attributes regardless of the entry order") {
+    val entries = "IF(id = 0, map('a', 1, 'b', 2), map('b', 2, 'a', 1))"
+    Seq(s"object('m', $entries)", s"array(object('m', $entries))",
+        s"IF(id = 2, NULL, object('n', object('m', $entries)))").foreach { expr =>
+      withObjects(3, expr) {
+        onEachPath {
+          val groups = if (expr.contains("NULL")) 2 else 1
+          checkAnswer(sql("SELECT count(*) FROM (SELECT o FROM t GROUP BY o)"), Row(groups))
+          checkAnswer(sql("SELECT count(DISTINCT o) FROM t"), Row(1))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62162: sorting the entries of a MAP keeps the type of an OBJECT") {
+    withTempView("k") {
+      withObjectConf() {
+        // `s` is nullable and its field is not.
+        sql("""SELECT id, IF(id = 9, NULL, named_struct('m', m)) AS s
+            |FROM VALUES (0, map('a', 1, 'b', 2)), (1, map('b', 2, 'a', 1)) AS v(id, m)
+            |""".stripMargin).createOrReplaceTempView("k")
+      }
+      onEachPath {
+        Seq("s", "array(s)").foreach { key =>
+          withClue(s"$key: ")(checkAnswer(
+            sql(s"SELECT IF(count(*) > 5, NULL, object('w', $key)) IS NULL FROM k GROUP BY $key"),
+            Row(false)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62162: grouping compares STRING attributes under their collation") {
+    val lcase = "CAST(IF(id = 0, 'A', 'a') AS STRING COLLATE UTF8_LCASE)"
+    Seq(s"object('s', $lcase)", s"object('n', array(object('s', $lcase)))").foreach { expr =>
+      withObjects(3, expr) {
+        onEachPath {
+          Seq("SELECT count(*) FROM (SELECT o FROM t GROUP BY o)",
+              "SELECT count(DISTINCT o) FROM t",
+              "SELECT size(collect_set(o)) FROM t",
+              "SELECT approx_count_distinct(o) FROM t").foreach { query =>
+            withClue(s"$expr, $query: ")(checkAnswer(sql(query), Row(1)))
+          }
+        }
+      }
+    }
+    // 'b' is the most frequent value only when 'b' and 'B' count as one; otherwise 'a' is.
+    withObjects(7, "object('s', CAST(substr('aaabBbB', id + 1, 1) AS STRING COLLATE UTF8_LCASE))") {
+      onEachPath {
+        checkAnswer(sql("SELECT lower(mode(o).s) FROM t"), Row("b"))
+      }
+    }
+  }
+
+  test("SPARK-62162: aggregate functions that deduplicate OBJECT values") {
+    withObjects(5, "IF(id = 4, NULL, object('a', id % 2, 'b', object('c', 'x')))") {
+      onEachPath {
+        checkAnswer(sql("SELECT size(collect_set(o)), approx_count_distinct(o) FROM t"), Row(2, 2))
+        checkAnswer(sql("SELECT mode(o) FROM t WHERE id <> 1"), Row(Row(0, Row("x"))))
+        checkAnswer(sql("SELECT size(collect_union(array(o, o))) FROM t"), Row(2))
+      }
+    }
+  }
+
+  test("SPARK-62162: aggregate functions compare VARIANT attributes by value") {
+    val variant = "parse_json(IF(id = 0, '1.0', '1'))"
+    withObjects(3, s"IF(id = 2, NULL, object('v', $variant, 'n', id * 0))") {
+      onEachPath {
+        checkAnswer(sql("SELECT size(collect_set(o)) FROM t"), Row(1))
+        checkAnswer(sql("SELECT size(collect_union(array(o))) FROM t"), Row(1))
+        checkAnswer(sql("SELECT to_json(mode(o).v) FROM t"), Row("1"))
+        Seq("SELECT count(*) FROM t GROUP BY o" -> "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+            "SELECT DISTINCT o FROM t" -> "UNSUPPORTED_FEATURE.SET_OPERATION_ON_VARIANT_TYPE")
+            .foreach { case (query, condition) =>
+          assert(intercept[AnalysisException](sql(query)).getCondition === condition)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62162: set operations and repartitioning on OBJECT values") {
+    withObjects(6, "IF(id = 5, NULL, object('a', id % 3))") {
+      onEachPath {
+        checkAnswer(sql("SELECT o FROM t UNION SELECT o FROM t"),
+          Seq(Row(Row(0)), Row(Row(1)), Row(Row(2)), Row(null)))
+        checkAnswer(sql("SELECT o FROM t INTERSECT SELECT o FROM t WHERE id >= 4"),
+          Seq(Row(Row(1)), Row(null)))
+        checkAnswer(sql("SELECT o FROM t EXCEPT SELECT o FROM t WHERE id >= 4"),
+          Seq(Row(Row(0)), Row(Row(2))))
+        // Equal values are in the same partition.
+        checkAnswer(
+          sql("""SELECT o, count(DISTINCT p) FROM
+              |  (SELECT o, spark_partition_id() AS p FROM (SELECT o FROM t DISTRIBUTE BY o))
+              |GROUP BY o""".stripMargin),
+          Seq(Row(Row(0), 1), Row(Row(1), 1), Row(Row(2), 1), Row(null, 1)))
+      }
+    }
+  }
+}

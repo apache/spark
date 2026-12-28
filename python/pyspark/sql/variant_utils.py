@@ -21,6 +21,7 @@ import decimal
 import json
 import math
 import struct
+import uuid
 from array import array
 from typing import Any, Callable, Dict, List, NamedTuple, Tuple
 from zoneinfo import ZoneInfo
@@ -109,6 +110,8 @@ class VariantUtils:
     # Long string value. The content is (4-byte little-endian unsigned integer representing the
     # string size) + (size bytes of string content).
     LONG_STR = 16
+    # UUID values contain 16 bytes in big-endian order.
+    UUID = 20
 
     VERSION = 1
     # The lower 4 bits of the first metadata byte contain the version.
@@ -378,6 +381,8 @@ class VariantUtils:
             return datetime.datetime
         elif type_info == VariantUtils.LONG_STR:
             return str
+        elif type_info == VariantUtils.UUID:
+            return uuid.UUID
         raise PySparkValueError(errorClass="MALFORMED_VARIANT", messageParameters={})
 
     @classmethod
@@ -423,7 +428,7 @@ class VariantUtils:
                 return cls._decimal_to_json(value)
             if isinstance(value, datetime.datetime):
                 return '"' + cls._timestamp_to_json(value) + '"'
-            if isinstance(value, datetime.date):
+            if isinstance(value, (datetime.date, uuid.UUID)):
                 return '"' + str(value) + '"'
             return str(value)
 
@@ -590,6 +595,9 @@ class VariantUtils:
             return cls._get_date(value, pos)
         elif variant_type is datetime.datetime:
             return cls._get_timestamp(value, pos, zone_id)
+        elif variant_type is uuid.UUID:
+            cls._check_index(pos + 16, len(value))
+            return uuid.UUID(bytes=bytes(value[pos + 1 : pos + 17]))
         else:
             raise PySparkValueError(errorClass="MALFORMED_VARIANT", messageParameters={})
 

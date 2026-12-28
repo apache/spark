@@ -16,6 +16,12 @@
 
 lexer grammar SqlBaseLexer;
 
+tokens {
+  // A `?` that directly follows a name while optional references are enabled. Set by the action
+  // of QUESTION, see `isOptionalReferenceMarker`.
+  QUESTION_WITH_OPTIONAL_REFERENCES
+}
+
 @header {
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -188,8 +194,8 @@ import java.util.Deque;
   }
 
   /**
-   * Returns true if the `?` at the start of the current token directly follows a name, without
-   * whitespace or a comment in between, while optional references are enabled. Such a `?` is a
+   * Returns true if the current token, a `?`, directly follows a name, without whitespace or a
+   * comment in between, while optional references are enabled. Such a `?` is a
    * QUESTION_WITH_OPTIONAL_REFERENCES token. Where the grammar reads a reference before it, it
    * marks the name as optional, as in `x?`, `s.f?`, `:p?` and `IDENTIFIER(e)?`. Elsewhere, as in
    * `CASE?`, it is a positional parameter marker. Any other `?` is a QUESTION token, a positional
@@ -207,7 +213,10 @@ import java.util.Deque;
    *
    * The lexer decides this as it creates the token, so that the main parser and the parameter
    * substitution see the same tokens, and so that the state that the parser changes in the lexer
-   * as it goes (see `complex_type_level_counter`) is taken into account.
+   * as it goes (see `complex_type_level_counter`) is taken into account. It is called in the
+   * action of QUESTION, once the `?` is matched, where `_input` is already past the `?`, so it
+   * must not read `_input`. It reads only the fields that `emit` sets from the previous tokens
+   * (which the lexer created with that state), `_tokenStartCharIndex` and the settings.
    */
   public boolean isOptionalReferenceMarker() {
     if (!optional_references_enabled || previousTokenStopIndex + 1 != _tokenStartCharIndex) {
@@ -767,10 +776,15 @@ ARROW: '->';
 FAT_ARROW : '=>';
 HENT_START: '/*+';
 HENT_END: '*/';
-// A `?` that directly follows a name while optional references are enabled, see
-// `isOptionalReferenceMarker`. Any other `?` is a positional parameter marker.
-QUESTION_WITH_OPTIONAL_REFERENCES: {isOptionalReferenceMarker()}? '?';
-QUESTION: '?';
+// While optional references are enabled, a `?` that directly follows a name is a
+// QUESTION_WITH_OPTIONAL_REFERENCES token, see `isOptionalReferenceMarker`. Any other `?` token is
+// a QUESTION token, as it is without optional references. The type is set in an action and not
+// chosen with a semantic predicate: ANTLR does not cache the start state of a lexer mode, or an
+// edge into a lexer DFA state, when a semantic predicate can be reached from that state without
+// consuming another character, which makes lexing much slower.
+// See the test in `OptionalReferencesParserSuite`:
+// "SPARK-63057: the lexer caches the start states and their edges on first characters".
+QUESTION: '?' { if (isOptionalReferenceMarker()) setType(QUESTION_WITH_OPTIONAL_REFERENCES); };
 
 STRING_LITERAL
     : '\'' ( ~('\''|'\\') | ('\\' .) | ('\'' '\'') )* '\''
