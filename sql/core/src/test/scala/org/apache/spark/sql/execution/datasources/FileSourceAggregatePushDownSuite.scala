@@ -717,7 +717,7 @@ trait FileSourceAggregatePushDownSuite
     }
   }
 
-  private def checkPushedInfo(df: DataFrame, expectedPlanFragment: String): Unit = {
+  protected def checkPushedInfo(df: DataFrame, expectedPlanFragment: String): Unit = {
     df.queryExecution.optimizedPlan.collect {
       case _: DataSourceV2ScanRelation =>
         checkKeywordsExistsInExplain(df, expectedPlanFragment)
@@ -768,6 +768,46 @@ class ParquetV2AggregatePushDownSuite extends ParquetAggregatePushDownSuite {
               exception = interceptAggPushDownError("SELECT count(i) FROM t"),
               condition = "PARQUET_AGGREGATE_PUSH_DOWN_UNSUPPORTED.NO_NUM_NULLS",
               parameters = Map("filePath" -> ".*", "config" -> aggPushDownEnabledKey))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63348: aggregate push-down MIN and MAX of FLOAT and DOUBLE with NaN") {
+    // Each inner sequence is written to its own file.
+    val cases = Seq(
+      Seq(Seq("0.0", "'NaN'", "1.5")) -> ("0.0", "'NaN'"),
+      Seq(Seq("-1.0", "'NaN'")) -> ("-1.0", "'NaN'"),
+      Seq(Seq("'NaN'", "'NaN'")) -> ("'NaN'", "'NaN'"),
+      Seq(Seq("'NaN'", "NULL")) -> ("'NaN'", "'NaN'"),
+      Seq(Seq("1.0", "2.0"), Seq("'NaN'", "-3.0")) -> ("-3.0", "'NaN'"),
+      Seq(Seq("1.0", "2.0"), Seq("'NaN'")) -> ("1.0", "'NaN'"),
+      Seq(Seq("1.0", "NULL"), Seq("-2.0")) -> ("-2.0", "1.0"))
+    Seq("FLOAT", "DOUBLE").foreach { dataType =>
+      cases.foreach { case (files, (expectedMin, expectedMax)) =>
+        withClue(s"$dataType $files: ") {
+          withTempPath { dir =>
+            val path = dir.getCanonicalPath
+            files.foreach { values =>
+              val rows = values.map(v => s"(CAST($v AS $dataType))").mkString(", ")
+              sql(s"SELECT * FROM VALUES $rows AS t(v)")
+                .coalesce(1).write.mode("append").parquet(path)
+            }
+            withTempView("t") {
+              spark.read.parquet(path).createOrReplaceTempView("t")
+              val query = "SELECT min(v), max(v) FROM t"
+              val expected = sql(
+                s"SELECT CAST($expectedMin AS $dataType), CAST($expectedMax AS $dataType)")
+              withSQLConf(aggPushDownEnabledKey -> "false") {
+                checkAnswer(sql(query), expected)
+              }
+              withSQLConf(aggPushDownEnabledKey -> "true") {
+                val df = sql(query)
+                checkPushedInfo(df, "PushedAggregation: [MIN(v), MAX(v)]")
+                checkAnswer(df, expected)
+              }
+            }
           }
         }
       }
