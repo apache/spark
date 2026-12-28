@@ -210,6 +210,26 @@ class SqlObjectOrderingSuite
     }
   }
 
+  test("SPARK-62161: PIVOT and CLUSTER BY on OBJECT values") {
+    withObjects("object('a', 2)", "object('a', 1)", "object('a', 2)", "NULL") {
+      withAndWithoutCodegen {
+        // The values of the PIVOT have exactly the type of the column.
+        checkAnswer(
+          sql("SELECT * FROM t PIVOT (count(id) FOR o IN (object('a', 1), object('a', 2) AS two))"),
+          Row(1, 2))
+        // Equal values are in one partition, next to each other.
+        val rows = sql("SELECT spark_partition_id(), o FROM (SELECT o FROM t CLUSTER BY o)")
+          .collect().toSeq
+        assert(rows.map(_.get(1)).toSet === Set(null, Row(1), Row(2)))
+        assert(rows.filter(_.get(1) == Row(2)).map(_.getInt(0)).distinct.length === 1)
+        rows.groupBy(_.getInt(0)).values.foreach { partition =>
+          val keys = partition.map(r => Option(r.getStruct(1)).map(_.getInt(0)))
+          assert(keys === keys.sorted)
+        }
+      }
+    }
+  }
+
   test("SPARK-62161: range partitioning by OBJECT values") {
     withTempView("r") {
       withObjectConf() {

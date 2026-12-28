@@ -1,5 +1,6 @@
 --SET spark.sql.objectType.enabled=true
 --SET spark.sql.caseSensitive=false
+--SET spark.sql.catalog.testcat=org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 
 -- ASSERT: empty OBJECT is allowed.
 SELECT typeof(CAST(NULL AS OBJECT<>));
@@ -38,6 +39,126 @@ SET spark.sql.objectType.enabled=true;
 DESCRIBE QUERY SELECT object('a', 1, 'n', object('x', 'y')) AS o;
 EXPLAIN EXTENDED SELECT object('a', 1, 'n', object('x', 'y')) AS o;
 EXPLAIN EXTENDED SELECT CAST(NULL AS OBJECT<firstname STRING, `last name` STRING>) AS o;
+
+-- OBJECT_APPEND appends new attributes and updates existing attributes in place.
+SET spark.sql.objectType.enabled=true;
+SET spark.sql.caseSensitive=false;
+SELECT object_append(object('a', 1, 'b', 'x'), 'c', 2L);
+SELECT typeof(object_append(object('a', 1, 'b', 'x'), concat('C', 'amel'), 2.0));
+SELECT object_append(object(), 'a', 1);
+SELECT typeof(object_append(object(), 'a', CAST(NULL AS INT)));
+SELECT object_append(object('a', 1, 'nested', object('x', 2)), 'b', CAST(NULL AS STRING));
+SELECT object_append(CAST(NULL AS OBJECT<a INT, b STRING>), 'c', 3);
+SELECT object_append(object('a', 1, 'b', 'x'), 'A', 9L, true);
+SELECT typeof(object_append(object('a', 1, 'b', 'x'), 'A', 9L, true));
+SELECT object_append(object('a', 1, 'b', 'x'), 'a', CAST(NULL AS INT), true);
+SELECT typeof(object_append(
+  CAST(NULL AS OBJECT<a INT NOT NULL, b STRING>), 'a', 9, true));
+SELECT object_append(object('Camel', 1, 'tail', 2), 'camel', 3, true);
+SELECT object_append(object('n', object('x', 1)), 'n', object('x', CAST(NULL AS INT)), true);
+SELECT object_append(object('n', object('x', CAST(NULL AS INT))), 'n', object('x', 1), true);
+SELECT object_append(object('n', array(1)), 'n', array(CAST(NULL AS INT)), true);
+SELECT object_append(object('n', array(1)), 'n', array(2L, NULL), true);
+SELECT object_append(object(), 'a', id) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_append(object('x', id), 'b', 1) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_append(object(), 's', s) FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s;
+SELECT object_append(object(), 'n', array(id)) FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_append(object('n', array(1)), 'n', array(id), true) FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_append(object('s', named_struct('x', 1)), 's', named_struct('x', id), true)
+  FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+-- Without grouping sets, an update keeps the declared element nullability.
+SELECT object('n', array(1)) UNION ALL
+  SELECT object_append(object('n', array(1)), 'n', array(2L), true);
+-- ASSERT ERROR: the value cannot be cast to the attribute type.
+SELECT object_append(object('s', named_struct('x', 1)), 's', named_struct('x', array(1)), true);
+
+-- ASSERT ERROR: an update cast follows ANSI mode.
+SET spark.sql.ansi.enabled=true;
+SELECT object_append(object('a', 1), 'a', 'x', true);
+SELECT object_append(object('a', 1), 'a', 3000000000L, true);
+-- In LEGACY mode, the same casts return NULL and wrap around.
+SET spark.sql.ansi.enabled=false;
+SELECT object_append(object('a', 1), 'a', 'x', true);
+SELECT object_append(object('a', 1), 'a', 3000000000L, true);
+SELECT typeof(object_append(object('n', array(1)), 'n', array('2'), true));
+SET spark.sql.ansi.enabled=true;
+
+-- ASSERT ERROR: existing attributes require updateFlag=true.
+SELECT object_append(object('a', 1), 'a', 2);
+SELECT object_append(object('a', 1), 'a', 2, false);
+
+-- ASSERT ERROR: replacement values must cast to the existing attribute type.
+SELECT object_append(object('a', 1), 'a', array(2), true);
+
+-- ASSERT ERROR: exactly three or four arguments are required.
+SELECT object_append(object('a', 1), 'b');
+SELECT object_append(object('a', 1), 'b', 2, false, true);
+
+-- ASSERT ERROR: the first argument must be OBJECT.
+SELECT object_append(named_struct('a', 1), 'b', 2);
+
+-- ASSERT ERROR: keys must be non-null, nonempty foldable strings.
+SELECT object_append(object('a', 1), k, 2) FROM VALUES ('b') AS t(k);
+SELECT object_append(object('a', 1), NULL, 2);
+SELECT object_append(object('a', 1), '', 2);
+SELECT object_append(object('a', 1), 1, 2);
+
+-- ASSERT ERROR: updateFlag must be a non-null foldable BOOLEAN.
+SELECT object_append(object('a', 1), 'a', 2, f) FROM VALUES (true) AS t(f);
+SELECT object_append(object('a', 1), 'a', 2, NULL);
+SELECT object_append(object('a', 1), 'b', 2, CAST(NULL AS BOOLEAN));
+SELECT object_append(object('a', 1), 'a', 2, 1);
+SELECT object_append(object('a', 1), 'a', 2, rand() > 0.5);
+
+SET spark.sql.caseSensitive=true;
+SELECT object_append(object('Camel', 1), 'camel', 2, true);
+SELECT object_append(object('Camel', 1), 'Camel', 2, true);
+
+-- ASSERT ERROR: OBJECT_APPEND is feature gated even when its input is not OBJECT.
+SET spark.sql.objectType.enabled=false;
+SELECT object_append(named_struct('a', 1), 'b', 2);
+
+-- OBJECT_PICK projects source attributes in key order and preserves OBJECT identity.
+SET spark.sql.objectType.enabled=true;
+SET spark.sql.caseSensitive=false;
+SELECT object_pick(object('a', 1, 'b', 'x'), 'b', 'a');
+SELECT typeof(object_pick(object('a', 1, 'b', 'x'), 'b', 'a'));
+SELECT typeof(object_pick(object('Camel', 1, 'b', 2), 'camel'));
+SELECT object_pick(
+  object('a', CAST(NULL AS INT), 'nested', object('x', 2)), 'nested', 'a');
+SELECT object_pick(CAST(NULL AS OBJECT<a INT, b STRING>), 'b');
+-- Attributes that ROLLUP makes nullable.
+SELECT object_pick(object('x', id, 'y', 1), 'y', 'x') FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_pick(object('s', s), 's') FROM VALUES ('q') t(s) GROUP BY ROLLUP(s) ORDER BY s;
+-- A nested OBJECT attribute that ROLLUP makes nullable.
+SELECT object_pick(object('n', object('x', id)), 'n') FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_pick(object('n', array(object('x', id))), 'n') FROM range(2) GROUP BY ROLLUP(id)
+  ORDER BY id;
+
+-- ASSERT ERROR: at least one key is required.
+SELECT object_pick(object('a', 1));
+
+-- ASSERT ERROR: keys must resolve once, be unique, and be nonempty foldable strings.
+SELECT object_pick(object('a', 1), 'missing');
+SELECT object_pick(object('a', 1), 'a', 'A');
+SELECT object_pick(object('a', 1), k) FROM VALUES ('a') AS t(k);
+SELECT object_pick(object('a', 1), NULL);
+SELECT object_pick(object('a', 1), '');
+SELECT object_pick(object('a', 1), 1);
+
+-- ASSERT ERROR: the first argument must be OBJECT.
+SELECT object_pick(named_struct('a', 1), 'a');
+
+SET spark.sql.caseSensitive=true;
+SELECT object_pick(object('A', 1, 'a', 2), 'a', 'A');
+-- ASSERT ERROR: differently cased keys do not resolve in case-sensitive mode.
+SELECT object_pick(object('a', 1), 'A');
+
+-- ASSERT ERROR: OBJECT_PICK is feature gated even when its input is not OBJECT.
+SET spark.sql.objectType.enabled=false;
+SELECT object_pick(named_struct('a', 1), 'a');
 
 -- Equality compares OBJECT values whose attribute names match in order (SPARK-62160).
 SET spark.sql.objectType.enabled=true;
@@ -130,6 +251,37 @@ SELECT l.id
     ON object('a', IF(1 = 1, l.id, NULL)) = object('a', IF(r.id = 1, NULL, r.id))
   ORDER BY l.id;
 
+-- GROUP BY and DISTINCT compare OBJECT values by their attributes (SPARK-62162).
+SET spark.sql.objectType.enabled=true;
+SET spark.sql.caseSensitive=false;
+CREATE TEMPORARY VIEW object_groups AS
+  SELECT v, object('a', v, 's', s) AS o
+  FROM VALUES (1, 'x'), (1, 'x'), (2, NULL), (2, NULL), (2, 'x') AS t(v, s);
+SELECT o, count(*) FROM object_groups GROUP BY o;
+SELECT o.a, count(*) FROM object_groups GROUP BY o HAVING o.s = 'x';
+SELECT o.a, count(*) FROM object_groups GROUP BY o.a;
+SELECT DISTINCT o FROM object_groups;
+SELECT count(DISTINCT o), count(DISTINCT v) FROM object_groups;
+SELECT o FROM object_groups UNION SELECT o FROM object_groups;
+SELECT array(o), count(*) FROM object_groups GROUP BY array(o);
+SELECT hash(o) = hash(named_struct('a', o.a, 's', o.s)) FROM object_groups WHERE v = 1;
+-- ASSERT: a NULL OBJECT and an OBJECT with NULL attributes are different groups.
+SELECT o, count(*)
+  FROM VALUES (object('a', CAST(NULL AS INT))), (NULL), (NULL) AS t(o) GROUP BY o;
+-- ASSERT: equal attribute values are in one group.
+SELECT o, count(*) FROM (SELECT object('d', d) AS o FROM VALUES (0.0D), (-0.0D) AS t(d)) GROUP BY o;
+SELECT o, count(*) FROM (SELECT object('m', m) AS o
+  FROM VALUES (map('a', 1, 'b', 2)), (map('b', 2, 'a', 1)) AS t(m)) GROUP BY o;
+SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
+  FROM VALUES ('a'), ('A') AS t(s)) GROUP BY o;
+-- ASSERT ERROR: an OBJECT is not determined by one of its attributes.
+SELECT o FROM object_groups GROUP BY o.a;
+-- ASSERT ERROR: a VARIANT attribute cannot be grouped.
+SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o;
+-- ASSERT ERROR: a window partition is sorted, and OBJECT has no ordering.
+SELECT count(*) OVER (PARTITION BY o) FROM object_groups;
+DROP VIEW object_groups;
+
 -- NULLIF and USING with OBJECT equality.
 SELECT NULLIF(object('a', 1), object('a', 1)), NULLIF(object('a', 1), object('a', 2));
 SELECT o FROM (SELECT object('a', 1) AS o) l JOIN (SELECT object('a', 1L) AS o) r USING (o);
@@ -140,6 +292,50 @@ SELECT named_struct('o', object('a', 1)) < named_struct('o', object('a', 2));
 SELECT array(object('a', 1)) = array(object('A', 1L));
 -- ASSERT ERROR: attribute names have to match there too.
 SELECT array(object('a', 1)) = array(object('b', 1));
+
+-- ASSERT: to_variant_object converts an OBJECT like a STRUCT, at any depth.
+SELECT to_json(to_variant_object(object(
+  'a', 1,
+  'nested', object('x', 2),
+  'array', array(object('x', 3)),
+  'map', map('k', object('x', 4)),
+  'struct', named_struct('o', object('x', 5)),
+  'null', CAST(NULL AS STRING))));
+SELECT to_json(to_variant_object(object()));
+SELECT to_variant_object(CAST(NULL AS OBJECT<a INT>)) IS NULL;
+SELECT to_json(variant_from_arrays(array('o'), array(object('a', 1))));
+SELECT to_json(variant_from_entries(array(named_struct('k', 'o', 'v', object('a', 1)))));
+
+-- ASSERT: a VARIANT object converts to an OBJECT by attribute name.
+SELECT CAST(
+  parse_json('{"a":1,"b":"x","nested":{"y":2},"extra":true}')
+  AS OBJECT<b STRING, a INT, nested OBJECT<y INT>, missing INT>);
+SELECT typeof(CAST(parse_json('{"a":1}') AS OBJECT<a INT>));
+SELECT CAST(parse_json('{"A":1}') AS OBJECT<a INT>);
+SELECT CAST(parse_json('null') AS OBJECT<a INT>);
+SELECT CAST(parse_json('[{"a":1}]') AS ARRAY<OBJECT<a INT>>);
+SELECT variant_get(parse_json('{"a":1,"extra":true}'), '$', 'OBJECT<a INT, missing INT>');
+SELECT try_variant_get(parse_json('{"a":"bad"}'), '$', 'OBJECT<a INT>');
+SELECT TRY_CAST(parse_json('{"a":"bad","b":"x"}') AS OBJECT<a INT, b STRING>);
+SELECT TRY_CAST(parse_json('[]') AS OBJECT<a INT>);
+
+-- ASSERT ERROR: a value that does not convert to the attribute type is rejected.
+SELECT CAST(parse_json('{"a":"bad"}') AS OBJECT<a INT>);
+-- ASSERT ERROR: a missing attribute cannot fill a NOT NULL attribute.
+SELECT CAST(parse_json('{}') AS OBJECT<a INT NOT NULL>);
+
+-- ASSERT ERROR: CHAR and VARCHAR attributes are not supported as cast targets yet.
+SELECT CAST(parse_json('{"c":"ab"}') AS OBJECT<c CHAR(4)>);
+
+-- ASSERT ERROR: like a STRUCT, an OBJECT does not cast to VARIANT.
+SELECT CAST(object('a', 1) AS VARIANT);
+SELECT CAST(array(object('a', 1)) AS VARIANT);
+
+-- ASSERT ERROR: OBJECT and MAP do not cast to each other, at any depth.
+SELECT CAST(object('a', 1) AS MAP<STRING, INT>);
+SELECT CAST(map('a', 1) AS OBJECT<a INT>);
+SELECT CAST(array(object('a', 1)) AS ARRAY<MAP<STRING, INT>>);
+SELECT CAST(array(map('a', 1)) AS ARRAY<OBJECT<a INT>>);
 
 -- Field access reads OBJECT attributes as STRUCT fields.
 SET spark.sql.objectType.enabled=true;
@@ -202,3 +398,122 @@ SELECT arr[0].s = 'a', element_at(arr, 1).s = 'a', coalesce(arr[0], arr[0]).s = 
 
 -- ASSERT ERROR: combining whole OBJECT values with different collations reports the operator mismatch.
 SELECT coalesce(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)), object('s', 'x'));
+
+-- ASSERT: OBJECT casts to STRING like a STRUCT.
+SELECT CAST(object('a', 1, 'b', 'x') AS STRING);
+SELECT CAST(object('n', object('x', 1), 'v', CAST(NULL AS STRING)) AS STRING);
+SELECT CAST(object() AS STRING);
+SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS STRING);
+
+-- ASSERT: to_json writes an OBJECT like a STRUCT, at any depth.
+SELECT to_json(object('a', 1, 'b', 'x'));
+SELECT to_json(object(
+  'o', object('x', 1),
+  'a', array(object('x', 2)),
+  'm', map('k', object('x', 3)),
+  's', named_struct('o', object('x', 4))));
+SELECT to_json(object('e', object(), 'n', CAST(NULL AS OBJECT<x INT>)));
+SELECT to_json(object('a', 1, 'n', CAST(NULL AS INT)), map('ignoreNullFields', 'false'));
+SELECT to_json(array(object('x', 1), object('x', 2)));
+SELECT to_json(map('k', object('x', 1)));
+SELECT to_json(CAST(NULL AS OBJECT<a INT>));
+
+-- ASSERT: from_json reads an OBJECT by attribute name.
+SELECT from_json('{"b":"x","a":1,"c":true}', 'OBJECT<a INT, b STRING>');
+SELECT from_json('{"a":1}', 'OBJECT<a INT, b STRING>');
+SELECT from_json('{"n":{"x":1}}', 'OBJECT<n OBJECT<x INT>>');
+SELECT from_json('[{"x":1},{"x":2}]', 'ARRAY<OBJECT<x INT>>');
+SELECT from_json('{"x":1}', 'ARRAY<OBJECT<x INT>>');
+SELECT from_json('{"k":{"x":1}}', 'MAP<STRING, OBJECT<x INT>>');
+SELECT from_json('{"d":"31/12/2026"}', 'OBJECT<d DATE>', map('dateFormat', 'dd/MM/yyyy'));
+SELECT from_json(CAST(NULL AS STRING), 'OBJECT<a INT>');
+SELECT typeof(from_json(to_json(object('a', 1)), 'OBJECT<a INT>'));
+
+-- ASSERT: malformed input follows the parse mode, and the corrupt record column is filled.
+SELECT from_json('{', 'OBJECT<a INT>');
+SELECT from_json('{"a":"x"}', 'OBJECT<a INT, _corrupt_record STRING>');
+SELECT from_json('{"a":1}', 'OBJECT<_corrupt_record STRING, a INT>');
+-- ASSERT ERROR: FAILFAST rejects malformed input.
+SELECT from_json('{', 'OBJECT<a INT>', map('mode', 'FAILFAST'));
+-- ASSERT ERROR: the corrupt record column must be a nullable STRING.
+SELECT from_json('{', 'OBJECT<a INT, _corrupt_record INT>');
+
+-- ASSERT ERROR: a STRING does not cast to an OBJECT.
+SELECT CAST('{"a":1}' AS OBJECT<a INT>);
+
+-- Declared function returns use name-checked positional OBJECT assignment.
+SET spark.sql.caseSensitive=false;
+CREATE TEMPORARY FUNCTION object_return_exact()
+  RETURNS OBJECT<a INT> RETURN object('A', 1);
+SELECT object_return_exact();
+DROP TEMPORARY FUNCTION object_return_exact;
+
+CREATE TEMPORARY FUNCTION object_return_widen()
+  RETURNS OBJECT<a BIGINT> RETURN object('A', 1);
+SELECT object_return_widen();
+DROP TEMPORARY FUNCTION object_return_widen;
+
+-- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, nullable, and STRUCT/OBJECT
+-- return assignments are rejected.
+CREATE TEMPORARY FUNCTION object_return_reordered()
+  RETURNS OBJECT<a INT, b STRING> RETURN object('b', 1, 'a', 'x');
+CREATE TEMPORARY FUNCTION object_return_renamed()
+  RETURNS OBJECT<a INT, b STRING> RETURN object('renamed', 1, 'b', 'x');
+CREATE TEMPORARY FUNCTION object_return_degree()
+  RETURNS OBJECT<a INT, b STRING> RETURN object('a', 1);
+CREATE TEMPORARY FUNCTION object_return_incompatible()
+  RETURNS OBJECT<a INT> RETURN object('a', array(1));
+CREATE TEMPORARY FUNCTION object_return_nullable()
+  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
+CREATE TEMPORARY FUNCTION object_return_struct()
+  RETURNS OBJECT<a INT> RETURN named_struct('a', 1);
+CREATE TEMPORARY FUNCTION struct_return_object()
+  RETURNS STRUCT<a: INT> RETURN object('a', 1);
+
+-- Function arguments and parameter defaults are assigned by the same rule.
+CREATE TEMPORARY FUNCTION object_param(
+    o OBJECT<a BIGINT, b STRING> DEFAULT object('a', 1, 'b', 'd'))
+  RETURNS STRING RETURN to_json(named_struct('t', typeof(o), 's', CAST(o AS STRING)));
+SELECT object_param(), object_param(object('A', 2, 'b', NULL)), object_param(NULL);
+-- ASSERT ERROR: an argument with other attribute names, or a STRUCT, is rejected.
+SELECT object_param(object('b', 1, 'a', 'x'));
+SELECT object_param(named_struct('a', 1, 'b', 'x'));
+DROP TEMPORARY FUNCTION object_param;
+
+-- Default expressions use the same OBJECT assignment rule.
+CREATE TABLE testcat.object_default_exact (
+  o OBJECT<a INT> DEFAULT object('A', 1)) USING parquet;
+INSERT INTO testcat.object_default_exact VALUES (DEFAULT);
+SELECT * FROM testcat.object_default_exact;
+DROP TABLE testcat.object_default_exact;
+
+CREATE TABLE testcat.object_default_widen (
+  o OBJECT<a BIGINT> DEFAULT object('A', 1)) USING parquet;
+INSERT INTO testcat.object_default_widen VALUES (DEFAULT);
+SELECT * FROM testcat.object_default_widen;
+DROP TABLE testcat.object_default_widen;
+
+-- ASSERT ERROR: invalid OBJECT defaults are rejected.
+CREATE TABLE testcat.object_default_reordered (
+  o OBJECT<a INT, b STRING> DEFAULT object('b', 1, 'a', 'x')) USING parquet;
+CREATE TABLE testcat.object_default_renamed (
+  o OBJECT<a INT, b STRING> DEFAULT object('renamed', 1, 'b', 'x')) USING parquet;
+CREATE TABLE testcat.object_default_degree (
+  o OBJECT<a INT, b STRING> DEFAULT object('a', 1)) USING parquet;
+CREATE TABLE testcat.object_default_incompatible (
+  o OBJECT<a INT> DEFAULT object('a', array(1))) USING parquet;
+CREATE TABLE testcat.object_default_nullable (
+  o OBJECT<a INT NOT NULL> DEFAULT object('a', CAST(NULL AS INT))) USING parquet;
+CREATE TABLE testcat.object_default_struct (
+  o OBJECT<a INT> DEFAULT named_struct('a', 1)) USING parquet;
+CREATE TABLE testcat.struct_default_object (
+  s STRUCT<a: INT> DEFAULT object('a', 1)) USING parquet;
+
+-- The resolver controls name matching for function returns and defaults.
+SET spark.sql.caseSensitive=true;
+CREATE TEMPORARY FUNCTION object_return_case_sensitive()
+  RETURNS OBJECT<A INT> RETURN object('a', 1);
+CREATE TABLE testcat.object_default_case_sensitive (
+  o OBJECT<A INT> DEFAULT object('a', 1)) USING parquet;
+
+SET spark.sql.caseSensitive=false;

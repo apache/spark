@@ -23,15 +23,17 @@ import java.sql.{Date, Timestamp}
 import scala.reflect.runtime.universe.runtimeMirror
 import scala.util.Random
 
-import org.apache.spark.{QueryContextType, SparkArithmeticException, SparkArrayIndexOutOfBoundsException, SparkException, SparkRuntimeException}
+import org.apache.spark.{QueryContextType, SparkArithmeticException, SparkArrayIndexOutOfBoundsException, SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, Expression, Literal, UnaryExpression, UniformIntegralDraw}
+import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, CaseWhen, Expression, If, Literal, RowValueReadInPlace, UnaryExpression, UniformIntegralDraw}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project, SerializeFromObject}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, UTC}
 import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.connector.catalog.{BufferedRows, CatalogV2Util, Identifier, InMemoryBaseTable, InMemoryCatalog, TableInfo}
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.joins.{BroadcastNestedLoopJoinExec, CartesianProductExec}
@@ -7528,6 +7530,471 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
       .select(arrays_overlap($"a", $"b")).head().getBoolean(0)
 
     assert(r)
+  }
+
+  test("SPARK-62178: object_pick evaluates its input once per row") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_pick_calls")
+      // Nondeterministic, so the optimizer keeps a single call per row.
+      val counted = udf(() => { calls.add(1); 1 }).asNondeterministic()
+      spark.udf.register("counted", counted)
+      val rows = sql(
+        "SELECT object_pick(object('a', counted(), 'b', 2), 'a', 'b') FROM range(5)").collect()
+      assert(rows.length == 5)
+      assert(calls.value == 5L)
+
+      // The NULL check stays in the plan for a nullable input and must read the same evaluation.
+      calls.reset()
+      val nullable = sql("SELECT object_pick(CASE WHEN counted() > 0 " +
+        "THEN object('a', 1, 'b', 2) END, 'a', 'b') FROM range(5)").collect()
+      assert(nullable.toSeq == Seq.fill(5)(Row(Row(1, 2))))
+      assert(calls.value == 5L)
+    }
+  }
+
+  test("SPARK-62178: object_pick evaluates a nondeterministic input once per lambda element") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_pick_lambda_calls")
+      val counted = udf(() => { calls.add(1); 1 }).asNondeterministic()
+      spark.udf.register("counted", counted)
+      Seq("CODEGEN_ONLY" -> "true", "NO_CODEGEN" -> "false").foreach { case (mode, wholeStage) =>
+        withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+          Seq("true", "false").foreach { dualRun =>
+            withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> dualRun) {
+              val ids = sql("SELECT transform(array(1, 2, 3), x -> " +
+                "object_pick(object('id', uuid(), 'x', x), 'id', 'x')) FROM range(1)")
+                .head().getSeq[Row](0).map(_.getString(0))
+              assert(ids.distinct.length == 3, mode)
+              // An input that reads no lambda variable must not move out of the lambda.
+              val idsWithoutX = sql("SELECT transform(array(1, 2, 3), x -> " +
+                "object_pick(object('id', uuid()), 'id')) FROM range(1)")
+                .head().getSeq[Row](0).map(_.getString(0))
+              assert(idsWithoutX.distinct.length == 3, mode)
+            }
+          }
+
+          calls.reset()
+          val rows = sql("SELECT transform(array(1, 2, 3), x -> " +
+            "object_pick(CASE WHEN counted() > 0 THEN object('a', x, 'b', x) END, 'b', 'a')) " +
+            "FROM range(5)").collect()
+          assert(rows.toSeq == Seq.fill(5)(Row(Seq(1, 2, 3).map(x => Row(x, x)))), mode)
+          assert(calls.value == 15L, mode)
+
+          // An aggregate function can be next to a nondeterministic input.
+          checkAnswer(
+            sql("SELECT object_pick(object('a', counted(), 'm', max(id)), 'm', 'a') FROM range(5)"),
+            Row(Row(4, 1)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62178: object_pick evaluates a deterministic input once per lambda element") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_pick_deterministic_calls")
+      spark.udf.register("counted_x", (x: Int) => { calls.add(1); x })
+      def isMarked(df: DataFrame): Boolean = df.queryExecution.optimizedPlan
+        .exists(_.expressions.exists(_.exists(_.isInstanceOf[RowValueReadInPlace])))
+      Seq("CODEGEN_ONLY" -> "true", "NO_CODEGEN" -> "false").foreach { case (mode, wholeStage) =>
+        withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+          Seq(
+            "object('a', counted_x(x), 'b', x)",
+            "CASE WHEN x > 0 THEN object('a', counted_x(x), 'b', x) END"
+          ).foreach { input =>
+            calls.reset()
+            val rows = sql("SELECT transform(array(1, 2, 3), x -> " +
+              s"object_pick($input, 'b', 'a')) FROM range(5)").collect()
+            assert(rows.toSeq == Seq.fill(5)(Row(Seq(1, 2, 3).map(x => Row(x, x)))), input)
+            assert(calls.value == 15L, s"$mode $input")
+          }
+
+          // An input that reads no variable of the enclosing lambda is moved out of the lambda and
+          // evaluated once per row. `CollapseProject` moves an OBJECT with a single expensive
+          // attribute back, as it does a STRUCT, so that one can be evaluated once per element.
+          def counted(array: String): String =
+            s"counted_x(size(transform($array, y -> y + 1)))"
+          val first = counted("array(CAST(id AS INT))")
+          val second = counted("array(CAST(id AS INT), 1)")
+          Seq(
+            (s"object('a', $first, 'b', $second)", Row(2, 1), 10L),
+            (s"object('a', $first, 'b', 1)", Row(1, 1), 15L)
+          ).foreach { case (input, element, maxCalls) =>
+            calls.reset()
+            val once = sql("SELECT transform(array(1, 2, 3), x -> " +
+              s"object_pick($input, 'b', 'a')) FROM range(5)")
+            assert(!isMarked(once))
+            assert(once.collect().toSeq == Seq.fill(5)(Row(Seq.fill(3)(element))), input)
+            assert(calls.value <= maxCalls, s"$mode $input")
+          }
+
+          val columns = sql("SELECT object_pick(object('a', id + 1, 'b', id), 'a', 'b') " +
+            "FROM range(3)")
+          assert(!isMarked(columns))
+          checkAnswer(columns, Seq(Row(Row(1, 0)), Row(Row(2, 1)), Row(Row(3, 2))))
+          val variable = sql(
+            "SELECT transform(l, x -> object_pick(x, 'a')) " +
+              "FROM (SELECT array(object('a', 1)) AS l)")
+          assert(!isMarked(variable))
+          checkAnswer(variable, Row(Seq(Row(1))))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62178: object_pick result nullability follows its input") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      def pickedFields(query: String): Array[StructField] =
+        sql(query).schema("p").dataType.asInstanceOf[SqlObjectType].fields
+
+      val flat = pickedFields(
+        "SELECT object_pick(object('x', id, 'y', 1), 'y', 'x') AS p FROM range(2) " +
+          "GROUP BY ROLLUP(id)")
+      assert(flat.map(f => f.name -> f.nullable).toSeq == Seq("y" -> false, "x" -> true))
+
+      val nested = pickedFields(
+        "SELECT object_pick(object('n', object('x', id)), 'n') AS p FROM range(2) " +
+          "GROUP BY ROLLUP(id)")
+      assert(nested.head.dataType.asInstanceOf[SqlObjectType].fields.head.nullable)
+
+      // Nullability inside STRUCT, ARRAY and MAP attributes follows the input too.
+      Seq(
+        ("named_struct('x', id)", new StructType().add("x", LongType, nullable = true),
+          (id: Any) => Row(id)),
+        ("array(id)", ArrayType(LongType, containsNull = true), (id: Any) => Seq(id)),
+        ("map('k', id)", MapType(StringType, LongType, valueContainsNull = true),
+          (id: Any) => Map("k" -> id))
+      ).foreach { case (value, expected, result) =>
+        val query = s"SELECT object_pick(object('v', $value), 'v') AS p FROM range(1, 2) " +
+          "GROUP BY ROLLUP(id)"
+        assert(pickedFields(query).head.dataType == expected, value)
+        checkAnswer(sql(query), Seq(Row(Row(result(1L))), Row(Row(result(null)))))
+      }
+
+      // The NULL guard is optimized away for an input that cannot be NULL.
+      val plan = sql("SELECT object_pick(object('a', id, 'b', 2), 'a') FROM range(3)")
+        .queryExecution.optimizedPlan
+      assert(!plan.expressions.exists(_.exists {
+        case _: CaseWhen | _: If => true
+        case _ => false
+      }))
+    }
+  }
+
+  test("SPARK-62178: object_pick reads an OBJECT column whole") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.testcat" -> classOf[InMemoryCatalog].getName) {
+      for {
+        nullable <- Seq(false, true)
+        schemaPruning <- Seq("true", "false")
+        serializerPruning <- Seq("true", "false")
+      } {
+        withSQLConf(
+            SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> schemaPruning,
+            SQLConf.SERIALIZER_NESTED_SCHEMA_PRUNING_ENABLED.key -> serializerPruning) {
+          withTable("testcat.picked") {
+            val objectType = SqlObjectType(Array(
+              StructField("a", IntegerType, nullable = false),
+              StructField("b", IntegerType, nullable = false)))
+            // The in-memory table reads its first column as an INT key.
+            val schema = new StructType().add("id", IntegerType).add("o", objectType, nullable)
+            // A nullable column also has a NULL.
+            val numRows = if (nullable) 4 else 3
+            val dataset = spark.range(numRows).map { id =>
+              val i = id.toInt
+              Row(i, if (i == 3) null else Row(i, 10 * i))
+            }(Encoders.row(schema))
+
+            val table = spark.sessionState.catalogManager.catalog("testcat").asTableCatalog
+              .createTable(
+                Identifier.of(Array.empty, "picked"),
+                new TableInfo.Builder()
+                  .withColumns(CatalogV2Util.structTypeToV2Columns(schema)).build())
+            val rows = new BufferedRows(Seq.empty, schema)
+            (0 until numRows).foreach { i =>
+              rows.withRow(InternalRow(i, if (i == 3) null else InternalRow(i, 10 * i)))
+            }
+            table.asInstanceOf[InMemoryBaseTable].withData(Array(rows))
+
+            Seq[(String, (Int, Int) => Row, Boolean)](
+              ("object_pick(o, 'b')", (a: Int, b: Int) => Row(b), false),
+              ("object_pick(o, 'b')", (a: Int, b: Int) => Row(b), true),
+              ("object_pick(o, 'b', 'a')", (a: Int, b: Int) => Row(b, a), false)
+            ).foreach { case (call, result, withColumn) =>
+              Seq(dataset.toDF(), spark.table("testcat.picked")).foreach { df =>
+                withClue(s"$call, nullable=$nullable, schemaPruning=$schemaPruning, " +
+                    s"serializerPruning=$serializerPruning: ") {
+                  val expected = (0 until numRows).map { i =>
+                    val value = if (i == 3) null else result(i, 10 * i)
+                    val column = if (i == 3) null else Row(i, 10 * i)
+                    if (withColumn) Row(value, column) else Row(value)
+                  }
+                  val columns = if (withColumn) Seq(call, "o") else Seq(call)
+                  checkAnswer(df.selectExpr(columns: _*), expected)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62178: Row-encoded OBJECT keeps its declared attribute types") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val objectType = SqlObjectType(Array(
+        StructField("s", StringType("UTF8_LCASE")),
+        StructField("d", DayTimeIntervalType(DayTimeIntervalType.HOUR))))
+      val schema = new StructType().add("o", objectType)
+      val ds = spark.createDataset(
+        Seq(Row(Row("a", java.time.Duration.ofHours(3)))))(Encoders.row(schema))
+      assert(ds.schema("o").dataType == objectType)
+      checkAnswer(
+        ds.selectExpr(
+          "o = object('s', 'A' COLLATE UTF8_LCASE, 'd', INTERVAL '3' HOUR)",
+          "CAST(o AS OBJECT<s STRING COLLATE UTF8_LCASE, d INTERVAL HOUR>) = o"),
+        Row(true, true))
+    }
+  }
+
+  test("SPARK-62180: object_append evaluates its input once per row") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_append_calls")
+      // Nondeterministic, so the optimizer keeps a single call per row.
+      val counted = udf(() => { calls.add(1); 1 }).asNondeterministic()
+      spark.udf.register("counted", counted)
+      // The input is nullable, so both the NULL check and the attributes read it.
+      val rows = sql("SELECT object_append(CASE WHEN counted() > 0 " +
+        "THEN object('a', 1, 'b', 2) END, 'c', 3) FROM range(5)").collect()
+      assert(rows.toSeq == Seq.fill(5)(Row(Row(1, 2, 3))))
+      assert(calls.value == 5L)
+    }
+  }
+
+  test("SPARK-62180: object_append evaluates a nondeterministic input once per lambda element") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_append_lambda_calls")
+      val counted = udf(() => { calls.add(1); 1 }).asNondeterministic()
+      spark.udf.register("counted", counted)
+      Seq("CODEGEN_ONLY" -> "true", "NO_CODEGEN" -> "false").foreach { case (mode, wholeStage) =>
+        withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+          Seq("true", "false").foreach { dualRun =>
+            withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> dualRun) {
+              // The first input reads no lambda variable, and must not move out of the lambda.
+              Seq("object('id', uuid())", "object('id', uuid(), 'y', x)").foreach { input =>
+                val ids = sql("SELECT transform(array(1, 2, 3), x -> " +
+                  s"object_append($input, 'x', x)) FROM range(1)")
+                  .head().getSeq[Row](0).map(_.getString(0))
+                assert(ids.distinct.length == 3, s"$mode $input")
+              }
+            }
+          }
+
+          calls.reset()
+          val rows = sql("SELECT transform(array(1, 2, 3), x -> " +
+            "object_append(CASE WHEN counted() > 0 THEN object('a', x, 'b', x) END, 'c', 0)) " +
+            "FROM range(5)").collect()
+          assert(rows.toSeq == Seq.fill(5)(Row(Seq(1, 2, 3).map(x => Row(x, x, 0)))), mode)
+          assert(calls.value == 15L, mode)
+
+          // An aggregate function can be next to a nondeterministic input.
+          checkAnswer(
+            sql("SELECT object_append(object('a', counted(), 'm', max(id)), 'c', count(*)) " +
+              "FROM range(5)"),
+            Row(Row(1, 4, 5)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62180: object_append evaluates a deterministic input once per lambda element") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_append_deterministic_calls")
+      spark.udf.register("counted_x", (x: Int) => { calls.add(1); x })
+      def isMarked(df: DataFrame): Boolean = df.queryExecution.optimizedPlan
+        .exists(_.expressions.exists(_.exists(_.isInstanceOf[RowValueReadInPlace])))
+      Seq("CODEGEN_ONLY" -> "true", "NO_CODEGEN" -> "false").foreach { case (mode, wholeStage) =>
+        withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+          Seq(
+            "object('a', counted_x(x), 'b', x)",
+            "CASE WHEN x > 0 THEN object('a', counted_x(x), 'b', x) END"
+          ).foreach { input =>
+            calls.reset()
+            val rows = sql("SELECT transform(array(1, 2, 3), x -> " +
+              s"object_append($input, 'c', 0)) FROM range(5)").collect()
+            assert(rows.toSeq == Seq.fill(5)(Row(Seq(1, 2, 3).map(x => Row(x, x, 0)))), input)
+            assert(calls.value == 15L, s"$mode $input")
+          }
+
+          // An input that reads no variable of the enclosing lambda is moved out of the lambda and
+          // evaluated once per row. `CollapseProject` moves an OBJECT with a single expensive
+          // attribute back, as it does a STRUCT, so that one can be evaluated once per element.
+          def counted(array: String): String =
+            s"counted_x(size(transform($array, y -> y + 1)))"
+          val first = counted("array(CAST(id AS INT))")
+          val second = counted("array(CAST(id AS INT), 1)")
+          Seq(
+            (s"object('a', $first, 'b', $second)", Row(1, 2, 0), 10L),
+            (s"object('a', $first, 'b', 1)", Row(1, 1, 0), 15L)
+          ).foreach { case (input, element, maxCalls) =>
+            calls.reset()
+            val once = sql("SELECT transform(array(1, 2, 3), x -> " +
+              s"object_append($input, 'c', 0)) FROM range(5)")
+            assert(!isMarked(once))
+            assert(once.collect().toSeq == Seq.fill(5)(Row(Seq.fill(3)(element))), input)
+            assert(calls.value <= maxCalls, s"$mode $input")
+          }
+
+          val columns = sql("SELECT object_append(object('a', id + 1, 'b', id), 'c', 0) " +
+            "FROM range(3)")
+          assert(!isMarked(columns))
+          checkAnswer(columns, Seq(Row(Row(1, 0, 0)), Row(Row(2, 1, 0)), Row(Row(3, 2, 0))))
+          val variable = sql(
+            "SELECT transform(l, x -> object_append(x, 'c', 0)) " +
+              "FROM (SELECT array(object('a', 1)) AS l)")
+          assert(!isMarked(variable))
+          checkAnswer(variable, Row(Seq(Row(1, 0))))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62180: object_append reads an OBJECT column whole") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.testcat" -> classOf[InMemoryCatalog].getName) {
+      for {
+        nullable <- Seq(false, true)
+        schemaPruning <- Seq("true", "false")
+        serializerPruning <- Seq("true", "false")
+      } {
+        withSQLConf(
+            SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> schemaPruning,
+            SQLConf.SERIALIZER_NESTED_SCHEMA_PRUNING_ENABLED.key -> serializerPruning) {
+          withTable("testcat.appended") {
+            val objectType = SqlObjectType(Array(
+              StructField("a", IntegerType, nullable = false),
+              StructField("b", IntegerType, nullable = false)))
+            // The in-memory table reads its first column as an INT key.
+            val schema = new StructType().add("id", IntegerType).add("o", objectType, nullable)
+            // A nullable column also has a NULL.
+            val numRows = if (nullable) 4 else 3
+            val dataset = spark.range(numRows).map { id =>
+              val i = id.toInt
+              Row(i, if (i == 3) null else Row(i, 10 * i))
+            }(Encoders.row(schema))
+
+            val table = spark.sessionState.catalogManager.catalog("testcat").asTableCatalog
+              .createTable(
+                Identifier.of(Array.empty, "appended"),
+                new TableInfo.Builder()
+                  .withColumns(CatalogV2Util.structTypeToV2Columns(schema)).build())
+            val rows = new BufferedRows(Seq.empty, schema)
+            (0 until numRows).foreach { i =>
+              rows.withRow(InternalRow(i, if (i == 3) null else InternalRow(i, 10 * i)))
+            }
+            table.asInstanceOf[InMemoryBaseTable].withData(Array(rows))
+
+            Seq[(String, (Int, Int) => Row, Boolean)](
+              ("object_append(o, 'c', 5)", (a: Int, b: Int) => Row(a, b, 5), false),
+              ("object_append(o, 'c', 5)", (a: Int, b: Int) => Row(a, b, 5), true),
+              ("object_append(o, 'a', 7, true)", (a: Int, b: Int) => Row(7, b), false)
+            ).foreach { case (call, result, withColumn) =>
+              Seq(dataset.toDF(), spark.table("testcat.appended")).foreach { df =>
+                withClue(s"$call, nullable=$nullable, schemaPruning=$schemaPruning, " +
+                    s"serializerPruning=$serializerPruning: ") {
+                  val expected = (0 until numRows).map { i =>
+                    val value = if (i == 3) null else result(i, 10 * i)
+                    val column = if (i == 3) null else Row(i, 10 * i)
+                    if (withColumn) Row(value, column) else Row(value)
+                  }
+                  val columns = if (withColumn) Seq(call, "o") else Seq(call)
+                  checkAnswer(df.selectExpr(columns: _*), expected)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62180: an object_append update keeps the ANSI mode it is resolved with") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t(s STRING) USING parquet")
+        sql("INSERT INTO t VALUES ('abc')")
+        val query = "SELECT object_append(object('a', 1), 'a', s, true) AS o FROM t"
+        val legacy = withSQLConf(SQLConf.ANSI_ENABLED.key -> "false")(sql(query))
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          checkAnswer(legacy, Row(Row(null)))
+          // The self-join copies the resolved call.
+          checkAnswer(legacy.crossJoin(legacy), Row(Row(null), Row(null)))
+        }
+        // An entry cached in one mode does not answer the query in the other one.
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false")(sql(query).cache())
+        try {
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+            val e = intercept[SparkNumberFormatException](sql(query).collect())
+            assert(e.getCondition == "CAST_INVALID_INPUT")
+          }
+        } finally {
+          spark.catalog.clearCache()
+        }
+      }
+    }
+  }
+
+  test("SPARK-62180: an object_append update keeps the VARIANT cast setting it is resolved with") {
+    val setting = SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t(v VARIANT, s STRING) USING parquet")
+        sql("INSERT INTO t SELECT parse_json('[1, null]'), '[1, null]'")
+        Seq("v", "parse_json(s)").foreach { value =>
+          val df = withSQLConf(setting -> "false") {
+            sql(s"SELECT object_append(object('n', array(1)), 'n', $value, true) AS o FROM t")
+          }
+          withSQLConf(setting -> "true") {
+            checkAnswer(df, Row(Row(Seq(1, null))))
+            checkAnswer(df.crossJoin(df), Row(Row(Seq(1, null)), Row(Seq(1, null))))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62180: an object_append update keeps the time zone it is resolved with") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t(s STRING) USING parquet")
+        sql("INSERT INTO t VALUES ('2020-01-01 00:00:00')")
+        val df = withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          sql("SELECT object_append(object('t', TIMESTAMP'2000-01-01 00:00:00'), 't', s, true) " +
+            "AS o FROM t")
+        }
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          val expected = Row(
+            java.sql.Timestamp.from(java.time.Instant.parse("2020-01-01T08:00:00Z")))
+          checkAnswer(df, Row(expected))
+          checkAnswer(df.crossJoin(df), Row(expected, expected))
+        }
+      }
+    }
   }
 }
 
