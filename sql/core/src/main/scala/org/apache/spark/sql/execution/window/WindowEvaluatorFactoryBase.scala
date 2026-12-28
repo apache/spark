@@ -22,12 +22,13 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, Ascending, Attribute, BoundReference, Cast, CurrentRow, DateAddYMInterval, DecimalAddNoOverflowCheck, Descending, Expression, ExtractANSIIntervalDays, FrameLessOffsetWindowFunction, FrameType, GapFillNeighbors, IdentityProjection, IntegerLiteral, InterpolateFunction, MutableProjection, NamedExpression, OffsetWindowFunction, PythonFuncExpression, RangeFrame, RowFrame, RowOrdering, SortOrder, SpecifiedWindowFrame, TimestampAddInterval, TimestampAddYMInterval, UnaryMinus, UnboundedFollowing, UnboundedPreceding, UnixDate, UnsafeProjection, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, Ascending, Attribute, BoundReference, Cast, CurrentRow, DateAddYMInterval, DecimalAddNoOverflowCheck, Descending, Expression, ExtractANSIIntervalDays, FrameLessOffsetWindowFunction, FrameType, GapFillNeighbors, IdentityProjection, IntegerLiteral, InterpolateFunction, InterpretedOrdering, MutableProjection, NamedExpression, OffsetWindowFunction, PythonFuncExpression, RangeFrame, RowFrame, RowOrdering, SortOrder, SpecifiedWindowFrame, TimestampAddInterval, TimestampAddYMInterval, UnaryMinus, UnboundedFollowing, UnboundedPreceding, UnixDate, UnsafeProjection, UnsafeRow, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, DeclarativeAggregate, Max, Min}
+import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CalendarIntervalType, DateType, DayTimeIntervalType, DecimalType, IntegerType, LongType, TimestampNTZType, TimestampType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DateType, DayTimeIntervalType, DecimalType, IntegerType, LongType, TimestampNTZType, TimestampType, UserDefinedType, YearMonthIntervalType}
 import org.apache.spark.sql.types.DayTimeIntervalType.DAY
 import org.apache.spark.util.collection.Utils
 
@@ -59,6 +60,24 @@ trait WindowEvaluatorFactoryBase {
       numRows: Long, frames: Array[WindowFunctionFrame]): Unit = {
     if (numRows > Int.MaxValue && frames.exists(!_.supportsLargePartition)) {
       throw QueryExecutionErrors.windowFunctionPartitionSizeExceedsLimitError(numRows)
+    }
+  }
+
+  /**
+   * Create the comparison of two partition keys, i.e. of two results of the projection to
+   * `partitionSpec`. Equal keys with different bytes, e.g. of a string with the collation
+   * UTF8_LCASE, belong to the same partition.
+   */
+  protected def createPartitionKeyEquality(): (UnsafeRow, UnsafeRow) => Boolean = {
+    if (partitionSpec.forall(e => UnsafeRowUtils.isBinaryStableWindowKey(e.dataType))) {
+      (key1, key2) => key1.equals(key2)
+    } else {
+      // The ordering of an array does not look through a user-defined type of its elements.
+      def storageType(dataType: DataType): DataType = dataType.transformRecursively {
+        case udt: UserDefinedType[_] => storageType(udt.sqlType)
+      }
+      val ordering = InterpretedOrdering.forSchema(partitionSpec.map(e => storageType(e.dataType)))
+      (key1, key2) => ordering.compare(key1, key2) == 0
     }
   }
 

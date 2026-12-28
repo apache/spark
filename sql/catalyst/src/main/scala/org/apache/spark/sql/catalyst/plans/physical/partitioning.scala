@@ -27,11 +27,11 @@ import scala.util.Success
 import org.apache.spark.{SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparableWrapper}
+import org.apache.spark.sql.catalyst.util.{truncatedString, InternalRowComparableWrapper, UnsafeRowUtils}
 import org.apache.spark.sql.connector.catalog.functions.Reducer
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, CalendarIntervalType, DataType, DoubleType, FloatType, IntegerType, MapType, StringType, StructType, UserDefinedType}
+import org.apache.spark.sql.types.{ArrayType, CalendarIntervalType, DataType, IntegerType, MapType, StructType, UserDefinedType}
 import org.apache.spark.util.TransientBestEffortLazyVal
 
 /**
@@ -1409,19 +1409,6 @@ object KeyedPartitioning {
     case other => RowOrdering.isOrderable(other)
   }
 
-  /**
-   * Whether equal values of `dataType` are stored alike: no `FLOAT` or `DOUBLE`, where `-0.0` and
-   * `0.0` are equal, and no string whose collation does not compare by binary equality (the test
-   * of `UnsafeRowUtils.isBinaryStable`), at any depth (`existsRecursively`: a struct's fields, an
-   * array's or a vector's elements, a map's keys and values), a UDT's underlying type included.
-   */
-  private def equalValuesStoredAlike(dataType: DataType): Boolean = !dataType.existsRecursively {
-    case udt: UserDefinedType[_] => !equalValuesStoredAlike(udt.sqlType)
-    case FloatType | DoubleType => true
-    case st: StringType => !st.supportsBinaryEquality
-    case _ => false
-  }
-
   def supportsExpressions(expressions: Seq[Expression]): Boolean = {
     // Exactly one column argument, a plain column reference, and literal parameters that `Literal`
     // equality compares exactly, which is what gives such a transform an identity
@@ -1441,7 +1428,7 @@ object KeyedPartitioning {
       transform.literalsCompareExactly && (transform.columnSlots match {
         case Seq(col) =>
           isReference(col) && (transform.literalParameters.isEmpty ||
-            transform.fromBucketTransform || equalValuesStoredAlike(col.dataType))
+            transform.fromBucketTransform || UnsafeRowUtils.equalValuesStoredAlike(col.dataType))
         case _ => false
       })
 
