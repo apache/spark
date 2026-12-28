@@ -24,7 +24,7 @@ ANALYZER:
     - any-glob-to-any-file: [
         'sql/api/**/catalyst/analysis/**/*',
         'sql/catalyst/**/catalyst/analysis/**/*',
-        'sql/core/**/execution/analysis/**/*',
+        'sql/core/**/analysis/**/*',
         ]
 
 AVRO:
@@ -117,6 +117,7 @@ DATA SOURCES:
         'sql/catalyst/**/catalyst/json/**/*',
         'sql/catalyst/**/catalyst/xml/**/*',
         'sql/catalyst/**/connector/**/*',
+        'sql/catalyst/**/execution/datasources/**/*',
         'sql/core/**/connector/**/*',
         'sql/core/**/execution/datasources/**/*',
         'sql/core/**/jdbc/**/*',
@@ -194,6 +195,7 @@ EXPRESSIONS:
     - any-glob-to-any-file: [
         'sql/api/**/catalyst/expressions/**/*',
         'sql/catalyst/**/catalyst/expressions/**/*',
+        'sql/core/**/catalyst/expressions/**/*',
         ]
 
 GRAPH:
@@ -265,6 +267,7 @@ OPTIMIZER:
     - any-glob-to-any-file: [
         'sql/catalyst/**/catalyst/optimizer/**/*',
         'sql/catalyst/**/statsEstimation/**/*',
+        'sql/core/**/catalyst/optimizer/**/*',
         'sql/core/**/execution/SparkOptimizer.scala',
         ]
 
