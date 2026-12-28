@@ -78,6 +78,24 @@ class StoredSqlTextSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-62159: restore CHAR/VARCHAR types next to other OBJECT attributes") {
+    // The stored type string has no quotes around the names, and `timestamp` in it follows the
+    // session's timestamp type.
+    val withChar = SqlObjectType(Array(
+      StructField("a b", CharType(3)), StructField("t", TimestampType)))
+    val withoutChar = SqlObjectType(Array(
+      StructField("a:b", IntegerType), StructField("t", TimestampType)))
+    val schema = new StructType()
+      .add("o", withChar)
+      .add("s", new StructType().add("c", CharType(3)).add("o", withoutChar))
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_NTZ") {
+      val replaced = CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema)
+      assert(CharVarcharUtils.getRawSchema(replaced).map(_.dataType) === schema.map(_.dataType))
+    }
+  }
+
   test("SPARK-62156: widen the VARCHAR types of a union next to case-sensitive OBJECT attributes") {
     def output(length: Int): Seq[AttributeReference] = {
       val rawType = new StructType().add("v", VarcharType(length)).add("o", mixed)

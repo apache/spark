@@ -1006,10 +1006,11 @@ object SQLConf {
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
-      .doc("When true, enables the object constructor function, and OBJECT in SQL type " +
-        "declarations, CAST targets and schema strings written as DDL or JSON. This setting does " +
-        "not affect reading a stored schema from its JSON form. While it is off, a user function " +
-        "named object takes precedence over the constructor. While it is on, the lexer treats a " +
+      .doc("When true, enables the object constructor function, the object_append and " +
+        "object_pick functions, and OBJECT in SQL type declarations, CAST targets and schema " +
+        "strings written as DDL or JSON. This setting does not affect reading a stored schema " +
+        "from its JSON form. While it is off, a user function named object, object_append or " +
+        "object_pick takes precedence over the builtin. While it is on, the lexer treats a " +
         "'<' after OBJECT as opening a type list, so SQL that compares an identifier named " +
         "object with '<' and later uses a shift '>>' or '>>>', with no '>' comparison in " +
         "between, fails to parse.")
@@ -1022,9 +1023,16 @@ object SQLConf {
     buildConf("spark.sql.uuidType.enabled")
       .internal()
       .doc("When true, enables the SQL functions uuidv4, uuidv7, uuid_extract_version and " +
-        "uuid_extract_timestamp, as well as preview UUID schemas, JVM values, SQL typed literals " +
-        "and explicit character casts. Spark can read and write UUID data columns in Parquet. " +
-        "Partition columns and other file formats do not support UUID yet. " +
+        "uuid_extract_timestamp. The preview supports explicit casts between UUID and VARIANT, " +
+        "UUID extraction with variant_get and try_variant_get, and UUID values in " +
+        "to_variant_object, variant_from_arrays, variant_from_entries, variant_insert, " +
+        "variant_set, variant_array_append, try_variant_insert, try_variant_set and " +
+        "try_variant_array_append. A stored existence default containing native VARIANT UUIDs " +
+        "can be decoded regardless of this setting if the column type contains VARIANT " +
+        "and declares no UUID. It also enables UUID schemas, JVM values, SQL typed literals " +
+        "and explicit character casts. Only Parquet and JSON support UUID data columns. " +
+        "Spark file tables support UUID directory partitions regardless of file format. " +
+        "Hive SerDe tables do not support UUID partition columns. " +
         "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -8205,6 +8213,25 @@ object SQLConf {
         "flag restores the prior behavior: a streaming query restarted from a checkpoint " +
         "written before this flag existed reads it as true.")
       .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val REMOVE_NOOP_UNION_CAN_REMOVE_STATEFUL_STREAMING_CHILDREN =
+    buildConf("spark.sql.optimizer.removeNoopUnionCanRemoveStatefulStreamingChildren")
+      .internal()
+      .doc("Allow RemoveNoopUnion to remove a child of a streaming Union that holds a stateful " +
+        "operator because it equals another child in a micro-batch in which the sources that " +
+        "the two do not share have no data. Each such child owns its own state, so the " +
+        "stateful operators of the query then change from one micro-batch to the next. When " +
+        "false, the plan that " +
+        "replaces a source without data in a micro-batch names its source, so that children " +
+        "over different sources are not equal. This also keeps stateless children over " +
+        "different sources from being merged, which does not change the rows, but can add " +
+        "scans of a static table that they join. This flag " +
+        "restores the prior behavior: a streaming query restarted from a checkpoint written " +
+        "before this flag existed reads it as true.")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)

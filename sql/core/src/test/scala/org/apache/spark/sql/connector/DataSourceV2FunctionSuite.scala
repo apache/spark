@@ -19,6 +19,8 @@ package org.apache.spark.sql.connector
 
 import java.util.Collections
 
+import scala.collection.immutable.BitSet
+
 import test.org.apache.spark.sql.connector.catalog.functions._
 import test.org.apache.spark.sql.connector.catalog.functions.JavaLongAdd._
 import test.org.apache.spark.sql.connector.catalog.functions.JavaRandomAdd._
@@ -582,7 +584,7 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
     }
     def transform(fn: BoundFunction, argumentType: DataType): TransformExpression =
       TransformExpression(fn, Seq(BoundReference(0, argumentType, nullable = true),
-        BoundReference(1, argumentType, nullable = true)))
+        BoundReference(1, argumentType, nullable = true)), BitSet.empty)
     val staticMagic = new JavaLongAddStaticMagic(false)
     assert(transform(staticMagic, new LongUDT).evaluableFunction.isEmpty, "UDT, static invoke")
     Seq(transform(staticMagic, LongType), transform(new JavaLongAddDefault(false), new LongUDT))

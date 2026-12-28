@@ -18,14 +18,17 @@
 package org.apache.spark.sql.catalyst.planning
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Coalesce, CollationKey, EvalMode, Expression, IsNull, Literal, RaiseError}
-import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.logical.{Join, LocalRelation}
-import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Coalesce,
+  CollationKey, EqualNullSafe, EqualTo, EvalMode, Expression, IsNull, Literal, Or, RaiseError}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti}
+import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, Join, LocalRelation}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StringType, StructField}
 
-class ExtractEquiJoinKeysSuite extends SparkFunSuite {
+class ExtractEquiJoinKeysSuite extends SparkFunSuite with SQLConfHelper {
 
   private val c = AttributeReference("c", StringType("UTF8_LCASE"))()
   private val t = AttributeReference("t", StringType("UTF8_LCASE"))()
@@ -77,5 +80,32 @@ class ExtractEquiJoinKeysSuite extends SparkFunSuite {
     // which can not fail.
     assert(keysOf(join(throwing && CollationKey(c) === CollationKey(t))) ===
       ((Seq(CollationKey(c)), Seq(CollationKey(t)), Some(throwing))))
+  }
+
+  test("SPARK-62160: OBJECT equalities remain residual join predicates") {
+    val dt = SqlObjectType(Array(StructField("x", IntegerType)))
+    val l = AttributeReference("l", dt)()
+    val r = AttributeReference("r", dt)()
+    val leftWithObject = LocalRelation(a, l)
+    val rightWithObject = LocalRelation(z, r)
+    for (equality <- Seq(EqualTo(l, r), EqualNullSafe(l, r))) {
+      val only = leftWithObject.join(rightWithObject, Inner, Some(equality)).asInstanceOf[Join]
+      assert(ExtractEquiJoinKeys.unapply(only).isEmpty)
+      assert(ExtractAllEquiJoinKeys.unapply(only).isEmpty)
+      val mixed = leftWithObject.join(rightWithObject, Inner, Some(a === z && equality))
+        .asInstanceOf[Join]
+      assert(keysOf(mixed) === ((Seq(a), Seq(z), Some(equality))))
+      assert(ExtractAllEquiJoinKeys.unapply(mixed).get._4.contains(equality))
+      assert(AsOfJoin.extractEquiJoinKeys(equality, leftWithObject, rightWithObject) ===
+        ((Seq.empty, Seq.empty, Some(equality))))
+      assert(AsOfJoin.extractEquiJoinKeys(a === z && equality, leftWithObject, rightWithObject) ===
+        ((Seq(a), Seq(z), Some(equality))))
+    }
+    val equality = EqualTo(l, r)
+    val anti = leftWithObject.join(rightWithObject, LeftAnti,
+      Some(Or(equality, IsNull(equality)))).asInstanceOf[Join]
+    withSQLConf(SQLConf.OPTIMIZE_NULL_AWARE_ANTI_JOIN.key -> "true") {
+      assert(ExtractSingleColumnNullAwareAntiJoin.unapply(anti).isEmpty)
+    }
   }
 }
