@@ -32,6 +32,91 @@ import org.apache.spark.util.collection.unsafe.sort.{PrefixComparators, RecordPo
 class ExternalSorterSuite extends SparkFunSuite with LocalSparkContext {
   import TestUtils.{assertNotSpilled, assertSpilled}
 
+  for (spillDuringInsert <- Seq(false, true)) {
+    test(s"SPARK-62735: report spill bytes during iteration " +
+      s"(insertion spills: $spillDuringInsert)") {
+      val conf = createSparkConf(loadDefaults = false, kryo = false)
+        .set(SHUFFLE_SPILL_INITIAL_MEM_THRESHOLD, 1L)
+        .set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD,
+          if (spillDuringInsert) 50 else Int.MaxValue)
+      sc = new SparkContext("local", "test", conf)
+      val context = MemoryTestingUtils.fakeTaskContext(sc.env)
+      TaskContext.setTaskContext(context)
+      val sorter = new ExternalSorter[Int, Int, Int](context)
+      val records = (0 until 200).map(i => (i, i))
+      try {
+        val iterator = sorter.insertAllAndUpdateMetrics(records.iterator)
+        val metrics = context.taskMetrics()
+        assert(metrics.diskBytesSpilled == sorter.diskBytesSpilled)
+        assert(metrics.memoryBytesSpilled == sorter.memoryBytesSpilled)
+        // Insertion spills are governed by the force-spill threshold, so they are expected on
+        // that side. When they are not forced, whether the memory manager grants enough memory
+        // to avoid a spill depends on the runtime, so only assert the forced case here.
+        if (spillDuringInsert) {
+          assert(metrics.diskBytesSpilled > 0)
+        }
+        val diskBefore = metrics.diskBytesSpilled
+        val memoryBefore = metrics.memoryBytesSpilled
+        // SPARK-62700: a spill forced while the result is being consumed must report its write
+        // time, so that the time grows alongside the bytes that this spill reports.
+        val writeTimeBefore = metrics.diskSpillWriteTime
+        val first = iterator.next()
+        // Pass a trigger other than the sorter itself, as the memory manager does under
+        // pressure, so that the in-memory data is spilled even though the sorter is not
+        // over its own memory threshold.
+        val released = sorter.spill(Long.MaxValue, null)
+        assert(released > 0)
+        assert(metrics.diskBytesSpilled > diskBefore)
+        assert(metrics.diskSpillWriteTime > writeTimeBefore)
+        assert(metrics.diskBytesSpilled == sorter.diskBytesSpilled)
+        assert(metrics.memoryBytesSpilled == memoryBefore + released)
+        assert(metrics.memoryBytesSpilled == sorter.memoryBytesSpilled)
+        val diskAfter = metrics.diskBytesSpilled
+        val writeTimeAfter = metrics.diskSpillWriteTime
+        assert(sorter.spill(Long.MaxValue, null) == 0)
+        assert(metrics.diskBytesSpilled == diskAfter)
+        assert(metrics.diskSpillWriteTime == writeTimeAfter)
+        assert(metrics.memoryBytesSpilled == memoryBefore + released)
+        assert((Iterator(first) ++ iterator).toSet == records.toSet)
+        assert(metrics.diskBytesSpilled == diskAfter)
+        // Reading the spilled files must not report write time again.
+        assert(metrics.diskSpillWriteTime == writeTimeAfter)
+      } finally {
+        sorter.stop()
+        TaskContext.unset()
+      }
+    }
+  }
+
+  test("SPARK-62700: disk spill write time accumulates across spill files") {
+    // Force spills by element count and disable the memory-based spill so that the amount
+    // spilled depends only on the records, not on how much memory the manager grants.
+    val conf = new SparkConf(false)
+      .set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD, 10)
+      .set(SHUFFLE_SPILL_INITIAL_MEM_THRESHOLD, Long.MaxValue)
+      .set(SHUFFLE_SPILL_BATCH_SIZE, 2L)
+      .set(SHUFFLE_COMPRESS, false)
+    sc = new SparkContext("local", "test", conf)
+    val context = MemoryTestingUtils.fakeTaskContext(sc.env)
+    val sorter = new ExternalSorter[Int, Int, Int](context, None, None, Some(Ordering.Int))
+    try {
+      assert(context.taskMetrics().diskSpillWriteTime == 0L)
+      sorter.insertAll((1 to 30).iterator.map(i => (i, i)))
+      // The spill writes through a DiskBlockObjectWriter, whose close flushes at least once to
+      // the time tracking stream, so a real write is always observed for a non-empty spill.
+      assert(sorter.diskBytesSpilled > 0L)
+      val firstWriteTime = context.taskMetrics().diskSpillWriteTime
+      assert(firstWriteTime > 0L)
+      sorter.insertAll((31 to 60).iterator.map(i => (i, i)))
+      val finalWriteTime = context.taskMetrics().diskSpillWriteTime
+      assert(finalWriteTime > firstWriteTime)
+      assert(sorter.iterator.toList == (1 to 60).map(i => (i, i)).toList)
+      assert(context.taskMetrics().diskSpillWriteTime == finalWriteTime)
+    } finally {
+      sorter.stop()
+    }
+  }
+
   testWithMultipleSer("empty data stream")(emptyDataStream)
 
   testWithMultipleSer("few elements per partition")(fewElementsPerPartition)

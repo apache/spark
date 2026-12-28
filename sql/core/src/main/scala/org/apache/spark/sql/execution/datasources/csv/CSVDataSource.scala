@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.csv
 
-import java.io.{FileNotFoundException, InputStream, IOException}
+import java.io.{Closeable, FileNotFoundException, InputStream, IOException}
 import java.nio.charset.{Charset, StandardCharsets}
 import java.util.regex.Pattern
 
@@ -26,8 +26,10 @@ import scala.util.control.NonFatal
 import com.univocity.parsers.csv.CsvParser
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, GlobPattern, Path}
+import org.apache.hadoop.hdfs.BlockMissingException
 import org.apache.hadoop.mapreduce.Job
 import org.apache.hadoop.mapreduce.lib.input.FileInputFormat
+import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.TaskContext
 import org.apache.spark.input.{PortableDataStream, StreamInputFormat}
@@ -45,7 +47,7 @@ import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.text.TextFileFormat
 import org.apache.spark.sql.types._
-import org.apache.spark.util.Utils
+import org.apache.spark.util.{NextIterator, Utils}
 
 /**
  * Common functions for parsing CSV files
@@ -69,19 +71,14 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
   final def inferSchema(
       sparkSession: SparkSession,
       inputPaths: Seq[FileStatus],
-      parsedOptions: CSVOptions,
-      supportsArchiveScan: Boolean): Option[StructType] = {
+      parsedOptions: CSVOptions): Option[StructType] = {
     parsedOptions.singleVariantColumn match {
       case Some(columnName) => Some(StructType(Array(StructField(columnName, VariantType))))
       case None =>
         val hasArchive = parsedOptions.archiveFormatEnabled &&
           inputPaths.exists(f => SupportsArchiveFormat.isArchivePath(f.getPath))
-        if (hasArchive && supportsArchiveScan) {
+        if (hasArchive) {
           Some(inferWithArchives(sparkSession, inputPaths, parsedOptions))
-        } else if (hasArchive) {
-          // The caller's scan cannot read archives (e.g. DSv2), so refuse rather than let it
-          // mis-read raw archive bytes as CSV.
-          None
         } else if (inputPaths.nonEmpty) {
           Some(infer(sparkSession, inputPaths, parsedOptions))
         } else {
@@ -109,11 +106,11 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
       options: CSVOptions): Iterator[Array[String]]
 
   /**
-   * Streams a tar archive (`.tar`/`.tar.gz`/`.tgz`) entry by entry through the CSV parser without
-   * unpacking it to disk. The whole archive is a single split (see `CSVFileFormat.isSplitable`); a
-   * fresh header checker and parser are built per entry so each entry is parsed exactly like a
-   * standalone CSV file -- its header, if any, validated and dropped independently. The
-   * mode-specific implementation turns one entry into rows via `parseStream` / `parseIterator`.
+   * Streams an archive entry by entry through the CSV parser without unpacking it to disk. The
+   * whole archive is a single split (see `CSVFileFormat.isSplitable`); a fresh header checker and
+   * parser are built per entry so each entry is parsed exactly like a standalone CSV file -- its
+   * header, if any, validated and dropped independently. The mode-specific implementation turns one
+   * entry into rows via `parseStream` / `parseIterator`.
    *
    * @param getParser builds a fresh [[UnivocityParser]].
    * @param getHeaderChecker builds a fresh [[CSVHeaderChecker]] for `(isStartOfFile, source)`.
@@ -157,15 +154,15 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
   }
 
   /**
-   * Infers a CSV schema when at least one input is a tar archive. Every archive entry is streamed
+   * Infers a CSV schema when at least one input is an archive. Every archive entry is streamed
    * (never unpacked to disk) and every loose file is read, each tokenized the same way this mode's
    * scan reads it (see [[tokenizeForInference]]), and all of them feed a single [[CSVInferSchema]]
    * pass keyed on the first input's header. The column count is fixed by the first header and
    * `NullType` columns survive to the final `toStructFields`, so the inferred schema matches what
-   * the scan returns for the same inputs. A corrupt/missing input is skipped as a unit (a whole
-   * archive or a whole file) when `ignoreCorruptFiles`/`ignoreMissingFiles` are set. Both the
-   * header and sampling passes honor those flags, so archive inference is strictly more forgiving
-   * here than [[MultiLineCSVDataSource.infer]], whose sampling pass has no such guard.
+   * the scan returns for the same inputs. A corrupt/missing input is skipped when
+   * `ignoreCorruptFiles`/`ignoreMissingFiles` are set (see [[skipInputOnError]]). Both the header
+   * and sampling passes honor those flags, so archive inference is strictly more forgiving here
+   * than [[MultiLineCSVDataSource.infer]], whose sampling pass has no such guard.
    */
   private def inferWithArchives(
       sparkSession: SparkSession,
@@ -174,18 +171,15 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
     SupportsArchiveFormat.checkNoDecompressionCodecForArchives(
       inputPaths, parsedOptions.decompressionCodec)
     val baseRdd = CSVDataSource.createBaseRdd(sparkSession, inputPaths, parsedOptions)
-    // Inference must see the same entries the scan reads, so it honors archivePathFilter too.
-    // Capture the glob string: the compiled GlobPattern is not serializable, so each task
-    // compiles it once when the archive branch is taken.
+    // Capture the glob string: the compiled GlobPattern is not serializable.
     val archivePathFilterGlob = parsedOptions.archivePathFilter
     def tokens(dropHeader: Boolean): RDD[Array[String]] = baseRdd.mapPartitions { streams =>
-      // Compile at most once per partition: lazy so a partition of only loose files never
-      // compiles, while a partition with archives reuses one matcher across all of them.
+      // Lazy, so the glob is compiled at most once per partition and only if it has an archive.
       lazy val archivePathFilter =
         archivePathFilterGlob.map(FileSourceOptions.compileArchivePathFilter)
       streams.flatMap { stream =>
         val path = new Path(stream.getPath())
-        try {
+        skipInputOnError(stream.getPath(), parsedOptions) {
           if (SupportsArchiveFormat.isArchivePath(path)) {
             SupportsArchiveFormat.readArchiveEntries(
               path, stream.getConfiguration, archivePathFilter = archivePathFilter) {
@@ -197,17 +191,6 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
               CodecStreams.createInputStreamWithCloseResource(stream.getConfiguration, path),
               dropHeader, parsedOptions)
           }
-        } catch {
-          case e: FileNotFoundException if parsedOptions.ignoreMissingFiles =>
-            logWarning(log"Skipped missing input: ${MDC(PATH, stream.getPath())}", e)
-            Iterator.empty
-          case e: FileNotFoundException => throw e
-          case e @ (_: RuntimeException | _: IOException) if parsedOptions.ignoreCorruptFiles =>
-            logWarning(log"Skipped the corrupted input: ${MDC(PATH, stream.getPath())}", e)
-            Iterator.empty
-          case NonFatal(e) =>
-            throw QueryExecutionErrors.cannotReadFilesError(
-              e, SparkPath.fromPathString(stream.getPath()).urlEncoded)
         }
       }
     }
@@ -221,6 +204,59 @@ abstract class CSVDataSource extends Serializable with Logging with SupportsArch
         }
       case None =>
         StructType(Nil)
+    }
+  }
+
+  /**
+   * Builds one input's token iterator, catching a missing/corrupt error when the ignore flags are
+   * set. `readArchiveEntries` advances to later entries in `hasNext` and the multiLine tokenizer
+   * reads the next record ahead in `next`, so an error can surface after construction as well;
+   * like `FileScanRDD`, the returned iterator calls both under the same handler. A construction
+   * failure skips the whole input; a later failure keeps the rows already read and skips only the
+   * rest of the input.
+   */
+  private def skipInputOnError(
+      inputPath: String,
+      options: CSVOptions)(
+      build: => Iterator[Array[String]]): Iterator[Array[String]] = {
+    new NextIterator[Array[String]] {
+      private var underlying: Iterator[Array[String]] = _
+
+      override protected def getNext(): Array[String] = {
+        try {
+          if (underlying == null) {
+            underlying = build
+          }
+          if (underlying.hasNext) {
+            underlying.next()
+          } else {
+            finished = true
+            null
+          }
+        } catch {
+          case e: FileNotFoundException if options.ignoreMissingFiles =>
+            logWarning(log"Skipped missing input: ${MDC(PATH, inputPath)}", e)
+            finished = true
+            null
+          case e: FileNotFoundException => throw e
+          case e @ (_: AccessControlException | _: BlockMissingException) =>
+            throw QueryExecutionErrors.cannotReadFilesError(
+              e, SparkPath.fromPathString(inputPath).urlEncoded)
+          case e @ (_: RuntimeException | _: IOException) if options.ignoreCorruptFiles =>
+            logWarning(log"Skipped the corrupted input: ${MDC(PATH, inputPath)}", e)
+            finished = true
+            null
+          case NonFatal(e) =>
+            throw QueryExecutionErrors.cannotReadFilesError(
+              e, SparkPath.fromPathString(inputPath).urlEncoded)
+        }
+      }
+
+      // Release a skipped archive now rather than at task completion.
+      override protected def close(): Unit = underlying match {
+        case c: Closeable => c.close()
+        case _ =>
+      }
     }
   }
 }
@@ -322,8 +358,6 @@ object TextInputCSVDataSource extends CSVDataSource {
       requiredSchema: StructType,
       ignoredPathSegmentRegex: Pattern,
       archivePathFilter: Option[GlobPattern]): Iterator[InternalRow] =
-    // Stream each tar entry through the line-based parser, treating the entry exactly like a
-    // standalone CSV file (a fresh parser/header checker is built per entry).
     streamArchiveEntries(
         conf, file, getParser, getHeaderChecker, ignoredPathSegmentRegex, archivePathFilter) {
       (parser, headerChecker, in) =>
@@ -353,9 +387,8 @@ object TextInputCSVDataSource extends CSVDataSource {
       in: InputStream,
       dropHeader: Boolean,
       options: CSVOptions): Iterator[Array[String]] = {
-    // Match the line-based scan (`readArchive` -> `entryLines` -> `parseIterator`): split into
-    // lines, drop comments/blanks, drop this input's header line, then parse each line on its own,
-    // so a quoted field with an embedded newline splits across rows exactly as the read does.
+    // Parse line by line like the scan, so a quoted field with an embedded newline splits across
+    // rows exactly as the read does.
     val lines = CSVUtils.filterCommentAndEmpty(entryLines(in, options), options)
     val rows = if (dropHeader && lines.hasNext) { lines.next(); lines } else lines
     val parser = new CsvParser(options.asParserSettings)
@@ -453,8 +486,6 @@ object MultiLineCSVDataSource extends CSVDataSource {
       requiredSchema: StructType,
       ignoredPathSegmentRegex: Pattern,
       archivePathFilter: Option[GlobPattern]): Iterator[InternalRow] =
-    // Stream each tar entry whole through the multi-line parser (a fresh parser/header checker is
-    // built per entry).
     streamArchiveEntries(
         conf, file, getParser, getHeaderChecker, ignoredPathSegmentRegex, archivePathFilter) {
       (parser, headerChecker, in) =>
@@ -465,7 +496,6 @@ object MultiLineCSVDataSource extends CSVDataSource {
       in: InputStream,
       dropHeader: Boolean,
       options: CSVOptions): Iterator[Array[String]] =
-    // The whole input is one continuous stream, exactly as the multi-line scan reads it.
     UnivocityParser.tokenizeStream(
       in, dropHeader, new CsvParser(options.asParserSettings), options.charset)
 

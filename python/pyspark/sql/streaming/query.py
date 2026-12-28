@@ -16,6 +16,7 @@
 #
 
 import json
+import math
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from pyspark.errors import PySparkTypeError, PySparkValueError, StreamingQueryException
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
 __all__ = ["StreamingQuery", "StreamingQueryManager"]
 
 
-def _validate_timeout_type(timeout: Any) -> None:
+def _validate_timeout(timeout: Any) -> None:
     if not isinstance(timeout, (int, float)):
         raise PySparkTypeError(
             errorClass="NOT_EXPECTED_TYPE",
@@ -44,6 +45,11 @@ def _validate_timeout_type(timeout: Any) -> None:
                 "expected_type": "float or int",
                 "arg_type": type(timeout).__name__,
             },
+        )
+    if isinstance(timeout, float) and not math.isfinite(timeout):
+        raise PySparkValueError(
+            errorClass="VALUE_NOT_FINITE",
+            messageParameters={"arg_name": "timeout", "arg_value": str(timeout)},
         )
 
 
@@ -229,7 +235,7 @@ class StreamingQuery:
         >>> sq.stop()
         """
         if timeout is not None:
-            _validate_timeout_type(timeout)
+            _validate_timeout(timeout)
             if timeout <= 0:
                 raise PySparkValueError(
                     errorClass="VALUE_NOT_POSITIVE",
@@ -608,7 +614,7 @@ class StreamingQueryManager:
         >>> sq.stop()
         """
         if timeout is not None:
-            _validate_timeout_type(timeout)
+            _validate_timeout(timeout)
             if timeout < 0:
                 raise PySparkValueError(
                     errorClass="VALUE_NOT_POSITIVE",

@@ -1039,45 +1039,50 @@ class SetPathSuite extends SharedSparkSession {
     // an `ExplicitlyUnsupportedResolverFeature`. Which outcome occurs tells us which owner the gate
     // picked.
     withPathEnabled {
-      sql("CREATE TEMPORARY FUNCTION count(x INT) RETURNS INT RETURN x + 100")
-      try {
-        val df = sql("SELECT * FROM VALUES (7) AS t(a)")
+      withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        sql("CREATE TEMPORARY FUNCTION count(x INT) RETURNS INT RETURN x + 100")
+        try {
+          val df = sql("SELECT * FROM VALUES (7) AS t(a)")
 
-        // PATH builtin-first: the gate reports the builtin, so the star collapses to `count(1)` and
-        // analysis produces the BIGINT builtin count.
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
-          val tpe = df.select(functions.count("*")).queryExecution.analyzed.schema.head.dataType
-          assert(tpe == LongType,
-            s"Expected BIGINT (builtin count rewrite); got: $tpe")
-        }
-
-        sql("SET PATH = system.session, system.builtin")
-
-        // PATH session-first: the gate reports a shadow, so the star expands against `a` and
-        // resolves through the temp SQL `count`. The single-pass analyzer does not support SQL
-        // functions, so it signals the fallback via `ExplicitlyUnsupportedResolverFeature` --
-        // reaching this branch confirms the gate picked the shadow (otherwise the builtin count
-        // would have resolved cleanly).
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
-          intercept[ExplicitlyUnsupportedResolverFeature] {
-            df.select(functions.count("*")).queryExecution.analyzed
+          // PATH builtin-first: the gate reports the builtin, so the star collapses to `count(1)`
+          // and analysis produces the BIGINT builtin count.
+          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+            val tpe = df.select(functions.count("*")).queryExecution.analyzed.schema.head.dataType
+            assert(tpe == LongType,
+              s"Expected BIGINT (builtin count rewrite); got: $tpe")
           }
-          val qualifiedCountStarSql = "SELECT builtin.count(*) FROM VALUES (1) AS t(a)"
-          val qualifiedTpe = spark.sql(qualifiedCountStarSql)
-            .queryExecution.analyzed.schema.head.dataType
-          assert(qualifiedTpe == LongType,
-            s"Expected BIGINT (qualified builtin count rewrite); got: $qualifiedTpe")
 
-          val systemQualifiedCountStarSql =
-            "SELECT system.builtin.count(*) FROM VALUES (1) AS t(a)"
-          val systemQualifiedTpe = spark.sql(systemQualifiedCountStarSql)
-            .queryExecution.analyzed.schema.head.dataType
-          assert(systemQualifiedTpe == LongType,
-            s"Expected BIGINT (qualified builtin count rewrite); got: $systemQualifiedTpe")
+          sql("SET PATH = system.session, system.builtin")
+
+          // PATH session-first: the gate reports a shadow, so the star expands against `a` and
+          // resolves through the temp SQL `count`. The single-pass analyzer does not support SQL
+          // functions, so it signals the fallback via `ExplicitlyUnsupportedResolverFeature` --
+          // reaching this branch confirms the gate picked the shadow (otherwise the builtin count
+          // would have resolved cleanly).
+          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+            intercept[ExplicitlyUnsupportedResolverFeature] {
+              df.select(functions.count("*")).queryExecution.analyzed
+            }
+            val qualifiedCountStarSql = "SELECT builtin.count(*) FROM VALUES (1) AS t(a)"
+            val qualifiedTpe = spark.sql(qualifiedCountStarSql)
+              .queryExecution.analyzed.schema.head.dataType
+            assert(qualifiedTpe == LongType,
+              s"Expected BIGINT (qualified builtin count rewrite); got: $qualifiedTpe")
+
+            val systemQualifiedCountStarSql =
+              "SELECT system.builtin.count(*) FROM VALUES (1) AS t(a)"
+            val systemQualifiedTpe = spark.sql(systemQualifiedCountStarSql)
+              .queryExecution.analyzed.schema.head.dataType
+            assert(systemQualifiedTpe == LongType,
+              s"Expected BIGINT (qualified builtin count rewrite); got: $systemQualifiedTpe")
+          }
+        } finally {
+          sql("SET PATH = DEFAULT_PATH")
+          sql("DROP TEMPORARY FUNCTION IF EXISTS count")
         }
-      } finally {
-        sql("SET PATH = DEFAULT_PATH")
-        sql("DROP TEMPORARY FUNCTION IF EXISTS count")
       }
     }
   }

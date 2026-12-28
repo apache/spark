@@ -121,9 +121,10 @@ case class SetCommand(kv: Option[(String, Option[String])])
         }
         if (sparkSession.conf.get(CATALOG_IMPLEMENTATION.key).equals("hive") &&
             key.startsWith("hive.")) {
-          logWarning(log"'SET ${MDC(KEY, key)}=${MDC(VALUE, value)}' might not work, since Spark " +
-            log"doesn't support changing the Hive config dynamically. Please pass the " +
-            log"Hive-specific config by adding the prefix spark.hadoop " +
+          val (_, redactedValue) = SQLConf.get.redactOptions(Seq((key, value))).head
+          logWarning(log"'SET ${MDC(KEY, key)}=${MDC(VALUE, redactedValue)}' might not work, " +
+            log"since Spark doesn't support changing the Hive config dynamically. Please pass " +
+            log"the Hive-specific config by adding the prefix spark.hadoop " +
             log"(e.g. spark.hadoop.${MDC(KEY, key)}) when starting a Spark application. For " +
             log"details, see the link: https://spark.apache.org/docs/latest/configuration.html#" +
             log"dynamically-loading-spark-properties.")

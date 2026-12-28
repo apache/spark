@@ -234,7 +234,7 @@ object DeserializerBuildHelper {
       expr: Expression,
       expected: DataType,
       walkedTypePath: WalkedTypePath): Expression = expected match {
-    case _: StructType => expr
+    case StructLike(_) => expr
     case _: ArrayType => expr
     case _: MapType => expr
     case _: DecimalType =>
@@ -449,23 +449,10 @@ object DeserializerBuildHelper {
         NewInstance(cls, arguments, Nil, propagateNull = false, dt, outerPointerGetter))
 
     case AgnosticEncoders.RowEncoder(fields) =>
-      val convertedFields = fields.zipWithIndex.map { case (f, i) =>
-        val newTypePath = walkedTypePath.recordField(
-          f.enc.clsTag.runtimeClass.getName,
-          f.name)
-        val deserializer = createDeserializer(f.enc, GetStructField(path, i), newTypePath)
-        if (!isTopLevel) {
-          exprs.If(
-            Invoke(path, "isNullAt", BooleanType, exprs.Literal(i) :: Nil),
-            exprs.Literal.create(null, externalDataTypeFor(f.enc)),
-            deserializer)
-        } else {
-          deserializer
-        }
-      }
-      exprs.If(IsNull(path),
-        exprs.Literal.create(null, externalDataTypeFor(enc)),
-        CreateExternalRow(convertedFields, enc.schema))
+      rowDeserializer(enc, fields, path, walkedTypePath, isTopLevel)
+
+    case AgnosticEncoders.ObjectRowEncoder(fields, _) =>
+      rowDeserializer(enc, fields, path, walkedTypePath, isTopLevel)
 
     case JavaBeanEncoder(tag, fields) =>
       val setters = fields
@@ -501,6 +488,32 @@ object DeserializerBuildHelper {
         "decode",
         dataTypeForClass(tag.runtimeClass),
         createDeserializer(encoder, path, walkedTypePath, isTopLevel) :: Nil)
+  }
+
+  /** Deserializes an external Row; shared by the STRUCT and OBJECT row encoders. */
+  private def rowDeserializer(
+      enc: AgnosticEncoder[_],
+      fields: Seq[AgnosticEncoders.EncoderField],
+      path: Expression,
+      walkedTypePath: WalkedTypePath,
+      isTopLevel: Boolean): Expression = {
+    val convertedFields = fields.zipWithIndex.map { case (f, i) =>
+      val newTypePath = walkedTypePath.recordField(
+        f.enc.clsTag.runtimeClass.getName,
+        f.name)
+      val deserializer = createDeserializer(f.enc, GetStructField(path, i), newTypePath)
+      if (!isTopLevel) {
+        exprs.If(
+          Invoke(path, "isNullAt", BooleanType, exprs.Literal(i) :: Nil),
+          exprs.Literal.create(null, externalDataTypeFor(f.enc)),
+          deserializer)
+      } else {
+        deserializer
+      }
+    }
+    exprs.If(IsNull(path),
+      exprs.Literal.create(null, externalDataTypeFor(enc)),
+      CreateExternalRow(convertedFields, enc.schema))
   }
 
   private def deserializeArray(

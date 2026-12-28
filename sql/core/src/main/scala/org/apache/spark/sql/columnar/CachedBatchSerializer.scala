@@ -24,6 +24,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, BindReferences, EqualNullSafe, EqualTo, Expression, GreaterThan, GreaterThanOrEqual, In, IsNotNull, IsNull, Length, LessThan, LessThanOrEqual, Literal, Or, Predicate, StartsWith}
+import org.apache.spark.sql.catalyst.types.ops.TypeOps
 import org.apache.spark.sql.execution.{ColumnarToRowTransition, InputAdapter, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.{ColumnStatisticsSchema, PartitionStatistics}
@@ -223,12 +224,11 @@ trait SimpleMetricsCachedBatch extends CachedBatch {
     Range.apply(4, stats.numFields, 5).map(stats.getLong).sum
 }
 
-// Currently, uses statistics for all atomic types that are not `BinaryType`.
+// BinaryColumnStats collects no bounds for BINARY or types stored as BINARY, such as UUID.
 private object ExtractableLiteral {
   def unapply(expr: Expression): Option[Literal] = expr match {
     case lit: Literal => lit.dataType match {
-      case BinaryType => None
-      case _: AtomicType => Some(lit)
+      case dt: AtomicType if TypeOps.rowRepresentationOrSelf(dt) != BinaryType => Some(lit)
       case _ => None
     }
     case _ => None

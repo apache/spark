@@ -24,7 +24,7 @@ import java.util.regex.Pattern
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkConf, SparkException, SparkUnsupportedOperationException}
-import org.apache.spark.sql.{DataFrame, QueryTest, Row}
+import org.apache.spark.sql.{DataFrame, DataFrameReader, QueryTest, Row}
 import org.apache.spark.sql.functions.{col, input_file_name, struct}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -32,9 +32,9 @@ import org.apache.spark.sql.types.{DataType, StringType, StructType}
 import org.apache.spark.util.Utils
 
 /**
- * Format- and archive-agnostic end-to-end tests for reading archives of data files through the
- * streaming [[SupportsArchiveFormat]] path. Entries are streamed (never unpacked to disk), and the
- * central contract verified throughout is parity with reading the same files from a directory.
+ * Format- and archive-agnostic end-to-end tests for reading archives of data files through
+ * [[SupportsArchiveFormat]]. The central contract verified throughout is parity with reading the
+ * same files from a directory.
  *
  * A concrete suite binds the abstract hooks below by mixing in a file-format trait (e.g.
  * [[org.apache.spark.sql.execution.datasources.CSVArchiveReadBase]]) and an archive-format trait
@@ -88,7 +88,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     } finally Utils.deleteRecursively(dir)
   }
 
-  /** Encodes `df` as a single data file using only the format's default write options. */
+  /** Encodes `df` as a single data file with no extra write options. */
   protected final def encodeFile(df: DataFrame): Array[Byte] = encodeFile(df, Map.empty)
 
   // ----- archive-format hooks (bound by e.g. TarArchiveReadBase) -------------
@@ -108,7 +108,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
 
   /**
    * Whether [[writeArchiveFailingAfterFirstEntry]] is supported, gating the mid-advance
-   * corrupt-skip regression test. From the container trait.
+   * corrupt-skip regression tests of the JSON and XML bases. From the container trait.
    */
   protected def supportsMidAdvanceFailure: Boolean
 
@@ -146,9 +146,9 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
 
   /**
    * Whether this format can infer a read schema from the files (content or an embedded header).
-   * Gates the shared schema-inference tests; a format that cannot infer (e.g. ORC) sets it false.
-   * A format that infers but does not widen types across entries excludes that one test via
-   * [[excluded]] (see Avro). CSV-style inference triggers also override [[inferenceOptions]].
+   * Gates the shared schema-inference tests; a format that cannot infer sets it false. A format
+   * that infers but does not widen types across entries excludes that one test via [[excluded]]
+   * (see Avro). CSV-style inference triggers also override [[inferenceOptions]].
    */
   protected def supportsSchemaInference: Boolean = true
 
@@ -157,14 +157,14 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
 
   /**
    * Whether this format can represent nested/complex types (struct/array/map). Gates the shared
-   * complex-type round-trip test; JSON keeps it, CSV and text override it to false.
+   * complex-type round-trip test; only CSV overrides it to false.
    */
   protected def supportsComplexTypes: Boolean = true
 
   /**
    * Whether inputs with different field sets are unioned by field name -- the self-describing,
-   * field-name-keyed model of JSON (and Avro/Parquet/XML), as opposed to CSV's positional,
-   * first-header-keyed model. Gates the shared differing-field read/inference tests; CSV and text
+   * field-name-keyed model of JSON and XML, as opposed to CSV's positional, first-header-keyed
+   * model. Gates the shared differing-field read/inference tests; CSV, Avro, Parquet and ORC
    * override it to false.
    */
   protected def supportsSchemaMerge: Boolean = true
@@ -193,22 +193,23 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
   /**
    * Whether default (non-merge) inference samples a single file rather than scanning every input.
    * Parquet samples one part-file (SPARK-11500), so a corrupt/missing first-sampled archive fails
-   * to infer instead of falling through to a readable one. The streaming formats scan all inputs.
+   * to infer instead of falling through to a readable one; ORC takes the schema of the first
+   * readable file. The streaming formats scan all inputs, except Avro, which stops at the first
+   * writer schema it reads and excludes the widening test via [[excluded]].
    */
   protected def inferenceSamplesOneFile: Boolean = false
 
   /**
    * Whether this format unpacks each archive entry to a local temp file before reading it (Parquet
-   * needs random access), as opposed to streaming entries. Gates the shared tests that exercise the
-   * localize path: per-entry corrupt handling during inference and read, and the differing-field
-   * read.
+   * and ORC need random access), as opposed to streaming entries. Gates the shared localize-path
+   * tests, such as per-entry corrupt handling during inference and read.
    */
   protected def localizesEntries: Boolean = false
 
   /**
-   * Prefix of the per-entry temp dir a [[localizesEntries]] format unpacks each entry into (e.g.
-   * `parquet-archive`); its inference variant is `<prefix>-infer`. Gates the shared temp-dir
-   * cleanup tests.
+   * Prefix of the temp dir a [[localizesEntries]] format unpacks an archive's entries into (e.g.
+   * `parquet-archive`); its inference variant is `<prefix>-infer`. The shared temp-dir cleanup
+   * tests look for dirs with this prefix.
    */
   protected def archiveTempDirPrefix: String = ""
 
@@ -217,6 +218,12 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
    * shared localize-path read test runs with the reader both on and off.
    */
   protected def vectorizedReaderConfKey: Option[String] = None
+
+  /**
+   * Whether [[format]] also has a DSv2 file source. No DSv2 file scan can read archives, so the
+   * shared DSv2 test asserts that a read forced onto it fails. XML has none.
+   */
+  protected def hasDataSourceV2: Boolean = true
 
   /** Sample data with a nested struct column, used by the complex-type test. */
   protected def complexSampleDf: DataFrame =
@@ -252,6 +259,27 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
         entries.foreach { case (name, b) => Files.write(new File(dir, name).toPath, b) }
         checkAnswer(fromArchive, read(dir.getCanonicalPath, extraOptions, schema).collect().toSeq)
       }
+    }
+  }
+
+  /**
+   * Asserts that `reader` fails to read `path`, which is or holds `archive`, once the V1 source
+   * list is cleared so that the read goes through the DSv2 file source of [[format]].
+   */
+  protected def checkArchiveRejectedByDataSourceV2(
+      reader: DataFrameReader, path: File, archive: File): Unit = {
+    withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+      checkError(
+        exception = intercept[SparkUnsupportedOperationException] {
+          reader.format(format).load(path.getCanonicalPath).collect()
+        },
+        condition = "UNSUPPORTED_FEATURE.ARCHIVE_WITH_DATA_SOURCE_V2",
+        sqlState = Some("0A000"),
+        parameters = Map(
+          "path" -> s".*${Pattern.quote(archive.getName)}",
+          "format" -> format,
+          "config" -> "\"spark.sql.sources.useV1SourceList\""),
+        matchPVals = true)
     }
   }
 
@@ -371,8 +399,6 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
       writeArchive(new File(dir, s"good.${archiveExtensions.head}"),
         Seq(entryName(0) -> encodeFile(good)))
       writeCorruptArchive(new File(dir, s"bad.$corruptArchiveExtension"))
-      // A tar is one non-splittable unit, so corrupt handling is archive-granular: the corrupt
-      // archive is skipped in its entirety while the good archive's rows are still returned.
       withSQLConf(SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
         checkAnswer(read(dir.getCanonicalPath), good)
       }
@@ -387,7 +413,6 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
         s"top.$fileExtension" -> encodeFile(sampleDf((1, "top"))),
         s"sub/keep.$fileExtension" -> encodeFile(sampleDf((2, "keep"))),
         s"other/skip.$fileExtension" -> encodeFile(sampleDf((3, "skip")))))
-      // `sub/*` matches the full inner path, so only the entry under `sub/` is ingested.
       checkAnswer(
         read(archive.getCanonicalPath, Map("archivePathFilter" -> "sub/*")).select("id", "name"),
         Seq(Row(2, "keep")))
@@ -400,8 +425,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
         s"top.$fileExtension" -> encodeFile(sampleDf((1, "top"))),
         s"sub/nested.$fileExtension" -> encodeFile(sampleDf((2, "nested"))),
         "sub/skip.other" -> encodeFile(sampleDf((3, "skip")))))
-      // `*` crosses `/`, so the glob keeps both entries of this extension at any depth, while the
-      // entry with a different extension is filtered out.
+      // `*` crosses `/`, so the glob matches at any depth.
       checkAnswer(
         read(archive.getCanonicalPath, Map("archivePathFilter" -> s"*.$fileExtension"))
           .select("id", "name"),
@@ -475,9 +499,9 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     }
 
     test("inference skips a corrupt archive among good ones (ignoreCorruptFiles)") {
-      // A format that samples one file (Parquet) only reaches the good archive when every input is
-      // scanned, i.e. under mergeSchema; otherwise the sampled corrupt archive is skipped and
-      // nothing survives (the same as a corrupt loose file).
+      // A format that samples one file (Parquet, ORC) scans every input only under mergeSchema.
+      // Without it, Parquet skips the sampled corrupt archive and nothing survives (the same as a
+      // corrupt loose file).
       val extra =
         if (inferenceSamplesOneFile) Map("mergeSchema" -> "true") else Map.empty[String, String]
       withTempDir { dir =>
@@ -497,8 +521,6 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     }
 
     test("inference merges archive entries with loose files in the same directory") {
-      // An archive entry and a loose file with the same schema infer one combined schema, matching
-      // a directory read of the same files.
       val inArchive = sampleDf((1, "Alice"), (2, "Bob"))
       val loose = sampleDf((3, "Carol"))
       withTempDir { dir =>
@@ -515,11 +537,9 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
       }
     }
 
-    // Excludes formats that sample one file (Parquet): they can't widen types across entries.
+    // Excludes formats that sample one file (Parquet, ORC): they can't widen types across entries.
     if (!inferenceSamplesOneFile) {
       test("archive inference widens a column's type across entries like a directory") {
-        // The column is integral in the first entry and string in the second; inference over all
-        // entries widens the merged type to string, exactly as a directory read would.
         withArchiveFile() { archive =>
           writeArchive(archive, Seq(
             entryName(0) -> encodeFile(Seq(1, 2).toDF("c")),
@@ -536,8 +556,6 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
 
   if (supportsSchemaMerge) {
     test("archive entries with differing fields read like a directory") {
-      // One entry carries an extra field the other lacks; read under a schema covering both, the
-      // missing field reads back null -- exactly as a directory read of the same files does.
       val withName = sampleDf((1, "Alice"), (2, "Bob"))
       val idOnly = Seq(3).toDF("id")
       assertArchiveMatchesDir(
@@ -545,8 +563,6 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     }
 
     test("inference unions differing fields across archive entries and loose files") {
-      // The archive entry has fields (id, name); the loose file has (id, extra). A field-name-keyed
-      // format unions them by name -- exactly as a directory read of the same files does.
       val inArchive = sampleDf((1, "Alice"), (2, "Bob"))
       val loose = Seq((3, 30)).toDF("id", "extra")
       withTempDir { dir =>
@@ -569,12 +585,14 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
   // ----- shared localize-path tests (run when `localizesEntries`) ------------
 
   if (localizesEntries) {
+    // With the default empty prefix the temp-dir tests below match the wrong directories.
+    require(archiveTempDirPrefix.nonEmpty,
+      "a suite that sets localizesEntries must also set archiveTempDirPrefix")
+
     // The merge-gated block above owns this test when a format unions by name; localize-path
-    // formats (Parquet) set `supportsSchemaMerge` off, so provide it here instead.
+    // formats (Parquet, ORC) set `supportsSchemaMerge` off, so provide it here instead.
     if (!supportsSchemaMerge) {
       test("archive entries with differing fields read like a directory") {
-        // One entry carries an extra field the other lacks; read under a schema covering both, the
-        // missing field reads back null -- exactly as a directory read of the same files does.
         val withName = sampleDf((1, "Alice"), (2, "Bob"))
         val idOnly = Seq(3).toDF("id")
         assertArchiveMatchesDir(
@@ -687,7 +705,7 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     }
 
     test("a corrupt archive cleans up its inference temp dir rather than leaking it") {
-      // Inference localizes entries too, on a worker without a TaskContext; a corrupt archive
+      // Inference localizes entries too, on a thread without a TaskContext; a corrupt archive
       // throws during that eager localize and must not leak the inference temp dir.
       withArchiveFile(corruptArchiveExtension) { archive =>
         writeCorruptArchive(archive)
@@ -699,10 +717,8 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
     }
 
     test("archive inference unions differing fields across entries with mergeSchema=true") {
-      // mergeSchema=true folds every entry's schema; over an archive, one unpacked entry at a time.
-      // Compare field name/type pairs as a set rather than by exact StructType equality: field
-      // order across archive entries follows the parallel merge order and is not a guaranteed
-      // contract, and some formats (ORC) merge entries unordered. Only the name/type union matters.
+      // Compare field name/type pairs as a set: field order follows the parallel merge order and is
+      // not a guaranteed contract.
       val withName = sampleDf((1, "Alice"), (2, "Bob"))
       val idExtra = Seq((3, 30)).toDF("id", "extra")
       val entries = Seq(entryName(0) -> encodeFile(withName), entryName(1) -> encodeFile(idExtra))
@@ -729,8 +745,6 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
   test("_metadata exposes the parent archive file's values, identical for every row") {
     archiveExtensions.foreach { ext =>
       withArchiveFile(ext) { archive =>
-        // Multiple entries, each multiple rows: the archive is one non-splittable PartitionedFile,
-        // so every row must carry the same parent-archive metadata (not any inner entry's).
         val parts = Seq(sampleDf((1, "Alice"), (2, "Bob")), sampleDf((3, "Carol"), (4, "Dan")))
         writeArchive(
           archive, parts.zipWithIndex.map { case (p, i) => entryName(i) -> encodeFile(p) })
@@ -757,6 +771,51 @@ trait ArchiveReadSuiteBase extends QueryTest with SharedSparkSession {
         }
         assert(rows.map(_.toSeq).distinct.length == 1,
           "every row must carry the same parent-archive metadata")
+      }
+    }
+  }
+
+  // ----- shared DSv2 test (run when `hasDataSourceV2`) -----------------------
+
+  if (hasDataSourceV2) {
+    test("SPARK-62907: the DSv2 file source rejects an archive whether the schema is " +
+        "inferred or given") {
+      // A given schema skips the inference, so the read must fail either way, or the DSv2 scan
+      // reads the raw archive bytes as a data file.
+      withTempDir { dir =>
+        val archive = new File(dir, s"data.${archiveExtensions.head}")
+        writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
+        Files.write(
+          new File(dir, s"loose.$fileExtension").toPath, encodeFile(sampleDf((3, "Carol"))))
+        // The archive alone, and among the loose files of a directory.
+        Seq(archive, dir).foreach { path =>
+          checkArchiveRejectedByDataSourceV2(
+            spark.read.options(readOptions ++ inferenceOptions), path, archive)
+          checkArchiveRejectedByDataSourceV2(
+            spark.read.options(readOptions).schema(readSchema), path, archive)
+        }
+      }
+    }
+
+    test("SPARK-62907: the DSv2 file source ignores an archive in a pruned partition") {
+      withTempDir { dir =>
+        val looseDir = new File(dir, "p=1")
+        looseDir.mkdir()
+        Files.write(
+          new File(looseDir, entryName(0)).toPath, encodeFile(sampleDf((1, "Alice"), (2, "Bob"))))
+        val archive = new File(dir, s"p=2/data.${archiveExtensions.head}")
+        archive.getParentFile.mkdir()
+        writeArchive(archive, Seq(entryName(1) -> encodeFile(sampleDf((3, "Carol")))))
+        withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
+          // A partition filter prunes `p=2` while planning, and a scalar subquery when it runs.
+          Seq("p = 1", "p = (SELECT CAST(min(id) AS INT) FROM range(1, 3))").foreach { condition =>
+            checkAnswer(
+              read(dir.getCanonicalPath).where(condition),
+              Seq(Row(1, "Alice", 1), Row(2, "Bob", 1)))
+          }
+        }
+        checkArchiveRejectedByDataSourceV2(
+          spark.read.options(readOptions).schema(readSchema), dir, archive)
       }
     }
   }

@@ -62,7 +62,7 @@ private[sql] object CreateTableValidation {
           "cols" -> badOrderingReferences.map(parts => toSQLId(parts)).mkString(", ")))
     }
 
-    create.tableSchema.foreach(f => TypeUtils.failWithIntervalType(f.dataType))
+    create.tableSchema.foreach(f => TypeUtils.failWithIntervalType(Seq(f.name), f.dataType))
     TypeUtils.failUnsupportedDataType(create.tableSchema, conf)
     SchemaUtils.checkIndeterminateCollationInSchema(create.tableSchema)
     create match {

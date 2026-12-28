@@ -23,12 +23,13 @@ import java.util.{HashMap, Map => JMap, OptionalLong}
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.catalog.{CatalogColumnStat, CatalogStatistics}
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, NullPropagation, PruneFilters}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Histogram, HistogramBin, Project}
-import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
+import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, Filter, Histogram, HistogramBin, Project, Statistics}
+import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUtils, FilterEstimation}
 import org.apache.spark.sql.catalyst.trees.{TreeNodeTag, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharReadPolicy, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.INTERNAL_METADATA_KEYS
 import org.apache.spark.sql.connector.catalog.{Column, MetadataColumn, SupportsMetadataColumns, Table, TableCapability}
@@ -36,7 +37,8 @@ import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReferenc
 import org.apache.spark.sql.connector.read.{Scan, Statistics => V2Statistics, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, DataType, IntegerType, MetadataBuilder, StringType, StructField, StructType}
+import org.apache.spark.sql.internal.connector.InferredFilter
+import org.apache.spark.sql.types.{CharType, DataType, IntegerType, Metadata, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
@@ -173,7 +175,7 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       override def estimateSizeInBytes(): OptionalLong = sizeEstimate
     }
 
-  private def scanWithCorrelatedColumns(
+  private def scanWithIntegerStats(
       rowCount: Option[BigInt] = Some(BigInt(1000)),
       reportColumnStats: Boolean = true,
       reflectsPushedFilters: Boolean = false,
@@ -206,18 +208,341 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
 
   test("inferred filters use the smaller estimate for fully pushed originals") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
-      val base = scanWithCorrelatedColumns()
+      val base = scanWithIntegerStats()
       val Seq(i, j) = base.output
       val inferred = LessThan(j, Literal(-899))
       Seq(899 -> 101, 949 -> 51).foreach { case (threshold, expectedRows) =>
         val original = GreaterThan(i, Literal(threshold))
-        val scan = base.copy(pushedFilters = Seq(original), inferredFilters = Seq(inferred))
+        val scan = base.copy(pushedFilters = Seq(original),
+          inferredFilters = Seq(InferredFilter(inferred, Seq(original))))
         val expected = Filter(original, base).stats
 
         assert(scan.stats.rowCount.contains(BigInt(expectedRows)))
         assert(scan.stats == expected,
           "the selected estimate must retain its matching size and column statistics")
       }
+    }
+  }
+
+  test("inferred estimates compound with unrelated original filters") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(UnaryMinus(j), Literal(899))
+      val inferred = LessThan(j, Literal(-899))
+      val unrelated = LessThan(i, Literal(499))
+      val scan = base.copy(inferredFilters = Seq(InferredFilter(inferred, Seq(original))))
+      val expected = Filter(And(unrelated, inferred), base).stats
+      assert(expected.rowCount.exists(_ < 101))
+      assert(Filter(And(original, unrelated), scan).stats == expected)
+      assert(scan.copy(pushedFilters = Seq(original, unrelated)).stats == expected)
+    }
+  }
+
+  test("independent mappings can choose different predicate groups") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      // These statistics describe the Cartesian product of i in [0, 999] and j in [-999, 0].
+      val base = scanWithIntegerStats(rowCount = Some(BigInt(1000000)))
+      val Seq(i, j) = base.output
+      val firstOriginal = EqualTo(i, Literal(999))
+      val secondOriginal = EqualTo(UnaryMinus(j), Literal(999))
+      val firstInferred = GreaterThan(i, Literal(799))
+      val secondInferred = EqualTo(j, Literal(-999))
+      val scan = base.copy(
+        pushedFilters = Seq(firstOriginal, secondOriginal),
+        inferredFilters = Seq(
+          InferredFilter(firstInferred, Seq(firstOriginal)),
+          InferredFilter(secondInferred, Seq(secondOriginal))))
+      val expected = Filter(And(firstOriginal, secondInferred), base).stats
+      assert(expected.rowCount.contains(BigInt(1)))
+      assert(scan.stats == expected)
+    }
+  }
+
+  test("overlapping mappings compare their complete original and inferred groups once") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val first = GreaterThan(i, Literal(899))
+      val second = GreaterThan(UnaryMinus(j), Literal(899))
+      val broad = LessThan(j, Literal(-799))
+      val narrow = LessThan(j, Literal(-899))
+      val mappings = Seq(
+        Seq(InferredFilter(broad, Seq(first)), InferredFilter(narrow, Seq(first))),
+        Seq(InferredFilter(narrow, Seq(first, second))),
+        Seq(InferredFilter(broad, Seq(first, second)), InferredFilter(narrow, Seq(second))),
+        Seq(InferredFilter(narrow, Seq(first)), InferredFilter(narrow, Seq(second))))
+      mappings.foreach { inferred =>
+        val scan = base.copy(pushedFilters = Seq(first, second), inferredFilters = inferred)
+        assert(scan.stats == Filter(And(first, second), base).stats, inferred)
+        assert(scan.stats.rowCount.contains(BigInt(101)))
+      }
+    }
+  }
+
+  test("inferred mappings keep the two range bounds in one group") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val lower = GreaterThan(i, Literal(899))
+      val upper = LessThan(i, Literal(901))
+      val condition = And(lower, upper)
+      val expected = Filter(condition, base).stats
+      assert(expected.rowCount.contains(BigInt(3)))
+      for {
+        inferredUpper <- Seq(GreaterThan(j, Literal(-910)), LessThan(i, Literal(1000)))
+        pushed <- Seq(false, true)
+        mappings = Seq(
+          InferredFilter(LessThanOrEqual(j, Literal(-900)), Seq(lower)),
+          InferredFilter(inferredUpper, Seq(upper)))
+        inferred <- Seq(mappings, mappings.reverse, mappings.take(1), mappings.drop(1))
+      } {
+        val scan = base.copy(pushedFilters = if (pushed) Seq(lower, upper) else Nil,
+          inferredFilters = inferred)
+        val actual = if (pushed) scan.stats else Filter(condition, scan).stats
+        assert(actual == expected)
+      }
+    }
+  }
+
+  test("a residual inferred predicate participates in its comparison only once") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(i, Literal(499))
+      val inferred = Or(LessThan(j, Literal(-899)), GreaterThan(j, Literal(0)))
+      val condition = And(original, inferred)
+      val expected = Filter(condition, base).stats
+      assert(expected.rowCount.contains(BigInt(51)))
+      Seq(false, true).foreach { pushed =>
+        val scan = base.copy(pushedFilters = if (pushed) Seq(original) else Nil,
+          inferredFilters = Seq(InferredFilter(inferred, Seq(original))))
+        val residual = if (pushed) inferred else condition
+        assert(Filter(residual, scan).stats == expected)
+      }
+    }
+  }
+
+  test("transitive mappings compare one connected original and inferred group") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val first = GreaterThan(i, Literal(899))
+      val second = GreaterThan(UnaryMinus(j), Literal(899))
+      val broad = LessThan(j, Literal(-799))
+      val narrow = LessThan(j, Literal(-899))
+      val fromSecond = GreaterThan(i, Literal(799))
+      val scan = base.copy(pushedFilters = Seq(first, second), inferredFilters = Seq(
+        InferredFilter(broad, Seq(first)),
+        InferredFilter(fromSecond, Seq(second)),
+        InferredFilter(narrow, Seq(first, second))))
+      val expected = Filter(And(first, second), base).stats
+      assert(expected.rowCount.contains(BigInt(101)))
+      assert(scan.stats == expected)
+    }
+  }
+
+  test("inferred mappings connect predicates used as both originals and inferred filters") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val first = GreaterThan(i, Literal(899))
+      val middle = GreaterThan(UnaryMinus(j), Literal(899))
+      val last = LessThan(j, Literal(-899))
+      val scan = base.copy(inferredFilters = Seq(
+        InferredFilter(middle, Seq(first)), InferredFilter(last, Seq(middle))))
+      val expected = Filter(And(first, middle), base).stats
+      assert(expected.rowCount.contains(BigInt(101)))
+      assert(Filter(And(first, middle), scan).stats == expected)
+    }
+  }
+
+  test("inferred predicates on different derived columns do not compound within a group") {
+    val timestamp = AttributeReference("ts", IntegerType)()
+    val day = AttributeReference("day", IntegerType)()
+    val year = AttributeReference("year", IntegerType)()
+    val dayFilter = EqualTo(day, Literal(400))
+    val yearFilter = EqualTo(year, Literal(1))
+    val originals = Seq(GreaterThanOrEqual(timestamp, Literal(9600)),
+      LessThan(timestamp, Literal(9624)))
+    val stats = Statistics(
+      sizeInBytes = 12000000,
+      rowCount = Some(BigInt(1000000)),
+      attributeStats = AttributeMap(Seq(
+        day -> ColumnStat(distinctCount = Some(1000), min = Some(0), max = Some(999),
+          nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)),
+        year -> ColumnStat(distinctCount = Some(3), min = Some(0), max = Some(2),
+          nullCount = Some(0), avgLen = Some(4), maxLen = Some(4)))))
+    val estimator = FilterEstimation(originals.reduceLeft(And), stats,
+      Seq(timestamp, day, year), childIsLeaf = true)
+    val expected = estimator.copy(condition = dayFilter).estimate
+    assert(expected.get.rowCount.contains(BigInt(1000)))
+    assert(estimator.estimateWithInferredFilters(Seq(
+      InferredFilter(dayFilter, originals), InferredFilter(yearFilter, originals))) == expected)
+    assert(estimator.copy(condition = GreaterThan(timestamp, Literal(0)))
+      .estimateWithInferredFilters(Seq(InferredFilter(dayFilter, originals),
+        InferredFilter(yearFilter, originals))) == expected)
+  }
+
+  test("inferred mappings distinguish sibling fields of a struct") {
+    for (nested <- Seq(false, true); sameField <- Seq(false, true)) {
+      val fields = new StructType().add("a", IntegerType).add("b", IntegerType)
+      val s = AttributeReference("s",
+        if (nested) new StructType().add("inner", fields) else fields)()
+      val parent = if (nested) GetStructField(s, 0) else s
+      val pa = AttributeReference("pa", IntegerType)()
+      val pb = AttributeReference("pb", IntegerType)()
+      val first = GreaterThan(GetStructField(parent, 0), Literal(5))
+      val second = LessThan(GetStructField(parent, if (sameField) 0 else 1),
+        Literal(if (sameField) 9 else 3))
+      val inferredA = GreaterThan(pa, Literal(5))
+      val inferredB = LessThan(pb, Literal(3))
+      val columnStat = ColumnStat(distinctCount = Some(10), min = Some(0), max = Some(9),
+        nullCount = Some(0), avgLen = Some(4), maxLen = Some(4))
+      val stats = Statistics(sizeInBytes = 24000, rowCount = Some(BigInt(1000)),
+        attributeStats = AttributeMap(Seq(pa -> columnStat, pb -> columnStat)))
+      val estimator = FilterEstimation(And(first, second), stats, Seq(s, pa, pb),
+        childIsLeaf = true)
+      val expected = estimator.copy(condition =
+        if (sameField) inferredB else And(inferredA, inferredB)).estimate
+      assert(expected.get.rowCount.contains(BigInt(if (sameField) 334 else 149)))
+      val mappings = Seq(InferredFilter(inferredA, Seq(first)),
+        InferredFilter(inferredB, Seq(second)))
+      Seq(mappings, mappings.reverse).foreach { inferred =>
+        assert(estimator.estimateWithInferredFilters(inferred) == expected,
+          s"nested=$nested, sameField=$sameField")
+      }
+    }
+  }
+
+  test("inferred leaf estimates retain residual proofs with unrelated pushed filters") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(UnaryMinus(j), Literal(899))
+      val inferred = LessThan(j, Literal(-899))
+      val pushed = LessThan(i, Literal(499))
+      Seq(Nil, Seq(pushed)).foreach { filters =>
+        val scan = base.copy(pushedFilters = filters,
+          inferredFilters = Seq(InferredFilter(inferred, Seq(original))))
+        val condition = (filters :+ inferred).reduceLeft(And)
+        assert(scan.stats == Filter(condition, base).stats)
+        assert(Filter(Literal.TrueLiteral, scan).stats == scan.stats)
+      }
+    }
+  }
+
+  test("constant folding retains typed inferred metadata on scans") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val output = base.output.map(_.withNullability(false))
+      val original = GreaterThan(output.head, Literal(899))
+      val scan = base.copy(output = output, pushedFilters = Seq(original),
+        inferredFilters = Seq(InferredFilter(IsNotNull(output.last), Seq(original))))
+      val folded = ConstantFolding(NullPropagation(scan)).asInstanceOf[DataSourceV2ScanRelation]
+      assert(folded.inferredFilters == Seq(InferredFilter(Literal.TrueLiteral, Seq(original))))
+      val filter = Filter(folded.inferredFilters.head, folded)
+      assert(PruneFilters(PruneFilters(filter)) eq folded)
+      assert(folded.canonicalized.asInstanceOf[DataSourceV2ScanRelation].inferredFilters.nonEmpty)
+      assert(folded.stats.rowCount.nonEmpty)
+    }
+  }
+
+  test("a rewritten original falls back to ordinary filter estimation") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(Add(i, Literal(0)), Literal(899))
+      val rewritten = GreaterThan(i, Literal(899))
+      val scan = base.copy(inferredFilters = Seq(
+        InferredFilter(LessThan(j, Literal(-899)), Seq(original))))
+      assert(Filter(rewritten, scan).stats == Filter(rewritten, base).stats)
+    }
+  }
+
+  test("unmatched originals retain the scan's inferred estimate as a bound") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(Add(i, Literal(0)), Literal(899))
+      val inferred = LessThan(j, Literal(-899))
+      val scan = base.copy(inferredFilters = Seq(InferredFilter(inferred, Seq(original))))
+      val expected = Filter(inferred, base).stats
+      assert(expected.rowCount.contains(BigInt(101)))
+      assert(Filter(GreaterThan(i, Literal(0)), scan).stats == expected)
+    }
+  }
+
+  test("unmatched inferred estimates do not increase above an opted-in scan") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(UnaryMinus(j), Literal(899))
+      val rewritten = GreaterThan(Add(UnaryMinus(j), Literal(0)), Literal(899))
+      val scan = base.copy(pushedFilters = Seq(LessThan(i, Literal(499))),
+        inferredFilters = Seq(InferredFilter(LessThan(j, Literal(-899)), Seq(original))))
+      assert(scan.stats.rowCount.contains(BigInt(50)))
+      assert(Filter(rewritten, scan).stats == scan.stats)
+      val project = Project(Seq(Alias(j, "k")()), scan)
+      val projectedFilter = Filter(
+        GreaterThan(Add(UnaryMinus(project.output.head), Literal(0)), Literal(899)), project)
+      assert(projectedFilter.stats == project.stats)
+    }
+  }
+
+  test("an alternative inference remains usable when another original is rewritten") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(UnaryMinus(j), Literal(899))
+      val otherOriginal = GreaterThan(Add(i, Literal(0)), Literal(0))
+      val rewritten = GreaterThan(i, Literal(0))
+      val inferred = LessThan(j, Literal(-899))
+      val usable = InferredFilter(inferred, Seq(original))
+      val unavailable = InferredFilter(inferred, Seq(otherOriginal))
+      val condition = And(original, rewritten)
+      val expected = Filter(And(inferred, rewritten), base).stats
+      assert(expected.rowCount.get < Filter(condition, base).stats.rowCount.get)
+
+      Seq(Seq(usable, unavailable), Seq(unavailable, usable)).foreach { mappings =>
+        val scan = base.copy(inferredFilters = mappings)
+        assert(Filter(condition, scan).stats == expected)
+        assert(scan.copy(pushedFilters = Seq(original, rewritten)).stats == expected)
+      }
+    }
+  }
+
+  test("inferred estimates retain mappings when original columns are pruned") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val original = GreaterThan(i, Literal(899))
+      val inferred = LessThan(j, Literal(-899))
+      val pruned = base.copy(output = Seq(j))
+      val scan = pruned.copy(pushedFilters = Seq(original),
+        inferredFilters = Seq(InferredFilter(inferred, Seq(original))))
+      assert(scan.outputBoundPushedFilters.isEmpty)
+      assert(scan.stats == Filter(inferred, pruned).stats)
+    }
+  }
+
+  test("inferred estimates retain mappings when original nested fields are pruned") {
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val base = scanWithIntegerStats()
+      val Seq(i, j) = base.output
+      val data = AttributeReference("data", StructType(Seq(
+        StructField("source", IntegerType), StructField("kept", IntegerType))))()
+      val pruned = data.withDataType(StructType(Seq(StructField("kept", IntegerType))))
+      val output = base.output :+ pruned
+      val original = GreaterThan(GetStructField(data, 0, Some("source")), Literal(899))
+      val inferred = LessThan(j, Literal(-899))
+      val unrelated = GreaterThan(i, Literal(499))
+      val estimate = FilterEstimation(unrelated, base.stats, output, childIsLeaf = true)
+        .estimateWithInferredFilters(Seq(InferredFilter(inferred, Seq(original))))
+      val expected = FilterEstimation(And(unrelated, inferred), base.stats, output,
+        childIsLeaf = true).estimate
+      assert(estimate == expected)
+      assert(estimate.get.rowCount.exists(_ < 101))
     }
   }
 
@@ -244,7 +569,8 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
         EqualTo(padded, Literal("3    ")) -> 100,
         StartsWith(padded, Literal("3")) -> 800).foreach { case (pushed, expectedRows) =>
         val withFilters = scanRel(Seq(c), scan).copy(
-          pushedFilters = Seq(pushed), inferredFilters = Seq(IsNotNull(padded)))
+          pushedFilters = Seq(pushed),
+          inferredFilters = Seq(InferredFilter(IsNotNull(padded), Seq(pushed))))
         assert(withFilters.stats.rowCount.contains(BigInt(expectedRows)), pushed)
       }
     }
@@ -252,7 +578,7 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
 
   test("inferred filters improve estimates for opaque original predicates") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
-      val base = scanWithCorrelatedColumns()
+      val base = scanWithIntegerStats()
       val j = base.output(1)
       val original = GreaterThan(UnaryMinus(j), Literal(899))
       val inferred = LessThan(j, Literal(-899))
@@ -260,8 +586,10 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       assert(Filter(original, base).stats.rowCount.contains(BigInt(1000)))
       assert(expected.rowCount.contains(BigInt(101)))
 
-      val pushed = base.copy(pushedFilters = Seq(original), inferredFilters = Seq(inferred))
-      val residual = Filter(original, base.copy(inferredFilters = Seq(inferred)))
+      val pushed = base.copy(pushedFilters = Seq(original),
+        inferredFilters = Seq(InferredFilter(inferred, Seq(original))))
+      val residual = Filter(original,
+        base.copy(inferredFilters = Seq(InferredFilter(inferred, Seq(original)))))
       assert(pushed.stats == expected)
       assert(residual.stats == expected)
     }
@@ -269,12 +597,12 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
 
   test("inferred filters require scan opt-in for separate estimation") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
-      val base = scanWithCorrelatedColumns(estimateInferredFilters = false)
+      val base = scanWithIntegerStats(estimateInferredFilters = false)
       val j = base.output(1)
       val original = GreaterThan(UnaryMinus(j), Literal(899))
       val scan = base.copy(
         pushedFilters = Seq(original),
-        inferredFilters = Seq(LessThan(j, Literal(-899))))
+        inferredFilters = Seq(InferredFilter(LessThan(j, Literal(-899)), Seq(original))))
 
       assert(scan.stats == base.stats)
       assert(Filter(original, scan).stats == Filter(original, base).stats)
@@ -283,10 +611,11 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
 
   test("inferred filters are not estimated again by residual filters") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
-      val base = scanWithCorrelatedColumns()
+      val base = scanWithIntegerStats()
       val Seq(i, j) = base.output
       val original = GreaterThan(i, Literal(899))
-      val scan = base.copy(inferredFilters = Seq(LessThan(j, Literal(-899))))
+      val scan = base.copy(
+        inferredFilters = Seq(InferredFilter(LessThan(j, Literal(-899)), Seq(original))))
       val expected = Filter(original, base).stats
       // Populate the scan's stats cache before estimating its parent.
       assert(scan.stats.rowCount.contains(BigInt(101)))
@@ -296,7 +625,9 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       assert(Filter(original, inner).stats.rowCount.contains(BigInt(101)))
 
       val pushed = GreaterThan(i, Literal(949))
-      val mixed = Filter(original, scan.copy(pushedFilters = Seq(pushed)))
+      val pushedScan = scan.copy(pushedFilters = Seq(pushed))
+      assert(pushedScan.stats.rowCount.contains(BigInt(51)))
+      val mixed = Filter(original, pushedScan)
       assert(mixed.stats.rowCount.contains(BigInt(51)),
         "the original group must include fully pushed predicates as well as residuals")
     }
@@ -304,9 +635,11 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
 
   test("inferred filter estimates include residuals through aliased projections") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
-      val base = scanWithCorrelatedColumns()
+      val base = scanWithIntegerStats()
       val Seq(i, j) = base.output
-      val scan = base.copy(inferredFilters = Seq(LessThan(j, Literal(-899))))
+      val original = GreaterThan(i, Literal(899))
+      val scan = base.copy(
+        inferredFilters = Seq(InferredFilter(LessThan(j, Literal(-899)), Seq(original))))
       val alias = Alias(i, "renamed")()
       val projects = Seq(alias, j)
       val plan = Filter(GreaterThan(alias.toAttribute, Literal(899)), Project(projects, scan))
@@ -321,21 +654,24 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
 
   test("inferred filter estimates handle missing statistics and empty scans") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
-      val noRows = scanWithCorrelatedColumns(rowCount = None)
+      val noRows = scanWithIntegerStats(rowCount = None)
       val noRowsInferred = noRows.copy(
-        inferredFilters = Seq(LessThan(noRows.output(1), Literal(-899))))
+        inferredFilters = Seq(InferredFilter(LessThan(noRows.output(1), Literal(-899)),
+          Seq(GreaterThan(noRows.output.head, Literal(899))))))
       assert(noRowsInferred.stats == noRows.stats)
       val residual = GreaterThan(noRows.output.head, Literal(899))
       assert(Filter(residual, noRowsInferred).stats == Filter(residual, noRows).stats)
 
-      val noColumns = scanWithCorrelatedColumns(reportColumnStats = false)
+      val noColumns = scanWithIntegerStats(reportColumnStats = false)
       val noColumnsInferred = noColumns.copy(
-        inferredFilters = Seq(LessThan(noColumns.output(1), Literal(-899))))
+        inferredFilters = Seq(InferredFilter(LessThan(noColumns.output(1), Literal(-899)),
+          Seq(GreaterThan(noColumns.output.head, Literal(899))))))
       assert(noColumnsInferred.stats == noColumns.stats)
 
-      val empty = scanWithCorrelatedColumns(rowCount = Some(BigInt(0)))
+      val empty = scanWithIntegerStats(rowCount = Some(BigInt(0)))
       val emptyInferred = empty.copy(
-        inferredFilters = Seq(LessThan(empty.output(1), Literal(-899))))
+        inferredFilters = Seq(InferredFilter(LessThan(empty.output(1), Literal(-899)),
+          Seq(GreaterThan(empty.output.head, Literal(899))))))
       assert(emptyInferred.stats.rowCount.contains(BigInt(0)))
       assert(emptyInferred.stats.sizeInBytes == 1)
       assert(emptyInferred.stats.attributeStats.isEmpty)
@@ -344,20 +680,22 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
 
   test("inferred filters preserve source-owned statistics and require CBO") {
     withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
-      val exact = scanWithCorrelatedColumns(
+      val exact = scanWithIntegerStats(
         rowCount = Some(BigInt(100)), reflectsPushedFilters = true)
       val scan = exact.copy(
         pushedFilters = Seq(GreaterThan(exact.output.head, Literal(899))),
-        inferredFilters = Seq(LessThan(exact.output(1), Literal(-899))))
+        inferredFilters = Seq(InferredFilter(LessThan(exact.output(1), Literal(-899)),
+          Seq(GreaterThan(exact.output.head, Literal(899))))))
       assert(scan.stats == exact.stats)
     }
 
     Seq("true", "false").foreach { planStats =>
       withSQLConf(SQLConf.CBO_ENABLED.key -> "false", SQLConf.PLAN_STATS_ENABLED.key -> planStats) {
-        val base = scanWithCorrelatedColumns()
+        val base = scanWithIntegerStats()
         val scan = base.copy(
           pushedFilters = Seq(GreaterThan(base.output.head, Literal(899))),
-          inferredFilters = Seq(LessThan(base.output(1), Literal(-899))))
+          inferredFilters = Seq(InferredFilter(LessThan(base.output(1), Literal(-899)),
+            Seq(GreaterThan(base.output.head, Literal(899))))))
         assert(scan.stats == base.stats)
       }
     }
@@ -387,6 +725,32 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
       assert(stats.attributeStats(idAttr).avgLen.contains(4L))
       assert(stats.sizeInBytes ===
         EstimationUtils.getOutputSize(output, BigInt(42), stats.attributeStats))
+    }
+  }
+
+  test("a scan that pads a CHAR column reports the padded length, whatever its read schema says") {
+    // The relation declares CHAR(10). The scan's attribute lacks the declared type, as it does when
+    // the scan's read schema reports STRING, but has the relation attribute's exprId.
+    val declared = CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+      StructType(Seq(StructField("c", CharType(10))))).head
+    val relationAttr = AttributeReference("c", StringType, metadata = declared.metadata)()
+    val scanAttr = relationAttr.withMetadata(Metadata.empty)
+    val scan = newStatsScan(
+      v2Statistics(
+        rows = OptionalLong.of(2L),
+        colStats = v2ColumnStatsMap("c" -> v2ColumnStat(distinct = Some(2L), avg = Some(3L)))),
+      schema = StructType(Seq(StructField("c", StringType))))
+    def relation(mode: Option[CharVarcharReadMode]): DataSourceV2Relation =
+      DataSourceV2Relation(new FakeTableWithSchema(), Seq(relationAttr), None, None,
+        CaseInsensitiveStringMap.empty()).copy(charVarcharReadMode = mode)
+
+    withSQLConf(SQLConf.CBO_ENABLED.key -> "true") {
+      val padded = DataSourceV2ScanRelation(
+        relation(Some(CharVarcharReadMode.Padding)), scan, Seq(scanAttr)).computeStats()
+      val unpadded = DataSourceV2ScanRelation(
+        relation(None), scan, Seq(scanAttr)).computeStats()
+      assert(padded.attributeStats(scanAttr).avgLen.contains(10L))
+      assert(unpadded.attributeStats(scanAttr).avgLen.contains(3L))
     }
   }
 
@@ -761,6 +1125,76 @@ class DataSourceV2RelationSuite extends SparkFunSuite with SQLHelper {
     // ... but the column ID is preserved.
     assert(field.id.contains("1"))
     assert(field.metadata.contains(FIELD_ID_METADATA_KEY))
+  }
+
+  test("V2 relations capture the read policy at construction and retain it across copies") {
+    val schema = new StructType().add("c", CharType(2))
+    val table = new FakeTableWithSchema(schema)
+    val output = DataTypeUtils.toAttributes(
+      CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(schema))
+    val options = CaseInsensitiveStringMap.empty()
+    val inScan = SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key
+    withSQLConf(inScan -> "true") {
+      val expected = CharVarcharReadPolicy.fromConf(SQLConf.get)
+      implicit val ambient: CharVarcharReadPolicy = expected.copy(inScan = false)
+      val raw = DataSourceV2Relation(table, output, None, None, options)
+      assert(raw.readPolicy == expected)
+
+      withSQLConf(inScan -> "false") {
+        val mode = Some(CharVarcharReadMode.Padding)
+        val read = raw.copy(charVarcharReadMode = mode)
+        val differentPolicy = DataSourceV2Relation(table, output, None, None, options, None,
+          mode)(ambient)
+        assert(read == differentPolicy)
+        assert(read.hashCode == differentPolicy.hashCode)
+        assert(read != raw)
+        Seq(read, read.newInstance(), read.clone(), read.canonicalized).foreach { plan =>
+          assert(plan.asInstanceOf[DataSourceV2Relation].readPolicy == expected)
+        }
+      }
+    }
+  }
+
+  test("canonical V2 reads distinguish only the declarations they normalize") {
+    val table = new FakeTableWithSchema()
+    def padded(a: DataType, b: DataType): DataSourceV2Relation = {
+      val schema = StructType(Seq(StructField("a", a), StructField("b", b)))
+      val output = DataTypeUtils.toAttributes(
+        CharVarcharUtils.replaceCharVarcharWithStringInSchemaAlways(schema))
+      DataSourceV2Relation(table, output, None, None, CaseInsensitiveStringMap.empty())
+        .copy(charVarcharReadMode = Some(CharVarcharReadMode.Padding))
+    }
+
+    val read = padded(CharType(2), VarcharType(4))
+    val swapped = padded(VarcharType(4), CharType(2))
+    assert(!read.sameResult(swapped))
+    assert(!read.sameResult(padded(CharType(3), VarcharType(4))))
+    assert(read.sameResult(padded(CharType(2), VarcharType(5))))
+    assert(read.sameResult(read.newInstance()))
+    val a = read.output.head
+    val metadata = new MetadataBuilder().withMetadata(a.metadata)
+      .putString("comment", "code").build()
+    assert(read.sameResult(read.copy(output = Seq(a.withMetadata(metadata), read.output(1)))))
+    val raw = read.copy(charVarcharReadMode = None)
+    assert(raw.sameResult(swapped.copy(charVarcharReadMode = None)))
+
+    def nested(varcharWidth: Int): DataSourceV2Relation = {
+      val struct = new StructType().add("c", CharType(2)).add("v", VarcharType(varcharWidth))
+      padded(struct, StringType)
+    }
+    assert(nested(4).sameResult(nested(5)))
+    val check = Some(CharVarcharReadMode.Check)
+    assert(!nested(4).copy(charVarcharReadMode = check)
+      .sameResult(nested(5).copy(charVarcharReadMode = check)))
+
+    val scan = newStatsScan(v2Statistics())
+    def scanOf(r: DataSourceV2Relation, ordinal: Int): DataSourceV2ScanRelation =
+      DataSourceV2ScanRelation(r, scan, Seq(r.output(ordinal).withMetadata(Metadata.empty)))
+
+    assert(!scanOf(read, 0).sameResult(scanOf(swapped, 0)))
+    assert(!scanOf(read, 0).sameResult(scanOf(read, 1)))
+    assert(scanOf(read, 1).sameResult(scanOf(read.newInstance(), 1)))
+    assert(scanOf(read, 1).sameResult(scanOf(read, 1).canonicalized))
   }
 
   test("withMetadataColumns preserves tags") {

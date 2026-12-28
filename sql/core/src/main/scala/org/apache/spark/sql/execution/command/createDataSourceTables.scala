@@ -21,6 +21,7 @@ import java.net.URI
 
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.{AnalysisException, Row, SaveMode, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.plans.logical.{CTEInChildren, CTERelationDef, LogicalPlan, WithCTE}
 import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUtils, TypeUtils}
@@ -134,6 +135,19 @@ case class CreateDataSourceTableCommand(table: CatalogTable, ignoreIfExists: Boo
 
 }
 
+/** The resolved target and query of a V1 data source or Hive serde CTAS. */
+private[sql] trait V1CreateTableAsSelectCommand extends LeafRunnableCommand with CTEInChildren {
+  def tableIdentifier: TableIdentifier
+  def query: LogicalPlan
+  def outputColumnNames: Seq[String]
+  def mode: SaveMode
+
+  /** Whether reading the created table may widen the query schema's nullability. */
+  def useNullableQuerySchema: Boolean
+
+  override def innerChildren: Seq[LogicalPlan] = query :: Nil
+}
+
 /**
  * A command used to create a data source table using the result of a query.
  *
@@ -152,9 +166,10 @@ case class CreateDataSourceTableAsSelectCommand(
     mode: SaveMode,
     query: LogicalPlan,
     outputColumnNames: Seq[String])
-  extends LeafRunnableCommand with CTEInChildren {
+  extends V1CreateTableAsSelectCommand {
   assert(query.resolved)
-  override def innerChildren: Seq[LogicalPlan] = query :: Nil
+  override def tableIdentifier: TableIdentifier = table.identifier
+  override def useNullableQuerySchema: Boolean = true
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     assert(!table.isViewLike)

@@ -17,14 +17,21 @@
 
 package org.apache.spark.sql.connector
 
+import java.util
+
 import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.connector.catalog.{Identifier, MetadataColumn, SupportsMetadataColumns, SupportsRead, TableCapability}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
-import org.apache.spark.sql.connector.catalog.Identifier
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.connector.read.{LocalScan, Scan, ScanBuilder, SupportsPushDownRequiredColumns}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.functions.{col, struct}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{CharType, DataType, IntegerType, StructType}
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
+import org.apache.spark.unsafe.types.UTF8String
 
 @DataSourceV2Test
 class MetadataColumnSuite extends DatasourceV2SQLBase {
@@ -46,6 +53,42 @@ class MetadataColumnSuite extends DatasourceV2SQLBase {
       Seq(sqlQuery, dfQuery).foreach { query =>
         checkAnswer(query, Seq(Row(1, "a", 0, "1/1"), Row(2, "b", 0, "2/2"), Row(3, "c", 0, "3/3")))
       }
+    }
+  }
+
+  test("a pruned scan keeps first-class CHAR when only a metadata column has that type") {
+    val table = new SupportsRead with SupportsMetadataColumns {
+      override def name(): String = "char_metadata"
+      override def schema(): StructType = new StructType().add("id", IntegerType)
+      override def capabilities(): util.Set[TableCapability] =
+        util.EnumSet.of(TableCapability.BATCH_READ)
+      override def metadataColumns(): Array[MetadataColumn] = Array(new MetadataColumn {
+        override def name(): String = "tag"
+        override def dataType(): DataType = CharType(3)
+      })
+      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+        new SupportsPushDownRequiredColumns {
+          private var required = schema()
+          override def pruneColumns(requiredSchema: StructType): Unit = required = requiredSchema
+          override def build(): Scan = new LocalScan {
+            override def readSchema(): StructType = required
+            override def rows(): Array[InternalRow] = Array(InternalRow.fromSeq(required.map {
+              case f if f.name == "tag" => UTF8String.fromString("x  ")
+              case _ => 1
+            }))
+          }
+        }
+    }
+
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      val df = Dataset.ofRows(spark, DataSourceV2Relation.create(table, None, None))
+      val query = df.select(df.metadataColumn("tag"))
+      assert(query.schema("tag").dataType === CharType(3))
+      val scan = query.queryExecution.optimizedPlan.collectFirst {
+        case r: DataSourceV2ScanRelation => r
+      }.get
+      assert(scan.output.map(_.dataType) === Seq(CharType(3)))
+      checkAnswer(query, Row("x  "))
     }
   }
 

@@ -558,16 +558,25 @@ case class AesDecrypt(
     key: Expression,
     mode: Expression,
     padding: Expression,
-    aad: Expression)
+    aad: Expression,
+    nullOnError: Boolean = false)
   extends RuntimeReplaceable with ImplicitCastInputTypes {
 
+  // With `nullOnError`, for `try_aes_decrypt`, a decryption that fails gives NULL.
   override lazy val replacement: Expression = StaticInvoke(
     classOf[ExpressionImplUtils],
     BinaryType,
-    "aesDecrypt",
+    if (nullOnError) "tryAesDecrypt" else "aesDecrypt",
     Seq(input, key, mode, padding, aad),
     inputTypes)
 
+  def this(
+      input: Expression,
+      key: Expression,
+      mode: Expression,
+      padding: Expression,
+      aad: Expression) =
+    this(input, key, mode, padding, aad, false)
   def this(input: Expression, key: Expression, mode: Expression, padding: Expression) =
     this(input, key, mode, padding, Literal(""))
   def this(input: Expression, key: Expression, mode: Expression) =
@@ -585,6 +594,8 @@ case class AesDecrypt(
   override def prettyName: String = "aes_decrypt"
 
   override def children: Seq[Expression] = Seq(input, key, mode, padding, aad)
+
+  override protected def stringArgs: Iterator[Any] = children.iterator
 
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): Expression = {
@@ -630,7 +641,8 @@ case class TryAesDecrypt(
            mode: Expression,
            padding: Expression,
            aad: Expression) =
-    this(input, key, mode, padding, aad, TryEval(AesDecrypt(input, key, mode, padding, aad)))
+    this(input, key, mode, padding, aad,
+      AesDecrypt(input, key, mode, padding, aad, nullOnError = true))
   def this(input: Expression, key: Expression, mode: Expression, padding: Expression) =
     this(input, key, mode, padding, Literal(""))
   def this(input: Expression, key: Expression, mode: Expression) =

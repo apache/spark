@@ -24,10 +24,10 @@ import org.apache.spark.{SparkConf, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{AnalysisException, QueryTest}
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayTransform, Attribute,
-  AttributeReference, AttributeSet, CreateArray, EqualTo, EvalOnlyWhen, Expression,
-  ExternalUserDefinedFunction, GreaterThan, If, IsNull, Lag, LambdaFunction, Literal,
-  NamedArgumentExpression, NamedLambdaVariable, UnspecifiedFrame, WindowExpression,
-  WindowSpecDefinition}
+  AttributeReference, AttributeSet, CaseWhen, Cast, Coalesce, CommonExpressionRef, CreateArray,
+  EqualTo, EvalOnlyWhen, Expression, ExternalUserDefinedFunction, GreaterThan, If, IsNull, Lag,
+  LambdaFunction, Literal, Multiply, NamedArgumentExpression, NamedLambdaVariable, Rand,
+  UnspecifiedFrame, WindowExpression, WindowSpecDefinition, With}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Sum
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, BinaryNode, ExecuteExternalUDF,
@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, BinaryNode, Execu
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, StructField,
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, StringType, StructField,
   StructType}
 import org.apache.spark.udf.worker.{DirectWorker, ProcessCallable, UDFProtoCommunicationPattern,
   UDFWorkerDataFormat, UDFWorkerProperties, UDFWorkerSpecification, UnixDomainSocket,
@@ -855,5 +855,31 @@ class PlanExternalUDFsSuite extends QueryTest with SharedSparkSession {
       relation)
     val node = singleEvalNode(extract(plan))
     assert(node.evalCondition.isEmpty)
+  }
+
+  test("SPARK-62715: a simple CASE operand in an external UDF argument is read in the argument") {
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "false") {
+      // CASE CAST(rand(0) * 3 AS INT) WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' END
+      val operand = Cast(Multiply(Rand(0L), Literal(3.0)), IntegerType)
+      CaseWhen.markSimpleCaseOperand(operand)
+      val inner = CaseWhen(Seq("a", "b", "c").zipWithIndex.map { case (v, i) =>
+        EqualTo(operand, Literal(i)) -> Literal(v)
+      })
+      // An outer operand without the mark, like one that an alias such as `ifnull` drops.
+      val outerOperand = Coalesce(Seq(
+        udf("f", workerSpec("f"), Seq(inner), dataType = StringType), Literal("z")))
+      val outer = CaseWhen(Seq("a", "b", "c").zipWithIndex.map { case (v, i) =>
+        EqualTo(outerOperand, Literal(v)) -> Literal(i)
+      })
+      val nodes = evalNodes(optimize(Project(Seq(Alias(outer, "v")()), Range(0, 10, 1, 1))))
+      assert(nodes.nonEmpty)
+      nodes.foreach { node =>
+        // The node evaluates the argument apart from the CASE, so each reference in it has to be
+        // in a `With` in it.
+        val refs = node.udf.collect { case r: CommonExpressionRef => r.id }
+        val defs = node.udf.collect { case w: With => w.defs.map(_.id) }.flatten
+        assert(refs.nonEmpty && refs.toSet.subsetOf(defs.toSet), node.udf)
+      }
+    }
   }
 }

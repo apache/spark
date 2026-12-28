@@ -17,12 +17,21 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import org.apache.hadoop.fs.Path
-import org.apache.hadoop.mapreduce._
-import org.apache.parquet.hadoop.ParquetOutputFormat
+import java.lang.reflect.Field
 
+import scala.util.Try
+import scala.util.control.NonFatal
+
+import org.apache.hadoop.fs.{FSDataOutputStream, Path, StreamCapabilities}
+import org.apache.hadoop.mapreduce._
+import org.apache.parquet.hadoop.{ParquetFileWriter, ParquetOutputFormat, ParquetRecordWriter}
+import org.apache.parquet.hadoop.util.HadoopPositionOutputStream
+import org.apache.parquet.io.PositionOutputStream
+
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.datasources.OutputWriter
+import org.apache.spark.util.Utils
 
 // NOTE: This class is instantiated and used on executor side only, no need to be serializable.
 class ParquetOutputWriter(val path: String, context: TaskAttemptContext)
@@ -38,5 +47,50 @@ class ParquetOutputWriter(val path: String, context: TaskAttemptContext)
 
   override def write(row: InternalRow): Unit = recordWriter.write(null, row)
 
-  override def close(): Unit = recordWriter.close(context)
+  override def close(): Unit = Utils.tryWithSafeFinally(recordWriter.close(context)) {
+    ParquetOutputWriter.closeAbortedOutputStream(recordWriter)
+  }
+}
+
+private object ParquetOutputWriter extends Logging {
+  private def accessible(field: Field): Field = {
+    field.setAccessible(true)
+    field
+  }
+
+  private lazy val fields: Option[(Field, Field, Field, Field, Field)] = Try {
+    val internalWriter =
+      accessible(classOf[ParquetRecordWriter[_]].getDeclaredField("internalWriter"))
+    (internalWriter,
+      accessible(internalWriter.getType.getDeclaredField("parquetFileWriter")),
+      accessible(classOf[ParquetFileWriter].getDeclaredField("aborted")),
+      accessible(classOf[ParquetFileWriter].getDeclaredField("out")),
+      accessible(classOf[HadoopPositionOutputStream].getDeclaredField("wrapped")))
+  }.toOption
+
+  /**
+   * Since parquet-java 1.17.0, `ParquetFileWriter.close()` leaves its output stream open once the
+   * writer is aborted, e.g. after a write fails. Abort the stream here instead, or close it if it
+   * cannot be aborted.
+   */
+  def closeAbortedOutputStream(recordWriter: RecordWriter[Void, InternalRow]): Unit = {
+    fields.foreach {
+      case (internalWriterField, fileWriterField, abortedField, outField, wrappedField) =>
+        val fileWriter = fileWriterField.get(internalWriterField.get(recordWriter))
+        if (abortedField.getBoolean(fileWriter)) {
+          try {
+            val out = outField.get(fileWriter).asInstanceOf[PositionOutputStream]
+            val wrapped = wrappedField.get(out).asInstanceOf[FSDataOutputStream]
+            if (wrapped.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) {
+              wrapped.abort()
+            } else {
+              out.close()
+            }
+          } catch {
+            case NonFatal(e) =>
+              logWarning(log"Failed to close the output stream of an aborted Parquet writer", e)
+          }
+        }
+    }
+  }
 }

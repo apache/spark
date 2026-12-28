@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import org.apache.spark.sql.catalyst.expressions.{ExprId, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Expression, ExprId, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.optimizer.{PerPartitionRuntimeFilterSubquery, PerPartitionSizing}
 import org.apache.spark.sql.catalyst.plans.physical.{Partitioning, PartitioningCollection, REPLICATED_FOR_JOIN, SPLIT_FOR_JOIN}
@@ -32,13 +32,18 @@ import org.apache.spark.sql.execution.exchange.{EnsureRequirements, Exchange}
  * where a task reads all the splits of its keys, or where partially clustered distribution
  * spreads or repeats them.
  *
- * Each bloom filter expects an even share of the creation side's items over its partition keys.
- * With an expected false positive probability, it gets the bits that share needs for it, up to
- * the max number of bits.
- * Otherwise, without a row count, it gets an even share of the creation side's bits. The scan is
- * planned without them when the creation side reports no partition keys, or too few for each share
- * to be within the size threshold of a bloom filter's input. An aggregate this rule keeps reads a
- * creation side that reports its partition keys, so `EnsureRequirements` puts no exchange below it.
+ * Unless it folds, as below, each bloom filter expects an even share of the creation side's items
+ * over its partition keys. With an expected false positive probability, it gets the bits that
+ * share needs for it, up to the max number of bits. Otherwise, without a row count, it gets an
+ * even share of the creation side's bits. With folding on and version 3 bloom filters, a bloom
+ * filter with an expected false positive probability gets the bits all the creation side's items
+ * need for it instead, up to the max number of bits. It gets about the number of hash functions
+ * that probability needs, or those of its share when the share overfills those bits. The
+ * aggregate folds it to that probability once it holds the items of its key. The scan is planned
+ * without its bloom filters when the creation side reports no partition keys, or too few for each
+ * share to be within the size threshold of a bloom filter's input. An aggregate this rule keeps
+ * reads a creation side that reports its partition keys, so `EnsureRequirements` puts no exchange
+ * below it.
  * Rules that look for exchanges at the leaves of a plan rely on that, such as
  * `CoalesceShufflePartitions`.
  *
@@ -70,10 +75,9 @@ case class SizePerPartitionStorageFilters(
       plan
     } else {
       readOnce(plan.transformUp {
-        case scan @ BatchScanExec(_, _, _, _, _, _, _, _, Some(filter), Some(aggregate)) =>
+        case scan @ BatchScanExec(_, _, _, _, _, _, _, _, Some(filter), Some(aggregate), _) =>
           sizeOf(aggregate, filter.sizing) match {
-            case Some((numItems, numBits)) =>
-              scan.withNewChildren(Seq(withSize(aggregate, numItems, numBits, filter.sizing.fpp)))
+            case Some(sized) => scan.withNewChildren(Seq(withSize(aggregate, sized)))
             case None => scan.withoutPerPartitionBloomFilter
           }
       })
@@ -89,16 +93,24 @@ case class SizePerPartitionStorageFilters(
     case _ => false
   }
 
-  // The expected number of items of each bloom filter of `aggregate`, and its number of bits when
-  // the creation side has no row count. Each is an even share of the creation side's over its
-  // partition keys. None when the creation side has fewer partition keys than it needs for each
-  // share to be within the size threshold, or reports none.
+  // The bloom filter aggregate of each bloom filter of `aggregate`, for its child. Without
+  // folding, it is `BloomFilterAggregate.sized` for an even share of `sizing` over its partition
+  // keys. None when the creation side has fewer partition keys than it needs for each share to be
+  // within the size threshold, or reports none.
   private def sizeOf(
       aggregate: SparkPlan,
-      sizing: PerPartitionSizing): Option[(Long, Option[Long])] = {
+      sizing: PerPartitionSizing): Option[Expression => BloomFilterAggregate] = {
     partitionKeysOf(aggregate).filter(_ >= sizing.minPartitionKeys).map { keys =>
       def share(n: Long): Long = Math.ceilDiv(n, keys).max(1L)
-      (share(sizing.numItems), sizing.numBits.map(share))
+      sizing.fpp match {
+        // No partition key has more items than the whole creation side. `sizing.numItems` is its
+        // row count, or an estimate without one. The aggregate folds the result of each group.
+        case Some(fpp) if sizing.folds =>
+          BloomFilterAggregate.forFolding(_, sizing.numItems, share(sizing.numItems), fpp)
+        case _ =>
+          BloomFilterAggregate.sized(_, share(sizing.numItems), sizing.numBits.map(share),
+            sizing.fpp)
+      }
     }
   }
 
@@ -110,21 +122,17 @@ case class SizePerPartitionStorageFilters(
     }
   }
 
-  // `plan` with each bloom filter of its aggregates sized for `numItems` items with
-  // `BloomFilterAggregate.sized`.
+  // `plan` with each bloom filter of its aggregates replaced by `sized` of its child.
   private def withSize(
       plan: SparkPlan,
-      numItems: Long,
-      numBits: Option[Long],
-      fpp: Option[Double]): SparkPlan =
+      sized: Expression => BloomFilterAggregate): SparkPlan =
     plan match {
       case aggregate: BaseAggregateExec =>
         aggregate.transformExpressions {
-          case b: BloomFilterAggregate =>
-            BloomFilterAggregate.sized(b.child, numItems, numBits, fpp).copy(
-              mutableAggBufferOffset = b.mutableAggBufferOffset,
-              inputAggBufferOffset = b.inputAggBufferOffset)
-        }.withNewChildren(Seq(withSize(aggregate.child, numItems, numBits, fpp)))
+          case b: BloomFilterAggregate => sized(b.child).copy(
+            mutableAggBufferOffset = b.mutableAggBufferOffset,
+            inputAggBufferOffset = b.inputAggBufferOffset)
+        }.withNewChildren(Seq(withSize(aggregate.child, sized)))
       case other => other
     }
 

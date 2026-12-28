@@ -33,7 +33,10 @@ import org.scalatest.time.SpanSugar._
 import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
-import org.apache.spark.sql.IntegratedUDFTestUtils
+import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
+import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, SubqueryAlias}
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.{PythonTestDepsChecker, SparkConnectTestUtils}
 import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.config.Connect
@@ -44,6 +47,7 @@ import org.apache.spark.sql.pipelines.graph.{DataflowGraph, PipelineUpdateContex
 import org.apache.spark.sql.pipelines.logging.PipelineEvent
 import org.apache.spark.sql.streaming.StreamingQueryListener
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.LongType
 import org.apache.spark.util.ArrayImplicits._
 
 class SparkConnectSessionHolderSuite extends SharedSparkSession {
@@ -605,6 +609,64 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       assertPlanCache(sessionHolder, Some(Set()))
     } finally {
       sessionHolder.session.conf.set(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED, true)
+    }
+  }
+
+  test(
+    "SPARK-62941: Self-join of a cached plan whose HAVING is re-resolved to an alias with a " +
+      "correlated subquery") {
+    // The session plan cache gives both sides of the self-join the same unresolved plan, so
+    // `DeduplicateRelations` renews the attribute that the subquery correlates on, on one side,
+    // after the analyzer records the HAVING condition before type coercion.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      val planner = new SparkConnectPlanner(sessionHolder)
+      val relation = buildRelation(
+        "SELECT k, w, CAST(k AS DOUBLE) AS v " +
+          "FROM (SELECT k, v, k + 1 AS w FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)) s " +
+          "GROUP BY k, w " +
+          "HAVING v >= 1.5 AND EXISTS (SELECT 1 FROM VALUES (2), (3) AS x(b) WHERE x.b = w)")
+      // The client runs the DataFrame first, which caches its plan.
+      val df = Dataset.ofRows(spark, planner.transformRelation(relation, cachePlan = true))
+      assert(df.collect().toSeq === Seq(Row(2, 3, 2.0)))
+
+      def alias(name: String): proto.Relation = proto.Relation
+        .newBuilder()
+        .setSubqueryAlias(proto.SubqueryAlias.newBuilder().setInput(relation).setAlias(name))
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(Random.nextLong()))
+        .build()
+      val join = proto.Relation
+        .newBuilder()
+        .setJoin(
+          proto.Join
+            .newBuilder()
+            .setLeft(alias("a"))
+            .setRight(alias("b"))
+            .setJoinType(proto.Join.JoinType.JOIN_TYPE_INNER)
+            .addUsingColumns("k"))
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(Random.nextLong()))
+        .build()
+      val joinPlan = planner.transformRelation(join, cachePlan = true)
+      joinPlan match {
+        case Join(SubqueryAlias(_, left), SubqueryAlias(_, right), _, _, _) =>
+          assert(left eq right, joinPlan)
+        case _ => fail(s"Unexpected plan: $joinPlan")
+      }
+      val joined = Dataset.ofRows(spark, joinPlan)
+      assert(joined.collect().toSeq === Seq(Row(2, 3, 2.0, 3, 2.0)))
+      // Both sides went back, so the HAVING conditions compare the DOUBLE alias.
+      val conditions = joined.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) => condition
+      }
+      assert(conditions.length == 2, joined.queryExecution.analyzed)
+      conditions.foreach { condition =>
+        assert(
+          !condition.exists {
+            case Cast(_, LongType, _, _) => true
+            case _ => false
+          },
+          condition)
+      }
     }
   }
 

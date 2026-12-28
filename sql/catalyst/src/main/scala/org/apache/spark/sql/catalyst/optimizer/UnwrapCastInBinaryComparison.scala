@@ -17,15 +17,21 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import java.time.LocalDate
+
 import scala.collection.mutable.ArrayBuffer
 
+import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.FalseLiteral
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, INSET}
 import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType}
+import org.apache.spark.sql.catalyst.util.{DateFormatter, DateTimeUtils}
+import org.apache.spark.sql.internal.LegacyBehaviorPolicy
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Unwrap casts in binary comparison or `In/InSet` operations with patterns like following:
@@ -39,7 +45,7 @@ import org.apache.spark.sql.types._
  * constructs, or moving the cast from the expression side to the literal side, which enables them
  * to be optimized away later and pushed down to data sources.
  *
- * Currently this only handles cases where:
+ * Currently this handles cases where:
  *   1). `fromType` (of `fromExp`) and `toType` are of numeric types (i.e., short, int, float,
  *     decimal, etc), boolean type or datetime type
  *   2). `fromType` can be safely coerced to `toType` without precision loss (e.g., short to int,
@@ -98,8 +104,16 @@ import org.apache.spark.sql.types._
  *   ...
  * )`
  * and using the same rule with `BinaryComparison` show as before to optimize each `EqualTo`.
+ *
+ * Additionally, for binary comparisons of `Cast(dateExp, StringType)` with a `StringType` literal
+ * (not `In`/`InSet`), see `unwrapStringToDate`.
  */
-object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
+object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper {
+
+  private val minDateDays: Int = DateTimeUtils.localDateToDays(LocalDate.of(1, 1, 1))
+  private val maxDateDays: Int = DateTimeUtils.localDateToDays(LocalDate.of(9999, 12, 31))
+  private val maxDateLit: Literal = Literal(maxDateDays, DateType)
+
   override def apply(plan: LogicalPlan): LogicalPlan = plan.transformWithPruning(
     _.containsAnyPattern(BINARY_COMPARISON, IN, INSET), ruleId) {
     case l: LogicalPlan =>
@@ -144,6 +158,12 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
         if fromExp.dataType == DateType && AnyTimestampType.acceptsType(ts.dataType) &&
           value != null =>
       Some(unwrapTimestampToDate(be, fromExp, ts, timeZoneId, evalMode))
+
+    case exp @ BinaryComparison(
+      Cast(fromExp, StringType, _, _), Literal(value: UTF8String, StringType))
+        if fromExp.dataType == DateType &&
+          conf.legacyTimeParserPolicy != LegacyBehaviorPolicy.LEGACY =>
+      unwrapStringToDate(exp, fromExp, value)
 
     // Timestamp/Timestamp_NTZ -> Timestamp_NTZ/Timestamp
     case be @ BinaryComparison(
@@ -405,6 +425,38 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] {
           FalseLiteral
         }
       case _ => exp
+    }
+  }
+
+  /**
+   * Unwraps `Cast(fromExp, StringType) op literal` when `fromExp` is `DateType`
+   * (skipped under `LEGACY` timeParserPolicy, whose formatter is neither order-preserving
+   * nor injective).
+   */
+  private def unwrapStringToDate(
+      exp: BinaryComparison,
+      fromExp: Expression,
+      literal: UTF8String): Option[Expression] = {
+    // Require exact formatting round-trip (e.g. reject "2023-1-1"), [0001-01-01, 9999-12-31]
+    // (for range ordering and `toJavaDate` pushdown), and lossless `toJavaDate` round-trip
+    // (rejecting the 1582 Julian/Gregorian gap and JVM-zone-skipped days).
+    DateTimeUtils.stringToDate(literal).filter { dateDays =>
+      dateDays >= minDateDays && dateDays <= maxDateDays &&
+        DateFormatter().format(dateDays) == literal.toString &&
+        DateTimeUtils.fromJavaDate(DateTimeUtils.toJavaDate(dateDays)) == dateDays
+    }.flatMap { dateDays =>
+      val rewritten = exp.withNewChildren(Seq(fromExp, Literal(dateDays, DateType)))
+      // Range rewrites evaluate `fromExp` twice; years > 9999 format with '+' (< '0'),
+      // so as strings they sort before [0001, 9999] while years <= 0 already match date order.
+      val canRewriteRange = CollapseProject.isCheap(fromExp) && fromExp.deterministic
+      exp match {
+        case Equality(_, _) => Some(rewritten)
+        case _: LessThan | _: LessThanOrEqual if canRewriteRange =>
+          Some(Or(rewritten, GreaterThan(fromExp, maxDateLit)))
+        case _: GreaterThan | _: GreaterThanOrEqual if canRewriteRange =>
+          Some(And(rewritten, LessThanOrEqual(fromExp, maxDateLit)))
+        case _ => None
+      }
     }
   }
 

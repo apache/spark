@@ -321,6 +321,42 @@ Project [array(1, 2, 3)[-1] AS array(1, 2, 3)[-1]#x]
 
 
 -- !query
+select array(1, 2, 3)[4294967296L]
+-- !query analysis
+Project [array(1, 2, 3)[4294967296] AS array(1, 2, 3)[4294967296]#x]
++- OneRowRelation
+
+
+-- !query
+select array(1, 2, 3)[-4294967294L]
+-- !query analysis
+Project [array(1, 2, 3)[-4294967294] AS array(1, 2, 3)[-4294967294]#x]
++- OneRowRelation
+
+
+-- !query
+select array(1, 2, 3)[9223372036854775807L]
+-- !query analysis
+Project [array(1, 2, 3)[9223372036854775807] AS array(1, 2, 3)[9223372036854775807]#x]
++- OneRowRelation
+
+
+-- !query
+select array(1, 2, 3)[5L]
+-- !query analysis
+Project [array(1, 2, 3)[5] AS array(1, 2, 3)[5]#x]
++- OneRowRelation
+
+
+-- !query
+select array(1, 2, 3)[idx] from values (4294967297L) as t(idx)
+-- !query analysis
+Project [array(1, 2, 3)[idx#xL] AS array(1, 2, 3)[idx]#x]
++- SubqueryAlias t
+   +- LocalRelation [idx#xL]
+
+
+-- !query
 select array_size(array())
 -- !query analysis
 Project [array_size(array()) AS array_size(array())#x]
