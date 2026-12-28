@@ -355,17 +355,28 @@ class ParquetUuidResolutionSuite extends QueryTest with ParquetTest with SharedS
   gridTest("CREATE TABLE LIKE checks UUID storage inside a UDT")(
       Seq(true, false)) { enabled =>
     withTempDir { dir =>
+      val schema = new StructType().add("id", new ParquetUuidTestUDT)
       withTable("src", "dst") {
         withSQLConf(preview -> "true") {
-          createDeclaredTable(dir, new StructType().add("id", new ParquetUuidTestUDT))
+          createDeclaredTable(dir, schema)
         }
         withSQLConf(preview -> enabled.toString) {
-          val format = if (enabled) "json" else "parquet"
-          val err = intercept[AnalysisException](sql(s"CREATE TABLE dst LIKE src USING $format"))
-          val expected = if (enabled) "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE"
-            else "UNSUPPORTED_UUID_TYPE"
-          assert(err.getCondition == expected, err.getMessage)
-          assert(!spark.catalog.tableExists("dst"))
+          val unsupported = if (enabled) Seq("csv") else Seq("parquet", "json")
+          for (format <- unsupported) {
+            val err = intercept[AnalysisException](sql(s"CREATE TABLE dst LIKE src USING $format"))
+            val expected = if (enabled) "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE"
+              else "UNSUPPORTED_UUID_TYPE"
+            assert(err.getCondition == expected, err.getMessage)
+            assert(!spark.catalog.tableExists("dst"))
+          }
+          if (enabled) {
+            sql("CREATE TABLE dst LIKE src USING json")
+            assert(spark.table("dst").schema == schema)
+            val row = Row(UUID.fromString(id))
+            spark.createDataFrame(java.util.Collections.singletonList(row), schema)
+              .write.insertInto("dst")
+            checkAnswer(spark.table("dst"), row)
+          }
         }
       }
     }

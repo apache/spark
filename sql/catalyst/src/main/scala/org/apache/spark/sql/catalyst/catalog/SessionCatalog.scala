@@ -197,13 +197,16 @@ class SessionCatalog(
     }
 
   /**
-   * True if `name` is the OBJECT constructor and the type is disabled. Function lookups and
-   * listings then treat the builtin as absent, so that it does not hide a routine of that name that
-   * a user created before the builtin was added. A call that finds no such routine reports the
-   * disabled feature, see `FunctionResolution.checkObjectConstructorEnabled`.
+   * True if `name` is the OBJECT constructor, `object_append` or `object_pick` and the type is
+   * disabled. Function lookups and listings then treat the builtin as absent, so that it does not
+   * hide a routine of that name that a user created before the builtin was added. A call that
+   * finds no such routine reports the disabled feature, see
+   * `FunctionResolution.checkObjectConstructorEnabled`.
    */
   private[sql] def disabledObjectBuiltin(name: String): Boolean = {
-    name.equalsIgnoreCase("object") && !conf.objectTypeEnabled && isStockBuiltinFunction(name)
+    (name.equalsIgnoreCase("object") || name.equalsIgnoreCase("object_append") ||
+      name.equalsIgnoreCase("object_pick")) &&
+      !conf.objectTypeEnabled && isStockBuiltinFunction(name)
   }
 
   /** Like the overload for a name, for an identifier that may be that of another function. */
@@ -1897,7 +1900,7 @@ class SessionCatalog(
           messageParameters = Map(
             "funcName" -> function.name.unquotedString))
       }
-      val args = rearrangeArguments(function.inputParam, input, function.name.toString)
+      val args = rearrangeArguments(function, input)
       val returnType = function.getScalarFuncReturnType
       SQLFunctionExpression(
         function.name.unquotedString, function, args, Some(returnType))
@@ -2038,7 +2041,7 @@ class SessionCatalog(
       throw UserDefinedFunctionErrors.notATableFunction(function.name.nameParts)
     }
     (input: Seq[Expression]) => {
-      val args = rearrangeArguments(function.inputParam, input, function.name.toString)
+      val args = rearrangeArguments(function, input)
       val returnParam = function.getTableFuncReturnCols
       val output = returnParam.fields.map { param =>
         AttributeReference(param.name, param.dataType, param.nullable)()
@@ -2370,15 +2373,21 @@ class SessionCatalog(
    * Rearranges the arguments of a UDF into positional order.
    */
   private def rearrangeArguments(
-      inputParams: Option[StructType],
-      expressions: Seq[Expression],
-      functionName: String) : Seq[Expression] = {
+      function: SQLFunction,
+      expressions: Seq[Expression]): Seq[Expression] = {
     val firstNamedArgumentExpressionIdx =
       expressions.indexWhere(_.isInstanceOf[NamedArgumentExpression])
     if (firstNamedArgumentExpressionIdx == -1) {
       return expressions
     }
 
+    val inputParams = function.inputParam
+    // The function is not resolved under its own configuration here, unlike where the defaults of a
+    // positional call are bound. An OBJECT default must match its parameter in both.
+    val functionConf = Analyzer.buildSQLFunctionConf(
+      function = function,
+      applySessionOverrides = false,
+      alwaysSetAnsiValue = true)
     val paramNames: Seq[InputParameter] =
       if (inputParams.isDefined) {
         inputParams.get.map {
@@ -2386,7 +2395,7 @@ class SessionCatalog(
             case Some(defaultExpr) =>
               val parsed = StoredSqlText.withStoredText(parseDefault(defaultExpr, parser))
               // This cast is needed to ensure the default value is of the target data type.
-              InputParameter(p.name, Some(bindingCast(parsed, p.dataType)))
+              InputParameter(p.name, Some(bindingCast(parsed, p.dataType, functionConf)))
             case None =>
               InputParameter(p.name)
           }
@@ -2396,7 +2405,7 @@ class SessionCatalog(
       }
 
     NamedParametersSupport.defaultRearrange(
-      FunctionSignature(paramNames), expressions, functionName, SQLConf.get.resolver)
+      FunctionSignature(paramNames), expressions, function.name.toString, SQLConf.get.resolver)
   }
 
   /**

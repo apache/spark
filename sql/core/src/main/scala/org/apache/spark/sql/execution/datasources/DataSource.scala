@@ -620,7 +620,7 @@ case class DataSource(
       PartitioningUtils.validatePartitionColumn(
         schema, partitionColumns, conf.caseSensitiveAnalysis)
     }
-    DataSource.validateSchema(format.toString, fileSchema, conf)
+    DataSource.validateSchema(format, fileSchema, conf)
   }
 
   /**
@@ -972,9 +972,19 @@ object DataSource extends Logging {
    * @param conf
    */
   def validateSchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
-    if (!conf.isUuidTypeEnabled || !formatName.equalsIgnoreCase("parquet")) {
-      DataSourceUtils.checkNoUuidWrite(formatName, schema)
-    }
+    DataSourceUtils.checkUuidWrite(formatName, schema, conf)
+    checkEmptySchema(formatName, schema, conf)
+  }
+
+  private[datasources] def validateSchema(
+      format: FileFormat,
+      schema: StructType,
+      conf: SQLConf): Unit = {
+    DataSourceUtils.checkUuidWrite(format.toString, schema, conf, Some(format.getClass))
+    checkEmptySchema(format.toString, schema, conf)
+  }
+
+  private def checkEmptySchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
     val shouldAllowEmptySchema = conf.getConf(SQLConf.ALLOW_EMPTY_SCHEMAS_FOR_WRITES)
     def hasEmptySchema(schema: StructType): Boolean = {
       schema.isEmpty || schema.exists {

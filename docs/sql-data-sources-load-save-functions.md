@@ -330,7 +330,7 @@ Spark writes lowercase, hyphenated directory values such as
 A malformed static UUID value fails the statement even when
 `spark.sql.storeAssignmentPolicy` is `LEGACY`.
 Reading a path without a schema infers a string for the canonical directory name.
-Among file formats, only Parquet supports UUID data columns. Hive SerDe tables do not support
+Among file formats, only Parquet and JSON support UUID data columns. Hive SerDe tables do not support
 UUID partitions.
 
 Dynamic overwrite by path replaces matching directory names. If an external writer used
