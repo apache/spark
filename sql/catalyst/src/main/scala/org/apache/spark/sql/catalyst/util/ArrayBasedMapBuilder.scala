@@ -186,8 +186,11 @@ object ArrayBasedMapBuilder {
     }
 
   /**
-   * Reuse distinct literal keys that need neither normalization nor ordering. Constructing an
-   * ordering can fail, so defer it until the map is evaluated.
+   * Returns a shared key array for distinct, non-null literal keys, or `None` if the key type is
+   * not hashed, float or double keys need normalization, `numKeys` exceeds the map size limit, or
+   * a key is null or duplicated. Constructing an ordering can fail, so keys that need ordering
+   * are left to the builder, which defers the failure until the map is evaluated. Callers must
+   * not modify the returned array, which may be shared across rows.
    */
   private[catalyst] def tryBuildKeyArray(
       keyType: DataType,
