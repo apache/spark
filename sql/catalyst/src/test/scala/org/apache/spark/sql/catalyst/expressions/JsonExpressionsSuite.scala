@@ -831,6 +831,36 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       parameters = Map("badRecord" -> "[null,null,null]", "failFastMode" -> "FAILFAST"))
   }
 
+  test("SPARK-62174: from_json reads JSON objects as arrays of one STRUCT or OBJECT") {
+    val fields = Array(StructField("a", IntegerType), StructField("b", StringType))
+    def array(elements: InternalRow*): GenericArrayData =
+      new GenericArrayData(elements.toArray[Any])
+    def row(a: Any, b: String): InternalRow = InternalRow(a, UTF8String.fromString(b))
+    // The partial result keeps the fields that could be converted.
+    Seq(true -> array(row(null, "z")), false -> null).foreach { case (partialResults, partial) =>
+      withSQLConf(SQLConf.JSON_ENABLE_PARTIAL_RESULTS.key -> partialResults.toString) {
+        Seq(StructType(fields), SqlObjectType(fields)).foreach { elementType =>
+          // One expression reads all rows, so that they share its parser.
+          val fromJson = JsonToStructs(
+            ArrayType(elementType), Map.empty, BoundReference(0, StringType, true), UTC_OPT)
+          val actual = Seq(
+            """{"a":1,"b":"x"}""",
+            """{"b":"y"}""",
+            """{"a":"bad","b":"z"}""",
+            """[{"a":2,"b":"v"},{"a":3,"b":"w"}]""",
+            """{"a":4,"b":"u"}""").map(json => fromJson.eval(create_row(json)))
+          val expected = Seq(
+            array(row(1, "x")),
+            array(row(null, "y")),
+            partial,
+            array(row(2, "v"), row(3, "w")),
+            array(row(4, "u")))
+          assert(actual === expected, s"for $elementType, partial results: $partialResults")
+        }
+      }
+    }
+  }
+
   test("SPARK-62174: to_json supports top-level and nested OBJECT values") {
     val emptyType = SqlObjectType(Array.empty)
     val valueType = SqlObjectType(Array(

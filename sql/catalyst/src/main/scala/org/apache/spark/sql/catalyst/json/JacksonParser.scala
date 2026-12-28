@@ -218,14 +218,10 @@ class JacksonParser(
 
   private def makeArrayRootConverter(at: ArrayType): JsonParser => Iterable[InternalRow] = {
     val elemConverter = makeConverter(at.elementType)
-    // Used only for a JSON object that is read as an array of one element, see below.
-    val elementStruct = StructLike.unapply(at.elementType).map(StructType(_))
-    lazy val st = elementStruct.get
-    lazy val fieldConverters = st.map(_.dataType).map(makeConverter).toArray
-    lazy val existenceDefaultValues = ResolveDefaultColumns.existenceDefaultValues(st)
+    val isStructLikeElement = StructLike.unapply(at.elementType).isDefined
     (parser: JsonParser) => parseJsonToken[Iterable[InternalRow]](parser, at) {
       case START_ARRAY => Some(InternalRow(convertArray(parser, elemConverter)))
-      case START_OBJECT if elementStruct.isDefined =>
+      case START_OBJECT if isStructLikeElement =>
         // This handles the case when an input JSON object is a structure but
         // the specified schema is an array of structures. In that case, the input JSON is
         // considered as an array of only one element of struct type.
@@ -244,8 +240,8 @@ class JacksonParser(
         // Seq(Row(3))
         // Seq(Row(4))
         //
-        val res = try {
-          convertObject(parser, st, fieldConverters, existenceDefaultValues)
+        val elem = try {
+          elemConverter(parser)
         } catch {
           case err: PartialResultException =>
             throw PartialArrayDataResultException(
@@ -254,7 +250,7 @@ class JacksonParser(
             )
         }
 
-        Some(InternalRow(new GenericArrayData(res.toArray[Any])))
+        Some(InternalRow(new GenericArrayData(Array[Any](elem))))
     }
   }
 
