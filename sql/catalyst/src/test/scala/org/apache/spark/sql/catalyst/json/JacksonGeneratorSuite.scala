@@ -33,6 +33,46 @@ class JacksonGeneratorSuite extends SparkFunSuite with SQLHelper {
   val utcId = DateTimeUtils.TimeZoneUTC.getID
   val option = new JSONOptions(Map.empty, utcId)
 
+  test("SPARK-62609: a UUID-backed UDT map key cannot be named by its byte array identity") {
+    val key = new PythonUserDefinedType(UuidType, "test.Id", "")
+    val schema = MapType(key, IntegerType)
+    val map = new ArrayBasedMapData(
+      new GenericArrayData(Array[Any](new Array[Byte](16))),
+      new GenericArrayData(Array(1)))
+    val json = new JacksonGenerator(schema, new CharArrayWriter(), option)
+    try {
+      val e = intercept[org.apache.spark.SparkRuntimeException](json.write(map))
+      assert(e.getCondition === "UNSUPPORTED_JSON_MAP_KEY_TYPE")
+      assert(!e.getMessage.contains("[B@"))
+    } finally {
+      json.close()
+    }
+  }
+
+  test("SPARK-62609: direct JSON generation uses the driver's UUID decision") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      val schema = new StructType().add("id", UuidType)
+      val gen = new JacksonGenerator(schema, new CharArrayWriter(), option, allowUuid = false)
+      try {
+        val e = intercept[org.apache.spark.SparkRuntimeException] {
+          gen.write(InternalRow(new Array[Byte](16)))
+        }
+        assert(e.getCondition == "UNSUPPORTED_JSON_VALUE_TYPE")
+      } finally {
+        gen.close()
+      }
+      val writer = new CharArrayWriter()
+      val allowed = new JacksonGenerator(schema, writer, option, allowUuid = true)
+      try {
+        allowed.write(InternalRow(new Array[Byte](16)))
+        allowed.flush()
+        assert(writer.toString == """{"id":"00000000-0000-0000-0000-000000000000"}""")
+      } finally {
+        allowed.close()
+      }
+    }
+  }
+
   test("initial with StructType and write out a row") {
     val dataType = StructType(StructField("a", IntegerType) :: Nil)
     val input = InternalRow(1)

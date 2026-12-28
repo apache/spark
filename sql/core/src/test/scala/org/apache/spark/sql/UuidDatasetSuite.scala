@@ -344,20 +344,13 @@ class UuidDatasetSuite extends StreamTest {
     }
   }
 
-  test("Dataset.toJSON reports the UUID value type without rendering the byte array") {
+  test("Dataset.toJSON renders UUID values as canonical strings") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val df = Seq(value).toDF("id")
-      Seq($"id", functions.struct($"id"), functions.array($"id"),
-        functions.map(functions.lit("key"), $"id")).foreach { col =>
-        val e = intercept[SparkRuntimeException] {
-          df.select(col.as("v")).toJSON.collect()
-        }
-        checkError(
-          exception = e,
-          condition = "UNSUPPORTED_JSON_VALUE_TYPE",
-          parameters = Map("dataType" -> "\"UUID\""))
-        assert(!e.getMessage.contains("[B@"), e)
-      }
+      val json = df.select($"id", functions.struct($"id").as("s"),
+        functions.array($"id").as("a"), functions.map(functions.lit("k"), $"id").as("m"))
+      assert(json.toJSON.collect().toSeq == Seq(
+        s"""{"id":"$value","s":{"id":"$value"},"a":["$value"],"m":{"k":"$value"}}"""))
       assert(df.select($"id".cast("string").as("v")).toJSON.collect().toSeq ==
         Seq(s"""{"v":"$value"}"""))
       assert(df.select(functions.lit(Array[Byte](1, 2)).as("v")).toJSON.collect().toSeq ==

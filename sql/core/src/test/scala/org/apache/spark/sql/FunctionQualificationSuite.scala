@@ -447,6 +447,18 @@ class FunctionQualificationSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62180: disabled OBJECT_APPEND does not hide a user function") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      sql("CREATE TEMPORARY FUNCTION object_append(a INT, b INT, c INT) " +
+        "RETURNS INT RETURN a + b + c")
+      try {
+        checkAnswer(sql("SELECT object_append(1, 2, 3)"), Row(6))
+      } finally {
+        sql("DROP TEMPORARY FUNCTION IF EXISTS object_append")
+      }
+    }
+  }
+
   test("SECTION 1: Basic Qualification Tests") {
     // Test builtin function with explicit qualification
     checkAnswer(sql("SELECT system.builtin.abs(-5)"), Row(5))
@@ -1870,6 +1882,17 @@ class FunctionQualificationSuite extends SharedSparkSession {
           sql("DROP FUNCTION IF EXISTS path_body.use_abs")
           sql("DROP FUNCTION IF EXISTS path_body.abs")
         }
+      }
+    }
+  }
+
+  test("SPARK-62178: disabled OBJECT_PICK does not hide a user function") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      sql("CREATE TEMPORARY FUNCTION object_pick(a INT, b INT) RETURNS INT RETURN a + b")
+      try {
+        checkAnswer(sql("SELECT object_pick(1, 2)"), Row(3))
+      } finally {
+        sql("DROP TEMPORARY FUNCTION IF EXISTS object_pick")
       }
     }
   }

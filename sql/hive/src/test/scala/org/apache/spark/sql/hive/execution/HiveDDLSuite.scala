@@ -3717,16 +3717,26 @@ class HiveDDLSuite
     }
   }
 
-  test("SPARK-62609: Hive serde tables reject UUID partitions before creation") {
+  test("SPARK-62609: UUID partitions work in file tables but Hive serde tables reject them") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
-      withTable("t_uuid") {
-        checkError(
-          exception = intercept[AnalysisException] {
-            sql("CREATE TABLE t_uuid (id INT) PARTITIONED BY (p UUID) STORED AS PARQUET")
-          },
-          condition = "INVALID_PARTITION_COLUMN_DATA_TYPE",
-          parameters = Map("type" -> "\"UUID\""))
-        assert(!spark.catalog.tableExists("t_uuid"))
+      withTable("t_uuid", "hive_uuid") {
+        val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+        sql("CREATE TABLE t_uuid (i INT, p UUID) USING parquet PARTITIONED BY (p)")
+        sql(s"INSERT INTO t_uuid VALUES (1, UUID '$id')")
+        checkAnswer(sql("SELECT * FROM t_uuid"), Row(1, id))
+
+        // Spark can restore the partition type from its own metadata. Hive cannot.
+        Seq(
+          "CREATE TABLE hive_uuid (i INT) PARTITIONED BY (p UUID) STORED AS PARQUET",
+          "CREATE TABLE hive_uuid (i INT, p UUID) USING HIVE PARTITIONED BY (p)",
+          "CREATE TABLE hive_uuid PARTITIONED BY (p) STORED AS PARQUET " +
+            "AS SELECT i, p FROM t_uuid").foreach { statement =>
+          checkError(
+            exception = intercept[AnalysisException](sql(statement)),
+            condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+            parameters = Map("columnName" -> "`p`", "columnType" -> "\"UUID\"", "format" -> "Hive"))
+          assert(!spark.catalog.tableExists("hive_uuid"))
+        }
       }
     }
   }

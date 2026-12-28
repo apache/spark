@@ -26,7 +26,7 @@ import org.apache.spark.sql.connector.DatasourceV2SQLBase
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{BooleanType, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, SqlObjectType, StringType, StructType}
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.tags.ExtendedSQLTest
 
@@ -1942,6 +1942,97 @@ class DefaultCollationStringTestSuiteV1 extends DefaultCollationTestSuiteV1 {
   override protected def testDataType(testName: String)(testFn: String => Unit): Unit = {
     test(s"$testName [STRING]") {
       testFn("STRING")
+    }
+  }
+
+  test("SPARK-62178: object_pick has the default collation of a view") {
+    val fixedPoint = Seq(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")
+    val dualRun = fixedPoint.init ++ Seq(
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0")
+    withSQLConf(fixedPoint :+ (SQLConf.OBJECT_TYPE_ENABLED.key -> "true"): _*) {
+      // The default collation reaches the result of md5 after object_pick is resolved. With
+      // spark.sql.runCollationTypeCastsBeforeAliasAssignment.enabled=false, the last case, that
+      // is the case for a literal too.
+      val md5 = "0cc175b9c0f1b6a831c399e269772661"
+      Seq(("md5(X'61')", md5, "true"), ("'x'", "x", "true"), ("'x'", "x", "false")).foreach {
+        case (value, result, castsBeforeAlias) =>
+          withSQLConf(
+              SQLConf.RUN_COLLATION_TYPE_CASTS_BEFORE_ALIAS_ASSIGNMENT.key -> castsBeforeAlias) {
+            withClue(s"$value, $castsBeforeAlias: ") {
+              withView(testView) {
+                sql(s"""CREATE VIEW $testView DEFAULT COLLATION UTF8_LCASE AS SELECT
+                    |  object_pick(object('a', $value, 'b', 1), 'a') AS o,
+                    |  object_pick(object('a', $value), 'a') =
+                    |    object_pick(object('a', upper($value)), 'a') AS picked,
+                    |  object('a', $value) = object('a', upper($value)) AS constructed
+                    |""".stripMargin)
+                val attributes = spark.table(testView).schema("o").dataType
+                  .asInstanceOf[SqlObjectType].fields
+                assert(attributes.map(a => a.name -> a.dataType).toSeq ===
+                  Seq("a" -> StringType("UTF8_LCASE")))
+                val query = s"SELECT o, picked, constructed FROM $testView"
+                checkAnswer(sql(query), Row(Row(result), true, true))
+                // Both analyzers give the same plan.
+                withSQLConf(dualRun: _*) {
+                  checkAnswer(sql(query), Row(Row(result), true, true))
+                }
+              }
+            }
+          }
+      }
+    }
+  }
+
+  test("SPARK-62180: object_append has the default collation of a view") {
+    val fixedPoint = Seq(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")
+    val dualRun = fixedPoint.init ++ Seq(
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+      SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0")
+    withSQLConf(fixedPoint :+ (SQLConf.OBJECT_TYPE_ENABLED.key -> "true"): _*) {
+      // The default collation reaches the result of md5 after object_append is resolved. With
+      // spark.sql.runCollationTypeCastsBeforeAliasAssignment.enabled=false, the last case, that
+      // is the case for a literal too.
+      val md5 = "0cc175b9c0f1b6a831c399e269772661"
+      Seq(("md5(X'61')", md5, "true"), ("'x'", "x", "true"), ("'x'", "x", "false")).foreach {
+        case (value, result, castsBeforeAlias) =>
+          withSQLConf(
+              SQLConf.RUN_COLLATION_TYPE_CASTS_BEFORE_ALIAS_ASSIGNMENT.key -> castsBeforeAlias) {
+            withClue(s"$value, $castsBeforeAlias: ") {
+              withView(testView) {
+                // Appends an attribute, updates one with a value of its type, and updates one with
+                // a value that is cast to its type.
+                sql(s"""CREATE VIEW $testView DEFAULT COLLATION UTF8_LCASE AS SELECT
+                    |  object_append(object('b', $value), 'a', $value) AS o,
+                    |  object_append(object('b', 1, 'a', $value), 'a', $value, true) AS same,
+                    |  object_append(object('b', 1, 'a', $value), 'a', 1, true) AS casted,
+                    |  object_append(object(), 'a', $value) =
+                    |    object_append(object(), 'a', upper($value)) AS appended,
+                    |  object('a', $value) = object('a', upper($value)) AS constructed
+                    |""".stripMargin)
+                Seq("o", "same", "casted").foreach { column =>
+                  val attributes = spark.table(testView).schema(column).dataType
+                    .asInstanceOf[SqlObjectType].fields
+                  assert(attributes.find(_.name == "a").get.dataType ===
+                    StringType("UTF8_LCASE"), column)
+                }
+                val expected =
+                  Row(Row(result, result), Row(1, result), Row(1, "1"), true, true)
+                checkAnswer(sql(s"SELECT * FROM $testView"), expected)
+                // Both analyzers give the same plan.
+                withSQLConf(dualRun: _*) {
+                  checkAnswer(sql(s"SELECT * FROM $testView"), expected)
+                }
+              }
+            }
+          }
+      }
     }
   }
 }

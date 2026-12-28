@@ -1641,7 +1641,7 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map(
         "badRecord" -> recordStr,
         "failFastMode" -> FailFastMode.name,
-        "fieldName" -> toSQLId(fieldName),
+        "fieldName" -> toSQLId(Seq(fieldName)),
         "fieldValue" -> toSQLValue(fieldValue, StringType),
         "inputType" -> StringType.toString,
         "targetType" -> dataType.toString))

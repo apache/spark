@@ -197,19 +197,26 @@ class SessionCatalog(
     }
 
   /**
-   * The builtins of a disabled type are absent from lookups and listings, so they do not hide
-   * user functions. A call that finds no user function reports the disabled type instead.
+   * The builtins of a disabled type, the OBJECT constructor, `object_append` and `object_pick`
+   * while OBJECT is disabled and `to_file` and `try_to_file` while FILE is disabled, are absent
+   * from lookups and listings, so that they do not hide a routine of that name that a user
+   * created before the builtin was added. A call that finds no such routine reports the disabled
+   * type, see `FunctionResolution.checkTypeBuiltinEnabled`.
    */
   private[sql] def disabledTypeBuiltin(name: String): Boolean = {
-    val disabled = (name.equalsIgnoreCase("object") && !conf.objectTypeEnabled) ||
+    val disabled = (isObjectBuiltinName(name) && !conf.objectTypeEnabled) ||
       ((name.equalsIgnoreCase("to_file") || name.equalsIgnoreCase("try_to_file")) &&
         !conf.isFileTypeEnabled)
     disabled && isStockBuiltinFunction(name)
   }
 
+  private def isObjectBuiltinName(name: String): Boolean =
+    name.equalsIgnoreCase("object") || name.equalsIgnoreCase("object_append") ||
+      name.equalsIgnoreCase("object_pick")
+
   private[sql] def checkTypeBuiltinEnabled(name: String): Unit = {
     if (disabledTypeBuiltin(name)) {
-      if (name.equalsIgnoreCase("object")) {
+      if (isObjectBuiltinName(name)) {
         throw DataTypeErrors.objectTypeNotEnabledError()
       } else {
         throw QueryCompilationErrors.unsupportedFileTypeError()
@@ -1908,7 +1915,7 @@ class SessionCatalog(
           messageParameters = Map(
             "funcName" -> function.name.unquotedString))
       }
-      val args = rearrangeArguments(function.inputParam, input, function.name.toString)
+      val args = rearrangeArguments(function, input)
       val returnType = function.getScalarFuncReturnType
       SQLFunctionExpression(
         function.name.unquotedString, function, args, Some(returnType))
@@ -2049,7 +2056,7 @@ class SessionCatalog(
       throw UserDefinedFunctionErrors.notATableFunction(function.name.nameParts)
     }
     (input: Seq[Expression]) => {
-      val args = rearrangeArguments(function.inputParam, input, function.name.toString)
+      val args = rearrangeArguments(function, input)
       val returnParam = function.getTableFuncReturnCols
       val output = returnParam.fields.map { param =>
         AttributeReference(param.name, param.dataType, param.nullable)()
@@ -2381,15 +2388,21 @@ class SessionCatalog(
    * Rearranges the arguments of a UDF into positional order.
    */
   private def rearrangeArguments(
-      inputParams: Option[StructType],
-      expressions: Seq[Expression],
-      functionName: String) : Seq[Expression] = {
+      function: SQLFunction,
+      expressions: Seq[Expression]): Seq[Expression] = {
     val firstNamedArgumentExpressionIdx =
       expressions.indexWhere(_.isInstanceOf[NamedArgumentExpression])
     if (firstNamedArgumentExpressionIdx == -1) {
       return expressions
     }
 
+    val inputParams = function.inputParam
+    // The function is not resolved under its own configuration here, unlike where the defaults of a
+    // positional call are bound. An OBJECT default must match its parameter in both.
+    val functionConf = Analyzer.buildSQLFunctionConf(
+      function = function,
+      applySessionOverrides = false,
+      alwaysSetAnsiValue = true)
     val paramNames: Seq[InputParameter] =
       if (inputParams.isDefined) {
         inputParams.get.map {
@@ -2397,7 +2410,7 @@ class SessionCatalog(
             case Some(defaultExpr) =>
               val parsed = StoredSqlText.withStoredText(parseDefault(defaultExpr, parser))
               // This cast is needed to ensure the default value is of the target data type.
-              InputParameter(p.name, Some(bindingCast(parsed, p.dataType)))
+              InputParameter(p.name, Some(bindingCast(parsed, p.dataType, functionConf)))
             case None =>
               InputParameter(p.name)
           }
@@ -2407,7 +2420,7 @@ class SessionCatalog(
       }
 
     NamedParametersSupport.defaultRearrange(
-      FunctionSignature(paramNames), expressions, functionName, SQLConf.get.resolver)
+      FunctionSignature(paramNames), expressions, function.name.toString, SQLConf.get.resolver)
   }
 
   /**
