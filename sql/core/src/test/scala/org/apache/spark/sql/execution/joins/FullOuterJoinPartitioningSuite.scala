@@ -17,9 +17,11 @@
 
 package org.apache.spark.sql.execution.joins
 
+import scala.collection.immutable.BitSet
+
 import org.apache.spark.sql.{Column, DataFrame, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, AttributeReference, Coalesce, Literal, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Attribute, AttributeReference, Coalesce, Expression, Literal, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.FullOuter
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.connector.catalog.functions.BucketFunction
@@ -525,10 +527,8 @@ class FullOuterJoinPartitioningSuite
     // Both arguments have the same type, so the merged key keeps the left transform's
     // interpretation mode even when the right transform has a different storedKey flag.
     Seq(false, true).foreach { storedKey =>
-      val left = TransformExpression(
-        BucketFunction, Seq(keyedLeft), Some(4), storedKey = storedKey)
-      val right = TransformExpression(
-        BucketFunction, Seq(keyedRight), Some(4), storedKey = !storedKey)
+      val left = bucketTransform(4, keyedLeft).copy(storedKey = storedKey)
+      val right = bucketTransform(4, keyedRight).copy(storedKey = !storedKey)
       val ps = PartitioningCollection.flatten(keyedJoin(
         KeyedPartitioning(Seq(left), Seq(InternalRow(1), InternalRow(2))),
         KeyedPartitioning(Seq(right), Seq(InternalRow(1), InternalRow(2)))).outputPartitioning)
@@ -536,14 +536,14 @@ class FullOuterJoinPartitioningSuite
       val nl = keyedLeft.withNullability(true)
       val nr = keyedRight.withNullability(true)
       assert(ps.map(_.expressions) == Seq(
-        Seq(left.copy(children = Seq(Coalesce(Seq(nl, nr))))),
-        Seq(left.copy(children = Seq(Coalesce(Seq(nr, nl)))))))
+        Seq(bucketTransform(4, Coalesce(Seq(nl, nr))).copy(storedKey = storedKey)),
+        Seq(bucketTransform(4, Coalesce(Seq(nr, nl))).copy(storedKey = storedKey))))
     }
   }
 
   test("FULL OUTER keyed partitioning rejects transforms used as join keys") {
-    val left = TransformExpression(BucketFunction, Seq(keyedLeft), Some(4))
-    val right = TransformExpression(BucketFunction, Seq(keyedRight), Some(6))
+    val left = bucketTransform(4, keyedLeft)
+    val right = bucketTransform(6, keyedRight)
     val keys = Seq(InternalRow(1), InternalRow(3))
     // Joining on bucket values leaves two unmatched rows for input 9, one in bucket 1
     // and one in bucket 3. Grouping by the coalesced input must bring them together.
@@ -600,18 +600,15 @@ class FullOuterJoinPartitioningSuite
   }
 
   test("FULL OUTER keyed partitioning rejects unsupported expression shapes and transforms") {
-    val left = TransformExpression(BucketFunction, Seq(keyedLeft), Some(4))
-    val right = TransformExpression(BucketFunction, Seq(keyedRight), Some(4))
-    val reducedLeft = left.copy(reducedWith = Some(right.copy(numBucketsOpt = Some(6)).functionId))
-    val reducedRight = right.copy(numBucketsOpt = Some(6), reducedWith = Some(left.functionId))
+    val left = bucketTransform(4, keyedLeft)
+    val right = bucketTransform(6, keyedRight)
     val keys = Seq(InternalRow(1), InternalRow(2))
     Seq(
-      left -> right.copy(numBucketsOpt = Some(8)),
-      reducedLeft -> reducedRight,
-      left.copy(children = Seq(Add(keyedLeft, Literal(1L)))) ->
-        right.copy(children = Seq(Add(keyedRight, Literal(1L)))),
-      left.copy(children = Seq(keyedLeft, keyedLeft)) ->
-        right.copy(children = Seq(keyedRight, keyedRight)))
+      left -> bucketTransform(8, keyedRight),
+      left.reducedTogetherWith(right) -> right.reducedTogetherWith(left),
+      bucketTransform(4, Add(keyedLeft, Literal(1L))) ->
+        bucketTransform(4, Add(keyedRight, Literal(1L))),
+      bucketTransform(4, keyedLeft, keyedLeft) -> bucketTransform(4, keyedRight, keyedRight))
       .foreach { case (l, r) =>
         assert(keyedJoin(KeyedPartitioning(Seq(l), keys), KeyedPartitioning(Seq(r), keys))
           .outputPartitioning == UnknownPartitioning(2))
@@ -626,6 +623,10 @@ class FullOuterJoinPartitioningSuite
 
   private val keyedLeft = AttributeReference("leftKey", LongType, nullable = false)()
   private val keyedRight = AttributeReference("rightKey", LongType, nullable = false)()
+
+  private def bucketTransform(numBuckets: Int, columns: Expression*): TransformExpression =
+    TransformExpression(
+      BucketFunction, Literal(numBuckets) +: columns, BitSet(0), fromBucketTransform = true)
 
   private def keyedLayout(key: Attribute): KeyedPartitioning =
     KeyedPartitioning(Seq(key), Seq(InternalRow(1L), InternalRow(2L)))

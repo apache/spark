@@ -17573,10 +17573,7 @@ class KeyGroupedPartitioningSuite
     }
 
   test("FULL OUTER keyed partitioning serves a join directly on the merged key") {
-    // Remove the override when SPARK-62614 counts the expression itself as a cluster key.
-    // https://github.com/apache/spark/pull/61174
-    withSQLConf(fullOuterKeyedConfs() :+
-        (SQLConf.V2_BUCKETING_REQUIRE_ALL_CLUSTER_KEYS_FOR_CO_PARTITION.key -> "false"): _*) {
+    withSQLConf(fullOuterKeyedConfs(): _*) {
       val cols = Array(Column.create("id", IntegerType))
       Seq("fo1", "fo2", "fo3").foreach(createTable(_, cols, Array(identity("id"))))
       sql("INSERT INTO testcat.ns.fo1 VALUES (1), (2)")
@@ -17619,56 +17616,6 @@ class KeyGroupedPartitioningSuite
         val subsetPlan = subset.queryExecution.executedPlan
         assert(allExchanges(subsetPlan).size == 2, subsetPlan)
         assert(satisfiesRequirements(subsetPlan), subsetPlan)
-      }
-    }
-  }
-
-  // Join equality ignores struct field names, but checkpoint analysis requires compatible
-  // field names in Coalesce.
-  test("FULL OUTER keyed partitioning allows checkpointing with different struct field names") {
-    withSQLConf(fullOuterKeyedConfs(): _*) {
-      createTable("fo1", Array(Column.create("id", structA)), Array(identity("id")))
-      createTable("fo2", Array(Column.create("id", structB)), Array(identity("id")))
-      sql("INSERT INTO testcat.ns.fo1 VALUES (named_struct('a', 1)), (named_struct('a', 2))")
-      sql("INSERT INTO testcat.ns.fo2 VALUES (named_struct('b', 2)), (named_struct('b', 3))")
-      Seq("SHUFFLE_HASH(r)" -> classOf[ShuffledHashJoinExec],
-        "MERGE(l, r)" -> classOf[SortMergeJoinExec]).foreach { case (hint, joinClass) =>
-        val joined = sql(
-          s"""SELECT /*+ $hint */ l.id AS lk, r.id AS rk
-             |FROM testcat.ns.fo1 l FULL OUTER JOIN testcat.ns.fo2 r ON l.id = r.id""".stripMargin)
-        val plan = joined.queryExecution.executedPlan
-        assert(allExchanges(plan).isEmpty, plan)
-        val joins = collect(plan) { case j: ShuffledJoin => j }
-        assert(joins.size == 1 && joinClass.isInstance(joins.head), plan)
-        checkAnswer(joined.localCheckpoint(), Seq(
-          Row(Row(1), null), Row(Row(2), Row(2)), Row(null, Row(3))))
-        assert(joins.head.outputPartitioning == physical.UnknownPartitioning(3), plan)
-        assert(joins.head.outputOrdering.isEmpty, plan)
-      }
-    }
-  }
-
-  test("FULL OUTER keyed partitioning survives broadcast expansion before checkpointing") {
-    withSQLConf(fullOuterKeyedConfs() :+
-        (SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "8"): _*) {
-      Seq("fo1", "fo2").foreach { table =>
-        createTable(table, Array(Column.create("id", structA)), Array(identity("id")))
-        sql(s"INSERT INTO testcat.ns.$table VALUES (named_struct('a', 1)), (named_struct('a', 2))")
-      }
-      createTable("dim", Array(Column.create("id", structB)), Array.empty)
-      sql("INSERT INTO testcat.ns.dim VALUES (named_struct('b', 1)), (named_struct('b', 2))")
-      withTempView("joined") {
-        // Keep the full outer join intact when the inner join filters out NULL left keys.
-        sql("SELECT l.id AS lk, r.id AS rk FROM testcat.ns.fo1 l " +
-          "FULL OUTER JOIN testcat.ns.fo2 r ON l.id = r.id").cache().createTempView("joined")
-        val df = sql("SELECT /*+ BROADCAST(d) */ d.id, j.rk FROM joined j " +
-          "JOIN testcat.ns.dim d ON j.lk = d.id")
-        val plan = df.queryExecution.executedPlan
-        val joins = collect(plan) { case j: BroadcastHashJoinExec => j }
-        assert(joins.size == 1 && keyedPartitioningsOf(joins).nonEmpty, plan)
-        // Substituting d.id for lk in coalesce(lk, rk) would mix struct<b> and struct<a>.
-        checkAnswer(df.localCheckpoint(), Seq(Row(Row(1), Row(1)), Row(Row(2), Row(2))))
-        assert(plan.outputPartitioning == physical.UnknownPartitioning(2), plan)
       }
     }
   }

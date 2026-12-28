@@ -21,7 +21,6 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Coale
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, InnerLike, JoinType, LeftAnti, LeftExistence, LeftOuter, LeftSemi, LeftSingle, RightOuter}
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, CoalescedHashPartitioning, CoalescedNullAwareHashPartitioning, Distribution, HashPartitioning, HashPartitioningLike, KeyedPartitioning, KeyedShuffleSpec, KeyLayout, NullAwareHashPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning, UnspecifiedDistribution}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.DataType
 import org.apache.spark.util.collection.Utils.sequenceToOption
 
 /**
@@ -292,29 +291,14 @@ trait ShuffledJoin extends JoinCodegenSupport {
    * checkpointed `LogicalRDD`, though `k` is NULL on the rows padding its side.
    */
   protected def coalescedKeys(keyPairs: Seq[(Expression, Expression)]): Seq[Seq[Expression]] = {
-    val coalesced = coalescedKeyPairs(keyPairs)
-    if (coalesced.isEmpty) return Nil
-
-    val (leftFirst, rightFirst) = coalesced.unzip
-    Seq(leftFirst, rightFirst)
-  }
-
-  protected def coalescedKeyPairs(
-      keyPairs: Seq[(Expression, Expression)]): Seq[(Expression, Expression)] = {
-    // Join equality compares fields by position, but a checkpointed LogicalRDD must be able
-    // to resolve every Coalesce, which requires compatible struct field names.
-    val canCoalesce = keyPairs.forall { case (l, r) =>
-      DataType.equalsIgnoreNullability(l.dataType, r.dataType)
-    }
-    if (!canCoalesce) return Nil
-
     def nullable(e: Expression): Expression = e.transform {
       case a: Attribute => a.withNullability(true)
     }
-    keyPairs.map { case (l, r) =>
+    val (leftFirst, rightFirst) = keyPairs.map { case (l, r) =>
       val (nl, nr) = (nullable(l), nullable(r))
       (Coalesce(Seq(nl, nr)), Coalesce(Seq(nr, nl)))
-    }
+    }.unzip
+    Seq(leftFirst, rightFirst)
   }
 
   /**
@@ -353,21 +337,22 @@ trait ShuffledJoin extends JoinCodegenSupport {
 
   private def keyedInputs(
       partitionings: Seq[Partitioning],
-      side: AttributeSet,
       distribution: ClusteredDistribution): Seq[KeyedInput] = {
 
     def input(e: Expression): Option[Attribute] = e match {
       case a: Attribute => Some(a)
       // Equality of transform results alone does not tie the input columns together.
-      case t @ TransformExpression(_, Seq(a: Attribute), _, _, _)
-          if !distribution.isClusterKey(t) => Some(a)
+      case t: TransformExpression if !distribution.isClusterKey(t) =>
+        t.columnSlots match {
+          case Seq(a: Attribute) => Some(a)
+          case _ => None
+        }
       case _ => None
     }
     // Compare the reported layout directly. createShuffleSpec can project and regroup it.
     partitionings.flatMap {
       case k: KeyedPartitioning if k.isGrouped && k.expressionsDescribeKeys =>
         sequenceToOption(k.expressions.map(input))
-          .filter(_.forall(side.contains))
           .map(attributes => KeyedInput(KeyedShuffleSpec(k, distribution), attributes))
       case _ => None
     }
@@ -379,8 +364,8 @@ trait ShuffledJoin extends JoinCodegenSupport {
       rightMembers: => Seq[Partitioning],
       rightDist: ClusteredDistribution): Seq[Partitioning] = {
 
-    val leftInputs = keyedInputs(leftMembers, left.outputSet, leftDist)
-    lazy val rightInputs = keyedInputs(rightMembers, right.outputSet, rightDist)
+    val leftInputs = keyedInputs(leftMembers, leftDist)
+    lazy val rightInputs = keyedInputs(rightMembers, rightDist)
     if (leftInputs.isEmpty || rightInputs.isEmpty) return Nil
     // All grouped members on each side share a layout, so compare the partition keys once.
     val leftLayout = leftInputs.head.layout
@@ -399,7 +384,7 @@ trait ShuffledJoin extends JoinCodegenSupport {
       keys <- coalescedKeys(l.attributes.zip(r.attributes))
     } yield {
       val expressions = l.spec.partitioning.expressions.zip(keys).map {
-        case (t: TransformExpression, key) => t.copy(children = Seq(key))
+        case (t: TransformExpression, key) => t.rewriteColumnSlots(_ => key)
         case (_, key) => key
       }
       KeyedPartitioning(expressions, layout)
