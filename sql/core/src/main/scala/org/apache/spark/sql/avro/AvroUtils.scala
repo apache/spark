@@ -75,8 +75,7 @@ private[sql] object AvroUtils extends Logging {
   def inferSchema(
       spark: SparkSession,
       options: Map[String, String],
-      files: Seq[FileStatus],
-      supportsArchiveScan: Boolean): Option[StructType] = {
+      files: Seq[FileStatus]): Option[StructType] = {
     val conf = spark.sessionState.newHadoopConfWithOptions(options)
     val parsedOptions = new AvroOptions(options, conf)
 
@@ -84,22 +83,17 @@ private[sql] object AvroUtils extends Logging {
       logWarning(log"Option ${MDC(CONFIG, IGNORE_EXTENSION)} is deprecated. Please use the " +
         log"general data source option pathGlobFilter for filtering file names.")
     }
-    val fileSourceOptions = new FileSourceOptions(CaseInsensitiveMap(options))
-    // Avro does not merge schemas; the first schema found wins, archives before loose files.
-    // Only the first entry of each archive is tried; later entries are never read.
-    val (archives, nonArchives) = if (fileSourceOptions.archiveFormatEnabled) {
-      files.partition(f => SupportsArchiveFormat.isArchivePath(f.getPath))
-    } else {
-      (Seq.empty[FileStatus], files)
-    }
-    if (parsedOptions.schema.isEmpty && archives.nonEmpty && !supportsArchiveScan) {
-      // The caller's scan cannot read archives (e.g. DSv2), so refuse rather than let it
-      // mis-read raw archive bytes as Avro.
-      return None
-    }
     // User can specify an optional avro json schema.
     val avroSchema = parsedOptions.schema
       .getOrElse {
+        val fileSourceOptions = new FileSourceOptions(CaseInsensitiveMap(options))
+        // Avro does not merge schemas; the first schema found wins, archives before loose files.
+        // Only the first entry of each archive is tried; later entries are never read.
+        val (archives, nonArchives) = if (fileSourceOptions.archiveFormatEnabled) {
+          files.partition(f => SupportsArchiveFormat.isArchivePath(f.getPath))
+        } else {
+          (Seq.empty[FileStatus], files)
+        }
         if (archives.nonEmpty) {
           inferAvroSchemaFromArchives(archives, nonArchives, conf, parsedOptions.ignoreExtension,
             fileSourceOptions.ignoreCorruptFiles, fileSourceOptions.ignoreMissingFiles,
@@ -386,18 +380,20 @@ private[sql] object AvroUtils extends Logging {
    */
   class AvroSchemaHelper(
       avroSchema: Schema,
-      catalystSchema: StructType,
+      catalystSchema: DataType,
       avroPath: Seq[String],
       catalystPath: Seq[String],
       positionalFieldMatch: Boolean,
       dataSchemaPositions: Array[Int] = Array.empty) {
+
+    private val catalystFields = StructLike.unapply(catalystSchema).get
     if (avroSchema.getType != Schema.Type.RECORD) {
       throw new IncompatibleSchemaException(
         s"Attempting to treat ${avroSchema.getName} as a RECORD, but it was: ${avroSchema.getType}")
     }
-    require(dataSchemaPositions.isEmpty || dataSchemaPositions.length == catalystSchema.length,
+    require(dataSchemaPositions.isEmpty || dataSchemaPositions.length == catalystFields.length,
       s"Got ${dataSchemaPositions.length} data schema positions for " +
-        s"${catalystSchema.length} Catalyst fields")
+        s"${catalystFields.length} Catalyst fields")
 
     private[this] val avroFieldArray = avroSchema.getFields.asScala.toArray
     private[this] val fieldMap = avroSchema.getFields.asScala
@@ -405,7 +401,7 @@ private[sql] object AvroUtils extends Logging {
       .transform((_, v) => v.toSeq) // toSeq needed for scala 2.13
 
     /** The fields which have matching equivalents in both Avro and Catalyst schemas. */
-    val matchedFields: Seq[AvroMatchedField] = catalystSchema.zipWithIndex.flatMap {
+    val matchedFields: Seq[AvroMatchedField] = catalystFields.toSeq.zipWithIndex.flatMap {
       case (sqlField, sqlPos) =>
         getAvroField(sqlField.name, sqlPos).map(AvroMatchedField(sqlField, sqlPos, _))
     }
@@ -417,7 +413,7 @@ private[sql] object AvroUtils extends Logging {
      * ignore nullable Catalyst fields when checking for extras.
      */
     def validateNoExtraCatalystFields(ignoreNullable: Boolean): Unit =
-      catalystSchema.zipWithIndex.foreach { case (sqlField, sqlPos) =>
+      catalystFields.zipWithIndex.foreach { case (sqlField, sqlPos) =>
         if (getAvroField(sqlField.name, sqlPos).isEmpty &&
           (!ignoreNullable || !sqlField.nullable)) {
           if (positionalFieldMatch) {

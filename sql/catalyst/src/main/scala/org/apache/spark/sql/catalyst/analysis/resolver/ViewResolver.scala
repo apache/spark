@@ -89,8 +89,10 @@ class ViewResolver(
    *   - Resolve the view plan using parent [[Resolver]] in an opaque [[NameScope]], so that outer
    *     references from the view body cannot leak into the enclosing query.
    *   - For a view WITH SCHEMA TYPE EVOLUTION, take the CHAR/VARCHAR types from its query columns
-   *     with [[ViewResolution.withQueryCharVarcharTypes]]. If this rewrites the child, replace
-   *     the enclosing query's [[NameScope]] output with the rewritten columns.
+   *     with [[ViewResolution.withQueryCharVarcharTypes]], and for a fixed-schema v2 view,
+   *     reconcile its CHAR/VARCHAR columns with `ViewResolution.withV2ViewColumnTypes`. If
+   *     this rewrites the child, replace the enclosing query's [[NameScope]] output with the
+   *     rewritten columns.
    *   - Sets the views child as analyzed in order to avoid recursing into it using rewrite rules.
    *   - Return the resolved [[View]] with the resolved child and the original
    *     [[UnresolvedRelation.options]].
@@ -123,9 +125,10 @@ class ViewResolver(
       }
     }
 
-    val resolvedChild =
-      ViewResolution.withQueryCharVarcharTypes(unresolvedView.desc, resolvedViewQuery)
-    if (resolvedChild ne resolvedViewQuery) {
+    val resolvedChild = ViewResolution.withQueryCharVarcharTypes(
+      unresolvedView.desc,
+      ViewResolution.withV2ViewColumnTypes(unresolvedView.desc, resolvedViewQuery))
+    if ((resolvedChild ne resolvedViewQuery) || resolvedChild.output != scopes.current.output) {
       scopes.overwriteCurrent(output = Some(resolvedChild.output))
     }
     resolvedChild.setAnalyzed()

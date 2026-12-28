@@ -285,12 +285,15 @@ abstract class TransformWithStateInPySparkPythonBaseRunner[I](
     val executor = ThreadUtils.newDaemonSingleThreadExecutor("stateConnectionListenerThread")
     val executionContext = ExecutionContext.fromExecutor(executor)
 
-    executionContext.execute(
-      new TransformWithStateInPySparkStateServer(stateServerSocket, processorHandle,
-        groupingKeySchema,
-        sqlConf.arrowTransformWithStateInPySparkMaxStateRecordsPerBatch,
-        batchTimestampMs, eventTimeWatermarkForEviction,
-        authHelper = stateServerAuthHelper))
+    val stateServer = new TransformWithStateInPySparkStateServer(stateServerSocket,
+      processorHandle, groupingKeySchema,
+      sqlConf.arrowTransformWithStateInPySparkMaxStateRecordsPerBatch,
+      batchTimestampMs, eventTimeWatermarkForEviction,
+      authHelper = stateServerAuthHelper)
+    // The state server runs on its own thread, which has no task and, on an executor in its
+    // own JVM, no session, so it would read the default SQL configuration. It reads the one
+    // of the task instead, for example to build the encoders of the state variables.
+    executionContext.execute(() => SQLConf.withExistingConf(sqlConf)(stateServer.run()))
 
     context.addTaskCompletionListener[Unit] { _ =>
       logInfo(log"completion listener called")

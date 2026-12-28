@@ -21,6 +21,7 @@ import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File, IOException, 
 import java.net.URI
 import java.util
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable
@@ -688,6 +689,105 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
         assert(!StateStore.isLoaded(storeProviderId1))
         assert(!StateStore.isLoaded(storeProviderId2))
         assert(!StateStore.isMaintenanceRunning)
+      }
+    }
+  }
+
+  test("SPARK-62915: maintenance unloads loaded providers once SparkEnv is not active") {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("test")
+    val storeProviderId = StateStoreProviderId(StateStoreId(newDir(), 0, 0), UUID.randomUUID)
+    val sqlConf = getDefaultSQLConf(SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.defaultValue.get,
+      SQLConf.MAX_BATCHES_TO_RETAIN_IN_MEMORY.defaultValue.get)
+    sqlConf.setConf(SQLConf.STREAMING_MAINTENANCE_INTERVAL, 10L)
+    val storeConf = StateStoreConf(sqlConf)
+    val hadoopConf = new Configuration()
+    val timeoutDuration = 1.minute
+    def maintenanceThreads(): Set[Thread] = Thread.getAllStackTraces.keySet.asScala
+      .filter(_.getName.startsWith("state-store-maintenance")).toSet
+    val existingThreads = maintenanceThreads()
+
+    quietly {
+      var provider: StateStoreProvider = null
+      var threads = Set.empty[Thread]
+      try {
+        withSpark(SparkContext.getOrCreate(conf)) { sc =>
+          withCoordinatorRef(sc) { coordinatorRef =>
+            val store = StateStore.get(storeProviderId, keySchema, valueSchema,
+              NoPrefixKeyStateEncoderSpec(keySchema),
+              0, None, None, useColumnFamilies = false, storeConf, hadoopConf)
+            put(store, "a", 0, 1)
+            store.commit()
+            eventually(timeout(timeoutDuration)) {
+              assert(coordinatorRef.getLocation(storeProviderId).nonEmpty)
+              assert(StateStore.isMaintenanceRunning)
+              threads = maintenanceThreads() -- existingThreads
+              Seq("task", "high-priority", "low-priority").foreach { name =>
+                assert(threads.exists(_.getName.startsWith(s"state-store-maintenance-$name")))
+              }
+            }
+            val loadedProviders = StateStore invokePrivate
+              PrivateMethod[mutable.HashMap[StateStoreProviderId, StateStoreProvider]](
+                Symbol("loadedProviders"))()
+            provider = loadedProviders.synchronized { loadedProviders(storeProviderId) }
+            // Keep the maintenance pool threads from checking this provider against the
+            // coordinator while the coordinator and SparkContext stop.
+            provider.maintenanceLock.writeLock().lock()
+          }
+        }
+      } finally {
+        if (provider != null) provider.maintenanceLock.writeLock().unlock()
+      }
+
+      eventually(timeout(timeoutDuration)) {
+        assert(SparkEnv.get === null)
+        assert(!StateStore.isLoaded(storeProviderId))
+        assert(!StateStore.isMaintenanceRunning)
+        assert(provider.unloaded)
+        assert(threads.forall(!_.isAlive))
+      }
+    }
+  }
+
+  test("SPARK-62915: maintenance closes queued providers once SparkEnv is not active") {
+    val conf = new SparkConf()
+      .setMaster("local")
+      .setAppName("test")
+    val sqlConf = getDefaultSQLConf(SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.defaultValue.get,
+      SQLConf.MAX_BATCHES_TO_RETAIN_IN_MEMORY.defaultValue.get)
+    sqlConf.setConf(SQLConf.STREAMING_MAINTENANCE_INTERVAL, 10L)
+    val storeConf = StateStoreConf(sqlConf)
+    // The failing close comes first, so the provider after it is closed only if a failing
+    // close does not stop the others.
+    val failingProvider = new FakeStateStoreProviderTracksCloseThread {
+      override def close(): Unit = throw new IllegalStateException("close failed")
+    }
+    val queuedProviders = Seq(failingProvider, new FakeStateStoreProviderTracksCloseThread).map {
+      provider => StateStoreProviderId(StateStoreId("queued", 0, 0), UUID.randomUUID) -> provider
+    }
+
+    quietly {
+      withSpark(SparkContext.getOrCreate(conf)) { sc =>
+        withCoordinatorRef(sc) { _ =>
+          StateStore.get(StateStoreProviderId(StateStoreId(newDir(), 0, 0), UUID.randomUUID),
+            keySchema, valueSchema, NoPrefixKeyStateEncoderSpec(keySchema),
+            0, None, None, useColumnFamilies = false, storeConf, new Configuration()).abort()
+          val queue = StateStore invokePrivate PrivateMethod[ConcurrentLinkedQueue[
+            (StateStoreProviderId, StateStoreProvider, MaintenanceOpRequest)]](
+            Symbol("unloadedProvidersToClose"))()
+          queuedProviders.foreach { case (id, provider) =>
+            // The scheduler keeps a provider queued while its maintenance slots are taken.
+            assert(StateStore.tryClaimPartition(id, MaintenanceOpType.Snapshot))
+            assert(StateStore.tryClaimPartition(id, MaintenanceOpType.Cleanup))
+            queue.add((id, provider, MaintenanceOpRequest.All))
+          }
+        }
+      }
+
+      eventually(timeout(1.minute)) {
+        assert(SparkEnv.get === null)
+        assert(queuedProviders.forall(_._2.unloaded))
       }
     }
   }
@@ -1887,7 +1987,7 @@ abstract class StateStoreSuiteBase[ProviderClass <: StateStoreProvider]
       version = store.commit()
     }
 
-    // Reload the store from the commited version and repeat the above test.
+    // Reload the store from the committed version and repeat the above test.
     tryWithProviderResource(newStoreProvider(storeId, colFamiliesEnabled)) { provider =>
       assert(version > 0)
       val store = provider.getStore(version)

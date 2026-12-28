@@ -77,12 +77,20 @@ trait DeleteFromTests extends DatasourceV2SQLBase {
     withTable(t) {
       sql(s"CREATE TABLE $t (id bigint, data string, p int) USING foo PARTITIONED BY (id, p)")
       sql(s"INSERT INTO $t VALUES (2L, 'a', 2), (2L, 'b', 3), (3L, 'c', 3)")
+      val query = s"DELETE FROM $t WHERE id IN (SELECT id FROM $t)"
       val exc = intercept[AnalysisException] {
-        sql(s"DELETE FROM $t WHERE id IN (SELECT id FROM $t)")
+        sql(query)
       }
 
       assert(spark.table(t).count() === 3)
-      assert(exc.getMessage.contains("Delete by condition with subquery is not supported"))
+      val condition = s"IN (SELECT id FROM $t)"
+      checkError(
+        exception = exc,
+        condition = "UNSUPPORTED_FEATURE.DELETE_BY_SUBQUERY",
+        sqlState = "0A000",
+        parameters = Map.empty,
+        context = ExpectedContext(
+          condition, query.indexOf(condition), query.indexOf(condition) + condition.length - 1))
     }
   }
 

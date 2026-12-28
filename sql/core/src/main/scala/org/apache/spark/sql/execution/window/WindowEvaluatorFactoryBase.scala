@@ -22,7 +22,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, Ascending, Attribute, BoundReference, Cast, CurrentRow, DateAddYMInterval, DecimalAddNoOverflowCheck, Descending, Expression, ExtractANSIIntervalDays, FrameLessOffsetWindowFunction, FrameType, IdentityProjection, IntegerLiteral, InterpolateFunction, MutableProjection, NamedExpression, OffsetWindowFunction, PythonFuncExpression, RangeFrame, RowFrame, RowOrdering, SortOrder, SpecifiedWindowFrame, TimestampAddInterval, TimestampAddYMInterval, UnaryMinus, UnboundedFollowing, UnboundedPreceding, UnixDate, UnsafeProjection, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, Ascending, Attribute, BoundReference, Cast, CurrentRow, DateAddYMInterval, DecimalAddNoOverflowCheck, Descending, Expression, ExtractANSIIntervalDays, FrameLessOffsetWindowFunction, FrameType, GapFillNeighbors, IdentityProjection, IntegerLiteral, InterpolateFunction, MutableProjection, NamedExpression, OffsetWindowFunction, PythonFuncExpression, RangeFrame, RowFrame, RowOrdering, SortOrder, SpecifiedWindowFrame, TimestampAddInterval, TimestampAddYMInterval, UnaryMinus, UnboundedFollowing, UnboundedPreceding, UnixDate, UnsafeProjection, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, DeclarativeAggregate, Max, Min}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.metric.SQLMetric
@@ -199,6 +199,8 @@ trait WindowEvaluatorFactoryBase {
         // by row. Therefore, we put these functions in different window frames.
         case f: OffsetWindowFunction if f.ignoreNulls =>
           (tpe, fr.frameType, fr.lower, fr.upper, f.children.map(_.canonicalized))
+        // GAP FILL calls that are not equal get their own frames, and equal calls share one.
+        case f: GapFillNeighbors => (tpe, fr.frameType, fr.lower, fr.upper, Seq(f.canonicalized))
         case _ => (tpe, fr.frameType, fr.lower, fr.upper, Nil)
       }
       val (es, fns) = framedFunctions.getOrElseUpdate(
@@ -224,6 +226,7 @@ trait WindowEvaluatorFactoryBase {
                 case _ => collect("AGGREGATE", frame, e, f)
               }
             case f: AggregateWindowFunction => collect("AGGREGATE", frame, e, f)
+            case f: GapFillNeighbors => collect("GAP_FILL", frame, e, f)
             case f: InterpolateFunction => collect("INTERPOLATE", frame, e, f)
             case f => throw SparkException.internalError(s"Unsupported window function: $f")
           }
@@ -316,6 +319,18 @@ trait WindowEvaluatorFactoryBase {
                 target,
                 ordinal,
                 functions.map(_.asInstanceOf[InterpolateFunction]),
+                childOutput,
+                (expressions, schema) =>
+                  MutableProjection.create(expressions, schema))
+
+          // One frame for the equal GAP FILL calls of the window, which makes one pass over each
+          // partition.
+          case ("GAP_FILL", _, _, _, _) =>
+            target: InternalRow =>
+              new GapFillNeighborsWindowFunctionFrame(
+                target,
+                ordinal,
+                functions.map(_.asInstanceOf[GapFillNeighbors]),
                 childOutput,
                 (expressions, schema) =>
                   MutableProjection.create(expressions, schema))

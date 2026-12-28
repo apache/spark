@@ -1842,8 +1842,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
           exception = intercept[AnalysisException] {
             spark.read.format(lookupOnlyFormat).load()
           },
-          condition = "_LEGACY_ERROR_TEMP_1135",
-          parameters = Map("className" -> lookupOnlyFormat))
+          condition = "DATA_SOURCE_BATCH_SCAN_NOT_SUPPORTED",
+          parameters = Map("description" -> lookupOnlyFormat),
+          sqlState = "0A000")
       }
     }
   }

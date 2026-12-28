@@ -100,18 +100,11 @@ abstract class JsonDataSource extends Serializable with Logging with SupportsArc
   final def inferSchema(
       sparkSession: SparkSession,
       inputPaths: Seq[FileStatus],
-      parsedOptions: JSONOptions,
-      supportsArchiveScan: Boolean): Option[StructType] = {
+      parsedOptions: JSONOptions): Option[StructType] = {
     parsedOptions.singleVariantColumn.orElse(parsedOptions.explodeEmbeddedArray) match {
       case Some(columnName) => Some(StructType(Array(StructField(columnName, VariantType))))
       case None =>
-        val hasArchive = parsedOptions.archiveFormatEnabled &&
-          inputPaths.exists(f => SupportsArchiveFormat.isArchivePath(f.getPath))
-        if (hasArchive && !supportsArchiveScan) {
-          // The caller's scan cannot read archives (e.g. DSv2), so refuse rather than let it
-          // mis-read raw archive bytes as JSON.
-          None
-        } else if (inputPaths.nonEmpty) {
+        if (inputPaths.nonEmpty) {
           Some(infer(sparkSession, inputPaths, parsedOptions))
         } else {
           None

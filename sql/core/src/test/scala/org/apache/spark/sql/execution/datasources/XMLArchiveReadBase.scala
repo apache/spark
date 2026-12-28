@@ -46,6 +46,9 @@ trait XMLArchiveReadBase extends ArchiveReadSuiteBase {
 
   override protected def supportsDecompressionCodec: Boolean = true
 
+  // XML has only the V1 file source, so it skips the shared DSv2 test.
+  override protected def hasDataSourceV2: Boolean = false
+
   /** Raw XML bytes, for tests that need precise control over the record layout. */
   protected def xmlBytes(s: String): Array[Byte] = s.getBytes(StandardCharsets.UTF_8)
 

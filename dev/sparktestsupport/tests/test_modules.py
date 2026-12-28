@@ -15,14 +15,29 @@
 # limitations under the License.
 #
 
+import itertools
 import os
+import re
+import subprocess
 import unittest
-from pathlib import Path
+from functools import cache
+from pathlib import Path, PurePath
 from unittest import mock
+
+from lint.agent_docs import agent_docs_lint
 
 from sparktestsupport import SPARK_HOME, modules
 from sparktestsupport.shellutils import is_exe
 from sparktestsupport.utils import determine_modules_for_files, determine_modules_to_test
+
+
+@cache
+def _tracked_files() -> tuple[str, ...]:
+    output = subprocess.check_output(
+        ["git", "-C", SPARK_HOME, "ls-files", "-z"],
+        text=True,
+    )
+    return tuple(path for path in output.split("\0") if path)
 
 
 class IsIgnoredFileTests(unittest.TestCase):
@@ -38,14 +53,25 @@ class IsIgnoredFileTests(unittest.TestCase):
 
     def test_agent_docs_are_ignored(self):
         for path in [
+            "AGENTS.md",
+            "CLAUDE.md",
+            "python/pyspark/ml/connect/AGENTS.md",
             ".agents/pr-workflow.md",
             "sql/core/.agents/x.md",
             ".ignore",
             "python/.ignore",
-            "dev/agent_docs_lint.py",
         ]:
             self.assertTrue(modules.is_ignored_file(path), path)
         self.assertFalse(modules.is_ignored_file("x.agents/y.md"))
+
+    def test_every_ignore_pattern_matches_a_tracked_file(self):
+        paths = [PurePath("/") / filename for filename in _tracked_files()]
+        unmatched = [
+            pattern
+            for pattern in modules.ignored_file_patterns
+            if not any(modules._matches_ignore_pattern(path, pattern) for path in paths)
+        ]
+        self.assertEqual(unmatched, [])
 
 
 class ShellScriptTestGoalTests(unittest.TestCase):
@@ -171,6 +197,16 @@ class ModuleDefinitionsTests(unittest.TestCase):
                 with self.subTest(module=module.name, goal=str(goal.path)):
                     self.assertTrue(is_exe(os.path.join(SPARK_HOME, goal.path)))
 
+    def test_every_module_pattern_matches_a_tracked_file(self):
+        tracked_files = _tracked_files()
+        unmatched = []
+        for module in modules.all_modules:
+            for regex in module.source_file_prefixes:
+                compiled = re.compile(regex)
+                if not any(compiled.match(filename) for filename in tracked_files):
+                    unmatched.append((module.name, regex))
+        self.assertEqual(unmatched, [])
+
     def test_streaming_kafka_does_not_match_sql_kafka(self):
         self.assertTrue(
             modules.streaming_kafka_0_10.contains_file("connector/kafka-0-10/test.scala")
@@ -227,6 +263,32 @@ class ModuleDefinitionsTests(unittest.TestCase):
 
     def test_sql_changes_do_not_select_rust_sdk_tests(self):
         self.assertNotIn(modules.rust_sdk, determine_modules_to_test([modules.sql]))
+
+    def test_lint_agent_docs_matches_linter_inputs(self):
+        dirs = ("", "python/pyspark/ml/connect/")
+        names = {
+            *agent_docs_lint.NAMES,
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "CLAUDE.md",
+            ".agents/x.md",
+            ".agents/x.txt",
+            ".agents/sub/x.md",
+            "x.agents/y.md",
+            "NOT_AGENTS.md",
+            "AGENTS.MD",
+        }
+        for directory, name in itertools.product(dirs, sorted(names)):
+            path = directory + name
+            with self.subTest(path=path):
+                basename = os.path.basename(path)
+                is_instruction = basename in agent_docs_lint.NAMES
+                is_input = is_instruction or agent_docs_lint.is_detail_file(path)
+                self.assertEqual(modules.lint_agent_docs.contains_file(path), is_input)
+                self.assertEqual(
+                    modules.is_ignored_file(path),
+                    is_input and basename != "AGENTS.override.md",
+                )
 
     def test_udf_worker_changes_select_core_catalyst_sql_and_root(self):
         changed_modules = determine_modules_for_files(

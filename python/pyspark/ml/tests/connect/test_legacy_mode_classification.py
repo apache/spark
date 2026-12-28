@@ -36,6 +36,7 @@ if should_test_connect:
     )
 
 
+@unittest.skip("pyspark.ml.connect is deprecated.")
 class ClassificationTestsMixin:
     @staticmethod
     def _check_result(result_dataframe, expected_predictions, expected_probabilities=None):

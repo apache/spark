@@ -24,6 +24,7 @@ import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.plans.logical.{ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.trees.TreePattern.WITH_EXPRESSION
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.connector.catalog.{Aborted, Column, ColumnDefaultValue, Committed, InMemoryTable, TableChange}
 import org.apache.spark.sql.connector.expressions.{GeneralScalarExpression, LiteralValue, Transform}
 import org.apache.spark.sql.connector.write.UpdateSummary
@@ -1098,6 +1099,37 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       Row(1, "a  ", -1, "hr") :: Row(2, "x  ", 2, "software") :: Row(3, "b  ", -1, "hr") :: Nil)
   }
 
+  test("SPARK-62675: update with a CHAR condition on a constant from a WITH RECURSIVE clause") {
+    def createAndAppend(): Unit = {
+      createTable("pk INT NOT NULL, c CHAR(5), dep STRING")
+      append("pk INT NOT NULL, c STRING, dep STRING",
+        """{ "pk": 1, "c": "US", "dep": "hr" }
+          |{ "pk": 2, "c": "DE", "dep": "hr" }
+          |{ "pk": 3, "c": "US", "dep": "software" }
+          |""".stripMargin)
+    }
+    def update(cond: String): Unit = sql(
+      s"""WITH RECURSIVE r(n) AS (
+         |  SELECT 1
+         |  UNION ALL
+         |  SELECT n + 1 FROM r WHERE n < 3
+         |), k AS (SELECT 'US' AS v)
+         |UPDATE $tableNameAsString SET dep = 'x' WHERE pk IN (SELECT n FROM r) AND $cond
+         |""".stripMargin)
+
+    Seq("c = (SELECT v FROM k)", "c IN ('XX', (SELECT v FROM k))", "c IN (SELECT v FROM k)")
+      .foreach { cond =>
+        withClue(cond) {
+          createAndAppend()
+          update(cond)
+          checkAnswer(
+            sql(s"SELECT * FROM $tableNameAsString"),
+            Row(1, "US   ", "x") :: Row(2, "DE   ", "hr") :: Row(3, "US   ", "x") :: Nil)
+          sql(s"DROP TABLE $tableNameAsString")
+        }
+      }
+  }
+
   test("SPARK-60708: update char/varchar table with metadata columns") {
     createTable("pk INT NOT NULL, id INT, dep STRING, name VARCHAR(10)")
 
@@ -1198,6 +1230,44 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
     }
   }
 
+  test("SPARK-62939: update with an IN subquery returning a CHAR column of another length") {
+    sql(s"CREATE TABLE $sourceNameAsString (v CHAR(5))")
+    sql(s"INSERT INTO $sourceNameAsString VALUES ('hr'), ('zz')")
+
+    // the target column is compared with the source column, both padded to the longer length,
+    // whether it is the longer or the shorter one and whether its values are padded in the storage
+    def checkUpdate(targetType: String, condition: String, updatedPks: Set[Int]): Unit = {
+      createTable(s"pk INT NOT NULL, c $targetType, id INT, dep STRING")
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        append("pk INT NOT NULL, c STRING, id INT, dep STRING",
+          """{ "pk": 1, "c": "hr", "id": 1, "dep": "hr" }
+            |{ "pk": 2, "c": "sw", "id": 2, "dep": "software" }
+            |""".stripMargin)
+      }
+      append("pk INT NOT NULL, c STRING, id INT, dep STRING",
+        """{ "pk": 3, "c": "hr", "id": 3, "dep": "hr" }""")
+
+      sql(s"UPDATE $tableNameAsString SET id = -1 WHERE $condition")
+
+      checkAnswer(
+        sql(s"SELECT pk, id FROM $tableNameAsString"),
+        Seq(1, 2, 3).map(pk => Row(pk, if (updatedPks(pk)) -1 else pk)))
+      // only the condition reads the padded values, the rows keep what is stored
+      val padded = "hr".padTo(targetType.stripPrefix("CHAR(").stripSuffix(")").toInt, ' ')
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        checkAnswer(
+          sql(s"SELECT pk, c FROM $tableNameAsString"),
+          Row(1, "hr") :: Row(2, "sw") :: Row(3, padded) :: Nil)
+      }
+      catalog.dropTable(ident)
+    }
+
+    Seq("CHAR(8)", "CHAR(3)").foreach { targetType =>
+      checkUpdate(targetType, s"c IN (SELECT v FROM $sourceNameAsString)", Set(1, 3))
+      checkUpdate(targetType, s"c NOT IN (SELECT v FROM $sourceNameAsString)", Set(2))
+    }
+  }
+
   test("SPARK-61479: update with a condition on a CHAR partition column stored without padding") {
     createTable("pk INT NOT NULL, id INT, dep CHAR(8)")
     withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
@@ -1214,20 +1284,67 @@ abstract class UpdateTableSuiteBase extends RowLevelOperationSuiteBase {
       Row(1, -1, "hr      ") :: Row(2, 2, "software") :: Nil)
   }
 
-  test("SPARK-61479: update with values from CHAR columns stored without padding") {
-    createTable("pk INT NOT NULL, c CHAR(3), id INT, v STRING, dep STRING")
-    withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
-      append("pk INT NOT NULL, c STRING, id INT, v STRING, dep STRING",
-        """{ "pk": 1, "c": "a", "id": 1, "dep": "hr" }
-          |{ "pk": 2, "c": "b", "id": 2, "dep": "software" }
-          |""".stripMargin)
+  gridTest("SPARK-62532: update with a correlated subquery on the CHAR group key")(
+      for {
+        inScan <- Seq(false, true)
+        groupFilter <- Seq(false, true)
+      } yield (inScan, groupFilter)) { case (inScan, groupFilter) =>
+    createTable("pk INT NOT NULL, id INT, dep CHAR(3)")
+    withCharReadPadding(inScan) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"INSERT INTO $tableNameAsString VALUES (1, 0, 'hr'), (2, 0, 'it')")
+      }
+      withSQLConf(
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+          SQLConf.RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED.key -> groupFilter.toString) {
+        // Aligned assignments leave the padding on the target read. Inside EXISTS, the suffix
+        // makes the pad space significant: a raw outer reference would match 'it!', not 'hr !'.
+        val result = executeAndCheckTargetReadMode(
+          s"""UPDATE $tableNameAsString t SET pk = pk, id = 1, dep = dep
+             |WHERE EXISTS (SELECT 1 FROM VALUES ('hr !'), ('it!') AS d(v)
+             |              WHERE concat(t.dep, '!') = d.v)""".stripMargin,
+          Option.when(inScan)(CharVarcharReadMode.Padding))
+        validateUpdate(result, numUpdatedRows = 1, numCopiedRows = if (groupFilter) 0 else 1)
+      }
+      checkAnswer(sql(s"SELECT pk, id FROM $tableNameAsString"), Seq(Row(1, 1), Row(2, 0)))
     }
+  }
 
-    sql(s"UPDATE $tableNameAsString SET v = c, id = IF(c = 'a', 10, 20)")
+  gridTest("SPARK-61479, SPARK-62532: update with values read from CHAR and VARCHAR columns")(
+      Seq(false, true)) { inScan =>
+    createTable("pk INT NOT NULL, c CHAR(3), vc VARCHAR(3), id INT, v STRING, dep STRING")
+    withCharReadPadding(inScan) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        append("pk INT NOT NULL, c STRING, vc STRING, id INT, v STRING, dep STRING",
+          """{ "pk": 1, "c": "a", "vc": "abc  ", "id": 1, "dep": "hr" }
+            |{ "pk": 2, "c": "b", "vc": "x ", "id": 2, "dep": "software" }
+            |""".stripMargin)
+      }
 
-    checkAnswer(
-      sql(s"SELECT pk, id, v FROM $tableNameAsString"),
-      Row(1, 10, "a  ") :: Row(2, 20, "b  ") :: Nil)
+      sql(s"UPDATE $tableNameAsString SET v = c, id = IF(c = 'a', 10, 20)")
+
+      // The assignment reads a padded c. The unassigned columns retain their stored bytes.
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        checkAnswer(sql(s"SELECT pk, id, v, c, vc FROM $tableNameAsString"),
+          Seq(Row(1, 10, "a  ", "a", "abc  "), Row(2, 20, "b  ", "b", "x ")))
+      }
+
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+        // All assignments are already aligned: the target read supplies the old c and vc.
+        // Execute with standard semantics off so a lookup at execution time would read vc raw.
+        executeAndCheckTargetReadMode(
+          s"""UPDATE $tableNameAsString SET pk = pk, c = CAST('k' AS CHAR(3)),
+             |vc = CAST('z' AS VARCHAR(3)), id = length(c), v = concat('[', vc, ']'), dep = dep
+             |""".stripMargin,
+          Option.when(inScan)(CharVarcharReadMode.Check),
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+          SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> (!inScan).toString)
+      }
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        checkAnswer(sql(s"SELECT pk, c, vc, id, v FROM $tableNameAsString"),
+          Seq(Row(1, "k  ", "z", 3, "[abc]"), Row(2, "k  ", "z", 3, "[x ]")))
+      }
+    }
   }
 
   test("SPARK-61479: update reads CHAR columns as the read-side configs define") {
