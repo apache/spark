@@ -237,12 +237,16 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession {
           Seq(Row(Row(1)), Row(null)))
         checkAnswer(sql("SELECT o FROM t EXCEPT SELECT o FROM t WHERE id >= 4"),
           Seq(Row(Row(0)), Row(Row(2))))
-        // Equal values are in the same partition.
-        checkAnswer(
-          sql("""SELECT o, count(DISTINCT p) FROM
-              |  (SELECT o, spark_partition_id() AS p FROM (SELECT o FROM t DISTRIBUTE BY o))
-              |GROUP BY o""".stripMargin),
-          Seq(Row(Row(0), 1), Row(Row(1), 1), Row(Row(2), 1), Row(null, 1)))
+        // Equal values are in the same partition. Adaptive execution would merge the small
+        // partitions into one.
+        withSQLConf(SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false") {
+          val partitions =
+            "SELECT o, spark_partition_id() AS p FROM (SELECT o FROM t DISTRIBUTE BY o)"
+          assert(sql(s"SELECT DISTINCT p FROM ($partitions)").count() > 1)
+          checkAnswer(
+            sql(s"SELECT o, count(DISTINCT p) FROM ($partitions) GROUP BY o"),
+            Seq(Row(Row(0), 1), Row(Row(1), 1), Row(Row(2), 1), Row(null, 1)))
+        }
       }
     }
   }
