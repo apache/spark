@@ -7512,9 +7512,12 @@ class KeyGroupedPartitioningSuite
               |""".stripMargin)
           val plan = df.queryExecution.executedPlan
           assert(keyedPartitioningsOf(allExchanges(plan)).exists(_.numPartitions > 0))
-          val members = keyedPartitioningsOf(collectAllGroupPartitions(plan))
-            .filter(_.partitionKeys.isEmpty)
-          assert(members.flatMap(_.expressions.map(_.dataType)).toSet == Set(structA, structB))
+          val membersByNode = collectAllGroupPartitions(plan)
+            .map(node => keyedPartitioningsOf(Seq(node)).filter(_.partitionKeys.isEmpty))
+          val members = membersByNode.find { nodeMembers =>
+            nodeMembers.flatMap(_.expressions.map(_.dataType)).toSet == Set(structA, structB)
+          }.getOrElse(fail(
+            "test setup: one node reports both sides' expressions over one empty layout"))
           assert(members.map(_.expressions).distinct.size > 1,
             "test setup: a join reports the two sides' expressions over one layout")
           assert(members.map(_.keyDataTypes).distinct.size === 1,
@@ -12987,9 +12990,12 @@ class KeyGroupedPartitioningSuite
   private def idVsTruncateSpecs(width: Literal)
       : (physical.KeyedShuffleSpec, physical.KeyedShuffleSpec) = {
     val data = AttributeReference("data", StringType)()
-    val identity = physical.KeyedPartitioning(Seq(data), Seq.empty)
+    // One key each, so that `canEvaluatePartitioning` answers for the transform alone: an empty
+    // layout cannot receive a shuffled child whatever its transform.
+    val key = Seq(InternalRow(UTF8String.fromString("ab")))
+    val identity = physical.KeyedPartitioning(Seq(data), key)
     val truncated = physical.KeyedPartitioning(
-      Seq(TransformExpression(TruncateFunction, Seq(data, width), BitSet(1))), Seq.empty)
+      Seq(TransformExpression(TruncateFunction, Seq(data, width), BitSet(1))), key)
     val dist = physical.ClusteredDistribution(Seq(data))
     (physical.KeyedShuffleSpec(identity, dist), physical.KeyedShuffleSpec(truncated, dist))
   }

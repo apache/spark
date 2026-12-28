@@ -1787,7 +1787,9 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     val right = DummySparkPlan(outputPartitioning = KeyedPartitioning(Seq(idR), Seq.empty))
     val cogroup = FlatMapCoGroupsInPandasExec(Seq(idL), Seq(idR), pythonUdf,
       AttributeReference("value", IntegerType)() :: Nil, left, right)
-    withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+    withSQLConf(
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
       assert(EnsureRequirements.apply(cogroup).collect {
         case s: ShuffleExchangeExec => s
       }.isEmpty, "the two sides are read as they stand")

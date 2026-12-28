@@ -2088,8 +2088,8 @@ sealed trait ShuffleSpec {
    * stands by a child that pairs with it, or used to create partitionings for the other children.
    * A [[ShuffleSpecCollection]] can when any of its members can. Building the partitioning is
    * [[LeafShuffleSpec.createPartitioning]], and that is always one member's job, so the planner
-   * builds it from a member that can. Shuffling a child onto the layout also needs Spark to
-   * evaluate the partitioning, which is [[LeafShuffleSpec.canEvaluatePartitioning]], not this.
+   * builds it from a member that can. Shuffling a child onto the layout also needs the layout
+   * to be able to receive it, which is [[LeafShuffleSpec.canEvaluatePartitioning]], not this.
    */
   def canCreatePartitioning: Boolean
 
@@ -3360,10 +3360,11 @@ case class KeyedShuffleSpec(
       }
     }
     // The child shuffled onto this layout is placed by evaluating what is built here, which would
-    // fail on an executor. A caller has to ask `canEvaluatePartitioning` first, so a caller that
-    // does not is a bug.
+    // fail on an executor, and needs a partition to receive it. A caller has to ask
+    // `canEvaluatePartitioning` first, so a caller that does not is a bug.
     assert(canEvaluatePartitioning,
-      s"Cannot shuffle a child onto a layout Spark cannot evaluate: ${partitioning.expressions}")
+      "Cannot shuffle a child onto a layout Spark cannot evaluate or that has no partition: " +
+        s"${partitioning.expressions}, ${partitioning.numPartitions} partitions")
     // A join's keys share their types, apart from nullability and field names, so that answers
     // for what is built too. A cogroup that does not coerce its keys, e.g. a Pandas or Arrow
     // cogroup, need not have them (SPARK-60782). Its other key can be stored otherwise than the
