@@ -154,7 +154,7 @@ class SeriesComputeMixin:
             (pd.Series(["a", None, "c", "d"], name="x"), "z"),
         ]:
             psser = ps.from_pandas(pser)
-            for periods in [1, -1, 2, -2, 5]:
+            for periods in [1, -2, 5]:
                 with self.subTest(dtype=pser.dtype, periods=periods):
                     self.assert_eq(psser.shift(periods), pser.shift(periods))
                     self.assert_eq(

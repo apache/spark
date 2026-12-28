@@ -1295,10 +1295,9 @@ class IndexOpsMixin(object, metaclass=ABCMeta):
         )
         lag_col = F.lag(col, periods).over(window)
         if isinstance(self.spark.data_type, (FloatType, DoubleType)):
-            # Keep missing values as null, so that they are skipped by aggregations.
+            # Return NaN as null, so that aggregations on the result skip it.
             lag_col = F.when(~F.isnan(lag_col), lag_col)
-        # `lag_col` is also null for a missing value, but the lag of a non-null literal is null
-        # only when there is no such row.
+        # Unlike `lag_col`, the lag of a non-null literal is null only when there is no such row.
         no_row = F.lag(F.lit(True), periods).over(window).isNull()
         col = F.when(no_row, fill_value).otherwise(lag_col)
         return self._with_new_scol(col, field=self._internal.data_fields[0].copy(nullable=True))
