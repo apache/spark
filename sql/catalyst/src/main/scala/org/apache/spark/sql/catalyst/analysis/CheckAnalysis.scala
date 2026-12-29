@@ -1216,10 +1216,14 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             }
             // Reject a subquery in an argument: pass the value directly instead. Whether such an
             // argument could be invoked would otherwise depend on the optimizer rewriting it, e.g.
-            // folding a one-row scalar subquery into a literal. A `Call` runs only after the
-            // analysis, so this fails before the procedure runs, and also when it would not run,
-            // as for `EXPLAIN CALL`. The checks of the subquery itself run before it. The legacy
-            // config keeps accepting such an argument, which `CallExec` then requires to fold.
+            // folding a one-row scalar subquery into a literal. A `Call` runs after the analysis,
+            // so this fails before the procedure runs, and also when it would not run, as for
+            // `EXPLAIN CALL`. Under `spark.sql.legacy.runCallDuringAnalysis`, `InvokeProcedures`
+            // runs a CALL during analysis, but leaves a `Call` with such an argument for this
+            // check. The checks of the subquery itself run before it. The legacy config
+            // `spark.sql.legacy.allowSubqueryInCallArguments` keeps accepting such an argument,
+            // which must then fold: the planner checks it before `CallExec` runs, and
+            // `InvokeProcedures` before it invokes the procedure.
             c.procedure match {
               case ResolvedBoundProcedure(_, _, procedure)
                   if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>

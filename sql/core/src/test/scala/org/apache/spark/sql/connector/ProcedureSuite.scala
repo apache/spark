@@ -937,6 +937,12 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     df.semanticHash()
     checkAnswer(df, Row(1) :: Nil)
     assert(InvocationCounter.count == 1)
+    // A second execution returns another result, so it is not the same as the first.
+    val second = sql("CALL cat.ns.counter()")
+    checkAnswer(second, Row(2) :: Nil)
+    assert(second.sameSemantics(second))
+    assert(!df.sameSemantics(second))
+    assert(df.semanticHash() != second.semanticHash())
   }
 
   test("EXPLAIN retains analysis errors for other queries") {
@@ -1077,11 +1083,14 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     withSessionVariable("call_into_target") {
       sql("DECLARE VARIABLE call_into_target INT")
       withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
-        val statement = "EXECUTE IMMEDIATE CALL cat.ns.counter() INTO call_into_target"
-        sql(
+        val statement = "EXECUTE IMMEDIATE ''CALL cat.ns.counter()'' INTO call_into_target"
+        val result = sql(
           s"""BEGIN
              |  SELECT parse_sql('$statement', 'ANALYZE');
              |END""".stripMargin).collect()
+        // The statement parses, so its analysis is what does not invoke the CALL.
+        assert(result.head.get(0).toString.replaceAll("\\s", "")
+          .contains("\"parse_success\":true"), result.head)
       }
     }
     assert(InvocationCounter.count == 0)
@@ -1107,9 +1116,13 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     val before = Seq.fill(3)(qe.toString)
     assert(before.distinct.size == 1)
     assert(InvocationCounter.count == 0)
+    assert(!before.head.contains("CommandResult"), before.head)
     qe.commandExecuted
     assert(InvocationCounter.count == 1)
-    assert(Seq.fill(3)(qe.toString).distinct == before.distinct)
+    // Once the CALL ran, the string describes the plan that ran it, and is built once too.
+    val after = Seq.fill(3)(qe.toString)
+    assert(after.distinct.size == 1)
+    assert(after.head.contains("CommandResult"), after.head)
     assert(InvocationCounter.count == 1)
   }
 
@@ -1246,6 +1259,10 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     val commandResult = executedPlan.collectFirst { case c: CommandResultExec => c }
     assert(commandResult.isDefined, s"expected a CommandResultExec, but got:\n$executedPlan")
     assert(commandResult.get.commandPhysicalPlan.isInstanceOf[CallExec])
+    // It is described by the procedure's qualified name, not by the procedure object.
+    val description = commandResult.get.commandPhysicalPlan.simpleString(25)
+    assert(description.contains("cat.ns.sum"), description)
+    assert(!description.contains("$"), description)
   }
 
   test("CALL results are used as merge sources") {
@@ -1326,7 +1343,14 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
     // Optimizing the arguments again would fail on the duplicated map key.
     withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
       assert(df.collect().toSeq == Seq(Row(1)))
-      assert(df.queryExecution.explainString(ExtendedMode).contains("sum"))
+      val qe = df.queryExecution
+      assert(qe.explainString(ExtendedMode).contains("sum"))
+      // The other descriptions render the plan that ran too, not a staged copy planned again.
+      Seq(qe.toString, qe.simpleString, qe.stringWithStats).foreach { description =>
+        assert(description.contains("CommandResult"), description)
+        assert(!description.contains("ExplainOnly"), description)
+      }
+      qe.debug.codegenToSeq()
     }
   }
 
@@ -1362,15 +1386,15 @@ class ProcedureSuite extends SharedSparkSession with BeforeAndAfter {
   test("CALL result columns support DataFrame numeric aggregation") {
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
     // `groupBy().mean()` enumerates numeric columns via `Dataset.numericColumns`, which resolves
-    // against the executed plan; reading the empty `Call` output previously threw here.
+    // against the result of the executed CALL, as the analyzed `Call` has no output.
     checkAnswer(sql("CALL cat.ns.sum(5, 5)").groupBy().mean(), Row(10.0) :: Nil)
   }
 
   test("na functions operate on the CALL result columns") {
     catalog.createProcedure(Identifier.of(Array("ns"), "sum"), UnboundSum)
     val df = sql("CALL cat.ns.sum(5, 5)")
-    // `na.fill`/`na.replace` enumerate columns from the executed plan's output; reading the empty
-    // `Call` output previously yielded a 0-column DataFrame with no error.
+    // `na.fill`/`na.replace` enumerate columns from the result of the executed CALL, as the
+    // analyzed `Call` has no output.
     assert(df.na.fill(0L).columns === Array("out"))
     assert(df.na.fill(Map("out" -> 0)).columns === Array("out"))
     val replaced = df.na.replace(Seq("out"), Map(10 -> 20))

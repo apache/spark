@@ -580,7 +580,7 @@ class QueryExecution(
 
   def simpleString: String = {
     val concat = new PlanStringConcat()
-    callForExplain.simpleString(false, SQLConf.get.maxToStringFields, concat.append)
+    renderedQueryExecution.simpleString(false, SQLConf.get.maxToStringFields, concat.append)
     withRedaction {
       concat.toString
     }
@@ -626,12 +626,15 @@ class QueryExecution(
       sparkSession, logical, OutputMode.Append(), "<unknown>",
       UUID.randomUUID, UUID.randomUUID, 0, None, OffsetSeqMetadata(0, 0),
       WatermarkPropagator.noop(), false, mode = this.mode)
-  } else if (callExecuted) {
-    // A CALL that ran is rendered from the plan that ran it, with the arguments it got.
-    this
   } else {
-    callForExplain
+    renderedQueryExecution
   }
+
+  // The QueryExecution that the explain strings and other descriptions of this one render: a CALL
+  // that ran is rendered from the plan that ran it, with the arguments it got, and a runnable CALL
+  // that did not run from `callForExplain`.
+  private def renderedQueryExecution: QueryExecution =
+    if (callExecuted) this else callForExplain
 
   // Built once: every explain string and SQL UI description of a runnable CALL that did not run
   // renders this staged copy, which plans the CALL without running it.
@@ -692,7 +695,7 @@ class QueryExecution(
 
   override def toString: String = withRedaction {
     val concat = new PlanStringConcat()
-    callForExplain.toString(SQLConf.get.maxToStringFields, concat.append)
+    renderedQueryExecution.toString(SQLConf.get.maxToStringFields, concat.append)
     withRedaction {
       concat.toString
     }
@@ -704,7 +707,7 @@ class QueryExecution(
 
   def stringWithStats: String = {
     val concat = new PlanStringConcat()
-    callForExplain.stringWithStats(SQLConf.get.maxToStringFields, concat.append)
+    renderedQueryExecution.stringWithStats(SQLConf.get.maxToStringFields, concat.append)
     withRedaction {
       concat.toString
     }
@@ -812,7 +815,8 @@ class QueryExecution(
      */
     def codegen(): Unit = {
       // scalastyle:off println
-      println(org.apache.spark.sql.execution.debug.codegenString(callForExplain.executedPlan))
+      println(
+        org.apache.spark.sql.execution.debug.codegenString(renderedQueryExecution.executedPlan))
       // scalastyle:on println
     }
 
@@ -822,7 +826,7 @@ class QueryExecution(
      * @return Sequence of WholeStageCodegen subtrees and corresponding codegen
      */
     def codegenToSeq(): Seq[(String, String, ByteCodeStats)] = {
-      org.apache.spark.sql.execution.debug.codegenStringSeq(callForExplain.executedPlan)
+      org.apache.spark.sql.execution.debug.codegenStringSeq(renderedQueryExecution.executedPlan)
     }
 
     /**
@@ -846,7 +850,7 @@ class QueryExecution(
         if (mode != CodegenMode) {
           writer.write("\n== Whole Stage Codegen ==\n")
           org.apache.spark.sql.execution.debug.writeCodegen(
-            writer.write, callForExplain.executedPlan)
+            writer.write, renderedQueryExecution.executedPlan)
         }
         log.info(s"Debug information was written at: $filePath")
       } finally {

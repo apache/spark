@@ -42,7 +42,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharVarcharReadNormalization, CharVarcharUtils, GeneratedColumn, IdentityColumn, MetadataColumnHelper, ResolveDefaultColumns, ResolveTableConstraints, V2ExpressionBuilder, WriteDistributionAndOrdering}
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Dependency, DependencyList, Identifier, StagingTableCatalog, SupportsDeleteV2, SupportsNamespaces, SupportsPartitionManagement, SupportsWrite, TableCapability, TableCatalog, TableSummary, TruncatableTable, V1Table, V1View, ViewCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Dependency, DependencyList, Identifier, StagingTableCatalog, SupportsDeleteV2, SupportsNamespaces, SupportsPartitionManagement, SupportsWrite, TableCapability, TableCatalog, TableSummary, TruncatableTable, V1Table, V1View, V2TableUtil, ViewCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.connector.catalog.index.SupportsIndex
 import org.apache.spark.sql.connector.expressions.{FieldReference, LiteralValue}
@@ -1052,9 +1052,10 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         systemScope,
         pattern) :: Nil
 
-    case c @ Call(ResolvedBoundProcedure(_, _, procedure), args, _) if c.execute =>
+    case c @ Call(ResolvedBoundProcedure(catalog, ident, procedure), args, _) if c.execute =>
       CallExec.checkFoldable(procedure, args)
-      CallExec(procedure, args, new CallExecutionResult) :: Nil
+      val name = V2TableUtil.toQualifiedName(catalog, ident)
+      CallExec(name, procedure, args, new CallExecutionResult) :: Nil
 
     // An optimizer rule such as `ExtractPythonUDFs` can put an operator under a `Call` to evaluate
     // an argument, which then reads that operator's output and does not fold. Invoking the

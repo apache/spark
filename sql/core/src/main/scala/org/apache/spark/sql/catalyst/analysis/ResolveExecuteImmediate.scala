@@ -202,7 +202,9 @@ object ResolveExecuteImmediate {
     } else {
       // Splice the analyzed plan in as-is: a query executes lazily like any other query, and a
       // CALL is run eagerly by the outer command path, which reads its result schema from the
-      // executed plan, with the local variables hidden.
+      // executed plan, with the local variables hidden. The tag carries that to
+      // `QueryExecution.eagerlyExecuteCommands`: transforms copy tags onto a replacement node,
+      // but a rule that rebuilds this `Call` with `copy` or its constructor must keep the tag.
       analyzed match {
         case c: Call if c.execute => c.setTagValue(HIDE_LOCAL_VARIABLES, ())
         case _ =>

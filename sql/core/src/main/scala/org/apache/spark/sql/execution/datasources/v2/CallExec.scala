@@ -60,13 +60,16 @@ private[sql] class CallExecutionResult {
  * It materializes the procedure's columns and rows together, as the columns are known only after
  * the procedure runs. So `output` is empty, like that of the logical `Call`, and reading the
  * schema of the plan does not run the procedure; [[resultOutput]] has the columns once it ran.
+ *
+ * @param procedureName The qualified name of the procedure, which the node renders.
  */
 private[sql] case class CallExec(
+    procedureName: String,
     procedure: BoundProcedure,
     args: Seq[Expression],
     executionResult: CallExecutionResult) extends LeafV2CommandExec {
 
-  override protected def stringArgs: Iterator[Any] = Iterator(procedure, args)
+  override protected def stringArgs: Iterator[Any] = Iterator(procedureName, args)
 
   override def output: Seq[Attribute] = Nil
 
@@ -117,8 +120,12 @@ private[sql] object CallExec {
    * Checks that the optimized arguments of a CALL fold, as the procedure gets their values. An
    * argument that does not fold even after optimization, such as a nondeterministic expression
    * or a scalar subquery that the optimizer cannot inline, cannot be evaluated. The planner
-   * checks this, so the CALL fails before its SQL execution starts and the procedure does not
-   * run. It is not checked during analysis, which does not optimize the arguments.
+   * checks this when it plans a runnable CALL. Command execution plans a root CALL inside the
+   * CALL's own SQL execution, so the CALL fails before `run()` invokes the procedure, and that
+   * SQL execution ends with the failure. Without `spark.sql.legacy.runCallDuringAnalysis` the
+   * analysis does not check this, as it does not optimize the arguments; with it,
+   * `InvokeProcedures` optimizes the arguments and checks that they fold before it invokes the
+   * procedure.
    */
   def checkFoldable(procedure: BoundProcedure, args: Seq[Expression]): Unit = {
     args.zip(procedure.parameters).foreach { case (arg, param) =>

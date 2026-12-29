@@ -109,11 +109,17 @@ object CallAnalysis {
   private[sql] def executionSuppressed: Boolean = context.get().executionSuppressed
 
   /**
-   * Run `f` with every CALL left unexecuted on this thread, including a CALL inside EXECUTE
-   * IMMEDIATE and one that a SQL script or a DataFrame built during `f` would run: the analysis
-   * does not run it, and command execution stages it instead. For callers that analyze or
-   * explain statements without running them. A SQL script that runs `f`, as for EXPLAIN in a
-   * script, does not run what `f` analyzes, so `f` is not in that script.
+   * Run `f` with CALLs left unexecuted on this thread, including a CALL inside EXECUTE IMMEDIATE
+   * and one that a DataFrame built during `f` would run: the analysis does not run it, and
+   * command execution stages it instead. For callers that analyze or explain statements without
+   * running them. A SQL script that runs `f`, as for EXPLAIN in a script, does not run what `f`
+   * analyzes, so `f` is not in that script.
+   *
+   * Two cases inside `f` still run CALLs, as they do when the statement is executed: a SQL
+   * script that runs during `f`, through [[asScriptStatements]], runs a CALL that EXECUTE
+   * IMMEDIATE assigns INTO variables ([[runsAssignedCall]]), unless [[rejectingCalls]] rejects
+   * it; and the body of [[stagingUnlessCommandRuns]] runs again with execution, CALLs included,
+   * when it would run a command or a SQL script.
    */
   private[sql] def withoutExecution[T](f: => T): T =
     withContext(_.copy(executionSuppressed = true, inScript = false))(f)

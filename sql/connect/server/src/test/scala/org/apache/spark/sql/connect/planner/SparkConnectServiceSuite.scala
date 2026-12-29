@@ -1920,7 +1920,7 @@ class SparkConnectServiceSuite
           .build())
       .build()
 
-  test("EXPLAIN, PERSIST and pipeline transforms bind the arguments of a SQL relation") {
+  test("EXPLAIN and PERSIST bind the arguments of a SQL relation") {
     val handler = new SparkConnectAnalyzeHandler(null)
     val holder = sparkSessionHolder
     val named = proto.Relation
@@ -1972,7 +1972,8 @@ class SparkConnectServiceSuite
           assert(spark.sharedState.cacheManager.numCachedEntries == cacheSize + 1)
           assert(CountingProcedure.invocations.get() == 1)
         } finally {
-          // As on master, unpersisting analyzes the relation again, which runs the CALL again.
+          // As before Spark 4.5, which spark.sql.legacy.runCallDuringAnalysis restores,
+          // unpersisting analyzes the relation again, which runs the CALL again.
           handler.process(unpersistRequest(relation), holder)
         }
         CountingProcedure.invocations.set(0)
