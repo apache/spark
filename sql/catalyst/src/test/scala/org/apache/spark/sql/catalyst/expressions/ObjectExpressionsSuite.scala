@@ -385,19 +385,23 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     val nullableTarget = AssertNestedNotNull.withNullableFields(target)
     assert(nullableTarget == target.asNullable)
 
-    def assertNotNull(value: Any): Expression = {
-      val literal = Literal.create(value, nullableTarget)
-      val result = AssertNestedNotNull.assign(target, Seq("v"))(_ => literal)
+    def assertNotNull(value: Expression): Expression = {
+      val result = AssertNestedNotNull.assign(target, Seq("v"))(_ => value)
       assert(result.dataType == target)
       result
     }
+    // The same check for a value in the unsafe format
+    val toUnsafe = UnsafeProjection.create(Array[DataType](nullableTarget))
+    val unsafeValue = BoundReference(0, nullableTarget, nullable = true)
     Seq(
       null,
       Row(1, null, null, null),
       Row(1, Seq(Row(2), null), Map("k" -> null, "l" -> Seq(3)), Map(Row(4) -> null))
     ).foreach { value =>
-      checkEvaluation(assertNotNull(value), CatalystTypeConverters.createToCatalystConverter(
-        nullableTarget)(value))
+      val literal = Literal.create(value, nullableTarget)
+      checkEvaluation(assertNotNull(literal), literal.value)
+      checkEvaluation(assertNotNull(unsafeValue), literal.value,
+        toUnsafe(InternalRow(literal.value)))
     }
     Seq(
       Row(null, null, null, null) -> "\nv\ni\n",
@@ -405,7 +409,10 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       Row(1, null, Map("k" -> Seq(1, null)), null) -> "\nv\nm\nvalue\nelement\n",
       Row(1, null, null, Map(Row(null) -> 1)) -> "\nv\nk\nkey\nx\n"
     ).foreach { case (value, path) =>
-      checkExceptionInExpression[SparkRuntimeException](assertNotNull(value), path)
+      val literal = Literal.create(value, nullableTarget)
+      checkExceptionInExpression[SparkRuntimeException](assertNotNull(literal), path)
+      checkExceptionInExpression[SparkRuntimeException](
+        assertNotNull(unsafeValue), toUnsafe(InternalRow(literal.value)), path)
     }
 
     // Nothing to check

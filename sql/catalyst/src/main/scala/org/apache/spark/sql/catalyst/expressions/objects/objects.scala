@@ -2216,9 +2216,16 @@ object AssertNestedNotNull {
       nullable: Boolean,
       path: Seq[String]): Option[(SpecializedGetters, Int) => Unit] = {
     val nested = checker(dataType, path)
+    // Only these types have a nested check. Choosing the getter here avoids doing it per value.
+    val getNested: (SpecializedGetters, Int) => Any = dataType match {
+      case s: StructType => (container, i) => container.getStruct(i, s.length)
+      case _: ArrayType => (container, i) => container.getArray(i)
+      case _: MapType => (container, i) => container.getMap(i)
+      case _ => (container, i) => container.get(i, dataType)
+    }
     Option.when(!nullable || nested.isDefined) { (container, i) =>
       if (!container.isNullAt(i)) {
-        nested.foreach(_(container.get(i, dataType)))
+        nested.foreach(_(getNested(container, i)))
       } else if (!nullable) {
         throw QueryExecutionErrors.notNullAssertViolation(path.mkString("\n", "\n", "\n"))
       }
