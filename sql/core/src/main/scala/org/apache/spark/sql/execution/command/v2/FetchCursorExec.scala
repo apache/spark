@@ -155,8 +155,12 @@ case class FetchCursorExec(
   }
 
   /**
-   * Applies ANSI store assignment cast if source and target types differ, other than that the
-   * target allows more NULLs.
+   * Converts a fetched value to `targetType` with the ANSI store assignment cast. Fails for a
+   * conversion that an assignment rejects, such as a UUID conversion, and with
+   * NOT_NULL_ASSERT_VIOLATION if the value is NULL in a nested struct field, array element, map key
+   * or map value that `targetType` declares as NOT NULL. `path` names the value in that error.
+   * Returns the value unchanged if its type equals `targetType` apart from the case of field names,
+   * under case-insensitive analysis, and `targetType` allowing more NULLs.
    */
   private def applyCastIfNeeded(
       sourceValue: Any,

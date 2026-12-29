@@ -20,7 +20,7 @@ package org.apache.spark.sql.execution
 import java.text.SimpleDateFormat
 import java.util.Locale
 
-import org.apache.spark.SparkRuntimeException
+import org.apache.spark.{SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.SQLFunctionExpression
@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.ArrayType
+import org.apache.spark.sql.types.{ArrayType, IntegerType, StructType}
 
 /**
  * Test suite for SQL user-defined functions (UDFs).
@@ -894,6 +894,209 @@ class SQLFunctionSuite extends SharedSparkSession {
       assert(!elementNullable("id"))
       assert(!elementNullable("CAST(id AS INT)"))
       assert(elementNullable("nullif(id, 5)"))
+    }
+  }
+
+  test("SPARK-63364: a query that can answer from the type of a NOT NULL field runs the check") {
+    withUserDefinedFunction("g" -> true, "f_result" -> true, "f_table" -> true,
+        "f_default" -> true, "f_nested" -> true) {
+      sql("CREATE TEMPORARY FUNCTION g(s STRUCT<a: INT NOT NULL>) " +
+        "RETURNS BOOLEAN RETURN coalesce(s, named_struct('a', 1)).a IS NULL")
+      sql("CREATE TEMPORARY FUNCTION f_result(x INT) " +
+        "RETURNS STRUCT<a: INT NOT NULL> RETURN named_struct('a', x)")
+      sql("CREATE TEMPORARY FUNCTION f_table(x INT) " +
+        "RETURNS TABLE(s STRUCT<a: INT NOT NULL>) RETURN SELECT named_struct('a', x)")
+      sql("CREATE TEMPORARY FUNCTION f_nested(x INT) RETURNS BOOLEAN RETURN g(f_result(x))")
+      val zero = "named_struct('a', 0)"
+      withTempView("null_view") {
+        sql("CREATE TEMPORARY VIEW null_view AS " +
+          "SELECT id, nullif(CAST(id AS INT), 0) AS i FROM range(3)")
+        val notNull = Seq(Row(false), Row(false))
+        // The query, the name shown in the error, and the result for the rows without a NULL.
+        Seq(
+          ("SELECT g(named_struct('a', i)) FROM null_view", "s", notNull),
+          (s"SELECT count(coalesce(f_result(i), $zero).a) FROM null_view", "f_result",
+            Seq(Row(2))),
+          (s"SELECT nvl(f_result(i), $zero).a IS NULL FROM null_view", "f_result", notNull),
+          (s"SELECT array(coalesce(f_result(i), $zero))[0].a <=> NULL FROM null_view", "f_result",
+            notNull),
+          (s"SELECT coalesce(x, $zero).a IS NULL " +
+            "FROM (SELECT f_result(i) FROM null_view) t(x)", "f_result", notNull),
+          (s"SELECT coalesce(x, $zero).a IS NULL " +
+            "FROM (SELECT f_result(i) FROM null_view) t(x) JOIN range(1)", "f_result", notNull),
+          (s"SELECT coalesce(x, $zero).a IS NULL FROM " +
+            "(SELECT f_result(max(i)) FROM null_view GROUP BY id) t(x)", "f_result", notNull),
+          (s"WITH c AS (SELECT f_result(i) AS x FROM null_view) " +
+            s"SELECT coalesce(x, $zero).a IS NULL FROM c WHERE x IS NOT NULL", "f_result",
+            notNull),
+          (s"SELECT coalesce(f.s, $zero).a IS NULL FROM null_view, LATERAL f_table(i) f", "s",
+            notNull),
+          ("SELECT f_nested(i) FROM null_view", "f_result", notNull),
+          (s"SELECT greatest(f_result(i), $zero).a IS NULL FROM null_view", "f_result", notNull),
+          (s"SELECT (SELECT coalesce(x, $zero).a IS NULL) " +
+            "FROM (SELECT f_result(i) FROM null_view) t(x)", "f_result", notNull),
+          ("SELECT (SELECT count(*) FROM range(3) WHERE id = t.id AND " +
+            s"coalesce(x, $zero).a IS NULL) FROM (SELECT f_result(i), id FROM null_view) t(x, id)",
+            "f_result", Seq(Row(0), Row(0))),
+          (s"SELECT false FROM (SELECT f_result(i) FROM null_view) t(x) " +
+            s"WHERE NOT EXISTS (SELECT 1 FROM range(1) WHERE coalesce(x, $zero).a IS NULL)",
+            "f_result", notNull),
+          (s"SELECT y FROM (SELECT f_result(i) FROM null_view) t(x), " +
+            s"LATERAL (SELECT coalesce(x, $zero).a IS NULL) l(y)", "f_result", notNull),
+          // CTEs that are not inlined
+          ("WITH c AS (SELECT f_result(i) AS x, rand() AS r FROM null_view) " +
+            s"SELECT coalesce(p.x, $zero).a IS NULL FROM c p JOIN c q ON p.r = q.r", "f_result",
+            notNull),
+          ("WITH c AS (SELECT f_result(i) AS x, rand() AS r FROM null_view), " +
+            s"d AS (SELECT coalesce(x, $zero) AS y, r, rand() AS q FROM c) " +
+            "SELECT count(p.y.a) FROM d p JOIN d q ON p.q = q.q", "f_result", Seq(Row(2))),
+          ("WITH c AS (SELECT x, rand() AS r FROM (SELECT f_result(i) AS x FROM null_view)) " +
+            s"SELECT (SELECT count(coalesce(x, $zero).a) FROM c), (SELECT count(r) FROM c)",
+            "f_result", Seq(Row(2, 2))),
+          ("WITH RECURSIVE c(x, b, n) AS (SELECT f_result(i), false, 1 FROM null_view " +
+            s"UNION ALL SELECT x, coalesce(x, $zero).a IS NULL, n + 1 FROM c WHERE n < 2) " +
+            "SELECT b FROM c WHERE n = 2", "f_result", notNull)
+        ).foreach { case (query, name, expected) =>
+          withClue(s"$query: ") {
+            checkError(
+              // The error is a cause if several stages fail.
+              exception = Iterator.iterate[Throwable](
+                  intercept[SparkThrowable with Throwable](sql(query).collect()))(_.getCause)
+                .takeWhile(_ != null).collectFirst { case e: SparkRuntimeException => e }.get,
+              condition = "NOT_NULL_ASSERT_VIOLATION",
+              parameters = Map("walkedTypePath" -> s"\n$name\na\n"))
+            val withoutNull = query.replace("null_view", "(SELECT * FROM null_view WHERE i > 0)")
+            checkAnswer(sql(withoutNull), expected)
+          }
+        }
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              sql(s"SELECT coalesce(f_result(i), $zero).a IS NULL FROM null_view").collect()
+            },
+            condition = "NOT_NULL_ASSERT_VIOLATION",
+            parameters = Map("walkedTypePath" -> "\nf_result\na\n"))
+        }
+      }
+      // Constants
+      checkError(
+        exception = intercept[SparkRuntimeException] {
+          sql("SELECT g(named_struct('a', CAST(NULL AS INT)))").collect()
+        },
+        condition = "NOT_NULL_ASSERT_VIOLATION",
+        parameters = Map("walkedTypePath" -> "\ns\na\n"))
+      checkAnswer(sql("SELECT g(named_struct('a', nullif(1, 2)))"), Row(false))
+      // The default of a parameter
+      Seq("nullif(1, 1)" -> None, "nullif(1, 2)" -> Some(false)).foreach { case (value, result) =>
+        sql("CREATE OR REPLACE TEMPORARY FUNCTION f_default(" +
+          s"s STRUCT<a: INT NOT NULL> DEFAULT named_struct('a', $value), i INT DEFAULT 1) " +
+          "RETURNS BOOLEAN RETURN coalesce(s, named_struct('a', 1)).a IS NULL")
+        Seq("f_default()", "f_default(i => 2)").foreach { call =>
+          val df = sql(s"SELECT $call")
+          if (result.isDefined) {
+            checkAnswer(df, Row(result.get))
+          } else {
+            checkError(
+              exception = intercept[SparkRuntimeException](df.collect()),
+              condition = "NOT_NULL_ASSERT_VIOLATION",
+              parameters = Map("walkedTypePath" -> "\ns\na\n"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63364: references to an OBJECT with the result of a function") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withUserDefinedFunction("one" -> true, "f_result" -> true) {
+        // The nullability of the attributes changes when the calls are resolved.
+        sql("CREATE TEMPORARY FUNCTION one(x BIGINT) RETURNS INT RETURN 1")
+        sql("CREATE TEMPORARY FUNCTION f_result(x INT) " +
+          "RETURNS STRUCT<a: INT NOT NULL> RETURN named_struct('a', x)")
+        withTempView("obj_view") {
+          sql("CREATE TEMPORARY VIEW obj_view AS " +
+            "SELECT id, nullif(CAST(id AS INT), 0) AS i FROM range(1, 3)")
+          Seq(
+            "object('u', one(id))" -> "o.u",
+            "object('u', f_result(i))" -> "o.u.a - id + 1",
+            "array(object('u', f_result(i)))" -> "o[0].u.a - id + 1",
+            "map('k', object('u', one(id)))" -> "o['k'].u",
+            "named_struct('o', object('u', f_result(i)))" -> "o.o.u.a - id + 1"
+          ).foreach { case (value, one) =>
+            Seq(
+              s"WITH c AS (SELECT $value AS o, id, rand() AS r FROM obj_view) " +
+                s"SELECT p.$one FROM (SELECT o, id, r FROM c) p JOIN (SELECT r FROM c) q " +
+                "ON p.r = q.r",
+              s"WITH c AS (SELECT $value AS o, id FROM obj_view) SELECT $one FROM c",
+              "SELECT (SELECT count(*) FROM range(3) r WHERE r.id = s.id AND s.o IS NOT NULL) " +
+                s"FROM (SELECT $value AS o, id FROM obj_view) s"
+            ).foreach { query =>
+              withClue(s"$query: ")(checkAnswer(sql(query), Seq(Row(1), Row(1))))
+            }
+          }
+          val zero = "named_struct('a', 0)"
+          val e = intercept[SparkThrowable with Throwable] {
+            sql("WITH c AS (SELECT object('u', f_result(nullif(i, 1))) AS o, rand() AS r FROM obj_view) " +
+              s"SELECT coalesce(p.o.u, $zero).a IS NULL FROM c p JOIN c q ON p.r = q.r").collect()
+          }
+          checkError(
+            exception = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+              .collectFirst { case e: SparkRuntimeException => e }.get,
+            condition = "NOT_NULL_ASSERT_VIOLATION",
+            parameters = Map("walkedTypePath" -> "\nf_result\na\n"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63364: the type of a parameter or result with a NOT NULL field") {
+    withUserDefinedFunction("f" -> true, "f_cast" -> true, "f_result" -> true) {
+      val struct = "STRUCT<a: INT NOT NULL>"
+      sql(s"CREATE TEMPORARY FUNCTION f(s $struct) RETURNS $struct RETURN s")
+      sql(s"CREATE TEMPORARY FUNCTION f_cast(s $struct) RETURNS $struct RETURN CAST(s AS $struct)")
+      sql(s"CREATE TEMPORARY FUNCTION f_result(x INT) RETURNS $struct RETURN named_struct('a', x)")
+      // Returns whether the result and its field are nullable.
+      def nullability(value: String): (Boolean, Boolean) = {
+        val df = sql(s"SELECT f($value) FROM range(1, 2)")
+        checkAnswer(df, Row(Row(1)))
+        val field = df.schema.head
+        (field.nullable, field.dataType.asInstanceOf[StructType].head.nullable)
+      }
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        // The field is only nullable if the value could not be assigned without the check.
+        assert(nullability("named_struct('a', CAST(id AS INT))") == (false, false))
+        assert(nullability("named_struct('a', nullif(CAST(id AS INT), 5))") == (true, true))
+        // The optimizer replaces these casts by values of a type that allows a NULL.
+        Seq(
+          "named_struct('a', CAST(id AS STRING))",
+          "named_struct('a', '1')",
+          "if(id > 5, named_struct('a', '2'), named_struct('a', '1'))",
+          "CASE WHEN id > 5 THEN named_struct('a', '2') ELSE named_struct('a', '1') END",
+          "f(named_struct('a', '1'))"
+        ).foreach { value =>
+          withClue(s"$value: ") {
+            assert(nullability(value) == (true, false))
+            checkAnswer(sql(s"SELECT f_cast($value) FROM range(1, 2)"), Row(Row(1)))
+            withTable("t_field") {
+              sql(s"CREATE TABLE t_field USING parquet AS SELECT f($value) AS s FROM range(1, 2)")
+              sql(s"INSERT INTO t_field SELECT f_cast($value) FROM range(1, 2)")
+              checkAnswer(sql("SELECT s.a FROM t_field"), Seq(Row(1), Row(1)))
+            }
+          }
+        }
+      }
+      // CREATE FUNCTION records the declared type.
+      val function = spark.sessionState.catalog.lookupFunctionInfo(FunctionIdentifier("f_result"))
+      assert(SQLFunction.fromExpressionInfo(function, spark.sessionState.sqlParser)
+        .getScalarFuncReturnType == new StructType().add("a", IntegerType, nullable = false))
+
+      checkAnswer(sql("SELECT f_cast(named_struct('a', 1))"), Row(Row(1)))
+      withSessionVariable("v") {
+        sql("DECLARE VARIABLE v = named_struct('a', 1)")
+        checkAnswer(sql("SELECT f(v)"), Row(Row(1)))
+        val e = intercept[AnalysisException](sql("SELECT f_cast(v)"))
+        assert(e.getCondition.startsWith("DATATYPE_MISMATCH"), e.getMessage)
+      }
     }
   }
 

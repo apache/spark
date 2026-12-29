@@ -19,13 +19,15 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{SQLFunctionExpression, SQLFunctionNode, SQLScalarFunction, SQLTableFunction}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 
 /**
  * This rule removes [[SQLScalarFunction]] and [[SQLFunctionNode]] wrapper. They are respected
  * till the end of analysis stage because we want to see which part of an analyzed logical
- * plan is generated from a SQL function and also perform ACL checks.
+ * plan is generated from a SQL function and also perform ACL checks. It also fixes the types of the
+ * values that the calls bind, before other rules change these values.
  */
 object EliminateSQLFunctionNode extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
@@ -37,7 +39,9 @@ object EliminateSQLFunctionNode extends Rule[LogicalPlan] {
         throw SparkException.internalError(
           s"SQL table function plan should be rewritten during analysis: $f")
       case p: LogicalPlan => p.transformExpressions {
+        case SQLScalarFunction(_, _, a: AssertNestedNotNull) => a.withFixedType
         case f: SQLScalarFunction => f.child
+        case a: AssertNestedNotNull => a.withFixedType
         case f: SQLFunctionExpression =>
           throw SparkException.internalError(
             s"SQL function expression should be rewritten during analysis: $f")

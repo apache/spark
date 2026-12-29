@@ -2024,13 +2024,52 @@ case class AssertNotNull(child: Expression, walkedTypePath: Seq[String] = Nil)
  *
  * @param target a type that differs from the one of `child` only in nullability and field names
  * @param path the name of the value, shown in the error in front of the name of the field
+ * @param nestedNullable whether the nested values of `dataType` are nullable, for a query that can
+ *                       use the type without evaluating this expression. If None, they are if the
+ *                       type of the value allows a NULL that `target` does not.
  */
-case class AssertNestedNotNull(child: Expression, target: DataType, path: Seq[String] = Nil)
+case class AssertNestedNotNull(
+    child: Expression,
+    target: DataType,
+    path: Seq[String] = Nil,
+    nestedNullable: Option[Boolean] = Some(false))
   extends UnaryExpression with NonSQLExpression {
 
-  // Other than nullability, the type is the one of the child, as rules can change that one, for
-  // example to apply a default collation.
-  override def dataType: DataType = AssertNestedNotNull.withNullabilityOf(child.dataType, target)
+  /**
+   * The type of a value that passed the check. Other than nullability, it is the one of the child,
+   * as rules can change that one, for example to apply a default collation.
+   */
+  lazy val checkedType: DataType = AssertNestedNotNull.withNullabilityOf(child.dataType, target)
+
+  override lazy val dataType: DataType = {
+    // The child can be replaced by one that is not resolved yet, e.g. the default of a parameter.
+    if (nestedNullable.getOrElse(child.resolved && !isAssignable)) {
+      AssertNestedNotNull.withNullableFields(checkedType)
+    } else {
+      checkedType
+    }
+  }
+
+  /** Whether the value could be assigned to `checkedType` without this check. */
+  private def isAssignable: Boolean = child match {
+    case c: Cast => castToCheckedType(c).checkInputDataTypes().isSuccess
+    case c => DataType.equalsIgnoreCompatibleNullability(c.dataType, checkedType)
+  }
+
+  /**
+   * Fixes the type at the end of the analysis. The optimizer can replace the child by one with
+   * another nullability, e.g. an ANSI cast by its value, and the type must not change then, as
+   * other expressions rely on it.
+   */
+  def withFixedType: AssertNestedNotNull =
+    if (nestedNullable.isDefined) this else copy(nestedNullable = Some(dataType != checkedType))
+
+  private def castToCheckedType(c: Cast): Cast = {
+    val cast = c.copy(dataType = checkedType)
+    cast.copyTagsFrom(c)
+    cast
+  }
+
   // As for `AssertNotNull`, the optimizer must not fail for a value that no row needs.
   override def foldable: Boolean = false
   // The NOT NULL fields of `dataType` only hold once the check has run. If the value was not
@@ -2058,12 +2097,11 @@ case class AssertNestedNotNull(child: Expression, target: DataType, path: Seq[St
    * rules out such a NULL. Otherwise returns this expression.
    */
   def withoutRedundantCheck: Expression = child match {
-    case c if DataType.equalsIgnoreCompatibleNullability(c.dataType, dataType) => c
+    case c if DataType.equalsIgnoreCompatibleNullability(c.dataType, checkedType) => c
     // `SimplifyCasts` can then remove the cast if it only changes nullability. A TRY_CAST keeps
     // the check: without it, a failure in a NOT NULL field would make the enclosing value NULL.
-    case c: Cast if !c.isTryCast && Cast.neverAddsNestedNull(c.child.dataType, dataType) =>
-      val cast = c.copy(dataType = dataType)
-      cast.copyTagsFrom(c)
+    case c: Cast if !c.isTryCast && Cast.neverAddsNestedNull(c.child.dataType, checkedType) =>
+      val cast = castToCheckedType(c)
       // An ANSI cast can be stricter, e.g. for a VARIANT field.
       if (cast.checkInputDataTypes().isSuccess) cast else this
     case _ => this
@@ -2093,10 +2131,18 @@ object AssertNestedNotNull {
    *
    * @param convert converts the value to the given type, which is `target` with nullable fields
    */
-  def assign(target: DataType, path: Seq[String])(convert: DataType => Expression): Expression = {
+  def assign(
+      target: DataType,
+      path: Seq[String],
+      nestedNullable: Option[Boolean] = Some(false))(
+      convert: DataType => Expression): Expression = {
     val nullableTarget = withNullableFields(target)
     val converted = convert(nullableTarget)
-    if (nullableTarget == target) converted else AssertNestedNotNull(converted, target, path)
+    if (nullableTarget == target) {
+      converted
+    } else {
+      AssertNestedNotNull(converted, target, path, nestedNullable)
+    }
   }
 
   /** Makes all nested values nullable, except for those in an OBJECT or a UDT. */

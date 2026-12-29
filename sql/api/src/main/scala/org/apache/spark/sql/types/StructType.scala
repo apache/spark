@@ -662,6 +662,14 @@ object StructType extends AbstractDataType {
 
       case (s1: StructType, s2: StructType) => mergeStruct(s1, s2)
 
+      // Only the nullability of OBJECT attributes is merged, as names and types must be the same.
+      case (o1: SqlObjectType, o2: SqlObjectType) if o1.asNullable == o2.asNullable =>
+        SqlObjectType(o1.fields.zip(o2.fields).map { case (f1, f2) =>
+          f1.copy(
+            dataType = mergeInternal(f1.dataType, f2.dataType, mergeStruct),
+            nullable = f1.nullable || f2.nullable)
+        })
+
       case (
             DecimalType.Fixed(leftPrecision, leftScale),
             DecimalType.Fixed(rightPrecision, rightScale)) =>

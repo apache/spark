@@ -713,7 +713,7 @@ object ParseSqlResult {
                   case c: Cast if c.child.isInstanceOf[Literal] =>
                     Cast.canUpCast(c.child.dataType, c.dataType)
                   // A NULL has no nested fields to check.
-                  case AssertNestedNotNull(Cast(Literal(null, _), _, _, _), _, _) => true
+                  case AssertNestedNotNull(Cast(Literal(null, _), _, _, _), _, _, _) => true
                   case _ => false
                 }
               case _ => inSafeHeader = false
@@ -782,8 +782,9 @@ object ParseSqlResult {
       case f: ForStatement =>
         val analyzed = statement(f.query.parsedPlan, f.query.origin, scopes)
         val loopScope = new LocalScope(f.variableName.getOrElse(UUID.randomUUID().toString))
-        // As in `CreateVariable.variableType`, an inferred type has nullable nested values.
-        analyzed.foreach(_.output.foreach(a => loopScope.declare(a.name, a.dataType.asNullable)))
+        analyzed.foreach(_.output.foreach { a =>
+          loopScope.declare(a.name, CreateVariable.inferredType(a.dataType))
+        })
         restore(stableDuring { walk(f.body, loopScope :: scopes) })
         joinJumps(f.label)
       case l: LeaveStatement => jump(l.label)

@@ -2481,21 +2481,34 @@ case class CreateVariable(
   override protected def stringArgs: Iterator[Any] = Iterator(names, defaultExpr, replace)
 
   /**
-   * The type of the variables. A declared type is used as it is. In an inferred type, all fields,
-   * array elements and map values are nullable: that the default has no NULL there does not mean
-   * that a value assigned later has none.
+   * The type of the variables. A declared type is used as it is.
    *
    * The type comes from the analyzed default. The optimizer can remove its cast to the declared
    * type if that only changes nullability, for example `CAST(array(rand()) AS ARRAY<DOUBLE>)`.
    */
   def variableType: DataType = {
     val dataType = defaultExpr.analyzedChild.getOrElse(defaultExpr.child).dataType
-    if (isTypeInferred) dataType.asNullable else dataType
+    if (isTypeInferred) CreateVariable.inferredType(dataType) else dataType
   }
 
   override def withNewChildrenInternal(newChildren: IndexedSeq[LogicalPlan]): LogicalPlan = {
     assert(newChildren.size == names.size, "Incorrect number of children")
     copy(names = newChildren)
+  }
+}
+
+object CreateVariable {
+  /**
+   * The type of a variable that has no declared type, but gets the one of a value. All fields,
+   * array elements and map values are nullable: that this value has no NULL there does not mean
+   * that a value assigned later has none.
+   */
+  def inferredType(valueType: DataType): DataType = {
+    if (SQLConf.get.getConf(SQLConf.LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE)) {
+      valueType
+    } else {
+      valueType.asNullable
+    }
   }
 }
 

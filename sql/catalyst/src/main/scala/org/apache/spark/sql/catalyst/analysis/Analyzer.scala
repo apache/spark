@@ -1057,8 +1057,10 @@ class Analyzer(
       // resolved column of the null-supplying side of an outer join, so we need to run
       // `UpdateAttributeNullability` to update nullability of the attributes. After updating
       // attribute nullability, `ScalaUDF`s reading them may need null handling as well, so we
-      // should run these two rules repeatedly.
+      // should run these two rules repeatedly. The same goes for references to a CTE
+      // and outer references.
       HandleNullInputsForUDF,
+      UpdateReferenceNullability,
       UpdateAttributeNullability),
     Batch("UDF", Once,
       ResolveEncodersInUDF),
