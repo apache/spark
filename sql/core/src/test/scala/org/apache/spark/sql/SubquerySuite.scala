@@ -4736,7 +4736,9 @@ class SubquerySuite extends SharedSparkSession
         withSQLConf(SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true") {
           checkAnswer(sql(query), Row(2) :: Row(3) :: Nil)
         }
-        withSQLConf(SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "false") {
+        withSQLConf(
+            SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true",
+            SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "false") {
           checkAnswer(sql(query), Row(2) :: Row(3) :: Nil)
         }
         withSQLConf(SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "false") {
@@ -4891,7 +4893,7 @@ class SubquerySuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59351: a carried correlated NOT IN in a value position") {
+  test("SPARK-59351: a carried correlated IN or NOT IN in a value position") {
     // Off the subquery-plan route, a carried correlated NOT IN whose unknown is observable is
     // not given the null-aware rewrite, which makes NOT exists FALSE where the NOT IN is unknown.
     // It is left for the join-condition rewrite, which rewrites its IN positively under the NOT
@@ -4916,22 +4918,76 @@ class SubquerySuite extends SharedSparkSession
         s"SELECT a, ${exists("t4n", eqFalse)} AS e FROM t1" ->
           Seq(Row(1, false), Row(2, false), Row(3, false)),
         s"SELECT a FROM t1 WHERE a > 100 OR ${exists("t4c", eqFalse)}" -> Nil)
+      // The `<=> false` and COALESCE wrappers are only kept, and the NOT IN only observed beyond
+      // being TRUE, while InSubquery is nullable, so the legacy nullability is pinned off.
+      val pinned = Seq(
+        SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true",
+        SQLConf.LEGACY_IN_SUBQUERY_NULLABILITY.key -> "false")
       Seq("true", "false").foreach { optimizeUncorrelated =>
-        withSQLConf(
-            SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true",
+        withSQLConf(pinned ++ Seq(
             SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true",
             SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key ->
-              optimizeUncorrelated) {
+              optimizeUncorrelated): _*) {
           queries.foreach { case (query, expected) => checkAnswer(sql(query), expected) }
         }
       }
-      withSQLConf(
-          SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true",
-          SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "false") {
-        queries.foreach { case (query, _) =>
-          val e = intercept[AnalysisException](sql(query).collect())
+      def assertUnknownResult(query: String): Unit = {
+        val e = intercept[AnalysisException](sql(query).collect())
+        assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
+          "NESTED_IN_SUBQUERY_WITH_UNKNOWN_RESULT", query)
+      }
+      withSQLConf(pinned :+
+          (SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "false"): _*) {
+        queries.foreach { case (query, _) => assertUnknownResult(query) }
+      }
+
+      // A positive IN in the same position is routed as before SPARK-59351 where the
+      // join-condition rewrite would rewrite it, which gives the same two-valued answer
+      // (SPARK-59862), so only that it is answered is asserted there. With that rewrite disabled,
+      // routing it would give a two-valued answer that nothing gave it before SPARK-59351, where
+      // it lost its correlation, so it is rejected.
+      val positiveIn = "SELECT a FROM t1 WHERE a > 100 OR EXISTS (SELECT 1 FROM t2 " +
+        "WHERE a = c1 OR ((c1 IN (SELECT col1 FROM t4n WHERE k = c1)) <=> false))"
+      withSQLConf(pinned :+
+          (SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true"): _*) {
+        sql(positiveIn).collect()
+      }
+      withSQLConf(pinned :+
+          (SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "false"): _*) {
+        assertUnknownResult(positiveIn)
+      }
+    }
+
+    // A NOT IN with no correlated condition of its own that carries a correlated IN in its
+    // values is treated the same way: the nested IN is FALSE for every c1, and FALSE NOT IN
+    // (TRUE, NULL) is unknown, so `<=> false` is FALSE and only a = c1, holding for a = 1, is
+    // left. The null-aware rewrite would make it TRUE and return every row.
+    withTempView("t1", "t2", "t4", "tb") {
+      Seq(1, 2, 3).toDF("a").persist().createOrReplaceTempView("t1")
+      Seq(1, 8, 9).toDF("c1").persist().createOrReplaceTempView("t2")
+      Seq((1, 9), (9, 1)).toDF("col1", "k").persist().createOrReplaceTempView("t4")
+      Seq(Option(true), None).toDF("b").persist().createOrReplaceTempView("tb")
+      val carriesCorrelated =
+        """SELECT a FROM t1 WHERE a > 100 OR EXISTS (SELECT 1 FROM t2 WHERE a = c1
+          |  OR (((c1 IN (SELECT col1 FROM t4 WHERE k = c1)) NOT IN (SELECT b FROM tb))
+          |      <=> false))""".stripMargin
+      val pinned = Seq(
+        SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true",
+        SQLConf.LEGACY_IN_SUBQUERY_NULLABILITY.key -> "false")
+      withSQLConf(pinned ++ Seq(
+          SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true",
+          SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "true"): _*) {
+        checkAnswer(sql(carriesCorrelated), Row(1) :: Nil)
+      }
+      // The NOT IN's own list query is uncorrelated, so the join-condition rewrite only rewrites
+      // it with both settings on; otherwise it is rejected.
+      Seq(
+        SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key,
+        SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key).foreach { key =>
+        withSQLConf(pinned :+ (key -> "false"): _*) {
+          val e = intercept[AnalysisException](sql(carriesCorrelated).collect())
           assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
-            "NESTED_IN_SUBQUERY_WITH_UNKNOWN_RESULT", query)
+            "NESTED_IN_SUBQUERY_WITH_UNKNOWN_RESULT", key)
         }
       }
     }
