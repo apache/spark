@@ -2521,16 +2521,6 @@ private[spark] class DAGScheduler(
   }
 
   /**
-   * Whether any non-driver executor with a live task in `stageIds` has gone inactive (or a stage
-   * in `stageIds` already aborted on executor loss). Extracted as a seam for unit tests.
-   */
-  protected def hasLostExecutorWithLiveTask(stageIds: scala.collection.Set[Int]): Boolean =
-    taskScheduler match {
-      case impl: TaskSchedulerImpl => impl.hasLostExecutorWithLiveTask(stageIds)
-      case _ => false
-    }
-
-  /**
    * Whether `stage` is a member of a pipelined group -- i.e. it is connected to another stage by a
    * [[PipelinedShuffleDependency]], either as the producer (it writes such a shuffle) or as a
    * consumer (one of its direct parent shuffle dependencies is pipelined). Members run
@@ -5384,21 +5374,39 @@ private[spark] class DAGScheduler(
     }
     val dependentJobs: Seq[ActiveJob] =
       activeJobs.filter(job => stageDependsOn(job.finalStage, failedStage)).toSeq
+    val userException = exception.collect {
+      // Expose user-facing errors without wrapping them in "Job aborted".
+      case st: Exception with SparkThrowable if st.getCondition != null &&
+          !SparkThrowableHelper.isInternalError(st.getCondition) =>
+        st
+    }
+    val groupLost = exception.exists(_.isInstanceOf[PipelinedGroupLostException])
+    val pipelinedJobs = dependentJobs.filter(_.hasPipelinedDependency)
+    val pipelinedStage = isPipelinedGroupMember(failedStage)
+    if (userException.isEmpty && !groupLost && pipelinedJobs.nonEmpty && pipelinedStage) {
+      // Distinct groups can depend on the same RDD. Classify every dependent job before
+      // returning on a deferral so any group loss visible now is preserved for replay, and
+      // enqueue at most one replay per pass.
+      val failure = StageFailed(failedStage.id, reason, exception)
+      var deferred = false
+      for (job <- pipelinedJobs if !job.pipelinedGroupLost) {
+        val replay = if (deferred) None else Some(failure)
+        taskScheduler.classifyPipelinedFailure(jobIdToStageIds(job.jobId), replay) match {
+          case PipelinedFailure.Deferred => deferred = true
+          case PipelinedFailure.GroupLost => job.pipelinedGroupLost = true
+          case PipelinedFailure.PlainFailure =>
+        }
+      }
+      if (deferred) {
+        return
+      }
+    }
     failedStage.latestInfo.completionTime = Some(clock.getTimeMillis())
     updateStageInfoForPushBasedShuffle(failedStage)
     for (job <- dependentJobs) {
-      val finalException = exception.collect {
-        // If the error is user-facing (defines error class and is not internal error), we don't
-        // wrap it with "Job aborted" and expose this error to the end users directly.
-        case st: Exception with SparkThrowable if st.getCondition != null &&
-            !SparkThrowableHelper.isInternalError(st.getCondition) =>
-          st
-      }.getOrElse {
+      val finalException = userException.getOrElse {
         val message = s"Job aborted due to stage failure: $reason"
-        val groupLost = exception.exists(_.isInstanceOf[PipelinedGroupLostException]) ||
-          (job.hasPipelinedDependency && isPipelinedGroupMember(failedStage) &&
-            jobIdToStageIds.get(job.jobId).exists(hasLostExecutorWithLiveTask))
-        if (groupLost) {
+        if (groupLost || (pipelinedStage && job.pipelinedGroupLost)) {
           new PipelinedGroupLostException(message, exception.orNull)
         } else {
           new SparkException(message, cause = exception.orNull)

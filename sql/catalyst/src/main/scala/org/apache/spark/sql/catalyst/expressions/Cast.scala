@@ -202,7 +202,7 @@ object Cast extends QueryErrorsBase {
                 toField.nullable)
         }
 
-    // Other casts between OBJECT types are not supported yet (SPARK-62168).
+    // Other casts between OBJECT types need a tag, see `canCastMatchingObjects`.
     case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
@@ -373,34 +373,45 @@ object Cast extends QueryErrorsBase {
   private[sql] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
 
   /**
-   * Whether an assignment compares the attribute names of an OBJECT case-sensitively. It records
-   * the setting that the assignment was analyzed under: a plan analyzed under one setting, such as
-   * the body of a view, must stay valid when the cast is checked again under another.
+   * Whether an assignment or a user CAST compares the attribute names of an OBJECT
+   * case-sensitively. It records the setting that the cast was analyzed under: a plan that
+   * contains the cast, e.g. the body of a view, must stay valid when the cast is checked again
+   * under another setting.
    */
-  private val ASSIGNMENT_CASE_SENSITIVE = TreeNodeTag[Boolean]("assignment_case_sensitive")
+  private val OBJECT_CASE_SENSITIVE = TreeNodeTag[Boolean]("object_case_sensitive")
 
   /** Marks `cast` as an assignment, by `BY_TABLE_INSERTION` or `BY_VARIABLE_ASSIGNMENT`. */
   private[sql] def tagAssignment(cast: Cast, tag: TreeNodeTag[Unit], conf: SQLConf): Cast = {
     cast.setTagValue(tag, ())
-    cast.setTagValue(ASSIGNMENT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
+    cast.setTagValue(OBJECT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
     cast
   }
 
   /**
-   * Records the case sensitivity for a DECLARE default. Both analyzers call this when they give
-   * the cast its time zone, and a cast between types with an OBJECT is not resolved before. The
-   * parser, which creates the cast, is too early: it parses a whole SQL script before the
-   * statements in it can change the setting.
+   * Records the case sensitivity for a user CAST or a DECLARE default. Both analyzers call this
+   * when they give the cast its time zone, and a cast between types with an OBJECT is not resolved
+   * before. The parser is too early: it parses a whole SQL script before the statements in it can
+   * change the setting.
    */
   private[sql] def recordCaseSensitivity(expr: Expression, conf: SQLConf): Unit = expr match {
     case cast: Cast if lacksCaseSensitivity(cast) =>
-      cast.setTagValue(ASSIGNMENT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
+      cast.setTagValue(OBJECT_CASE_SENSITIVE, conf.caseSensitiveAnalysis)
     case _ =>
   }
 
   private def lacksCaseSensitivity(cast: Cast): Boolean =
-    cast.containsTag(BY_VARIABLE_ASSIGNMENT) && !cast.containsTag(ASSIGNMENT_CASE_SENSITIVE) &&
+    !cast.containsTag(OBJECT_CASE_SENSITIVE) &&
+      (cast.containsTag(USER_SPECIFIED_CAST) || cast.containsTag(BY_VARIABLE_ASSIGNMENT)) &&
       cast.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
+
+  /** Marks `to`, a rebuilt copy of `from`, as written by the user if `from` is. */
+  private[sql] def copyUserCastTags(from: Cast, to: Cast): Cast = {
+    if (from.containsTag(USER_SPECIFIED_CAST)) {
+      to.setTagValue(USER_SPECIFIED_CAST, ())
+      from.getTagValue(OBJECT_CASE_SENSITIVE).foreach(to.setTagValue(OBJECT_CASE_SENSITIVE, _))
+    }
+    to
+  }
 
   /**
    * Whether a cast converts a UUID to another type, parses character data as a UUID, or
@@ -424,9 +435,7 @@ object Cast extends QueryErrorsBase {
    * A tag to identify an internal OBJECT comparison coercion (SPARK-62160, SPARK-62161): a cast
    * the analyzer adds, for the operands of a comparison only, between OBJECTs with matching
    * attribute names, in order, or between ARRAYs and STRUCTs that contain such OBJECTs. Unlike
-   * [[BY_TABLE_INSERTION]] it validates through `canCastForObjectComparison`, so a user-facing
-   * CAST between OBJECT types stays rejected unless they differ only as
-   * `UpCastRule.onlyWidensNullability` allows.
+   * [[BY_TABLE_INSERTION]] it validates through `canCastForObjectComparison`.
    */
   val OBJECT_COMPARISON = TreeNodeTag[Unit]("object_comparison")
 
@@ -437,9 +446,9 @@ object Cast extends QueryErrorsBase {
    * whatever `spark.sql.caseSensitive` is set to: the coercion already matched them under the
    * session's setting, and a plan analyzed under one setting, such as a view body, must stay valid
    * when this check runs again under the other.
-   * Other user-facing CASTs between OBJECT types remain unsupported (SPARK-62168), so this is not
-   * part of `canCast`, which only accepts OBJECT types that differ in field metadata and in values
-   * that become nullable, also nested ones (`UpCastRule.onlyWidensNullability`).
+   * This is not part of `canCast`, which implicit casts also use and which only accepts OBJECT
+   * types that differ in field metadata and in values that become nullable, also nested ones
+   * (`UpCastRule.onlyWidensNullability`).
    */
   private def canCastForObjectComparison(from: DataType, to: DataType): Boolean = {
     def canCastValue(
@@ -493,14 +502,12 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
-   * Whether a cast that assigns a value of type `from` to a declared type `to` is valid. An
-   * assignment converts an OBJECT to another OBJECT whose attributes have the same names in the
-   * same order, if a STRUCT with these fields could be cast. An explicit cast only accepts
-   * OBJECTs whose attributes have the same names and types, apart from field metadata and from
-   * values that become nullable, also nested ones (`UpCastRule.onlyWidensNullability`). No
-   * assignment converts between OBJECT and STRUCT.
+   * Whether an assignment to a declared type `to`, or a user CAST to it, accepts a value of type
+   * `from`. Both convert an OBJECT to another OBJECT whose attributes have the same names in the
+   * same order, if a STRUCT with these fields could be cast. Neither converts between OBJECT and
+   * STRUCT.
    */
-  private def canCastForAssignment(
+  private def canCastMatchingObjects(
       from: DataType,
       to: DataType,
       caseSensitive: Boolean,
@@ -540,6 +547,18 @@ object Cast extends QueryErrorsBase {
    * A tag to decide if a CAST is specified by user.
    */
   val USER_SPECIFIED_CAST = new TreeNodeTag[Unit]("user_specified_cast")
+
+  /**
+   * Set on the canonicalized form of a cast to a type with NOT NULL nested values: the cast it
+   * comes from, which decides whether it is resolved. A canonicalized attribute is nullable, and
+   * that can make a nested value of the child nullable where the type of the cast is NOT NULL.
+   * Making this type nullable instead would be wrong: the nullability of a field decides whether
+   * TRY_CAST returns NULL for the field or for the whole value.
+   *
+   * Canonicalization must not compute `resolved` itself. The type check depends on the session
+   * and can throw, and a lookup in the cache canonicalizes the cached plans of all sessions.
+   */
+  private val CANONICALIZED_FROM = TreeNodeTag[Cast]("canonicalized_from")
 
   /**
    * Marks a user CAST that `ApplyDefaultCollation` rebuilt without [[USER_SPECIFIED_CAST]], so it
@@ -676,7 +695,7 @@ object Cast extends QueryErrorsBase {
                 toField.nullable)
         }
 
-    // Other casts between OBJECT types are not supported yet (SPARK-62168).
+    // Other casts between OBJECT types need a tag, see `canCastMatchingObjects`.
     case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
@@ -1440,13 +1459,15 @@ case class Cast(
         messageParameters = Map("other" -> other.toString))
     }
     // A cast without this tag, e.g. of a column default, had its names compared before, or is a
-    // DECLARE default that is not resolved yet.
-    lazy val caseSensitive = getTagValue(Cast.ASSIGNMENT_CASE_SENSITIVE).getOrElse(false)
+    // user CAST or DECLARE default that is not resolved yet.
+    lazy val caseSensitive = getTagValue(Cast.OBJECT_CASE_SENSITIVE).getOrElse(false)
     val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
-      Cast.canCastForAssignment(
+      Cast.canCastMatchingObjects(
         child.dataType, dataType, caseSensitive, Cast.canCastForTableInsertion(_, _, canCastFn))
-    } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
-      Cast.canCastForAssignment(child.dataType, dataType, caseSensitive, canCastFn)
+    } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT) ||
+        (containsTag(Cast.USER_SPECIFIED_CAST) && !isTryCast)) {
+      // TRY_CAST between OBJECT types is not supported yet (SPARK-62171).
+      Cast.canCastMatchingObjects(child.dataType, dataType, caseSensitive, canCastFn)
     } else if (containsTag(Cast.OBJECT_COMPARISON)) {
       Cast.canCastForObjectComparison(child.dataType, dataType)
     } else {
@@ -1479,21 +1500,33 @@ case class Cast(
   }
 
   // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it is
-  // a variable assignment, such as a DECLARE default, between types that contain an OBJECT, only
-  // once its case sensitivity is recorded. Otherwise behave like Expression.resolved.
-  override lazy val resolved: Boolean =
-    childrenResolved && checkInputDataTypes().isSuccess &&
-      (!needsTimeZone || timeZoneId.isDefined) &&
-      !(Cast.lacksCaseSensitivity(this) &&
-        child.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+  // a user CAST or a variable assignment, such as a DECLARE default, between types that contain an
+  // OBJECT, only once its case sensitivity is recorded. Otherwise behave like Expression.resolved.
+  // A canonicalized cast to a type with NOT NULL nested values, which carries CANONICALIZED_FROM,
+  // skips these checks: it is resolved when its children and the cast it comes from are resolved.
+  override lazy val resolved: Boolean = childrenResolved &&
+    getTagValue(Cast.CANONICALIZED_FROM).map(_.resolved).getOrElse {
+      checkInputDataTypes().isSuccess &&
+        (!needsTimeZone || timeZoneId.isDefined) &&
+        !(Cast.lacksCaseSensitivity(this) &&
+          child.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+    }
 
   override lazy val canonicalized: Expression = {
     val basic = withNewChildren(Seq(child.canonicalized)).asInstanceOf[Cast]
-    if (timeZoneId.isDefined && !needsTimeZone) {
-      basic.withTimeZone(null)
+    val result = if (timeZoneId.isDefined && !needsTimeZone) {
+      // The tags must stay, as a cast between OBJECT types is only valid with them, and
+      // canonicalized plans need resolved casts.
+      val withoutTimeZone = basic.withTimeZone(null)
+      withoutTimeZone.copyTagsFrom(basic)
+      withoutTimeZone
     } else {
       basic
     }
+    if ((result ne this) && dataType != dataType.asNullable) {
+      result.setTagValue(Cast.CANONICALIZED_FROM, this)
+    }
+    result
   }
 
   private lazy val castArgs = variant.VariantCastArgs(
@@ -2295,10 +2328,10 @@ case class Cast(
             array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
         case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
-        // OBJECT values are struct-shaped rows. Only an assignment (SPARK-62167), the comparison
-        // coercion (SPARK-62160) or a change of field metadata or nullability, also of nested
-        // values (SPARK-62183), casts between OBJECTs, and `checkInputDataTypes` checks that the
-        // attributes match by name and order.
+        // OBJECT values are struct-shaped rows. Only a user CAST (SPARK-62168), an assignment
+        // (SPARK-62167), the comparison coercion (SPARK-62160) or a change of field metadata or
+        // nullability, also of nested values (SPARK-62183), casts between OBJECTs, and
+        // `checkInputDataTypes` checks that the attributes match by name and order.
         case SqlObjectType(fields) if from.isInstanceOf[SqlObjectType] =>
           castStruct(StructType(from.asInstanceOf[SqlObjectType].fields), StructType(fields))
         case udt: UserDefinedType[_] if udt.acceptsType(from) =>
