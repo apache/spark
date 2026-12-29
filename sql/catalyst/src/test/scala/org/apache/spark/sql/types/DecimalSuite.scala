@@ -797,6 +797,10 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
         "originalValue" -> "1E+954803101",
         "precision" -> "12",
         "scale" -> "4"))
+    // The scale change exceeds the Int range, where setScale throws ArithmeticException.
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      assert(Decimal(BigDecimal(1), 1, Int.MinValue).toBigDecimal.signum === 0)
+    }
 
     // Values around the bounds of the shortcuts must round as BigDecimal.setScale does.
     for {
