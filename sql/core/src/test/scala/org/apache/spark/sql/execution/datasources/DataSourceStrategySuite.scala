@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.sources
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 
 class DataSourceStrategySuite extends SharedSparkSession {
   val attrInts = Seq(
@@ -363,5 +364,42 @@ class DataSourceStrategySuite extends SharedSparkSession {
     testTranslateFilter(GreaterThanOrEqual(colAttr, Literal("value")),
       Some(sources.GreaterThanOrEqual("col", "value")))
     testTranslateFilter(IsNotNull(colAttr), Some(sources.IsNotNull("col")))
+  }
+
+  test("SPARK-63442: Do not translate filters with string literals that are not valid UTF-8") {
+    val invalidBytes = Array[Byte](0x5A, 0xFC.toByte, 0x72, 0x69, 0x63, 0x68)
+    val invalid = Literal.create(UTF8String.fromBytes(invalidBytes), StringType)
+    val valid = Literal("Zurich")
+    Seq($"cstr".string, $"cstr".string("UTF8_LCASE")).foreach { attr =>
+      Seq(
+        EqualTo(attr, invalid),
+        EqualTo(invalid, attr),
+        EqualNullSafe(attr, invalid),
+        GreaterThan(attr, invalid),
+        GreaterThan(invalid, attr),
+        LessThan(attr, invalid),
+        GreaterThanOrEqual(attr, invalid),
+        LessThanOrEqual(attr, invalid),
+        In(attr, Seq(valid, invalid)),
+        InSet(attr, Set(valid.value, invalid.value)),
+        StartsWith(attr, invalid),
+        EndsWith(attr, invalid),
+        Contains(attr, invalid),
+        Not(EqualTo(attr, invalid)),
+        And(EqualTo(attr, valid), EqualTo(attr, invalid))
+      ).foreach(testTranslateFilter(_, None))
+    }
+
+    val attr = $"cstr".string
+    testTranslateFilter(EqualTo(attr, valid), Some(sources.EqualTo("cstr", "Zurich")))
+    testTranslateFilter(GreaterThanOrEqual(attr, valid),
+      Some(sources.GreaterThanOrEqual("cstr", "Zurich")))
+    testTranslateFilter(In(attr, Seq(valid, Literal("tea"))),
+      Some(sources.In("cstr", Array("Zurich", "tea"))))
+    testTranslateFilter(InSet(attr, Set(valid.value, UTF8String.fromString("tea"))),
+      Some(sources.In("cstr", Array("Zurich", "tea"))))
+    testTranslateFilter(StartsWith(attr, valid), Some(sources.StringStartsWith("cstr", "Zurich")))
+    testTranslateFilter(Or(EqualTo(attr, valid), EqualTo($"cint".int, 1)),
+      Some(sources.Or(sources.EqualTo("cstr", "Zurich"), sources.EqualTo("cint", 1))))
   }
 }

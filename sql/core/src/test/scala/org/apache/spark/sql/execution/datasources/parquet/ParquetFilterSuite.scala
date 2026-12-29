@@ -1602,6 +1602,36 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-63442: filters with string literals that are not valid UTF-8") {
+    // Each case is written to a single file, so a row group skipped by a wrongly pushed filter
+    // drops the matching row.
+    Seq(
+      ("'tea'", "X'5AFC72696368'", Seq(
+        "city = CAST(X'5AFC72696368' AS STRING)" -> Seq(Row(4)),
+        "city <=> CAST(X'5AFC72696368' AS STRING)" -> Seq(Row(4)),
+        "city <= CAST(X'5AFC72696368' AS STRING)" -> Seq(Row(4)),
+        "city IN (CAST(X'5AFC72696368' AS STRING), 'x')" -> Seq(Row(4)),
+        "startswith(city, CAST(X'5AFC' AS STRING))" -> Seq(Row(4)))),
+      ("'Abc'", "X'5A80'", Seq(
+        "city = CAST(X'5A80' AS STRING)" -> Seq(Row(4)),
+        "city >= CAST(X'5A80' AS STRING)" -> Seq(Row(4)),
+        "city > CAST(X'5A' AS STRING) AND city IN (CAST(X'5A80' AS STRING), 'x')" -> Seq(Row(4)),
+        "startswith(city, CAST(X'5A80' AS STRING))" -> Seq(Row(4))))
+    ).foreach { case (validCity, invalidCityBytes, queries) =>
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.sql(s"SELECT * FROM VALUES (2, $validCity), " +
+            s"(4, CAST($invalidCityBytes AS STRING)) AS t(city_id, city)")
+          .coalesce(1).write.parquet(path)
+        withAllParquetReaders {
+          queries.foreach { case (condition, expected) =>
+            checkAnswer(spark.read.parquet(path).where(condition).select("city_id"), expected)
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-31026: Parquet predicate pushdown for fields having dots in the names") {
     import testImplicits._
 
