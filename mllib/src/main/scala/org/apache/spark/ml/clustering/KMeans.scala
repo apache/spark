@@ -520,7 +520,8 @@ class KMeans @Since("1.5.0") (
     }.setName("training instances")
 
     val handlePersistence = dataset.storageLevel == StorageLevel.NONE
-    algo.runWithWeight(instances, handlePersistence, Some(instr))
+    algo.runWithWeight(instances, handlePersistence, Some(instr),
+      StorageLevel.fromString($(intermediateStorageLevel)))
   }
 
   private def trainWithBlock(dataset: Dataset[_], instr: Instrumentation) = {
@@ -667,7 +668,8 @@ class KMeans @Since("1.5.0") (
       .rdd
       .map { case Row(features: Vector) => OldVectors.fromML(features) }
 
-    val centers = algo.initialize(vectors).map(_.asML)
+    val centers = algo.initialize(vectors,
+      StorageLevel.fromString($(intermediateStorageLevel))).map(_.asML)
     $(distanceMeasure) match {
       case EUCLIDEAN => centers
       case COSINE => centers.map(Vectors.normalize(_, 2))

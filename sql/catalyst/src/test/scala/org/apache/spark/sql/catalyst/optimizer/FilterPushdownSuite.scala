@@ -492,7 +492,7 @@ class FilterPushdownSuite extends PlanTest {
         .analyze
 
       // A parent expression caches whether its child is expensive, so optimize the same plan
-      // with version 1 first.
+      // with the default estimate version first.
       Optimize.execute(originalQuery)
       withSQLConf(SQLConf.REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0") {
         comparePlans(Optimize.execute(originalQuery), originalQuery)
