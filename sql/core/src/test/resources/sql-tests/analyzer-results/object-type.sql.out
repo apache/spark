@@ -2169,6 +2169,28 @@ Project [typeof(cast(array(object(a, 1)) as array<object<a:string>>)) AS typeof(
 
 
 -- !query
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)
+-- !query analysis
+Project [cast(object(a, 1, b, 2) as object<b:int,a:int>) AS CAST(object(a, 1, b, 2) AS OBJECT<b: INT, a: INT>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST(object('first', 'Ada', 'o', object('x', '3', 'y', CAST(NULL AS STRING)))
+  AS OBJECT<o OBJECT<Y INT, x INT>, first STRING>)
+-- !query analysis
+Project [cast(object(first, Ada, o, object(x, 3, y, cast(null as string))) as object<o:object<Y:int,x:int>,first:string>) AS CAST(object(first, Ada, o, object(x, 3, y, CAST(NULL AS STRING))) AS OBJECT<o: OBJECT<Y: INT, x: INT>, first: STRING>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST(CAST(NULL AS OBJECT<a INT, b INT>) AS OBJECT<b INT, a INT>)
+-- !query analysis
+Project [cast(cast(null as object<a:int,b:int>) as object<b:int,a:int>) AS CAST(CAST(NULL AS OBJECT<a: INT, b: INT>) AS OBJECT<b: INT, a: INT>)#x]
++- OneRowRelation
+
+
+-- !query
 SELECT CAST(object('a', 1) AS OBJECT<b INT>)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
@@ -2191,23 +2213,23 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
   "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
-    "sqlExpr" : "\"CAST(object(a, 1, b, 2) AS OBJECT<b: INT, a: INT>)\"",
+    "sqlExpr" : "\"CAST(object(a, 1, b, 2) AS OBJECT<b: INT, c: INT>)\"",
     "srcType" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\"",
-    "targetType" : "\"OBJECT<b: INT, a: INT>\""
+    "targetType" : "\"OBJECT<b: INT, c: INT>\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
     "stopIndex" : 59,
-    "fragment" : "CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)"
+    "fragment" : "CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>)"
   } ]
 }
 

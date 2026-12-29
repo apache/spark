@@ -657,7 +657,9 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
       }
       // The single-pass analyzer resolves SET VARIABLE, but not DECLARE.
       def set(value: String): Unit =
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
           sql(s"SET VARIABLE object_var = $value")
         }
       def assertRejected(value: String): Unit = withClue(s"$value: ") {
@@ -1320,6 +1322,16 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
               }
             }
           }
+          // A user CAST matches the attributes by name. Only by position, no conversion returns
+          // NULL.
+          sql("CREATE OR REPLACE TEMPORARY FUNCTION f(" +
+            "o OBJECT<b DOUBLE NOT NULL, a DECIMAL(10, 0) NOT NULL>) RETURNS STRING " +
+            "RETURN CAST(o AS STRING)")
+          def call(a: String): DataFrame =
+            sql(s"SELECT f(CAST(object('a', IF(id = 0, $a, 0D), 'b', 1) " +
+              "AS OBJECT<b DOUBLE, a DECIMAL(10, 0)>)) FROM range(1)")
+          assertNullRejected("o", "a")(call("double('NaN')").collect())
+          checkAnswer(call("2D"), Row("{1.0, 2}"))
         }
       }
       sql("DROP TEMPORARY VARIABLE v")

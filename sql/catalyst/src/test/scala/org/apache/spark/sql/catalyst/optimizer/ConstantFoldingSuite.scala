@@ -612,6 +612,20 @@ class ConstantFoldingSuite extends PlanTest {
         castTo(objectType(DecimalType(5, 2)), Cast(notNullInt, DoubleType)),
         objectType(DecimalType(5, 2)))
     ).foreach(check => assert(optimize(check) == check))
+
+    // A user CAST matches the attributes by name. Only by position, no conversion returns NULL.
+    val source = StructToObject(
+      CreateNamedStruct(Seq(Literal("a"), Cast(notNullInt, DoubleType), Literal("b"), notNullInt)),
+      Seq(Metadata.empty, Metadata.empty))
+    Seq((DecimalType(10, 0), DoubleType, false), (DoubleType, DecimalType(10, 0), true)).foreach {
+      case (a, b, redundant) =>
+        val reordered = SqlObjectType(Array(
+          StructField("b", b, nullable = false), StructField("a", a, nullable = false)))
+        val userCast = Cast(source, reordered.asNullable, Some("UTC"), ansiEnabled = true)
+        userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+        val check = AssertNestedNotNull(userCast, reordered)
+        assert(optimize(check) == (if (redundant) userCast.copy(dataType = reordered) else check))
+    }
   }
 
   test("SPARK-44527: Replace ScalarSubquery with null if its maxRows is 0") {
