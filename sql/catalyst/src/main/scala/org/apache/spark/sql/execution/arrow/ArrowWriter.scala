@@ -368,6 +368,16 @@ private[arrow] class LargeStringWriter(
   }
 }
 
+private[sql] class UuidWriter(
+    val valueVector: ValueVector,
+    storage: FixedSizeBinaryVector) extends ArrowFieldWriter {
+
+  override def setNull(): Unit = storage.setNull(count)
+
+  override def setValue(input: SpecializedGetters, ordinal: Int): Unit =
+    storage.setSafe(count, input.getBinary(ordinal))
+}
+
 private[arrow] class BinaryWriter(
     val valueVector: VarBinaryVector) extends ArrowFieldWriter {
 

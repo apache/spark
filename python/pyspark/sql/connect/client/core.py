@@ -1848,6 +1848,23 @@ class SparkConnectClient(object):
         except Exception as error:
             self._handle_error(error, req.operation_id)
 
+    def _execute_without_retry(
+        self, req: pb2.ExecutePlanRequest, timeout: Optional[float]
+    ) -> pb2.ExecutePlanResponse:
+        # !!HACK ALERT!!
+        # unary_stream does not work on Python's exit for an unknown reasons
+        # Therefore, here we open unary_unary channel instead.
+        # See also :class:`SparkConnectServiceStub`.
+        request_serializer = pb2.ExecutePlanRequest.SerializeToString
+        response_deserializer = pb2.ExecutePlanResponse.FromString
+        channel = self._channel.unary_unary(
+            "/spark.connect.SparkConnectService/ExecutePlan",
+            request_serializer=request_serializer,
+            response_deserializer=response_deserializer,
+        )
+        metadata = self._execute_plan_metadata(req.operation_id)
+        return channel(req, metadata=metadata, timeout=timeout)  # type: ignore[arg-type]
+
     def _builder_metadata(self) -> List[Tuple[str, str]]:
         return [
             (key, value)

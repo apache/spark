@@ -135,6 +135,18 @@ private[spark] class ExampleSubTypeUDT extends UserDefinedType[IExampleSubType] 
 }
 
 
+/** A user-defined type whose values are stored as OBJECT values. */
+private[spark] class ExampleObjectUDT extends UserDefinedType[InternalRow] {
+  override def sqlType: DataType =
+    SqlObjectType(Array(StructField("x", IntegerType), StructField("d", DoubleType)))
+
+  override def serialize(obj: InternalRow): InternalRow = obj
+
+  override def deserialize(datum: Any): InternalRow = datum.asInstanceOf[InternalRow]
+
+  override def userClass: Class[InternalRow] = classOf[InternalRow]
+}
+
 class ExampleIntRowUDT(cols: Int) extends UserDefinedType[Row] {
   override def sqlType: DataType = {
     StructType((0 until cols).map(i =>

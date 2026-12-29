@@ -29,7 +29,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.ResolveTimeZone
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.util.ArrayData
+import org.apache.spark.sql.catalyst.util.{ArrayData, UuidUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils
 import org.apache.spark.sql.internal.SQLConf
@@ -1191,6 +1191,67 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62175: cast from variant preserves OBJECT targets") {
+    val nestedObject = SqlObjectType(Array(StructField("y", IntegerType)))
+    val objectType = SqlObjectType(
+      Array(
+        StructField("b", StringType),
+        StructField("a", IntegerType),
+        StructField("nested", nestedObject),
+        StructField("missing", IntegerType)))
+    val emptyObject = SqlObjectType(Array.empty)
+    val input = parseJson("""{"a":1,"b":"x","nested":{"y":2},"extra":true}""")
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      for (mode <- Seq(EvalMode.LEGACY, EvalMode.ANSI, EvalMode.TRY)) {
+        val cast = Cast(Literal(input), objectType, evalMode = mode)
+        assert(cast.checkInputDataTypes().isSuccess)
+        assert(cast.dataType === objectType)
+        checkEvaluation(cast, Row("x", 1, Row(2), null))
+        checkEvaluation(Cast(Literal(parseJson("{}")), emptyObject, evalMode = mode), Row.empty)
+        checkEvaluation(Cast(Literal(parseJson("null")), objectType, evalMode = mode), null)
+      }
+      testVariantGet(
+        """{"a":1,"b":"x","nested":{"y":2},"extra":true}""",
+        "$",
+        objectType,
+        Row("x", 1, Row(2), null))
+      testInvalidVariantGet(
+        """{"a":"bad","b":"x"}""",
+        "$",
+        objectType,
+        Map("value" -> "\"bad\"", "dataType" -> "\"INT\""),
+        Row("x", null, null, null))
+
+      val wrappedType = StructType(
+        Array(
+          StructField("array", ArrayType(objectType)),
+          StructField("map", MapType(StringType, objectType)),
+          StructField("struct", StructType(Array(StructField("o", objectType))))))
+      checkEvaluation(
+        Cast(
+          Literal(
+            parseJson("""{"array":[{"a":3,"b":"z"}],"map":{"k":{"a":4,"b":"w"}},""" +
+              """"struct":{"o":{"a":5,"b":"v"}}}""")),
+          wrappedType),
+        Row(
+          Seq(Row("z", 3, null, null)),
+          Map("k" -> Row("w", 4, null, null)),
+          Row(Row("v", 5, null, null))))
+
+      val incompatible = Literal(parseJson("""{"a":"bad"}"""))
+      Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+        checkExceptionInExpression[SparkRuntimeException](
+          Cast(incompatible, objectType, evalMode = mode),
+          "INVALID_VARIANT_CAST")
+      }
+      checkEvaluation(
+        Cast(incompatible, objectType, evalMode = EvalMode.TRY),
+        Row(null, null, null, null))
+      checkEvaluation(Cast(Literal(parseJson("[]")), objectType, evalMode = EvalMode.TRY), null)
+    }
+  }
+
   test("nested variant to string uses the session time zone") {
     // A variant TIMESTAMP at the epoch.
     val v = Literal(new VariantVal(
@@ -1331,14 +1392,18 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkToJson(Array(primitiveHeader(UUID),
       0, 17, 34, 51, 68, 85, 102, 119, -120, -103, -86, -69, -52, -35, -18, -1),
       "\"00112233-4455-6677-8899-aabbccddeeff\"")
-    // Test cast to string. Incidentally, also test construction of UUID via VariantBuilder
-    // interface, since we can't currently do it as a Spark cast.
+    // A native UUID can be read as a string even when the UUID preview is disabled.
     val uuid = java.util.UUID.fromString("01020304-0506-0708-090a-0b0c0d0e0f10")
     val builder = new VariantBuilder(false)
     builder.appendUuid(uuid)
     val bytes = builder.result().getValue
-    checkCast(bytes, StringType,
-      "01020304-0506-0708-090a-0b0c0d0e0f10")
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      checkCast(bytes, StringType, "01020304-0506-0708-090a-0b0c0d0e0f10")
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      checkCast(bytes, UuidType, UuidUtils.toBytes(uuid))
+      checkEvaluation(Cast(Literal(uuid), VariantType), new VariantVal(bytes, emptyMetadata))
+    }
   }
 
   test("SPARK-48150: ParseJson expression nullability") {
@@ -1433,6 +1498,29 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
       """{"a":{"i":0},"b":{"a":"123","b":"true","c":"f"},"c":["123","true","f"],""" +
       """"d":{"a":{"i":132}}}""",
       toVariantObject = true)
+
+    val nestedObject = SqlObjectType(Array(StructField("x", IntegerType)))
+    val objectType = SqlObjectType(
+      Array(
+        StructField("a", IntegerType),
+        StructField("nested", nestedObject),
+        StructField("array", ArrayType(nestedObject)),
+        StructField("map", MapType(StringType, nestedObject)),
+        StructField("struct", StructType(Array(StructField("o", nestedObject)))),
+        StructField("n", StringType)))
+    val objectValue = Row(1, Row(2), Seq(Row(3), null), Map("k" -> Row(4)), Row(Row(5)), null)
+    val objectExpression = ToVariantObject(Literal.create(objectValue, objectType))
+    assert(objectExpression.checkInputDataTypes().isSuccess)
+    checkEvaluation(
+      StructsToJson(Map.empty, objectExpression),
+      """{"a":1,"array":[{"x":3},null],"map":{"k":{"x":4}},"n":null,""" +
+        """"nested":{"x":2},"struct":{"o":{"x":5}}}""")
+    checkEvaluation(
+      StructsToJson(
+        Map.empty,
+        ToVariantObject(Literal.create(Row.empty, SqlObjectType(Array.empty)))),
+      "{}")
+    checkEvaluation(ToVariantObject(Literal.create(null, objectType)), null)
 
     // to_variant_object - failure cases - non-nested types or map with non-string key
     checkFailure(1, toVariantObject = true)
@@ -1542,10 +1630,17 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkErrorInSchemaOf(Array(primitiveHeader(25)), 25)
   }
 
-  test("schema_of_variant - non-spark types") {
+  test("schema_of_variant - native UUID metadata") {
     val emptyMetadata = Array[Byte](VERSION, 0, 0)
 
-    // UUID
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      assert(!VariantGet.checkDataType(UuidType))
+      assert(!Cast.canCast(VariantType, UuidType))
+      assert(!Cast.canAnsiCast(UuidType, VariantType))
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      assert(VariantGet.checkDataType(UuidType))
+    }
     val uuidVal = Array(primitiveHeader(UUID)) ++ createArray[Byte](16, 1.toByte)
     val uuid = Literal(new VariantVal(uuidVal, emptyMetadata))
     checkEvaluation(SchemaOfVariant(uuid), s"UUID")

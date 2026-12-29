@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.classic.{DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.internal.SQLConf
@@ -593,8 +594,7 @@ private[sql] object ArrowConverters extends Logging {
       schemaString: String,
       session: SparkSession): DataFrame = {
     val schema = DataType.fromJson(schemaString).asInstanceOf[StructType]
-    // A FILE in Python local data needs the same flag as in a query.
-    TypeUtils.failIfFileTypeDisabled(schema, session.sessionState.conf)
+    TypeUtils.failIfPythonTypeDisabled(schema, session.sessionState.conf)
     toDataFrame(
       arrowBatches,
       schema,
@@ -614,6 +614,7 @@ private[sql] object ArrowConverters extends Logging {
       timeZoneId: String,
       errorOnDuplicatedFieldNames: Boolean,
       largeVarTypes: Boolean): DataFrame = {
+    UuidTypeOps.checkArrowInput(schema, session.sessionState.conf)
     val attrs = toAttributes(schema)
     val batchesInDriver = arrowBatches.toArray
     val shouldUseRDD = session.sessionState.conf

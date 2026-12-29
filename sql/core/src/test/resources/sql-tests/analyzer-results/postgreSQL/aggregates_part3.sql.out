@@ -17,6 +17,76 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+select array_agg(a order by b)
+  from (values (1,4),(2,3),(3,1),(4,2)) v(a,b)
+-- !query analysis
+Aggregate [collect_list(a#x, 0, 0, true, b#x ASC NULLS FIRST) AS collect_list(a) WITHIN GROUP (ORDER BY b ASC NULLS FIRST)#x]
++- SubqueryAlias v
+   +- Project [col1#x AS a#x, col2#x AS b#x]
+      +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select array_agg(a order by a)
+  from (values (1,4),(2,3),(3,1),(4,2)) v(a,b)
+-- !query analysis
+Aggregate [collect_list(a#x, 0, 0, true, a#x ASC NULLS FIRST) AS collect_list(a) WITHIN GROUP (ORDER BY a ASC NULLS FIRST)#x]
++- SubqueryAlias v
+   +- Project [col1#x AS a#x, col2#x AS b#x]
+      +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select array_agg(a order by a desc)
+  from (values (1,4),(2,3),(3,1),(4,2)) v(a,b)
+-- !query analysis
+Aggregate [collect_list(a#x, 0, 0, true, a#x DESC NULLS LAST) AS collect_list(a) WITHIN GROUP (ORDER BY a DESC NULLS LAST)#x]
++- SubqueryAlias v
+   +- Project [col1#x AS a#x, col2#x AS b#x]
+      +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select array_agg(b order by a desc)
+  from (values (1,4),(2,3),(3,1),(4,2)) v(a,b)
+-- !query analysis
+Aggregate [collect_list(b#x, 0, 0, true, a#x DESC NULLS LAST) AS collect_list(b) WITHIN GROUP (ORDER BY a DESC NULLS LAST)#x]
++- SubqueryAlias v
+   +- Project [col1#x AS a#x, col2#x AS b#x]
+      +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+select array_agg(distinct a order by a)
+  from (values (1),(2),(1),(3),(null),(2)) v(a)
+-- !query analysis
+Aggregate [collect_list(distinct a#x, 0, 0, true, a#x ASC NULLS FIRST) AS collect_list(DISTINCT a) WITHIN GROUP (ORDER BY a ASC NULLS FIRST)#x]
++- SubqueryAlias v
+   +- Project [col1#x AS a#x]
+      +- LocalRelation [col1#x]
+
+
+-- !query
+select array_agg(distinct a order by a desc)
+  from (values (1),(2),(1),(3),(null),(2)) v(a)
+-- !query analysis
+Aggregate [collect_list(distinct a#x, 0, 0, true, a#x DESC NULLS LAST) AS collect_list(DISTINCT a) WITHIN GROUP (ORDER BY a DESC NULLS LAST)#x]
++- SubqueryAlias v
+   +- Project [col1#x AS a#x]
+      +- LocalRelation [col1#x]
+
+
+-- !query
+select array_agg(distinct a order by a desc nulls last)
+  from (values (1),(2),(1),(3),(null),(2)) v(a)
+-- !query analysis
+Aggregate [collect_list(distinct a#x, 0, 0, true, a#x DESC NULLS LAST) AS collect_list(DISTINCT a) WITHIN GROUP (ORDER BY a DESC NULLS LAST)#x]
++- SubqueryAlias v
+   +- Project [col1#x AS a#x]
+      +- LocalRelation [col1#x]
+
+
+-- !query
 select min(unique1) filter (where unique1 > 100) from tenk1
 -- !query analysis
 Aggregate [min(unique1#x) FILTER (WHERE (unique1#x > 100)) AS min(unique1) FILTER (WHERE (unique1 > 100))#x]
