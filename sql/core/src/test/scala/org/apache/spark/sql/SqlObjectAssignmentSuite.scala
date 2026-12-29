@@ -160,8 +160,6 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         checkAnswer(spark.table("testcat.t"), row(3, 3))
       }
 
-      // These never failed, unlike an UPDATE with a WHERE, which puts the old and the new value
-      // into an IF and still fails for OBJECT types that differ in nullability (SPARK-62177).
       withTable("rowcat.ns.t") {
         sql(s"CREATE TABLE rowcat.ns.t $columns")
         sql("INSERT INTO rowcat.ns.t " +
@@ -180,6 +178,13 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         checkAnswer(
           spark.table("rowcat.ns.t"),
           Seq(Row(0L, Row(5L), Seq(Row(0L))), row(1, 1), row(2, 2)))
+        // With a WHERE, the old and the new value are the branches of an IF (SPARK-62177).
+        sql("UPDATE rowcat.ns.t SET o = object('a', 7L), l = array(object('a', 8L)) WHERE id = 1")
+        sql("UPDATE rowcat.ns.t SET o = object('a', nullif(coalesce(id, 0L) + 9L, NULL)) " +
+          "WHERE id = 0")
+        checkAnswer(
+          spark.table("rowcat.ns.t"),
+          Seq(Row(0L, Row(9L), Seq(Row(0L))), Row(1L, Row(7L), Seq(Row(8L))), row(2, 2)))
       }
     }
   }

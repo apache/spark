@@ -1662,7 +1662,7 @@ case class MapZipWith(left: Expression, right: Expression, function: Expression)
   override def checkArgumentDataTypes(): TypeCheckResult = {
     super.checkArgumentDataTypes() match {
       case TypeCheckResult.TypeCheckSuccess =>
-        if (DataTypeUtils.sameType(leftKeyType, rightKeyType)) {
+        if (DataTypeUtils.sameTypeAsNullable(leftKeyType, rightKeyType)) {
           TypeUtils.checkForOrderingExpr(leftKeyType, prettyName)
         } else {
           DataTypeMismatch(

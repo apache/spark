@@ -368,6 +368,48 @@ SET spark.sql.caseSensitive=true;
 SELECT object('A', 1) UNION ALL SELECT object('a', 1);
 SET spark.sql.caseSensitive=false;
 
+-- Expressions with several values widen each attribute in the same way (SPARK-62177).
+SELECT o, typeof(o) FROM (
+  SELECT IF(v = 1, object('a', v, 'b', 2L), object('a', 3L, 'b', NULL)) AS o FROM object_groups);
+SELECT CASE v WHEN 1 THEN object('a', v) WHEN 2 THEN NULL ELSE object('a', 1.5) END FROM object_groups;
+SELECT coalesce(object('a', 1), object('a', 2L)), nvl(NULL, object('a', NULL)),
+  nullif(object('a', 1), object('a', 1L)), nvl2(NULL, object('a', 1), object('a', 2.5));
+SELECT o, typeof(o) FROM VALUES (object('a', 1)), (object('a', 2L)), (object('a', NULL)), (NULL) AS t(o);
+SELECT array(object('a', 1), object('a', NULL), object('a', 2L)), map(1, object('a', 1), 2, object('a', 2L));
+SELECT map(object('a', 1), 'x', object('a', 2L), 'y');
+SELECT greatest(object('a', 1), object('a', 2L)), least(object('a', 1), object('a', 2L));
+SELECT object('a', v) IN (object('a', 1L), object('a', NULL)) FROM object_groups;
+SELECT object('a', v) IN (SELECT object('a', 1L)) FROM object_groups;
+SELECT lag(object('a', v), 1, object('a', 0L)) OVER (ORDER BY v) FROM object_groups;
+SELECT array_contains(array(object('a', 1)), object('a', 1L)),
+  array_position(array(object('a', 1)), object('a', 1L)),
+  array_append(array(object('a', 1)), object('a', NULL)),
+  array_insert(array(object('a', 1)), 1, object('a', 2L));
+SELECT concat(array(object('a', 1)), array(object('a', 2L))),
+  array_union(array(object('a', 1)), array(object('a', 1L), object('a', NULL))),
+  map_concat(map('k', object('a', 1)), map('l', object('a', 2L)));
+SELECT typeof(coalesce(array(object('a', 1)), array(object('a', 2L)))),
+  typeof(coalesce(named_struct('o', object('a', 1)), named_struct('o', object('a', 2L)))),
+  typeof(coalesce(object('o', object('a', 1)), object('o', object('a', 2L)))),
+  typeof(coalesce(object('A', 1), object('a', 2L)));
+-- The attribute is NOT NULL in only one of the values, or becomes it when the query is optimized.
+SELECT count(DISTINCT IF(id > 1, object('a', id), object('a', 1L))) FROM range(4);
+SELECT coalesce(object('a', v), object('a', length(o.s))) FROM object_groups WHERE v > 1;
+SELECT object('a', nullif(id, NULL)) FROM range(2);
+-- ASSERT ERROR: the names, order and number of the attributes must match.
+SELECT coalesce(object('a', 1), object('b', 1));
+SELECT IF(true, object('a', 1, 'b', 2), object('b', 2, 'a', 1));
+SELECT CASE WHEN true THEN object('a', 1) ELSE object('a', 1, 'b', 2) END;
+SELECT * FROM VALUES (object('a', 1)), (object('b', 1)) AS t(o);
+SELECT object('a', 1) IN (object('b', 1));
+SELECT array_append(array(object('a', 1)), object('b', 1));
+-- ASSERT ERROR: an OBJECT is not converted to a STRUCT.
+SELECT array(object('a', 1), named_struct('a', 1));
+SET spark.sql.caseSensitive=true;
+-- ASSERT ERROR: the names differ in case.
+SELECT coalesce(object('A', 1), object('a', 1));
+SET spark.sql.caseSensitive=false;
+
 -- PARTITION BY has the same groups as GROUP BY.
 SELECT o, v, count(*) OVER (PARTITION BY o), rank() OVER (PARTITION BY o ORDER BY v)
   FROM object_groups;

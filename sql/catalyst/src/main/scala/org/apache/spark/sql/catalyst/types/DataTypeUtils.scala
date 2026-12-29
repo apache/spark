@@ -37,6 +37,10 @@ object DataTypeUtils {
    */
   def sameType(left: DataType, right: DataType): Boolean = left.sameType(right)
 
+  /** Like [[sameType]], but also ignores the nullability of OBJECT attributes. */
+  def sameTypeAsNullable(left: DataType, right: DataType): Boolean =
+    left.sameTypeAsNullable(right)
+
   /**
    * Compares two types, ignoring nullability of ArrayType, MapType, StructType.
    */

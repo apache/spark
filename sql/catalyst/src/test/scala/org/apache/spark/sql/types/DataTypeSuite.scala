@@ -2426,4 +2426,22 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       condition = "DECIMAL_SCALE_EXCEEDS_PRECISION",
       parameters = Map("scale" -> "3", "precision" -> "2"))
   }
+
+  test("SPARK-62177: expressions accept OBJECT types that differ in nullability") {
+    def obj(name: String, nullable: Boolean): DataType =
+      SqlObjectType(Array(StructField(name, IntegerType, nullable)))
+    Seq[DataType => DataType](
+      identity, ArrayType(_), MapType(_, IntegerType), dt => SqlObjectType(Array(
+        StructField("n", StructType(Array(StructField("s", dt))))))).foreach { wrap =>
+      val (notNull, nullable) = (wrap(obj("a", nullable = false)), wrap(obj("a", nullable = true)))
+      Seq(notNull -> nullable, nullable -> notNull).foreach { case (left, right) =>
+        assert(left.sameTypeAsNullable(right))
+        assert(left.acceptsType(right))
+        // Assignments rely on these to compare the nullability.
+        assert(!left.sameType(right))
+        assert(!DataType.equalsIgnoreNullability(left, right))
+      }
+      assert(!nullable.sameTypeAsNullable(wrap(obj("b", nullable = true))))
+    }
+  }
 }

@@ -18,7 +18,7 @@ package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis._
-import org.apache.spark.sql.catalyst.expressions.{AliasHelper, CommonExpressionDef, EvalHelper, Expression, Generator, LeafExpression, Literal, OuterReference, ScalarSubquery, SubqueryExpression, Unevaluable, WindowExpression, WindowFunction}
+import org.apache.spark.sql.catalyst.expressions.{AliasHelper, Cast, CommonExpressionDef, EvalHelper, Expression, Generator, LeafExpression, Literal, OuterReference, ScalarSubquery, SubqueryExpression, Unevaluable, WindowExpression, WindowFunction}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction}
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.EvalInlineTables
@@ -41,7 +41,7 @@ import org.apache.spark.sql.types.{StringHelper, StringType, StructField, Struct
  * an [[Expand]] over a [[OneRowRelation]] instead, with one projection per row.
  */
 object EvaluateUnresolvedInlineTable extends SQLConfHelper
-  with AliasHelper with EvalHelper with CastSupport {
+  with AliasHelper with EvalHelper {
 
   def evaluate(
       plan: UnresolvedInlineTable,
@@ -222,10 +222,10 @@ object EvaluateUnresolvedInlineTable extends SQLConfHelper
           messageParameters = Map("colName" -> toSQLId(name)))
       }
       val newColumn = column.map {
-        case expr if DataTypeUtils.sameType(expr.dataType, tpe) =>
+        case expr if DataTypeUtils.sameTypeAsNullable(expr.dataType, tpe) =>
           expr
         case expr =>
-          cast(expr, tpe)
+          Cast.toCommonType(expr, tpe, Some(conf.sessionLocalTimeZone))
       }
       (StructField(name, tpe, nullable = column.exists(_.nullable)), newColumn)
     }.unzip

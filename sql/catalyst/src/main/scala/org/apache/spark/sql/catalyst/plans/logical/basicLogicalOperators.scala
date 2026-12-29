@@ -464,8 +464,7 @@ abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends Binar
     childrenResolved &&
       left.output.length == right.output.length &&
       left.output.zip(right.output).forall { case (l, r) =>
-        // `sameType` does not ignore the nullability of OBJECT attributes.
-        DataTypeUtils.sameType(l.dataType.asNullable, r.dataType.asNullable)
+        DataTypeUtils.sameTypeAsNullable(l.dataType, r.dataType)
       } && duplicateResolved
 }
 
@@ -569,7 +568,8 @@ object Union {
    * one child NOT NULL.
    */
   def areTypesCompatible(left: DataType, right: DataType): Boolean =
-    DataType.equalsStructurally(left.asNullable, right.asNullable, ignoreNullability = true)
+    DataType.equalsStructurally(left, right, ignoreNullability = true) ||
+      DataType.equalsStructurally(left.asNullable, right.asNullable, ignoreNullability = true)
 
   // updating nullability to make all the children consistent
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
@@ -2016,7 +2016,9 @@ case class Unpivot(
     // all inner values at position idx must have the same data type, ignoring nullability;
     // UnpivotTransformer merges the nullability of the values into the value column
     values.get.head.zipWithIndex.forall { case (v, idx) =>
-      values.get.tail.forall(vals => DataTypeUtils.sameType(vals(idx).dataType, v.dataType))
+      values.get.tail.forall { vals =>
+        DataTypeUtils.sameTypeAsNullable(vals(idx).dataType, v.dataType)
+      }
     }
 
 }
@@ -3559,8 +3561,20 @@ object AsOfJoin extends PredicateHelper {
       } else if (isExactlyOneStringPair(leftType, rightType)) {
         stringComparisonCommonType(leftType, rightType).isDefined
       } else {
-        TypeCoercion.findWiderTypeForTwo(leftType, rightType).isDefined
+        haveSameObjects(leftType, rightType) &&
+          TypeCoercion.findWiderTypeForTwo(leftType, rightType).isDefined
       }
+    }
+
+    /** Whether the types agree in their OBJECTs, which the join does not cast to a common type. */
+    private def haveSameObjects(
+        left: DataType,
+        right: DataType): Boolean = (left, right) match {
+      case (_: SqlObjectType, _: SqlObjectType) => DataType.equalsIgnoreFieldMetadata(left, right)
+      case (ArrayType(l, _), ArrayType(r, _)) => haveSameObjects(l, r)
+      case (StructType(l), StructType(r)) =>
+        l.zip(r).forall { case (lf, rf) => haveSameObjects(lf.dataType, rf.dataType) }
+      case _ => true
     }
 
     /** True when either operand is a STRUCT or ARRAY. */
@@ -3622,7 +3636,7 @@ object AsOfJoin extends PredicateHelper {
     /** Tightest common type (ANSI-aware), the only widening a comparison does. */
     def tightestCommonType(left: DataType, right: DataType): Option[DataType] = {
       val coercion = if (SQLConf.get.ansiEnabled) AnsiTypeCoercion else TypeCoercion
-      coercion.findTightestCommonType(left, right)
+      coercion.findTightestCommonType(left, right).filter(_ => haveSameObjects(left, right))
     }
   }
 

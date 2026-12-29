@@ -486,7 +486,9 @@ object LogicalPlanIntegrity {
   }
 
   def validateSchemaOutput(previousPlan: LogicalPlan, currentPlan: LogicalPlan): Option[String] = {
-    if (!DataTypeUtils.equalsIgnoreNullability(previousPlan.schema, currentPlan.schema)) {
+    // The types are compared as nullable to ignore the nullability of OBJECT attributes.
+    if (!DataTypeUtils.equalsIgnoreNullability(
+        previousPlan.schema.asNullable, currentPlan.schema.asNullable)) {
       Some(s"The plan output schema has changed from ${previousPlan.schema.sql} to " +
         currentPlan.schema.sql + s". The previous plan: ${previousPlan.treeString}\nThe new " +
         "plan:\n" + currentPlan.treeString)

@@ -35,6 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Elt,
   ExpectsInputTypes,
   Expression,
+  FrameLessOffsetWindowFunction,
   Greatest,
   If,
   ImplicitCastInputTypes,
@@ -289,9 +290,11 @@ abstract class TypeCoercionHelper {
           }
         case _ => None
       }
-    // Like a STRUCT, the result has no field metadata.
-    case (_: SqlObjectType, _: SqlObjectType) if DataType.equalsIgnoreFieldMetadata(t1, t2) =>
-      Some(DataType.withoutFieldMetadata(t1))
+    // Like for a STRUCT, the names must match in order, and the result has no field metadata.
+    case (SqlObjectType(fields1), SqlObjectType(fields2)) =>
+      findTypeForComplex(StructType(fields1), StructType(fields2), findTypeFunc).collect {
+        case StructType(fields) => SqlObjectType(fields)
+      }
     case _ => None
   }
 
@@ -345,17 +348,20 @@ abstract class TypeCoercionHelper {
       true
     } else {
       val head = types.head
-      types.tail.forall(e => DataTypeUtils.sameType(e, head))
+      types.tail.forall(e => DataTypeUtils.sameTypeAsNullable(e, head))
     }
   }
 
   protected def castIfNotSameType(expr: Expression, dt: DataType): Expression = {
-    if (!DataTypeUtils.sameType(expr.dataType, dt)) {
-      Cast(expr, dt)
+    if (!DataTypeUtils.sameTypeAsNullable(expr.dataType, dt)) {
+      Cast.toCommonType(expr, dt)
     } else {
       expr
     }
   }
+
+  protected def hasObject(dataType: DataType): Boolean =
+    dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
 
   // Fractional-seconds precision of the microsecond timestamp family. DATE has no time component
   // and is treated as this precision when widening (so DATE <-> micro widens to a micro type and
@@ -478,12 +484,12 @@ abstract class TypeCoercionHelper {
         if (commonTypes.length == lhs.length) {
           val castedRhs = rhs.zip(commonTypes).map {
             case (e, dt) if e.dataType != dt =>
-              Alias(Cast(e, dt).withTimeZone(conf.sessionLocalTimeZone), e.name)()
+              Alias(Cast.toCommonType(e, dt, Some(conf.sessionLocalTimeZone)), e.name)()
             case (e, _) => e
           }
           val newLhs = lhs.zip(commonTypes).map {
             case (e, dt) if e.dataType != dt =>
-              Cast(e, dt).withTimeZone(conf.sessionLocalTimeZone)
+              Cast.toCommonType(e, dt, Some(conf.sessionLocalTimeZone))
             case (e, _) => e
           }
 
@@ -609,6 +615,19 @@ abstract class TypeCoercionHelper {
           case None => l
         }
 
+      // Other defaults are cast to the type of the input, but OBJECTs get a common type.
+      case w: FrameLessOffsetWindowFunction
+          if hasObject(w.input.dataType) && hasObject(w.default.dataType) &&
+          !haveSameType(Seq(w.input.dataType, w.default.dataType)) =>
+        findWiderTypeWithoutStringPromotionForTwo(w.input.dataType, w.default.dataType)
+          .map { dt =>
+            w.mapChildren {
+              case e if (e eq w.input) || (e eq w.default) => castIfNotSameType(e, dt)
+              case offset => offset
+            }
+          }
+          .getOrElse(w)
+
       case NaNvl(l, r) if l.dataType == DoubleType && r.dataType == FloatType =>
         NaNvl(l, Cast(r, DoubleType))
       case NaNvl(l, r) if l.dataType == FloatType && r.dataType == DoubleType =>
@@ -650,7 +669,7 @@ abstract class TypeCoercionHelper {
       // Lambda function isn't resolved when the rule is executed.
       case m @ MapZipWith(left, right, function)
           if m.arguments.forall(a => MapType.acceptsType(a.dataType)) &&
-          !DataTypeUtils.sameType(m.leftKeyType, m.rightKeyType) =>
+          !DataTypeUtils.sameTypeAsNullable(m.leftKeyType, m.rightKeyType) =>
         findWiderTypeForTwo(m.leftKeyType, m.rightKeyType) match {
           case Some(finalKeyType)
               if !Cast.forceNullable(m.leftKeyType, finalKeyType) &&
@@ -776,7 +795,7 @@ abstract class TypeCoercionHelper {
         val children: Seq[Expression] = e.children.zip(e.inputTypes).map {
           case (in, expected) =>
             // If we cannot do the implicit cast, just use the original input.
-            implicitCast(in, expected).getOrElse(in)
+            castToExpectedObject(in, expected).orElse(implicitCast(in, expected)).getOrElse(in)
         }
         e.withNewChildren(children)
 
@@ -834,6 +853,20 @@ abstract class TypeCoercionHelper {
     }
 
     /**
+     * Casts an argument with an OBJECT to the expected type if that is the common type of both.
+     * Functions such as `array_contains` expect the common type of their arguments.
+     */
+    private def castToExpectedObject(
+        e: Expression,
+        expected: AbstractDataType): Option[Expression] = expected match {
+      case dt: DataType if hasObject(dt) && !DataType.equalsIgnoreFieldMetadata(e.dataType, dt) &&
+          findWiderTypeWithoutStringPromotionForTwo(dt, e.dataType)
+            .exists(DataType.equalsIgnoreFieldMetadata(_, dt)) =>
+        Some(Cast.toCommonType(e, dt))
+      case _ => None
+    }
+
+    /**
      * OBJECT compatibility in comparisons: `=`, `<=>`, `<`, `<=`, `>` and `>=` compare two OBJECT
      * values only when their attribute names match in order, after unifying corresponding
      * attribute types field-wise like STRUCT. The same holds for OBJECTs nested in the ARRAYs and
@@ -856,9 +889,6 @@ abstract class TypeCoercionHelper {
         }
       case _ => None
     }
-
-    private def hasObject(dataType: DataType): Boolean =
-      dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
 
     /** The common type of two operands with OBJECTs, which may be nested in ARRAYs and STRUCTs. */
     private def objectComparisonType(left: DataType, right: DataType): Option[DataType] = {

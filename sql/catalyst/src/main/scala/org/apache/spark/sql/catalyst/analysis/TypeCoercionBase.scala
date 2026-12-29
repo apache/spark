@@ -22,7 +22,6 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
-  Attribute,
   CaseWhen,
   Cast,
   Concat,
@@ -51,7 +50,7 @@ import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
 import org.apache.spark.sql.errors.DataTypeErrors.cannotMergeIncompatibleDataTypesError
-import org.apache.spark.sql.types.{DataType, NullType, SqlObjectType, StructType}
+import org.apache.spark.sql.types.DataType
 
 abstract class TypeCoercionBase extends TypeCoercionHelper {
 
@@ -243,7 +242,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
           // narrower anchor type. Only OBJECT attributes of the anchor can become nullable, as
           // they are nullable in the UnionLoopRefs.
           val targetTypes = s.anchor.output.zip(s.recursion.output).map { case (anchor, attr) =>
-            val widerType = findWiderColumnType(anchor.dataType, attr.dataType)
+            val widerType = findWiderTypeForTwo(anchor.dataType, attr.dataType)
             if (!widerType.exists(isRecursiveCteType(_, anchor.dataType))) {
               throw cannotMergeIncompatibleDataTypesError(anchor.dataType, attr.dataType)
             }
@@ -266,33 +265,12 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
     /**
      * Whether two columns with compatible types need casts because the nullability of OBJECT
      * attributes differs. The operator would be resolved without them, but the optimizer moves
-     * expressions into the children of a union, and there e.g. a coalesce of OBJECTs is only valid
-     * if the column has the common type.
+     * expressions into the children of a union, and these expressions were analyzed for a column
+     * of the common type.
      */
     private[analysis] def needsNullabilityCast(left: DataType, right: DataType): Boolean =
       !DataType.equalsStructurally(left, right, ignoreNullability = true) &&
-        findWiderColumnType(left, right).isDefined
-
-    private def hasObject(dataType: DataType): Boolean =
-      dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
-
-    /**
-     * The common type of two columns of a set operation. Two OBJECTs, also nested ones, have one
-     * if their attributes have the same names in the same order, and it is found like the one of
-     * two STRUCTs: attribute by attribute, and nullable if either side is. `findWiderTypeForTwo`
-     * does not convert OBJECTs, as other expressions do not support that yet (SPARK-62177).
-     */
-    private[analysis] def findWiderColumnType(left: DataType, right: DataType): Option[DataType] = {
-      (left, right) match {
-        case (SqlObjectType(l), SqlObjectType(r)) =>
-          findTypeForComplex(StructType(l), StructType(r), findWiderColumnType).collect {
-            case StructType(fields) => SqlObjectType(fields)
-          }
-        case _ =>
-          findWiderTypeForTwo(left, right)
-            .orElse(findTypeForComplex(left, right, findWiderColumnType))
-      }
-    }
+        findWiderTypeForTwo(left, right).isDefined
 
     /**
      * Whether a column of a recursive CTE can have the type `widerType`. This is only the type of
@@ -301,15 +279,6 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
     private[analysis] def isRecursiveCteType(widerType: DataType, anchorType: DataType): Boolean =
       widerType == anchorType ||
         (hasObject(anchorType) && Union.areTypesCompatible(widerType, anchorType))
-
-    /** Casts a column to the common type. */
-    private[analysis] def castColumn(column: Attribute, dataType: DataType): Cast = {
-      val cast = Cast(column, dataType, Some(conf.sessionLocalTimeZone))
-      if (hasObject(dataType)) {
-        cast.setTagValue(Cast.OBJECT_COMPARISON, ())
-      }
-      cast
-    }
 
     /** Build new children with the widest types for each attribute among all the children */
     private def buildNewChildrenWithWiderTypes(
@@ -339,14 +308,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       if (attrIndex >= children.head.output.length) return castedTypes.toSeq
 
       // For the attrIndex-th attribute, find the widest type
-      val types = children.map(_.output(attrIndex).dataType)
-      val widenTypeOpt = if (types.exists(hasObject)) {
-        types.foldLeft[Option[DataType]](Some(NullType)) { (widened, dataType) =>
-          widened.flatMap(findWiderColumnType(_, dataType))
-        }
-      } else {
-        findWiderCommonType(types)
-      }
+      val widenTypeOpt = findWiderCommonType(children.map(_.output(attrIndex).dataType))
       castedTypes.enqueue(widenTypeOpt)
       getWidestTypes(children, attrIndex + 1, castedTypes)
     }
@@ -369,7 +331,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
         case (e, Some(dt)) if e.dataType != dt =>
           changed = true
           val metadata = if (isUnion) Union.coercionCastMetadata(e, dt) else None
-          Alias(castColumn(e, dt), e.name)(explicitMetadata = metadata)
+          Alias(Cast.toCommonType(e, dt, Some(conf.sessionLocalTimeZone)), e.name)(
+            explicitMetadata = metadata)
         case (e, _) => e
       }
       if (changed) {
