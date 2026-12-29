@@ -511,8 +511,14 @@ sealed abstract class FrameLessOffsetWindowFunction
     }
   }
 
-  override def inputTypes: Seq[AbstractDataType] =
-    Seq(AnyDataType, IntegerType, TypeCollection(dataType, NullType))
+  override def inputTypes: Seq[AbstractDataType] = {
+    // A default that differs only in nullability, or in the case of STRUCT field names, needs no
+    // cast.
+    val defaultType =
+      if (DataTypeUtils.sameTypeAsNullable(input.dataType, default.dataType)) default.dataType
+      else dataType
+    Seq(AnyDataType, IntegerType, TypeCollection(defaultType, NullType))
+  }
 
   override def toString: String = s"$prettyName($input, $offset, $default)"
 }

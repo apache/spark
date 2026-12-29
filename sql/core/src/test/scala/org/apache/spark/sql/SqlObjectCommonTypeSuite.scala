@@ -346,6 +346,10 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
         check("array(object('a', CAST(id AS INT)))", "array(object('a', 7L), object('a', NULL))",
           ArrayType(a(IntegerType), containsNull = false), Seq(Row(7), Row(null)), Seq(Row(0)))
         check("object('a', id)", "NULL", a(LongType, nullable = false), null, Row(0L))
+        // The case of STRUCT field names around an OBJECT does not matter.
+        check("named_struct('s', object('a', nullif(id, 0L)))",
+          "named_struct('S', object('a', 5L))",
+          new StructType().add("s", a(LongType), nullable = false), Row(Row(5L)), Row(Row(null)))
         def query(value: String, default: String): String =
           s"SELECT lag(object('a', $value), 1, $default) OVER (ORDER BY id) FROM range(2)"
         val tooLarge = query("CAST(id AS INT)", "object('a', 3000000000L)")
@@ -360,7 +364,9 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
           "id" -> "object('a', id, 'b', id)",
           "id" -> "object('a', 'x')",
           "id" -> "named_struct('a', id)",
-          "named_struct('x', id)" -> "object('a', named_struct('y', id))"
+          "named_struct('x', id)" -> "object('a', named_struct('y', id))",
+          "DATE'2020-01-01'" -> "object('a', TIME'10:11:12')",
+          "TIME'10:11:12'" -> "object('a', DATE'2020-01-01')"
         ).foreach { case (value, default) =>
           checkFails(query(value, default), "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
         }
@@ -369,8 +375,22 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
         withTempView("strings") {
           sql("CREATE TEMPORARY VIEW strings AS SELECT 'x' COLLATE UTF8_LCASE AS l, " +
             "'x' COLLATE UNICODE AS u")
-          checkFails("SELECT lag(object('a', l), 1, object('a', u)) OVER (ORDER BY l) FROM strings",
-            "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+          // The default gets the collation of the value.
+          Seq("u" -> "x", "'zz'" -> "zz").foreach { case (default, expected) =>
+            checkQuery(
+              s"SELECT lag(object('a', l), 1, object('a', $default)) OVER (ORDER BY l) " +
+                "FROM strings",
+              a(StringType("UTF8_LCASE"), nullable = false), Row(expected))
+          }
+        }
+        // A timestamp with nanoseconds does not lose digits or its time of day.
+        withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+          val nanos = "TIMESTAMP_NTZ'2020-05-05 10:11:12.123456789'"
+          Seq("DATE'2020-01-01'", "TIME'10:11:12'", "TIMESTAMP_NTZ'2020-01-01 00:00:00'")
+            .foreach { value =>
+              checkFails(query(value, s"object('a', $nanos)"),
+                "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+            }
         }
       }
     }
