@@ -126,23 +126,24 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
       master: BlockManagerMaster = this.master,
       transferService: Option[BlockTransferService] = Option.empty,
       testConf: Option[SparkConf] = None,
-      shuffleManager: ShuffleManager = shuffleManager): BlockManager = {
+      shuffleManager: ShuffleManager = shuffleManager,
+      serializerManager: Option[SerializerManager] = None): BlockManager = {
     val bmConf = testConf.map(_.setAll(conf.getAll)).getOrElse(conf)
     bmConf.set(TEST_MEMORY, maxMem)
     bmConf.set(MEMORY_OFFHEAP_SIZE, maxMem)
-    if(maxMem > 0) {
+    if (maxMem > 0) {
       bmConf.set(MEMORY_OFFHEAP_ENABLED, true)
     }
-    val serializer = new KryoSerializer(bmConf)
     val encryptionKey = if (bmConf.get(IO_ENCRYPTION_ENABLED)) {
       Some(CryptoStreamUtils.createKey(bmConf))
     } else {
       None
     }
     val bmSecurityMgr = new SecurityManager(bmConf, encryptionKey)
-    val serializerManager = new SerializerManager(serializer, bmConf, encryptionKey)
+    val serializerMgr = serializerManager.getOrElse(
+      new SerializerManager(serializer, bmConf, encryptionKey))
     val transfer = transferService.getOrElse(new NettyBlockTransferService(
-      bmConf, securityMgr, serializerManager, "localhost", "localhost", 0, 1))
+      bmConf, securityMgr, serializerMgr, "localhost", "localhost", 0, 1))
     val memManager = UnifiedMemoryManager(bmConf, numCores = 1)
     val externalShuffleClient = if (bmConf.get(config.SHUFFLE_SERVICE_ENABLED)) {
       val transConf = SparkTransportConf.fromSparkConf(bmConf, "shuffle", 0)
@@ -151,7 +152,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     } else {
       None
     }
-    val blockManager = new BlockManager(name, rpcEnv, master, serializerManager, bmConf,
+    val blockManager = new BlockManager(name, rpcEnv, master, serializerMgr, bmConf,
       memManager, mapOutputTracker, shuffleManager, transfer, bmSecurityMgr, externalShuffleClient)
     memManager.setMemoryStore(blockManager.memoryStore)
     allStores += blockManager
@@ -1374,16 +1375,8 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
 
   test("block store put failure") {
     // Use Java serializer so we can create an unserializable error.
-    conf.set(TEST_MEMORY, 1200L)
     val serializerManager = new SerializerManager(new JavaSerializer(conf), conf)
-    val transfer = new NettyBlockTransferService(
-      conf, securityMgr, serializerManager, "localhost", "localhost", 0, 1)
-    val memoryManager = UnifiedMemoryManager(conf, numCores = 1)
-    val store = new BlockManager(SparkContext.DRIVER_IDENTIFIER, rpcEnv, master,
-      serializerManager, conf, memoryManager, mapOutputTracker,
-      shuffleManager, transfer, securityMgr, None)
-    allStores += store
-    store.initialize("app-id")
+    val store = makeBlockManager(1200L, serializerManager = Some(serializerManager))
 
     // The put should fail since a1 is not serializable.
     class UnserializableClass
@@ -1421,23 +1414,8 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
   ).foreach { case (name, storageLevel) =>
     encryptionTest(s"test putBlockDataAsStream with $name") { conf =>
       conf.set(RDD_COMPRESS, false)
-      init(conf)
-      val ioEncryptionKey =
-        if (conf.get(IO_ENCRYPTION_ENABLED)) Some(CryptoStreamUtils.createKey(conf)) else None
-      val securityMgr = new SecurityManager(conf, ioEncryptionKey)
-      val serializerManager = new SerializerManager(serializer, conf, ioEncryptionKey)
-      val transfer = new NettyBlockTransferService(
-        conf, securityMgr, serializerManager, "localhost", "localhost", 0, 1)
-      val memoryManager = UnifiedMemoryManager(conf, numCores = 1)
-      val blockManager = new BlockManager(SparkContext.DRIVER_IDENTIFIER, rpcEnv, master,
-        serializerManager, conf, memoryManager, mapOutputTracker,
-        shuffleManager, transfer, securityMgr, None)
-      try {
-        blockManager.initialize("app-id")
-        testPutBlockDataAsStream(blockManager, storageLevel)
-      } finally {
-        blockManager.stop()
-      }
+      val blockManager = makeBlockManager(1000L, testConf = Some(conf))
+      testPutBlockDataAsStream(blockManager, storageLevel)
     }
   }
 
@@ -2347,16 +2325,9 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
 
     case class User(id: Long, name: String)
 
-    conf.set(TEST_MEMORY, 1200L)
     val serializerManager = new SerializerManager(kryoSerializerWithDiskCorruptedInputStream, conf)
-    val transfer = new NettyBlockTransferService(
-      conf, securityMgr, serializerManager, "localhost", "localhost", 0, 1)
-    val memoryManager = UnifiedMemoryManager(conf, numCores = 1)
-    val store = new BlockManager(SparkContext.DRIVER_IDENTIFIER, rpcEnv, master,
-      serializerManager, conf, memoryManager, mapOutputTracker,
-      shuffleManager, transfer, securityMgr, None)
-    allStores += store
-    store.initialize("app-id")
+    val store = makeBlockManager(1200L, serializerManager = Some(serializerManager))
+
     store.putSingle("my-block-id", new Array[User](300), StorageLevel.MEMORY_AND_DISK)
 
     val kryoException = intercept[KryoException] {
@@ -2371,17 +2342,10 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
   private def putBlockWithFailingDiskRead(
       blockId: BlockId,
       readFailure: () => Throwable): BlockManager = {
-    conf.set(TEST_MEMORY, 1200L)
     val serializerManager = new SerializerManager(
       createKryoSerializerWithDiskCorruptedInputStream(readFailure), conf)
-    val transfer = new NettyBlockTransferService(
-      conf, securityMgr, serializerManager, "localhost", "localhost", 0, 1)
-    val memoryManager = UnifiedMemoryManager(conf, numCores = 1)
-    val store = new BlockManager(SparkContext.DRIVER_IDENTIFIER, rpcEnv, master,
-      serializerManager, conf, memoryManager, mapOutputTracker,
-      shuffleManager, transfer, securityMgr, None)
-    allStores += store
-    store.initialize("app-id")
+    val store = makeBlockManager(1200L, serializerManager = Some(serializerManager))
+
     // An object array, so the block uses the test serializer (primitive arrays get the
     // SerializerManager's own Kryo). Too large for the 1200-byte memory store: disk only.
     case class Record(id: Long, name: String)
@@ -2484,16 +2448,8 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     val kryoSerializerWithDiskCorruptedInputStream
       = createKryoSerializerWithDiskCorruptedInputStream()
 
-    conf.set(TEST_MEMORY, 1200L)
     val serializerManager = new SerializerManager(kryoSerializerWithDiskCorruptedInputStream, conf)
-    val transfer = new NettyBlockTransferService(
-      conf, securityMgr, serializerManager, "localhost", "localhost", 0, 1)
-    val memoryManager = UnifiedMemoryManager(conf, numCores = 1)
-    val store = new BlockManager(SparkContext.DRIVER_IDENTIFIER, rpcEnv, master,
-      serializerManager, conf, memoryManager, mapOutputTracker,
-      shuffleManager, transfer, securityMgr, None)
-    allStores += store
-    store.initialize("app-id")
+    val store = makeBlockManager(1200L, serializerManager = Some(serializerManager))
 
     val blockId = RDDBlockId(0, 0)
     val bytes = Array.tabulate[Byte](1000)(_.toByte)
