@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FUNC_ALIAS
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, ClusterBySpec}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AnyValue, First, Last}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.expressions.variant.{ObjectExtraction, VariantPathParser}
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
 import org.apache.spark.sql.catalyst.plans._
@@ -45,7 +46,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PARAMETER, UNRESOLVED_IDENTIFIER}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, CollationFactory, DateTimeConstants, DateTimeUtils, EvaluateUnresolvedInlineTable, IntervalUtils, WriteDistributionAndOrdering}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, CollationFactory, DateTimeConstants, DateTimeUtils, EvaluateUnresolvedInlineTable, IntervalUtils, UuidUtils, WriteDistributionAndOrdering}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{convertSpecialDate, convertSpecialTimestamp, convertSpecialTimestampNTZ, fractionalSecondsDigits, getZoneId, stringToDate, stringToTime, stringToTimestamp, stringToTimestampLTZNanos, stringToTimestampNTZNanos, stringToTimestampWithoutTimeZone}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, ChangelogContext, PathElement, SupportsNamespaces, TableCatalog, TableWritePrivilege, WriteDistributionMode}
 import org.apache.spark.sql.connector.catalog.ChangelogRange.{TimestampRange, UnboundedRange, VersionRange}
@@ -4308,6 +4309,18 @@ class AstBuilder extends DataTypeAstBuilder
     CreateStruct.create(ctx.argument.asScala.map(expression).toSeq)
   }
 
+  override def visitObjectConstructor(ctx: ObjectConstructorContext): Expression = withOrigin(ctx) {
+    val constructor = ctx.objectConstructorExpression
+    val values = constructor.values.asScala.map(expression).toSeq
+    if (values.exists(_.isInstanceOf[Star])) {
+      operationNotAllowed("Star is not allowed in OBJECT constructors", ctx)
+    }
+    val names = constructor.names.asScala.map(getIdentifierText).toSeq
+    val args = names.zip(values).flatMap { case (name, value) => Seq(Literal(name), value) }
+    // Resolve the built-in under the active session rather than validating during parsing.
+    UnresolvedFunction(Seq("system", "builtin", "object"), args, isDistinct = false)
+  }
+
   /**
    * Create a [[First]] expression.
    */
@@ -5095,7 +5108,6 @@ class AstBuilder extends DataTypeAstBuilder
    * {{{
    *   [TYPE] '[VALUE]'
    * }}}
-   * Currently Date, Timestamp, Interval and Binary typed literals are supported.
    */
   override def visitTypeConstructor(ctx: TypeConstructorContext): Literal = withOrigin(ctx) {
     // Type constructor uses a single string literal (no coalescing, no parameter markers)
@@ -5217,6 +5229,8 @@ class AstBuilder extends DataTypeAstBuilder
         } else {
           Literal(interval, CalendarIntervalType)
         }
+      case UUID if conf.isUuidTypeEnabled =>
+        toLiteral(UuidUtils.parseOptional, UuidType)
       case BINARY_HEX =>
         try {
           Literal(Hex.unhex(value), BinaryType)
@@ -5227,10 +5241,11 @@ class AstBuilder extends DataTypeAstBuilder
             throw ex
         }
       case _ =>
+        val supportedTypes =
+          Seq("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME")
         throw QueryParsingErrors.literalValueTypeUnsupportedError(
           unsupportedType = ctx.literalType.getText,
-          supportedTypes =
-            Seq("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME"),
+          supportedTypes = if (conf.isUuidTypeEnabled) supportedTypes :+ "UUID" else supportedTypes,
           ctx)
     }
   }
@@ -8438,7 +8453,15 @@ class AstBuilder extends DataTypeAstBuilder
       DefaultValueExpression(Literal(null, dataTypeOpt.get), "null")
     } else {
       val default = visitVariableDefaultExpression(ctx.variableDefaultExpression())
-      dataTypeOpt.map { dt => default.copy(child = Cast(default.child, dt)) }.getOrElse(default)
+      dataTypeOpt.map { dt =>
+        val value = AssertNestedNotNull.assign(dt, path = Nil) { nullableType =>
+          val cast = Cast(default.child, nullableType)
+          // The analyzer adds the case sensitivity, see `Cast.recordCaseSensitivity`.
+          cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+          cast
+        }
+        default.copy(child = value)
+      }.getOrElse(default)
     }
     CreateVariable(
       ctx.identifierReferences.asScala.map { identifierReference =>
@@ -8449,7 +8472,8 @@ class AstBuilder extends DataTypeAstBuilder
           withOrigin(identifierReference) { UnresolvedIdentifier(parts) })
       }.toSeq,
       defaultExpression,
-      ctx.REPLACE() != null
+      ctx.REPLACE() != null,
+      isTypeInferred = dataTypeOpt.isEmpty
     )
   }
 

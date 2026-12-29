@@ -55,6 +55,38 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(first !== differentSqlType)
   }
 
+  test("SPARK-62184: comparisons of OBJECT types ignore only field metadata") {
+    val metadata = new MetadataBuilder().putString("comment", "c").build()
+    def struct(name: String, nullable: Boolean, metadata: Metadata): DataType =
+      StructType(Array(StructField(name, IntegerType, nullable, metadata)))
+    def obj(name: String, nullable: Boolean, metadata: Metadata): DataType =
+      SqlObjectType(Array(StructField(name, IntegerType, nullable, metadata)))
+    def inObject(dt: DataType): DataType = SqlObjectType(Array(StructField("n", dt)))
+    val wrappers = Seq[DataType => DataType](
+      identity, inObject, dt => ArrayType(dt), dt => MapType(StringType, dt),
+      dt => inObject(ArrayType(dt)))
+    val comparisons = Seq[(DataType, DataType) => Boolean](
+      DataType.equalsIgnoreNullability,
+      DataType.equalsIgnoreCaseAndNullability,
+      DataType.equalsIgnoreCompatibleNullability,
+      DataType.equalsStructurally(_, _, ignoreNullability = true),
+      DataType.equalsStructurally(_, _, ignoreNullability = false))
+    val cases = wrappers.map(w => (n: String, b: Boolean, m: Metadata) => w(obj(n, b, m))) :+
+      ((n: String, b: Boolean, m: Metadata) => inObject(struct(n, b, m)))
+    for (dt <- cases; compare <- comparisons) {
+      val from = dt("a", true, Metadata.empty)
+      assert(from !== dt("a", true, metadata))
+      assert(compare(from, dt("a", true, metadata)), from)
+      // The names and the nullability must match, also those of a STRUCT in an OBJECT.
+      assert(!compare(from, dt("b", true, Metadata.empty)), from)
+      assert(!compare(from, dt("A", true, Metadata.empty)), from)
+      assert(!compare(from, dt("a", false, Metadata.empty)), from)
+    }
+    val (left, right) = (obj("a", true, metadata), obj("a", true, Metadata.empty))
+    assert(StructType.unionLikeMerge(left, right) === left)
+    assert(StructType.unionLikeMerge(right, left) === right)
+  }
+
   test("construct an ArrayType") {
     val array = ArrayType(StringType)
 
@@ -65,6 +97,40 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     val map = MapType(StringType, IntegerType)
 
     assert(MapType(StringType, IntegerType, true) === map)
+  }
+
+  test("SPARK-63364: merge OBJECT types that differ in nullability") {
+    def objectType(name: String, nullable: Boolean, innerNullable: Boolean): DataType =
+      SqlObjectType(Array(
+        StructField(name, IntegerType, nullable),
+        StructField("s", new StructType().add("i", IntegerType, innerNullable), !nullable)))
+    val left = objectType("a", nullable = true, innerNullable = false)
+    val right = objectType("a", nullable = false, innerNullable = true)
+    val merged = SqlObjectType(Array(
+      StructField("a", IntegerType), StructField("s", new StructType().add("i", IntegerType))))
+    assert(StructType.unionLikeMerge(left, right) === merged)
+    assert(StructType.unionLikeMerge(ArrayType(left, false), ArrayType(right, false)) ===
+      ArrayType(merged, false))
+    intercept[SparkException] {
+      StructType.unionLikeMerge(left, objectType("b", nullable = true, innerNullable = false))
+    }
+    // Nested types inside the attributes are merged, too.
+    Seq[(DataType, Boolean) => DataType](
+      ArrayType(_, _),
+      MapType(StringType, _, _),
+      (dt, nullable) => MapType(dt, StringType, nullable),
+      (dt, nullable) => SqlObjectType(Array(StructField("o", dt, nullable)))
+    ).foreach { nest =>
+      def nested(dt: DataType, nullable: Boolean): DataType =
+        SqlObjectType(Array(StructField("n", nest(dt, nullable), nullable = false)))
+      val (l, r) = (nested(left, nullable = false), nested(right, nullable = true))
+      assert(StructType.unionLikeMerge(l, r) === nested(merged, nullable = true))
+      assert(StructType.unionLikeMerge(r, l) === nested(merged, nullable = true))
+    }
+    // Equal types are not merged by name, which fails for names that differ only in case.
+    val equal = SqlObjectType(
+      Array(StructField("s", new StructType().add("x", IntegerType).add("X", StringType))))
+    assert(StructType.merge(equal, equal, caseSensitive = false) === equal)
   }
 
   test("construct a SqlObjectType") {
@@ -101,6 +167,31 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       "object<o:object<a:int,b:int,... 1 more fields>>")
   }
 
+  test("SPARK-62159: treeString shows the fields of an OBJECT") {
+    val inner = SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))
+    val schema = new StructType()
+      .add("o", SqlObjectType(Array(
+        StructField("s", new StructType().add("i", inner)),
+        StructField("arr", ArrayType(inner)))))
+      .add("e", SqlObjectType(Array.empty))
+    assert(schema.treeString ===
+      """root
+        | |-- o: object (nullable = true)
+        | |    |-- s: struct (nullable = true)
+        | |    |    |-- i: object (nullable = true)
+        | |    |    |    |-- x: integer (nullable = false)
+        | |    |-- arr: array (nullable = true)
+        | |    |    |-- element: object (containsNull = true)
+        | |    |    |    |-- x: integer (nullable = false)
+        | |-- e: object (nullable = true)
+        |""".stripMargin)
+    assert(schema.treeString(1) ===
+      """root
+        | |-- o: object (nullable = true)
+        | |-- e: object (nullable = true)
+        |""".stripMargin)
+  }
+
   test("SPARK-62155: DataType.fromDDL creates OBJECT only when enabled; fromJson is ungated") {
     val objectType = SqlObjectType(Array(
       StructField("a", IntegerType, nullable = false),
@@ -122,6 +213,69 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       assert(DataType.fromJson(objectType.json) === objectType)
     }
   }
+
+  test("SPARK-62156: OBJECT attribute names must be non-empty and unique") {
+    val a = StructField("a", IntegerType)
+    val b = StructField("b", IntegerType)
+    // The constructor rules do not depend on the session.
+    for (enabled <- Seq("true", "false"); caseSensitive <- Seq("true", "false")) {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> enabled,
+          SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        def checkDuplicate(f: => Any): Unit = checkError(
+          exception = intercept[AnalysisException](f),
+          condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+          parameters = Map(
+            "attributeName" -> "`a`", "objectType" -> "\"OBJECT<a: INT, a: INT>\""))
+        def checkEmpty(f: => Any): Unit = checkError(
+          exception = intercept[AnalysisException](f),
+          condition = "OBJECT_EMPTY_ATTRIBUTE_NAME",
+          parameters = Map(
+            "attributePosition" -> "2", "objectType" -> "\"OBJECT<a: INT, ``: INT>\""))
+        val valid = SqlObjectType(Array(a, b))
+        checkDuplicate(SqlObjectType(Array(a, a)))
+        checkDuplicate(new SqlObjectType(Array(a, a)))
+        checkDuplicate(valid.copy(fields = Array(a, a)))
+        checkDuplicate(DataType.fromJson(valid.json.replace("\"b\"", "\"a\"")))
+        checkEmpty(SqlObjectType(Array(a, StructField("", IntegerType))))
+        checkEmpty(DataType.fromJson(valid.json.replace("\"b\"", "\"\"")))
+        assert(SqlObjectType(Array.empty).fields.isEmpty)
+        // STRUCT is unchanged: duplicate and empty field names are still allowed.
+        assert(StructType(Seq(a, a, StructField("", IntegerType))).length === 3)
+      }
+    }
+  }
+
+  test("SPARK-62156: OBJECT attributes that differ in case can be restored in any session") {
+    val mixed = SqlObjectType(Array(StructField("a", IntegerType), StructField("A", IntegerType)))
+    val schema = StructType(Seq(StructField("o", mixed)))
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        assert(DataType.fromJson(schema.json) === schema)
+        assert(mixed.copy() === mixed)
+        assert(mixed.asNullable === mixed)
+        assert(mixed.transformRecursively { case IntegerType => LongType } ===
+          SqlObjectType(Array(StructField("a", LongType), StructField("A", LongType))))
+      }
+    }
+  }
+
+  // scalastyle:off nonascii
+  test("SPARK-62156: OBJECT duplicate attributes follow the resolver") {
+    // LONG S equalsIgnoreCase "s", but its lower case form is still LONG S.
+    Seq(("a", "A"), ("\u017f", "s")).foreach { case (first, second) =>
+      val objectType = SqlObjectType(
+        Array(StructField(first, IntegerType), StructField(second, IntegerType)))
+      objectType.checkAttributeNames(caseSensitive = true)
+      checkError(
+        exception = intercept[AnalysisException](
+          objectType.checkAttributeNames(caseSensitive = false)),
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        parameters = Map(
+          "attributeName" -> s"`$second`", "objectType" -> ("\"" + objectType.sql + "\"")))
+    }
+  }
+  // scalastyle:on nonascii
 
   test("StructLike extracts STRUCT and OBJECT layouts") {
     val fields = Array(StructField("a", IntegerType))

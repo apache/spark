@@ -108,15 +108,17 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     )
   }
 
-  def invalidInputSyntaxForBooleanError(
+  def invalidInputSyntaxForCastError(
       s: UTF8String,
+      from: DataType,
+      to: DataType,
       context: QueryContext): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "CAST_INVALID_INPUT",
       messageParameters = Map(
         "expression" -> toSQLValue(s, StringType),
-        "sourceType" -> toSQLType(StringType),
-        "targetType" -> toSQLType(BooleanType),
+        "sourceType" -> toSQLType(from),
+        "targetType" -> toSQLType(to),
         "ansiConfig" -> toSQLConf("spark.sql.ansi.enabled")),
       context = getQueryContext(context),
       summary = getSummary(context))
@@ -298,6 +300,29 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
   def fileRefWriteUnauthorizedError(path: String, cause: Throwable): Throwable = {
     new SparkRuntimeException(
       errorClass = "FILE_TYPE_WRITE_ERROR.WRITE_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def toFileNotExistsError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "TO_FILE_ERROR.FILE_NOT_EXISTS",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def toFileFailedToReadError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "TO_FILE_ERROR.FAILED_TO_READ_FILE",
+      messageParameters = Map(
+        "path" -> path,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def toFileReadUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "TO_FILE_AUTHORIZATION_ERROR.READ_UNAUTHORIZED",
       messageParameters = Map("path" -> path),
       cause = cause)
   }
@@ -1655,7 +1680,7 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map(
         "badRecord" -> recordStr,
         "failFastMode" -> FailFastMode.name,
-        "fieldName" -> toSQLId(fieldName),
+        "fieldName" -> toSQLId(Seq(fieldName)),
         "fieldValue" -> toSQLValue(fieldValue, StringType),
         "inputType" -> StringType.toString,
         "targetType" -> dataType.toString))
@@ -3086,6 +3111,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map("keyType" -> toSQLType(keyType)))
   }
 
+  def unsupportedJsonValueTypeError(dataType: DataType): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_VALUE_TYPE",
+      messageParameters = Map("dataType" -> toSQLType(dataType)))
+  }
+
   /**
    * Restricting CHAR/VARCHAR XML map keys is a parser limitation (SQLSTATE 0A000),
    * but this is a SparkRuntimeException so XML parse modes can handle it: PERMISSIVE
@@ -4123,8 +4154,8 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
 
   def gapFillOverflowError(context: QueryContext): SparkArithmeticException = {
     new SparkArithmeticException(
-      errorClass = "DATETIME_OVERFLOW",
-      messageParameters = Map("operation" -> "compute GAP FILL bin starts"),
+      errorClass = "GAP_FILL_DATETIME_OVERFLOW",
+      messageParameters = Map.empty,
       context = getQueryContext(context),
       summary = getSummary(context))
   }
@@ -4189,6 +4220,54 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkRuntimeException(
       errorClass = s"DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.$errorSubClass",
       messageParameters = Map("table" -> toSQLFreeFormId(table)) ++ messageParameters)
+  }
+
+  /**
+   * An external lookup join node with a join type that its formation never produces. The type is
+   * named by `toString`, because `JoinType.sql` throws for some types, such as `ExistenceJoin`.
+   */
+  def unexpectedExternalLookupJoinTypeError(joinType: JoinType): SparkException = {
+    new SparkException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.UNEXPECTED_JOIN_TYPE",
+      messageParameters = Map("joinType" -> joinType.toString),
+      cause = null)
+  }
+
+  /** The null-safe flags of an external lookup join do not match its lookup parameters. */
+  def externalLookupNullSemanticsMismatchError(
+      numParameters: Int,
+      numNullSemantics: Int): SparkException = {
+    new SparkException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.NULL_SEMANTICS_MISMATCH",
+      messageParameters = Map(
+        "numParameters" -> numParameters.toString,
+        "numNullSemantics" -> numNullSemantics.toString),
+      cause = null)
+  }
+
+  /**
+   * The output of an external lookup join, or of one of its batches, read past its end. It is a
+   * NoSuchElementException, as the contract of `Iterator.next()` requires.
+   */
+  def externalLookupJoinOutputExhaustedError(): SparkNoSuchElementException = {
+    new SparkNoSuchElementException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.OUTPUT_EXHAUSTED",
+      messageParameters = Map.empty)
+  }
+
+  /** The empty result cursor of an external lookup join read past its end. */
+  def externalLookupCursorExhaustedError(): SparkNoSuchElementException = {
+    new SparkNoSuchElementException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.CURSOR_EXHAUSTED",
+      messageParameters = Map.empty)
+  }
+
+  /** An external lookup reader used after it was closed. */
+  def externalLookupReaderClosedError(): SparkException = {
+    new SparkException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+      messageParameters = Map.empty,
+      cause = null)
   }
 
   /**

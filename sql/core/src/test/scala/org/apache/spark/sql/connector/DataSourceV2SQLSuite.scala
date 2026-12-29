@@ -1689,6 +1689,31 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62609: a static UUID partition uses the declared partition type") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+      val compact = "00112233445566778899AABBCCDDEEFF"
+      val t = "testcat.uuid_partition"
+      withTable(t) {
+        sql(s"CREATE TABLE $t (i BIGINT, p UUID) PARTITIONED BY (p)")
+        for (policy <- Seq("ANSI", "STRICT")) {
+          withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> policy) {
+            val e = intercept[SparkRuntimeException] {
+              sql(s"INSERT INTO $t PARTITION (p='not-a-uuid') SELECT 1L")
+            }
+            assert(e.getCondition == "CAST_INVALID_INPUT", e)
+            checkAnswer(sql(s"SELECT * FROM $t"), Nil)
+          }
+        }
+        sql(s"INSERT INTO $t PARTITION (p='$compact') SELECT 1L")
+        checkAnswer(sql(s"SELECT * FROM $t"), Row(1L, id))
+        intercept[AnalysisException] {
+          sql(s"INSERT INTO $t SELECT 2L, '$compact'")
+        }
+      }
+    }
+  }
+
   test("insertInto: static partition column name should not be used in the column list") {
     withTable("t") {
       sql(s"CREATE TABLE t(i STRING, c string) USING $v2Format PARTITIONED BY (c)")
@@ -2993,6 +3018,31 @@ class DataSourceV2SQLSuiteV1Filter
             parameters = Map("table" -> t, "filters" -> "[EXTRACT(HOUR FROM ts) = 21]"))
         }
         assert(spark.table(t).count() === 2)
+      }
+    }
+  }
+
+  test("SPARK-62936: DeleteFrom: a decimal division condition is not translated") {
+    // The condition has to reach the source, which would divide with its own scale, so the
+    // DELETE fails and deletes nothing.
+    val t = s"${catalogAndNamespace}tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, d decimal(10, 2)) USING foo")
+      sql(s"INSERT INTO $t VALUES (1L, 2.50)")
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        val error = analysisException(s"DELETE FROM $t WHERE d / 3 = 0.833333")
+        assert(error.getCondition == "_LEGACY_ERROR_TEMP_1109")
+        assert(error.getMessageParameters.get("f").matches("""\(\(d#\d+ / 3\) = 0\.833333\)"""))
+        assert(spark.table(t).count() === 1)
+        // The legacy conf hands the condition to the table, which does not support it.
+        withSQLConf(
+            SQLConf.LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE.key -> "true") {
+          checkError(
+            exception = analysisException(s"DELETE FROM $t WHERE d / 3 = 0.833333"),
+            condition = "_LEGACY_ERROR_TEMP_1110",
+            parameters = Map("table" -> t, "filters" -> "[(d / 3) = 0.833333]"))
+        }
+        assert(spark.table(t).count() === 1)
       }
     }
   }
@@ -6782,6 +6832,25 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-62922: NULL scalar subquery in a string runtime filter on a partition column") {
+    val tbl = s"${catalogAndNamespace}tbl"
+    val dim = s"${catalogAndNamespace}dim"
+    withTable(tbl, dim) {
+      sql(s"CREATE TABLE $tbl (part STRING, data STRING) USING $v2Format PARTITIONED BY (part)")
+      sql(s"INSERT INTO $tbl VALUES ('abc', 'abc'), ('xyz', 'xyz')")
+      sql(s"CREATE TABLE $dim (pat STRING) USING $v2Format")
+      sql(s"INSERT INTO $dim VALUES ('ab')")
+      checkAnswer(
+        sql(s"SELECT * FROM $tbl WHERE startswith(part, " +
+          s"(SELECT max(pat) FROM $dim WHERE pat = 'missing'))"),
+        Seq.empty)
+      checkAnswer(
+        sql(s"SELECT * FROM $tbl WHERE startswith(part, " +
+          s"CAST(TRY_CAST((SELECT max(pat) FROM $dim) AS DATE) AS STRING))"),
+        Seq.empty)
+    }
+  }
+
   private def testNotSupportedV2Command(
       sqlCommand: String,
       sqlParams: String,
@@ -6930,6 +6999,32 @@ class DataSourceV2SQLSuiteV2Filter extends DataSourceV2SQLSuite {
       val numPartitions = batchScan.filteredPartitions.count(_.isDefined)
       assert(numPartitions == 1,
         s"Expected 1 partition after scalar subquery pruning, got $numPartitions")
+    }
+  }
+
+  test("SPARK-62922: NULL scalar subquery in a runtime filter on a partition column") {
+    val tbl = s"${catalogAndNamespace}tbl"
+    val dim = s"${catalogAndNamespace}dim"
+    withTable(tbl, dim) {
+      sql(s"CREATE TABLE $tbl (id INT, part INT) USING $v2Format PARTITIONED BY (part)")
+      for (i <- 0 until 10) {
+        sql(s"INSERT INTO $tbl VALUES ($i, $i)")
+      }
+      sql(s"CREATE TABLE $dim (val INT) USING $v2Format")
+
+      Seq(
+        s"part = (SELECT max(val) FROM $dim) OR part = 3",
+        s"NOT (part = (SELECT max(val) FROM $dim) AND part <> 3)").foreach { condition =>
+        val df = sql(s"SELECT * FROM $tbl WHERE $condition")
+        checkAnswer(df, Row(3, 3))
+
+        val batchScan = collect(df.queryExecution.executedPlan) {
+          case b: BatchScanExec => b
+        }.head
+        val numPartitions = batchScan.filteredPartitions.count(_.isDefined)
+        assert(numPartitions == 1,
+          s"Expected 1 partition after scalar subquery pruning, got $numPartitions")
+      }
     }
   }
 

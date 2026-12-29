@@ -23,7 +23,7 @@ import java.util.UUID
 import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.SparkUnsupportedOperationException
-import org.apache.spark.sql.{DataFrame, Dataset}
+import org.apache.spark.sql.{DataFrame, Dataset, Row}
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes._
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorsUtils
@@ -58,6 +58,36 @@ class StreamingDeduplicationSuite extends StateStoreMetricsTest
       CheckLastBatch("b"),
       assertNumStateRows(total = 2, updated = 1)
     )
+  }
+
+  test("UUID checkpoint recovery for deduplication without a watermark") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.STREAMING_STATE_STORE_ENCODING_FORMAT.key -> "unsaferow",
+        SQLConf.STATE_SCHEMA_CHECK_ENABLED.key -> "true") {
+      val input = MemoryStream[String]
+      val result = input.toDF().select($"value".cast("uuid").as("id")).dropDuplicates("id")
+      val a = new UUID(Long.MinValue, 1L)
+      val b = new UUID(Long.MinValue, 2L)
+
+      withTempDir { dir =>
+        val start = StartStream(checkpointLocation = dir.getAbsolutePath)
+        testStream(result, Append)(
+          start,
+          AddData(input, a.toString, null, a.toString),
+          CheckAnswer(Row(a), Row(null)))
+        testStream(result, Append)(
+          start,
+          AddData(input, null, a.toString, b.toString, b.toString),
+          CheckAnswer(Row(b)))
+
+        val binary = input.toDF().selectExpr("unhex(replace(value, '-', '')) AS id")
+        testStream(binary.dropDuplicates("id"), Append)(
+          start,
+          AddData(input, a.toString),
+          ExpectFailure[StateStoreKeySchemaNotCompatible]())
+      }
+    }
   }
 
   // Canonical quiet NaN and a non-canonical NaN with a different bit pattern.
@@ -724,6 +754,52 @@ class StreamingDeduplicationSuite extends StateStoreMetricsTest
     // The batch at 100012 moves the watermark to 100007, before the end of window
     // [100001, 100011), so its key is kept and the last row is dropped as a duplicate.
     assert(output === Seq(100001L, 100012L))
+  }
+
+  test("SPARK-63110: dropDuplicates in foreachBatch that runs a batch in a job of another " +
+      "session keeps the allowMultiple value of the query") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val input = MemoryStream[Int]
+    // Two event time columns, which only the legacy mode allows.
+    val time = timestamp_seconds($"value")
+    val result = input.toDF()
+      .select(time.as("t"))
+      .withWatermark("t", "10 seconds")
+      .select($"t", $"t".as("t2"))
+      .dropDuplicates("t", "t2")
+      .select($"t".cast("long"))
+    // The legacy mode for the query, and the other value for the tasks of each batch.
+    val output = outputOfForeachBatchInAnotherSession(
+        result, key, queryValue = "false", sessionValue = "true") { query =>
+      Seq(100, 101, 100).foreach { t =>
+        input.addData(t)
+        query.processAllAvailable()
+      }
+    }.map(row => row.getLong(0))
+    // With the value of `spark`, the tasks would fail the query with MULTIPLE_EVENT_TIME_COLUMNS.
+    assert(output === Seq(100L, 101L))
+  }
+
+  test("SPARK-63110: dropDuplicates in foreachBatch that runs a batch in a job of another " +
+      "session rejects two event time columns when the query has allowMultiple set to true") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val input = MemoryStream[Int]
+    val result = input.toDF()
+      .select(timestamp_seconds($"value").as("t"))
+      .withWatermark("t", "10 seconds")
+      .select($"t", $"t".as("t2"))
+      .dropDuplicates("t", "t2")
+    // The default for the query, which rejects two event time columns, and the legacy mode for
+    // the tasks of each batch, which would take the first one.
+    val e = intercept[StreamingQueryException] {
+      outputOfForeachBatchInAnotherSession(
+          result, key, queryValue = "true", sessionValue = "false") { query =>
+        input.addData(100)
+        query.processAllAvailable()
+      }
+    }
+    assert(e.getCondition === "STREAM_FAILED")
+    assert(e.getMessage.contains("MULTIPLE_EVENT_TIME_COLUMNS"))
   }
 
   test("Partition key extraction - Dedupe") {

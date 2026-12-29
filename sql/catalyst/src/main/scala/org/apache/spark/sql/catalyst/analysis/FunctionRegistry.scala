@@ -30,12 +30,14 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.fileref.{ToFile, TryToFile}
 import org.apache.spark.sql.catalyst.expressions.ml._
 import org.apache.spark.sql.catalyst.expressions.st._
 import org.apache.spark.sql.catalyst.expressions.variant._
 import org.apache.spark.sql.catalyst.expressions.xml._
 import org.apache.spark.sql.catalyst.plans.logical.{FunctionBuilderBase, Generate, LogicalPlan, OneRowRelation, PythonWorkerLogs, Range}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -369,6 +371,18 @@ object FunctionRegistry {
       name.toLowerCase(Locale.ROOT),
       Some(CatalogManager.BUILTIN_NAMESPACE),
       Some(CatalogManager.SYSTEM_CATALOG_NAME))
+
+  /** True if `name` is that of a builtin that needs `spark.sql.objectType.enabled`. */
+  private[sql] def isObjectFunction(name: String): Boolean =
+    objectFunctions.contains(name.toLowerCase(Locale.ROOT))
+
+  private val objectFunctions = Set("object", "object_append", "object_delete", "object_pick")
+
+  /** True if `name` is that of a builtin that needs `spark.sql.fileType.enabled`. */
+  private[sql] def isFileFunction(name: String): Boolean =
+    fileFunctions.contains(name.toLowerCase(Locale.ROOT))
+
+  private val fileFunctions = Set("to_file", "try_to_file")
 
   val FUNC_ALIAS = TreeNodeTag[String]("functionAliasName")
 
@@ -787,6 +801,10 @@ object FunctionRegistry {
   private def structExpressions: Seq[FunctionRegistryEntry] = Seq(
     // struct functions
     expression[CreateNamedStruct]("named_struct"),
+    expressionBuilder("object", CreateSqlObjectExpressionBuilder),
+    expressionBuilder("object_append", ObjectAppendExpressionBuilder),
+    expressionBuilder("object_delete", ObjectDeleteExpressionBuilder),
+    expressionBuilder("object_pick", ObjectPickExpressionBuilder),
     CreateStruct.registryEntry
   )
 
@@ -939,7 +957,10 @@ object FunctionRegistry {
     castAlias("timestamp", TimestampType),
     castAlias("time", TimeType()),
     castAlias("binary", BinaryType),
-    castAlias("string", StringType)
+    castAlias("string", StringType),
+    // FILE values from paths
+    expression[ToFile]("to_file"),
+    expression[TryToFile]("try_to_file")
   )
 
   private def csvExpressions: Seq[FunctionRegistryEntry] = Seq(
@@ -977,9 +998,9 @@ object FunctionRegistry {
    * Names of the clause-free SQL/JSON functions that `AstBuilder` routes through
    * function resolution. This is the shared list backing the star owner check in
    * [[FunctionResolution.selectRoutedSqlJsonDirectStarOwner]], which derives its set from here
-   * so a newly routed function is covered automatically. It is NOT a single source of truth for
-   * the whole feature: two sibling lists still need a matching manual entry when a function is
-   * added or removed --
+   * so a newly routed function is covered automatically, and adds the OBJECT constructor.
+   * It is NOT a single source of truth for the whole feature: two sibling lists still need a
+   * matching manual entry when a function is added or removed --
    *   1. the routed grammar branches in `AstBuilder`, and
    *   2. the `ResolverGuard.isGenerallySupportedExpression` allowlist (keyed on the concrete
    *      expression classes), so the single-pass resolver accepts the routed expression.
@@ -1043,6 +1064,10 @@ object FunctionRegistry {
     expression[AssertTrue]("assert_true"),
     expressionBuilder("raise_error", RaiseErrorExpressionBuilder),
     expression[Uuid]("uuid"),
+    uuidExpression[UuidV4]("uuidv4"),
+    uuidExpression[UuidV7]("uuidv7"),
+    uuidExpression[UuidExtractVersion]("uuid_extract_version"),
+    uuidExpression[UuidExtractTimestamp]("uuid_extract_timestamp"),
     expression[AesEncrypt]("aes_encrypt"),
     expression[AesDecrypt]("aes_decrypt"),
     expression[Hmac]("hmac"),
@@ -1341,6 +1366,17 @@ object FunctionRegistry {
     "||" -> makeExprInfoForVirtualOperator("||",
       "expr1 || expr2 - Returns the concatenation of `expr1` and `expr2`.")
   )
+
+  // Check at lookup, not when initializing the shared registry. The extractors do not
+  // return UUID, so checking just the result type would miss them.
+  private def uuidExpression[T <: Expression : ClassTag](name: String): FunctionRegistryEntry = {
+    val (_, (info, builder)) = expression[T](name)
+    val checked: FunctionBuilder = args => {
+      UuidTypeOps.checkEnabled()
+      builder(args)
+    }
+    (name, (info, checked))
+  }
 
   /**
    * Create a SQL function builder and corresponding `ExpressionInfo`.

@@ -669,6 +669,8 @@ object DataType {
         array.buildFormattedString(prefix, stringConcat, maxDepth - 1)
       case struct: StructType =>
         struct.buildFormattedString(prefix, stringConcat, maxDepth - 1)
+      case SqlObjectType(fields) =>
+        fields.foreach(_.buildFormattedString(prefix, stringConcat, maxDepth - 1))
       case map: MapType =>
         map.buildFormattedString(prefix, stringConcat, maxDepth - 1)
       case _ =>
@@ -735,6 +737,8 @@ object DataType {
           equalsIgnoreCompatibleNullability(fromField.dataType, toField.dataType, ignoreName)
         }
 
+      case (from: SqlObjectType, to: SqlObjectType) => equalsIgnoreFieldMetadata(from, to)
+
       case (fromDataType, toDataType) => fromDataType == toDataType
     }
   }
@@ -778,6 +782,25 @@ object DataType {
     }
   }
 
+  /** Returns `dataType` without the metadata of the fields of its STRUCTs and OBJECTs. */
+  private[sql] def withoutFieldMetadata(dataType: DataType): DataType = {
+    def clean(fields: Array[StructField]): Array[StructField] =
+      fields.map(f => StructField(f.name, withoutFieldMetadata(f.dataType), f.nullable))
+    dataType.transformRecursively {
+      case StructType(fields) => StructType(clean(fields))
+      case SqlObjectType(fields) => SqlObjectType(clean(fields))
+    }
+  }
+
+  /**
+   * Compares two types, ignoring only the metadata of fields. This is how OBJECT types are
+   * compared: the names, order, types and nullability of their attributes must be equal, but not
+   * the metadata, such as a column comment, which an attribute takes from its value and which can
+   * change when the optimizer rewrites that value.
+   */
+  private[sql] def equalsIgnoreFieldMetadata(left: DataType, right: DataType): Boolean =
+    left == right || withoutFieldMetadata(left) == withoutFieldMetadata(right)
+
   /**
    * Returns true if the two data types share the same "shape", i.e. the types are the same, but
    * the field names don't need to be the same.
@@ -807,6 +830,9 @@ object DataType {
             equalsStructurally(l.dataType, r.dataType, ignoreNullability) &&
             (ignoreNullability || l.nullable == r.nullable)
           }
+
+      case (left: SqlObjectType, right: SqlObjectType) =>
+        equalsIgnoreFieldMetadata(left, right)
 
       case (fromDataType, toDataType) => fromDataType == toDataType
     }
@@ -854,6 +880,7 @@ object DataType {
         leftFields.zip(rightFields).forall { case (l, r) =>
           l.name == r.name && equalsIgnoreNullability(l.dataType, r.dataType)
         }
+      case (l: SqlObjectType, r: SqlObjectType) => equalsIgnoreFieldMetadata(l, r)
       case (l, r) => l == r
     }
   }
@@ -877,6 +904,8 @@ object DataType {
           l.name.equalsIgnoreCase(r.name) &&
           equalsIgnoreCaseAndNullability(l.dataType, r.dataType)
         }
+
+      case (l: SqlObjectType, r: SqlObjectType) => equalsIgnoreFieldMetadata(l, r)
 
       case (fromDataType, toDataType) => fromDataType == toDataType
     }

@@ -245,9 +245,8 @@ object Literal {
     case CalendarIntervalType => Literal(new CalendarInterval(0, 0, 0))
     case arr: ArrayType => create(Array(), arr)
     case map: MapType => create(Map(), map)
-    case struct: StructType =>
-      create(new GenericInternalRow(
-        struct.fields.map(f => default(f.dataType).value)), struct)
+    case StructLike(fields) =>
+      create(new GenericInternalRow(fields.map(f => default(f.dataType).value)), dataType)
     case udt: UserDefinedType[_] => Literal(default(udt.sqlType).value, udt)
     case VariantType =>
       create(VariantExpressionEvalUtils.castToVariant(0, IntegerType), VariantType)
@@ -742,6 +741,10 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
           kv => s"'${kv._1}', ${kv._2}"
         }
       s"NAMED_STRUCT(${structFields.mkString(", ")})"
+    case (row: GenericInternalRow, objectType: SqlObjectType) =>
+      objectType.fields.zip(row.values).map { case (field, value) =>
+        s"${Literal(field.name).sql}, ${Literal(value, field.dataType).sql}"
+      }.mkString("OBJECT(", ", ", ")")
     case (data: ArrayBasedMapData, mapType: MapType) =>
       val keyData = data.keyArray.asInstanceOf[GenericArrayData]
       val valueData = data.valueArray.asInstanceOf[GenericArrayData]

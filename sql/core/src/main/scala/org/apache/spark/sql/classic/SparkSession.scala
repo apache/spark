@@ -951,8 +951,7 @@ class SparkSession private(
   private def pythonRDDToInternalRows(
       rdd: RDD[Array[Any]],
       schema: StructType): RDD[InternalRow] = {
-    // A FILE in Python local data needs the same flag as in a query.
-    TypeUtils.failIfFileTypeDisabled(schema, sessionState.conf)
+    TypeUtils.failIfPythonTypeDisabled(schema, sessionState.conf)
     rdd.mapPartitions { iter =>
       val fromJava = python.EvaluatePython.makeFromJava(schema)
       iter.map(r => fromJava(r).asInstanceOf[InternalRow])

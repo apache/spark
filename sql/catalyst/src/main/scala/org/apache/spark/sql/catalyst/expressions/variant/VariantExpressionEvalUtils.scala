@@ -21,7 +21,7 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
+import org.apache.spark.sql.catalyst.util.{ArrayData, MapData, UuidUtils}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types._
 import org.apache.spark.types.variant.{Variant, VariantBuilder, VariantPathTypeMismatchException, VariantSizeLimitException, VariantUtil}
@@ -422,7 +422,7 @@ object VariantExpressionEvalUtils {
   /** Returns `true` if a data type is or has a child variant type. */
   def typeContainsVariant(dt: DataType): Boolean = dt match {
     case _: VariantType => true
-    case st: StructType => st.fields.exists(f => typeContainsVariant(f.dataType))
+    case StructLike(fields) => fields.exists(f => typeContainsVariant(f.dataType))
     case at: ArrayType => typeContainsVariant(at.elementType)
     // Variants cannot be map keys.
     case mt: MapType => typeContainsVariant(mt.valueType)
@@ -475,7 +475,7 @@ object VariantExpressionEvalUtils {
           buildVariant(builder, value, valueType)
         }
         builder.finishWritingObject(start, fields)
-      case StructType(structFields) =>
+      case StructLike(structFields) =>
         val data = input.asInstanceOf[InternalRow]
         val start = builder.getWritePos
         val fields = new java.util.ArrayList[VariantBuilder.FieldEntry](structFields.length)
@@ -487,6 +487,7 @@ object VariantExpressionEvalUtils {
           buildVariant(builder, value, structFields(i).dataType)
         }
         builder.finishWritingObject(start, fields)
+      case UuidType => builder.appendUuid(UuidUtils.fromBytes(input.asInstanceOf[Array[Byte]]))
     }
   }
 }
