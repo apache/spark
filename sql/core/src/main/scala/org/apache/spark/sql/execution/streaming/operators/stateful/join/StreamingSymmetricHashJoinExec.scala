@@ -227,10 +227,11 @@ case class StreamingSymmetricHashJoinExec(
     }
   }
 
-  // The assertion against join keys is same as hash join for batch query.
+  // The assertion against join keys is same as hash join for batch query. It ignores nullability,
+  // also of the attributes of an OBJECT, which the optimizer can make NOT NULL on one side.
   require(leftKeys.length == rightKeys.length &&
-    leftKeys.map(_.dataType)
-      .zip(rightKeys.map(_.dataType))
+    leftKeys.map(_.dataType.asNullable)
+      .zip(rightKeys.map(_.dataType.asNullable))
       .forall(types => DataTypeUtils.sameType(types._1, types._2)),
     "Join keys from two sides should have same length and types")
 
