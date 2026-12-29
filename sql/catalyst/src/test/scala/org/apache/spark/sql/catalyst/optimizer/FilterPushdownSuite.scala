@@ -1828,6 +1828,52 @@ class FilterPushdownSuite extends PlanTest {
     comparePlans(Optimize.execute(originalQuery.analyze), correctAnswer)
   }
 
+  test("SPARK-62164: predicate push down through a window with an OBJECT as partition key") {
+    def objectType(dataType: DataType): DataType =
+      SqlObjectType(Array(StructField("a", IntegerType), StructField("b", dataType)))
+    val lcase = StringType("UTF8_LCASE")
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq(
+        objectType(StringType) -> true,
+        ArrayType(objectType(IntegerType)) -> true,
+        // Equal values can be stored differently.
+        objectType(DoubleType) -> false,
+        objectType(ArrayType(FloatType)) -> false,
+        objectType(lcase) -> false,
+        ArrayType(objectType(lcase)) -> false,
+        new StructType().add("o", objectType(DoubleType)) -> false,
+        new ExampleObjectUDT -> false,
+        // Types without an OBJECT
+        DoubleType -> true,
+        lcase -> true,
+        new StructType().add("d", DoubleType) -> true
+      ).foreach { case (keyType, pushed) =>
+        val key = AttributeReference("k", keyType)()
+        val relation = LocalRelation(key, $"i".int)
+        val window = windowExpr(count($"i"), windowSpec(key :: Nil, Nil, UnspecifiedFrame)).as("w")
+        def plan(child: LogicalPlan): LogicalPlan = child.window(window :: Nil, key :: Nil, Nil)
+        val optimized = Optimize.execute(plan(relation).where(key.isNotNull).analyze)
+        val expected = if (pushed) {
+          plan(relation.where(key.isNotNull))
+        } else {
+          plan(relation).where(key.isNotNull)
+        }
+        withClue(keyType.sql)(comparePlans(optimized, expected.analyze))
+      }
+
+      // A condition on another partition column is still moved.
+      val key = AttributeReference("k", objectType(DoubleType))()
+      val i = AttributeReference("i", IntegerType)()
+      val relation = LocalRelation(key, i)
+      val keys = Seq(key, i)
+      val window = windowExpr(count(i), windowSpec(keys, Nil, UnspecifiedFrame)).as("w")
+      def plan(child: LogicalPlan): LogicalPlan = child.window(window :: Nil, keys, Nil)
+      comparePlans(
+        Optimize.execute(plan(relation).where(key.isNotNull && i > 1).analyze),
+        plan(relation.where(i > 1)).where(key.isNotNull).analyze)
+    }
+  }
+
   test("Window: predicate push down -- predicates with compound predicate using only one column") {
     val winExpr =
       windowExpr(count($"b"),

@@ -1332,7 +1332,7 @@ class AnalysisErrorSuite extends AnalysisTest with DataTypeErrorsBase {
       "expr" -> "\"_w0\"",
       "exprType" -> "\"MAP<STRING, STRING>\""))
 
-  test("SPARK-62161: OBJECT is orderable, but not supported in PARTITION BY") {
+  test("SPARK-62164: PARTITION BY accepts an OBJECT that is orderable") {
     def window(partition: Seq[Attribute], order: Attribute): LogicalPlan =
       LocalRelation((partition :+ order).distinct).select(WindowExpression(new Rank(),
         WindowSpecDefinition(
@@ -1341,11 +1341,7 @@ class AnalysisErrorSuite extends AnalysisTest with DataTypeErrorsBase {
     Seq(objectType, ArrayType(objectType), new ExampleObjectUDT).foreach { dataType =>
       val o = AttributeReference("o", dataType)()
       assertAnalysisSuccess(window(Nil, o))
-      assertAnalysisErrorCondition(
-        window(Seq(o), o),
-        expectedErrorCondition = "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
-        expectedMessageParameters =
-          Map("expr" -> "\"o\"", "dataType" -> toSQLType(dataType)))
+      assertAnalysisSuccess(window(Seq(o), o))
     }
     // An OBJECT that has no ordering keeps the error of other such types.
     val notOrderable = SqlObjectType(Array(StructField("m", MapType(StringType, StringType))))
