@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit._
 
 import org.apache.spark.{QueryContext, SparkArithmeticException, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, TypeCheckResult}
+import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, TypeCheckResult}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
@@ -303,8 +303,8 @@ object Cast extends QueryErrorsBase {
     case (ArrayType(fromType, _), ArrayType(toType, _)) => castsToFile(fromType, toType)
     case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
       castsToFile(fromKey, toKey) || castsToFile(fromValue, toValue)
-    case (StructLike(fromFields), StructLike(toFields)) if fromFields.length == toFields.length =>
-      fromFields.zip(toFields).exists { case (fromField, toField) =>
+    case CastFields(fields) =>
+      fields.exists { case (fromField, toField) =>
         castsToFile(fromField.dataType, toField.dataType)
       }
     case _ => to.existsRecursively(_.isInstanceOf[FileType])
@@ -444,9 +444,9 @@ object Cast extends QueryErrorsBase {
    * Validation for the internal OBJECT comparison coercion (SPARK-62160). Accepts only a cast
    * between OBJECTs whose attribute names match in order, with castable corresponding attribute
    * types, also when they are nested in ARRAYs, MAPs and STRUCTs. Names are compared ignoring case
-   * whatever `spark.sql.caseSensitive` is set to: the coercion already matched them under the
-   * session's setting, and a plan analyzed under one setting, such as a view body, must stay valid
-   * when this check runs again under the other.
+   * whatever `spark.sql.caseSensitive` is set to: the coercion already matched them with
+   * `haveSameNamesInOrder` under the session's setting, and a plan analyzed under one setting, such
+   * as a view body, must stay valid when this check runs again under the other.
    * This is not part of `canCast`, which implicit casts also use and which only accepts OBJECT
    * types that differ in field metadata and in values that become nullable, also nested ones
    * (`UpCastRule.onlyWidensNullability`).
@@ -462,8 +462,8 @@ object Cast extends QueryErrorsBase {
       }
     (from, to) match {
       case (SqlObjectType(f), SqlObjectType(t)) =>
-        val resolver = org.apache.spark.sql.catalyst.analysis.caseInsensitiveResolution
-        canCastFields(f, t) && f.zip(t).forall { case (l, r) => resolver(l.name, r.name) }
+        canCastFields(f, t) &&
+          attributeOrdinals(f, t, caseSensitive = false).exists(inSameOrder)
       case (StructType(f), StructType(t)) => canCastFields(f, t)
       case (ArrayType(f, fn), ArrayType(t, tn)) => canCastValue(f, fn, t, tn)
       case (MapType(fk, fv, fn), MapType(tk, tv, tn)) =>
@@ -473,15 +473,75 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
+   * For each attribute of the OBJECT type `to`, the position of the attribute of `from` with the
+   * same name, if both types have the same names in any order. An exact match wins over one that
+   * differs in case, and a name must not match several attributes only by ignoring the case. So a
+   * name that matches case-sensitively matches the same attribute when the case is ignored, and
+   * the result of a valid cast only depends on its types, not on `spark.sql.caseSensitive`.
+   */
+  private def attributeOrdinals(
+      from: Array[StructField],
+      to: Array[StructField],
+      caseSensitive: Boolean): Option[Array[Int]] = {
+    val exactOrdinals = from.map(_.name).zipWithIndex.toMap
+    val ordinals = to.flatMap { t =>
+      exactOrdinals.get(t.name).orElse {
+        from.indices.filter(i => caseInsensitiveResolution(from(i).name, t.name)) match {
+          case Seq(i) if !caseSensitive => Some(i)
+          case _ => None
+        }
+      }
+    }
+    Option.when(from.length == to.length && ordinals.distinct.length == to.length)(ordinals)
+  }
+
+  /** Whether the attributes of two OBJECT types have the same names in the same order. */
+  private[sql] def haveSameNamesInOrder(
+      from: Array[StructField],
+      to: Array[StructField],
+      caseSensitive: Boolean): Boolean =
+    attributeOrdinals(from, to, caseSensitive).exists(inSameOrder)
+
+  /**
+   * For each field of `to`, the position of the field of `from` that a valid cast reads. A cast
+   * between OBJECTs matches the attributes by name. All others use the fields in order, and so
+   * does an assignment or comparison of OBJECTs, which is only valid if the order is the same.
+   */
+  private def sourceOrdinals(from: DataType, to: DataType): Array[Int] = (from, to) match {
+    case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
+      attributeOrdinals(fromFields, toFields, caseSensitive = false)
+        .getOrElse(fromFields.indices.toArray)
+    case (StructLike(fromFields), _) => fromFields.indices.toArray
+  }
+
+  /**
+   * Matches two STRUCTs or OBJECTs with the same number of fields, and returns the pairs of source
+   * and target fields of a cast between them, in the order of the target.
+   */
+  private object CastFields {
+    def unapply(types: (DataType, DataType)): Option[Array[(StructField, StructField)]] =
+      types match {
+        case (from @ StructLike(fromFields), to @ StructLike(toFields))
+            if fromFields.length == toFields.length =>
+          Some(sourceOrdinals(from, to).map(fromFields(_)).zip(toFields))
+        case _ => None
+      }
+  }
+
+  private def inSameOrder(ordinals: Array[Int]): Boolean =
+    ordinals.indices.forall(i => ordinals(i) == i)
+
+  /**
    * Whether a valid cast of `from` to `to` returns its input: the types have the same structure,
-   * or are OBJECTs that differ only in attribute names, in metadata, or in attributes that become
-   * nullable.
+   * or are OBJECTs that differ only in the case of attribute names, in metadata, or in attributes
+   * that become nullable.
    */
   private def returnsInput(from: DataType, to: DataType): Boolean = (from, to) match {
     case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
-      fromFields.length == toFields.length && fromFields.zip(toFields).forall { case (f, t) =>
-        resolvableNullability(f.nullable, t.nullable) && returnsInput(f.dataType, t.dataType)
-      }
+      fromFields.length == toFields.length && inSameOrder(sourceOrdinals(from, to)) &&
+        fromFields.zip(toFields).forall { case (f, t) =>
+          resolvableNullability(f.nullable, t.nullable) && returnsInput(f.dataType, t.dataType)
+        }
     case _ => DataType.equalsStructurally(from, to)
   }
 
@@ -506,44 +566,59 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Whether an assignment to a declared type `to`, or a user CAST to it, accepts a value of type
-   * `from`. Both convert an OBJECT to another OBJECT whose attributes have the same names in the
-   * same order, if a STRUCT with these fields could be cast. Neither converts between OBJECT and
-   * STRUCT.
+   * `from`. Both convert an OBJECT to another OBJECT whose attributes have the same names, if a
+   * STRUCT with these fields could be cast. An assignment needs them in the same order, too. A user
+   * CAST, for which `anyOrder` is true, reorders the attributes by name. Neither converts between
+   * OBJECT and STRUCT.
    */
   private def canCastMatchingObjects(
       from: DataType,
       to: DataType,
       caseSensitive: Boolean,
+      anyOrder: Boolean,
       canCast: (DataType, DataType) => Boolean): Boolean = {
-    val resolver = if (caseSensitive) caseSensitiveResolution else caseInsensitiveResolution
-
-    def sameFields(
-        fromFields: Array[StructField],
-        toFields: Array[StructField],
-        sameNames: Boolean): Boolean = {
-      fromFields.length == toFields.length && fromFields.zip(toFields).forall { case (f, t) =>
-        (!sameNames || resolver(f.name, t.name)) && objectsMatch(f.dataType, t.dataType)
-      }
-    }
-
     def objectsMatch(from: DataType, to: DataType): Boolean = (from, to) match {
       case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
-        sameFields(fromFields, toFields, sameNames = true)
+        attributeOrdinals(fromFields, toFields, caseSensitive).exists { ordinals =>
+          (anyOrder || inSameOrder(ordinals)) && ordinals.zip(toFields).forall { case (i, t) =>
+            objectsMatch(fromFields(i).dataType, t.dataType)
+          }
+        }
       case (StructType(fromFields), StructType(toFields)) =>
-        sameFields(fromFields, toFields, sameNames = false)
+        fromFields.length == toFields.length && fromFields.zip(toFields).forall { case (f, t) =>
+          objectsMatch(f.dataType, t.dataType)
+        }
       case (ArrayType(fromType, _), ArrayType(toType, _)) => objectsMatch(fromType, toType)
       case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
         objectsMatch(fromKey, toKey) && objectsMatch(fromValue, toValue)
       case _ => canCast(from, to)
     }
 
-    def objectsToStructs(dt: DataType): DataType = dt.transformRecursively {
-      case SqlObjectType(fields) =>
-        StructType(fields.map(f => f.copy(dataType = objectsToStructs(f.dataType))))
+    // The types with a STRUCT for each OBJECT, with the source fields in the order of the target.
+    def objectsToStructs(from: DataType, to: DataType): (DataType, DataType) = (from, to) match {
+      case CastFields(fields) =>
+        val (fromFields, toFields) = fields.map { case (f, t) =>
+          val (fromType, toType) = objectsToStructs(f.dataType, t.dataType)
+          (f.copy(dataType = fromType), t.copy(dataType = toType))
+        }.unzip
+        (StructType(fromFields), StructType(toFields))
+      case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
+        val (fromElement, toElement) = objectsToStructs(fromType, toType)
+        (ArrayType(fromElement, fn), ArrayType(toElement, tn))
+      case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
+        val (fromKeyType, toKeyType) = objectsToStructs(fromKey, toKey)
+        val (fromValueType, toValueType) = objectsToStructs(fromValue, toValue)
+        (MapType(fromKeyType, fromValueType, fn), MapType(toKeyType, toValueType, tn))
+      case _ => (from, to)
+    }
+
+    def canCastAsStructs: Boolean = {
+      val (fromType, toType) = objectsToStructs(from, to)
+      canCast(fromType, toType)
     }
 
     canCast(from, to) || (to.existsRecursively(_.isInstanceOf[SqlObjectType]) &&
-      objectsMatch(from, to) && canCast(objectsToStructs(from), objectsToStructs(to)))
+      objectsMatch(from, to) && canCastAsStructs)
   }
 
   /**
@@ -793,12 +868,10 @@ object Cast extends QueryErrorsBase {
     case (ArrayType(fromType, _), ArrayType(toType, _)) => needsTimeZone(fromType, toType)
     case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
       needsTimeZone(fromKey, toKey) || needsTimeZone(fromValue, toValue)
-    case (StructLike(fromFields), StructLike(toFields)) =>
-      fromFields.length == toFields.length &&
-        fromFields.zip(toFields).exists {
-          case (fromField, toField) =>
-            needsTimeZone(fromField.dataType, toField.dataType)
-        }
+    case CastFields(fields) =>
+      fields.exists { case (fromField, toField) =>
+        needsTimeZone(fromField.dataType, toField.dataType)
+      }
     // A struct casts to a FILE field by field, as to a struct of the public FILE fields.
     case (s: StructType, _: FileType) => needsTimeZone(s, StructType(FileType.PUBLIC_FIELDS))
     // `castToString` recurses into ARRAY/MAP/STRUCT and formats each LTZ or VARIANT leaf with
@@ -1109,10 +1182,9 @@ object Cast extends QueryErrorsBase {
       case (NullType, _) => false
       case (ArrayType(fromElement, _), ArrayType(toElement, _)) =>
         mapKeyCastMayMergeKeys(fromElement, toElement)
-      case (StructLike(fromFields), StructLike(toFields)) =>
-        fromFields.length != toFields.length || fromFields.zip(toFields).exists {
-          case (fromField, toField) =>
-            mapKeyCastMayMergeKeys(fromField.dataType, toField.dataType)
+      case CastFields(fields) =>
+        fields.exists { case (fromField, toField) =>
+          mapKeyCastMayMergeKeys(fromField.dataType, toField.dataType)
         }
       // A collation without binary equality makes distinct strings equal, and CHAR/VARCHAR
       // constraints pad or truncate.
@@ -1184,8 +1256,8 @@ object Cast extends QueryErrorsBase {
       // A map key cannot hold a map.
       case (MapType(_, fromValue, _), MapType(_, toValue, _)) =>
         containsMapCastThatMayFailOnDuplicateKey(fromValue, toValue)
-      case (StructLike(fromFields), StructLike(toFields)) if fromFields.length == toFields.length =>
-        fromFields.zip(toFields).exists { case (fromField, toField) =>
+      case CastFields(fields) =>
+        fields.exists { case (fromField, toField) =>
           containsMapCastThatMayFailOnDuplicateKey(fromField.dataType, toField.dataType)
         }
       case _ => false
@@ -1211,8 +1283,8 @@ object Cast extends QueryErrorsBase {
     // A map key cannot hold a VARIANT.
     case (MapType(_, fromValue, _), MapType(_, toValue, _)) =>
       castsVariantToDedupMap(fromValue, toValue)
-    case (StructLike(fromFields), StructLike(toFields)) if fromFields.length == toFields.length =>
-      fromFields.zip(toFields).exists { case (fromField, toField) =>
+    case CastFields(fields) =>
+      fields.exists { case (fromField, toField) =>
         castsVariantToDedupMap(fromField.dataType, toField.dataType)
       }
     case _ => false
@@ -1466,11 +1538,15 @@ case class Cast(
     lazy val caseSensitive = getTagValue(Cast.OBJECT_CASE_SENSITIVE).getOrElse(false)
     val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
       Cast.canCastMatchingObjects(
-        child.dataType, dataType, caseSensitive, Cast.canCastForTableInsertion(_, _, canCastFn))
-    } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT) ||
-        (containsTag(Cast.USER_SPECIFIED_CAST) && !isTryCast)) {
+        child.dataType, dataType, caseSensitive, anyOrder = false,
+        Cast.canCastForTableInsertion(_, _, canCastFn))
+    } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
+      Cast.canCastMatchingObjects(
+        child.dataType, dataType, caseSensitive, anyOrder = false, canCastFn)
+    } else if (containsTag(Cast.USER_SPECIFIED_CAST) && !isTryCast) {
       // TRY_CAST between OBJECT types is not supported yet (SPARK-62171).
-      Cast.canCastMatchingObjects(child.dataType, dataType, caseSensitive, canCastFn)
+      Cast.canCastMatchingObjects(
+        child.dataType, dataType, caseSensitive, anyOrder = true, canCastFn)
     } else if (containsTag(Cast.OBJECT_COMPARISON)) {
       Cast.canCastForObjectComparison(child.dataType, dataType)
     } else {
@@ -2265,17 +2341,21 @@ case class Cast(
     })
   }
 
-  private[this] def castStruct(from: StructType, to: StructType): Any => Any = {
-    val castFuncs: Array[(Any) => Any] = from.fields.zip(to.fields).map {
-      case (fromField, toField) => cast(fromField.dataType, toField.dataType, toField.nullable)
+  // The field `i` of the result is the field `ordinals(i)` of the input.
+  private[this] def castStruct(
+      from: StructType, to: StructType, ordinals: Array[Int]): Any => Any = {
+    val fromTypes = ordinals.map(from(_).dataType)
+    val castFuncs: Array[(Any) => Any] = fromTypes.zip(to.fields).map {
+      case (fromType, toField) => cast(fromType, toField.dataType, toField.nullable)
     }
     // TODO: Could be faster?
     buildCast[InternalRow](_, row => {
-      val newRow = new GenericInternalRow(from.fields.length)
+      val newRow = new GenericInternalRow(ordinals.length)
       var i = 0
-      while (i < row.numFields) {
+      while (i < ordinals.length) {
+        val ordinal = ordinals(i)
         newRow.update(i,
-          if (row.isNullAt(i)) null else castFuncs(i)(row.get(i, from.apply(i).dataType)))
+          if (row.isNullAt(ordinal)) null else castFuncs(i)(row.get(ordinal, fromTypes(i))))
         i += 1
       }
       newRow
@@ -2330,13 +2410,18 @@ case class Cast(
           castArray(from.asInstanceOf[ArrayType].elementType, array.elementType,
             array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
-        case struct: StructType => castStruct(from.asInstanceOf[StructType], struct)
+        case struct: StructType =>
+          castStruct(from.asInstanceOf[StructType], struct, Cast.sourceOrdinals(from, to))
         // OBJECT values are struct-shaped rows. Only a user CAST (SPARK-62168), an assignment
         // (SPARK-62167), the comparison coercion (SPARK-62160) or a change of field metadata or
         // nullability, also of nested values (SPARK-62183), casts between OBJECTs, and
-        // `checkInputDataTypes` checks that the attributes match by name and order.
+        // `checkInputDataTypes` checks that the attributes match by name, and that only a user CAST
+        // changes their order (SPARK-62169).
         case SqlObjectType(fields) if from.isInstanceOf[SqlObjectType] =>
-          castStruct(StructType(from.asInstanceOf[SqlObjectType].fields), StructType(fields))
+          castStruct(
+            StructType(from.asInstanceOf[SqlObjectType].fields),
+            StructType(fields),
+            Cast.sourceOrdinals(from, to))
         case udt: UserDefinedType[_] if udt.acceptsType(from) =>
           identity[Any]
         case ft: FileType if ft.acceptsType(from) =>
@@ -2352,7 +2437,7 @@ case class Cast(
   // internal `inline` field is appended as NULL, and the value is validated.
   private[this] def castToFileType(from: DataType): Any => Any = from match {
     case s: StructType =>
-      castStruct(s, StructType(FileType.PUBLIC_FIELDS)).andThen { row =>
+      castStruct(s, StructType(FileType.PUBLIC_FIELDS), s.indices.toArray).andThen { row =>
         val withInline = FileTypeCastUtils.appendInlineField(row.asInstanceOf[InternalRow])
         FileTypeCastUtils.validateFileTypeRow(withInline, s)
       }
@@ -2483,13 +2568,17 @@ case class Cast(
       castArrayCode(
         from.asInstanceOf[ArrayType].elementType, array.elementType, array.containsNull, ctx)
     case map: MapType => castMapCode(from.asInstanceOf[MapType], map, ctx)
-    case struct: StructType => castStructCode(from.asInstanceOf[StructType], struct, ctx)
+    case struct: StructType =>
+      castStructCode(from.asInstanceOf[StructType], struct, Cast.sourceOrdinals(from, to), ctx)
     case _: SqlObjectType if Cast.returnsInput(from, to) =>
       (c, evPrim, evNull) => code"$evPrim = $c;"
     // See the comment in `castInternal`.
     case SqlObjectType(fields) if from.isInstanceOf[SqlObjectType] =>
       castStructCode(
-        StructType(from.asInstanceOf[SqlObjectType].fields), StructType(fields), ctx)
+        StructType(from.asInstanceOf[SqlObjectType].fields),
+        StructType(fields),
+        Cast.sourceOrdinals(from, to),
+        ctx)
     case udt: UserDefinedType[_] if udt.acceptsType(from) =>
       (c, evPrim, evNull) => code"$evPrim = $c;"
     case ft: FileType if ft.acceptsType(from) =>
@@ -2505,7 +2594,8 @@ case class Cast(
       case s: StructType =>
         val helperCls = FileTypeCastUtils.getClass.getName.stripSuffix("$")
         val sourceType = ctx.addReferenceObj("sourceType", s)
-        val structCast = castStructCode(s, StructType(FileType.PUBLIC_FIELDS), ctx)
+        val structCast = castStructCode(
+          s, StructType(FileType.PUBLIC_FIELDS), s.indices.toArray, ctx)
         (input, result, resultIsNull) =>
           code"""
             ${structCast(input, result, resultIsNull)}
@@ -3622,30 +3712,35 @@ case class Cast(
       """
   }
 
+  // See `castStruct`.
   private[this] def castStructCode(
-      from: StructType, to: StructType, ctx: CodegenContext): CastFunction = {
+      from: StructType,
+      to: StructType,
+      ordinals: Array[Int],
+      ctx: CodegenContext): CastFunction = {
 
-    val fieldsCasts = from.fields.zip(to.fields).map {
-      case (fromField, toField) => nullSafeCastFunction(fromField.dataType, toField.dataType, ctx)
+    val fromTypes = ordinals.map(from(_).dataType)
+    val fieldsCasts = fromTypes.zip(to.fields).map {
+      case (fromType, toField) => nullSafeCastFunction(fromType, toField.dataType, ctx)
     }
     val tmpResult = ctx.freshVariable("tmpResult", classOf[GenericInternalRow])
     val rowClass = JavaCode.javaType(classOf[GenericInternalRow])
     val tmpInput = ctx.freshVariable("tmpInput", classOf[InternalRow])
 
     val fieldsEvalCode = fieldsCasts.zipWithIndex.map { case (cast, i) =>
-      val fromFieldPrim = ctx.freshVariable("ffp", from.fields(i).dataType)
+      val fromFieldPrim = ctx.freshVariable("ffp", fromTypes(i))
       val fromFieldNull = ctx.freshVariable("ffn", BooleanType)
       val toFieldPrim = ctx.freshVariable("tfp", to.fields(i).dataType)
       val toFieldNull = ctx.freshVariable("tfn", BooleanType)
-      val fromType = JavaCode.javaType(from.fields(i).dataType)
+      val fromType = JavaCode.javaType(fromTypes(i))
       val setColumn = CodeGenerator.setColumn(tmpResult, to.fields(i).dataType, i, toFieldPrim)
       code"""
-        boolean $fromFieldNull = $tmpInput.isNullAt($i);
+        boolean $fromFieldNull = $tmpInput.isNullAt(${ordinals(i)});
         if ($fromFieldNull) {
           $tmpResult.setNullAt($i);
         } else {
           $fromType $fromFieldPrim =
-            ${CodeGenerator.getValue(tmpInput, from.fields(i).dataType, i.toString)};
+            ${CodeGenerator.getValue(tmpInput, fromTypes(i), ordinals(i).toString)};
           ${castCode(ctx, fromFieldPrim, fromFieldNull, toFieldPrim, toFieldNull,
             to.fields(i).dataType, cast, resultNullable = to.fields(i).nullable)}
           if ($toFieldNull) {

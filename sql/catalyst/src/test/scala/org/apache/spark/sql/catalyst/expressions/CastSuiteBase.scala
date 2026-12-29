@@ -3831,17 +3831,29 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     def objectType(dataType: DataType): SqlObjectType =
       SqlObjectType(Array(StructField("v", dataType)))
     def sameInBothZones(from: DataType, to: DataType): Boolean = {
-      val child = AttributeReference("o", objectType(from))()
-      Cast(child, objectType(to), Some("UTC"))
-        .semanticEquals(Cast(child, objectType(to), Some("America/Los_Angeles")))
+      val child = AttributeReference("o", from)()
+      Cast(child, to, Some("UTC")).semanticEquals(Cast(child, to, Some("America/Los_Angeles")))
     }
-    assert(Cast.needsTimeZone(objectType(TimestampNTZType), objectType(TimestampType)))
-    assert(!sameInBothZones(TimestampNTZType, TimestampType))
-    assert(!Cast.needsTimeZone(objectType(IntegerType), objectType(LongType)))
-    assert(sameInBothZones(IntegerType, LongType))
+    // SPARK-62169: the attributes are matched by name. By position, the result would be different.
+    val zoned = SqlObjectType(Array(
+      StructField("t", TimestampType), StructField("d", LongType)))
+    val reordered = SqlObjectType(Array(
+      StructField("d", IntegerType), StructField("t", StringType)))
+    val notZoned = SqlObjectType(Array(
+      StructField("t", TimestampType), StructField("s", StringType)))
+    val notZonedReordered = SqlObjectType(Array(
+      StructField("s", StringType), StructField("t", TimestampType)))
+    Seq(
+      (objectType(TimestampNTZType), objectType(TimestampType), true),
+      (objectType(IntegerType), objectType(LongType), false),
+      (zoned, reordered, true),
+      (notZoned, notZonedReordered, false)).foreach { case (from, to, expected) =>
+      assert(Cast.needsTimeZone(from, to) === expected, s"$from, $to")
+      assert(sameInBothZones(from, to) === !expected, s"$from, $to")
+    }
   }
 
-  test("SPARK-62168: a user CAST converts between OBJECT types with the same names in order") {
+  test("SPARK-62168: a user CAST converts between OBJECT types with the same names") {
     def objectType(fields: (String, DataType)*): SqlObjectType =
       SqlObjectType(fields.map { case (name, dt) => StructField(name, dt) }.toArray)
     def userCast(value: Any, from: DataType, to: DataType): Cast = {
@@ -3864,6 +3876,34 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       checkEvaluation(
         userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(to)),
         Seq(Row(1L, Row(2)), null))
+
+      // SPARK-62169: the attributes are matched by name.
+      val reordered = objectType("o" -> objectType("b" -> IntegerType), "a" -> LongType)
+      checkEvaluation(userCast(Row(1, Row("2")), from, reordered), Row(Row(2), 1L))
+      checkEvaluation(userCast(Row(1, null), from, reordered), Row(null, 1L))
+      checkEvaluation(userCast(null, from, reordered), null)
+      checkEvaluation(
+        userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(reordered)),
+        Seq(Row(Row(2), 1L), null))
+      Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION, Cast.OBJECT_COMPARISON)
+        .foreach { tag =>
+          val other = cast(Literal.create(null, from), reordered)
+          other.setTagValue(tag, ())
+          assert(other.checkInputDataTypes().isFailure, tag)
+        }
+
+      // An exact match wins over one that ignores the case, which must not be ambiguous.
+      def objectWithNames(names: String*): DataType = objectType(names.map(_ -> IntegerType): _*)
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        checkEvaluation(
+          userCast(Row(1, 2, 3), objectWithNames("a", "A", "b"), objectWithNames("B", "A", "a")),
+          Row(3, 2, 1))
+        assert(userCast(null, objectWithNames("aB", "Ab", "c"), objectWithNames("ab", "Ab", "c"))
+          .checkInputDataTypes().isFailure)
+        // Both target attributes match `a`.
+        assert(userCast(null, objectWithNames("a", "B"), objectWithNames("A", "a"))
+          .checkInputDataTypes().isFailure)
+      }
     }
 
     // Without a tag, a cast between OBJECT types may change only field metadata and make
@@ -3872,7 +3912,6 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast(Literal.create(null, from), to).checkInputDataTypes().isFailure)
     Seq(
       objectType("a" -> LongType),
-      objectType("o" -> objectType("b" -> StringType), "a" -> IntegerType),
       objectType("a" -> LongType, "o" -> objectType("c" -> StringType)),
       StructType(to.fields)).foreach { target =>
       assert(userCast(null, from, target).checkInputDataTypes().isFailure, target.sql)
