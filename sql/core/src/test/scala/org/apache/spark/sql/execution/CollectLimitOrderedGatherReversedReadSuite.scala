@@ -48,7 +48,7 @@ import org.apache.spark.sql.types.StructType
 class CollectLimitOrderedGatherReversedReadSuite extends QueryTest with SharedSparkSession
     with AdaptiveSparkPlanHelper {
   import CollectLimitOrderedGatherSuite.{collectViaExecute, executedCollectLimit, gatherRDD,
-    isOrderedGather, localIteratorCollect}
+    isOrderedGather, localIteratorCollect, physicalPlan}
 
   override protected def sparkConf: SparkConf = super.sparkConf
     .set(SHUFFLE_MANAGER.key, classOf[ReversedBlockOrderShuffleManager].getName)
@@ -89,6 +89,35 @@ class CollectLimitOrderedGatherReversedReadSuite extends QueryTest with SharedSp
             withSQLConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "false") {
               assert(collectViaExecute(query(sorted)) !== expected, name)
             }
+          }
+        }
+      }
+    }
+  }
+
+  for (aqe <- Seq(false, true)) {
+    test(s"SPARK-63432: tail gather preserves sorted rows with reversed reads (AQE = $aqe)") {
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+        SQLConf.SHUFFLE_PARTITIONS.key -> "8",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
+        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "false",
+        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT.key -> "100") {
+        val expected = (0L until 80L).reverse.takeRight(15)
+        for (enabled <- Seq(true, false)) {
+          withSQLConf(SQLConf.COLLECT_TAIL_ORDERED_GATHER_ENABLED.key -> enabled.toString) {
+            val sorted = spark.range(0, 80, 1, 8).toDF().orderBy(col("id").desc)
+            val tail = CollectTailExec(15, physicalPlan(sorted.queryExecution.executedPlan))
+            val rdd = tail.execute()
+            val rows = rdd.map(_.getLong(0)).collect().toSeq
+            if (enabled) {
+              assert(rows === expected)
+            } else {
+              assert(rows !== expected)
+            }
+            assert(isOrderedGather(gatherRDD(rdd)) === enabled)
+            assert(tail.metrics.contains(ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER) ===
+              enabled)
           }
         }
       }

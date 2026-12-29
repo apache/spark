@@ -10632,12 +10632,23 @@ object SQLConf {
       .doc("The maximum number of map outputs that the ordered CollectLimitExec gather reads at " +
         "a time, counting the one being returned. Each is read with at most one request, so " +
         "spark.reducer.maxReqsInFlight also caps it. spark.reducer.maxBlocksInFlightPerAddress " +
-        "is not applied across them.")
+        "is not applied across them. Also applies to the ordered CollectTailExec gather.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .intConf
       .checkValue(_ > 0, "value should be positive")
       .createWithDefault(100)
+
+  val COLLECT_TAIL_ORDERED_GATHER_ENABLED =
+    buildConf("spark.sql.execution.collectTail.orderedGather.enabled")
+      .internal()
+      .doc("When true, the executor-side CollectTailExec gather returns sorted child partitions " +
+        "in partition index order before applying TAIL, when using the sort shuffle manager. " +
+        "With another shuffle manager, it returns them in arrival order and logs a warning once.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
 
   val LAZY_SET_OPERATOR_OUTPUT = buildConf("spark.sql.lazySetOperatorOutput.enabled")
     .internal()
