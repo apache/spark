@@ -17,10 +17,12 @@
 package org.apache.spark.sql
 
 import java.io.File
-import java.net.URI
+import java.net.{URI, URLClassLoader}
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.Locale
+
+import scala.io.Source
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, FSDataInputStream, FSDataOutputStream, Path}
@@ -33,7 +35,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, CodegenObjectFactoryMode, Literal, ScalaUDF, UnresolvedScalarSubqueryPlanId}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
-import org.apache.spark.sql.catalyst.expressions.fileref.FileRefStorageScope
+import org.apache.spark.sql.catalyst.expressions.fileref.{FileRefStorageScope, HadoopFileRefStorageProvider}
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
 import org.apache.spark.sql.execution.analysis.BindFileTypeHadoopConf
 import org.apache.spark.sql.functions.{col, udf}
@@ -276,6 +278,33 @@ class FileRefUdfSuite extends QueryTest with SharedSparkSession {
         assert(text(Files.readAllBytes(new File(dir, "a.txt").toPath)) === "old")
       }
     }
+  }
+
+  test("the spark-sql classes register the FileRef storage") {
+    // spark-sql registers the storage in its main resources. The test resources of spark-catalyst
+    // register it too, so only the class path of spark-sql is searched here.
+    val sqlLocation = classOf[BindFileTypeHadoopConf].getProtectionDomain.getCodeSource.getLocation
+    val registration = "META-INF/services/org.apache.spark.sql.internal.FileRefStorageProvider"
+    Utils.tryWithResource(new URLClassLoader(Array(sqlLocation), null)) { loader =>
+      val url = loader.getResource(registration)
+      assert(url !== null)
+      val providers = Utils.tryWithResource(Source.fromURL(url))(_.getLines().toList)
+        .map(_.trim).filter(line => line.nonEmpty && !line.startsWith("#"))
+      assert(providers === Seq(classOf[HadoopFileRefStorageProvider].getName))
+    }
+  }
+
+  test("the bound Hadoop configuration is left out of the canonical form of a UDF") {
+    // Each analysis binds a broadcast of its own. The plans of two analyses of one query still
+    // have to be the same plan, so that a cached query that is analyzed again matches its data.
+    val refs = Seq(new FileRef("file:/unused", null, null, null, null)).toDF("f")
+    val first = refs.select(readOpen(col("f")))
+    val second = refs.select(readOpen(col("f")))
+    val firstUdf = boundUdfs(first).head
+    val secondUdf = boundUdfs(second).head
+    assert(firstUdf.hadoopConf.get.id !== secondUdf.hadoopConf.get.id)
+    assert(firstUdf.canonicalized === secondUdf.canonicalized)
+    assert(first.queryExecution.analyzed.sameResult(second.queryExecution.analyzed))
   }
 
   test("a UDF reads and writes with the Hadoop configuration of the session") {

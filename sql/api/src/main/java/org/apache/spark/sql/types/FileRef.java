@@ -199,6 +199,16 @@ public final class FileRef implements Serializable {
    * object-store etag of the file, when the file system reports one, as its {@code checksum}, and
    * {@code contentType} as its content type.
    *
+   * <p>A write is not idempotent, also when the existing file holds the same bytes. Spark can
+   * evaluate a UDF that writes more than once for the same row: after a task retry, in a
+   * speculative attempt, when a stage is recomputed, when a streaming micro-batch is replayed, for
+   * a second action on a Dataset that is not cached, and for the sampling job of a global sort or
+   * a range repartition, which runs before the stage that uses its result. A later call for a
+   * destination that an earlier call wrote then fails with
+   * {@code FILE_TYPE_WRITE_ERROR.DESTINATION_EXISTS} where the file system detects the existing
+   * file. Callers should therefore pick a destination that is unique per evaluation, for example
+   * one that includes the task attempt, or handle that error.
+   *
    * @param bytes the content of the file
    * @param destinationPath the path of the file to write, which must not exist
    * @param contentType the MIME/content type of the bytes, inferred when null
@@ -226,7 +236,9 @@ public final class FileRef implements Serializable {
 
   /**
    * Copies {@code localFile} to a new file at {@code destinationPath} and returns a reference to
-   * it, as {@link #fromBytes(byte[], String, String)} does for bytes.
+   * it, as {@link #fromBytes(byte[], String, String)} does for bytes, including that a write is
+   * not idempotent: a UDF that calls it again for the same row fails with
+   * {@code FILE_TYPE_WRITE_ERROR.DESTINATION_EXISTS} where the file system detects the file.
    *
    * @param localFile the local file to copy
    * @param destinationPath the path of the file to write, which must not exist

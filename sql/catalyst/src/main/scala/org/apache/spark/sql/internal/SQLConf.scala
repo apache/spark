@@ -970,10 +970,10 @@ object SQLConf {
         "a non-equi join condition is evaluated for each pair of rows compared. The planner " +
         "estimates a read at the default size of a BINARY or STRING value, whatever the size " +
         "of the file, so a join can broadcast a side that projects one; reading the file after " +
-        "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter with " +
-        "such a cast or a Scala or Java UDF whose arguments or result hold a FILE over a local " +
-        "relation is evaluated by a job instead of on the driver. A filter that reads a file is " +
-        "not used to prune partitions, so such a filter on a " +
+        "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter over a " +
+        "local relation with such a cast or with a Scala or Java UDF whose arguments or result " +
+        "hold a FILE is evaluated by a job instead of on the driver. A filter that reads a " +
+        "file is not used to prune partitions, so such a filter on a " +
         "partition column scans every partition the other filters keep and is evaluated for " +
         "each row. A condition that reads a file is not used to turn an outer join into an " +
         "inner join, and a join gets no runtime filter from a side whose filter, or join key " +

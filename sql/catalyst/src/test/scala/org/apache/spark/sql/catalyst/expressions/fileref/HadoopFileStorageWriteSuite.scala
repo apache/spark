@@ -107,7 +107,7 @@ class HadoopFileStorageWriteSuite extends SparkFunSuite {
     }
   }
 
-  test("a failed metadata lookup after close keeps the old file on an eager overwrite") {
+  test("a failed metadata lookup after close does not delete the file of an eager overwrite") {
     val conf = new Configuration()
     conf.setClass("fs.hdfs.impl", classOf[EagerFileSystem], classOf[RawLocalFileSystem])
     conf.setBoolean("fs.hdfs.impl.disable.cache", true)
