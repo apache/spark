@@ -289,6 +289,20 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
         val expected = if (pushed) plan(join(relation)) else join(plan(relation))
         comparePlans(Optimize.execute(join(plan(relation)).analyze), expected.analyze)
       }
+
+      // A condition on another partition column is still moved.
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val key = AttributeReference("k", SqlObjectType(Array(StructField("a", DoubleType))))()
+        val i = AttributeReference("i", IntegerType)()
+        val relation = LocalRelation(key, i)
+        val keys = Seq(key, i)
+        val window = windowExpr(count(i), windowSpec(keys, Nil, UnspecifiedFrame)).as("w")
+        def plan(child: LogicalPlan): LogicalPlan = child.window(window :: Nil, keys, Nil)
+        def join(child: LogicalPlan): LogicalPlan =
+          child.join(testRelation1, joinType, Some(i === $"d"))
+        comparePlans(
+          Optimize.execute(join(plan(relation)).analyze), plan(join(relation)).analyze)
+      }
     }
   }
 

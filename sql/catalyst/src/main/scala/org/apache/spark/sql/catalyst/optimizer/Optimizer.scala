@@ -3369,11 +3369,12 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
 
   /**
    * The columns that a condition may read to be moved below `window`: the partition columns,
-   * except an OBJECT whose equal values can be stored differently, e.g. with `0.0` and `-0.0` in a
-   * DOUBLE. A condition can tell such values apart and would then remove only a part of a
-   * partition, which changes the results of the window functions for the other rows.
-   * Other types, e.g. DOUBLE itself, have the same problem, but conditions on them are moved as in
-   * released versions.
+   * except those whose type holds an OBJECT, also as a user-defined type's storage, and also
+   * holds a FLOAT, a DOUBLE or a string with a non-binary collation anywhere in the type. Equal
+   * values of such a column can be stored differently, e.g. with `0.0` and `-0.0`, and a condition
+   * that tells them apart would remove only a part of a partition, which changes the results of
+   * the window functions for the other rows. Columns without an OBJECT, e.g. a DOUBLE, have the
+   * same problem, but conditions on them are moved as in released versions.
    */
   private[optimizer] def pushablePartitionAttrs(window: Window): AttributeSet = {
     AttributeSet(window.partitionSpec.flatMap(_.references).filter { a =>

@@ -1860,6 +1860,17 @@ class FilterPushdownSuite extends PlanTest {
         }
         withClue(keyType.sql)(comparePlans(optimized, expected.analyze))
       }
+
+      // A condition on another partition column is still moved.
+      val key = AttributeReference("k", objectType(DoubleType))()
+      val i = AttributeReference("i", IntegerType)()
+      val relation = LocalRelation(key, i)
+      val keys = Seq(key, i)
+      val window = windowExpr(count(i), windowSpec(keys, Nil, UnspecifiedFrame)).as("w")
+      def plan(child: LogicalPlan): LogicalPlan = child.window(window :: Nil, keys, Nil)
+      comparePlans(
+        Optimize.execute(plan(relation).where(key.isNotNull && i > 1).analyze),
+        plan(relation.where(i > 1)).where(key.isNotNull).analyze)
     }
   }
 
