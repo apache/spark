@@ -17,6 +17,10 @@
 
 package org.apache.spark.sql
 
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.resolver.ResolverRunner
+import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog}
+import org.apache.spark.sql.connector.catalog.functions.{AggregateFunction, BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -27,27 +31,32 @@ import org.apache.spark.sql.types._
  */
 class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
 
-  private val fixedPoint = Seq(
+  // In tests, the default is a tentative run of the single-pass analyzer.
+  private def analyzer(singlePass: Boolean): Seq[(String, String)] = Seq(
+    SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
     SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
-    SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false")
-  private val singlePass = Seq(
-    SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
-    SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true")
+    SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString)
 
+  /** Runs `f` with the fixed-point analyzer, unless `pairs` selects the other one. */
   private def withObjectConf(pairs: (String, String)*)(f: => Unit): Unit = {
     val conf = Seq(
       SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
       SQLConf.CASE_SENSITIVE.key -> "false",
       SQLConf.ANSI_ENABLED.key -> "true",
-      SQLConf.PLAN_CHANGE_VALIDATION.key -> "true")
+      SQLConf.PLAN_CHANGE_VALIDATION.key -> "true") ++ analyzer(singlePass = false)
     withSQLConf(conf ++ pairs: _*)(f)
   }
 
   /** Runs `f` with both analyzers and both type coercions. */
   private def withEachAnalyzer(f: => Unit): Unit = {
-    for (analyzer <- Seq(fixedPoint, singlePass); ansi <- Seq("true", "false")) {
-      withClue(s"$analyzer, ANSI $ansi: ") {
-        withObjectConf(analyzer :+ (SQLConf.ANSI_ENABLED.key -> ansi): _*)(f)
+    for (singlePass <- Seq(true, false); ansi <- Seq("true", "false")) {
+      withClue(s"single-pass $singlePass, ANSI $ansi: ") {
+        withObjectConf(analyzer(singlePass) :+ (SQLConf.ANSI_ENABLED.key -> ansi): _*) {
+          val usedSinglePass = sql("SELECT coalesce(object('a', 1), object('a', 1L))")
+            .queryExecution.analyzed.getTagValue(ResolverRunner.SINGLE_PASS_ANALYSIS_MARKER)
+          assert(usedSinglePass.contains(true) === singlePass)
+          f
+        }
       }
     }
   }
@@ -60,7 +69,7 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
       val df = sql(query)
       assert(df.schema.head.dataType === dataType)
       // `df` is analyzed. `checkAnswer` adds operators that the single-pass analyzer rejects.
-      withSQLConf(fixedPoint: _*)(checkAnswer(df, expected.map(Row(_))))
+      withSQLConf(analyzer(singlePass = false): _*)(checkAnswer(df, expected.map(Row(_))))
     }
 
   private def checkFails(query: String, condition: String): Unit = {
@@ -138,7 +147,7 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
   test("SPARK-62177: a filter makes the attribute of one value NOT NULL") {
     val (l, r) = ("object('a', x)", "object('a', y)")
     val array = ArrayType(a(LongType), containsNull = false)
-    withObjectConf() {
+    withEachAnalyzer {
       Seq("true", "false").foreach { codegen =>
         withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen) {
           def check(e: String, dataType: DataType, expected: Any*): Unit = {
@@ -159,7 +168,15 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
             Seq(Row(2L), Row(1L)), Seq(Row(null), Row(4L)))
           check(s"array_except(array($l), array($r))", array, Seq(Row(1L)), Seq(Row(4L)))
           check(s"$l IN ($r, object('a', 1L))", BooleanType, true, false)
-          check(s"lag($l, 1, $r) OVER (ORDER BY x)", a(LongType), Row(2L), Row(1L))
+          check(s"map($l, 7)[$r]", IntegerType, null, null)
+          check(s"element_at(map($l, 7), $r)", IntegerType, null, null)
+          check(s"map_zip_with(map($l, 1), map($r, 2), (k, v, w) -> v)[$l]", IntegerType, 1, 1)
+          check(s"aggregate(array(y), $l, (acc, e) -> object('a', e))", a(LongType),
+            Row(2L), Row(null))
+          if (!SQLConf.get.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED)) {
+            // The single-pass analyzer does not support this.
+            check(s"lag($l, 1, $r) OVER (ORDER BY x)", a(LongType), Row(2L), Row(1L))
+          }
           check("coalesce(object('s', struct(x)), object('s', struct(y AS x)))",
             SqlObjectType(Array(StructField(
               "s", new StructType().add("x", LongType), nullable = false))),
@@ -270,6 +287,9 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
         "FROM range(2)", BooleanType, true, false)
       checkQuery(s"SELECT id FROM range(5) WHERE object('a', id) IN " +
         s"(SELECT object('a', x) FROM $t)", LongType, 1L, 4L)
+      // The optimizer makes the attribute of the value NOT NULL.
+      checkQuery(s"SELECT id FROM range(5) WHERE object('a', nullif(id, NULL)) IN " +
+        s"(SELECT object('a', x) FROM $t)", LongType, 1L, 4L)
     }
   }
 
@@ -283,6 +303,7 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
         checkQuery(s"SELECT map_contains_key(map($v, 1), object('a', 1))", BooleanType, true)
         checkQuery(s"SELECT element_at(map($v, 1), object('a', 1))", IntegerType, 1)
         checkQuery(s"SELECT map($v, 1)[object('a', 1)]", IntegerType, 1)
+        checkQuery(s"SELECT map(object('a', 1), 1)[$v]", IntegerType, 1)
         checkQuery(s"SELECT size(array_intersect(array(object('a', 1)), array($v)))",
           IntegerType, 1)
         checkQuery(s"SELECT map_zip_with(map(object('a', 1), 1), map($v, 2), (k, x, y) -> x + y)" +
@@ -377,6 +398,38 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62177: attribute names that differ only in case at another position") {
+    withTempView("t") {
+      withObjectConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        // The single-pass analyzer does not support a view whose query calls `object`.
+        def objectType(names: String*): SqlObjectType =
+          SqlObjectType(names.map(StructField(_, IntegerType)).toArray)
+        spark.createDataFrame(java.util.List.of(Row(Row(1, 2), Row(1, 2))), StructType(Array(
+          StructField("l", objectType("A", "a")), StructField("r", objectType("a", "A")))))
+          .createTempView("t")
+      }
+      withEachAnalyzer {
+        for (caseSensitive <- Seq("true", "false"); (l, r) <- Seq("l" -> "r", "r" -> "l")) {
+          withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+            Seq(
+              s"IF(true, $l, $r)", s"CASE WHEN true THEN $l ELSE $r END", s"coalesce($l, $r)",
+              s"array($l, $r)", s"greatest($l, $r)", s"map(1, $l, 2, $r)", s"$l IN ($r)",
+              s"$l = $r", s"$l < $r", s"array($l) = array($r)", s"nullif($l, $r)",
+              s"array_contains(array($l), $r)", s"array_append(array($l), $r)",
+              s"array_union(array($l), array($r))", s"map($l, 1)[$r]",
+              s"element_at(map($l, 1), $r)", s"coalesce(array($l), array($r))",
+              s"coalesce(object('n', $l), object('n', $r))",
+              s"lag($l, 1, $r) OVER (ORDER BY 1)").foreach { e =>
+              val error = intercept[AnalysisException](sql(s"SELECT $e FROM t").collect())
+              // The single-pass analyzer does not support `lag`.
+              assert(error.getCondition.startsWith("DATATYPE_MISMATCH.") || e.startsWith("lag"), e)
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-62177: a view stays valid when the case sensitivity changes") {
     withTempView("v") {
       withObjectConf() {
@@ -397,6 +450,102 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
       checkQuery(query(l, "object('a', r.id)"), LongType, 0L, 1L)
       checkFails(query(l, r), "ASOF_JOIN_MATCH_CONDITION_INVALID_TYPE")
       checkFails(query(s"array($l)", s"array($r)"), "ASOF_JOIN_MATCH_CONDITION_INVALID_TYPE")
+      checkFails(query(s"named_struct('o', $l)", s"named_struct('o', $r)"),
+        "ASOF_JOIN_MATCH_CONDITION_INVALID_TYPE")
+    }
+  }
+
+  test("SPARK-62177: VALUES with expressions that are evaluated when the query runs") {
+    // The single-pass analyzer does not support these.
+    Seq("true", "false").foreach { ansi =>
+      withObjectConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        checkQuery("SELECT object('a', o.a >= 0) FROM VALUES " +
+          "(object('a', rand())), (object('a', 1)) AS v(o)",
+          a(BooleanType, nullable = false), Row(true), Row(true))
+        checkQuery("SELECT * FROM VALUES (object('a', (SELECT max(id) FROM range(3)))), " +
+          "(object('a', 1)), (object('A', 1.5)) AS v(o)",
+          a(DecimalType(21, 1)), Seq("2.0", "1.0", "1.5").map(v => Row(BigDecimal(v))): _*)
+      }
+    }
+  }
+
+  test("SPARK-62177: the casts to the common type stay valid on the executors") {
+    withObjectConf() {
+      withUserDefinedFunction("widened" -> true) {
+        sql("CREATE TEMPORARY FUNCTION widened(i INT) RETURNS OBJECT<a BIGINT> " +
+          "RETURN IF(i = 1, object('a', i), object('a', 5L))")
+        val (int, long) = ("object('a', CAST(id AS INT))", "object('a', 5L)")
+        val widened = Seq[(String, Seq[Any])](
+          s"IF(id = 1, $int, $long)" -> Seq(Row(5L), Row(1L), Row(5L)),
+          s"CASE WHEN id = 1 THEN $int ELSE $long END" -> Seq(Row(5L), Row(1L), Row(5L)),
+          s"coalesce($int, $long)" -> Seq(Row(0L), Row(1L), Row(2L)),
+          s"array($int, $long)" -> (0L to 2L).map(i => Seq(Row(i), Row(5L))),
+          "widened(CAST(id AS INT))" -> Seq(Row(5L), Row(1L), Row(5L)))
+        for ((e, values) <- widened;
+             wholeStage <- Seq("true", "false");
+             mode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")) {
+          withSQLConf(
+              SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+              SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+            withClue(s"$e, $wholeStage, $mode: ") {
+              val o = s"object('o', $e, 'p', id)"
+              val expected = values.zipWithIndex.map { case (v, i) => Row(v, i.toLong) }
+              checkAnswer(sql(s"SELECT $o FROM range(3)"), expected.map(Row(_)))
+              checkAnswer(
+                sql(s"SELECT array_sort(collect_list($o), (x, y) -> int(x.p - y.p)) FROM range(3)"),
+                Row(expected))
+              checkAnswer(sql(s"SELECT max($o) FROM range(3) GROUP BY id"), expected.map(Row(_)))
+              checkAnswer(sql(s"SELECT DISTINCT $o FROM range(3)"), expected.map(Row(_)))
+              checkAnswer(sql(s"SELECT $o AS o, count(*) FROM range(3) GROUP BY o"),
+                expected.map(Row(_, 1L)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62177: user-defined functions do not get NULL in a NOT NULL attribute") {
+    // The functions read the attribute without a check for NULL.
+    class Scalar(dataType: DataType) extends ScalarFunction[Long] {
+      override def inputTypes(): Array[DataType] = Array(dataType)
+      override def resultType(): DataType = LongType
+      override def name(): String = "scalar"
+      override def produceResult(input: InternalRow): Long = input.getStruct(0, 1).getLong(0)
+    }
+    class Aggregate(dataType: DataType) extends AggregateFunction[java.lang.Long, Long] {
+      override def inputTypes(): Array[DataType] = Array(dataType)
+      override def resultType(): DataType = LongType
+      override def name(): String = "agg"
+      override def newAggregationState(): java.lang.Long = 0L
+      override def update(state: java.lang.Long, input: InternalRow): java.lang.Long =
+        state + input.getStruct(0, 1).getLong(0)
+      override def merge(l: java.lang.Long, r: java.lang.Long): java.lang.Long = l + r
+      override def produceResult(state: java.lang.Long): Long = state
+    }
+    def unbound(function: BoundFunction): UnboundFunction = new UnboundFunction {
+      override def bind(inputType: StructType): BoundFunction = function
+      override def description(): String = name()
+      override def name(): String = function.name()
+    }
+
+    withObjectConf("spark.sql.catalog.testcat" -> classOf[InMemoryCatalog].getName) {
+      val catalog = spark.sessionState.catalogManager.catalog("testcat")
+        .asInstanceOf[InMemoryCatalog]
+      Seq(true, false).foreach { nullable =>
+        Seq(new Scalar(a(LongType, nullable)), new Aggregate(a(LongType, nullable))).foreach { f =>
+          catalog.createFunction(Identifier.of(Array("ns"), s"${f.name()}_$nullable"), unbound(f))
+        }
+      }
+      Seq("scalar", "agg").foreach { f =>
+        // The second attribute is nullable in the analyzed plan, but not in the optimized one.
+        Seq("object('a', id)", "object('a', nullif(id, NULL))").foreach { o =>
+          checkQuery(s"SELECT testcat.ns.${f}_true($o) FROM range(5, 6)", LongType, 5L)
+        }
+        checkQuery(s"SELECT testcat.ns.${f}_false(object('a', id)) FROM range(5, 6)", LongType, 5L)
+        checkFails(s"SELECT testcat.ns.${f}_false(object('a', nullif(id, 5L))) FROM range(5, 6)",
+          "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+      }
     }
   }
 }

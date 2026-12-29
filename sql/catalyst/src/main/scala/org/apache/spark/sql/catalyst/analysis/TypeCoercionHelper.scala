@@ -671,7 +671,7 @@ abstract class TypeCoercionHelper {
       // Lambda function isn't resolved when the rule is executed.
       case m @ MapZipWith(left, right, function)
           if m.arguments.forall(a => MapType.acceptsType(a.dataType)) &&
-          !DataTypeUtils.sameTypeAsNullable(m.leftKeyType, m.rightKeyType) =>
+          !DataTypeUtils.sameType(m.leftKeyType, m.rightKeyType) =>
         findWiderTypeForTwo(m.leftKeyType, m.rightKeyType) match {
           case Some(finalKeyType)
               if !Cast.forceNullable(m.leftKeyType, finalKeyType) &&

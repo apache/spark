@@ -222,7 +222,7 @@ object EvaluateUnresolvedInlineTable extends SQLConfHelper
           messageParameters = Map("colName" -> toSQLId(name)))
       }
       val newColumn = column.map {
-        case expr if DataTypeUtils.sameTypeAsNullable(expr.dataType, tpe) =>
+        case expr if DataTypeUtils.sameType(expr.dataType, tpe) =>
           expr
         case expr =>
           Cast.toCommonType(expr, tpe, Some(conf.sessionLocalTimeZone))

@@ -794,7 +794,8 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
           assert(commonType(coerced) === expected)
           assert(coerced.children.forall(_.resolved))
           // Nothing is cast if only the nullability differs.
-          assert(coerced.exists(_.isInstanceOf[Cast]) === !left.sameTypeAsNullable(right))
+          assert(coerced.exists(_.isInstanceOf[Cast]) ===
+            !DataTypeUtils.sameTypeAsNullable(left, right))
           assert(coerce(rule, coerced) == coerced)
         }
       }
@@ -839,6 +840,77 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
       checkNoCommonType(obj("A", IntegerType), obj("a", LongType))
     }
+    // The names match by position if the case is ignored, but they are in another order.
+    val upperLower =
+      SqlObjectType(Array(StructField("A", IntegerType), StructField("a", IntegerType)))
+    val lowerUpper = SqlObjectType(upperLower.fields.reverse)
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        wrappers.foreach(wrap => checkNoCommonType(wrap(upperLower), wrap(lowerUpper)))
+        Seq[Expression](
+          In(lit(upperLower), Seq(lit(lowerUpper))),
+          EqualTo(lit(upperLower), lit(lowerUpper)),
+          LessThan(lit(ArrayType(upperLower)), lit(ArrayType(lowerUpper))),
+          ArrayContains(lit(ArrayType(upperLower)), lit(lowerUpper)),
+          GetMapValue(lit(MapType(upperLower, IntegerType)), lit(lowerUpper)),
+          Lag(lit(upperLower), Literal(1), lit(lowerUpper), ignoreNulls = false)
+        ).foreach { e =>
+          Seq(typeCoercion.InConversion, functions, implicitTypeCastsRule).foreach { rule =>
+            assert(coerce(rule, e) == e)
+          }
+          assert(e.checkInputDataTypes().isFailure, e)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62177: type checks ignore the nullability of OBJECT attributes") {
+    def obj(dataType: DataType, nullable: Boolean): SqlObjectType =
+      SqlObjectType(Array(StructField("a", dataType, nullable)))
+    def lit(dataType: DataType): Expression = Literal.create(null, dataType)
+    def array(dataType: DataType): Expression = lit(ArrayType(dataType, containsNull = false))
+    def map(keyType: DataType): Expression = lit(MapType(keyType, IntegerType))
+    def lambda(dataType: DataType): Expression = LambdaFunction(lit(dataType), Nil)
+
+    val expressions = Seq[(DataType, DataType) => Expression](
+      (l, r) => ArraysOverlap(array(l), array(r)),
+      (l, r) => MapContainsKey(map(l), lit(r)),
+      (l, r) => ArrayContains(array(l), lit(r)),
+      (l, r) => ArrayBinarySearch(array(l), lit(r)),
+      (l, r) => ArrayAppend(array(l), lit(r)),
+      (l, r) => ArrayPosition(array(l), lit(r)),
+      (l, r) => ElementAt(map(l), lit(r)),
+      (l, r) => ArrayRemove(array(l), lit(r)),
+      (l, r) => ArrayInsert(array(l), Literal(1), lit(r), legacyNegativeIndex = false),
+      (l, r) => MapZipWith(map(l), map(r), lambda(IntegerType)),
+      (l, r) => ArrayAggregate(array(IntegerType), lit(l), lambda(r), LambdaFunction.identity),
+      (l, r) => GetMapValue(map(l), lit(r)),
+      (l, r) => Lag(lit(l), Literal(1), lit(r), ignoreNulls = false),
+      (l, r) => In(lit(l), Seq(lit(r))),
+      (l, r) => InSubquery(
+        Seq(lit(l)), ListQuery(LocalRelation(AttributeReference("o", r)()), numCols = 1)))
+    val (notNull, nullable) = (obj(IntegerType, false), obj(IntegerType, true))
+    val rejected = expressions.flatMap(e => Seq(e(notNull, nullable), e(nullable, notNull)))
+      .filter(_.checkInputDataTypes().isFailure)
+    assert(rejected.isEmpty)
+    val accepted = expressions.map(_(notNull, obj(LongType, false)))
+      .filter(_.checkInputDataTypes().isSuccess)
+    assert(accepted.isEmpty)
+  }
+
+  test("SPARK-62177: the key in a map lookup and the map get a common OBJECT type") {
+    def obj(dataType: DataType, nullable: Boolean = false): SqlObjectType =
+      SqlObjectType(Array(StructField("a", dataType, nullable)))
+    def lit(dataType: DataType): Expression = Literal.create(null, dataType)
+    def map(keyType: DataType): MapType = MapType(keyType, IntegerType)
+    val (int, long) = (obj(IntegerType), obj(LongType))
+    ruleTest(implicitTypeCastsRule,
+      GetMapValue(lit(map(int)), lit(long)), GetMapValue(Cast(lit(map(int)), map(long)), lit(long)))
+    ruleTest(implicitTypeCastsRule,
+      GetMapValue(lit(map(long)), lit(int)), GetMapValue(lit(map(long)), Cast(lit(int), long)))
+    val nullable = obj(IntegerType, nullable = true)
+    ruleTest(implicitTypeCastsRule, GetMapValue(lit(map(int)), lit(nullable)),
+      GetMapValue(Cast(lit(map(int)), map(nullable)), lit(nullable)))
   }
 
   test("SPARK-62177: IN and array functions with OBJECT values") {

@@ -96,13 +96,6 @@ abstract class DataType extends AbstractDataType {
     }
 
   /**
-   * Like [[sameType]], but also ignores the nullability of OBJECT attributes. `sameType` compares
-   * it because assignments rely on that.
-   */
-  private[sql] def sameTypeAsNullable(other: DataType): Boolean =
-    sameType(other) || asNullable.sameType(other.asNullable)
-
-  /**
    * Returns the same data type but set all nullability fields are true (`StructField.nullable`,
    * `ArrayType.containsNull`, and `MapType.valueContainsNull`).
    */
@@ -122,7 +115,10 @@ abstract class DataType extends AbstractDataType {
 
   final override private[sql] def defaultConcreteType: DataType = this
 
-  override private[sql] def acceptsType(other: DataType): Boolean = sameTypeAsNullable(other)
+  // A NOT NULL attribute of an OBJECT does not accept a nullable one, because a user-defined
+  // function that expects it can read a NULL as another value.
+  override private[sql] def acceptsType(other: DataType): Boolean =
+    sameType(other) || UpCastRule.onlyWidensNullability(other, this)
 }
 
 /**

@@ -509,7 +509,7 @@ sealed abstract class FrameLessOffsetWindowFunction
   }
 
   override def inputTypes: Seq[AbstractDataType] =
-    Seq(AnyDataType, IntegerType, TypeCollection(input.dataType, NullType))
+    Seq(AnyDataType, IntegerType, TypeCollection(dataType, NullType))
 
   override def toString: String = s"$prettyName($input, $offset, $default)"
 }

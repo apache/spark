@@ -1305,8 +1305,8 @@ case class ArrayAggregate(
   override def checkInputDataTypes(): TypeCheckResult = {
     checkArgumentDataTypes() match {
       case TypeCheckResult.TypeCheckSuccess =>
-        if (!DataType.equalsStructurally(
-            zero.dataType, merge.dataType, ignoreNullability = true)) {
+        // The accumulator is bound as nullable, also its nested values.
+        if (!DataTypeUtils.equalsStructurallyAsNullable(zero.dataType, merge.dataType)) {
           DataTypeMismatch(
             errorSubClass = "UNEXPECTED_INPUT_TYPE",
             messageParameters = Map(

@@ -472,13 +472,11 @@ object SetOperation {
   def unapply(p: SetOperation): Option[(LogicalPlan, LogicalPlan)] = Some((p.left, p.right))
 
   /**
-   * Whether the columns of the two children can have these types. `sameType` does not ignore the
-   * nullability of OBJECT attributes, so other types are compared as nullable, see
-   * [[Union.areTypesCompatible]].
+   * Whether the columns of the two children can have these types. The nullability of OBJECT
+   * attributes can differ, see [[Union.areTypesCompatible]].
    */
   def areTypesCompatible(left: DataType, right: DataType): Boolean =
-    DataTypeUtils.sameType(left, right) ||
-      DataTypeUtils.sameType(left.asNullable, right.asNullable)
+    DataTypeUtils.sameTypeAsNullable(left, right)
 }
 
 case class Intersect(
@@ -571,14 +569,12 @@ object Union {
   }
 
   /**
-   * Whether the columns of two children can have these types. `equalsStructurally` does not ignore
-   * the nullability of OBJECT attributes, so types that it rejects are also compared as nullable.
-   * The analyzer casts such columns to a common type, but the optimizer can make an attribute of
-   * only one child NOT NULL. Building the nullable types is slow, so it is not done first.
+   * Whether the columns of two children can have these types. The nullability of OBJECT attributes
+   * can differ: the analyzer casts such columns to a common type, but the optimizer can make an
+   * attribute of only one child NOT NULL.
    */
   def areTypesCompatible(left: DataType, right: DataType): Boolean =
-    DataType.equalsStructurally(left, right, ignoreNullability = true) ||
-      DataType.equalsStructurally(left.asNullable, right.asNullable, ignoreNullability = true)
+    DataTypeUtils.equalsStructurallyAsNullable(left, right)
 
   // updating nullability to make all the children consistent
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
@@ -2031,9 +2027,7 @@ case class Unpivot(
     // all inner values at position idx must have the same data type, ignoring nullability;
     // UnpivotTransformer merges the nullability of the values into the value column
     values.get.head.zipWithIndex.forall { case (v, idx) =>
-      values.get.tail.forall { vals =>
-        DataTypeUtils.sameTypeAsNullable(vals(idx).dataType, v.dataType)
-      }
+      values.get.tail.forall(vals => DataTypeUtils.sameType(vals(idx).dataType, v.dataType))
     }
 
 }

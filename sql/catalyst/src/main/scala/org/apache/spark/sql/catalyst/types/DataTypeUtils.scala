@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.connector.catalog.CatalogV2Util
 import org.apache.spark.sql.connector.catalog.Column
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy.{ANSI, STRICT}
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig.AnsiStoreAssignmentCastCheck
@@ -37,9 +38,47 @@ object DataTypeUtils {
    */
   def sameType(left: DataType, right: DataType): Boolean = left.sameType(right)
 
-  /** Like [[sameType]], but also ignores the nullability of OBJECT attributes. */
-  def sameTypeAsNullable(left: DataType, right: DataType): Boolean =
-    left.sameTypeAsNullable(right)
+  /**
+   * Like [[sameType]], but also ignores the nullability of OBJECT attributes. `sameType` compares
+   * it because assignments rely on that.
+   */
+  def sameTypeAsNullable(left: DataType, right: DataType): Boolean = {
+    val ignoreCase = !SQLConf.get.caseSensitiveAnalysis
+    equalsAsNullable(left, right, (l, r) => if (ignoreCase) l.equalsIgnoreCase(r) else l == r)
+  }
+
+  /**
+   * Like [[DataType.equalsStructurally]] without nullability, but also ignores the nullability of
+   * OBJECT attributes.
+   */
+  def equalsStructurallyAsNullable(left: DataType, right: DataType): Boolean =
+    equalsAsNullable(left, right, (_, _) => true)
+
+  /**
+   * Whether the types are equal except for nullability and field metadata. `sameName` compares the
+   * field names of STRUCTs. In an OBJECT, all names must be equal, as for
+   * [[DataType.equalsIgnoreFieldMetadata]].
+   */
+  private def equalsAsNullable(
+      left: DataType,
+      right: DataType,
+      sameName: (String, String) => Boolean): Boolean = {
+    def sameFields(
+        l: Array[StructField],
+        r: Array[StructField],
+        sameName: (String, String) => Boolean): Boolean =
+      l.length == r.length && l.indices.forall { i =>
+        sameName(l(i).name, r(i).name) && equalsAsNullable(l(i).dataType, r(i).dataType, sameName)
+      }
+    (left, right) match {
+      case (ArrayType(l, _), ArrayType(r, _)) => equalsAsNullable(l, r, sameName)
+      case (MapType(lKey, lValue, _), MapType(rKey, rValue, _)) =>
+        equalsAsNullable(lKey, rKey, sameName) && equalsAsNullable(lValue, rValue, sameName)
+      case (StructType(l), StructType(r)) => sameFields(l, r, sameName)
+      case (SqlObjectType(l), SqlObjectType(r)) => sameFields(l, r, _ == _)
+      case _ => left == right
+    }
+  }
 
   /**
    * Compares two types, ignoring nullability of ArrayType, MapType, StructType.
