@@ -529,14 +529,15 @@ class RewriteWithExpressionSuite extends PlanTest {
     val plusOne = ScalaUDF((i: Int) => i + 1, IntegerType, Seq(Literal(1)), udfName = Some("f"))
     val declare = CreateVariable(
       Seq(ident), DefaultValueExpression(With(plusOne) { case Seq(ref) => ref * ref }, "v"),
-      replace = true)
+      replace = true, isTypeInferred = true)
     comparePlans(Optimizer.execute(declare), declare)
   }
 
   test("SPARK-59954: a With in a DECLARE VARIABLE default leaves the variable names alone") {
     val ident = ResolvedIdentifier(FakeSystemCatalog, Identifier.of(Array("session"), "v"))
     def declare(default: Expression): CreateVariable =
-      CreateVariable(Seq(ident), DefaultValueExpression(default, "v"), replace = true)
+      CreateVariable(
+        Seq(ident), DefaultValueExpression(default, "v"), replace = true, isTypeInferred = true)
 
     // The children are the variable names, not rows, so there is no `Project` to pre-evaluate a
     // definition in. One worth memoizing stays in the default for `CreateVariableExec` to evaluate.

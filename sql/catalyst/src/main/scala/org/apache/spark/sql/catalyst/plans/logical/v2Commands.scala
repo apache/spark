@@ -2469,15 +2469,48 @@ case class TableSpec(
 
 /**
  * The logical plan of the DECLARE [OR REPLACE] TEMPORARY VARIABLE command.
+ *
+ * @param isTypeInferred whether the variable has no declared type, but gets the one of its default
  */
 case class CreateVariable(
     names: Seq[LogicalPlan],
     defaultExpr: DefaultValueExpression,
-    replace: Boolean) extends Command with SupportsSubquery {
+    replace: Boolean,
+    isTypeInferred: Boolean) extends Command with SupportsSubquery {
   override def children: Seq[LogicalPlan] = names
+  override protected def stringArgs: Iterator[Any] = Iterator(names, defaultExpr, replace)
+
+  /**
+   * The type of the variables. A declared type is used as it is.
+   *
+   * The type comes from the analyzed default. The optimizer can remove its cast to the declared
+   * type if that only changes nullability, for example `CAST(array(rand()) AS ARRAY<DOUBLE>)`.
+   */
+  def variableType: DataType = {
+    val dataType = defaultExpr.analyzedChild.getOrElse(defaultExpr.child).dataType
+    if (isTypeInferred) CreateVariable.inferredType(dataType) else dataType
+  }
+
   override def withNewChildrenInternal(newChildren: IndexedSeq[LogicalPlan]): LogicalPlan = {
     assert(newChildren.size == names.size, "Incorrect number of children")
     copy(names = newChildren)
+  }
+}
+
+object CreateVariable {
+  /**
+   * The type of a variable that has no declared type, but gets the one of a value. Unless
+   * spark.sql.legacy.keepNestedNotNullInInferredVariableType is true, all fields, array elements
+   * and map values are nullable: that this value has no NULL there does not mean that a value
+   * assigned later has none. If it is true, the type of the value is kept with its NOT NULL
+   * positions, and assigning a NULL to one of them fails.
+   */
+  def inferredType(valueType: DataType): DataType = {
+    if (SQLConf.get.getConf(SQLConf.LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE)) {
+      valueType
+    } else {
+      valueType.asNullable
+    }
   }
 }
 

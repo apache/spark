@@ -2543,27 +2543,32 @@
       },
       "DUPLICATE_SELECTED_PREDICATE" : {
         "message" : [
-          "`selectLookupPredicates()` returned the position <position>, of the predicate <predicate>, more than once."
+          "`selectLookupPredicates()` returned the position <position> of <predicate> more than once."
         ]
       },
       "INVALID_INPUT_ORDINAL" : {
         "message" : [
-          "The lookup result cursor returned the input ordinal <ordinal>, but the request had <numParameterRows> parameter rows."
+          "The lookup result cursor returned input ordinal <ordinal>, which matches no parameter row."
+        ]
+      },
+      "INVALID_RESULT_ELEMENT_TYPE" : {
+        "message" : [
+          "`<method>` returned a value of type <type> with an element of type <elementType>, but it must return a value of type <expected>."
         ]
       },
       "INVALID_RESULT_TYPE" : {
         "message" : [
-          "`<method>` returned a value of the type <type>, but it must return <expected>."
+          "`<method>` returned a value of type <type>, but it must return a value of type <expected>."
         ]
       },
       "INVALID_SELECTED_PREDICATE_POSITION" : {
         "message" : [
-          "`selectLookupPredicates()` returned the position <position>, but the valid positions are from 0 to <maxPosition>."
+          "`selectLookupPredicates()` returned position <position>, outside 0 to <maxPosition>."
         ]
       },
       "LOOKUP_ONLY_TABLE_WITH_V1_READ" : {
         "message" : [
-          "The table reports EXTERNAL_LOOKUP without BATCH_READ, but its provider <provider> also has a V1 read path. A table that supports both batch reads and lookups must report BATCH_READ and EXTERNAL_LOOKUP. Otherwise, remove the V1 read path from the provider."
+          "The table reports EXTERNAL_LOOKUP without BATCH_READ, but provider <provider> has a V1 read path."
         ]
       },
       "MISSING_SCAN_FIELD" : {
@@ -2573,7 +2578,7 @@
       },
       "MODIFIED_CANDIDATES" : {
         "message" : [
-          "`selectLookupPredicates()` modified its input array of candidates at the position <position>, which Spark offered as <predicate>. It must leave the array as Spark offered it, because the returned positions refer to the offered order."
+          "`selectLookupPredicates()` changed the offered array at position <position>, which held <predicate>."
         ]
       },
       "NON_POSITIVE_MAX_PARAMETER_ROWS" : {
@@ -2583,7 +2588,7 @@
       },
       "NULL_IN_NOT_NULL_FIELD" : {
         "message" : [
-          "The lookup result cursor returned NULL in the field <field>, which the table or the read schema declares NOT NULL."
+          "The lookup result cursor returned NULL in the NOT NULL field <field>."
         ]
       },
       "NULL_RESULT" : {
@@ -3099,12 +3104,12 @@
     "subClass" : {
       "CONFLICTING_JOIN_STRATEGY" : {
         "message" : [
-          "The join strategy hint <strategy> cannot be honored by an external lookup join over <relation>. Remove the <strategy> hint."
+          "The join strategy hint <strategy> cannot apply to the lookup join over <relation>. Remove the hint."
         ]
       },
       "JOIN_TYPE" : {
         "message" : [
-          "The join type <joinType> is not supported by an external lookup join over <relation>. Supported join types are <supportedJoinTypes>."
+          "Join type <joinType> is not supported over <relation>. Supported join types are <supportedJoinTypes>."
         ]
       },
       "LOOKUP_PLAN" : {
@@ -3119,7 +3124,7 @@
       },
       "MATERIALIZED_CTE" : {
         "message" : [
-          "The lookup side reads the CTE <cteName>, which Spark evaluates once instead of inlining it, as for a `MATERIALIZED` CTE. An external lookup join must read the lookup table itself. Remove the `MATERIALIZED` option of the CTE."
+          "The lookup side reads the CTE <cteName>, which Spark keeps materialized instead of inlining it."
         ]
       },
       "METADATA_COLUMN" : {
@@ -3129,17 +3134,17 @@
       },
       "MISSING_JOIN_CONDITION" : {
         "message" : [
-          "The join has no condition from which Spark can plan a lookup. Compare a lookup column with a stream-side value in the join, such as in its `ON` clause or the condition argument of `join()`, or in a `WHERE` clause above an inner join."
+          "The join has no condition that compares the lookup side with the stream side."
         ]
       },
       "NO_LOOKUP_CANDIDATE" : {
         "message" : [
-          "The join condition has no lookup predicate that Spark can offer to table <table>. A lookup predicate is a comparison `=`, `<=>`, `<`, `<=`, `>` or `>=` between a lookup column, with no cast or other expression applied to it, and an expression over the streaming side. The lookup column must have a type that stores compare as Spark does, and a range comparison needs a streaming-side expression that cannot fail; the Javadoc of `SupportsExternalLookup.selectLookupPredicates()` lists both. Instead of casting the lookup column, cast the streaming-side expression to its type, if every streaming-side value is exactly representable in that type."
+          "No comparison of an uncast lookup column with a stream-side value can be offered to table <table>."
         ]
       },
       "NO_LOOKUP_PREDICATE" : {
         "message" : [
-          "The data source of table <table> did not select any of the lookup predicates that Spark offered from the join condition and the lookup-side filters."
+          "The data source of table <table> did not select any lookup predicate that Spark offered."
         ]
       },
       "SCAN_BUILDER" : {
@@ -3149,7 +3154,7 @@
       },
       "STATIC_LEFT_SIDE" : {
         "message" : [
-          "An external lookup join must be a stream-static join, but the left side of the join over <relation> is not a streaming query."
+          "The left side of the join over <relation> must be a streaming query."
         ]
       },
       "STREAMING_LOOKUP_SIDE" : {
@@ -3164,7 +3169,7 @@
       },
       "TABLE" : {
         "message" : [
-          "Table <table> does not support external lookup."
+          "Table <table> cannot be read for an external lookup."
         ]
       }
     },
@@ -4280,6 +4285,39 @@
     "message" : [
       "<message>"
     ],
+    "sqlState" : "XX000"
+  },
+  "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN" : {
+    "message" : [
+      "An external lookup join reached an inconsistent state:"
+    ],
+    "subClass" : {
+      "CURSOR_EXHAUSTED" : {
+        "message" : [
+          "The lookup result cursor was read past its end."
+        ]
+      },
+      "NULL_SEMANTICS_MISMATCH" : {
+        "message" : [
+          "The null-safe flags (<numNullSemantics>) do not match the lookup parameters (<numParameters>)."
+        ]
+      },
+      "OUTPUT_EXHAUSTED" : {
+        "message" : [
+          "The join's output was read past its end."
+        ]
+      },
+      "READER_CLOSED" : {
+        "message" : [
+          "A lookup reader was used after it was closed."
+        ]
+      },
+      "UNEXPECTED_JOIN_TYPE" : {
+        "message" : [
+          "Unexpected join type <joinType>."
+        ]
+      }
+    },
     "sqlState" : "XX000"
   },
   "INTERNAL_ERROR_HIVE_METASTORE_PARTITION_FILTER" : {

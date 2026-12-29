@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.io.{ObjectInputStream, ObjectOutputStream}
 import java.time.{ZoneId, ZoneOffset}
 import java.util.{Locale, TreeMap => JTreeMap}
 import java.util.concurrent.TimeUnit._
@@ -42,6 +43,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{BinaryView, TimestampNanosVal, UTF8String, VariantVal}
 import org.apache.spark.unsafe.types.UTF8String.{IntWrapper, LongWrapper}
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.Utils
 
 /** The modifiers of a user CAST to an OBJECT type, which change how it matches the attributes. */
 object CastModifier extends Enumeration {
@@ -390,6 +392,11 @@ object Cast extends QueryErrorsBase {
    * under another setting.
    */
   private val OBJECT_CASE_SENSITIVE = TreeNodeTag[Boolean]("object_case_sensitive")
+
+  /** The tags that decide whether a cast from or to an OBJECT is valid. */
+  private def objectCastTags: Seq[TreeNodeTag[_]] = Seq(
+    BY_TABLE_INSERTION, BY_VARIABLE_ASSIGNMENT, USER_SPECIFIED_CAST, OBJECT_COMPARISON,
+    OBJECT_CASE_SENSITIVE)
 
   /** Marks `cast` as an assignment, by `BY_TABLE_INSERTION` or `BY_VARIABLE_ASSIGNMENT`. */
   private[sql] def tagAssignment(cast: Cast, tag: TreeNodeTag[Unit], conf: SQLConf): Cast = {
@@ -1309,6 +1316,17 @@ object Cast extends QueryErrorsBase {
   def resolvableNullability(from: Boolean, to: Boolean): Boolean = !from || to
 
   /**
+   * Whether a cast to `to`, which can have nested NOT NULL fields, never returns a NULL in such a
+   * field in LEGACY and ANSI mode. `canAnsiCast` is not enough: also in ANSI mode, a cast of STRING
+   * to INTERVAL returns NULL for a string that is not an interval, and a cast of DOUBLE to DECIMAL
+   * returns NULL for NaN. The cast can still be invalid in ANSI mode.
+   */
+  private[catalyst] def neverAddsNestedNull(from: DataType, to: DataType): Boolean = {
+    canCast(from, to) && !(from.existsRecursively(_ == VariantType) &&
+      SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET))
+  }
+
+  /**
    * Returns whether casting map keys from `from` to `to` can turn distinct keys into equal ones,
    * e.g. DOUBLE to INT turns 1.2 and 1.7 into 1, so the cast map has to apply
    * `spark.sql.mapKeyDedupPolicy`. Conservative: returns false only for casts known to be
@@ -1821,6 +1839,21 @@ case class Cast(
     Some(origin.context)
   } else {
     None
+  }
+
+  // `TreeNode` is not serializable, so its tags would be lost on the executors. There, a cast from
+  // or to an OBJECT would no longer be resolved, and an `object(...)` around it would have the type
+  // of an unresolved one, which has no attributes.
+  private def writeObject(out: ObjectOutputStream): Unit = Utils.tryOrIOException {
+    out.defaultWriteObject()
+    out.writeObject(Cast.objectCastTags.flatMap(tag => getTagValue(tag).map(tag -> _)).toArray)
+  }
+
+  private def readObject(in: ObjectInputStream): Unit = Utils.tryOrIOException {
+    in.defaultReadObject()
+    in.readObject().asInstanceOf[Array[(TreeNodeTag[Any], Any)]].foreach {
+      case (tag, value) => setTagValue(tag, value)
+    }
   }
 
   // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it is

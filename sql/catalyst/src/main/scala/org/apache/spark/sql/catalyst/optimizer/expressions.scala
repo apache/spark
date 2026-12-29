@@ -19,13 +19,14 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import scala.collection.immutable.HashSet
 import scala.collection.mutable.{ArrayBuffer, Stack}
+import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.expressions.{MultiLikeBase, _}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.expressions.aggregate._
-import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
+import org.apache.spark.sql.catalyst.expressions.objects.{AssertNestedNotNull, AssertNotNull}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
@@ -1925,6 +1926,12 @@ object NullPropagation extends Rule[LogicalPlan] {
       case EqualNullSafe(l, Literal(null, _)) => IsNull(l)
 
       case AssertNotNull(c, _) if !c.nullable => c
+
+      // A value that fails the check must only fail at run time, if a row needs it.
+      case a @ AssertNestedNotNull(Literal(value, _), _, _, _)
+        if value == null || Try(a.check(value)).isSuccess =>
+        Literal(value, a.checkedType)
+      case a: AssertNestedNotNull => a.withoutRedundantCheck
 
       // For Coalesce, remove null literals.
       case e @ Coalesce(children) =>

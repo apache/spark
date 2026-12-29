@@ -26,8 +26,7 @@ import scala.collection.mutable
 import com.google.common.base.Ticker
 import com.google.common.cache.{Cache, CacheBuilder, Weigher}
 
-import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory, SparkException,
-  SparkIllegalStateException, TaskContext}
+import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression,
   GenericInternalRow, JoinedRow, Predicate, SpecializedGetters, UnsafeProjection, UnsafeRow}
@@ -92,8 +91,10 @@ class ExternalLookupJoinEvaluatorFactory(
     readerMetrics: ExternalLookupReaderMetrics)
   extends PartitionEvaluatorFactory[InternalRow, InternalRow] {
 
-  require(lookupParameters.length == nullSafeParameters.length,
-    "Every external lookup parameter must define its null semantics")
+  if (lookupParameters.length != nullSafeParameters.length) {
+    throw QueryExecutionErrors.externalLookupNullSemanticsMismatchError(
+      lookupParameters.length, nullSafeParameters.length)
+  }
 
   // Any row that a key returns gives a left semi or left anti join whose residual condition reads
   // no lookup column the same answer, so its cache keeps one row per key, and an empty entry for a
@@ -133,9 +134,7 @@ class ExternalLookupJoinEvaluatorFactory(
     override def next(): InternalRow = {
       tryAdvance()
       if (!batch.hasNext) {
-        throw new SparkIllegalStateException(
-          errorClass = "INTERNAL_ERROR",
-          messageParameters = Map("message" -> "External lookup join exhausted"))
+        throw QueryExecutionErrors.externalLookupJoinOutputExhaustedError()
       }
       batch.next()
     }
@@ -366,7 +365,7 @@ class ExternalLookupJoinEvaluatorFactory(
 
     override def next(): InternalRow = {
       tryFillPending()
-      if (pending.isEmpty) throw new NoSuchElementException("external lookup result")
+      if (pending.isEmpty) throw QueryExecutionErrors.externalLookupJoinOutputExhaustedError()
       val (index, lookupRow) = pending.dequeue()
       joinOutput.project(rows(index), lookupRow)
     }
@@ -441,9 +440,7 @@ class ExternalLookupJoinEvaluatorFactory(
     private def requestedEntry(ordinal: Int): KeyEntry = {
       if (ordinal < 0 || ordinal >= keyEntries.length) {
         throw QueryExecutionErrors.invalidDataSourceExternalLookupError(
-          tableName,
-          "INVALID_INPUT_ORDINAL",
-          Map("ordinal" -> ordinal.toString, "numParameterRows" -> keyEntries.length.toString))
+          tableName, "INVALID_INPUT_ORDINAL", Map("ordinal" -> ordinal.toString))
       }
       keyEntries(ordinal)
     }
@@ -589,8 +586,12 @@ class ExternalLookupJoinEvaluatorFactory(
   /** The cursor of a batch that sends no request, or whose cursor is finished. */
   private object EmptyLookupCursor extends ExternalLookupResultCursor {
     override def next(): Boolean = false
-    override def inputOrdinal(): Int = throw new NoSuchElementException("external lookup result")
-    override def get(): InternalRow = throw new NoSuchElementException("external lookup result")
+    // ExternalLookupResultCursor leaves calls outside its valid window unspecified; this cursor
+    // throws a NoSuchElementException, as Iterator.next() does past the end.
+    override def inputOrdinal(): Int =
+      throw QueryExecutionErrors.externalLookupCursorExhaustedError()
+    override def get(): InternalRow =
+      throw QueryExecutionErrors.externalLookupCursorExhaustedError()
     override def close(): Unit = {}
   }
 
@@ -864,7 +865,7 @@ class ExternalLookupJoinEvaluatorFactory(
 
     /** Fails once the reader is closed, before any further connector call. */
     def ensureOpen(): Unit = if (closed.get()) {
-      throw SparkException.internalError("External lookup reader used after it was closed")
+      throw QueryExecutionErrors.externalLookupReaderClosedError()
     }
 
     def isClosed: Boolean = closed.get()
