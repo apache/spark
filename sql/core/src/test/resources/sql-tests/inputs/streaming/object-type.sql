@@ -96,10 +96,11 @@ SELECT v, b FROM streaming_sql_golden_object_delete_sink ORDER BY v;
 DROP TABLE streaming_sql_golden_object_delete_sink;
 
 -- A CAST that only makes an attribute nullable, one that converts it, one that reorders two, one
--- from a STRUCT and back, a TRY_CAST that fails for one attribute, and one that adds an attribute.
+-- from a STRUCT and back, a TRY_CAST that fails for one attribute, one that adds an attribute, and
+-- one that renames two.
 DROP TABLE IF EXISTS streaming_sql_golden_object_cast_sink;
 CREATE TABLE streaming_sql_golden_object_cast_sink (
-  v INT, a INT, b BIGINT, c STRING, d STRING, e STRING, f STRING) USING parquet;
+  v INT, a INT, b BIGINT, c STRING, d STRING, e STRING, f STRING, g STRING) USING parquet;
 
 CREATE FLOW streaming_sql_golden_object_cast_flow AS
 INSERT INTO streaming_sql_golden_object_cast_sink BY NAME
@@ -109,11 +110,12 @@ SELECT v, CAST(object('a', coalesce(v, 0)) AS OBJECT<a INT>).a AS a,
   to_json(CAST(CAST(named_struct('a', v, 'b', v + 1) AS OBJECT<b BIGINT, a INT>)
     AS STRUCT<x: BIGINT, y: STRING>)) AS d,
   TRY_CAST(object('a', IF(v = 1, 'x', '3'), 'b', v) AS OBJECT<b STRING, a INT>)::STRING AS e,
-  CAST(object('a', v) AS OBJECT<b INT, a BIGINT> ADD FIELDS)::STRING AS f
+  CAST(object('a', v) AS OBJECT<b INT, a BIGINT> ADD FIELDS)::STRING AS f,
+  to_json(CAST(object('a', v, 'b', v + 1) AS OBJECT<b BIGINT, a INT> RENAME FIELDS)) AS g
 FROM STREAM(streaming_sql_golden_object_enabled_source);
 
 REFRESH FLOW streaming_sql_golden_object_cast_flow;
-SELECT v, a, b, c, d, e, f FROM streaming_sql_golden_object_cast_sink ORDER BY v;
+SELECT v, a, b, c, d, e, f, g FROM streaming_sql_golden_object_cast_sink ORDER BY v;
 
 DROP TABLE streaming_sql_golden_object_cast_sink;
 

@@ -2316,6 +2316,11 @@
           "Null typed values cannot be used as arguments of <functionName>."
         ]
       },
+      "OBJECT_RENAME_DEGREE_MISMATCH" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType> with RENAME FIELDS, because the number of fields differs: <srcNum> and <targetNum>."
+        ]
+      },
       "PARAMETER_CONSTRAINT_VIOLATION" : {
         "message" : [
           "The <leftExprName>(<leftExprValue>) must be <constraint> the <rightExprName>(<rightExprValue>)."

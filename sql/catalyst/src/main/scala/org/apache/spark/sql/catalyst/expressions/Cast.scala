@@ -47,6 +47,8 @@ import org.apache.spark.util.ArrayImplicits._
 object CastModifier extends Enumeration {
   /** The attributes that the source does not have are NULL. */
   val ADD_FIELDS = Value("ADD FIELDS")
+  /** The attributes are matched by position, and the names of the source are ignored. */
+  val RENAME_FIELDS = Value("RENAME FIELDS")
 }
 
 object Cast extends QueryErrorsBase {
@@ -609,6 +611,39 @@ object Cast extends QueryErrorsBase {
         val (fromValueType, toValueType) = objectsToStructs(fromValue, toValue)
         (MapType(fromKeyType, fromValueType, fn), MapType(toKeyType, toValueType, tn))
       case _ => (from, to)
+    }
+
+  /**
+   * The source type of a cast from `from` to `to` with RENAME FIELDS: each STRUCT or OBJECT has the
+   * field names of its target, so a user CAST by name matches the fields by position. The values
+   * are the same rows. An OBJECT becomes a STRUCT, as the target can be a STRUCT that repeats a
+   * name. If the numbers of fields differ, the names stay, and the cast is not valid.
+   */
+  private def renameFields(from: DataType, to: DataType): DataType = (from, to) match {
+    case (StructLike(fromFields), StructLike(toFields)) if fromFields.length == toFields.length =>
+      StructType(fromFields.zip(toFields).map { case (f, t) =>
+        f.copy(name = t.name, dataType = renameFields(f.dataType, t.dataType))
+      })
+    case (ArrayType(fromType, containsNull), ArrayType(toType, _)) =>
+      ArrayType(renameFields(fromType, toType), containsNull)
+    case (MapType(fromKey, fromValue, containsNull), MapType(toKey, toValue, _)) =>
+      MapType(renameFields(fromKey, toKey), renameFields(fromValue, toValue), containsNull)
+    case _ => from
+  }
+
+  /** The first source and target OBJECT in the types that differ in the number of attributes. */
+  private def findDegreeMismatch(from: DataType, to: DataType): Option[(DataType, DataType)] =
+    (from, to) match {
+      case (StructLike(fromFields), SqlObjectType(toFields))
+          if fromFields.length != toFields.length => Some((from, to))
+      case (StructLike(fromFields), StructLike(toFields)) =>
+        fromFields.zip(toFields).flatMap { case (f, t) =>
+          findDegreeMismatch(f.dataType, t.dataType)
+        }.headOption
+      case (ArrayType(fromType, _), ArrayType(toType, _)) => findDegreeMismatch(fromType, toType)
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+        findDegreeMismatch(fromKey, toKey).orElse(findDegreeMismatch(fromValue, toValue))
+      case _ => None
     }
 
   /**
@@ -1449,7 +1484,8 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Leaves out the modifier, which few rules need. A rule that rebuilds a cast that it matched must
-   * use `copy` to keep the modifier.
+   * use `copy` to keep the modifier. Without RENAME FIELDS, a cast can be valid and return the
+   * attributes in another order.
    */
   def unapply(cast: Cast): Some[(Expression, DataType, Option[String], EvalMode.Value)] =
     Some((cast.child, cast.dataType, cast.timeZoneId, cast.evalMode))
@@ -1522,8 +1558,7 @@ case class Cast(
   }
 
   override def contextIndependentFoldable: Boolean = {
-    child.contextIndependentFoldable && !Cast.needsTimeZone(child.dataType, dataType) &&
-      specialDatetimeValue.isEmpty
+    child.contextIndependentFoldable && !needsTimeZone && specialDatetimeValue.isEmpty
   }
 
   /**
@@ -1552,6 +1587,7 @@ case class Cast(
           "srcType" -> toSQLType(child.dataType),
           "targetType" -> toSQLType(dataType),
           "config" -> toSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key)))
+    case _ if renameDegreeMismatch.isDefined => renameDegreeMismatch.get
     case _ if suggestedObjectCast.isDefined =>
       Cast.suggestFunctions(child.dataType, dataType, suggestedObjectCast.get)
     case EvalMode.ANSI =>
@@ -1585,7 +1621,7 @@ case class Cast(
   private def suggestedObjectCast: Option[String] = {
     def userCastIsValid(canCast: (DataType, DataType) => Boolean): Boolean =
       Cast.containsObject(child.dataType, dataType) && Cast.canCastMatchingObjects(
-        child.dataType, dataType, comparesCase, byUser = true, canCast, addsFields)
+        childType, dataType, comparesCase, byUser = true, canCast, addsFields)
     def tryCast: Option[String] = Option.when(userCastIsValid(Cast.canTryCast))("try_cast")
     if (containsTag(Cast.BY_TABLE_INSERTION) || containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
       val canUserCast: (DataType, DataType) => Boolean =
@@ -1605,6 +1641,25 @@ case class Cast(
     getTagValue(Cast.OBJECT_CASE_SENSITIVE).getOrElse(false)
 
   private def addsFields: Boolean = modifier.contains(CastModifier.ADD_FIELDS)
+
+  private def renamesFields: Boolean = modifier.contains(CastModifier.RENAME_FIELDS)
+
+  // The type of the child, as RENAME FIELDS sees it. Everything that depends on how the attributes
+  // are matched must use this type.
+  private def childType: DataType =
+    if (renamesFields) Cast.renameFields(child.dataType, dataType) else child.dataType
+
+  private def renameDegreeMismatch: Option[DataTypeMismatch] =
+    Option.when(renamesFields)(Cast.findDegreeMismatch(child.dataType, dataType)).flatten.map {
+      case (from @ StructLike(fromFields), to @ StructLike(toFields)) =>
+        DataTypeMismatch(
+          errorSubClass = "OBJECT_RENAME_DEGREE_MISMATCH",
+          messageParameters = Map(
+            "srcType" -> toSQLType(from),
+            "targetType" -> toSQLType(to),
+            "srcNum" -> fromFields.length.toString,
+            "targetNum" -> toFields.length.toString))
+    }
 
   // A modifier needs an OBJECT as the target, and an OBJECT, a STRUCT or a NULL as the source.
   private def modifierFitsTypes: Boolean = (child.dataType, dataType) match {
@@ -1650,7 +1705,7 @@ case class Cast(
         child.dataType, dataType, comparesCase, byUser = false, canCastFn)
     } else if (containsTag(Cast.USER_SPECIFIED_CAST)) {
       Cast.canCastMatchingObjects(
-        child.dataType, dataType, comparesCase, byUser = true, canCastFn, addsFields)
+        childType, dataType, comparesCase, byUser = true, canCastFn, addsFields)
     } else if (containsTag(Cast.OBJECT_COMPARISON)) {
       Cast.canCastForObjectComparison(child.dataType, dataType)
     } else {
@@ -1667,7 +1722,7 @@ case class Cast(
     child.nullable || Cast.forceNullable(child.dataType, dataType)
   } else {
     val types = if (Cast.containsObject(child.dataType, dataType)) {
-      Cast.objectsToStructs(child.dataType, dataType)
+      Cast.objectsToStructs(childType, dataType)
     } else {
       (child.dataType, dataType)
     }
@@ -1724,7 +1779,7 @@ case class Cast(
     zoneId,
     allowDuplicateMapKeys)
 
-  def needsTimeZone: Boolean = Cast.needsTimeZone(child.dataType, dataType)
+  def needsTimeZone: Boolean = Cast.needsTimeZone(childType, dataType)
 
   // [[func]] assumes the input is no longer null because eval already does the null check.
   @inline protected[this] def buildCast[T](a: Any, func: T => Any): Any = func(a.asInstanceOf[T])
@@ -2589,7 +2644,7 @@ case class Cast(
     }
   }
 
-  protected[this] lazy val cast: Any => Any = cast(child.dataType, dataType, toNullable = true)
+  protected[this] lazy val cast: Any => Any = cast(childType, dataType, toNullable = true)
 
   protected override def nullSafeEval(input: Any): Any = cast(input)
 
@@ -2605,11 +2660,11 @@ case class Cast(
 
   /** Whether `genCode` generates the child's code as this cast's, the cast changing nothing. */
   private[catalyst] def generatesChildCode: Boolean =
-    Cast.returnsInput(child.dataType, dataType)
+    Cast.returnsInput(childType, dataType)
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val eval = child.genCode(ctx)
-    val nullSafeCast = nullSafeCastFunction(child.dataType, dataType, ctx)
+    val nullSafeCast = nullSafeCastFunction(childType, dataType, ctx)
 
     ev.copy(code = eval.code + castCode(ctx, eval.value, eval.isNull, ev.value, ev.isNull,
       dataType, nullSafeCast, resultNullable = true))
