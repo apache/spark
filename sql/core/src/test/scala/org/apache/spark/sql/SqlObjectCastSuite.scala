@@ -497,6 +497,18 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       sql("SELECT CAST(s AS OBJECT<b INT, a INT>) FROM (SELECT named_struct('a', 1, 'b', 2) AS s " +
         "UNION ALL SELECT struct(3, 4))"),
       Seq(Row(Row(2, 1)), Row(Row(4, 3))))
+    checkAnswer(
+      sql("SELECT transform(arr, x -> CAST(x AS OBJECT<b BIGINT, a BIGINT>)) " +
+        s"FROM (SELECT array(s) AS arr FROM ${union("true")})"),
+      Seq(Row(Seq(Row(1, 0))), Row(Seq(Row(20, 10)))))
+    // Only adaptive execution finds that the first branch is empty.
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
+      checkAnswer(
+        sql(s"SELECT $cast FROM (SELECT named_struct('a', id % 5, 'b', count(*)) AS s " +
+          "FROM range(10) GROUP BY id % 5 HAVING count(*) > 2 " +
+          "UNION ALL SELECT named_struct('b', id + 10, 'a', id + 20) FROM range(1))"),
+        Row(Row(20, 10)))
+    }
   }
 
   test("SPARK-62170: CAST between STRUCT and OBJECT whose generated code is split") {

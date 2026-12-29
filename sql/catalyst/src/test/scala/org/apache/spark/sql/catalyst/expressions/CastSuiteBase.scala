@@ -4036,14 +4036,15 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     val to = objectType("b" -> LongType, "a" -> LongType)
     def attribute(names: String*): Attribute =
       AttributeReference("s", structType(names.map(_ -> LongType): _*))()
-    val original = Cast(attribute("a", "b"), to, UTC_OPT)
+    val original = cast(attribute("a", "b"), to, UTC_OPT)
     original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
     Cast.recordCaseSensitivity(original, SQLConf.get)
     if (evalMode != EvalMode.TRY) {
       val otherNames = attribute("b", "a")
       val changed = original.withNewChildren(Seq(otherNames)).asInstanceOf[Cast]
-      assert(changed.child === Cast(otherNames, original.child.dataType, UTC_OPT))
+      assert(changed.child === cast(otherNames, original.child.dataType, UTC_OPT))
       assert(changed.resolved)
+      assert(changed.withNewChildren(Seq(changed.child.clone())) === changed)
       val sameNames = attribute("a", "b")
       assert(original.withNewChildren(Seq(sameNames)).children === Seq(sameNames))
     }
