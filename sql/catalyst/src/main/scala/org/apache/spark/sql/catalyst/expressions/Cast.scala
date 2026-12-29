@@ -2386,8 +2386,7 @@ case class Cast(
     })
   }
 
-  // Read once per instance: the interpreted TRY cast builds its cast function again for every
-  // input, see `cast`.
+  // Read once per instance, and only if a map cast needs it.
   private lazy val allowDuplicateMapKeys =
     SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
 
@@ -2522,7 +2521,9 @@ case class Cast(
     if (!isTryCast || canUseLegacyCastForTryCast || !toNullable) {
       castInternal(from, to)
     } else {
-      val castFunc = castInternal(from, to)
+      // Lazy, as this fails for types that do not convert, and the default value of a column is
+      // evaluated without a type check.
+      lazy val castFunc = castInternal(from, to)
       (input: Any) =>
         try {
           castFunc(input)
