@@ -199,6 +199,8 @@ class NormalizeFloatingPointNumbersSuite extends PlanTest {
     assert(normalized.dataType == constructor.dataType)
     assert(NormalizeFloatingNumbers.normalize(s).dataType != s.dataType)
     assert(NormalizeFloatingNumbers.normalize(normalized) eq normalized)
+    assert(NormalizeFloatingNumbers.normalize(CreateObjectValue(
+      CreateNamedStruct(constructor.children), constructor.dataType)) == normalized)
   }
 
   test("SPARK-59602: array set operations are not normalized by a plan rewrite") {
