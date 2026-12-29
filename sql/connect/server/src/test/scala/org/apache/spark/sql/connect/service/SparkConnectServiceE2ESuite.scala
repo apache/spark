@@ -31,6 +31,8 @@ import org.apache.spark.connect.proto
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.connect.SparkConnectServerTest
 import org.apache.spark.sql.connect.config.Connect
+import org.apache.spark.sql.functions.expr
+import org.apache.spark.sql.internal.SQLConf
 
 class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
 
@@ -63,6 +65,17 @@ class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
       }
     } finally {
       spark.sparkContext.removeSparkListener(listener)
+    }
+  }
+
+  test("SPARK-62172: CAST with ADD FIELDS in SQL text") {
+    withSession { session =>
+      session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "true")
+      // The result is a STRING, as Connect cannot return an OBJECT.
+      val cast =
+        "CAST(CAST(object('a', id) AS OBJECT<b INT, a INT> ADD FIELDS) AS STRING)"
+      Seq(session.sql(s"SELECT $cast FROM range(1)"), session.range(1).select(expr(cast)))
+        .foreach(df => assert(df.collect().map(_.getString(0)) === Array("{null, 0}")))
     }
   }
 

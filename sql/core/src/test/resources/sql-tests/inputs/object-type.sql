@@ -359,6 +359,8 @@ SELECT CAST(object('a', true) AS OBJECT<a DATE, b INT> ADD FIELDS);
 SELECT TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<a INT> ADD FIELDS);
 -- ASSERT ERROR: a new attribute is NOT NULL.
 SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT NOT NULL> ADD FIELDS);
+SELECT TRY_CAST(object('l', array(object('a', 1)))
+  AS OBJECT<l ARRAY<OBJECT<a INT, b INT NOT NULL>>> ADD FIELDS);
 -- ASSERT ERROR: ADD FIELDS needs an OBJECT as the target, and an OBJECT or STRUCT as the source.
 SELECT CAST(object('a', 1) AS STRUCT<a: INT, b: INT> ADD FIELDS);
 SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT, b INT>> ADD FIELDS);
