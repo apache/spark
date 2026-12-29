@@ -1856,7 +1856,10 @@ class JsonFunctionsSuite extends SharedSparkSession {
     val df = Seq("""{"endpoint": "/users", "retries": null}""", """{"endpoint": "/items"}""", null)
       .toDF("body")
     Seq("true", "false").foreach { enabled =>
-      withSQLConf(SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> enabled) {
+      withSQLConf(
+          SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> enabled,
+          SQLConf.JSON_GENERATOR_WRITE_NULL_IF_WITH_DEFAULT_VALUE.key -> "true",
+          SQLConf.JSON_GENERATOR_IGNORE_NULL_FIELDS.key -> "true") {
         // A JSON format schema keeps the existence default in the field metadata.
         val parsed = from_json($"body", schema.json, Map.empty[String, String])
         val structs = df.select(struct(parsed("endpoint"), parsed("retries")).as("s"))
@@ -1887,7 +1890,10 @@ class JsonFunctionsSuite extends SharedSparkSession {
       .add("status", IntegerType)
     val df = Seq("""{"payload": {"a": 1}, "retries": null}""", null).toDF("body")
     Seq("true", "false").foreach { enabled =>
-      withSQLConf(SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> enabled) {
+      withSQLConf(
+          SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> enabled,
+          SQLConf.JSON_GENERATOR_WRITE_NULL_IF_WITH_DEFAULT_VALUE.key -> "true",
+          SQLConf.JSON_GENERATOR_IGNORE_NULL_FIELDS.key -> "true") {
         val parsed = from_json($"body", schema.json, Map.empty[String, String])
         val structs = df.select(struct(parsed("payload"), parsed("retries")).as("s"))
         checkAnswer(
