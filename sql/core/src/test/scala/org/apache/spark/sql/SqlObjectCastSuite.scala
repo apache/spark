@@ -18,7 +18,7 @@
 package org.apache.spark.sql
 
 import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkRuntimeException}
-import org.apache.spark.sql.connector.catalog.InMemoryCatalog
+import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRowLevelOperationTableCatalog}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -255,13 +255,18 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
         checkAnswer(sql("SELECT CAST(o AS OBJECT<A INT, b INT, a INT>) FROM v"), Row(Row(2, 3, 1)))
         assertCastFails("SELECT CAST(o AS OBJECT<A INT, B INT, a INT>) FROM v")
         sql("CREATE TEMPORARY VIEW w AS SELECT CAST(o AS OBJECT<A INT, b INT, a INT>) AS o FROM v")
+        sql("CREATE TEMPORARY VIEW u AS SELECT object('A', 2L, 'a', 1L, 'b', 3L) AS o")
       }
-      withTempView("w") {
+      withTempView("w", "u") {
         withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
           // The result of the view is the same under the other setting.
           checkAnswer(spark.table("w"), Row(Row(2, 3, 1)))
-          // Two attributes of the source match each of the names.
+          // There is no attribute with the name of the last one.
           assertCastFails("SELECT CAST(o AS OBJECT<a INT, b INT, c INT>) FROM v")
+          // A comparison needs the same order, also of names that differ only in case.
+          val e = intercept[AnalysisException](
+            sql("SELECT v.o = u.o FROM v, u"))
+          assert(e.getCondition === "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES")
         }
       }
     }
@@ -287,6 +292,18 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       assertFails(s"SELECT f($o)")
       checkAnswer(sql(s"SELECT f(CAST($o AS $target))"), Row(1))
     }
+    def fetch(value: String): String =
+      s"""BEGIN
+         |  DECLARE v $target;
+         |  DECLARE c CURSOR FOR SELECT $value AS o;
+         |  OPEN c;
+         |  FETCH c INTO v;
+         |  SELECT v;
+         |END""".stripMargin
+    withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+      assertFails(fetch(o))
+      checkAnswer(sql(fetch(s"CAST($o AS $target)")), Row(Row(2, 1)))
+    }
     withTable("testcat.t") {
       sql(s"CREATE TABLE testcat.t (o $target) USING foo")
       assertFails(s"INSERT INTO testcat.t SELECT $o")
@@ -294,6 +311,72 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       checkAnswer(spark.table("testcat.t"), Row(Row(2, 1)))
     }
     assertFails(s"SELECT $o UNION ALL SELECT object('b', 2, 'a', 1)")
+    withSQLConf(
+        "spark.sql.catalog.rowcat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
+      withTable("rowcat.t") {
+        def update(value: String): String = s"UPDATE rowcat.t SET o = $value WHERE id = 1"
+        def merge(value: String): String =
+          s"""MERGE INTO rowcat.t USING (SELECT 1 AS id) s ON t.id = s.id
+             |WHEN MATCHED THEN UPDATE SET o = $value""".stripMargin
+        sql(s"CREATE TABLE rowcat.t (id INT, o $target) USING foo")
+        Seq(update _, merge _).foreach { statement =>
+          sql("DELETE FROM rowcat.t")
+          sql("INSERT INTO rowcat.t VALUES (1, NULL)")
+          assertFails(statement(o))
+          sql(statement(s"CAST($o AS $target)"))
+          checkAnswer(sql("SELECT o FROM rowcat.t"), Row(Row(2, 1)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62169: CAST reorders an OBJECT whose generated code is split") {
+    val names = (0 until 150).map(i => s"c$i")
+    val value = names.zipWithIndex.map { case (n, i) =>
+      s"'$n', ${if (i % 3 == 0) s"nullif(id + $i, $i)" else s"id + $i"}"
+    }.mkString("object(", ", ", ")")
+    val target = names.reverse.map(n => s"$n STRING").mkString("OBJECT<", ", ", ">")
+    def expected(id: Int): Row = Row(Row.fromSeq(
+      names.indices.reverse.map(i => if (i % 3 == 0 && id == 0) null else (id + i).toString)))
+    Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+      withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+          SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1000",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString) {
+        checkAnswer(
+          sql(s"SELECT CAST($value AS $target) FROM range(2)"), Seq(expected(0), expected(1)))
+      }
+    }
+  }
+
+  test("SPARK-62169: the single-pass analyzer reorders the attributes of an OBJECT") {
+    def analyze(query: String): DataFrame =
+      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true")(sql(query))
+    // `checkAnswer` does not work with the single-pass analyzer, so it only analyzes the query.
+    checkAnswer(
+      analyze("SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b BIGINT, a INT>) AS o"),
+      Row(Row(2L, 1)))
+    val e = intercept[AnalysisException](
+      analyze("SELECT object('a', 1, 'b', 2) = object('b', 2, 'a', 1) AS o"))
+    assert(e.getCondition === "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES")
+  }
+
+  test("SPARK-62169: constraints, generated columns and defaults reorder an OBJECT") {
+    withTable("testcat.t") {
+      sql(
+        """CREATE TABLE testcat.t (
+          |  id INT,
+          |  o OBJECT<a INT, b INT>,
+          |  g OBJECT<b INT, a INT> GENERATED ALWAYS AS (CAST(o AS OBJECT<b INT, a INT>)),
+          |  d OBJECT<b INT, a INT> DEFAULT CAST(object('a', 3, 'b', 4) AS OBJECT<b INT, a INT>),
+          |  CONSTRAINT c CHECK (CAST(o AS OBJECT<b INT, a INT>) = object('b', id + 1, 'a', id)))
+          |""".stripMargin)
+      sql("INSERT INTO testcat.t (id, o) VALUES (1, object('a', 1, 'b', 2))")
+      checkAnswer(spark.table("testcat.t"), Row(1, Row(1, 2), Row(2, 1), Row(4, 3)))
+      val e = intercept[SparkRuntimeException](
+        sql("INSERT INTO testcat.t (id, o) SELECT 1, object('a', 2, 'b', 1)").collect())
+      assert(e.getCondition === "CHECK_CONSTRAINT_VIOLATION")
+    }
   }
 
   test("SPARK-62168: CAST between OBJECT types compares names by the case sensitivity setting") {

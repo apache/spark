@@ -3879,6 +3879,14 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
           other.setTagValue(tag, ())
           assert(other.checkInputDataTypes().isFailure, tag)
         }
+
+      // An exact match wins over one that ignores the case, which must not be ambiguous.
+      def objectWithNames(names: String*): DataType = objectType(names.map(_ -> IntegerType): _*)
+      checkEvaluation(
+        userCast(Row(1, 2, 3), objectWithNames("a", "A", "b"), objectWithNames("B", "A", "a")),
+        Row(3, 2, 1))
+      assert(userCast(null, objectWithNames("aB", "Ab", "c"), objectWithNames("ab", "Ab", "c"))
+        .checkInputDataTypes().isFailure)
     }
 
     // Without a tag, a cast between OBJECT types may change only field metadata and make

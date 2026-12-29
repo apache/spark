@@ -443,9 +443,9 @@ object Cast extends QueryErrorsBase {
    * Validation for the internal OBJECT comparison coercion (SPARK-62160). Accepts only a cast
    * between OBJECTs whose attribute names match in order, with castable corresponding attribute
    * types, also when they are nested in ARRAYs and STRUCTs. Names are compared case-insensitively
-   * whatever `spark.sql.caseSensitive` is set to: the coercion already matched them under the
-   * session's setting, and a plan analyzed under one setting, such as a view body, must stay valid
-   * when this check runs again under the other.
+   * whatever `spark.sql.caseSensitive` is set to: the coercion already matched them with
+   * `haveSameNamesInOrder` under the session's setting, and a plan analyzed under one setting, such
+   * as a view body, must stay valid when this check runs again under the other.
    * This is not part of `canCast`, which implicit casts also use and which only accepts OBJECT
    * types that differ in field metadata and in values that become nullable, also nested ones
    * (`UpCastRule.onlyWidensNullability`).
@@ -491,6 +491,13 @@ object Cast extends QueryErrorsBase {
     }
     Option.when(from.length == to.length && ordinals.distinct.length == to.length)(ordinals)
   }
+
+  /** Whether the attributes of two OBJECT types have the same names in the same order. */
+  private[sql] def haveSameNamesInOrder(
+      from: Array[StructField],
+      to: Array[StructField],
+      caseSensitive: Boolean): Boolean =
+    attributeOrdinals(from, to, caseSensitive).exists(inSameOrder)
 
   /**
    * For each field of `to`, the position of the field of `from` that a valid cast reads. A cast
