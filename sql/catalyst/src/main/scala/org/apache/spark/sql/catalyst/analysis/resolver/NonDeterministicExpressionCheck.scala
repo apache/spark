@@ -53,8 +53,7 @@ object NonDeterministicExpressionCheck extends (LogicalPlan => Unit) {
     operator match {
       case s: SupportsNonDeterministicExpression => s.allowNonDeterministicExpression
       case _: Project | _: CollectMetrics | _: Filter | _: Aggregate | _: Window |
-           _: Expand | _: CreateVariable | _: MapInPandas | _: MapInArrow |
-           _: LateralJoin | _: Generate =>
+           _: Expand | _: MapInPandas | _: MapInArrow | _: LateralJoin | _: Generate =>
         true
       case _ =>
         false

@@ -38,6 +38,8 @@ object PullOutNondeterministic extends Rule[LogicalPlan] {
     case f: Filter => f
     // A CALL must keep its procedure as its child, which `Call.bound` and `checkArgTypes` read.
     case c: Call => c
+    // These commands evaluate their expressions directly and keep their children in place.
+    case c: EvaluatesOwnExpressions => c
 
     case a: Aggregate if a.groupingExpressions.exists(!_.deterministic) =>
       val nondeterToAttr =

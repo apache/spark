@@ -22,7 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.PhysicalAggregation
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Call, Command, CreateVariable, ExternalLookupJoin, LogicalPlan, MergeRows, PlanHelper, Project, ReplaceData, WriteDelta}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Call, Command, EvaluatesOwnExpressions, ExternalLookupJoin, LogicalPlan, MergeRows, PlanHelper, Project, ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, CURRENT_LIKE, WITH_EXPRESSION}
 import org.apache.spark.sql.internal.SQLConf
@@ -30,11 +30,11 @@ import org.apache.spark.util.Utils
 
 /**
  * Rewrites the `With` expressions by adding a `Project` to pre-evaluate the common expressions, or
- * just inline them if they are cheap. In a command other than `CreateVariable`, whose expressions
- * are mostly stored or translated rather than evaluated, and in a `Call`, whose arguments must fold
- * to literals, every deterministic definition is inlined whatever it costs, and a nondeterministic
- * one read more than once stays a `With`. The `groupFilterCondition` of a row-level write keeps
- * the `With`s worth memoizing for the runtime group filter.
+ * just inline them if they are cheap. A command that evaluates its own expressions keeps the
+ * `With`s worth memoizing in place. For other commands and `Call`, every deterministic definition
+ * is inlined whatever it costs, and a nondeterministic one read more than once stays a `With`.
+ * The `groupFilterCondition` of a row-level write keeps the `With`s worth memoizing for the
+ * runtime group filter.
  *
  * Since this rule can introduce new `Project` operators, it is advised to run [[CollapseProject]]
  * after this rule.
@@ -71,13 +71,11 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
         // changed anything: `mapExpressions` and `withNewChildren` preserve reference equality when
         // they rewrite nothing, which is what makes this detectable.
         if ((rewrittenAgg eq agg) && (rewrittenProj eq proj)) p else rewrittenProj
-      // The children of a `CreateVariable` are the `ResolvedIdentifier`s naming the variables, not
-      // rows to evaluate the default over, and `V2CommandStrategy` plans the command only while
-      // they stay so. A `With` in the default is left in place to memoize the definitions worth
-      // it, as one in a conditional branch is. A later rule that copies its input, such as
-      // `LikeSimplification`, copies the `With` too, and each copy evaluates the definition at most
-      // once each time it is evaluated.
-      case c: CreateVariable => c.mapExpressions(inlineWithsThatGainNothing)
+      // Keep memoizing `With`s in place so the command can evaluate them directly. This also
+      // preserves the children the planner expects, such as the variable names in a declaration.
+      // A later rule that copies its input, such as `LikeSimplification`, copies the `With` too,
+      // and each copy evaluates the definition at most once each time it is evaluated.
+      case c: EvaluatesOwnExpressions => c.mapExpressions(inlineWithsThatGainNothing)
       // A row-level write reads its `groupFilterCondition` only in the runtime group filter, which
       // puts it in a filter over the table and optimizes it there. A `With` in it is treated as one
       // in a conditional branch: the definitions that gain nothing from memoizing are inlined, so a
@@ -101,11 +99,8 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // `spark.sql.alwaysInlineCommonExpr`. Each copy is evaluated wherever the expression is: a
       // CHECK predicate stored by ALTER TABLE at every later write, and a `Call` argument when it
       // is folded, so an impure foldable such as `aes_encrypt` over literals is folded per copy.
-      // Of commands, analysis lets only `CreateVariable` hold a nondeterministic expression; a
-      // `Call` can hold one too, and `InvokeProcedures` rejects one that is left after
-      // optimization as not foldable. A nondeterministic definition read more than once keeps
-      // its `With`. `CreateVariable` is matched above instead: its default is evaluated and need
-      // not fold, so a definition there worth memoizing keeps its `With`.
+      // A nondeterministic definition read more than once keeps its `With`. `InvokeProcedures`
+      // rejects any such argument left after optimization because it cannot fold to a literal.
       case c @ (_: Command | _: Call) =>
         c.mapExpressions(inlineCommandWiths)
       // No definition is evaluated in a projection below an external lookup join. One over its
