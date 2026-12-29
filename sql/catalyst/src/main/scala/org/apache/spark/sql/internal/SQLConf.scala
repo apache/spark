@@ -7632,8 +7632,9 @@ object SQLConf {
         "partition specification(e.g. PARTITION(a=1,b)) in the INSERT statement, before " +
         "overwriting. In dynamic mode, Spark doesn't delete partitions ahead, and only overwrite " +
         "those partitions that have data written into it at runtime. For a Data Source V2 table " +
-        "partitioned only by columns, a PARTITION clause that gives a static value other than " +
-        "NULL or '' to every partition column replaces that partition, as in static mode. By " +
+        "that supports overwrite by filter and is partitioned only by columns, a PARTITION " +
+        "clause that gives a valid static value other than '' to every partition column " +
+        "replaces that partition, as in static mode. By " +
         "default we use static mode to keep the same behavior of Spark prior to 2.3. Note that " +
         "this config doesn't affect Hive serde tables, as they are always overwritten with " +
         "dynamic mode. This can " +

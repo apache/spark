@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import scala.util.Try
+
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, EqualNullSafe, Expression, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertIntoStatement, InsertReplaceWhere, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, Project, V2WriteCommand}
@@ -83,7 +85,7 @@ private[sql] object InsertionResolution {
     } else if (i.replaceCriteriaOpt.isEmpty &&
         conf.partitionOverwriteMode == PartitionOverwriteMode.DYNAMIC &&
         (conf.getConf(SQLConf.LEGACY_V2_DYNAMIC_OVERWRITE_WITH_STATIC_PARTITION_SPEC) ||
-          !namesOneStaticPartition(r.table, partCols, staticPartitions, conf))) {
+          !namesOneStaticPartition(r, partCols, staticPartitions, conf))) {
       if (isByName) {
         OverwritePartitionsDynamic.byName(
           r,
@@ -126,13 +128,14 @@ private[sql] object InsertionResolution {
 
   /**
    * Whether an INSERT OVERWRITE statically names one whole identity partition of a table that
-   * can overwrite by filter. NULL and `''` values are excluded, as writers may store `''` as NULL.
+   * can overwrite by filter. `''` values are excluded, as writers may store them as NULL.
    */
   private def namesOneStaticPartition(
-      table: Table,
+      relation: DataSourceV2Relation,
       partitionColumnNames: Seq[String],
       staticPartitions: Map[String, String],
       conf: => SQLConf): Boolean = {
+    val table = relation.table
     table.capabilities.contains(TableCapability.OVERWRITE_BY_FILTER) &&
       partitionColumnNames.nonEmpty &&
       partitionColumnNames.length == table.partitioning.length &&
@@ -140,7 +143,21 @@ private[sql] object InsertionResolution {
       partitionColumnNames.forall { col =>
         staticPartitions.keys.exists(name => conf.resolver(col, name))
       } &&
-      !staticPartitions.values.exists(v => v == null || v.isEmpty)
+      !staticPartitions.values.exists(_ == "") &&
+      // The delete expression casts the value under the session's ANSI setting, so a value that
+      // the write projection cannot cast would turn into NULL there and delete the NULL partition.
+      staticPartitions.forall { case (name, value) =>
+        relation.output.find(col => conf.resolver(col.name, name)).exists { attr =>
+          castsWithoutError(staticPartitionCast(value, attr.dataType, conf), conf)
+        }
+      }
+  }
+
+  private def castsWithoutError(expr: Expression, conf: => SQLConf): Boolean = {
+    val withTimeZone = expr.transform {
+      case c: Cast if c.timeZoneId.isEmpty => c.withTimeZone(conf.sessionLocalTimeZone)
+    }
+    Try(withTimeZone.eval()).isSuccess
   }
 
   /** Add a project to use the table column names for INSERT INTO BY NAME */
@@ -379,18 +396,7 @@ private[sql] object InsertionResolution {
         relation.output.flatMap { col =>
           outputNameToStaticName.get(col.name).flatMap(staticPartitions.get) match {
             case Some(staticValue) =>
-              // SPARK-30844: try our best to follow StoreAssignmentPolicy for static partition
-              // values but not completely follow because we can't do static type checking due to
-              // the reason that the parser has erased the type info of static partition values
-              // and converted them to string.
-              val cast = if (col.dataType == UuidType) {
-                PartitioningUtils.castPartitionSpec(staticValue, UuidType, conf)
-              } else {
-                val assignment = Cast(Literal(staticValue), col.dataType, ansiEnabled = true)
-                assignment.setTagValue(Cast.BY_TABLE_INSERTION, ())
-                assignment
-              }
-              Some(Alias(cast, col.name)())
+              Some(Alias(staticPartitionCast(staticValue, col.dataType, conf), col.name)())
             case _ if queryColumns.hasNext =>
               Some(queryColumns.next())
             case _ =>
@@ -400,6 +406,22 @@ private[sql] object InsertionResolution {
       }
 
       Project(withStaticPartitionValues, query)
+    }
+  }
+
+  // SPARK-30844: try our best to follow StoreAssignmentPolicy for static partition values but not
+  // completely follow because we can't do static type checking due to the reason that the parser
+  // has erased the type info of static partition values and converted them to string.
+  private def staticPartitionCast(
+      value: String,
+      dataType: DataType,
+      conf: => SQLConf): Expression = {
+    if (dataType == UuidType) {
+      PartitioningUtils.castPartitionSpec(value, UuidType, conf)
+    } else {
+      val assignment = Cast(Literal(value), dataType, ansiEnabled = true)
+      assignment.setTagValue(Cast.BY_TABLE_INSERTION, ())
+      assignment
     }
   }
 

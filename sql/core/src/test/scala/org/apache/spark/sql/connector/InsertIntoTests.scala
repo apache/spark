@@ -21,6 +21,7 @@ import org.scalatest.BeforeAndAfter
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql._
+import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.catalyst.util.quoteIdentifier
@@ -536,6 +537,41 @@ trait InsertIntoSQLOnlyTests
           sql(s"INSERT OVERWRITE TABLE $t1 PARTITION (p = 2) SELECT * FROM $view WHERE false")
         }
         verifyTable(t1, Seq((1L, "keep", 1)).toDF("id", "data", "p"))
+      }
+    }
+
+    test("SPARK-63425: InsertInto: overwrite - NULL static partition with no rows - " +
+        "dynamic mode") {
+      val t1 = s"${catalogAndNamespace}tbl"
+      withTableAndData(t1) { view =>
+        sql(s"CREATE TABLE $t1 (id bigint, data string, p int) " +
+          s"USING $v2Format PARTITIONED BY (p)")
+        sql(s"INSERT INTO $t1 VALUES (1L, 'keep', 1), (2L, 'stale', null)")
+        withSQLConf(PARTITION_OVERWRITE_MODE.key -> PartitionOverwriteMode.DYNAMIC.toString) {
+          sql(s"INSERT OVERWRITE TABLE $t1 PARTITION (p = NULL) SELECT * FROM $view WHERE false")
+        }
+        verifyTable(t1, Seq((1L, "keep", 1)).toDF("id", "data", "p"))
+      }
+    }
+
+    // Without ANSI, the delete expression would cast an invalid value to NULL and delete the NULL
+    // partition, so such a value keeps the dynamic overwrite. Constant folding would reject the
+    // value of the write projection first, so it is excluded to reach the empty write.
+    dynamicOverwriteTest("SPARK-63425: InsertInto: overwrite - invalid static partition value " +
+        "with no rows - dynamic mode") {
+      val t1 = s"${catalogAndNamespace}tbl"
+      withTable(t1) {
+        sql(s"CREATE TABLE $t1 (id bigint, data string, p int) " +
+          s"USING $v2Format PARTITIONED BY (p)")
+        sql(s"INSERT INTO $t1 VALUES (1L, 'keep', 1), (2L, 'keep', null)")
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "false",
+            SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> ConstantFolding.ruleName) {
+          sql(s"INSERT OVERWRITE TABLE $t1 PARTITION (p = 'bad') " +
+            "SELECT id, data FROM VALUES (3L, 'x') AS v(id, data) WHERE false")
+        }
+        verifyTable(t1, Seq[(Long, String, Integer)]((1L, "keep", 1), (2L, "keep", null))
+          .toDF("id", "data", "p"))
       }
     }
 
