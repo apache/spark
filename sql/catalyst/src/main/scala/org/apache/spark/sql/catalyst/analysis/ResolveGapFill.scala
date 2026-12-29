@@ -78,12 +78,13 @@ object ResolveGapFill extends Rule[LogicalPlan] {
       maxGapExpr = gapFill.maxGapExpr)
     val timeType = timeColumn.dataType
     val partitionSet = AttributeSet(partitionColumns)
+    // A value column that the input repeats, also in another letter case, is read once.
     // TODO: Prune the value columns that nothing above GAP FILL reads. Each one is a GapFillRows
     // child, so ColumnPruning keeps it in the plan down to the scan, also when the query drops it
     // after GAP FILL.
     val valueColumns = child.output.filterNot { column =>
       column.exprId == timeColumn.exprId || partitionSet.contains(column)
-    }.distinct
+    }.distinctBy(_.exprId)
     val fillMethods =
       parameters.fills.map { case (column, method) => column.exprId -> method }.toMap
     val binStart = gapFill.binStart.map { c =>
@@ -132,9 +133,9 @@ object ResolveGapFill extends Rule[LogicalPlan] {
       outputIsGenerated = isGenerated.isDefined,
       timeZoneId = parameters.timeZoneId)
     // The clause can spell the time column in another letter case. Its new column is built from
-    // the input column, as the value columns are, so that it keeps the input name. Each new
-    // column takes its type from the generator, which gives a CONSTANT column the type of its
-    // value.
+    // the input column, as the value columns are, so that it keeps the input name and the
+    // optimizer can remove the Project when it changes nothing. Each new column takes its type
+    // from the generator, which gives a CONSTANT column the type of its value.
     val inputTimeColumn = child.output.find(_.exprId == timeColumn.exprId).get
     val newColumns = (inputTimeColumn +: valueColumns).zip(generator.elementSchema).map {
       case (column, field) =>
@@ -150,8 +151,11 @@ object ResolveGapFill extends Rule[LogicalPlan] {
       generatorOutput = newColumns ++ binStart ++ isGenerated,
       child = window)
     val newColumnFor = AttributeMap((timeColumn +: valueColumns).zip(newColumns))
-    val project = Project(
-      child.output.map(c => newColumnFor.getOrElse(c, c)) ++ binStart ++ isGenerated, generate)
+    // The input can list one column in two letter cases. Each of them keeps its own name.
+    val outputColumns = child.output.map { column =>
+      newColumnFor.getOrElse(column, column).withName(column.name)
+    }
+    val project = Project(outputColumns ++ binStart ++ isGenerated, generate)
     // The analyzer copies tags only into a new node without tags, so the tags of GAP FILL, such
     // as the plan id of a Spark Connect DataFrame, are copied here before the tag below.
     project.copyTagsFrom(gapFill)

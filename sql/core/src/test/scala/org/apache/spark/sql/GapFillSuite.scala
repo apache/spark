@@ -576,6 +576,23 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("GAP FILL keeps the letter case of each input column") {
+    withReadingsAnd(SQLConf.CASE_SENSITIVE.key -> "false") {
+      for {
+        columns <- Seq("p, ts, v", "p, ts, v, V", "p, ts, V, v", "p, ts, TS, v", "p, TS, ts, v",
+          "p, P, ts, v", "P, p, TS, ts, V, v")
+        clause <- Seq("PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (v FFILL)",
+          "PARTITION BY P ORDER BY TS BIN WIDTH INTERVAL 15 MINUTES FILL (V FFILL)")
+      } {
+        val df = sql(s"SELECT * FROM (SELECT $columns FROM readings) GAP FILL ($clause)")
+        assert(df.columns.mkString(", ") == columns, clause)
+        // The generator reads and returns a repeated column only once.
+        val generate = generateOf(df.queryExecution.analyzed)
+        assert(generate.generatorOutput.length == 2, s"$columns: $clause")
+      }
+    }
+  }
+
   test("GAP FILL keeps the CHAR type and the comment of its input columns") {
     withSQLConf((SQLConf.GAP_FILL_ENABLED.key -> "true") +: charConfs(): _*) {
       withTable("gap_fill_char") {
