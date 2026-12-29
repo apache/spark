@@ -1310,6 +1310,13 @@ class MicroBatchExecution(
       }
     }
 
+    // SPARK-63113: the plan that replaces a source without data names the source, as the plan of a
+    // source with data does, so that two stateful children of a streaming Union over different
+    // sources are not equal plans in a micro-batch in which both sources have no data, and
+    // RemoveNoopUnion does not remove one of them. A checkpoint written before keeps the earlier
+    // plan.
+    val nameEmptySource = !sparkSessionToRunBatch.sessionState.conf.getConf(
+      SQLConf.REMOVE_NOOP_UNION_CAN_REMOVE_STATEFUL_STREAMING_CHILDREN)
     // Replace sources in the logical plan with data that has arrived since the last batch.
     val newBatchesPlan = logicalPlan transform {
       // For v1 sources.
@@ -1372,8 +1379,12 @@ class MicroBatchExecution(
           }
           Project(aliases, finalDataPlanWithStream)
         }.getOrElse {
-          // Don't track the source node which is known to produce zero rows.
-          LocalRelation(output, isStreaming = true)
+          // The relation names its source unless the query reads the conf of RemoveNoopUnion as
+          // true, so that RemoveNoopUnion keeps stateful children over different sources apart.
+          // ProgressReporter counts input rows only for sources with new data, so the name does
+          // not add rows for this source.
+          LocalRelation(output, isStreaming = true,
+            stream = if (nameEmptySource) Some(source) else None)
         }
 
       // For v2 sources.
@@ -1382,8 +1393,12 @@ class MicroBatchExecution(
           case OffsetHolder(start, end) =>
             r.copy(startOffset = Some(start), endOffset = end)
         }.getOrElse {
-          // Don't track the source node which is known to produce zero rows.
-          LocalRelation(r.output, isStreaming = true)
+          // The relation names its source unless the query reads the conf of RemoveNoopUnion as
+          // true, so that RemoveNoopUnion keeps stateful children over different sources apart.
+          // ProgressReporter counts input rows only for sources with new data, so the name does
+          // not add rows for this source.
+          LocalRelation(r.output, isStreaming = true,
+            stream = if (nameEmptySource) Some(r.stream) else None)
         }
     }
     execCtx.newData = mutableNewData.toMap

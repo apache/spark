@@ -16,9 +16,10 @@
  */
 package org.apache.spark.sql.execution.datasources.v2.python
 
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, Table, TableCapability}
 import org.apache.spark.sql.connector.catalog.TableCapability.{BATCH_READ, BATCH_WRITE, EXTERNAL_LOOKUP, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE}
-import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.connector.read.{ScanBuilder, ScanContext}
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, WriteBuilder}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
@@ -46,6 +47,13 @@ class PythonTable(
     capabilities
   }
 
+  override def newScanBuilder(
+      context: ScanContext,
+      options: CaseInsensitiveStringMap): ScanBuilder = {
+    TypeUtils.failIfVectorTypeDisabled(outputSchema, SQLConf.get)
+    newScanBuilder(options)
+  }
+
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
     val servesLookups = supportsExternalLookup
     val lookupOnly = servesLookups && !ds.source.implementsReader
@@ -55,6 +63,7 @@ class PythonTable(
   override def schema(): StructType = outputSchema
 
   override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
+    TypeUtils.failIfVectorTypeDisabled(info.schema(), SQLConf.get)
     new PythonWriteBuilder(ds, shortName, info)
   }
 

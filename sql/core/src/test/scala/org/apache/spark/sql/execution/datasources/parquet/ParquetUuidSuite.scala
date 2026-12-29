@@ -310,10 +310,13 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false", SQLConf.USE_V1_SOURCE_LIST.key -> "") {
       withTempPath { file =>
         writeFile(new Path(file.toURI), annotated = true, dictionary = true)
-        val e = intercept[AnalysisException] {
-          spark.read.schema(uuidSchema).parquet(file.getPath).selectExpr("count(id)").collect()
+        val wrapped = new StructType().add("id", new ParquetUuidTestUDT)
+        for (schema <- Seq(uuidSchema, wrapped)) {
+          val e = intercept[AnalysisException] {
+            spark.read.schema(schema).parquet(file.getPath).selectExpr("count(id)").collect()
+          }
+          assert(e.getCondition == "UNSUPPORTED_UUID_TYPE", e.getMessage)
         }
-        assert(e.getCondition == "UNSUPPORTED_UUID_TYPE", e.getMessage)
       }
     }
   }
@@ -711,7 +714,7 @@ class ParquetUuidSuite extends QueryTest with ParquetTest with SharedSparkSessio
           assert(!spark.catalog.tableExists("uuid_dest"))
         }
         val e = intercept[AnalysisException] {
-          sql("CREATE TABLE uuid_dest LIKE uuid_src USING json")
+          sql("CREATE TABLE uuid_dest LIKE uuid_src USING csv")
         }
         assert(e.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE", e.getMessage)
         assert(!spark.catalog.tableExists("uuid_dest"))

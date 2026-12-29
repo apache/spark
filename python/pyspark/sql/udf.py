@@ -32,7 +32,9 @@ from pyspark.sql.types import (
     DataType,
     StringType,
     StructType,
+    UuidType,
     _check_no_char_varchar,
+    _has_type,
     _parse_datatype_string,
 )
 from pyspark.sql.utils import get_active_spark_context
@@ -142,6 +144,14 @@ def _create_py_udf(
             warnings.warn("Cannot infer the eval type from type hints. ", UserWarning)
 
     if eval_type is None:
+        # Choose pickle before Python checks the Arrow result type. Only the JVM planner
+        # knows argument types and dynamically inferred UDTF schemas, so it handles those.
+        # UDFs lifted from higher-order functions still require Arrow, as do explicit Arrow results.
+        if is_arrow_enabled and useArrow is None:
+            if isinstance(returnType, str):
+                returnType = _parse_datatype_string(returnType)
+            if _has_type(returnType, UuidType):
+                is_arrow_enabled = False
         if is_arrow_enabled:
             # Arrow optimized Python UDF
             eval_type = PythonEvalType.SQL_ARROW_BATCHED_UDF

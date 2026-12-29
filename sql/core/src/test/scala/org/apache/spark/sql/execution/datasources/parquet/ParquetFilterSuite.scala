@@ -148,7 +148,10 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     withNestedDataFrame(inputDF).foreach { case (newDF, colName, resultFun) =>
       withTempPath { file =>
         newDF.write.format(dataSourceName).save(file.getCanonicalPath)
-        readParquetFile(file.getCanonicalPath) { df => runTest(df, colName, resultFun) }
+        // Callers only scan via checkFilterPredicate, which forces the vectorized reader off.
+        readParquetFile(file.getCanonicalPath, testVectorized = false) { df =>
+          runTest(df, colName, resultFun)
+        }
       }
     }
   }
@@ -785,13 +788,19 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
   }
 
   test("filter pushdown - timestamp") {
+    val millisData = Seq(
+      "1000-06-14 08:28:53.123",
+      "1582-06-15 08:28:53.001",
+      "1900-06-16 08:28:53.0",
+      "2018-06-17 08:28:53.999")
+    val microsData = Seq(
+      "1000-06-14 08:28:53.123456",
+      "1582-06-15 08:28:53.123456",
+      "1900-06-16 08:28:53.123456",
+      "2018-06-17 08:28:53.123456")
+
     Seq(true, false).foreach { java8Api =>
       Seq(CORRECTED, LEGACY).foreach { rebaseMode =>
-        val millisData = Seq(
-          "1000-06-14 08:28:53.123",
-          "1582-06-15 08:28:53.001",
-          "1900-06-16 08:28:53.0",
-          "2018-06-17 08:28:53.999")
         withSQLConf(
           SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString,
           SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> rebaseMode.toString,
@@ -799,33 +808,27 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
           testTimestampPushdown(millisData, java8Api)
         }
 
-        val microsData = Seq(
-          "1000-06-14 08:28:53.123456",
-          "1582-06-15 08:28:53.123456",
-          "1900-06-16 08:28:53.123456",
-          "2018-06-17 08:28:53.123456")
         withSQLConf(
           SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString,
           SQLConf.PARQUET_REBASE_MODE_IN_WRITE.key -> rebaseMode.toString,
           SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> TIMESTAMP_MICROS.toString) {
           testTimestampPushdown(microsData, java8Api)
         }
+      }
+    }
 
-        // INT96 doesn't support pushdown
-        withSQLConf(
-          SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString,
-          SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> rebaseMode.toString,
-          SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> INT96.toString) {
-          import testImplicits._
-          withTempPath { file =>
-            millisData.map(i => Tuple1(Timestamp.valueOf(i))).toDF()
-              .write.format(dataSourceName).save(file.getCanonicalPath)
-            readParquetFile(file.getCanonicalPath) { df =>
-              val schema = new SparkToParquetSchemaConverter(conf).convert(df.schema)
-              assertResult(None) {
-                createParquetFilters(schema).createFilter(sources.IsNull("_1"))
-              }
-            }
+    // INT96 doesn't support pushdown
+    withSQLConf(
+      SQLConf.PARQUET_INT96_REBASE_MODE_IN_WRITE.key -> CORRECTED.toString,
+      SQLConf.PARQUET_OUTPUT_TIMESTAMP_TYPE.key -> INT96.toString) {
+      import testImplicits._
+      withTempPath { file =>
+        millisData.map(i => Tuple1(Timestamp.valueOf(i))).toDF()
+          .write.format(dataSourceName).save(file.getCanonicalPath)
+        readParquetFile(file.getCanonicalPath, testVectorized = false) { df =>
+          val schema = new SparkToParquetSchemaConverter(conf).convert(df.schema)
+          assertResult(None) {
+            createParquetFilters(schema).createFilter(sources.IsNull("_1"))
           }
         }
       }
@@ -873,9 +876,6 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
           checkFilterPredicate(!(decimalAttr < 4), classOf[GtEq[_]], resultFun(4))
           checkFilterPredicate(decimalAttr < 2 || decimalAttr > 3, classOf[Operators.Or],
             Seq(Row(resultFun(1)), Row(resultFun(4))))
-
-          Array(1, 2, 3, 4).map(JBigDecimal.valueOf(_).setScale(2))
-            .map(Literal.create(_, DecimalType(precision, 2)))
 
           Seq(3, 20).foreach { threshold =>
             withSQLConf(SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> s"$threshold") {
@@ -1681,7 +1681,8 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
   private def checkStringFilterPushdown(
       stringPredicate: String => Expression,
       sourceFilter: (String, String) => sources.Filter): Unit = {
-    withParquetDataFrame((1 to 4).map(i => Tuple1(s"${i}str$i"))) { implicit df =>
+    withParquetDataFrame((1 to 4).map(i => Tuple1(s"${i}str$i")), testVectorized = false) {
+      implicit df =>
       checkFilterPredicate(
         stringPredicate("").asInstanceOf[Predicate],
         classOf[UserDefinedByInstance[_, _]],
@@ -1727,7 +1728,7 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
     }
 
     // SPARK-28371: make sure filter is null-safe.
-    withParquetDataFrame(Seq(Tuple1[String](null))) { implicit df =>
+    withParquetDataFrame(Seq(Tuple1[String](null)), testVectorized = false) { implicit df =>
       checkFilterPredicate(
         stringPredicate("blah").asInstanceOf[Predicate],
         classOf[UserDefinedByInstance[_, _]],
