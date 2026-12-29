@@ -8181,8 +8181,8 @@ object SQLConf {
         "earlier micro-batches are then not kept in the state, so they are missing from the " +
         "result table in Complete output mode. This flag restores the prior behavior: a " +
         "streaming query restarted from a checkpoint written before this flag existed reads it " +
-        "as true. An Aggregate over another streaming Aggregate, which keeps the groups in its " +
-        "own state, is replaced in either case.")
+        "as true. An Aggregate over another streaming Aggregate, which only runs in Append " +
+        "output mode, is replaced in either case.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

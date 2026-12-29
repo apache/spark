@@ -1505,21 +1505,43 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
     }
   }
 
-  test("SPARK-63328: a redundant upper aggregation does not need binary stable keys") {
+  test("SPARK-63328: a group only aggregation over another one does not need state") {
+    // The upper aggregation would have m in its keys, which the state store does not support. For
+    // each query, the number of streaming limits.
+    val queries = Seq(
+      ("SELECT DISTINCT w, m FROM (SELECT w, max(c) AS m FROM windowed GROUP BY w)", 0),
+      ("SELECT DISTINCT w, m FROM " +
+        "(SELECT w, max(c) AS m FROM windowed GROUP BY w DISTRIBUTE BY w)", 0),
+      ("SELECT DISTINCT w, m FROM " +
+        "(SELECT /*+ REPARTITION(2) */ w, max(c) AS m FROM windowed GROUP BY w)", 0),
+      ("SELECT DISTINCT w, m FROM " +
+        "(SELECT w, k, max(c) AS m FROM windowed GROUP BY w, k) LIMIT 1", 1))
     withTempView("windowed") {
-      val inputData = MemoryStream[(String, Int)]
-      inputData.toDF().toDF("c", "s")
-        .select(expr("c COLLATE UTF8_LCASE").as("c"), timestamp_seconds($"s").as("t"))
-        .withWatermark("t", "0 seconds")
-        .select($"c", window($"t", "5 seconds").as("w"))
-        .createOrReplaceTempView("windowed")
-      // The upper aggregation would keep m in its keys, which the state store does not support.
-      val df = spark.sql(
-        "SELECT DISTINCT w, m FROM (SELECT w, max(c) AS m FROM windowed GROUP BY w)")
-      testStream(df.select($"m"))(
-        AddData(inputData, ("a", 1), ("b", 2)),
-        AddData(inputData, ("c", 20)),
-        CheckAnswer("b"),
+      queries.foreach { case (query, limits) =>
+        val inputData = MemoryStream[(String, Int, Int)]
+        inputData.toDF().toDF("c", "k", "s")
+          .select(expr("c COLLATE UTF8_LCASE").as("c"), $"k", timestamp_seconds($"s").as("t"))
+          .withWatermark("t", "0 seconds")
+          .select($"c", $"k", window($"t", "5 seconds").as("w"))
+          .createOrReplaceTempView("windowed")
+        testStream(spark.sql(query).select($"m"))(
+          AddData(inputData, ("a", 1, 1), ("b", 1, 2)),
+          AddData(inputData, ("c", 1, 20)),
+          CheckAnswer("b"),
+          assertStatefulOperators(aggregates = 1, limits))
+      }
+    }
+  }
+
+  test("SPARK-63328: EXCEPT over an aggregation in Complete mode returns the current rows") {
+    withSQLConf(SQLConf.ALLOW_EXCEPT_ON_STREAMING_DATAFRAME.key -> "true") {
+      val inputData = MemoryStream[Int]
+      val counts = inputData.toDF().groupBy("value").count()
+      testStream(counts.except(Seq((5, 5L)).toDF("value", "count")), Complete)(
+        AddData(inputData, 1),
+        CheckLastBatch((1, 1L)),
+        AddData(inputData, 1),
+        CheckLastBatch((1, 2L)),
         assertStatefulOperators(aggregates = 1, limits = 0))
     }
   }

@@ -1062,13 +1062,8 @@ object LimitPushDown extends Rule[LogicalPlan] {
     }
   }
 
-  // A streaming Aggregate keeps its groups in the state, and Complete mode outputs all of them in
-  // each micro-batch. A Project only sees the rows of one micro-batch, so it can not replace it.
-  // An optimizer rule does not know the output mode, so the Aggregate stays in Append mode too,
-  // where a Project returns correct rows.
   private def canReplaceGroupOnlyAggregate(agg: Aggregate): Boolean = {
-    agg.groupOnly && (!agg.isStreaming ||
-      conf.getConf(SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT))
+    agg.groupOnly && RemoveRedundantAggregates.canReplaceWithProject(agg)
   }
 
   private def pushLocalLimitThroughJoin(limitExpr: Expression, join: Join): Join = {

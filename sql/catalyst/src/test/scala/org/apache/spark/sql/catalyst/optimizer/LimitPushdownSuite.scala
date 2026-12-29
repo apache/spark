@@ -349,6 +349,16 @@ class LimitPushdownSuite extends PlanTest {
         Optimize.execute(limitOverProject()),
         LocalLimit(1, streaming).select($"a").select($"a".as("a1")).limit(1).analyze)
     }
+
+    // An Aggregate over another streaming one only runs in Append mode, so it is replaced.
+    val lower = streaming.groupBy($"a", $"b")($"a", $"b", count($"b").as("c"))
+    comparePlans(
+      Optimize.execute(lower.groupBy($"a", $"c")($"a", $"c").limit(1).analyze),
+      LocalLimit(1, lower).select($"a", $"c").limit(1).analyze)
+    comparePlans(
+      Optimize.execute(
+        lower.groupBy($"a", $"c")($"a", $"c").select($"c".as("c1")).limit(1).analyze),
+      LocalLimit(1, lower).select($"a", $"c").select($"c".as("c1")).limit(1).analyze)
   }
 
   test("SPARK-60150: Push down limit 1 below a group only Aggregate on a float key") {
