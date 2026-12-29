@@ -1054,9 +1054,14 @@ class SQLFunctionSuite extends SharedSparkSession {
     withUserDefinedFunction(
         "f" -> true, "f_cast" -> true, "f_result" -> true, "f_const" -> true) {
       val struct = "STRUCT<a: INT NOT NULL>"
-      sql(s"CREATE TEMPORARY FUNCTION f(s $struct) RETURNS $struct RETURN s")
-      sql(s"CREATE TEMPORARY FUNCTION f_cast(s $struct) RETURNS $struct RETURN CAST(s AS $struct)")
-      sql(s"CREATE TEMPORARY FUNCTION f_result(x INT) RETURNS $struct RETURN named_struct('a', x)")
+      // A function binds its values with the ANSI mode it was created with.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        sql(s"CREATE TEMPORARY FUNCTION f(s $struct) RETURNS $struct RETURN s")
+        sql(s"CREATE TEMPORARY FUNCTION f_cast(s $struct) " +
+          s"RETURNS $struct RETURN CAST(s AS $struct)")
+        sql("CREATE TEMPORARY FUNCTION f_result(x INT) " +
+          s"RETURNS $struct RETURN named_struct('a', x)")
+      }
       // Returns whether the result and its field are nullable.
       def nullability(value: String): (Boolean, Boolean) = {
         val df = sql(s"SELECT f($value) FROM range(1, 2)")
@@ -1103,6 +1108,70 @@ class SQLFunctionSuite extends SharedSparkSession {
         val e = intercept[AnalysisException](sql("SELECT f_cast(v)"))
         assert(e.getCondition.startsWith("DATATYPE_MISMATCH"), e.getMessage)
       }
+    }
+  }
+
+  test("SPARK-63364: NOT NULL fields in a function created with ANSI mode off") {
+    withUserDefinedFunction("f" -> true, "g" -> true) {
+      val struct = "STRUCT<a: INT NOT NULL>"
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+        sql(s"CREATE TEMPORARY FUNCTION f(s $struct) RETURNS $struct RETURN s")
+        sql(s"CREATE TEMPORARY FUNCTION g(s $struct) RETURNS BOOLEAN " +
+          "RETURN coalesce(s, named_struct('a', 1)).a IS NULL")
+      }
+      Seq("true", "false").foreach { ansi =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          // The type of the value has no NULL, but the cast of the function can return one.
+          val df = sql("SELECT f(named_struct('a', '1'))")
+          checkAnswer(df, Row(Row(1)))
+          assert(df.schema.head.nullable)
+          assert(df.schema.head.dataType === new StructType().add("a", IntegerType))
+          checkAnswer(sql("SELECT g(named_struct('a', '1'))"), Row(false))
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              sql("SELECT g(named_struct('a', 'x'))").collect()
+            },
+            condition = "NOT_NULL_ASSERT_VIOLATION",
+            parameters = Map("walkedTypePath" -> "\ns\na\n"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63364: the type of a NOT NULL field in the result of a table function") {
+    withUserDefinedFunction("t_cast" -> true, "t_null" -> true, "t_outer" -> true) {
+      val returns = "RETURNS TABLE(s STRUCT<a: INT NOT NULL>)"
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        // The optimizer replaces these casts by values of a type that allows a NULL.
+        sql(s"CREATE TEMPORARY FUNCTION t_cast() $returns RETURN SELECT CASE WHEN id > 5 " +
+          "THEN named_struct('a', '2') ELSE named_struct('a', '1') END FROM range(3)")
+        sql(s"CREATE TEMPORARY FUNCTION t_null() $returns " +
+          "RETURN SELECT named_struct('a', nullif(CAST(id AS INT), 1)) FROM range(3)")
+        sql(s"CREATE TEMPORARY FUNCTION t_outer() $returns RETURN SELECT s FROM t_cast()")
+      }
+      val declared = new StructType().add("a", IntegerType, nullable = false)
+      Seq(
+        "SELECT s FROM t_cast()",
+        "SELECT * FROM t_cast()",
+        "SELECT s FROM t_outer()",
+        "SELECT t.s FROM range(1), LATERAL t_cast() t"
+      ).foreach { query =>
+        withClue(s"$query: ") {
+          val df = sql(query)
+          checkAnswer(df, Seq.fill(3)(Row(Row(1))))
+          val execution = df.queryExecution
+          Seq(execution.analyzed.schema, execution.optimizedPlan.schema,
+            execution.executedPlan.schema).foreach { schema =>
+            assert(schema.head.dataType === declared)
+          }
+        }
+      }
+      checkError(
+        exception = intercept[SparkRuntimeException] {
+          sql("SELECT coalesce(s, named_struct('a', 0)).a IS NULL FROM t_null()").collect()
+        },
+        condition = "NOT_NULL_ASSERT_VIOLATION",
+        parameters = Map("walkedTypePath" -> "\ns\na\n"))
     }
   }
 

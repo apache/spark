@@ -319,11 +319,14 @@ object SQLFunction {
    *
    * A query can answer from the type of a parameter or a result without evaluating it, e.g.
    * `coalesce(s, named_struct('a', 1)).a IS NULL` if `a` is NOT NULL, and would then not run the
-   * check. So in a call, the nested values are nullable if the type of `child` allows a NULL that
-   * `target` does not. Other calls keep the declared type, which the stored schema of a view or a
-   * streaming state can depend on. This leaves one case in which such a query misses a NULL: a
-   * cast that returns NULL for a value that is not NULL, although the ANSI rules accept it for a
-   * NOT NULL field, such as STRING to INTERVAL.
+   * check. So in a call, the nested values are nullable if the cast of `child` to `target` fails
+   * its type check in the cast's own eval mode. That is the case if the type of `child` allows a
+   * NULL that `target` does not, and also for a cast that the rules of its eval mode say can
+   * return a NULL there, such as STRING to INT in a function created with ANSI mode off. Other
+   * calls keep the declared type, which the stored schema of a view or a streaming state can
+   * depend on. This leaves one case in which such a query misses a NULL: a cast that returns NULL
+   * for a value that is not NULL, although the ANSI rules accept it for a NOT NULL field, such as
+   * STRING to INTERVAL.
    *
    * @param name the name of the parameter, function or result column, shown in the error
    * @param isCall whether this is for a call, not for the validation of the function by CREATE
