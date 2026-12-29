@@ -105,6 +105,12 @@ class StateStoreConf(
   val commitValidationEnabled = sqlConf.stateStoreCommitValidationEnabled
 
   /**
+   * Whether to keep a state file that already exists for the same version instead of
+   * replacing it, so that a later attempt of a task cannot delete a committed state file.
+   */
+  val keepExistingFiles: Boolean = sqlConf.stateStoreKeepExistingFiles
+
+  /**
    * Whether to validate the value side. This config is applied to both validators as below:
    *
    * - whether to validate the value format when the format validation is enabled.
