@@ -881,7 +881,13 @@ abstract class TypeCoercionHelper {
         }
       }
       (left, right) match {
-        case (SqlObjectType(l), SqlObjectType(r)) => commonFields(l, r).map(SqlObjectType(_))
+        case (SqlObjectType(l), SqlObjectType(r)) =>
+          // Names that only match by ignoring the case can belong to attributes at other positions.
+          if (Cast.haveSameNamesInOrder(l, r, SQLConf.get.caseSensitiveAnalysis)) {
+            commonFields(l, r).map(SqlObjectType(_))
+          } else {
+            None
+          }
         case (StructType(l), StructType(r)) if hasObject(left) && hasObject(right) =>
           commonFields(l, r).map(StructType(_))
         case (ArrayType(l, lNull), ArrayType(r, rNull)) if hasObject(l) && hasObject(r) =>
