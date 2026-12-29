@@ -25,14 +25,14 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.util.DateTimeConstants.MILLIS_PER_SECOND
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_HOUR, MILLIS_PER_SECOND}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, UTC}
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
+import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String, VariantVal}
 
 /**
  * Test suite for data type casting expression [[Cast]] with ANSI mode enabled.
@@ -335,6 +335,40 @@ class CastWithAnsiOnSuite extends CastSuiteBase with QueryErrorsBase {
     val targetMapType2 = MapType(StringType, StringType, valueContainsNull = true)
     assert(cast(variantMap, targetMapType2).checkInputDataTypes() ==
       TypeCheckResult.TypeCheckSuccess)
+  }
+
+  test("ANSI mode: disallow string cast to non-nullable nested intervals") {
+    // A string that is not an interval casts to NULL also in ANSI mode.
+    def checkRejected(value: Expression, to: DataType): Unit = {
+      assert(cast(value, to).checkInputDataTypes() == DataTypeMismatch(
+        errorSubClass = "CAST_WITHOUT_SUGGESTION",
+        messageParameters = Map(
+          "srcType" -> toSQLType(value.dataType),
+          "targetType" -> toSQLType(to))))
+    }
+    def checkNull(value: Expression, to: DataType, expected: Any): Unit = {
+      assert(cast(value, to).checkInputDataTypes() == TypeCheckResult.TypeCheckSuccess)
+      checkEvaluation(cast(value, to), expected)
+    }
+    val interval = new CalendarInterval(0, 0, 2 * MICROS_PER_HOUR)
+
+    val array = Literal.create(Seq("2 hours", "two hours"), ArrayType(StringType, false))
+    checkRejected(array, ArrayType(CalendarIntervalType, containsNull = false))
+    checkNull(array, ArrayType(CalendarIntervalType, containsNull = true), Seq(interval, null))
+
+    val structType = StructType(Seq(StructField("g", StringType, nullable = false)))
+    val struct = Literal.create(Row("two hours"), structType)
+    checkRejected(struct, StructType(Seq(StructField("g", CalendarIntervalType, nullable = false))))
+    checkNull(struct, StructType(Seq(StructField("g", CalendarIntervalType))), Row(null))
+
+    val map = Literal.create(Map("k" -> "two hours"), MapType(StringType, StringType, false))
+    checkRejected(map, MapType(StringType, CalendarIntervalType, valueContainsNull = false))
+    checkNull(map, MapType(StringType, CalendarIntervalType), Map("k" -> null))
+
+    // A map key cannot be NULL, so it is rejected whatever the nullability of the values.
+    val mapKey = Literal.create(Map("two hours" -> 1), MapType(StringType, IntegerType, false))
+    checkRejected(mapKey, MapType(CalendarIntervalType, IntegerType, valueContainsNull = false))
+    checkRejected(mapKey, MapType(CalendarIntervalType, IntegerType, valueContainsNull = true))
   }
 
   test("ANSI mode: disallow type conversions between Datatime types and Boolean types") {

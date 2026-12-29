@@ -608,6 +608,39 @@ class DataFrameComplexTypeSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("ANSI casts of strings into NOT NULL nested intervals fail analysis") {
+    // A string that is not an interval casts to NULL also in ANSI mode.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val values = "VALUES ('2 hours'), ('two hours') AS t(s)"
+      val df = sql(s"SELECT * FROM $values")
+      def checkRejected(f: => DataFrame): Unit = {
+        val e = intercept[AnalysisException](f)
+        assert(e.getCondition == "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", e)
+      }
+      val notNullField = "CAST(named_struct('g', s) AS STRUCT<g: INTERVAL NOT NULL>).g"
+      checkRejected(sql(s"SELECT $notNullField IS NULL FROM $values"))
+      checkRejected(sql(s"SELECT count($notNullField) FROM $values"))
+      checkRejected(sql(s"SELECT CAST(map(s, 1) AS MAP<INTERVAL, INT>) FROM $values"))
+      checkRejected(df.select(array(col("s")).cast(ArrayType(CalendarIntervalType, false))))
+      checkRejected(
+        df.select(map(lit("k"), col("s")).cast(MapType(StringType, CalendarIntervalType, false))))
+
+      checkAnswer(
+        sql(s"SELECT s, CAST(named_struct('g', s) AS STRUCT<g: INTERVAL>).g IS NULL FROM $values"),
+        Seq(Row("2 hours", false), Row("two hours", true)))
+      checkAnswer(
+        sql(s"SELECT count(CAST(named_struct('g', s) AS STRUCT<g: INTERVAL>).g) FROM $values"),
+        Row(1))
+      checkAnswer(
+        df.select(array(col("s")).cast(ArrayType(CalendarIntervalType)).getItem(0).isNull),
+        Seq(Row(false), Row(true)))
+      checkAnswer(
+        df.select(map(lit("k"), col("s")).cast(MapType(StringType, CalendarIntervalType))
+          .getItem("k").isNull),
+        Seq(Row(false), Row(true)))
+    }
+  }
 }
 
 class S100(
