@@ -1339,6 +1339,25 @@ class SetPathSuite extends SharedSparkSession {
     }
   }
 
+  test("PATH without system.builtin: ANALYZE TABLE with a multi-column PARTITION spec") {
+    withPathEnabled {
+      withTable("t2") {
+        sql("CREATE TABLE t2 (id INT, region STRING, tier STRING) USING PARQUET " +
+          "PARTITIONED BY (region, tier)")
+        sql("INSERT INTO t2 VALUES (1, 'us', 'a'), (2, 'us', 'b'), (3, 'us', 'a'), (4, 'eu', 'a')")
+        try {
+          sql("SET PATH = system.session, current_schema")
+          sql("ANALYZE TABLE t2 PARTITION (region = 'us', tier = 'a') COMPUTE STATISTICS")
+          val partition = spark.sessionState.catalog.getPartition(
+            TableIdentifier("t2"), Map("region" -> "us", "tier" -> "a"))
+          assert(partition.stats.flatMap(_.rowCount) === Some(BigInt(2)))
+        } finally {
+          sql("SET PATH = DEFAULT_PATH")
+        }
+      }
+    }
+  }
+
   test("PATH without system.builtin: eager CACHE TABLE") {
     withNoBuiltinPathAndTable {
       try {
@@ -1365,6 +1384,21 @@ class SetPathSuite extends SharedSparkSession {
         assert(spark.read.option("header", "true").csv(csvPath).schema === expectedSchema)
         assert(spark.read.option("header", "true").csv(Seq("a,b", "1,x").toDS()).schema ===
           expectedSchema)
+      }
+    }
+  }
+
+  test("PATH without system.builtin: CSV schema inference with header and comment") {
+    import testImplicits._
+    withTempPath { dir =>
+      val csvPath = dir.getCanonicalPath
+      val lines = Seq("# a comment", "a,b", "1,x")
+      lines.toDF().coalesce(1).write.text(csvPath)
+      val expectedSchema = new StructType().add("a", StringType).add("b", StringType)
+      withNoBuiltinPathAndTable {
+        val reader = spark.read.option("header", "true").option("comment", "#")
+        assert(reader.csv(csvPath).schema === expectedSchema)
+        assert(reader.csv(lines.toDS()).schema === expectedSchema)
       }
     }
   }
