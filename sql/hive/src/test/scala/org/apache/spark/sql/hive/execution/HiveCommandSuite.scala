@@ -23,12 +23,15 @@ import java.nio.file.StandardCopyOption
 
 import org.apache.hadoop.fs.{FileContext, FsConstants, Path}
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
 import org.apache.spark.sql.execution.command.LoadDataCommand
+import org.apache.spark.sql.hive.HiveUtils
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.tags.SlowHiveTest
 
@@ -285,5 +288,49 @@ class HiveCommandSuite extends QueryTest with TestHiveSingleton {
     val r = LoadDataCommand.makeQualified(
       FsConstants.LOCAL_FS_URI, workingDir, new Path("kv1.txt"))
     assert(r === new Path(s"$workingDir/kv1.txt"))
+  }
+
+  test("SPARK-63441: LOAD DATA with a NULL partition value for a NOT NULL partition column") {
+    Seq("PARQUET", "ORC").foreach { format =>
+      withSQLConf(
+        HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true",
+        HiveUtils.CONVERT_METASTORE_ORC.key -> "true",
+        HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+        withTempDir { dir =>
+          val dataPath = new File(dir, "data").getCanonicalPath
+          spark.range(1).selectExpr("100 AS c").write.format(format).save(dataPath)
+          Seq("'__HIVE_DEFAULT_PARTITION__'", "NULL").foreach { value =>
+            withTable("t") {
+              sql(s"CREATE TABLE t (c INT, p INT NOT NULL) PARTITIONED BY (p) STORED AS $format")
+              checkError(
+                exception = intercept[SparkRuntimeException] {
+                  sql(s"LOAD DATA LOCAL INPATH '$dataPath' INTO TABLE t PARTITION (p = $value)")
+                },
+                condition = "NOT_NULL_ASSERT_VIOLATION",
+                parameters = Map("walkedTypePath" -> "\np\n"))
+              checkAnswer(sql("SHOW PARTITIONS t"), Nil)
+              checkAnswer(sql("SELECT * FROM t"), Nil)
+            }
+          }
+
+          withTable("t") {
+            sql(s"CREATE TABLE t (c INT, p INT) PARTITIONED BY (p) STORED AS $format")
+            sql(s"LOAD DATA LOCAL INPATH '$dataPath' INTO TABLE t " +
+              "PARTITION (p = '__HIVE_DEFAULT_PARTITION__')")
+            checkAnswer(sql("SELECT c, p FROM t"), Row(100, null))
+          }
+          withSQLConf(
+              SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.LEGACY.toString) {
+            withTable("t") {
+              sql(s"CREATE TABLE t (c INT, p INT NOT NULL) PARTITIONED BY (p) STORED AS $format")
+              sql(s"LOAD DATA LOCAL INPATH '$dataPath' INTO TABLE t " +
+                "PARTITION (p = '__HIVE_DEFAULT_PARTITION__')")
+              checkAnswer(sql("SHOW PARTITIONS t"), Row("p=__HIVE_DEFAULT_PARTITION__"))
+            }
+          }
+        }
+      }
+    }
   }
 }
