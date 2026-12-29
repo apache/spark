@@ -21,6 +21,7 @@ import org.apache.spark.{SparkConf, SparkException, SparkNumberFormatException, 
 import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRowLevelOperationTableCatalog}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.sources.SimpleInsertSource
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, IntegerType, LongType, SqlObjectType, StringType, StructField}
 
@@ -834,6 +835,50 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           assertSuggests(None, "SET VAR x = object('A', 1, 'b', 2)")
         }
       }
+    }
+
+    // The suggestion for an assignment depends on the CAST that is valid in the current mode.
+    def suggestion(dataType: String, value: String, ansi: Boolean): Option[String] =
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+        def isValid(cast: String): Boolean =
+          try {
+            sql(s"SELECT $cast($value AS $dataType)").collect()
+            true
+          } catch {
+            case _: AnalysisException => false
+          }
+        val function = Seq("cast", "try_cast").find(isValid)
+        withClue(s"ANSI $ansi, variable: ") {
+          withSessionVariable("x") {
+            sql(s"DECLARE x $dataType")
+            assertSuggests(function, s"SET VAR x = $value")
+          }
+        }
+        withClue(s"ANSI $ansi, result of a SQL function: ") {
+          assertSuggests(function,
+            s"CREATE OR REPLACE TEMPORARY FUNCTION f() RETURNS $dataType RETURN $value")
+        }
+        withClue(s"ANSI $ansi, LEGACY insert: ") {
+          withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> "LEGACY") {
+            withTable("legacy_t") {
+              sql(s"CREATE TABLE legacy_t (o $dataType) " +
+                s"USING ${classOf[SimpleInsertSource].getName}")
+              assertSuggests(function, s"INSERT INTO legacy_t SELECT $value")
+            }
+          }
+        }
+        function
+      }
+    Seq(
+      ("OBJECT<b INT, a INT>", "object('a', 1, 'b', 2)", Some("cast"), Some("cast")),
+      // Without ANSI mode, a CAST of a STRING can return NULL, which the attributes cannot hold.
+      ("OBJECT<a INT NOT NULL, b INT NOT NULL>", "object('b', '1', 'a', '2')",
+        Some("cast"), None),
+      ("OBJECT<a BOOLEAN>", "named_struct('a', DATE'2020-01-01')", None, Some("cast")),
+      ("OBJECT<b BINARY, a INT>", "object('a', 1, 'b', 2)", Some("try_cast"), Some("cast"))
+    ).foreach { case (dataType, value, withAnsi, withoutAnsi) =>
+      assert(suggestion(dataType, value, ansi = true) === withAnsi, s"$value to $dataType")
+      assert(suggestion(dataType, value, ansi = false) === withoutAnsi, s"$value to $dataType")
     }
   }
 

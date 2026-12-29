@@ -1405,6 +1405,26 @@ class SparkConnectProtoSuite extends PlanTest with SparkConnectPlanTest {
       sparkTestRelation.select(col("id").cast("string")))
   }
 
+  test("SPARK-62171: TRY_CAST of an OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      // This needs the tag of a cast that the user wrote, as it reorders the attributes.
+      val (value, dataType) = ("object('a', 'x', 'b', '2')", "OBJECT<b INT, a INT>")
+      val tryCast = proto.Expression
+        .newBuilder()
+        .setCast(
+          proto.Expression.Cast
+            .newBuilder()
+            .setExpr(proto.Expression.newBuilder().setExpressionString(
+              proto.Expression.ExpressionString.newBuilder().setExpression(value)))
+            .setTypeStr(dataType)
+            .setEvalMode(proto.Expression.Cast.EvalMode.EVAL_MODE_TRY))
+        .build()
+      comparePlans(
+        connectTestRelation.select(tryCast),
+        sparkTestRelation.select(expr(value).try_cast(dataType)))
+    }
+  }
+
   test("SPARK-57618: cast TIMESTAMP_NTZ to TIME") {
     // The cast logic itself lives in Catalyst (covered by CastSuite*); this confirms the
     // TIMESTAMP_NTZ -> TIME pair round-trips through the Connect planner. The target TIME type is
