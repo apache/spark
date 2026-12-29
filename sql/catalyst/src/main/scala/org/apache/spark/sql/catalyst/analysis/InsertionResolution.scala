@@ -20,8 +20,8 @@ package org.apache.spark.sql.catalyst.analysis
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, Cast, EqualNullSafe, Expression, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertIntoStatement, InsertReplaceWhere, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, Project, V2WriteCommand}
+import org.apache.spark.sql.connector.catalog.{Table, TableCapability}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
-import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.{FieldReference, IdentityTransform}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
@@ -77,9 +77,13 @@ private[sql] object InsertionResolution {
       }
     // Dynamic partition overwrite applies only to plain INSERT OVERWRITE. REPLACE WHERE always
     // deletes by its condition, so it falls through to the OverwriteByExpression branch below
-    // even when the session is in DYNAMIC partition-overwrite mode.
+    // even when the session is in DYNAMIC partition-overwrite mode. A PARTITION clause that
+    // names one whole partition statically also falls through, as in V1 file source tables, so
+    // that partition is replaced even when the query returns no rows.
     } else if (i.replaceCriteriaOpt.isEmpty &&
-        conf.partitionOverwriteMode == PartitionOverwriteMode.DYNAMIC) {
+        conf.partitionOverwriteMode == PartitionOverwriteMode.DYNAMIC &&
+        (conf.getConf(SQLConf.LEGACY_V2_DYNAMIC_OVERWRITE_WITH_STATIC_PARTITION_SPEC) ||
+          !namesOneStaticPartition(r.table, partCols, staticPartitions, conf))) {
       if (isByName) {
         OverwritePartitionsDynamic.byName(
           r,
@@ -118,6 +122,25 @@ private[sql] object InsertionResolution {
           withSchemaEvolution = i.withSchemaEvolution)
       }
     }
+  }
+
+  /**
+   * Whether an INSERT OVERWRITE statically names one whole identity partition of a table that
+   * can overwrite by filter. NULL and `''` values are excluded, as writers may store `''` as NULL.
+   */
+  private def namesOneStaticPartition(
+      table: Table,
+      partitionColumnNames: Seq[String],
+      staticPartitions: Map[String, String],
+      conf: => SQLConf): Boolean = {
+    table.capabilities.contains(TableCapability.OVERWRITE_BY_FILTER) &&
+      partitionColumnNames.nonEmpty &&
+      partitionColumnNames.length == table.partitioning.length &&
+      staticPartitions.size == partitionColumnNames.length &&
+      partitionColumnNames.forall { col =>
+        staticPartitions.keys.exists(name => conf.resolver(col, name))
+      } &&
+      !staticPartitions.values.exists(v => v == null || v.isEmpty)
   }
 
   /** Add a project to use the table column names for INSERT INTO BY NAME */

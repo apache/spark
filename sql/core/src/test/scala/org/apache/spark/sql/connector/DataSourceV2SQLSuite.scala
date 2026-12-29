@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableExceptio
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, CatalogUtils}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, DynamicPruning, Exists, GetStructField, ScalarSubquery}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, ColumnStat, CTERelationRef, Filter, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, ColumnStat, CTERelationRef, Filter, LogicalPlan, OneRowRelation, OverwriteByExpression, OverwritePartitionsDynamic, Project}
 import org.apache.spark.sql.catalyst.statsEstimation.StatsEstimationTestBase
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.catalog.{Column => ColumnV2, _}
@@ -1433,6 +1433,46 @@ class DataSourceV2SQLSuiteV1Filter
         assert(spark.sharedState.cacheManager.lookupCachedData(spark.table(view)).isDefined)
         checkAnswer(sql(s"SELECT * FROM $t"), Row(2, "b", 1) :: Nil)
         checkAnswer(sql(s"SELECT * FROM $view"), Row(2) :: Nil)
+      }
+    }
+  }
+
+  test("SPARK-63425: INSERT OVERWRITE in dynamic mode overwrites by expression only for " +
+      "a fully static spec") {
+    def analyzedWrite(sqlText: String): LogicalPlan = {
+      val plan = spark.sessionState.sqlParser.parsePlan(sqlText)
+      spark.sessionState.executePlan(plan, CommandExecutionMode.SKIP).analyzed
+    }
+    def assertStatic(sqlText: String): Unit = analyzedWrite(sqlText) match {
+      case _: OverwriteByExpression =>
+      case other => fail(s"Expected OverwriteByExpression for $sqlText, but got:\n$other")
+    }
+    def assertDynamic(sqlText: String): Unit = analyzedWrite(sqlText) match {
+      case _: OverwritePartitionsDynamic =>
+      case other => fail(s"Expected OverwritePartitionsDynamic for $sqlText, but got:\n$other")
+    }
+
+    val part = "testcat.ns.part"
+    val withTransform = "testcat.ns.with_transform"
+    val unpartitioned = "testcat.ns.unpartitioned"
+    withTable(part, withTransform, unpartitioned) {
+      sql(s"CREATE TABLE $part (id bigint, data string, p int) USING foo PARTITIONED BY (data, p)")
+      sql(s"CREATE TABLE $withTransform (id bigint, ts timestamp, p int) USING foo " +
+        "PARTITIONED BY (p, days(ts))")
+      sql(s"CREATE TABLE $unpartitioned (id bigint, data string) USING foo")
+      withSQLConf(PARTITION_OVERWRITE_MODE.key -> PartitionOverwriteMode.DYNAMIC.toString) {
+        assertStatic(s"INSERT OVERWRITE $part PARTITION (data = 'a', p = 1) SELECT 1L")
+        assertStatic(s"INSERT OVERWRITE $part PARTITION (P = 1, DATA = 'a') SELECT 1L")
+        assertDynamic(s"INSERT OVERWRITE $part PARTITION (data = 'a', p) SELECT 1L, 1")
+        assertDynamic(s"INSERT OVERWRITE $part PARTITION (p = 1) SELECT 1L, 'a'")
+        assertDynamic(s"INSERT OVERWRITE $part PARTITION (data = '', p = 1) SELECT 1L")
+        assertDynamic(s"INSERT OVERWRITE $part PARTITION (data = NULL, p = 1) SELECT 1L")
+        assertDynamic(s"INSERT OVERWRITE $withTransform PARTITION (p = 1) " +
+          "SELECT 1L, timestamp'2026-10-01 01:00:00'")
+        assertDynamic(s"INSERT OVERWRITE $unpartitioned SELECT 1L, 'a'")
+        withSQLConf(SQLConf.LEGACY_V2_DYNAMIC_OVERWRITE_WITH_STATIC_PARTITION_SPEC.key -> "true") {
+          assertDynamic(s"INSERT OVERWRITE $part PARTITION (data = 'a', p = 1) SELECT 1L")
+        }
       }
     }
   }

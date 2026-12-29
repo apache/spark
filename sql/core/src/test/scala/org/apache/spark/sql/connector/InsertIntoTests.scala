@@ -505,19 +505,72 @@ trait InsertIntoSQLOnlyTests
       }
     }
 
-    dynamicOverwriteTest("InsertInto: overwrite - multiple static partitions - dynamic mode") {
+    // An all-static spec overwrites by expression even in dynamic mode, so this also runs on
+    // tables that do not support dynamic overwrite.
+    test("InsertInto: overwrite - multiple static partitions - dynamic mode") {
       val t1 = s"${catalogAndNamespace}tbl"
       withTableAndData(t1) { view =>
         sql(s"CREATE TABLE $t1 (id bigint, data string, p int) " +
           s"USING $v2Format PARTITIONED BY (id, p)")
         sql(s"INSERT INTO $t1 VALUES (2L, 'dummy', 2), (4L, 'keep', 2)")
         checkInsertMetrics(t1, numInsertedRows = 2)
-        sql(s"INSERT OVERWRITE TABLE $t1 PARTITION (id = 2, p = 2) SELECT data FROM $view")
+        withSQLConf(PARTITION_OVERWRITE_MODE.key -> PartitionOverwriteMode.DYNAMIC.toString) {
+          sql(s"INSERT OVERWRITE TABLE $t1 PARTITION (id = 2, p = 2) SELECT data FROM $view")
+        }
         verifyTable(t1, Seq(
           (2, "a", 2),
           (2, "b", 2),
           (2, "c", 2),
           (4, "keep", 2)).toDF("id", "data", "p"))
+      }
+    }
+
+    test("SPARK-63425: InsertInto: overwrite - all partitions static with no rows - " +
+        "dynamic mode") {
+      val t1 = s"${catalogAndNamespace}tbl"
+      withTableAndData(t1) { view =>
+        sql(s"CREATE TABLE $t1 (id bigint, data string, p int) " +
+          s"USING $v2Format PARTITIONED BY (p)")
+        sql(s"INSERT INTO $t1 VALUES (1L, 'keep', 1), (2L, 'stale', 2), (3L, 'stale', 2)")
+        withSQLConf(PARTITION_OVERWRITE_MODE.key -> PartitionOverwriteMode.DYNAMIC.toString) {
+          sql(s"INSERT OVERWRITE TABLE $t1 PARTITION (p = 2) SELECT * FROM $view WHERE false")
+        }
+        verifyTable(t1, Seq((1L, "keep", 1)).toDF("id", "data", "p"))
+      }
+    }
+
+    dynamicOverwriteTest("SPARK-63425: InsertInto: overwrite - all partitions static with " +
+        "no rows - dynamic mode with legacy conf") {
+      val t1 = s"${catalogAndNamespace}tbl"
+      withTableAndData(t1) { view =>
+        sql(s"CREATE TABLE $t1 (id bigint, data string, p int) " +
+          s"USING $v2Format PARTITIONED BY (p)")
+        sql(s"INSERT INTO $t1 VALUES (1L, 'keep', 1), (2L, 'keep', 2)")
+        withSQLConf(SQLConf.LEGACY_V2_DYNAMIC_OVERWRITE_WITH_STATIC_PARTITION_SPEC.key -> "true") {
+          sql(s"INSERT OVERWRITE TABLE $t1 PARTITION (p = 2) SELECT * FROM $view WHERE false")
+        }
+        verifyTable(t1, Seq((1L, "keep", 1), (2L, "keep", 2)).toDF("id", "data", "p"))
+      }
+    }
+
+    // A static spec over the identity columns of a table with a transform stays dynamic. The
+    // session catalog rejects days(), so only non-session catalogs register this test.
+    if (supportsDynamicOverwrite && !this.isInstanceOf[SessionCatalogTest[_, _]]) {
+      test("SPARK-63425: InsertInto: overwrite - static identity partition with a transform " +
+          "and no rows - dynamic mode") {
+        val t1 = s"${catalogAndNamespace}tbl"
+        val seed =
+          "(1L, timestamp'2026-10-01 01:00:00', 1), (2L, timestamp'2026-10-02 01:00:00', 2)"
+        withTable(t1) {
+          sql(s"CREATE TABLE $t1 (id bigint, ts timestamp, p int) " +
+            s"USING $v2Format PARTITIONED BY (p, days(ts))")
+          sql(s"INSERT INTO $t1 VALUES $seed")
+          withSQLConf(PARTITION_OVERWRITE_MODE.key -> PartitionOverwriteMode.DYNAMIC.toString) {
+            sql(s"INSERT OVERWRITE TABLE $t1 PARTITION (p = 2) " +
+              "SELECT 3L, timestamp'2026-10-02 02:00:00' WHERE false")
+          }
+          verifyTable(t1, sql(s"SELECT * FROM VALUES $seed AS v(id, ts, p)"))
+        }
       }
     }
 

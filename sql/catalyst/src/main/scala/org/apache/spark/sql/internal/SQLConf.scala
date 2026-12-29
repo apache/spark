@@ -7631,9 +7631,12 @@ object SQLConf {
         "static and dynamic. In static mode, Spark deletes all the partitions that match the " +
         "partition specification(e.g. PARTITION(a=1,b)) in the INSERT statement, before " +
         "overwriting. In dynamic mode, Spark doesn't delete partitions ahead, and only overwrite " +
-        "those partitions that have data written into it at runtime. By default we use static " +
-        "mode to keep the same behavior of Spark prior to 2.3. Note that this config doesn't " +
-        "affect Hive serde tables, as they are always overwritten with dynamic mode. This can " +
+        "those partitions that have data written into it at runtime. For a Data Source V2 table " +
+        "partitioned only by columns, a PARTITION clause that gives a static value other than " +
+        "NULL or '' to every partition column replaces that partition, as in static mode. By " +
+        "default we use static mode to keep the same behavior of Spark prior to 2.3. Note that " +
+        "this config doesn't affect Hive serde tables, as they are always overwritten with " +
+        "dynamic mode. This can " +
         "also be set as an output option for a data source using key partitionOverwriteMode " +
         "(which takes precedence over this setting), e.g. " +
         "dataframe.write.option(\"partitionOverwriteMode\", \"dynamic\").save(path)."
@@ -7641,6 +7644,18 @@ object SQLConf {
       .version("2.3.0")
       .enumConf(PartitionOverwriteMode)
       .createWithDefault(PartitionOverwriteMode.STATIC)
+
+  val LEGACY_V2_DYNAMIC_OVERWRITE_WITH_STATIC_PARTITION_SPEC =
+    buildConf("spark.sql.legacy.v2DynamicOverwriteWithStaticPartitionSpec")
+      .internal()
+      .doc("When true, in dynamic partition overwrite mode, an INSERT OVERWRITE into a Data " +
+        "Source V2 table whose PARTITION clause gives a static value to every partition column " +
+        "keeps that partition when the query returns no rows, as Spark 4.5 and earlier do. " +
+        "When false, it replaces that partition as in static mode.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
 
   val INSERT_INTO_REPLACE_ON_ENABLED =
     buildConf("spark.sql.insertIntoReplaceOn.enabled")
