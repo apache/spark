@@ -1264,7 +1264,8 @@ class ForStatementExec(
     val declareVariable = CreateVariable(
       Seq(UnresolvedIdentifier(Seq(varName))),
       defaultExpression,
-      replace = false
+      replace = false,
+      isTypeInferred = true
     )
     new SingleStatementExec(declareVariable, Origin(), Map.empty, isInternal = true, context)
   }

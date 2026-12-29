@@ -492,8 +492,9 @@ class FormExternalLookupJoinSuite extends AnalysisTest {
       FormExternalLookupJoin(innerJoinOnId(lookupOnly)).asInstanceOf[ExternalLookupJoin]
     checkError(
       exception = intercept[SparkException] { lookupJoin.copy(joinType = FullOuter).output },
-      condition = "INTERNAL_ERROR",
-      parameters = Map("message" -> "Unexpected external lookup join type FullOuter"))
+      condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.UNEXPECTED_JOIN_TYPE",
+      sqlState = "XX000",
+      parameters = Map("joinType" -> "FullOuter"))
   }
 }
 
