@@ -484,6 +484,55 @@ class ExpressionParserSuite extends AnalysisTest {
     }
   }
 
+  test("SPARK-62172: CAST to OBJECT with ADD FIELDS") {
+    val to = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", IntegerType)))
+    val modifier = Some(CastModifier.ADD_FIELDS)
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assertEqual("cast(x as object<a int, b int> add fields)",
+        Cast($"x", to, modifier = modifier))
+      assertEqual("try_cast(x as object<a int, b int> add fields)",
+        Cast($"x", to, evalMode = EvalMode.TRY, modifier = modifier))
+      assertEqual("cast(x as object<a int, b int>)", Cast($"x", to))
+      // The text of the expression has the modifier, too.
+      Seq("CAST", "TRY_CAST").foreach { name =>
+        val text = s"$name(x AS OBJECT<a: INT, b: INT> ADD FIELDS)"
+        assert(defaultParser.parseExpression(text).sql == text)
+      }
+      // ADD and FIELDS are still names.
+      assertEqual("cast(add as int) + fields", $"add".cast(IntegerType) + $"fields")
+
+      Seq(
+        "struct<a: int>" -> "\"STRUCT<a: INT>\"",
+        "array<object<a int>>" -> "\"ARRAY<OBJECT<a: INT>>\"",
+        "int" -> "\"INT\"",
+        "varchar(3)" -> "\"VARCHAR(3)\"").foreach { case (target, targetType) =>
+        Seq("cast", "try_cast").foreach { name =>
+          val text = s"$name(x as $target add fields)"
+          checkError(
+            exception = parseException(text),
+            condition = "INVALID_SQL_SYNTAX.CAST_MODIFIER_WITHOUT_OBJECT",
+            parameters = Map("modifier" -> "ADD FIELDS", "targetType" -> targetType),
+            context = ExpectedContext(text, 0, text.length - 1))
+        }
+      }
+      Seq(
+        "cast(x as object<a int> add)",
+        "cast(x as object<a int> fields)",
+        "cast(x as object<a int> add fields add fields)",
+        "cast(x as object<a int add fields>)",
+        // The attributes need a type.
+        "cast(x as object<a, b> add fields)",
+        "x :: object<a int> add fields").foreach { text =>
+        assert(parseException(text).getCondition.startsWith("PARSE_SYNTAX_ERROR"), text)
+      }
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val e = intercept[SparkException](
+        defaultParser.parseExpression("cast(x as object<a int> add fields)"))
+      assert(e.getCondition == "FEATURE_NOT_ENABLED")
+    }
+  }
+
   test("SPARK-62155: a leading OBJECT lexes the same whenever the lexer is configured") {
     def tokenTypes(configureFirst: Boolean): Seq[Int] = {
       val lexer = new SqlBaseLexer(

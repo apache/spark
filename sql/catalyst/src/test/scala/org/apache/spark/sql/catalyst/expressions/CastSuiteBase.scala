@@ -3847,8 +3847,12 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   protected def structType(fields: (String, DataType)*): StructType =
     StructType(fields.map { case (name, dt) => StructField(name, dt) })
 
-  protected def userCast(value: Any, from: DataType, to: DataType): Cast = {
-    val userCast = cast(Literal.create(value, from), to)
+  protected def userCast(
+      value: Any,
+      from: DataType,
+      to: DataType,
+      modifier: Option[CastModifier.Value] = None): Cast = {
+    val userCast = cast(Literal.create(value, from), to).copy(modifier = modifier)
     userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
     // A cast to an OBJECT is not resolved without the case sensitivity of its names.
     assert(!userCast.resolved || !to.existsRecursively(_.isInstanceOf[SqlObjectType]))
@@ -4033,6 +4037,147 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(changed.withNewChildren(Seq(changed.child.clone())) === changed)
     val sameNames = attribute("a", "b")
     assert(original.withNewChildren(Seq(sameNames)).children === Seq(sameNames))
+  }
+
+  private val addFields = Some(CastModifier.ADD_FIELDS)
+
+  test("SPARK-62172: a user CAST with ADD FIELDS adds attributes that are NULL") {
+    val fields = Seq[(String, DataType)]("a" -> StringType, "b" -> StringType)
+    val added = SqlObjectType(Array(StructField("x", IntegerType, nullable = false)))
+    val to = objectType("c" -> added, "B" -> IntegerType, "d" -> StringType, "a" -> IntegerType)
+    val nestedTo = objectType(
+      "z" -> TimestampType,
+      "m" -> MapType(to, to),
+      "l" -> ArrayType(to),
+      "s" -> structType("x" -> to))
+    Seq(structType(fields: _*), objectType(fields: _*)).foreach { from =>
+      val value = Row("1", "2")
+      val result = Row(null, 2, null, 1)
+      val nestedFrom = objectType(
+        "l" -> ArrayType(from), "m" -> MapType(from, from), "s" -> structType("y" -> from))
+      Seq[(Any, DataType, DataType, Any)](
+        (value, from, to, result),
+        (Row(null, "2"), from, to, Row(null, 2, null, null)),
+        (null, from, to, null),
+        // Each OBJECT in the target can add attributes.
+        (Row(Seq(value, null), Map(value -> value), Row(value)), nestedFrom, nestedTo,
+          Row(null, Map(result -> result), Seq(result, null), Row(result)))
+      ).foreach { case (value, from, to, expected) =>
+        val withResult = userCast(value, from, to, addFields)
+        assert(withResult.checkInputDataTypes().isSuccess, s"$from -> $to")
+        if (evalMode != EvalMode.TRY) assert(withResult.nullable === (value == null))
+        checkEvaluation(withResult, expected)
+        // A cast that lost the modifier or the tag of a user CAST is not valid.
+        assert(userCast(value, from, to).checkInputDataTypes().isFailure, s"$from -> $to")
+        assert(withResult.copy().checkInputDataTypes().isFailure, s"$from -> $to")
+        Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION, Cast.OBJECT_COMPARISON)
+          .foreach { tag =>
+            val other = cast(Literal.create(null, from), to)
+            other.setTagValue(tag, ())
+            assert(other.checkInputDataTypes().isFailure, s"$tag: $from -> $to")
+          }
+      }
+      // Without a new attribute, the result is the one of the plain CAST.
+      val sameNames = objectType("b" -> IntegerType, "a" -> StringType)
+      checkEvaluation(userCast(value, from, sameNames, addFields), Row(2, "1"))
+    }
+    checkEvaluation(
+      userCast(Row(), objectType(), objectType("a" -> IntegerType), addFields), Row(null))
+    checkEvaluation(cast(Literal(null), to).copy(modifier = addFields), null)
+  }
+
+  test("SPARK-62172: a user CAST with ADD FIELDS needs a target for each source attribute") {
+    def ints(names: String*): Seq[(String, DataType)] = names.map(_ -> IntegerType)
+    def assertFails(from: DataType, to: DataType): Unit = {
+      val failing = userCast(null, from, to, addFields)
+      assert(failing.checkInputDataTypes().isFailure, s"$from -> $to")
+    }
+    Seq(
+      Seq("a", "b") -> Seq("a"),
+      Seq("a", "b") -> Seq("a", "c"),
+      Seq("a", "b") -> Seq("a", "c", "d"),
+      Seq("a", "a") -> Seq("a", "b"),
+      Seq("a", "a") -> Seq("a", "b", "c"),
+      Seq("a", "A") -> Seq("a", "b", "c"),
+      Seq("aB", "Ab") -> Seq("ab", "b", "c")).foreach { case (from, to) =>
+      val fromType = structType(ints(from: _*): _*)
+      val toType = objectType(ints(to: _*): _*)
+      assertFails(fromType, toType)
+      assertFails(objectType("n" -> fromType), objectType("n" -> toType, "x" -> IntegerType))
+      assertFails(
+        objectType("n" -> ArrayType(fromType)),
+        objectType("n" -> ArrayType(toType), "x" -> IntegerType))
+    }
+
+    val from = objectType(ints("a"): _*)
+    val to = objectType(ints("a", "b"): _*)
+    val notNull = SqlObjectType(
+      Array(StructField("a", IntegerType), StructField("b", IntegerType, nullable = false)))
+    assertFails(from, notNull)
+    assertFails(objectType("n" -> from), objectType("n" -> notNull))
+    // The type of an attribute that both have must still be castable.
+    assertFails(objectType("a" -> BooleanType), objectType("a" -> DateType, "b" -> IntegerType))
+    // The target is an OBJECT, and the source an OBJECT or STRUCT.
+    assertFails(from, structType(ints("a", "b"): _*))
+    assertFails(from, structType(ints("a"): _*))
+    assertFails(ArrayType(from), ArrayType(to))
+    assertFails(VariantType, to)
+    assertFails(IntegerType, to)
+    // A STRUCT in the target does not get new fields.
+    assertFails(
+      objectType("n" -> from), objectType("n" -> structType(ints("a", "b"): _*)))
+  }
+
+  test("SPARK-62172: ADD FIELDS compares names that differ only in case like the plain CAST") {
+    val from = objectType("A" -> IntegerType)
+    val to = objectType("a" -> LongType, "b" -> LongType)
+    val both = objectType("a" -> LongType, "A" -> LongType)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      assert(userCast(null, from, to, addFields).checkInputDataTypes().isFailure)
+    }
+    // `a` is a new attribute next to `A`, also when the cast runs under the other setting.
+    val casts = Seq(("false", to, Row(1L, null)), ("true", both, Row(null, 1L))).map {
+      case (setting, target, expected) =>
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> setting) {
+          userCast(Row(1), from, target, addFields) -> expected
+        }
+    }
+    for ((addingCast, expected) <- casts; setting <- Seq("true", "false")) {
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> setting) {
+        assert(addingCast.checkInputDataTypes().isSuccess)
+        checkEvaluation(addingCast, expected)
+      }
+    }
+  }
+
+  test("SPARK-62172: a cast keeps the ADD FIELDS modifier when it is rebuilt") {
+    val from = objectType("t" -> StringType)
+    val to = objectType("x" -> IntegerType, "t" -> TimestampType)
+    val original = userCast(Row("1970-01-01 00:00:00"), from, to, addFields)
+    val zoned = original.withTimeZone("UTC").asInstanceOf[Cast]
+    zoned.copyTagsFrom(original)
+    checkEvaluation(zoned, Row(null, 0L))
+    assert(zoned.resolved)
+    Seq(
+      original,
+      original.copy(dataType = objectType("t" -> TimestampType)),
+      zoned,
+      zoned.clone(),
+      zoned.canonicalized,
+      zoned.withNewChildren(Seq(Literal.create(null, from))),
+      zoned.transform { case Literal(_, dt) => Literal.create(null, dt) }).foreach { rebuilt =>
+      assert(rebuilt.asInstanceOf[Cast].modifier === addFields)
+    }
+    assert(zoned.semanticEquals(zoned.clone()))
+    // Also if the modifier has no effect.
+    Seq(to, objectType("t" -> TimestampType)).foreach { dataType =>
+      val withModifier = zoned.copy(dataType = dataType)
+      val without = withModifier.copy(modifier = None)
+      assert(withModifier !== without)
+      assert(!withModifier.semanticEquals(without))
+      assert(withModifier.sql === without.sql.stripSuffix(")") + " ADD FIELDS)")
+      assert(withModifier.toString === without.toString.stripSuffix(")") + " ADD FIELDS)")
+    }
   }
 
   test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {

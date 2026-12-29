@@ -6143,6 +6143,11 @@
           "ANALYZE TABLE(S) ... COMPUTE STATISTICS ... <ctx> must be either NOSCAN or empty."
         ]
       },
+      "CAST_MODIFIER_WITHOUT_OBJECT" : {
+        "message" : [
+          "<modifier> is only allowed in a cast to an OBJECT type, but the target type is <targetType>."
+        ]
+      },
       "COMMENT_ON_COLUMN_INCORRECT_IDENTIFIER" : {
         "message" : [
           "COMMENT ON COLUMN requires an identifier with at least two parts. Please qualify the column with the table name (e.g. `table.column`, `database.table.column`, or `catalog.database.table.column`)."
