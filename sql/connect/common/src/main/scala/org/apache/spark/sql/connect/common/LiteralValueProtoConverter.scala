@@ -128,14 +128,25 @@ object LiteralValueProtoConverter {
     }
   }
 
+  @scala.annotation.tailrec
   private def toLiteralProtoBuilderInternal(
       literal: Any,
       dataType: DataType,
       options: ToLiteralProtoOptions): proto.Expression.Literal.Builder = {
-    val builder = proto.Expression.Literal.newBuilder()
-    ConnectTypeOps(dataType)
-      .map(_.toLiteralProtoWithType(literal, dataType, builder))
-      .getOrElse(toLiteralProtoWithTypeDefault(literal, dataType, builder, options))
+    // Type-specific converters expect an unwrapped, non-null value.
+    literal match {
+      case Some(value) => toLiteralProtoBuilderInternal(value, dataType, options)
+      case None | null =>
+        setNullValue(
+          proto.Expression.Literal.newBuilder(),
+          dataType,
+          options.useDeprecatedDataTypeFields)
+      case _ =>
+        val builder = proto.Expression.Literal.newBuilder()
+        ConnectTypeOps(dataType)
+          .map(_.toLiteralProtoWithType(literal, dataType, builder))
+          .getOrElse(toLiteralProtoWithTypeDefault(literal, dataType, builder, options))
+    }
   }
 
   private def toLiteralProtoWithTypeDefault(
@@ -212,14 +223,6 @@ object LiteralValueProtoConverter {
     }
 
     (literal, dataType) match {
-      case (v: Option[_], _) =>
-        if (v.isDefined) {
-          toLiteralProtoBuilderInternal(v.get, dataType, options)
-        } else {
-          setNullValue(builder, dataType, options.useDeprecatedDataTypeFields)
-        }
-      case (null, _) =>
-        setNullValue(builder, dataType, options.useDeprecatedDataTypeFields)
       case (v: mutable.ArraySeq[_], ArrayType(_, _)) =>
         toLiteralProtoBuilderInternal(v.array, dataType, options)
       case (v: immutable.ArraySeq[_], ArrayType(_, _)) =>
