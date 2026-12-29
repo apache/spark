@@ -26,21 +26,36 @@ import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
 import org.apache.spark.sql.internal.SessionState
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.util.TaskCompletionListener
 
 package object state {
 
   /**
    * A stateful operator commits its state when the operator above it has read all of its output.
-   * An operator that stops reading its child in a task, such as a sort-merge join in a partition
-   * in which its other child has no rows, leaves the state of that partition uncommitted, and the
-   * next micro-batch fails because the delta file is missing. This registers a task completion
-   * listener that reads the rest of the `output` when the task has succeeded and `isCommitted`
-   * is false, so that the operator processes its whole input and commits its state, as if the
-   * operator above had read all the rows. It does nothing when the output was fully read, or
-   * when the task has failed or was interrupted.
+   * An operator that stops reading its child in a task leaves the state of that partition
+   * uncommitted, and the next micro-batch fails because the delta file is missing. This happens
+   * to a sort-merge join in a partition in which its other child has no rows, and to a broadcast
+   * or shuffled hash join with an empty build side.
    *
-   * Register the listener that aborts an uncommitted state store before calling this, so that it
-   * runs afterwards.
+   * This registers a task pre-completion listener that reads the rest of the `output` when the
+   * task has succeeded and `isCommitted` is false, so that the operator processes its whole input
+   * and commits its state, as if the operator above it had read all the rows. It does nothing
+   * when the output was read in full, or when the task has failed or was interrupted.
+   *
+   * It must be a pre-completion listener. These run before every completion listener, including
+   * the ones that the operators upstream register lazily when they start (for example, the free
+   * of the map of a code-generated hash aggregate), so the resources of the upstream operators
+   * are still alive. They also run while `TaskContext.isCompleted()` is false, which the code
+   * upstream, such as the Python input of a stateful Python operator, can check, and before the
+   * pipelined Python writers stop.
+   *
+   * A `foreachBatch` that runs a partial action such as `take` or `isEmpty` on the batch
+   * DataFrame, and then another action, runs the stateful operator in both jobs. The first job
+   * now reads the whole partition and commits the state version of the batch, and the second one
+   * commits the same version again. The second commit overwrites the first one with the same
+   * content, and the checkpoint format version 2 picks one of the stores of each partition, so
+   * it is safe. Two actions without `persist` already ran the operator twice before.
+   * `spark.sql.streaming.statefulOperator.readRemainingOutputOnTaskCompletion` turns this off.
    */
   private[streaming] def processUnreadOutputOnTaskCompletion[U](
       ctxt: TaskContext,
@@ -48,9 +63,11 @@ package object state {
       isCommitted: () => Boolean): Iterator[U] = {
     @volatile var taskFailed = false
     ctxt.addTaskFailureListener((_: TaskContext, _: Throwable) => taskFailed = true)
-    ctxt.addTaskCompletionListener[Unit]((_: TaskContext) => {
-      if (!taskFailed && !ctxt.isInterrupted() && !isCommitted()) {
-        while (output.hasNext) output.next()
+    ctxt.addTaskPreCompletionListener(new TaskCompletionListener {
+      override def onTaskCompletion(context: TaskContext): Unit = {
+        if (!taskFailed && !context.isInterrupted() && !isCommitted()) {
+          while (output.hasNext) output.next()
+        }
       }
     })
     output
@@ -89,18 +106,26 @@ package object state {
         storeCoordinator: Option[StateStoreCoordinatorRef],
         useColumnFamilies: Boolean = false,
         extraOptions: Map[String, String] = Map.empty,
-        useMultipleValuesPerKey: Boolean = false)(
+        useMultipleValuesPerKey: Boolean = false,
+        readUnreadOutput: Boolean = true)(
         storeUpdateFunction: (StateStore, Iterator[T]) => Iterator[U]): StateStoreRDD[T, U] = {
 
       val cleanedF = dataRDD.sparkContext.clean(storeUpdateFunction)
+      // Read on the driver, to put the value into the closure.
+      val readRemainingOutput =
+        readUnreadOutput && sessionState.conf.statefulOperatorReadRemainingOutput
       val wrappedF = (store: StateStore, iter: Iterator[T]) => {
         val ctxt = TaskContext.get()
         // Abort the state store in case of error
         ctxt.addTaskCompletionListener[Unit](_ => {
           if (!store.hasCommitted) store.abort()
         })
-        // This listener is registered after the one above, so it runs before it.
-        processUnreadOutputOnTaskCompletion(ctxt, cleanedF(store, iter), () => store.hasCommitted)
+        val output = cleanedF(store, iter)
+        if (readRemainingOutput) {
+          processUnreadOutputOnTaskCompletion(ctxt, output, () => store.hasCommitted)
+        } else {
+          output
+        }
       }
 
       new StateStoreRDD(

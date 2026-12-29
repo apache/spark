@@ -241,7 +241,8 @@ trait FlatMapGroupsWithStateExecBase
         initialState.execute(),
         getStateInfo,
         storeNames = Seq(),
-        session.streams.stateStoreCoordinator) {
+        session.streams.stateStoreCoordinator,
+        readUnreadOutput = conf.statefulOperatorReadRemainingOutput) {
         // The state store aware zip partitions will provide us with two iterators,
         // child data iterator and the initial state iterator per partition.
         case (partitionId, childDataIterator, initStateIterator) =>

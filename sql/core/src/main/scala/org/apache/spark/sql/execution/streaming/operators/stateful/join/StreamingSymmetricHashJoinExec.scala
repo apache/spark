@@ -811,7 +811,8 @@ case class StreamingSymmetricHashJoinExec(
     val stateStoreCoord = session.sessionState.streamingQueryManager.stateStoreCoordinator
     metrics // initialize metrics
     left.execute().stateStoreAwareZipPartitions(
-      right.execute(), stateInfo.get, stateStoreNames, stateStoreCoord)(processPartitions)
+      right.execute(), stateInfo.get, stateStoreNames, stateStoreCoord,
+      readUnreadOutput = conf.statefulOperatorReadRemainingOutput)(processPartitions)
   }
 
   private def processPartitions(
