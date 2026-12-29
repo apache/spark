@@ -323,8 +323,9 @@ class FileRefUdfSuite extends QueryTest with SharedSparkSession {
           // A UDF that holds no FILE is not bound.
           assert(boundUdfs(df).exists(_.hadoopConf.isEmpty))
           val name = s"${mode.toUpperCase(Locale.ROOT)}-A-copy"
+          // Text is inferred from the bytes even without a filename extension.
           assert(df.collect().toSeq === Seq(Row(s"$mode-a" * 3,
-            new FileRef(s"$path/$name", null, 3L * name.length, null,
+            new FileRef(s"$path/$name", null, 3L * name.length, "text/plain",
               s"""ETAG:"etag-${3 * name.length}""""))))
         }
       }
