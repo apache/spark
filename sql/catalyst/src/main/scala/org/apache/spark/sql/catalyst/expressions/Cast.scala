@@ -18,12 +18,12 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import java.time.{ZoneId, ZoneOffset}
-import java.util.Locale
+import java.util.{Locale, TreeMap => JTreeMap}
 import java.util.concurrent.TimeUnit._
 
 import org.apache.spark.{QueryContext, SparkArithmeticException, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, TypeCheckResult}
+import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
@@ -461,8 +461,7 @@ object Cast extends QueryErrorsBase {
       }
     (from, to) match {
       case (SqlObjectType(f), SqlObjectType(t)) =>
-        canCastFields(f, t) &&
-          attributeOrdinals(f, t, caseSensitive = false).exists(inSameOrder)
+        canCastFields(f, t) && haveSameNamesInOrder(f, t, caseSensitive = false)
       case (StructType(f), StructType(t)) => canCastFields(f, t)
       case (ArrayType(f, fn), ArrayType(t, tn)) => canCastValue(f, fn, t, tn)
       case _ => canCast(from, to)
@@ -482,16 +481,20 @@ object Cast extends QueryErrorsBase {
       from: Array[StructField],
       to: Array[StructField],
       caseSensitive: Boolean): Option[Array[Int]] = {
+    if (from.length != to.length) return None
     val exactOrdinals = from.map(_.name).zipWithIndex.toMap
-    val ordinals = to.flatMap { t =>
-      exactOrdinals.get(t.name).orElse {
-        from.indices.filter(i => caseInsensitiveResolution(from(i).name, t.name)) match {
-          case Seq(i) if !caseSensitive => Some(i)
-          case _ => None
-        }
-      }
+    // The order treats the same names as equal as `caseInsensitiveResolution`. The position is -1
+    // if several names are equal.
+    lazy val ordinalsIgnoringCase = {
+      val ordinals = new JTreeMap[String, Int](String.CASE_INSENSITIVE_ORDER)
+      from.indices.foreach(i => ordinals.merge(from(i).name, i, (_, _) => -1))
+      ordinals
     }
-    Option.when(from.length == to.length && ordinals.distinct.length == to.length)(ordinals)
+    val ordinals = to.map { t =>
+      exactOrdinals.getOrElse(t.name,
+        if (caseSensitive) -1 else ordinalsIgnoringCase.getOrDefault(t.name, -1))
+    }
+    Option.when(!ordinals.contains(-1) && ordinals.distinct.length == to.length)(ordinals)
   }
 
   /** Whether the attributes of two OBJECT types have the same names in the same order. */
