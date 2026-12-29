@@ -2270,8 +2270,11 @@ class Series(Frame, IndexOpsMixin, Generic[T]):
 
         scol = self.spark.column
 
-        if not self.spark.nullable and not isinstance(
-            self.spark.data_type, (FloatType, DoubleType)
+        categorical = isinstance(self.dtype, CategoricalDtype)
+        if (
+            not categorical
+            and not self.spark.nullable
+            and not isinstance(self.spark.data_type, (FloatType, DoubleType))
         ):
             return self._psdf.copy()._psser_for(self._column_label)
 
@@ -2282,6 +2285,10 @@ class Series(Frame, IndexOpsMixin, Generic[T]):
                 raise TypeError("Unsupported type %s" % type(value).__name__)
             if limit is not None:
                 raise NotImplementedError("limit parameter for value is not support now")
+            if categorical:
+                # Let pandas validate the label and resolve its code using the existing dtype.
+                code = pd.Categorical([None], dtype=self.dtype).fillna(value).codes[0]
+                value = F.lit(int(code)).cast(self.spark.data_type)
             scol = F.when(cond, value).otherwise(scol)
         else:
             if method in ["ffill", "pad"]:
@@ -2304,12 +2311,18 @@ class Series(Frame, IndexOpsMixin, Generic[T]):
                 .orderBy(NATURAL_ORDER_COLUMN_NAME)
                 .rowsBetween(begin, end)
             )
-            scol = F.when(cond, func(scol, True).over(window)).otherwise(scol)
+            if categorical:
+                # Ignore missing codes in the window and keep the code if no fill is available.
+                source = F.when(~cond, scol)
+                scol = F.coalesce(source, func(source, True).over(window), scol)
+            else:
+                scol = F.when(cond, func(scol, True).over(window)).otherwise(scol)
 
         return DataFrame(
             self._psdf._internal.with_new_spark_column(
                 self._column_label,
-                scol.alias(name_like_string(self.name)),  # TODO: dtype?
+                scol.alias(name_like_string(self.name)),
+                field=InternalField(self.dtype) if categorical else None,
             )
         )._psser_for(self._column_label)
 

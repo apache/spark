@@ -3656,6 +3656,8 @@ class Frame(object, metaclass=ABCMeta):
 
     @staticmethod
     def _count_expr(psser: "Series") -> Column:
+        if isinstance(psser.dtype, pd.CategoricalDtype):
+            return F.count_if(~psser.isnull().spark.column)
         return F.count(psser._dtype_op.nan_to_null(psser).spark.column)
 
 

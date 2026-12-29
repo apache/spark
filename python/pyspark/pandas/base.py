@@ -1562,14 +1562,15 @@ class IndexOpsMixin(object, metaclass=ABCMeta):
             Callable[[Column], Column],
             partial(F.approx_count_distinct, rsd=rsd) if approx else F.countDistinct,
         )
+        scol = self.spark.column
+        if isinstance(self.dtype, CategoricalDtype):
+            scol = F.when(~self.isnull().spark.column, scol)
         if dropna:
-            return count_fn(self.spark.column).alias(colname)
+            return count_fn(scol).alias(colname)
         else:
             return (
-                count_fn(self.spark.column)
-                + F.when(
-                    F.count(F.when(self.spark.column.isNull(), 1).otherwise(None)) >= 1, 1
-                ).otherwise(0)
+                count_fn(scol)
+                + F.when(F.count(F.when(scol.isNull(), 1).otherwise(None)) >= 1, 1).otherwise(0)
             ).alias(colname)
 
     def take(self: IndexOpsLike, indices: Sequence[int]) -> IndexOpsLike:
