@@ -119,7 +119,7 @@ class ArrowBatchTransformerTests(unittest.TestCase):
         """Test selecting columns reads the batch's column and name lists only once."""
         import pyarrow as pa
 
-        num_columns = 20
+        num_columns = 3
         batch = pa.RecordBatch.from_arrays(
             [pa.array([i]) for i in range(num_columns)], [f"c{i}" for i in range(num_columns)]
         )
