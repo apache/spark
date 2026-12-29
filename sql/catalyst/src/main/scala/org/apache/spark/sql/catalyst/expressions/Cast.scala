@@ -47,7 +47,10 @@ import org.apache.spark.util.ArrayImplicits._
 object CastModifier extends Enumeration {
   /** The attributes that the source does not have are NULL. */
   val ADD_FIELDS = Value("ADD FIELDS")
-  /** The attributes are matched by position, and the names of the source are ignored. */
+  /**
+   * The attributes are matched by position, whatever the names of the source are. A nested OBJECT
+   * must not have the same names in another order.
+   */
   val RENAME_FIELDS = Value("RENAME FIELDS")
 }
 
@@ -645,15 +648,17 @@ object Cast extends QueryErrorsBase {
 
   /**
    * The source type of a cast from `from` to `to` with RENAME FIELDS: each STRUCT or OBJECT has the
-   * field names of its target, so a user CAST by name matches the fields by position. The values
-   * are the same rows. An OBJECT becomes a STRUCT, as the target can be a STRUCT that repeats a
-   * name. If the numbers of fields differ, the names stay, and the cast is not valid.
+   * kind and the field names of its target, so a user CAST by name matches the fields by position.
+   * The values are the same rows. A value that only gets other names then has the type of its
+   * target, so the cast does not copy it. If the numbers of fields differ, the type stays, and the
+   * cast is not valid.
    */
   private def renameFields(from: DataType, to: DataType): DataType = (from, to) match {
     case (StructLike(fromFields), StructLike(toFields)) if fromFields.length == toFields.length =>
-      StructType(fromFields.zip(toFields).map { case (f, t) =>
+      val fields = fromFields.zip(toFields).map { case (f, t) =>
         f.copy(name = t.name, dataType = renameFields(f.dataType, t.dataType))
-      })
+      }
+      if (to.isInstanceOf[SqlObjectType]) SqlObjectType(fields) else StructType(fields)
     case (ArrayType(fromType, containsNull), ArrayType(toType, _)) =>
       ArrayType(renameFields(fromType, toType), containsNull)
     case (MapType(fromKey, fromValue, containsNull), MapType(toKey, toValue, _)) =>
@@ -661,20 +666,29 @@ object Cast extends QueryErrorsBase {
     case _ => from
   }
 
-  /** The first source and target OBJECT in the types that differ in the number of attributes. */
-  private def findDegreeMismatch(from: DataType, to: DataType): Option[(DataType, DataType)] =
+  /**
+   * The first OBJECT in `to` for which `p` is true, as its path, the type of its source, and its
+   * own type. As for RENAME FIELDS, the source is found by position. The arguments of `p` are the
+   * path, which is empty for `to` itself, and the fields of the source and of the OBJECT.
+   */
+  private def findRenamedObject(from: DataType, to: DataType, path: Seq[String] = Nil)(
+      p: (Seq[String], Array[StructField], Array[StructField]) => Boolean)
+    : Option[(Seq[String], DataType, DataType)] = {
+    def find(from: DataType, to: DataType, name: String) =
+      findRenamedObject(from, to, path :+ name)(p)
     (from, to) match {
-      case (StructLike(fromFields), SqlObjectType(toFields))
-          if fromFields.length != toFields.length => Some((from, to))
+      case (StructLike(fromFields), SqlObjectType(toFields)) if p(path, fromFields, toFields) =>
+        Some((path, from, to))
       case (StructLike(fromFields), StructLike(toFields)) =>
         fromFields.zip(toFields).flatMap { case (f, t) =>
-          findDegreeMismatch(f.dataType, t.dataType)
+          find(f.dataType, t.dataType, t.name)
         }.headOption
-      case (ArrayType(fromType, _), ArrayType(toType, _)) => findDegreeMismatch(fromType, toType)
+      case (ArrayType(fromType, _), ArrayType(toType, _)) => find(fromType, toType, "element")
       case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
-        findDegreeMismatch(fromKey, toKey).orElse(findDegreeMismatch(fromValue, toValue))
+        find(fromKey, toKey, "key").orElse(find(fromValue, toValue, "value"))
       case _ => None
     }
+  }
 
   /**
    * Whether an assignment to a declared type `to`, or a user CAST to it, accepts a value of type
@@ -1619,6 +1633,7 @@ case class Cast(
           "config" -> toSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key)))
     case _ if notNullAddedField.isDefined => notNullAddedField.get
     case _ if renameDegreeMismatch.isDefined => renameDegreeMismatch.get
+    case _ if renameNestedReorder.isDefined => renameNestedReorder.get
     case _ if suggestedObjectCast.isDefined =>
       Cast.suggestFunctions(child.dataType, dataType, suggestedObjectCast.get)
     case EvalMode.ANSI =>
@@ -1693,15 +1708,33 @@ case class Cast(
     if (renamesFields) Cast.renameFields(child.dataType, dataType) else child.dataType
 
   private def renameDegreeMismatch: Option[DataTypeMismatch] =
-    Option.when(renamesFields)(Cast.findDegreeMismatch(child.dataType, dataType)).flatten.map {
-      case (from @ StructLike(fromFields), to @ StructLike(toFields)) =>
-        DataTypeMismatch(
-          errorSubClass = "OBJECT_RENAME_DEGREE_MISMATCH",
-          messageParameters = Map(
-            "srcType" -> toSQLType(from),
-            "targetType" -> toSQLType(to),
-            "srcNum" -> fromFields.length.toString,
-            "targetNum" -> toFields.length.toString))
+    Option.when(renamesFields) {
+      Cast.findRenamedObject(child.dataType, dataType) { (_, from, to) => from.length != to.length }
+    }.flatten.map { case (_, from @ StructLike(fromFields), to @ StructLike(toFields)) =>
+      DataTypeMismatch(
+        errorSubClass = "OBJECT_RENAME_DEGREE_MISMATCH",
+        messageParameters = Map(
+          "srcType" -> toSQLType(from),
+          "targetType" -> toSQLType(to),
+          "srcNum" -> fromFields.length.toString,
+          "targetNum" -> toFields.length.toString))
+    }
+
+  // The names in a nested OBJECT that are only reordered could be meant by position or by name. At
+  // the top level, the modifier says that it is by position.
+  private def renameNestedReorder: Option[DataTypeMismatch] =
+    Option.when(renamesFields) {
+      Cast.findRenamedObject(child.dataType, dataType) { (path, from, to) =>
+        path.nonEmpty &&
+          Cast.attributeOrdinals(from, to, comparesCase).exists(!Cast.inSameOrder(_))
+      }
+    }.flatten.map { case (path, from, to) =>
+      DataTypeMismatch(
+        errorSubClass = "OBJECT_RENAME_NESTED_REORDER",
+        messageParameters = Map(
+          "srcType" -> toSQLType(from),
+          "targetType" -> toSQLType(to),
+          "objectPath" -> toSQLId(path)))
     }
 
   // A modifier needs an OBJECT as the target, and an OBJECT, a STRUCT or a NULL as the source.
@@ -1747,7 +1780,7 @@ case class Cast(
       Cast.canCastMatchingObjects(
         child.dataType, dataType, comparesCase, byUser = false, canCastFn)
     } else if (containsTag(Cast.USER_SPECIFIED_CAST)) {
-      Cast.canCastMatchingObjects(
+      renameNestedReorder.isEmpty && Cast.canCastMatchingObjects(
         childType, dataType, comparesCase, byUser = true, canCastFn, addsFields)
     } else if (containsTag(Cast.OBJECT_COMPARISON)) {
       Cast.canCastForObjectComparison(child.dataType, dataType)

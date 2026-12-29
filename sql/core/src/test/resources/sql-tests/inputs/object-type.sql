@@ -374,7 +374,7 @@ SELECT CAST(object('a', '1', 'b', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
 SELECT CAST(struct('1', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
 SELECT CAST(named_struct('a', '1', 'a', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
 SELECT CAST(object('o', named_struct('x', '3', 'y', 4), 'l', array(object('z', 5)))
-  AS OBJECT<l OBJECT<y INT, x INT>, o ARRAY<OBJECT<w INT>>> RENAME FIELDS);
+  AS OBJECT<l OBJECT<y INT, z INT>, o ARRAY<OBJECT<w INT>>> RENAME FIELDS);
 SELECT CAST(object() AS OBJECT<> RENAME FIELDS);
 SELECT CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<b INT> RENAME FIELDS);
 SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<b INT, a INT> RENAME FIELDS);
@@ -383,6 +383,9 @@ SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<x INT> RENAME FIELDS);
 SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT> RENAME FIELDS);
 SELECT TRY_CAST(object('l', array(object('a', 1))) AS OBJECT<l ARRAY<OBJECT<a INT, b INT>>>
   RENAME FIELDS);
+-- ASSERT ERROR: a nested OBJECT has the same names in another order.
+SELECT CAST(object('k', 1, 'l', array(object('lat', 1.5D, 'lon', 2.5D)))
+  AS OBJECT<key BIGINT, l ARRAY<OBJECT<lon DOUBLE, lat DOUBLE>>> RENAME FIELDS);
 -- ASSERT ERROR: no cast of an attribute, or a NULL into a NOT NULL attribute.
 SELECT CAST(object('a', true) AS OBJECT<b DATE> RENAME FIELDS);
 SELECT CAST(object('a', CAST(NULL AS INT)) AS OBJECT<b INT NOT NULL> RENAME FIELDS);

@@ -1158,17 +1158,19 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       // Only the attribute that gets the value must be able to hold a NULL.
       "CAST(object('a', id, 'b', nullif(id, 1)) AS OBJECT<b INT NOT NULL, a INT> RENAME FIELDS)" ->
         Row(1, null),
-      // The names are ignored at each level.
-      "CAST(object('v', v) AS OBJECT<w OBJECT<b INT, a INT>> RENAME FIELDS)" -> Row(Row(1, 2)),
+      // The attributes are matched by position at each level.
+      "CAST(object('v', v) AS OBJECT<w OBJECT<b INT, c INT>> RENAME FIELDS)" -> Row(Row(1, 2)),
+      "CAST(object('v', v) AS OBJECT<w OBJECT<a INT, b INT>> RENAME FIELDS)" -> Row(Row(1, 2)),
+      "CAST(object('v', v) AS OBJECT<w STRUCT<b: INT, a: INT>> RENAME FIELDS)" -> Row(Row(1, 2)),
       "CAST(object('v', v) AS OBJECT<w STRUCT<c: INT, c: INT>> RENAME FIELDS)" -> Row(Row(1, 2)),
-      "CAST(object('l', array(v, NULL)) AS OBJECT<k ARRAY<OBJECT<b INT, a INT>>> RENAME FIELDS)" ->
+      "CAST(object('l', array(v, NULL)) AS OBJECT<k ARRAY<OBJECT<b INT, c INT>>> RENAME FIELDS)" ->
         Row(Seq(Row(1, 2), null)),
-      "CAST(object('m', map('k', v)) AS OBJECT<n MAP<STRING, OBJECT<b INT, a INT>>> " +
+      "CAST(object('m', map('k', v)) AS OBJECT<n MAP<STRING, OBJECT<b INT, c INT>>> " +
         "RENAME FIELDS)" -> Row(Map("k" -> Row(1, 2))),
       "map_entries(CAST(object('m', map(v, 1)) " +
-        "AS OBJECT<n MAP<OBJECT<b INT, a INT>, INT>> RENAME FIELDS).n)" -> Seq(Row(Row(1, 2), 1)),
+        "AS OBJECT<n MAP<OBJECT<b INT, c INT>, INT>> RENAME FIELDS).n)" -> Seq(Row(Row(1, 2), 1)),
       "CAST(object('s', named_struct('f', v)) " +
-        "AS OBJECT<t STRUCT<g: OBJECT<b INT, a INT>>> RENAME FIELDS)" -> Row(Row(Row(1, 2))),
+        "AS OBJECT<t STRUCT<g: OBJECT<b INT, c INT>>> RENAME FIELDS)" -> Row(Row(Row(1, 2))),
       // One modifier after the other renames and adds attributes.
       "CAST(CAST(v AS OBJECT<b INT, a INT> RENAME FIELDS) AS OBJECT<a INT, x INT, b INT> " +
         "ADD FIELDS)" -> Row(2, null, 1))
@@ -1246,6 +1248,72 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION")
       assert(e.getMessageParameters.get("functionNames") === "`try_cast`")
       sql(s"SELECT TRY_$cast").collect()
+    }
+  }
+
+  test("SPARK-62173: RENAME FIELDS rejects a nested OBJECT with the names in another order") {
+    // The source, the target with a nested type, the path of this type, and the result if the
+    // nested attributes are renamed in their order and then reordered by name.
+    val casts = Seq(
+      ("object('k', 7, 'l', array(%s))", "OBJECT<key INT, l ARRAY<%s>>", "`l`.`element`",
+        Row(7, Seq(Row(2.5D, 1.5D)))),
+      ("named_struct('k', 7, 'o', %s)", "OBJECT<key INT, p %s>", "`p`", Row(7, Row(2.5D, 1.5D))),
+      ("object('m', map('x', %s))", "OBJECT<n MAP<STRING, %s>>", "`n`.`value`",
+        Row(Map("x" -> Row(2.5D, 1.5D)))),
+      ("object('m', map(%s, 1))", "OBJECT<n MAP<%s, INT>>", "`n`.`key`",
+        Row(Map(Row(2.5D, 1.5D) -> 1))),
+      ("object('s', named_struct('o', %s))", "OBJECT<t STRUCT<p: %s>>", "`t`.`p`",
+        Row(Row(Row(2.5D, 1.5D)))),
+      ("object('s', object('o', %s))", "OBJECT<t OBJECT<p %s>>", "`t`.`p`",
+        Row(Row(Row(2.5D, 1.5D)))))
+    for {
+      (source, target, path, result) <- casts
+      value <- Seq("object", "named_struct")
+      cast <- Seq("CAST", "TRY_CAST")
+      ansi <- Seq("true", "false")
+      singlePass <- Seq(true, false)
+    } withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+      val from = source.format(s"$value('lat', 1.5D, 'lon', 2.5D)")
+      val reordered = target.format("OBJECT<lon DOUBLE, lat DOUBLE>")
+      val query = s"SELECT $cast($from AS $reordered RENAME FIELDS)"
+      val e = intercept[AnalysisException](analyze(query, singlePass))
+      assert(e.getCondition === "DATATYPE_MISMATCH.OBJECT_RENAME_NESTED_REORDER", query)
+      assert(e.getMessageParameters.get("objectPath") === path, query)
+      val kind = if (value == "object") "OBJECT" else "STRUCT"
+      assert(e.getMessageParameters.get("srcType") ===
+        "\"" + kind + "<lat: DOUBLE NOT NULL, lon: DOUBLE NOT NULL>\"")
+      assert(e.getMessageParameters.get("targetType") === "\"OBJECT<lon: DOUBLE, lat: DOUBLE>\"")
+
+      // The error suggests this.
+      val sameOrder = target.format("OBJECT<lat DOUBLE, lon DOUBLE>")
+      checkAnswer(
+        analyze(s"SELECT $cast($cast($from AS $sameOrder RENAME FIELDS) AS $reordered)",
+          singlePass),
+        Row(result))
+    }
+  }
+
+  test("SPARK-62173: the case sensitivity decides if the names of a nested OBJECT are the same") {
+    val query = "SELECT CAST(object('o', object('a', id, 'b', id + 1)) " +
+      "AS OBJECT<o OBJECT<B INT, A INT>> RENAME FIELDS) AS o FROM range(1)"
+    val expected = Row(Row(Row(0, 1)))
+    Seq(true, false).foreach { singlePass =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        checkAnswer(analyze(query, singlePass), expected)
+      }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        val e = intercept[AnalysisException](analyze(query, singlePass))
+        assert(e.getCondition === "DATATYPE_MISMATCH.OBJECT_RENAME_NESTED_REORDER")
+      }
+    }
+    // A stored cast keeps the setting under which it was created.
+    withTempView("tv") {
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(s"CREATE TEMPORARY VIEW tv AS $query")
+      }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        checkAnswer(spark.table("tv"), expected)
+      }
     }
   }
 
@@ -1341,18 +1409,17 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
             }
           }
           def query(modifier: String): String =
-            s"""SELECT map_entries(CAST(object('m', map(
-               |    object('a', id + 0.2D, 'b', 1), 1, object('a', id + 0.7D, 'b', 1), 2))
-               |  AS OBJECT<m MAP<OBJECT<b INT, a DOUBLE>, INT>>$modifier).m)
+            s"""SELECT map_entries(CAST(
+               |  object('m', map(id + 0.2D, 1, id + 0.7D, 2), 'n', map(1, 3))
+               |  AS OBJECT<n MAP<INT, INT>, m MAP<DOUBLE, INT>>$modifier).n)
                |FROM range(1)""".stripMargin
           withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
-            checkAnswer(
-              sql(query("")), Row(Seq(Row(Row(1, 0.2D), 1), Row(Row(1, 0.7D), 2))))
+            checkAnswer(sql(query("")), Row(Seq(Row(1, 3))))
             val e = intercept[SparkRuntimeException](sql(query(" RENAME FIELDS")).collect())
             assert(e.getCondition === "DUPLICATED_MAP_KEY")
           }
           withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
-            checkAnswer(sql(query(" RENAME FIELDS")), Row(Seq(Row(Row(0, 1.0D), 2))))
+            checkAnswer(sql(query(" RENAME FIELDS")), Row(Seq(Row(0, 2))))
           }
         }
       }
@@ -1367,6 +1434,15 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
          |""".stripMargin)
     checkAnswer(query("true"), Seq(Row(Row(0, 1)), Row(Row(10, 20))))
     checkAnswer(query("false"), Row(Row(10, 20)))
+    // The names of the first branch count, also if those of the other one are in another order.
+    def nestedQuery(filter: String): DataFrame = sql(
+      s"""SELECT CAST(s AS OBJECT<x STRUCT<o: OBJECT<a BIGINT, b INT>>> RENAME FIELDS) FROM (
+         |  SELECT struct(struct(named_struct('a', id, 'b', id + 1))) AS s
+         |  FROM range(1) WHERE $filter
+         |  UNION ALL SELECT struct(struct(named_struct('b', id + 10, 'a', id + 20))) FROM range(1))
+         |""".stripMargin)
+    checkAnswer(nestedQuery("true"), Seq(Row(Row(Row(Row(0, 1)))), Row(Row(Row(Row(10, 20))))))
+    checkAnswer(nestedQuery("false"), Row(Row(Row(Row(10, 20)))))
   }
 
   test("SPARK-62173: RENAME FIELDS to an OBJECT whose generated code is split") {

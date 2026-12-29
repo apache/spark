@@ -3360,11 +3360,11 @@ struct<CAST(named_struct(a, 1, a, 2) AS OBJECT<b: INT, a: STRING> RENAME FIELDS)
 
 -- !query
 SELECT CAST(object('o', named_struct('x', '3', 'y', 4), 'l', array(object('z', 5)))
-  AS OBJECT<l OBJECT<y INT, x INT>, o ARRAY<OBJECT<w INT>>> RENAME FIELDS)
+  AS OBJECT<l OBJECT<y INT, z INT>, o ARRAY<OBJECT<w INT>>> RENAME FIELDS)
 -- !query schema
-struct<CAST(object(o, named_struct(x, 3, y, 4), l, array(object(z, 5))) AS OBJECT<l: OBJECT<y: INT, x: INT>, o: ARRAY<OBJECT<w: INT>>> RENAME FIELDS):object<l:object<y:int,x:int>,o:array<object<w:int>>>>
+struct<CAST(object(o, named_struct(x, 3, y, 4), l, array(object(z, 5))) AS OBJECT<l: OBJECT<y: INT, z: INT>, o: ARRAY<OBJECT<w: INT>>> RENAME FIELDS):object<l:object<y:int,z:int>,o:array<object<w:int>>>>
 -- !query output
-{"l":{"y":3,"x":4},"o":[{"w":5}]}
+{"l":{"y":3,"z":4},"o":[{"w":5}]}
 
 
 -- !query
@@ -3466,6 +3466,32 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 8,
     "stopIndex" : 108,
     "fragment" : "TRY_CAST(object('l', array(object('a', 1))) AS OBJECT<l ARRAY<OBJECT<a INT, b INT>>>\n  RENAME FIELDS)"
+  } ]
+}
+
+
+-- !query
+SELECT CAST(object('k', 1, 'l', array(object('lat', 1.5D, 'lon', 2.5D)))
+  AS OBJECT<key BIGINT, l ARRAY<OBJECT<lon DOUBLE, lat DOUBLE>>> RENAME FIELDS)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.OBJECT_RENAME_NESTED_REORDER",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "objectPath" : "`l`.`element`",
+    "sqlExpr" : "\"CAST(object(k, 1, l, array(object(lat, 1.5, lon, 2.5))) AS OBJECT<key: BIGINT, l: ARRAY<OBJECT<lon: DOUBLE, lat: DOUBLE>>> RENAME FIELDS)\"",
+    "srcType" : "\"OBJECT<lat: DOUBLE NOT NULL, lon: DOUBLE NOT NULL>\"",
+    "targetType" : "\"OBJECT<lon: DOUBLE, lat: DOUBLE>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 152,
+    "fragment" : "CAST(object('k', 1, 'l', array(object('lat', 1.5D, 'lon', 2.5D)))\n  AS OBJECT<key BIGINT, l ARRAY<OBJECT<lon DOUBLE, lat DOUBLE>>> RENAME FIELDS)"
   } ]
 }
 
