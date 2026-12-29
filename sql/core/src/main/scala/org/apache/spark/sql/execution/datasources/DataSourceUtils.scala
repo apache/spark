@@ -28,7 +28,7 @@ import org.apache.parquet.io.ParquetDecodingException
 import org.json4s.{Formats, NoTypeHints}
 import org.json4s.jackson.Serialization
 
-import org.apache.spark.{SparkException, SparkUpgradeException}
+import org.apache.spark.{SparkException, SparkThrowable, SparkUpgradeException}
 import org.apache.spark.sql.{sources, SPARK_LEGACY_DATETIME_METADATA_KEY, SPARK_LEGACY_INT96_METADATA_KEY, SPARK_TIMEZONE_METADATA_KEY, SPARK_VERSION_METADATA_KEY}
 import org.apache.spark.sql.catalyst.FileSourceOptions
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogUtils}
@@ -322,9 +322,22 @@ object DataSourceUtils extends PredicateHelper {
       case _: SparkUpgradeException => skipUpgradeErrors
       case p: ParquetDecodingException if p.getCause.isInstanceOf[SparkUpgradeException] =>
         skipUpgradeErrors
+      // A value that the reader decodes but cannot return is not file corruption: a variant value
+      // that a cast pushed into the scan cannot cast to its target type (INVALID_VARIANT_CAST), or
+      // a map whose keys are equal under its key type, such as a variant object whose field names
+      // are equal under the key collation of the target map (DUPLICATED_MAP_KEY).
+      case _ if isRejectedValue(e) => false
+      case p: ParquetDecodingException if isRejectedValue(p.getCause) => false
       case _: RuntimeException | _: IOException | _: InternalError => true
       case _ => false
     }
+
+  private val rejectedValueConditions = Set("INVALID_VARIANT_CAST", "DUPLICATED_MAP_KEY")
+
+  private def isRejectedValue(e: Throwable): Boolean = e match {
+    case s: SparkThrowable => rejectedValueConditions.contains(s.getCondition)
+    case _ => false
+  }
 
   def createDateRebaseFuncInRead(
       rebaseMode: LegacyBehaviorPolicy.Value,
