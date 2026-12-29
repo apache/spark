@@ -844,4 +844,14 @@ class XmlFunctionsSuite extends SharedSparkSession {
       .select($"struct.time").collect().head.getAs[LocalTime](0)
     assert(customRoundtrip == customTime, "Custom format roundtrip failed")
   }
+
+  test("SPARK-63445: from_xml rounds a decimal far below the target scale") {
+    Seq("PERMISSIVE", "FAILFAST").foreach { mode =>
+      checkAnswer(
+        sql(s"""SELECT from_xml(c, 'v DECIMAL(12, 4)', map('mode', '$mode')).v
+               |FROM VALUES ('<ROW><v>1E-954803101</v></ROW>'), ('<ROW><v>-1E-954803101</v></ROW>'),
+               |  ('<ROW><v>1E-42</v></ROW>'), ('<ROW><v>0.25</v></ROW>') AS t(c)""".stripMargin),
+        Seq("0.0000", "0.0000", "0.0000", "0.2500").map(v => Row(new java.math.BigDecimal(v))))
+    }
+  }
 }

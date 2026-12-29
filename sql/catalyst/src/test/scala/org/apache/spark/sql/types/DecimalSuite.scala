@@ -782,6 +782,41 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
     }
   }
 
+  test("SPARK-63445: Decimal(BigDecimal, p, s) with a source scale far from the target scale") {
+    // A value below 0.01 ulp of the target scale rounds like any other tiny value, instead of
+    // being rescaled in full, which overflows BigInteger.
+    Seq("1e-954803101", "-1e-954803101", "0e-954803101", "1e-2147483647").foreach { str =>
+      assert(Decimal(BigDecimal(str), 12, 4).toString === "0.0000", str)
+    }
+    // A value with too many integral digits overflows without being rescaled in full.
+    checkError(
+      exception = intercept[SparkArithmeticException](Decimal(BigDecimal("1e954803101"), 12, 4)),
+      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_ROUND_ATTEMPT",
+      parameters = Map(
+        "roundedValue" -> "1E+954803101",
+        "originalValue" -> "1E+954803101",
+        "precision" -> "12",
+        "scale" -> "4"))
+
+    // Values around the bounds of the shortcuts must round as BigDecimal.setScale does.
+    for {
+      // The long mantissas make the scale change large enough to take the shortcuts.
+      mantissa <- Seq("1", "4.9", "5", "5.1", "9.99", "1." + "0" * 79 + "1", "4." + "9" * 80,
+        "5." + "0" * 80, "5." + "0" * 79 + "1", "9." + "9" * 80)
+      exponent <- -45 to 12
+      sign <- Seq("", "-")
+    } {
+      val bd = BigDecimal(s"$sign${mantissa}e$exponent")
+      val rounded = bd.setScale(4, ROUND_HALF_UP)
+      if (rounded.precision > 12) {
+        val e = intercept[SparkArithmeticException](Decimal(bd, 12, 4))
+        assert(e.getMessageParameters.get("roundedValue") === rounded.toString, bd)
+      } else {
+        assert(Decimal(bd, 12, 4).toString === rounded.toString, bd)
+      }
+    }
+  }
+
   test("SPARK-60843: roundToInt/Short/Byte truncate exactly for decimals not backed by a long") {
     // Each value is so close to the next integer that it rounds up to it as a Double. The old
     // Double path returned that next integer for any such value, near a bound or not, and for

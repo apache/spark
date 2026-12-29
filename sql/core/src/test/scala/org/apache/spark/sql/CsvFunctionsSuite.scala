@@ -1151,4 +1151,15 @@ class CsvFunctionsSuite extends SharedSparkSession {
       .collect().head
     assert(parseNull.isNullAt(0), "Null input should parse to null")
   }
+
+  test("SPARK-63445: from_csv rounds a decimal far below the target scale") {
+    Seq("PERMISSIVE", "FAILFAST").foreach { mode =>
+      checkAnswer(
+        sql(s"""SELECT from_csv(c, 'v DECIMAL(12, 4)', map('mode', '$mode')).v
+               |FROM VALUES ('1E-954803101'), ('-1E-954803101'), ('5E-43'), ('1E-42'), ('0.25')
+               |  AS t(c)""".stripMargin),
+        Seq("0.0000", "0.0000", "0.0000", "0.0000", "0.2500")
+          .map(v => Row(new java.math.BigDecimal(v))))
+    }
+  }
 }
