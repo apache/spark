@@ -320,6 +320,14 @@ case class StreamingSymmetricHashJoinExec(
   val nullLeft = new GenericInternalRow(left.output.map(_.withNullability(true)).length)
   val nullRight = new GenericInternalRow(right.output.map(_.withNullability(true)).length)
 
+  // A filter added on restart can make a column non-nullable even though state still holds
+  // nulls. Bind both the state value projections and the post-join predicate to the widened
+  // attributes, including the right side of a left semi join which is absent from output.
+  private val leftStateAttributes =
+    WidenStatefulOpNullability.widenOutputForStatefulOp(left.output)
+  private val rightStateAttributes =
+    WidenStatefulOpNullability.widenOutputForStatefulOp(right.output)
+
   override def requiredChildDistribution: Seq[Distribution] =
     StatefulOpClusteredDistribution(leftKeys, getStateInfo.numPartitions) ::
       StatefulOpClusteredDistribution(rightKeys, getStateInfo.numPartitions) :: Nil
@@ -842,7 +850,7 @@ case class StreamingSymmetricHashJoinExec(
     val checkpointIds = SymmetricHashJoinStateManager.getStateStoreCheckpointIds(
       partitionId, stateInfo.get.stateStoreCkptIds, useVirtualColumnFamilies)
 
-    val inputSchema = left.output ++ right.output
+    val inputSchema = leftStateAttributes ++ rightStateAttributes
     val postJoinFilter =
       Predicate.create(condition.bothSides.getOrElse(Literal(true)), inputSchema).eval _
     // Create left and right side hash joiners and store in the joiner manager.
@@ -1132,7 +1140,8 @@ case class StreamingSymmetricHashJoinExec(
 
     private val joinStateManager = SymmetricHashJoinStateManager(
       joinSide = joinSide,
-      inputValueAttributes = inputAttributes,
+      inputValueAttributes =
+        if (joinSide == LeftSide) leftStateAttributes else rightStateAttributes,
       joinKeys = joinKeys,
       stateInfo = stateInfo,
       storeConf = storeConf,

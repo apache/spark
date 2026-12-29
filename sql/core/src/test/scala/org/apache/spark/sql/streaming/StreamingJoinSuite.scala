@@ -335,6 +335,40 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
 
   import testImplicits._
 
+  test("SPARK-63373: a filter on restart preserves nulls in stream-stream join state") {
+    withSQLConf(SQLConf.STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key -> "true") {
+      withTempDir { dir =>
+        val left = new File(dir, "left")
+        val right = new File(dir, "right")
+        assert(left.mkdir() && right.mkdir())
+        val start = StartStream(checkpointLocation = new File(dir, "checkpoint").getCanonicalPath)
+        def joined(filterRight: Boolean): DataFrame = {
+          val l = spark.readStream.schema("lk INT, lv INT").json(left.getCanonicalPath)
+          val r = spark.readStream.schema("rk INT, rv INT").json(right.getCanonicalPath)
+          val input = if (filterRight) r.filter($"rv".isNotNull) else r
+          l.join(input, expr("lk = rk AND (lv > rv OR lv = 2)")).select("lv", "rv")
+        }
+
+        stringToFile(new File(left, "1.json"), """{"lk":7,"lv":1}""")
+        stringToFile(new File(right, "1.json"),
+          """{"rk":7,"rv":null}
+            |{"rk":7,"rv":0}""".stripMargin)
+        testStream(joined(filterRight = false))(
+          start, ProcessAllAvailable(), CheckNewAnswer(Row(1, 0)), StopStream)
+
+        // Keep both inputs active so the right plan retains its new non-null constraint.
+        // Only lv = 2 matches the stored null, while both rows match the stored zero.
+        stringToFile(new File(left, "2.json"),
+          """{"lk":7,"lv":3}
+            |{"lk":7,"lv":2}""".stripMargin)
+        stringToFile(new File(right, "2.json"), """{"rk":8,"rv":1}""")
+        testStream(joined(filterRight = true))(
+          start, ProcessAllAvailable(), CheckNewAnswer(Row(3, 0), Row(2, 0), Row(2, null)),
+          StopStream)
+      }
+    }
+  }
+
   Seq((false, false), (false, true), (true, false)).foreach { case (enabled, missing) =>
     test(s"SPARK-60850: pinned join event time (enabled=$enabled, missing=$missing)") {
       withTempDir { checkpoint =>
