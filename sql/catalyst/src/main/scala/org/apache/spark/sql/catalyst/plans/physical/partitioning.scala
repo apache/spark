@@ -3318,7 +3318,7 @@ case class KeyedShuffleSpec(
    *    stands.
    *
    * A consumer that lays children out on this layout's own expressions, such as
-   * `PushDownShuffleExchangeThroughUnion`, has to ask that itself.
+   * `PushDownShuffleExchangeThroughUnion`, has to check those expressions itself.
    */
   override lazy val canEvaluatePartitioning: Boolean =
     partitioning.numPartitions > 0 &&
