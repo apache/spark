@@ -38,7 +38,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{CurrentUserContext, FunctionIdentifier, InternalRow, SQLConfHelper, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{MultiInstanceRelation, NormalizeableRelation, Resolver, SchemaBinding, SchemaCompensation, SchemaEvolution, SchemaTypeEvolution, SchemaUnsupported, UnresolvedLeafNode, ViewSchemaMode}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_STORING_ANALYZED_PLAN
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, Cast, ExprId, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, AttributeSet, Cast, ExprId, Literal}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.trees.TreePattern.{HIVE_SCAN_WITH_READ_MODE, TreePattern}
@@ -46,10 +46,11 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, FieldReference, NamedReference, Transform}
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils}
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 
@@ -263,7 +264,18 @@ case class CatalogTablePartition(
       } else {
         spec(field.name)
       }
-      Cast(Literal(partValue), field.dataType, Option(timeZoneId)).eval()
+      if (field.dataType == UuidType && partValue != null) {
+        // A recovered directory must follow the same validation policy as a path-only read,
+        // independently of ANSI mode.
+        val bytes = UuidUtils.parse(UTF8String.fromString(partValue))
+        if (bytes == null && SQLConf.get.validatePartitionColumns) {
+          throw QueryExecutionErrors.failedToCastValueToDataTypeForPartitionColumnError(
+            partValue, UuidType, field.name)
+        }
+        bytes
+      } else {
+        Cast(Literal(partValue), field.dataType, Option(timeZoneId)).eval()
+      }
     })
   }
 }
@@ -1204,7 +1216,8 @@ case class HiveTableRelation(
     @transient prunedPartitions: Option[Seq[CatalogTablePartition]] = None,
     // Part of the plan identity: the same table can be read with different CHAR/VARCHAR modes.
     charVarcharReadMode: Option[CharVarcharReadMode] = None)
-  extends LeafNode with MultiInstanceRelation with NormalizeableRelation {
+  extends LeafNode with MultiInstanceRelation with NormalizeableRelation
+  with ExposesPruningColumns {
   assert(tableMeta.identifier.database.isDefined,
     "Table identifier " + tableMeta.identifier.quotedString + " is missing database name. " +
     "HiveTableRelation requires a fully qualified table identifier with database.")
@@ -1215,6 +1228,8 @@ case class HiveTableRelation(
   override def output: Seq[AttributeReference] = dataCols ++ partitionCols
 
   def isPartitioned: Boolean = partitionCols.nonEmpty
+
+  override def pruningAttributes: AttributeSet = AttributeSet(partitionCols)
 
   override val nodePatterns: Seq[TreePattern] =
     if (charVarcharReadMode.isDefined) Seq(HIVE_SCAN_WITH_READ_MODE) else Nil

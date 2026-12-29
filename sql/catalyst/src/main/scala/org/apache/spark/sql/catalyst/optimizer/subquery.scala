@@ -493,8 +493,9 @@ object PullupCorrelatedPredicates extends Rule[LogicalPlan] with PredicateHelper
     }
 
     // Simplify the predicates before pulling them out.
-    val transformed = BooleanSimplification(sub) transformUp {
-      case f @ Filter(cond, child) =>
+    val transformed = BooleanSimplification(sub).transformUpWithBeforeAndAfterRuleOnChildren(
+        _ => true) {
+      case (_, f @ Filter(cond, child)) =>
         val (correlated, local) =
           splitConjunctivePredicates(cond).partition(containsOuter)
 
@@ -509,22 +510,26 @@ object PullupCorrelatedPredicates extends Rule[LogicalPlan] with PredicateHelper
             predicateMap += child -> xs
             child
         }
-      case p @ Project(expressions, child) =>
+      case (_, p @ Project(expressions, child)) =>
         val referencesToAdd = missingReferences(p)
         if (referencesToAdd.nonEmpty) {
           Project(expressions ++ referencesToAdd, child)
         } else {
           p
         }
-      case a @ Aggregate(grouping, expressions, child, _) =>
+      case (_, a @ Aggregate(grouping, expressions, child, _)) =>
         val referencesToAdd = missingReferences(a)
+        DecorrelateInnerQuery.rejectObjectCorrelationKeys(referencesToAdd)
         if (referencesToAdd.nonEmpty) {
           Aggregate(grouping ++ referencesToAdd, expressions ++ referencesToAdd, child)
         } else {
           a
         }
+      case (before: Distinct, after: Distinct) =>
+        DecorrelateInnerQuery.rejectObjectCorrelationKeys(after.outputSet -- before.outputSet)
+        after
 
-      case l @ Limit(_, _) if predicateMap.nonEmpty =>
+      case (_, l @ Limit(_, _)) if predicateMap.nonEmpty =>
         // LIMIT is not supported in PullupCorrelatedPredicates, EXISTS/IN subqueries should be
         // handled by DecorrelateInnerQuery.
         throw new AnalysisException(
@@ -532,7 +537,7 @@ object PullupCorrelatedPredicates extends Rule[LogicalPlan] with PredicateHelper
             "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.ACCESSING_OUTER_QUERY_COLUMN_IS_NOT_ALLOWED",
           origin = l.origin,
           messageParameters = Map("treeNode" -> l.toString))
-      case p =>
+      case (_, p) =>
         p
     }
 

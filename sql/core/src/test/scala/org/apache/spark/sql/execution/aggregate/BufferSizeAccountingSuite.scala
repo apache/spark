@@ -24,7 +24,7 @@ import scala.util.Try
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, ArrayRepeat, Ascending, AttributeReference, BoundReference, Cast, Coalesce, Concat, CreateArray, CreateMap, CreateNamedStruct, Expression, GenericInternalRow, GetStructField, KnownNotNull, Literal, NamedLambdaVariable, SortOrder, UnaryExpression, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, ArrayRepeat, Ascending, AttributeReference, BoundReference, Cast, Coalesce, Concat, CreateArray, CreateMap, CreateNamedStruct, CreateSqlObject, Expression, GenericInternalRow, GetStructField, KnownNotNull, Literal, NamedLambdaVariable, SortOrder, UnaryExpression, UnsafeArrayData, UnsafeMapData, UnsafeProjection, UnsafeRow, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AccountedSize, BufferElementSizer, BufferSizeAccountedAggregate, BufferValueSharing, CollectList, CollectSet, TypedImperativeAggregate}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData, UuidUtils}
@@ -864,6 +864,7 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
         ("a binary column", column(2), stringFloor, true),
         ("a decimal column", column(3), primitiveFloor, true),
         ("struct(s, l, b, d)", struct, stringFloor, true),
+        ("object(s, l, b, d)", CreateSqlObject(struct.children), stringFloor, true),
         ("a field of a struct column", GetStructField(column(5), 1), stringFloor, true),
         ("array(l, l)", CreateArray(Seq(column(1), column(1))), primitiveFloor, true),
         ("map(s, d)", CreateMap(Seq(column(0), column(3))), stringFloor, false),
@@ -972,6 +973,11 @@ class BufferSizeAccountingSuite extends SparkFunSuite {
     // Copying the array copies each slot's string.
     assert(!BufferValueSharing.mayShareValues(
       ArrayRepeat(BoundReference(0, StringType, nullable = true), Literal(100))))
+    // So does copying an OBJECT, but not for its other attributes.
+    assert(!BufferValueSharing.mayShareValues(KnownNotNull(BoundReference(0,
+      SqlObjectType(Array(StructField("s", StringType))), nullable = true))))
+    assert(BufferValueSharing.mayShareValues(KnownNotNull(BoundReference(0,
+      SqlObjectType(Array(StructField("l", LongType))), nullable = true))))
     // A lambda variable returns the value it was set to, for every row it is read in.
     assert(BufferValueSharing.mayShareValues(NamedLambdaVariable("x", LongType, nullable = true)))
   }

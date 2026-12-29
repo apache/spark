@@ -482,6 +482,10 @@ abstract class JdbcDialect extends Serializable with Logging {
       "CASE WHEN " + input + " THEN 1 ELSE 0 END"
 
     override def visitLiteral(literal: Literal[_]): String = {
+      // JDBC has no portable UUID literal syntax. Bare UUID text can parse as subtraction.
+      if (literal.dataType().existsRecursively(_ == UuidType)) {
+        return visitUnexpectedExpr(literal)
+      }
       Option(literal.value()).map(v =>
         compileValue(CatalystTypeConverters.convertToScala(v, literal.dataType())).toString)
         .getOrElse(super.visitLiteral(literal))

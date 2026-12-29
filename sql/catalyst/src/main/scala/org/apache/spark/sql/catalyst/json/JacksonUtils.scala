@@ -21,7 +21,9 @@ import com.fasterxml.jackson.core.{JsonParser, JsonToken}
 
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.errors.QueryErrorsBase
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 object JacksonUtils extends QueryErrorsBase {
@@ -37,13 +39,11 @@ object JacksonUtils extends QueryErrorsBase {
 
   def verifyType(name: String, dataType: DataType): TypeCheckResult = {
     dataType match {
-      // The JSON writer cannot render a UUID value yet, so reject it before the other atomics.
-      case _: UuidType => cannotConvertToJson(name, dataType)
-
+      case UuidType if !SQLConf.get.isUuidTypeEnabled => cannotConvertToJson(name, dataType)
       case NullType | _: AtomicType | CalendarIntervalType => TypeCheckSuccess
 
-      case st: StructType =>
-        st.foldLeft(TypeCheckSuccess: TypeCheckResult) { case (currResult, field) =>
+      case StructLike(fields) =>
+        fields.foldLeft(TypeCheckSuccess: TypeCheckResult) { case (currResult, field) =>
           if (currResult.isFailure) currResult else verifyType(field.name, field.dataType)
         }
 
@@ -52,7 +52,7 @@ object JacksonUtils extends QueryErrorsBase {
       // Map keys become JSON field names, so only the values need to be valid for JSON. Keys must
       // not contain UUID, though: a key is written by its `toString`, which for a UUID's 16-byte
       // array is the array's JVM identity.
-      case mt: MapType if mt.keyType.existsRecursively(_.isInstanceOf[UuidType]) =>
+      case mt: MapType if TypeUtils.containsUuid(mt.keyType) =>
         cannotConvertToJson(name, dataType)
       case mt: MapType => verifyType(name, mt.valueType)
 
