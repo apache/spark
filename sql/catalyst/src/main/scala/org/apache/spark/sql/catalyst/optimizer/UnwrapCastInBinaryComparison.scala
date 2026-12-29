@@ -17,7 +17,8 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import java.time.LocalDate
+import java.time.{Instant, LocalDate}
+import java.time.zone.ZoneRules
 
 import scala.collection.mutable.ArrayBuffer
 
@@ -150,13 +151,14 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
 
     case be @ BinaryComparison(
       Cast(fromExp, _, timeZoneId, evalMode), date @ Literal(value, DateType))
-        if AnyTimestampType.acceptsType(fromExp.dataType) && value != null =>
+        if AnyTimestampType.acceptsType(fromExp.dataType) && value != null &&
+          keepsDateOrder(be, fromExp.dataType, value.asInstanceOf[Int], timeZoneId) =>
       Some(unwrapDateToTimestamp(be, fromExp, date, timeZoneId, evalMode))
 
     case be @ BinaryComparison(
       Cast(fromExp, _, timeZoneId, evalMode), ts @ Literal(value, _))
         if fromExp.dataType == DateType && AnyTimestampType.acceptsType(ts.dataType) &&
-          value != null =>
+          value != null && isWithinOneDate(ts, timeZoneId) =>
       Some(unwrapTimestampToDate(be, fromExp, ts, timeZoneId, evalMode))
 
     case exp @ BinaryComparison(
@@ -170,10 +172,13 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
       c @ Cast(fromExp, _, timeZoneId, evalMode), Literal(value, literalType))
         if AnyTimestampType.acceptsType(fromExp.dataType) &&
           AnyTimestampType.acceptsType(literalType) && value != null =>
-      // datetime with timezone is tricky, do a round trip to check if the rewrite is okay.
+      // datetime with timezone is tricky, do a round trip to check if the rewrite is okay. The
+      // round trip looks at the literal only, so check the other values of the column as well.
       val newCast = Cast(Literal(value, literalType), fromExp.dataType, timeZoneId, evalMode)
       val roundTrip = Cast(newCast, literalType, timeZoneId, evalMode)
-      if (roundTrip.eval().asInstanceOf[Long] == value.asInstanceOf[Long]) {
+      if (roundTrip.eval().asInstanceOf[Long] == value.asInstanceOf[Long] &&
+          keepsTimestampOrder(fromExp.dataType, literalType, value.asInstanceOf[Long],
+            timeZoneId)) {
         val newExpr = be.withNewChildren(Seq(fromExp, newCast))
         Some(newExpr)
       } else {
@@ -333,6 +338,76 @@ object UnwrapCastInBinaryComparison extends Rule[LogicalPlan] with SQLConfHelper
         case _ => exp
       }
     }
+  }
+
+  /**
+   * Whether the bounds that `unwrapDateToTimestamp` produces select the same rows as the cast of
+   * a timestamp to a date. They do not if clocks go back from after the midnight that starts a
+   * bound date to before it, as at 00:01 on 2010-11-07 in America/St_Johns: the instants after
+   * that change are on the previous date again, although they are later than the midnight.
+   */
+  private def keepsDateOrder(
+      exp: BinaryComparison,
+      fromType: DataType,
+      date: Int,
+      tz: Option[String]): Boolean = {
+    def startsOnce(days: Long, rules: ZoneRules): Boolean = {
+      val midnight = LocalDate.ofEpochDay(days).atStartOfDay()
+      val transition = rules.getTransition(midnight)
+      transition == null || !transition.isOverlap ||
+        !midnight.isAfter(transition.getDateTimeAfter)
+    }
+
+    fromType != TimestampType || {
+      val rules = DateTimeUtils.getZoneId(tz.get).getRules
+      exp match {
+        case _: GreaterThanOrEqual | _: LessThan => startsOnce(date, rules)
+        case _: GreaterThan | _: LessThanOrEqual => startsOnce(date + 1L, rules)
+        case _ => startsOnce(date, rules) && startsOnce(date + 1L, rules)
+      }
+    }
+  }
+
+  /**
+   * Whether the date of the timestamp literal is the only one that `unwrapTimestampToDate` has to
+   * look at. It is not if the next date has already started, because clocks went back across
+   * midnight, or if the previous date starts at the same instant, because the time zone skipped
+   * that date, as Pacific/Apia skipped 2011-12-30.
+   */
+  private def isWithinOneDate(ts: Literal, tz: Option[String]): Boolean = {
+    ts.dataType != TimestampType || {
+      val zoneId = DateTimeUtils.getZoneId(tz.get)
+      val instant = DateTimeUtils.microsToInstant(ts.value.asInstanceOf[Long])
+      val date = instant.atZone(zoneId).toLocalDate
+      // Not in microseconds, where the start of a date next to the literal's may overflow.
+      def startOf(date: LocalDate): Instant = date.atStartOfDay(zoneId).toInstant
+      instant.isBefore(startOf(date.plusDays(1))) && instant != startOf(date.minusDays(1))
+    }
+  }
+
+  /**
+   * Whether a cast between TIMESTAMP and TIMESTAMP_NTZ keeps the order of the values around the
+   * literal. It does not in two cases:
+   *  - TIMESTAMP to TIMESTAMP_NTZ, if the literal is a local time that occurs twice, because
+   *    clocks went back.
+   *  - TIMESTAMP_NTZ to TIMESTAMP, if the literal is right after clocks went forward, by no more
+   *    than the size of the change. The cast maps the skipped local times to the same instants.
+   */
+  private def keepsTimestampOrder(
+      fromType: DataType,
+      toType: DataType,
+      value: Long,
+      tz: Option[String]): Boolean = (fromType, toType) match {
+    case (TimestampType, TimestampNTZType) =>
+      val rules = DateTimeUtils.getZoneId(tz.get).getRules
+      rules.getValidOffsets(DateTimeUtils.microsToLocalDateTime(value)).size() == 1
+    case (TimestampNTZType, TimestampType) =>
+      val rules = DateTimeUtils.getZoneId(tz.get).getRules
+      val instant = DateTimeUtils.microsToInstant(value)
+      val transition = rules.previousTransition(instant.plusNanos(1))
+      transition == null || !transition.isGap ||
+        !instant.isBefore(transition.getInstant.plus(transition.getDuration))
+    case _ => true
   }
 
   /**

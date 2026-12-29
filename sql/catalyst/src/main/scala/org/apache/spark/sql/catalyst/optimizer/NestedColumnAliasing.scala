@@ -325,6 +325,7 @@ object NestedColumnAliasing {
     // A FILE counts its fields, so that accessing one of them, such as `f.uri`, is aliased.
     case _: FileType => FileType.FIELDS.length
     case StructType(fields) => fields.map(f => totalFieldNum(f.dataType)).sum
+    case SqlObjectType(fields) => fields.map(f => totalFieldNum(f.dataType)).sum
     case ArrayType(elementType, _) => totalFieldNum(elementType)
     case MapType(keyType, valueType, _) => totalFieldNum(keyType) + totalFieldNum(valueType)
     case _ => 1 // UDT and others
@@ -389,22 +390,24 @@ object GeneratorNestedColumnAliasing {
       val pushedThrough = NestedColumnAliasing.rewritePlanWithAliases(
         plan, attrToExtractValuesNotOnGenerator)
 
-      // A FILE is not pruned, so a field extractor cannot be pushed into a FILE that the
-      // generator produces directly, such as an element of an `ARRAY<FILE>`: there is no field
-      // of the element to push the FILE out of. A FILE read out of a field of the element is
-      // different, even when a lookup reads it, such as `d.files[0].uri`: the pushed field is
-      // the one that holds the FILE (`docs.files`), the reads above the generator are redirected
-      // onto the retyped output, which then holds the array of FILEs, and the `hasStaleRead`
-      // check below keeps the input whole if a read is left on the old type. The project list is
-      // walked only when the generator output holds a FILE.
-      val accessesGeneratorFileField =
-        g.qualifiedGeneratorOutput.exists(_.dataType.existsRecursively(_.isInstanceOf[FileType])) &&
+      // A FILE or OBJECT is not pruned, so a field extractor cannot be pushed into a FILE or
+      // OBJECT that the generator produces directly, such as an element of an `ARRAY<FILE>` or
+      // `ARRAY<OBJECT>`: there is no field of the element to push the FILE or OBJECT out of. A
+      // FILE or OBJECT read out of a field of the element is different, even when a lookup reads
+      // it, such as `d.files[0].uri`: the pushed field is the one that holds it (`docs.files`),
+      // the reads above the generator are redirected onto the retyped output, and the
+      // `hasStaleRead` check below keeps the input whole if a read is left on the old type. The
+      // project list is walked only when the generator output holds a FILE or OBJECT.
+      def isOpaque(dt: DataType): Boolean =
+        dt.isInstanceOf[FileType] || dt.isInstanceOf[SqlObjectType]
+      val accessesGeneratorOpaqueField =
+        g.qualifiedGeneratorOutput.exists(_.dataType.existsRecursively(isOpaque)) &&
           projectList.exists(_.exists {
-            case GetStructField(c, _, _) if c.dataType.isInstanceOf[FileType] =>
+            case GetStructField(c, _, _) if isOpaque(c.dataType) =>
               c.isInstanceOf[Attribute] && c.references.subsetOf(generatorOutputSet)
             case _ => false
           })
-      if (accessesGeneratorFileField) {
+      if (accessesGeneratorOpaqueField) {
         return Some(pushedThrough)
       }
 
@@ -426,9 +429,11 @@ object GeneratorNestedColumnAliasing {
         // (nested GetStructField including the current level, all other nested GetStructField)
         def helper(e: Expression): (Seq[Expression], Seq[Expression]) = e match {
           case _: AttributeReference => (Seq(e), Seq.empty)
-          // A FILE is not pruned into its fields, so the chain ends at the FILE.
-          case gsf: GetStructField if gsf.child.dataType.isInstanceOf[FileType] =>
-            helper(gsf.child)
+          // A FILE or OBJECT is not pruned into its fields, so the chain ends there for every
+          // enclosing level.
+          case gsf: GetStructField if isOpaque(gsf.child.dataType) =>
+            val child_res = helper(gsf.child)
+            (Seq.empty, child_res._1 ++ child_res._2)
           case gsf: GetStructField =>
             val child_res = helper(gsf.child)
             (child_res._1.map(p => gsf.withNewChildren(Seq(p))), child_res._2)
@@ -506,8 +511,7 @@ object GeneratorNestedColumnAliasing {
               case e: GetArrayItem => !e.child.dataType.isInstanceOf[ArrayType]
               case e: GetMapValue => !e.child.dataType.isInstanceOf[MapType]
               case e: GetStructField =>
-                !(e.child.dataType.isInstanceOf[StructType] ||
-                  e.child.dataType.isInstanceOf[FileType])
+                !(e.child.dataType.isInstanceOf[StructType] || isOpaque(e.child.dataType))
               case _ => false
             })
             if (hasStaleRead) Some(pushedThrough) else Some(updatedProject)

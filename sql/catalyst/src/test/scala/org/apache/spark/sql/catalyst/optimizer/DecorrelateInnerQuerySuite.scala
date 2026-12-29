@@ -18,13 +18,14 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.api.python.PythonEvalType
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DecimalType, IntegerType, LongType}
+import org.apache.spark.sql.types.{ArrayType, DecimalType, ExampleObjectUDT, IntegerType, LongType}
 
 class DecorrelateInnerQuerySuite extends PlanTest {
 
@@ -892,6 +893,21 @@ class DecorrelateInnerQuerySuite extends PlanTest {
       DecorrelateInnerQuery(innerPlan, outerPlan.select(), handleCountBug = true)
     val simplified = SimplifyConditionals(ConstantFolding(outputPlan))
     assert(markers(simplified).isEmpty)
+  }
+
+  test("SPARK-62161: an aggregate has no correlation keys that contain an OBJECT") {
+    val udt = new ExampleObjectUDT
+    Seq(udt.sqlType, ArrayType(udt.sqlType), udt).foreach { dataType =>
+      val outer = AttributeReference("o", dataType)()
+      val inner = AttributeReference("i", dataType)()
+      val innerPlan = Aggregate(Nil, Seq(count(Literal(1)).as("c")),
+        Filter(inner === OuterReference(outer), LocalRelation(inner)))
+      val e = intercept[AnalysisException] {
+        DecorrelateInnerQuery(innerPlan, LocalRelation(outer).select())
+      }
+      assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
+        "UNSUPPORTED_CORRELATED_REFERENCE_DATA_TYPE", dataType)
+    }
   }
 
   test("SPARK-61482: no marker when the conditional-evaluation config is off") {

@@ -1,3 +1,6 @@
+# This file is deprecated and only kept for backward compatibility.
+# Use/refer to pyproject.toml instead.
+
 # PySpark dependencies (required)
 py4j>=0.10.9.9
 

@@ -29,6 +29,7 @@ import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.tags.StreamingSQLTest
 
 /**
  * A stateful operator after a stream-stream join whose state of an input has no cutoff. The join's
@@ -37,6 +38,7 @@ import org.apache.spark.sql.internal.SQLConf
  * cover what needs a running query: the optimized plan, the output mode and the checkpoint. The
  * shapes that the check traces are tested in `UnsupportedOperationsSuite`.
  */
+@StreamingSQLTest
 class StreamingJoinOutputWatermarkSuite extends StreamTest {
   import testImplicits._
 
