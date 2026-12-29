@@ -2165,6 +2165,24 @@ class BasicCharVarcharTestSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62168: a user CAST to CHAR or VARCHAR also truncates on the executors") {
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      for (wholeStage <- Seq("true", "false");
+           mode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")) {
+        withSQLConf(
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+          withClue(s"$wholeStage, $mode: ") {
+            checkAnswer(
+              sql("SELECT CAST(concat('abcde', id) AS CHAR(2)), " +
+                "CAST(concat('abcde', id) AS VARCHAR(2)) FROM range(1)"),
+              Row("ab", "ab"))
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-58797: store assignment with standardSemantics and charVarcharAsString") {
     withSQLConf(
         SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
