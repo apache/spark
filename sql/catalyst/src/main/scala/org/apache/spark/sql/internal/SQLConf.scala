@@ -10345,9 +10345,12 @@ object SQLConf {
       .doc("When true, an EXISTS or IN subquery nested in the correlated condition of another " +
         "predicate subquery is rewritten against the plan that produces the attributes it " +
         "references, which is the plan of the subquery it is nested in when it references only " +
-        "that one, and one that cannot be rewritten correctly is rejected. When false, every " +
-        "such subquery is rewritten against the outer plan, as before SPARK-59351, which can " +
-        "fail with an internal error when it references the plan of the subquery it is nested in.")
+        "that one, and one that cannot be rewritten correctly is rejected. When false, as " +
+        "before SPARK-59351, the EXISTS, NOT EXISTS and IN rewrites rewrite every such subquery " +
+        "against the outer plan, which can fail with an internal error when it references the " +
+        "plan of the subquery it is nested in; the NOT IN rewrite leaves such subqueries in its " +
+        "anti-join condition; and a subquery carried into the condition of an existence join is " +
+        "left there.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
