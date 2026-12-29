@@ -682,7 +682,8 @@ class ArrowTestsMixin:
 
     def test_createDataFrame_pandas_no_arrow_session_timezones(self):
         # SPARK-63353: Python doesn't know some of these time zones
-        times = ["2024-06-15 12:00:00", "2024-11-03 01:30:00", "9999-12-31 00:00:00", None]
+        times = ["2024-06-15 12:00:00", "2024-11-03 01:30:00", None]
+        times += ["0001-01-01 00:00:00", "9999-12-31 23:59:59"]
         expected = [Row(t) for t in times]
         for unit in ["us", "s"]:
             pdf = pd.DataFrame({"time": pd.Series(times, dtype=f"datetime64[{unit}]")})

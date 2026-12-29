@@ -601,11 +601,7 @@ def _to_aware_datetimes(
         # one gives the later of two repeated times as in Arrow, and moves a skipped time by the
         # length of the gap as in the JVM.
         offset = min(value.replace(tzinfo=tz, fold=fold).utcoffset() for fold in (0, 1))
-        try:
-            return (value - offset).replace(tzinfo=fixed_offset.utc)
-        except OverflowError:
-            # Such as 9999-12-31 23:59:59, which can be in the year 10000 in UTC
-            return value
+        return value.replace(tzinfo=fixed_offset(offset))
 
     values = [convert(value) for value in pd.DatetimeIndex(s).to_pydatetime()]
     return pd.Series(values, index=s.index, name=s.name, dtype="object")
@@ -882,6 +878,7 @@ class SparkConversionMixin:
                         s = _to_aware_datetimes(series)
                     elif is_datetime64_dtype(s.dtype) and not prefer_timestamp_ntz:
                         if jvm_zone is None:
+                            assert self._jvm is not None
                             # Python doesn't know all IDs of time zones that the JVM knows, such
                             # as GMT+8 or PST. This is the ID of a region, an offset or Z.
                             jvm_utils = self._jvm.org.apache.spark.sql.catalyst.util.DateTimeUtils
