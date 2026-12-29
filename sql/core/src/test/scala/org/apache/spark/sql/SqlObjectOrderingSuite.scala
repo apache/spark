@@ -299,7 +299,9 @@ class SqlObjectOrderingSuite
 
   test("SPARK-62161: both analyzers order OBJECT values alike") {
     Seq("false", "true").foreach { singlePass =>
-      withObjectConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+      withObjectConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
         // `checkAnswer` needs a deserializer, which the single-pass analyzer does not support.
         assert(sql("""SELECT object('a', 1, 'b', 2) < object('a', 1L, 'B', 3),
             |  object('a', 1) >= object('a', 2),
