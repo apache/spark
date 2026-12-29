@@ -297,6 +297,19 @@ class SqlObjectSetOperationSuite extends StreamTest {
         Seq[Any](0L, 1L, 1L, null).map(v => Row(Row(v), Row(v))))
       checkQuery(query("EXCEPT", "o, o", "o, o"), a(LongType), Seq(Row(Row(0L), Row(0L))))
       checkQuery(query("INTERSECT", "o, o", "o, o"), a(LongType), Seq(Row(Row(1L), Row(1L))))
+      // `p`, because these do not run yet for any type if the second query has a duplicate column.
+      checkQuery(query("EXCEPT ALL", "o, o", "o, p"), a(LongType), Seq(Row(Row(0L), Row(0L))))
+      checkQuery(query("INTERSECT ALL", "o, o", "o, p"), a(LongType), Seq(Row(Row(1L), Row(1L))))
+
+      // Only one of the two columns needs a cast.
+      ops.foreach { op =>
+        def oneCast(columns: String): String =
+          s"SELECT $columns FROM (SELECT o, o FROM ($notNull) $op " +
+            "SELECT object('a', v), object('a', id) FROM VALUES (1L, 1L), (NULL, 0L) AS t(v, id))"
+        checkFails(oneCast("o"), "AMBIGUOUS_REFERENCE")
+        assert(sql(oneCast("*")).schema.map(_.dataType) ===
+          Seq(a(LongType), a(LongType, nullable = false)))
+      }
     }
     // With the legacy settings, the columns of a UNION keep one ID.
     Seq("true", "false").foreach { coercionFirst =>
@@ -306,6 +319,31 @@ class SqlObjectSetOperationSuite extends StreamTest {
         checkQuery(query("UNION ALL", "o, o", "o, o", "o"), a(LongType),
           Seq[Any](0L, 1L, 1L, null).map(v => Row(Row(v))))
       }
+    }
+  }
+
+  test("SPARK-62176: only one side of a duplicate OBJECT column becomes NOT NULL") {
+    // The types are equal in the analyzed plan, so there are no casts.
+    val values = "FROM VALUES (1L), (NULL) AS t(v)"
+    val emptyBranch = s"SELECT v $values WHERE v > 5 UNION ALL SELECT id FROM range(2)"
+    val dates = "FROM VALUES (DATE'1970-01-01'), (NULL) AS t(v)"
+    val date = "object('a', CAST('epoch' AS DATE))"
+    val epoch = java.sql.Date.valueOf("1970-01-01")
+    // Tests exclude the rule that removes the empty branch.
+    withObjectConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
+      def query(op: String): String = s"SELECT o, o FROM (SELECT object('a', v) AS o $values) " +
+        s"$op SELECT object('a', v), object('a', v) FROM ($emptyBranch)"
+      checkQuery(query("INTERSECT"), a(LongType), Seq(Row(Row(1L), Row(1L))))
+      checkQuery(query("EXCEPT"), a(LongType), Seq(Row(Row(null), Row(null))))
+    }
+    // The string is replaced by a date before the optimizer runs. Without ANSI mode, the cast is
+    // nullable.
+    withObjectConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      def query(op: String): String =
+        s"SELECT o, o FROM (SELECT object('a', v) AS o $dates) $op SELECT $date, $date"
+      checkQuery(query("INTERSECT"), a(DateType),
+        Seq(Row(Row(epoch), Row(epoch))))
+      checkQuery(query("EXCEPT"), a(DateType), Seq(Row(Row(null), Row(null))))
     }
   }
 

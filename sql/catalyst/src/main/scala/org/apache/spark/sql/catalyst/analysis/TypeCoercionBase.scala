@@ -203,7 +203,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
             s -> Nil
           } else {
             assert(newChildren.length == 2)
-            val attrMapping = left.output.zip(newChildren.head.output)
+            // If a column is twice in the output, only one of the new columns can replace it.
+            val attrMapping = left.output.zip(newChildren.head.output).distinctBy(_._1.exprId)
             Except(newChildren.head, newChildren.last, isAll) -> attrMapping
           }
 
@@ -217,7 +218,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
             s -> Nil
           } else {
             assert(newChildren.length == 2)
-            val attrMapping = left.output.zip(newChildren.head.output)
+            // If a column is twice in the output, only one of the new columns can replace it.
+            val attrMapping = left.output.zip(newChildren.head.output).distinctBy(_._1.exprId)
             Intersect(newChildren.head, newChildren.last, isAll) -> attrMapping
           }
 

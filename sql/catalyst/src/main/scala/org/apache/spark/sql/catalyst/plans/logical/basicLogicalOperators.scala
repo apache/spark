@@ -461,15 +461,17 @@ abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends Binar
   }
 
   /**
-   * Whether type coercion still has to cast a column that is twice in the output, because the
-   * nullability of OBJECT attributes differs. The casts replace one attribute by two, so parents
-   * have to wait for them, as they do if the types are not compatible.
+   * Whether type coercion has to cast a column that is several times in the output, because the
+   * nullability of OBJECT attributes differs. The cast replaces one attribute by several, so the
+   * analyzer adds it before it resolves the parents. This is not part of `resolved`: a rule that
+   * runs after type coercion can change the nullability of an attribute on one side only.
    */
-  private def castsDuplicateColumn: Boolean = left.outputSet.size < left.output.size && {
-    val casts = left.output.zip(right.output).collect {
-      case (l, r) if Union.needsNullabilityCast(l.dataType, r.dataType) => l.exprId
+  def castsDuplicateColumn: Boolean = left.outputSet.size < left.output.size && {
+    val ids = left.output.map(_.exprId)
+    val duplicates = ids.diff(ids.distinct).toSet
+    left.output.zip(right.output).exists { case (l, r) =>
+      duplicates.contains(l.exprId) && Union.needsNullabilityCast(l.dataType, r.dataType)
     }
-    casts.distinct.length < casts.length
   }
 
   override lazy val resolved: Boolean =
@@ -477,7 +479,7 @@ abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends Binar
       left.output.length == right.output.length &&
       left.output.zip(right.output).forall { case (l, r) =>
         SetOperation.areTypesCompatible(l.dataType, r.dataType)
-      } && duplicateResolved && !castsDuplicateColumn
+      } && duplicateResolved
 }
 
 object SetOperation {
