@@ -47,6 +47,7 @@ import org.apache.spark.shuffle.{
   ShuffleWriter}
 import org.apache.spark.shuffle.local.pipelined.ChannelShuffleRendezvous
 import org.apache.spark.sql.{Column, DataFrame, Dataset, Row, SparkSession}
+import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.classic.{SparkSession => ClassicSparkSession}
 import org.apache.spark.sql.connector.catalog.CatalogPlugin
@@ -56,9 +57,11 @@ import org.apache.spark.sql.execution.{
   FileSourceScanExec,
   QueryExecution,
   RangeExec,
+  SortExec,
   SparkPlan,
   SQLExecution}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.datasources.CatalogFileIndex
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 import org.apache.spark.sql.execution.metric.SQLLastAttemptMetrics
 import org.apache.spark.sql.execution.python.AttachDistributedSequenceExec
@@ -68,6 +71,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.storage.{RDDBlockId, StorageLevel}
 import org.apache.spark.tags.ExtendedSQLTest
+import org.apache.spark.util.Utils
 
 /**
  * End-to-end SQL coverage of the pipelined channel path: a batch query whose hash
@@ -1078,7 +1082,7 @@ private object PipelinedShuffleSqlSuite {
 
 @ExtendedSQLTest
 class DistributedPipelinedShuffleSuite extends SparkFunSuite
-  with AdaptiveSparkPlanHelper with Eventually {
+  with AdaptiveSparkPlanHelper with Eventually with SQLConfHelper {
   private def singleSource(
       partitions: Int,
       exchanges: Int,
@@ -1194,6 +1198,31 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
         assert(metric.lastAttemptValueForDataset(query).contains(12L))
         assert(data.repartition(2, data("id")).queryExecution.executedPlan.nodeName ==
           "AdaptiveSparkPlan")
+      }
+    }
+  }
+
+  test("SPARK-63032: tail and take retain last-attempt metrics above the exchange") {
+    withCluster(2) { spark =>
+      for (tail <- Seq(true, false); enabled <- Seq(false, true)) {
+        withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> enabled.toString) {
+          val metric = SQLLastAttemptMetrics.createMetric(spark.sparkContext, "result rows")
+          val counted = udf { id: Long =>
+            metric.add(1)
+            id
+          }.asNondeterministic()
+          val source = spark.range(0, 24, 1, 2)
+          val df = source.repartition(2, source("id")).select(counted(source("id")))
+          val qe = df.queryExecution
+          val plan = qe.executedPlan
+          assert(plan.isInstanceOf[PipelinedShuffleResultExec] == enabled)
+          // Like tailToPython, submit the partial action on the original QueryExecution.
+          val rows = SQLExecution.withNewExecutionId(qe) {
+            if (tail) plan.executeTail(100) else plan.executeTake(100)
+          }
+          assert(rows.map(_.getLong(0)).sorted.sameElements(0L until 24L))
+          assert(metric.lastAttemptValueForDataset(df) == Some(24L))
+        }
       }
     }
   }
@@ -1666,6 +1695,68 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
     }
   }
 
+  test("SPARK-63032: sizing a rejected scan leaves catalog partition listing lazy") {
+    withCluster(2) { spark =>
+      withSQLConf(
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+          SQLConf.HIVE_MANAGE_FILESOURCE_PARTITIONS.key -> "true",
+          SQLConf.SINGLE_TASK_EXECUTION_ENABLED.key -> "false") {
+        withTempDir { dir =>
+          spark.sql(s"""CREATE TABLE parts (id BIGINT, p INT) USING parquet
+                       |PARTITIONED BY (p) LOCATION '${dir.toURI}'""".stripMargin)
+          spark.sql("INSERT INTO parts PARTITION (p=1) SELECT 10L")
+          val extra = dir.toPath.resolve("extra")
+          spark.range(20, 21, 1, 1).write.parquet(extra.toString)
+
+          // Five readers alone exceed the four slots. The width estimate must not freeze
+          // the executing scan's listing before the first collect.
+          val queries = Seq(false, true).map { enabled =>
+            withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> enabled.toString) {
+              val df = spark.sql("SELECT /*+ REPARTITION(5, id) */ * FROM parts")
+              df.explain()
+              val plan = df.queryExecution.executedPlan
+              assert(!plan.isInstanceOf[PipelinedShuffleResultExec])
+              val Seq(scan) = plan.collect { case f: FileSourceScanExec => f }
+              assert(scan.relation.location.isInstanceOf[CatalogFileIndex])
+              df
+            }
+          }
+          spark.sql(s"ALTER TABLE parts ADD PARTITION (p=2) LOCATION '${extra.toUri}'")
+          queries.foreach { df =>
+            assert(df.collect().sortBy(_.getInt(1)).toSeq == Seq(Row(10L, 1), Row(20L, 2)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63032: first collect reports file count and bytes after capacity rejection") {
+    withCluster(2) { spark =>
+      withSQLConf(
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+          SQLConf.SINGLE_TASK_EXECUTION_ENABLED.key -> "false") {
+        withTempDir { dir =>
+          val path = dir.toPath.resolve("input").toString
+          spark.range(0, 12, 1, 1).write.parquet(path)
+          val data = spark.read.parquet(path)
+          val df = data.repartition(5, data("id"))
+          val plan = df.queryExecution.executedPlan
+          assert(!plan.isInstanceOf[PipelinedShuffleResultExec])
+          val Seq(scan) = plan.collect { case f: FileSourceScanExec => f }
+          // Dataset.collect resets metrics before execution, unlike a direct executeCollect.
+          assert(df.collect().map(_.getLong(0)).sorted.sameElements(0L until 12L))
+          spark.sparkContext.listenerBus.waitUntilEmpty(30000)
+          val store = spark.sharedState.statusStore
+          val Seq(execution) = store.executionsList().filter(_.queryId == df.queryExecution.queryId)
+          val metrics = store.executionMetrics(execution.executionId)
+          assert(metrics(scan.metrics("numFiles").id) == "1")
+          val size = Files.size(Path.of(new java.net.URI(data.inputFiles.head)))
+          assert(metrics(scan.metrics("filesSize").id) == Utils.bytesToString(size))
+        }
+      }
+    }
+  }
+
   test("file splits are computed at execution time when parallelism increases after planning") {
     withCluster(2) { spark =>
       withTempDir { dir =>
@@ -1728,6 +1819,141 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
           case f: FileSourceScanExec => f
         }
         assert(completedScan.inputRDD.getNumPartitions == 4)
+      }
+    }
+  }
+
+  private def withOneSlotOccupied(spark: ClassicSparkSession)(body: => Unit): Unit = {
+    withTempDir { dir =>
+      val started = dir.toPath.resolve("started")
+      val release = dir.toPath.resolve("release")
+      val pool = Executors.newSingleThreadExecutor()
+      try {
+        val blocker = pool.submit(new Callable[Unit] {
+          override def call(): Unit =
+            SlotBlocker.occupyOneSlot(spark.sparkContext, started.toString, release.toString)
+        })
+        try {
+          eventually(timeout(30.seconds)) { assert(Files.exists(started)) }
+          body
+        } finally {
+          Files.writeString(release, "go")
+          blocker.get(30, TimeUnit.SECONDS)
+        }
+      } finally {
+        pool.shutdownNow()
+      }
+    }
+  }
+
+  test("SPARK-63032: a sort-free window retains its prepared buckets on both action paths") {
+    checkBucketedWindow(orderedScan = true)
+  }
+
+  test("SPARK-63032: a window with a sort reads newly added bucket files on both action paths") {
+    checkBucketedWindow(orderedScan = false)
+  }
+
+  private def checkBucketedWindow(orderedScan: Boolean): Unit = {
+    withCluster(2) { spark =>
+      withSQLConf(
+          SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+          SQLConf.BUCKETING_ENABLED.key -> "true",
+          SQLConf.LEGACY_BUCKETED_TABLE_SCAN_OUTPUT_ORDERING.key -> orderedScan.toString) {
+        withTempDir { dir =>
+          spark.sql(s"""CREATE TABLE buckets (k BIGINT, v BIGINT) USING parquet
+                       |CLUSTERED BY (k) SORTED BY (k, v) INTO 2 BUCKETS
+                       |LOCATION '${dir.toURI}'""".stripMargin)
+          spark.sql("""INSERT INTO buckets
+                      |SELECT /*+ COALESCE(1) */ 0L, v FROM VALUES (0L), (2L) AS data(v)
+                      |""".stripMargin)
+          val query =
+            """SELECT /*+ REPARTITION(2, v) */ k, v,
+              |  row_number() OVER (PARTITION BY k ORDER BY v) AS rn FROM buckets""".stripMargin
+          val control = withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "false") {
+            val df = spark.sql(query)
+            assert(!df.queryExecution.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
+            df
+          }
+          val df = spark.sql(query)
+          val root = df.queryExecution.executedPlan.asInstanceOf[PipelinedShuffleResultExec]
+          assert(root.regularPlan.exists(_.isInstanceOf[SortExec]) == !orderedScan)
+          val Seq(scan) = root.regularPlan.collect { case f: FileSourceScanExec => f }
+          assert(scan.bucketedScan)
+          assert(scan.outputOrdering.nonEmpty == orderedScan)
+          val initialFiles = scan.relation.location.listFiles(Nil, Nil).flatMap(_.files)
+          assert(initialFiles.size == 1)
+          spark.sql("""INSERT INTO buckets
+                      |SELECT /*+ COALESCE(1) */ 0L, v FROM VALUES (1L), (3L) AS data(v)
+                      |""".stripMargin)
+          val currentFiles = scan.relation.location.listFiles(Nil, Nil).flatMap(_.files)
+          assert(currentFiles.size == 2)
+          val expectedFiles = if (orderedScan) initialFiles else currentFiles
+          val expected = control.collect().sortBy(_.getLong(1)).toSeq
+          if (orderedScan) {
+            assert(expected == Seq(Row(0L, 0L, 1), Row(0L, 2L, 2)))
+          } else {
+            assert(expected == Seq(Row(0L, 0L, 1), Row(0L, 1L, 2), Row(0L, 2L, 3), Row(0L, 3L, 4)))
+          }
+
+          def checkRanks(pipelined: Boolean): Unit = {
+            assert(df.collect().sortBy(_.getLong(1)).toSeq == expected)
+            assert(root.executedPlan ne root.regularPlan)
+            val Seq(exchange) = root.executedPlan.collect { case s: ShuffleExchangeExec => s }
+            assert(exchange.pipelined == pipelined)
+
+            // Only the first collect uses the original query ID. Identify each execution by
+            // its scan clone's accumulator, which must not be shared across actions.
+            val Seq(executedScan) = root.executedPlan.collect { case f: FileSourceScanExec => f }
+            val numFilesId = executedScan.metrics("numFiles").id
+            spark.sparkContext.listenerBus.waitUntilEmpty(30000)
+            val store = spark.sharedState.statusStore
+            val Seq(execution) = store.executionsList().filter { execution =>
+              execution.metrics.exists(_.accumulatorId == numFilesId)
+            }
+            val metrics = store.executionMetrics(execution.executionId)
+            assert(metrics(numFilesId) == expectedFiles.size.toString)
+            assert(metrics(executedScan.metrics("filesSize").id) ==
+              Utils.bytesToString(expectedFiles.map(_.getLen).sum))
+          }
+          checkRanks(pipelined = true)
+          withOneSlotOccupied(spark) { checkRanks(pipelined = false) }
+        }
+      }
+    }
+  }
+
+  test("prepared implicit-width range retains width across pipelined and fallback clones") {
+    withCluster(2) { spark =>
+      def prepare(readers: Int): DataFrame = {
+        withSQLConf(SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key -> "1") {
+          val df = spark.sql(
+            s"""SELECT /*+ REPARTITION($readers, id) */ id, row_number() OVER (ORDER BY id) AS rn
+               |FROM range(8)""".stripMargin)
+          assert(df.queryExecution.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
+          df
+        }
+      }
+
+      val pipelinedDf = prepare(2)
+      val fallbackDf = prepare(3)
+      withSQLConf(SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key -> "2") {
+        val pipelinedRanks = pipelinedDf.collect().sortBy(_.getLong(0)).map(_.getInt(1))
+        assert(pipelinedRanks.sameElements(1 to 8))
+        val pipelinedExchanges = collect(pipelinedDf.queryExecution.executedPlan) {
+          case s: ShuffleExchangeExec => s
+        }
+        assert(pipelinedExchanges.nonEmpty && pipelinedExchanges.forall(_.pipelined))
+
+        // One prepared slice plus three readers no longer fit with a slot occupied.
+        withOneSlotOccupied(spark) {
+          val fallbackRanks = fallbackDf.collect().sortBy(_.getLong(0)).map(_.getInt(1))
+          assert(fallbackRanks.sameElements(1 to 8))
+          val fallbackExchanges = collect(fallbackDf.queryExecution.executedPlan) {
+            case s: ShuffleExchangeExec => s
+          }
+          assert(fallbackExchanges.nonEmpty && !fallbackExchanges.exists(_.pipelined))
+        }
       }
     }
   }
@@ -1993,4 +2219,21 @@ private[exchange] class NonStreamingPipelinedShuffleManager extends PipelinedShu
     throw new UnsupportedOperationException
   override def unregisterShuffle(shuffleId: Int): Boolean = false
   override def stop(): Unit = ()
+}
+
+
+private object SlotBlocker {
+  def occupyOneSlot(
+      sc: org.apache.spark.SparkContext,
+      startedPath: String,
+      releasePath: String): Unit = {
+    sc.parallelize(Seq(1), 1).foreach { _ =>
+      Files.writeString(Path.of(startedPath), "ready")
+      val release = Path.of(releasePath)
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+      while (!Files.exists(release) && System.nanoTime() < deadline) {
+        Thread.sleep(25)
+      }
+    }
+  }
 }
