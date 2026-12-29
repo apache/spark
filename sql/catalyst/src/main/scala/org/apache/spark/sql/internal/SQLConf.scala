@@ -8734,6 +8734,18 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE =
+    buildConf("spark.sql.legacy.keepNestedNotNullInInferredVariableType")
+      .internal()
+      .doc("When true, a variable that is declared without a data type, and a variable of a FOR " +
+        "loop, keeps the NOT NULL fields, array elements and map values of the type of its " +
+        "default or column. Assigning a value with a NULL there fails. When false, all fields, " +
+        "array elements and map values of such a variable can be NULL.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_LOOSE_UPCAST = buildConf("spark.sql.legacy.doLooseUpcast")
     .internal()
     .doc("When true, the upcast will be loose and allows string to atomic types.")

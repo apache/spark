@@ -24,7 +24,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver.DefaultValueFillMode.{FILL, NONE, RECURSE}
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
+import org.apache.spark.sql.catalyst.expressions.objects.{AssertNestedNotNull, AssertNotNull}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -87,17 +87,28 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
     val resolved: Seq[NamedExpression] = {
       outputColumns.zip(expected).map { case (inputColumn, expectedVariable) =>
-        if (DataTypeUtils.sameType(inputColumn.dataType, expectedVariable.dataType)) {
+        val target = expectedVariable.dataType
+        val sameType = DataTypeUtils.sameType(inputColumn.dataType, target)
+        if (sameType && DataType.equalsIgnoreNameAndCompatibleNullability(
+            inputColumn.dataType, target)) {
           inputColumn
         } else {
-          // SET VAR always uses the ANSI store assignment policy
-          val cast = Cast(
-            inputColumn,
-            expectedVariable.dataType,
-            Option(conf.sessionLocalTimeZone),
-            ansiEnabled = true)
-          Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, conf)
-          newAlias(cast, expectedVariable.identifier.name)
+          val name = expectedVariable.identifier.name
+          val value = AssertNestedNotNull.assign(target, Seq(name)) { nullableTarget =>
+            if (sameType) {
+              // Only the check for NULL is needed.
+              inputColumn
+            } else {
+              // SET VAR always uses the ANSI store assignment policy
+              val cast = Cast(
+                inputColumn,
+                nullableTarget,
+                Option(conf.sessionLocalTimeZone),
+                ansiEnabled = true)
+              Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, conf)
+            }
+          }
+          newAlias(value, name)
         }
       }
     }
