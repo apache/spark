@@ -24,7 +24,7 @@ import org.apache.arrow.vector.types.pojo.ArrowType
 
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoder
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.LocalTimeEncoder
-import org.apache.spark.sql.catalyst.util.{FractionTimeFormatter, SparkDateTimeUtils, TimeFormatter}
+import org.apache.spark.sql.catalyst.util.{FractionTimeFormatter, TimeFormatter}
 import org.apache.spark.sql.types.{DataType, TimeType}
 
 /**
@@ -81,9 +81,9 @@ class TimeTypeApiOps(val t: TimeType) extends TypeApiOps {
       case c: Int => c.toLong
     })
 
-  override def formatExternal(value: Any): Option[String] = {
-    val nanos = SparkDateTimeUtils.localTimeToNanos(value.asInstanceOf[LocalTime])
-    Some(timeFormatter.format(nanos))
+  override def formatExternal(value: Any): Option[String] = value match {
+    case time: LocalTime => Some(timeFormatter.format(time))
+    case _ => None
   }
 
   override def thriftTypeName: Option[String] = Some("STRING_TYPE")
