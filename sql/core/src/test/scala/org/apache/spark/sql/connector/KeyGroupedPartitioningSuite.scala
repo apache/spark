@@ -131,6 +131,30 @@ abstract class KeyGroupedPartitioningSuiteBase extends DistributionAndOrderingSu
       .flatMap(stage => inStage(stage.child))
   }
 
+  protected def selectWithMergeJoinHint(t1: String, t2: String): String = {
+    s"SELECT /*+ MERGE($t1, $t2) */ "
+  }
+
+  protected def collectAllShuffles(plan: SparkPlan): Seq[ShuffleExchangeLike] = {
+    collect(plan) {
+      case s: ShuffleExchangeExec => s
+    }
+  }
+
+  protected def collectAllGroupPartitions(plan: SparkPlan): Seq[GroupPartitionsExec] = {
+    collect(plan) {
+      case g: GroupPartitionsExec => g
+    }
+  }
+
+  /** Every `KeyedPartitioning` these nodes report, flattening partitioning collections. */
+  protected def keyedPartitioningsOf(
+      nodes: Seq[SparkPlan]): Seq[physical.KeyedPartitioning] = {
+    nodes.map(_.outputPartitioning)
+      .flatMap(physical.PartitioningCollection.flatten)
+      .collect { case kp: physical.KeyedPartitioning => kp }
+  }
+
 }
 
 /**
@@ -2099,10 +2123,6 @@ class KeyGroupedPartitioningSuite
     appender.loggingEvents.toSeq
   }
 
-  private def selectWithMergeJoinHint(t1: String, t2: String): String = {
-    s"SELECT /*+ MERGE($t1, $t2) */ "
-  }
-
   private def createJoinTestDF(
       keys: Seq[(String, String)],
       extraColumns: Seq[String] = Nil,
@@ -2210,9 +2230,13 @@ class KeyGroupedPartitioningSuite
         assert(collectAllShuffles(joins.head).isEmpty,
           "should not add shuffle for both sides of the join")
         val sides = Seq(joins.head.left, joins.head.right).map(collectAllGroupPartitions)
-        val distributed = sides.map(_.map(_.distributePartitions))
+        val distributed = sides.map(_.map { g =>
+          val modes = g.expectedKeySpecs.map(_.distribute).distinct
+          assert(modes.size <= 1, s"expected a uniform per-key distribute mode, got $modes")
+          modes.headOption.getOrElse(false)
+        })
         assert(distributed == Seq(Seq(expectedLeftDistributed), Seq(false)),
-          s"left/right distributePartitions with partially clustered $partiallyClustered: " +
+          s"left/right distribute modes with partially clustered $partiallyClustered: " +
             distributed)
         val numPartitions = sides.flatten.map(_.outputPartitioning.numPartitions)
         assert(numPartitions == Seq(expectedNumPartitions, expectedNumPartitions),
@@ -2400,32 +2424,12 @@ class KeyGroupedPartitioningSuite
         Row("bbb", 20, 250.0), Row("bbb", 20, 350.0), Row("ccc", 30, 400.50)))
   }
 
-  protected def collectAllShuffles(plan: SparkPlan): Seq[ShuffleExchangeLike] = {
-    collect(plan) {
-      case s: ShuffleExchangeExec => s
-    }
-  }
-
-  protected def collectAllGroupPartitions(plan: SparkPlan): Seq[GroupPartitionsExec] = {
-    collect(plan) {
-      case g: GroupPartitionsExec => g
-    }
-  }
-
   /** The first node under `plan` that is not a codegen wrapper or the scan's projection. */
   protected def unwrapWrappers(plan: SparkPlan): SparkPlan = plan match {
     case w: WholeStageCodegenExec => unwrapWrappers(w.child)
     case i: InputAdapter => unwrapWrappers(i.child)
     case p: ProjectExec => unwrapWrappers(p.child)
     case other => other
-  }
-
-  /** Every `KeyedPartitioning` these nodes report, flattening partitioning collections. */
-  protected def keyedPartitioningsOf(
-      nodes: Seq[SparkPlan]): Seq[physical.KeyedPartitioning] = {
-    nodes.map(_.outputPartitioning)
-      .flatMap(physical.PartitioningCollection.flatten)
-      .collect { case kp: physical.KeyedPartitioning => kp }
   }
 
   /** Reads one metric of a plan-graph node back from the status store values. */
@@ -3059,7 +3063,8 @@ class KeyGroupedPartitioningSuite
         assert(collectShuffles(plan).isEmpty,
           "storage-partitioned join should be kept, not shuffled")
         val gpes = collectGroupPartitions(plan)
-        assert(gpes.flatMap(_.ungroupingOrigin).toSet == Set(SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN),
+        assert(keyedPartitioningsOf(gpes).flatMap(_.ungroupingOrigins).flatten.toSet ==
+          Set(SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN),
           s"one side spreads and the other repeats:\n$plan")
         assert(gpes.forall(_.reducers.isEmpty),
           s"a same-function pair is admitted without reducing under partial clustering:\n$plan")
@@ -4775,9 +4780,10 @@ class KeyGroupedPartitioningSuite
         val plan = df.queryExecution.executedPlan
         assert(collectAllShuffles(plan).isEmpty, s"the pair is storage-partitioned:\n$plan")
         val groupings = collectAllGroupPartitions(plan)
-          .map(g => (g.joinKeyPositions, g.ungroupingOrigin))
-        assert(groupings.toSet === Set((None, Some(SPLIT_FOR_JOIN)),
-          (Some(Seq(1, 0)), Some(REPLICATED_FOR_JOIN))),
+          .map(g => (g.joinKeyPositions,
+            keyedPartitioningsOf(Seq(g)).flatMap(_.ungroupingOrigins).flatten.toSet))
+        assert(groupings.toSet === Set((None, Set(SPLIT_FOR_JOIN)),
+          (Some(Seq(1, 0)), Set(REPLICATED_FOR_JOIN))),
           s"`l` is spread and the reordered `r` is repeated:\n$plan")
         assert(satisfiesRequirements(plan))
       }
@@ -4807,8 +4813,9 @@ class KeyGroupedPartitioningSuite
         val plan = df.queryExecution.executedPlan
         assert(collectAllShuffles(plan).isEmpty, s"the pair is storage-partitioned:\n$plan")
         val groupings = collectAllGroupPartitions(plan)
-        assert(groupings.map(g => (g.joinKeyPositions, g.ungroupingOrigin)).toSet ===
-          Set((None, Some(REPLICATED_FOR_JOIN)), (Some(Seq(1, 0)), Some(SPLIT_FOR_JOIN))),
+        assert(groupings.map(g => (g.joinKeyPositions,
+          keyedPartitioningsOf(Seq(g)).flatMap(_.ungroupingOrigins).flatten.toSet)).toSet ===
+          Set((None, Set(REPLICATED_FOR_JOIN)), (Some(Seq(1, 0)), Set(SPLIT_FOR_JOIN))),
           s"`l` is repeated and the reordered `r` is spread:\n$plan")
         // Key (1, 2) holds three of `r`'s splits, so the expected counts give four partitions in
         // all; reading `r`'s own column order would count one for that key and fail here.
@@ -10874,10 +10881,10 @@ class KeyGroupedPartitioningSuite
              |""".stripMargin)
         val simpleAndExtendedKeyword =
           s"GroupPartitions JoinKeyPositions: [0] ExpectedPartitionKeys: $expectedKeys " +
-          "Reducers: [BucketReducer(2)] DistributePartitions: false SortedMerge: false"
+          "Reducers: [BucketReducer(2)] DistributesAnyKey: false SortedMerge: false"
         val formattedKeyword =
           s"Arguments: JoinKeyPositions: [0], ExpectedPartitionKeys: $expectedKeys, " +
-          "Reducers: [BucketReducer(2)], DistributePartitions: false, SortedMerge: false"
+          "Reducers: [BucketReducer(2)], DistributesAnyKey: false, SortedMerge: false"
         checkKeywordsExistsInExplain(df, SimpleMode, simpleAndExtendedKeyword)
         checkKeywordsExistsInExplain(df, ExtendedMode, simpleAndExtendedKeyword)
         checkKeywordsExistsInExplain(df, FormattedMode, formattedKeyword)
@@ -14945,7 +14952,9 @@ class KeyGroupedPartitioningSuite
         s"FROM testcat.ns.$items i JOIN testcat.ns.$purchases p ON p.item_id = i.id")
       val plan = df.queryExecution.executedPlan
 
-      val distributing = collectAllGroupPartitions(plan).filter(_.distributePartitions)
+      val distributing = collectAllGroupPartitions(plan).filter {
+        _.expectedKeySpecs.exists(_.distribute)
+      }
       assert(distributing.nonEmpty, "this test needs a distributing GroupPartitionsExec")
       val keyed = keyedPartitioningsOf(distributing)
       assert(keyed.nonEmpty && keyed.forall(_.isCollapsed),
@@ -17245,9 +17254,12 @@ class KeyGroupedPartitioningSuite
       // below it hold the two complementary stamps.
       val joins = collect(plan) { case j: ShuffledJoin => j }
       assert(joins.nonEmpty, s"test setup: a storage-partitioned chain:\n$plan")
-      assert(joins.forall(j => keyedPartitioningsOf(Seq(j)).forall(_.ungroupingOrigin.isEmpty)),
+      assert(joins.forall(j => keyedPartitioningsOf(Seq(j)).forall(_.ungroupingOrigins.isEmpty)),
         s"a zipped pair reports no claim of its own:\n$plan")
-      val origins = collectAllGroupPartitions(plan).flatMap(_.ungroupingOrigin).distinct
+      val origins = collectAllGroupPartitions(plan)
+        .flatMap(g => PartitioningCollection.representativeOf(g.outputPartitioning)
+          .flatMap(_.ungroupingOrigins).getOrElse(Nil))
+        .distinct
       assert(origins.contains(SPLIT_FOR_JOIN) && origins.contains(REPLICATED_FOR_JOIN),
         s"one side spreads and the other repeats, got $origins:\n$plan")
       assert(collect(df.queryExecution.executedPlan) { case r: AQEShuffleReadExec => r }
@@ -17421,12 +17433,12 @@ class KeyGroupedPartitioningSuite
       val joins = collect(plan) { case j: ShuffledJoin => j }
       assert(joins.size == 1, s"test setup: one storage-partitioned join:\n$plan")
       assert(keyedPartitioningsOf(Seq(joins.head)).exists(k =>
-        !k.isGrouped && k.ungroupingOrigin.contains(SPLIT_FOR_JOIN)),
+        !k.isGrouped && k.ungroupingOrigins.exists(_.contains(SPLIT_FOR_JOIN))),
         s"test setup: the join reports its spread side verbatim:\n$plan")
       assert(collectAllGroupPartitions(plan).exists(g =>
         g.child.collectFirst { case _: SortMergeJoinExec => () }.isDefined &&
           (g.outputPartitioning match {
-            case k: KeyedPartitioning => k.isGrouped && k.ungroupingOrigin.isEmpty
+            case k: KeyedPartitioning => k.isGrouped && k.ungroupingOrigins.isEmpty
             case _ => false
           })),
         s"the aggregate's side is grouped over the join:\n$plan")

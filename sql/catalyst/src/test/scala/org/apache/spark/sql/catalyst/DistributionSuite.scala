@@ -536,11 +536,18 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
         s"keyedpartitioning($x, [[1], [2], [3], [4], [5], [6], ... 6 more fields], " +
           "true, false, HASH_ROUTING)")
 
-      // Both origins take a slot each.
-      val stamped = marked.withLayout(_.copy(ungroupingOrigin = Some(SPLIT_FOR_JOIN)))
+      // A shared role takes one field, just like the routing marker.
+      val stamped = marked.withLayout(_.copy(
+        ungroupingOrigins = Some(Seq(SPLIT_FOR_JOIN))))
       assert(stamped.toString ==
         s"keyedpartitioning($x, [[1], [2], [3], [4], [5], ... 7 more fields], " +
           "true, false, HASH_ROUTING, SPLIT_FOR_JOIN)")
+      val mixed = marked.withLayout(_.copy(ungroupingOrigins = Some(
+        Seq.fill(4)(SPLIT_FOR_JOIN) ++ Seq.fill(8)(REPLICATED_FOR_JOIN))))
+      assert(mixed.toString ==
+        s"keyedpartitioning($x, [[1], [2], [3], [4], [5], ... 7 more fields], " +
+          "true, false, HASH_ROUTING, List(SPLIT_FOR_JOIN, SPLIT_FOR_JOIN, " +
+          "SPLIT_FOR_JOIN, SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN, ... 7 more fields))")
 
       // The expressions take a slot each too.
       val y = AttributeReference("y", IntegerType)()

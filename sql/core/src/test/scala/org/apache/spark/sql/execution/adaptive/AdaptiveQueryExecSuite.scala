@@ -5852,10 +5852,11 @@ class AdaptiveQueryExecSuite
     // `EnsureRequirements` asks a `UnionExec` what it reports, and `StampUnionDecisions` freezes
     // that answer so every rule below it and the execution read what the exchanges were planned
     // against. `SnapshotUnionPreparationConf` has to run first, or the value the stamp reads
-    // is whatever `conf` says by then rather than the one `EnsureRequirements` saw. Shuffle
-    // push-down runs under that snapshot before the stamp fixes the rebuilt unions. An injected
-    // rule cannot land between these preparation rules, but an edit to the list can. AQE builds
-    // its own list, and `UnionCodegenSuite` covers the one `QueryExecution` builds when AQE is off.
+    // is whatever `conf` says by then rather than the one `EnsureRequirements` saw. The two sit
+    // around `EnsureRequirements`, its skew optimization and the shuffle push-down, which runs
+    // under that snapshot before the stamp fixes the rebuilt unions. An injected rule cannot land
+    // between these preparation rules, but an edit to the list can. AQE builds its own list, and
+    // `UnionCodegenSuite` covers the one `QueryExecution` builds when AQE is off.
     withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
       // The repartition exchanges are what bring AQE in, with the aggregate's distribution
       // requirement as a second reason: `InsertAdaptiveSparkPlan` tests for either and leaves a
@@ -5879,9 +5880,13 @@ class AdaptiveQueryExecSuite
       assert(snapshot >= 0 && snapshot == ensureRequirements - 1,
         s"expected the conf snapshot right before EnsureRequirements at $ensureRequirements, " +
           s"got $snapshot")
+      val skew = rules.indexWhere(
+        _.isInstanceOf[org.apache.spark.sql.execution.OptimizeSkewedKeyGroups])
+      assert(skew == ensureRequirements + 1,
+        s"expected the skew optimization after EnsureRequirements, got $skew")
       val pushDown = rules.indexWhere(_.isInstanceOf[PushDownShuffleExchangeThroughUnion])
-      assert(pushDown == ensureRequirements + 1,
-        s"expected shuffle push-down after EnsureRequirements, got $pushDown")
+      assert(pushDown == skew + 1,
+        s"expected shuffle push-down after the skew optimization at $skew, got $pushDown")
       assert(stamps.headOption.contains(pushDown + 1),
         s"expected the union stamp after shuffle push-down at $pushDown, got $stamps")
       assert(stamps.last == rules.length - 1,
