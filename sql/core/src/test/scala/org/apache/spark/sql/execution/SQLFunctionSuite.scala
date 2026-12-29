@@ -1036,7 +1036,8 @@ class SQLFunctionSuite extends SharedSparkSession {
           }
           val zero = "named_struct('a', 0)"
           val e = intercept[SparkThrowable with Throwable] {
-            sql("WITH c AS (SELECT object('u', f_result(nullif(i, 1))) AS o, rand() AS r FROM obj_view) " +
+            sql("WITH c AS (SELECT object('u', f_result(nullif(i, 1))) AS o, rand() AS r " +
+              "FROM obj_view) " +
               s"SELECT coalesce(p.o.u, $zero).a IS NULL FROM c p JOIN c q ON p.r = q.r").collect()
           }
           checkError(

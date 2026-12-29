@@ -237,17 +237,19 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * warning message if it has char or varchar types
    */
   def replaceCharVarcharWithStringForCast(dt: DataType): DataType = {
-    // standardSemantics takes precedence over legacy charVarcharAsString.
-    if (SQLConf.get.charVarcharAsString && !SQLConf.get.charVarcharStandardSemantics) {
-      replaceCharVarcharWithString(dt)
-    } else if (hasCharVarchar(dt) && !SQLConf.get.charVarcharFirstClassTypes) {
-      logWarning(log"The Spark cast operator does not support char/varchar type and simply treats" +
-        log" them as string type. Please use string type directly to avoid confusion. Otherwise," +
-        log" you can set ${MDC(CONFIG, SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key)} " +
-        log"to true, so that Spark treat them as string type as same as Spark 3.0 and earlier")
-      replaceCharVarcharWithString(dt)
-    } else {
+    // First-class CHAR/VARCHAR types take precedence over legacy charVarcharAsString.
+    if (SQLConf.get.charVarcharFirstClassTypes || !hasCharVarchar(dt)) {
       dt
+    } else {
+      if (!SQLConf.get.charVarcharAsString) {
+        logWarning(log"The Spark cast operator does not support char/varchar type and simply " +
+          log"treats them as string type. Please use string type directly to avoid confusion. " +
+          log"Otherwise, you can set ${MDC(CONFIG, SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key)} " +
+          log"to true, so that Spark treat them as string type as same as Spark 3.0 and earlier")
+      }
+      // Unlike `replaceCharVarcharWithString`, this also replaces the attributes of an OBJECT. A
+      // table column keeps them, so that a write to it still checks their length.
+      DataType.replaceCharVarcharWithCollationPreservingString(dt)
     }
   }
 

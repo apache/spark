@@ -2394,6 +2394,7 @@ class SessionCatalog(
           p => p.getDefault() match {
             case Some(defaultExpr) =>
               val parsed = StoredSqlText.withStoredText(parseDefault(defaultExpr, parser))
+              parsed.foreach(Cast.recordCaseSensitivity(_, functionConf))
               // This cast is needed to ensure the default value is of the target data type.
               InputParameter(p.name, Some(bindValue(parsed, p.name, p.dataType, functionConf)))
             case None =>

@@ -3678,6 +3678,12 @@
     ],
     "sqlState" : "22004"
   },
+  "GRAPH_PARAMETER_TYPE_MISMATCH" : {
+    "message" : [
+      "The <parameter> of <operation> must have the type <expectedType>, but it has the type <actualType>."
+    ],
+    "sqlState" : "42K09"
+  },
   "GRAPH_PROPERTIES_KEY_TYPE_MISMATCH" : {
     "message" : [
       "The key column <columnName> of the <dataFrameKind> DataFrame has the type <actualType>, but the graph uses the type <expectedType> for this column."
@@ -11098,6 +11104,11 @@
       "UPDATE_COLUMN_NULLABILITY" : {
         "message" : [
           "Update column nullability for MySQL and MS SQL Server."
+        ]
+      },
+      "WINDOW_PARTITION_BY_OBJECT" : {
+        "message" : [
+          "Cannot use expressions that contain OBJECT values in the PARTITION BY clause of a window, but the type of expression <expr> is <dataType>."
         ]
       },
       "WRITE_FOR_BINARY_SOURCE" : {

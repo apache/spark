@@ -70,4 +70,10 @@ private[spark] class ActiveJob(
   val finished = Array.fill[Boolean](numPartitions)(false)
 
   var numFinished = 0
+
+  /**
+   * Whether a failure of this job's pipelined group observed a lost executor while the failure was
+   * classified, preserved across any deferral caused by another dependent job.
+   */
+  private[scheduler] var pipelinedGroupLost = false
 }

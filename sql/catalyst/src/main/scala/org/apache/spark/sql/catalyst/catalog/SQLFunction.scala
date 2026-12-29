@@ -239,6 +239,9 @@ object SQLFunction {
       val props = mapper.readValue(blob, classOf[Map[String, String]])
       fromProps(props, function.identifier, parser)
     } catch {
+      // The function uses a type, such as OBJECT, for which the parser reports that it is disabled
+      // in this session. The function is not corrupted.
+      case e: SparkException if e.getCondition == "FEATURE_NOT_ENABLED" => throw e
       case e: Exception =>
         throw new AnalysisException(
           errorClass = "CORRUPTED_CATALOG_FUNCTION",
@@ -257,6 +260,7 @@ object SQLFunction {
       val props = mapper.readValue(info.getUsage, classOf[Map[String, String]])
       fromProps(props, FunctionIdentifier(info.getName, Option(info.getDb)), parser)
     } catch {
+      case e: SparkException if e.getCondition == "FEATURE_NOT_ENABLED" => throw e
       case e: Exception =>
         throw new AnalysisException(
           errorClass = "CORRUPTED_CATALOG_FUNCTION",
