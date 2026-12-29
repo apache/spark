@@ -542,7 +542,7 @@ SELECT o.s = c
 SELECT arr[0].s = 'a', element_at(arr, 1).s = 'a', coalesce(arr[0], arr[0]).s = 'a'
   FROM (SELECT array(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE))) AS arr);
 
--- ASSERT ERROR: combining whole OBJECT values with different collations reports the operator mismatch.
+-- ASSERT: whole OBJECT values with different collations follow the precedence rules of STRING.
 SELECT coalesce(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)), object('s', 'x'));
 
 -- ASSERT: OBJECT casts to STRING like a STRUCT.

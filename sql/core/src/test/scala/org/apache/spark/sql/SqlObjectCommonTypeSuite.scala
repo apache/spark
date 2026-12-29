@@ -370,19 +370,6 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
         ).foreach { case (value, default) =>
           checkFails(query(value, default), "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
         }
-        checkFails(query("'x' COLLATE UTF8_LCASE", "object('a', 'x' COLLATE UNICODE)"),
-          "COLLATION_MISMATCH.EXPLICIT")
-        withTempView("strings") {
-          sql("CREATE TEMPORARY VIEW strings AS SELECT 'x' COLLATE UTF8_LCASE AS l, " +
-            "'x' COLLATE UNICODE AS u")
-          // The default gets the collation of the value.
-          Seq("u" -> "x", "'zz'" -> "zz").foreach { case (default, expected) =>
-            checkQuery(
-              s"SELECT lag(object('a', l), 1, object('a', $default)) OVER (ORDER BY l) " +
-                "FROM strings",
-              a(StringType("UTF8_LCASE"), nullable = false), Row(expected))
-          }
-        }
         // A timestamp with nanoseconds does not lose digits or its time of day.
         withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
           val nanos = "TIMESTAMP_NTZ'2020-05-05 10:11:12.123456789'"
@@ -391,6 +378,65 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
               checkFails(query(value, s"object('a', $nanos)"),
                 "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
             }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62177: STRING attributes follow the collation rules of STRING") {
+    // Each query runs with STRINGs and with OBJECTs that contain them.
+    val wraps = Seq[(String => String, DataType => DataType, Any => Any)](
+      (identity, identity, identity),
+      (v => s"object('a', $v)", a(_, nullable = false), Row(_)))
+    val (lcase, unicode) = (StringType("UTF8_LCASE"), StringType("UNICODE"))
+    val (explicitLcase, explicitUnicode) = ("'x' COLLATE UTF8_LCASE", "'X' COLLATE UNICODE")
+    val collations = Seq(
+      ("l", "'X'", lcase),
+      ("l", "u", IndeterminateStringType),
+      ("l", explicitUnicode, unicode),
+      (explicitLcase, "u", lcase))
+
+    def checkAll(functions: Seq[((String, String) => String, String)]): Unit = {
+      for ((wrap, wrapType, wrapValue) <- wraps; (function, result) <- functions) {
+        def query(l: String, r: String): String =
+          s"SELECT ${function(wrap(l), wrap(r))} AS r FROM strings"
+        collations.foreach { case (l, r, collation) =>
+          checkQuery(query(l, r), wrapType(collation), wrapValue(result))
+        }
+        checkFails(query(explicitLcase, explicitUnicode), "COLLATION_MISMATCH.EXPLICIT")
+      }
+    }
+
+    withTempView("strings") {
+      sql("CREATE TEMPORARY VIEW strings AS SELECT 'x' COLLATE UTF8_LCASE AS l, " +
+        "'X' COLLATE UNICODE AS u, 1 AS id")
+      withEachAnalyzer {
+        checkAll(Seq(
+          ((l, r) => s"coalesce($l, $r)", "x"),
+          ((l, r) => s"IF(id = 2, $l, $r)", "X"),
+          ((l, r) => s"CASE WHEN id = 1 THEN $l ELSE $r END", "x"),
+          ((l, r) => s"array($l, $r)[1]", "X"),
+          ((l, r) => s"map(1, $l, 2, $r)[2]", "X"),
+          ((l, r) => s"concat(array($l), array($r))[1]", "X")))
+        wraps.foreach { case (wrap, _, _) =>
+          def query(l: String, op: String, r: String): String =
+            s"SELECT ${wrap(l)} $op (${wrap(r)}) FROM strings"
+          Seq("=", "<=>", "IN").foreach { op =>
+            checkQuery(query("l", op, "'X'"), BooleanType, true)
+            checkQuery(query("l", op, explicitUnicode), BooleanType, false)
+            checkFails(query("l", op, "u"), "INDETERMINATE_COLLATION_IN_EXPRESSION")
+            checkFails(query(explicitLcase, op, explicitUnicode), "COLLATION_MISMATCH.EXPLICIT")
+          }
+          checkFails(s"SELECT ${wrap("l")} FROM strings UNION ALL SELECT ${wrap("u")} FROM strings",
+            "INCOMPATIBLE_COLUMN_TYPE")
+        }
+      }
+      // The single-pass analyzer does not support these functions with an OVER clause.
+      Seq("true", "false").foreach { ansi =>
+        withObjectConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+          checkAll(Seq("lag", "lead").map { f =>
+            ((l: String, r: String) => s"$f($l, 1, $r) OVER (ORDER BY id)", "X")
+          })
         }
       }
     }
