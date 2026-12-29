@@ -3194,7 +3194,8 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .version("4.5.0")
       .doc("When true, Spark validates pushed-down JDBC joins if the dialect provides a " +
-        "zero-row query. If the remote database rejects it, Spark runs the join instead.")
+        "zero-row query, and runs the join itself if validation throws an error. SQL Server " +
+        "joins with a nonempty prepareQuery are then not pushed down.")
       .booleanConf
       .createWithDefault(true)
 
