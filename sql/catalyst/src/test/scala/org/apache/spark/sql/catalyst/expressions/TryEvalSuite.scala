@@ -17,7 +17,10 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.time.{Duration, LocalDate, LocalDateTime, LocalTime, Period, ZoneOffset}
+
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.CalendarInterval
@@ -208,6 +211,110 @@ class TryEvalSuite extends SparkFunSuite with ExpressionEvalHelper {
     val failingIntegral = Add(Literal(Int.MaxValue), Literal(1), EvalMode.ANSI)
     Seq(AbsOrNull(failingIntegral), NegateOrNull(failingIntegral)).foreach {
       expr => checkExceptionInExpression[ArithmeticException](expr, "ARITHMETIC_OVERFLOW")
+    }
+  }
+
+  // A child of the given type that raises an error when it is evaluated.
+  private def failingChild(dataType: DataType): Expression =
+    ElementAt(CreateArray(Seq(Literal.create(null, dataType))), Literal(5), failOnError = true)
+
+  private val failingChildError = "INVALID_ARRAY_INDEX_IN_ELEMENT_AT"
+
+  test("The datetime and interval arithmetic in the TRY mode raises only for its children") {
+    val utc = Some(ZoneOffset.UTC.getId)
+    val date = Literal(LocalDate.of(2024, 1, 10))
+    val timestamp = Literal.create(
+      DateTimeUtils.localDateTimeToMicros(LocalDateTime.of(2024, 1, 10, 0, 0)), TimestampType)
+    val maxYearMonth = Literal(Period.ofMonths(Int.MaxValue))
+    val maxDayTime = Literal(Duration.ofDays(106751991))
+    val calendarInterval = Literal(new CalendarInterval(Int.MaxValue, 0, 0))
+    // Each builds the expression in the TRY mode over a left and a right child that cannot fail,
+    // where the expression itself overflows or divides by zero.
+    val cases: Seq[(Expression, Expression, (Expression, Expression) => Expression)] = Seq(
+      (date, Literal(Int.MaxValue), DateAdd(_, _, nullOnError = true)),
+      (date, Literal(Int.MinValue), DateSub(_, _, nullOnError = true)),
+      (timestamp, maxDayTime, TimestampAddInterval(_, _, utc, nullOnError = true)),
+      (timestamp, calendarInterval, TimestampAddInterval(_, _, utc, nullOnError = true)),
+      (date, maxYearMonth, DateAddYMInterval(_, _, nullOnError = true)),
+      (timestamp, maxYearMonth, TimestampAddYMInterval(_, _, utc, nullOnError = true)),
+      (date, calendarInterval, DateAddInterval(_, _, utc, ansiEnabled = true, nullOnError = true)),
+      (Literal.create(Int.MaxValue, DateType), Literal.create(Int.MinValue, DateType),
+        SubtractDates(_, _, legacyInterval = false, nullOnError = true)),
+      (maxYearMonth, Literal(2), MultiplyYMInterval(_, _, nullOnError = true)),
+      (maxDayTime, Literal(200L), MultiplyDTInterval(_, _, nullOnError = true)),
+      (maxYearMonth, Literal(0), DivideYMInterval(_, _, nullOnError = true)),
+      (maxDayTime, Literal(0.0d), DivideDTInterval(_, _, nullOnError = true)),
+      (calendarInterval, Literal(2.0d),
+        MultiplyInterval(_, _, failOnError = true, nullOnError = true)),
+      (calendarInterval, Literal(0.0d),
+        DivideInterval(_, _, failOnError = true, nullOnError = true)),
+      (Literal(LocalTime.of(23, 0)), Literal(Duration.ofHours(2)),
+        TimeAddInterval(_, _, nullOnError = true)))
+    cases.foreach { case (left, right, f) =>
+      checkEvaluation(f(left, right), null)
+      Seq(f(failingChild(left.dataType), right), f(left, failingChild(right.dataType))).foreach {
+        e => checkExceptionInExpression[Exception](e, failingChildError)
+      }
+    }
+    // Without the TRY mode, the expression raises its own error.
+    checkExceptionInExpression[Exception](
+      DateAdd(date, Literal(Int.MaxValue)), "DATETIME_OVERFLOW")
+    checkExceptionInExpression[Exception](
+      DivideYMInterval(maxYearMonth, Literal(0)), "INTERVAL_DIVIDED_BY_ZERO")
+    // The TRY mode does not change a result that does not fail.
+    checkEvaluation(DateAdd(date, Literal(1), nullOnError = true), LocalDate.of(2024, 1, 11))
+    checkEvaluation(DivideYMInterval(Literal(Period.ofMonths(4)), Literal(2), nullOnError = true),
+      Period.ofMonths(2))
+  }
+
+  test("try_to_binary raises only for its arguments") {
+    Seq("hex" -> "GG", "base64" -> "a!").foreach { case (format, invalid) =>
+      val tryToBinary = (e: Expression) => new TryToBinary(e, Literal(format))
+      checkEvaluation(tryToBinary(Literal(invalid)), null)
+      checkExceptionInExpression[Exception](tryToBinary(failingChild(StringType)),
+        failingChildError)
+    }
+    checkEvaluation(new TryToBinary(Literal("YWJj"), Literal("base64")), "abc".getBytes)
+    checkEvaluation(new TryToBinary(Literal("abc"), Literal("invalidFormat")), null)
+  }
+
+  test("try_aes_decrypt raises only for its arguments") {
+    val input = Literal(Hex.unhex(
+      "6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210".getBytes))
+    val tryAesDecrypt = (input: Expression, key: Expression) =>
+      new TryAesDecrypt(input, key, Literal("GCM"), Literal("DEFAULT"), Literal(Array[Byte]()))
+    checkEvaluation(tryAesDecrypt(input, Literal("0000111122223333".getBytes)),
+      "Spark SQL".getBytes)
+    Seq("0000111122223334", "00001111").foreach { key =>
+      checkEvaluation(tryAesDecrypt(input, Literal(key.getBytes)), null)
+    }
+    Seq(tryAesDecrypt(failingChild(BinaryType), Literal("0000111122223333".getBytes)),
+        tryAesDecrypt(input, failingChild(BinaryType))).foreach { e =>
+      checkExceptionInExpression[Exception](e, failingChildError)
+    }
+  }
+
+  test("try_to_time raises only for its arguments") {
+    val tryToTime = (args: Seq[Expression]) =>
+      TryToTimeExpressionBuilder.build("try_to_time", args)
+    checkEvaluation(tryToTime(Seq(Literal("10:11:12"))), LocalTime.of(10, 11, 12))
+    checkEvaluation(tryToTime(Seq(Literal("foo"))), null)
+    checkEvaluation(tryToTime(Seq(Literal("10:11"), Literal("HH-mm"))), null)
+    Seq(Seq(failingChild(StringType)), Seq(Literal("10:11"), failingChild(StringType))).foreach {
+      args => checkExceptionInExpression[Exception](tryToTime(args), failingChildError)
+    }
+  }
+
+  test("try_make_timestamp_ntz of a date and a time raises only for its arguments") {
+    val tryMakeTimestampNTZ = (args: Seq[Expression]) =>
+      TryMakeTimestampNTZExpressionBuilder.build("try_make_timestamp_ntz", args)
+    val date = Literal(LocalDate.of(2024, 1, 10))
+    val time = Literal(LocalTime.of(10, 11, 12))
+    checkEvaluation(tryMakeTimestampNTZ(Seq(date, time)), LocalDateTime.of(2024, 1, 10, 10, 11, 12))
+    // A date far from the epoch overflows the microseconds of the timestamp.
+    checkEvaluation(tryMakeTimestampNTZ(Seq(Literal.create(Int.MaxValue, DateType), time)), null)
+    Seq(Seq(failingChild(DateType), time), Seq(date, failingChild(TimeType()))).foreach {
+      args => checkExceptionInExpression[Exception](tryMakeTimestampNTZ(args), failingChildError)
     }
   }
 }

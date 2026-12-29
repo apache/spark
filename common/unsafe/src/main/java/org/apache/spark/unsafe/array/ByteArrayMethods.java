@@ -85,6 +85,95 @@ public class ByteArrayMethods {
     return true;
   }
 
+  /**
+   * Returns the first relative offset p >= fromIndex where the raw bytes match target, or -1 if
+   * no raw byte match exists in [fromIndex, sourceLength - targetLength]. Callers must guarantee
+   * {@code fromIndex >= 0} and {@code targetLength > 0}.
+   */
+  public static int indexOf(
+      Object sourceBase, long sourceOffset, int sourceLength,
+      Object targetBase, long targetOffset, final int targetLength, int fromIndex) {
+    assert targetLength > 0 && fromIndex >= 0;
+    final int lastStart = sourceLength - targetLength;
+    if (fromIndex > lastStart) {
+      return -1;
+    }
+
+    int p = fromIndex;
+
+    // for architectures that support unaligned accesses, compare the boundary 8-byte words at a
+    // time and only check the middle bytes when targetLength > 16
+    if (unaligned && targetLength >= 8) {
+      final long prefix = Platform.getLong(targetBase, targetOffset);
+      final long suffix =
+          targetLength == 8 ? 0 : Platform.getLong(targetBase, targetOffset + targetLength - 8);
+      final int middleLength = targetLength - 16;
+      while (p <= lastStart) {
+        if (Platform.getLong(sourceBase, sourceOffset + p) != prefix) {
+          p += 1;
+          continue;
+        }
+        if (targetLength == 8) {
+          return p;
+        }
+        if (Platform.getLong(sourceBase, sourceOffset + p + targetLength - 8) != suffix) {
+          p += 1;
+          continue;
+        }
+        if (middleLength <= 0 || arrayEquals(
+            sourceBase, sourceOffset + p + 8, targetBase, targetOffset + 8, middleLength)) {
+          return p;
+        }
+        p += 1;
+      }
+      return -1;
+    }
+
+    // for targets of 4-7 bytes, compare the first and last ints
+    if (unaligned && targetLength >= 4) {
+      final int prefix = Platform.getInt(targetBase, targetOffset);
+      final int suffix =
+          targetLength == 4 ? 0 : Platform.getInt(targetBase, targetOffset + targetLength - 4);
+      while (p <= lastStart) {
+        if (Platform.getInt(sourceBase, sourceOffset + p) == prefix &&
+            (targetLength == 4 ||
+             Platform.getInt(sourceBase, sourceOffset + p + targetLength - 4) == suffix)) {
+          return p;
+        }
+        p += 1;
+      }
+      return -1;
+    }
+
+    // for targets of 2-3 bytes, compare the first and last shorts
+    if (unaligned && targetLength >= 2) {
+      final short prefix = Platform.getShort(targetBase, targetOffset);
+      final short suffix = targetLength == 2 ? 0 :
+          Platform.getShort(targetBase, targetOffset + targetLength - 2);
+      while (p <= lastStart) {
+        if (Platform.getShort(sourceBase, sourceOffset + p) == prefix &&
+            (targetLength == 2 ||
+             Platform.getShort(sourceBase, sourceOffset + p + targetLength - 2) == suffix)) {
+          return p;
+        }
+        p += 1;
+      }
+      return -1;
+    }
+
+    // this will finish off one-byte targets or targets on architectures without unaligned access
+    final byte first = Platform.getByte(targetBase, targetOffset);
+    while (p <= lastStart) {
+      if (Platform.getByte(sourceBase, sourceOffset + p) == first &&
+          (targetLength == 1 || arrayEquals(
+              sourceBase, sourceOffset + p, targetBase, targetOffset, targetLength))) {
+        return p;
+      }
+      p += 1;
+    }
+    return -1;
+  }
+
   public static boolean contains(byte[] arr, byte[] sub) {
     if (sub.length == 0) {
       return true;

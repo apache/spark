@@ -217,12 +217,11 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
     val valueString =
       if (value.scale < -MAX_PLAIN_STRING_TRAILING_ZEROS) value.toString else value.toPlainString
     new SparkArithmeticException(
-      errorClass = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+      errorClass = "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT",
       messageParameters = Map(
         "value" -> valueString,
         "precision" -> decimalPrecision.toString,
-        "scale" -> decimalScale.toString,
-        "config" -> toSQLConf("spark.sql.ansi.enabled")),
+        "scale" -> decimalScale.toString),
       context = getQueryContext(context),
       summary = getSummary(context))
   }
@@ -393,4 +392,38 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
         "configValue" -> "true"),
       cause = null)
   }
+
+  def checkObjectTypeEnabled(): Unit = {
+    if (!SqlApiConf.get.objectTypeEnabled) {
+      throw objectTypeNotEnabledError()
+    }
+  }
+
+  def objectTypeNotEnabledError(): Throwable = {
+    new SparkException(
+      errorClass = "FEATURE_NOT_ENABLED",
+      messageParameters = Map(
+        "featureName" -> "OBJECT type",
+        "configKey" -> "spark.sql.objectType.enabled",
+        "configValue" -> "true"),
+      cause = null)
+  }
+
+  def objectDuplicateAttributeError(attributeName: String, objectType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "OBJECT_DUPLICATE_ATTRIBUTE",
+      messageParameters = Map(
+        "attributeName" -> toSQLId(Seq(attributeName)),
+        "objectType" -> toSQLType(objectType)),
+      origin = CurrentOrigin.get)
+  }
+
+  def objectEmptyAttributeNameError(position: Int, objectType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "OBJECT_EMPTY_ATTRIBUTE_NAME",
+      messageParameters =
+        Map("attributePosition" -> position.toString, "objectType" -> toSQLType(objectType)),
+      origin = CurrentOrigin.get)
+  }
+
 }

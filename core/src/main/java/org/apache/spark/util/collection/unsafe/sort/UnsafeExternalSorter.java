@@ -884,11 +884,14 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
    * The spill files after the first one it reads are opened only when the iteration reaches
    * them, so the iterator holds one open spill reader at a time.
    *
-   * TODO: An iterator that its consumer stops reading before its end and drops without calling
-   * close() keeps the spill file it has open, with that file's read buffers, until the task
-   * completion listener closes it when the task ends. Closing such iterators in the consumers
-   * that drop them part way, such as the window frames and the sort-merge left semi, left anti
-   * and existence joins, is left to a follow-up.
+   * A caller that stops reading early must call {@code close()} if the iterator implements
+   * {@link Closeable}. Otherwise, the reader retains its open spill file and read buffers until
+   * the task completion listener closes it.
+   *
+   * The lead/lag, nth_value, sliding, sliding min/max, unbounded-preceding and segment-tree
+   * window frames close their previous cursors when preparing the next partition. For the last
+   * partition of a task, there is no subsequent {@code prepare()} call, so any spill readers
+   * still open on those cursors are released only at task completion.
    *
    * TODO: support forced spilling
    */

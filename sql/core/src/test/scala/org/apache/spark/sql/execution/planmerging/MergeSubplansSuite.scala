@@ -23,7 +23,7 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateNamedStruct, Expression, ExpressionSet, ExprId, GetStructField, GreaterThan, If, LessThan, Literal, Or, ScalarSubquery, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Ascending, Attribute, AttributeReference, CreateNamedStruct, Expression, ExpressionSet, ExprId, GetStructField, GreaterThan, If, LessThan, Literal, Not, Or, ScalarSubquery, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -2702,6 +2702,115 @@ class MergeSubplansSuite extends PlanTest {
     }
   }
 
+  /** Sums `column` over a scan of `table` that was passed `id > lower` and `id < upper`. */
+  private def conjunctionSubquery(
+      table: TestConjunctionReturningTable,
+      column: String,
+      lower: Int,
+      upper: Int): ScalarSubquery = {
+    val relation = DataSourceV2Relation.create(table, None, None)
+    val id = relation.output.find(_.name == "id").get
+    val attr = relation.output.find(_.name == column).get
+    val pushed = V2ScanRelationPushDown(
+      Project(Seq(id, attr), Filter(And(id > lower, id < upper), relation)))
+    ScalarSubquery(pushed.groupBy()(sum(attr).as(s"sum_$column")))
+  }
+
+  test("merge scans of a source that returns its filters as one conjunction") {
+    val table = new TestConjunctionReturningTable
+    val subqueries = Seq("a", "b").map(conjunctionSubquery(table, _, 0, 9))
+    // The source evaluates neither filter, so neither is a strict filter of its scan.
+    subqueries.foreach { subquery =>
+      assert(v2Scans(subquery.plan).head.pushedFilters.isEmpty)
+    }
+
+    val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
+    val scans = v2Scans(optimized)
+    assert(scans.size == 1, s"expected the scans to merge:\n$optimized")
+    val scan = scans.head
+    assert(scan.output.map(_.name).toSet == Set("id", "a", "b"))
+    assert(scan.pushedFilters.isEmpty)
+    // The merged plan still evaluates the returned conjunction above the scan.
+    val id = scan.output.find(_.name == "id").get
+    val conditions = optimized.collectWithSubqueries {
+      case Filter(condition, _: DataSourceV2ScanRelation) => condition
+    }
+    assert(conditions.nonEmpty && conditions.forall { condition =>
+      ExpressionSet(splitConjunctivePredicates(condition)) ==
+        ExpressionSet(Seq(id > 0, id < 9))
+    }, s"expected the filters above the merged scan:\n$optimized")
+  }
+
+  test("merge scans of a source that returns different filters as one conjunction each") {
+    // The source evaluates no filter, so the scans have no strict filter and differ only in the
+    // filters that Spark evaluates above them. They merge as other such scans do.
+    withSQLConf(
+        SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_ENABLED.key -> "true",
+        SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "true") {
+      val table = new TestConjunctionReturningTable
+      val subqueries =
+        Seq(conjunctionSubquery(table, "a", 0, 9), conjunctionSubquery(table, "b", 2, 5))
+      val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
+      val scans = v2Scans(optimized)
+      assert(scans.size == 1, s"expected the scans to merge:\n$optimized")
+      val scan = scans.head
+      assert(scan.output.map(_.name).toSet == Set("id", "a", "b"))
+      assert(scan.pushedFilters.isEmpty)
+      // The merged plan evaluates each returned conjunction for the aggregate of its subquery.
+      val id = scan.output.find(_.name == "id").get
+      val propagated = optimized.collectWithSubqueries {
+        case project: Project => project.projectList.collect {
+          case alias: Alias if alias.name.startsWith("propagatedFilter_") =>
+            alias.exprId -> ExpressionSet(splitConjunctivePredicates(alias.child))
+        }
+      }.flatten.toMap
+      val aggregates = optimized.collectWithSubqueries {
+        case aggregate: Aggregate => aggregate.aggregateExpressions.flatMap(_.collect {
+          case expression: AggregateExpression => expression
+        })
+      }.flatten
+      // The conjunction that filters the aggregate over each column.
+      val filters = aggregates.map { aggregate =>
+        val conjunction = aggregate.filter.collect {
+          case filter: Attribute => propagated.get(filter.exprId)
+        }.flatten
+        aggregate.aggregateFunction.references.head.name -> conjunction
+      }.toMap
+      assert(filters == Map(
+        "a" -> Some(ExpressionSet(Seq(id > 0, id < 9))),
+        "b" -> Some(ExpressionSet(Seq(id > 2, id < 5)))),
+        s"expected each aggregate to keep the conjunction of its subquery:\n$optimized")
+    }
+  }
+
+  test("do not merge scans of a source that returns a rewritten filter") {
+    // The source evaluates the filter on id and returns the two others as one rewritten filter.
+    // Spark cannot tell which filters such a scan enforces, and takes none as fully pushed. The
+    // scans enforce different filters on id, which nothing above them evaluates, so one scan
+    // cannot replace both.
+    val table = new TestRewritingTable
+    val subqueries = Seq("a" -> 0, "b" -> 5).map { case (column, lower) =>
+      val relation = DataSourceV2Relation.create(table, None, None)
+      val id = relation.output.find(_.name == "id").get
+      val a = relation.output.find(_.name == "a").get
+      val b = relation.output.find(_.name == "b").get
+      val attr = relation.output.find(_.name == column).get
+      val pushed = V2ScanRelationPushDown(
+        Project(Seq(id, a, b), Filter(And(And(id > lower, a > 0), b > 0), relation)))
+      ScalarSubquery(pushed.groupBy()(sum(attr).as(s"sum_$column")))
+    }
+    subqueries.foreach { subquery =>
+      assert(v2Scans(subquery.plan).head.pushedFilters.isEmpty)
+    }
+
+    val optimized = Optimize.execute(testRelation.select(subqueries: _*).analyze)
+    val evaluated = v2Scans(optimized).map(_.scan).collect {
+      case scan: TestV2Scan => scan.pushed
+    }
+    assert(evaluated.sortBy(_.mkString) == Seq(Seq("(id > 0)"), Seq("(id > 5)")),
+      s"expected each scan to keep the filter that it evaluates:\n$optimized")
+  }
+
   test("SPARK-40259: do not merge DSv2 scans when a pushdown is merge-blocking") {
     val sub1 = ScalarSubquery(v2ScanReading("a").groupBy()(sum($"a").as("sum_a")))
     val blockingScan = v2ScanReading("b").copy(mergeableScan = false)
@@ -3916,6 +4025,52 @@ private case class TestInferredFilterScan(schema: StructType, estimateInferred: 
   override def reflectsFullyPushedDownFilters(): Boolean = false
 
   override def useInferredFilterEstimation(): Boolean = estimateInferred
+}
+
+/** Evaluates no filter, and returns the filters that it is passed as one conjunction. */
+private class TestConjunctionReturningTable
+  extends TestV2Table(StructType(Seq("id", "a", "b").map(StructField(_, IntegerType)))) {
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+    new ScanBuilder with SupportsPushDownCatalystFilters with SupportsPushDownRequiredColumns {
+      private var requiredSchema = schema()
+
+      override def pruneColumns(schema: StructType): Unit = requiredSchema = schema
+
+      override def pushFilters(filters: Seq[Expression]): Seq[Expression] =
+        filters.reduceOption(And).toSeq
+
+      override def pushedFilters: Array[Predicate] = Array.empty
+
+      override def build(): Scan = TestV2Scan(requiredSchema)
+    }
+}
+
+/**
+ * Evaluates the filters on `id`, and returns the other filters that it is passed as one filter
+ * that is equivalent to their conjunction without being one: `NOT (NOT f1 OR NOT f2)` for the
+ * filters `f1` and `f2`. The scan records the filters that it evaluates.
+ */
+private class TestRewritingTable
+  extends TestV2Table(StructType(Seq("id", "a", "b").map(StructField(_, IntegerType)))) {
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+    new ScanBuilder with SupportsPushDownCatalystFilters with SupportsPushDownRequiredColumns {
+      private var requiredSchema = schema()
+      private var evaluated = Seq.empty[Expression]
+
+      override def pruneColumns(schema: StructType): Unit = requiredSchema = schema
+
+      override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+        val (onId, others) = filters.partition(_.references.forall(_.name == "id"))
+        evaluated = onId
+        others.map[Expression](Not(_)).reduceOption(Or(_, _)).map(Not(_)).toSeq
+      }
+
+      override def pushedFilters: Array[Predicate] = Array.empty
+
+      override def build(): Scan = TestV2Scan(requiredSchema, evaluated.map(_.sql))
+    }
 }
 
 /**

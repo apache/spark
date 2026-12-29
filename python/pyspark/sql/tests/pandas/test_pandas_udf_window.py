@@ -617,6 +617,24 @@ class WindowPandasUDFTestsMixin:
                 result = df.select(mean_udf(df["v"]).over(w)).first()[0]
                 assert result == 123
 
+    def test_partition_keys_with_different_bytes(self):
+        # Keys that are equal under their collation belong to the same partition.
+        df = self.spark.createDataFrame([("a", 1), ("A", 2), ("a", 3), ("b", 4)], ["s", "v"])
+        count_udf = self.pandas_agg_count_udf
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            for key in [
+                "s COLLATE UTF8_LCASE",
+                "struct(s COLLATE UTF8_LCASE)",
+                "object('s', s COLLATE UTF8_LCASE)",
+            ]:
+                with self.subTest(key=key):
+                    w = Window.partitionBy(sf.expr(key)).orderBy("v")
+                    unbounded = w.rowsBetween(Window.unboundedPreceding, Window.unboundedFollowing)
+                    result = df.select("v", count_udf("v").over(unbounded), count_udf("v").over(w))
+                    self.assertEqual(
+                        sorted(result.collect()), [(1, 3, 1), (2, 3, 2), (3, 3, 3), (4, 1, 1)]
+                    )
+
     def test_arrow_batch_slicing(self):
         df = self.spark.range(1000).select((sf.col("id") % 2).alias("key"), sf.col("id").alias("v"))
 

@@ -246,7 +246,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       condition: Option[Expression],
       eventTimeWatermarkForEviction: Option[Long],
       eventTimeWatermarkForLateEvents: Option[Long],
-      rules: JoinEvictionRules): JoinStateWatermarkPredicates = {
+      rules: JoinEvictionRules,
+      readWindowEnd: Boolean): JoinStateWatermarkPredicates = {
 
     // Perform assertions against multiple event time columns in the same DataFrame. This method
     // assumes there is only one event time column per each side (left / right) and it is not very
@@ -272,7 +273,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             keyOrdinal,
             oneSideJoinKeys(keyOrdinal).dataType,
             oneSideJoinKeys(keyOrdinal).nullable)
-          val expr = watermarkExpression(Some(keyExprWithWatermark), eventTimeWatermarkForEviction)
+          val expr = watermarkExpression(
+            Some(keyExprWithWatermark), eventTimeWatermarkForEviction, readWindowEnd)
           expr.map { e =>
             // V4 can skip keys at or below the previous watermark only if late-input filtering
             // rejects new rows in that range on this same key. A watermark on the other input's
@@ -307,14 +309,13 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             // A row can pass late-input filtering but already be eligible for eviction in this
             // batch: when the previous join-derived cutoff is ahead of the late-input watermark, a
             // new row can fall at or below that cutoff. So the V4 scan must start at or below the
-            // late-input watermark. Late-input filtering bounds only the event time, so a cutoff
-            // on another column always scans from the beginning. The caller gives a late-input
+            // late-input watermark. Late-input filtering bounds only the event time. A cutoff on
+            // another column, or on a cast, needs no start: the input is then evicted by a scan
+            // of its whole state, see SupportsEvictByValueScan. The caller gives a late-input
             // watermark only after the first micro-batch of a run, whose scan starts at the
             // beginning (SPARK-62038), and that watermark is the previous micro-batch's eviction
             // watermark in this run. That micro-batch evicted the event time up to its cutoff at
             // it, so the scan starts there, capped at the late-input watermark.
-            // An input evicted by a column other than its event time, or by a cast, gets no scan
-            // start: state format 4 evicts it by a scan of its whole state in every micro-batch.
             val prevStateValueWatermark = eventTimeWatermarkForLateEvents.filter { _ =>
               cast.isEmpty && eventTime.exists(_.semanticEquals(column))
             }.flatMap { lateWatermark =>
@@ -329,7 +330,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
             //  stored row's date in each eviction. The start of a day never decreases with the
             //  date, so `date <= d`, with d the latest date whose start of day in the cast's time
             //  zone is at or below the cutoff, computed once per micro-batch, evicts the same rows.
-            watermarkExpression(Some(eviction.evicted), Some(stateValueWatermark)).map { e =>
+            watermarkExpression(
+              Some(eviction.evicted), Some(stateValueWatermark), readWindowEnd).map { e =>
               JoinStateValueWatermarkPredicate(
                 e, stateValueWatermark, prevStateValueWatermark, conditionBoundsColumn = bounds)
             }
@@ -373,7 +375,8 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       rightKeys: Seq[Expression],
       condition: Option[Expression],
       eventTimeWatermarkForLateEvents: Option[Long],
-      useFirstEventTimeColumn: Boolean): (Option[Expression], Option[Expression]) = {
+      useFirstEventTimeColumn: Boolean,
+      readWindowEnd: Boolean): (Option[Expression], Option[Expression]) = {
     // The column the left input's late filter compares with the late-events watermark.
     val leftLateFiltered = WatermarkSupport.findEventTimeColumn(leftAttributes,
       allowMultipleEventTimeColumns = useFirstEventTimeColumn)
@@ -385,7 +388,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
         case ordinal if ordinal >= 0 =>
           val rightKey = BoundReference(
             ordinal, rightKeys(ordinal).dataType, rightKeys(ordinal).nullable)
-          watermarkExpression(Some(rightKey), eventTimeWatermarkForLateEvents)
+          watermarkExpression(Some(rightKey), eventTimeWatermarkForLateEvents, readWindowEnd)
         case _ => None
       }
     }
@@ -398,7 +401,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       case a: Attribute => a.semanticEquals(column)
       case Cast(child, TimestampType, _, _) if child.dataType == TimestampType =>
         isExactShiftOf(child, column)
-      case s @ TimestampAddInterval(start, _, _) =>
+      case s @ TimestampAddInterval(start, _, _, _) =>
         StreamingJoinHelper.constantTimeShiftMicros(s).exists { case (least, most) =>
           least == most
         } && isExactShiftOf(start, column)
@@ -428,7 +431,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
           AttributeSet(Seq(left)), Some(conjunct), Some(watermark), inexactTermsAsExact = true,
           seesThroughUnixTimeFunctions = false, cutoffConjuncts = CutoffConjuncts.RisingOnly)
       }.maxOption
-      expr <- watermarkExpression(Some(right), Some(cutoff))
+      expr <- watermarkExpression(Some(right), Some(cutoff), readWindowEnd)
     } yield expr
 
     (keyCutoff, valueCutoff)

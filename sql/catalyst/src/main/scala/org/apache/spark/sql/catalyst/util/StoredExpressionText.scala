@@ -81,14 +81,17 @@ object StoredExpressionText {
   private def parse(c: SQLConf, text: String): Expression = {
     val parsed = try {
       SQLConf.withExistingConf(c) {
-        CatalystSqlParser.parseExpression(text)
+        parseStored(text)
       }
     } catch {
-      case _: ParseException => CatalystSqlParser.parseExpression(text)
+      case _: ParseException => parseStored(text)
     }
     // Neither the SQL path nor a temporary function of the session can shadow a built-in function.
     StoredExpressionFunctions.qualifyBuiltinFunctions(parsed)
   }
+
+  private def parseStored(text: String): Expression =
+    StoredSqlText.withStoredText(CatalystSqlParser.parseExpression(text))
 
   /** Sets the ANSI value of the active session in `c`, and returns `c`. */
   private def withSessionAnsi(c: SQLConf): SQLConf = {
