@@ -741,8 +741,13 @@ class CodegenContext extends Logging {
    */
   def addBufferedState(dataType: DataType, variableName: String, initCode: String): ExprCode = {
     val value = addMutableState(javaType(dataType), variableName)
-    val sqlType = UserDefinedType.sqlType(dataType)
-    val resolved = TypeOps.rowRepresentationOrSelf(sqlType)
+    // The SQL type of a UDT can be another UDT, so every level is unwrapped to choose the copy.
+    @tailrec
+    def unwrapUDT(dt: DataType): DataType = dt match {
+      case udt: UserDefinedType[_] => unwrapUDT(udt.sqlType)
+      case other => other
+    }
+    val resolved = TypeOps.rowRepresentationOrSelf(unwrapUDT(dataType))
     val code = resolved match {
       case _: StringType => code"$value = $initCode.clone();"
       case StructLike(_) | _: ArrayType | _: MapType => code"$value = $initCode.copy();"
