@@ -415,7 +415,10 @@ class FileRefIOSuite extends SparkFunSuite {
       ascii("GIF89a") -> "image/gif",
       ascii("RIFF\u0000\u0000\u0000\u0000WEBPVP8 ") -> "image/webp",
       bytes('P', 'K', 3, 4) -> "application/zip",
+      bytes('P', 'K', 5, 6) -> "application/zip",
       bytes(0x1F, 0x8B, 8) -> "application/gzip",
+      ascii("{\"a\": 1}") -> "application/json",
+      ascii("plain") -> "text/plain",
       ascii("<?xml version=\"1.0\"?><a/>") -> "application/xml")
     for ((header, expected) <- headers) {
       // The bytes win over the name.
@@ -426,9 +429,10 @@ class FileRefIOSuite extends SparkFunSuite {
       "a.json" -> "application/json", "s3://b/a.txt" -> "text/plain", "a.gz" -> "application/gzip",
       "a.html" -> "text/html")
     for ((name, expected) <- names) {
-      assert(ContentTypes.infer(ascii("plain"), Some(name)) === Some(expected))
+      assert(ContentTypes.infer(bytes(0x80), Some(name)) === Some(expected))
     }
-    assert(ContentTypes.infer(ascii("plain"), Some("dir.json/a")) === None)
+    assert(ContentTypes.infer(bytes(0x80), Some("dir.json/a")) === None)
+    assert(ContentTypes.infer(bytes(0x68, 0xc3), None) === Some("text/plain"))
     assert(ContentTypes.infer(Array.emptyByteArray, None) === None)
   }
 
