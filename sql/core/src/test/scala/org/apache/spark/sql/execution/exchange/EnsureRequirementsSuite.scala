@@ -3314,9 +3314,9 @@ class EnsureRequirementsSuite extends SharedSparkSession {
           join(left, right) -> spread
         ).foreach { case (plan, expected) =>
           val firstPass = EnsureRequirements.apply(plan)
-          assert(stampsOf(firstPass) === expected, s"first pass:\n$plan")
-          assert(stampsOf(EnsureRequirements.apply(firstPass)) === expected,
-            s"second pass:\n$plan")
+          assert(stampsOf(firstPass) === expected, s"first pass:\n$firstPass")
+          val secondPass = EnsureRequirements.apply(firstPass)
+          assert(stampsOf(secondPass) === expected, s"second pass:\n$secondPass")
         }
       }
     }
