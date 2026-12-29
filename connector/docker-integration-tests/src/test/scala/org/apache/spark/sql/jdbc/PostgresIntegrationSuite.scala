@@ -26,7 +26,8 @@ import java.util.Properties
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.execution.FilterExec
+import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.tags.DockerTest
@@ -629,6 +630,35 @@ class PostgresIntegrationSuite extends SharedJDBCIntegrationSuite {
       val df6 = spark.read.option("preferTimestampNTZ", true)
         .jdbc(jdbcUrl, "ts_with_timezone_copy_true", new Properties)
       checkAnswer(df6, Row(LocalDateTime.of(2018, 11, 17, 13, 33, 33)))
+    }
+  }
+
+  test("SPARK-63317: LIKE on columns of non-character types through spark.read.jdbc") {
+    val tableName = "like_non_character_v1"
+    val conn = getConnection()
+    try {
+      conn.prepareStatement(s"CREATE TABLE $tableName (id INT, u UUID, j JSONB, " +
+        "q \"char\", t TEXT)").executeUpdate()
+      conn.prepareStatement(s"INSERT INTO $tableName VALUES " +
+        "(1, '6f1c2a5e-0000-4000-8000-000000000001', '{\"a\": 1}', 'a', 'ab'), " +
+        "(2, '0a1b2c3d-0000-4000-8000-000000000002', '{\"b\": 2}', 'b', 'cd')").executeUpdate()
+      val df = spark.read.jdbc(jdbcUrl, tableName, new Properties)
+      def check(filtered: DataFrame, pushed: Boolean, expected: Set[Int]): Unit = {
+        val filters = filtered.queryExecution.sparkPlan.collect {
+          case f: FilterExec => f
+        }
+        assert(filters.isEmpty === pushed, filtered.queryExecution.sparkPlan)
+        assert(filtered.select("id").collect().map(_.getInt(0)).toSet === expected)
+      }
+      // PostgreSQL has no LIKE operator for these types, so Spark evaluates the predicate.
+      check(df.filter(col("u").startsWith("6f1c")), pushed = false, Set(1))
+      check(df.filter(col("j").contains("\"b\"")), pushed = false, Set(2))
+      // Character columns, the internal "char" type included, are still pushed down.
+      check(df.filter(col("t").startsWith("a")), pushed = true, Set(1))
+      check(df.filter(col("q").startsWith("b")), pushed = true, Set(2))
+    } finally {
+      conn.prepareStatement(s"DROP TABLE IF EXISTS $tableName").executeUpdate()
+      conn.close()
     }
   }
 }

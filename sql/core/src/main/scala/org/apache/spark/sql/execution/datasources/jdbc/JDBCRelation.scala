@@ -301,16 +301,19 @@ private[sql] case class JDBCRelation(
   override def unhandledFilters(filters: Array[Filter]): Array[Filter] = {
     if (jdbcOptions.pushDownPredicate) {
       val dialect = JdbcDialects.get(jdbcOptions.url)
-      filters.filter(f => dialect.compileExpression(f.toV2).isEmpty)
+      filters.filter(f => dialect.compileExpressionWithColumns(f.toV2, schema).isEmpty)
     } else {
       filters
     }
   }
 
   override def buildScan(requiredColumns: Array[String], filters: Array[Filter]): RDD[Row] = {
-    // When pushDownPredicate is false, all Filters that need to be pushed down should be ignored
+    // When pushDownPredicate is false, all Filters that need to be pushed down should be ignored.
+    // The filters include the unhandled ones, which are compiled again without the columns when
+    // the query is built, so only the filters that compile for the columns are pushed.
     val pushedPredicates = if (jdbcOptions.pushDownPredicate) {
-      filters.map(_.toV2)
+      val dialect = JdbcDialects.get(jdbcOptions.url)
+      filters.map(_.toV2).filter(p => dialect.compileExpressionWithColumns(p, schema).isDefined)
     } else {
       Array.empty[Predicate]
     }

@@ -56,9 +56,11 @@ private case class PostgresDialect()
     supportedFunctions.contains(funcName)
 
   // The type names that the PostgreSQL JDBC driver reports for the built-in character types and
-  // the citext extension type. Spark also reads other types as strings, such as uuid, json, jsonb,
-  // enums and inet, but PostgreSQL has no LIKE operator for them.
-  private val characterTypeNames = Set("text", "varchar", "bpchar", "\"char\"", "name", "citext")
+  // the citext extension type. The internal "char" type is listed with and without quotes. Spark
+  // also reads other types as strings, such as uuid, json, jsonb, enums and inet, but PostgreSQL
+  // has no LIKE operator for them.
+  private val characterTypeNames =
+    Set("text", "varchar", "bpchar", "char", "\"char\"", "name", "citext")
 
   // The names of the string columns whose PostgreSQL type is known and is not a character type.
   private def nonCharacterStringColumns(columns: StructType): Set[String] = {

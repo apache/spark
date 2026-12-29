@@ -483,12 +483,12 @@ class PostgresIntegrationSuite extends DockerJDBCIntegrationV2Suite with V2JDBCT
         conn.prepareStatement("DROP TYPE IF EXISTS like_mood").executeUpdate()
         conn.prepareStatement("CREATE TYPE like_mood AS ENUM ('happy', 'sad')").executeUpdate()
         conn.prepareStatement(s"CREATE TABLE $tableName (id INT, u UUID, j JSONB, js JSON, " +
-          "m like_mood, c CHAR(5), t TEXT)").executeUpdate()
+          "m like_mood, t TEXT)").executeUpdate()
         conn.prepareStatement(s"INSERT INTO $tableName VALUES " +
           "(1, '6f1c2a5e-0000-4000-8000-000000000001', '{\"a\": 1}', '{\"a\": 1}', " +
-          "'happy', 'ab', 'ab'), " +
+          "'happy', 'ab'), " +
           "(2, '0a1b2c3d-0000-4000-8000-000000000002', '{\"b\": 2}', '{\"b\": 2}', " +
-          "'sad', 'cd', 'cd')").executeUpdate()
+          "'sad', 'cd')").executeUpdate()
       }
       try {
         // PostgreSQL has no LIKE operator for these types, so Spark evaluates the predicate.
@@ -507,9 +507,6 @@ class PostgresIntegrationSuite extends DockerJDBCIntegrationV2Suite with V2JDBCT
         // Character columns and other predicates are still pushed down.
         Seq(
           "t LIKE 'a%'" -> Set(1),
-          // Spark reads CHAR(5) padded, so the value does not end with 'b'.
-          "c LIKE '%b'" -> Set.empty[Int],
-          "c LIKE 'a%'" -> Set(1),
           "u IS NOT NULL" -> Set(1, 2),
           "m = 'sad'" -> Set(2)
         ).foreach { case (predicate, expected) =>

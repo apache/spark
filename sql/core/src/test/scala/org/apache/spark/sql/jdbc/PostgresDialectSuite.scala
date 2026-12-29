@@ -133,7 +133,7 @@ class PostgresDialectSuite extends SparkFunSuite with MockitoSugar {
   private val likeColumns = Seq(
     "id" -> "uuid", "payload" -> "jsonb", "doc" -> "json", "status" -> "order_status",
     "address" -> "inet", "t" -> "text", "v" -> "varchar", "c" -> "bpchar", "q" -> "\"char\"",
-    "n" -> "name", "ci" -> "citext")
+    "q2" -> "char", "n" -> "name", "ci" -> "citext")
     .foldLeft(new StructType()) { case (columns, (name, remoteType)) =>
       stringColumn(columns, name, remoteType)
     }
@@ -160,7 +160,7 @@ class PostgresDialectSuite extends SparkFunSuite with MockitoSugar {
   }
 
   test("SPARK-63317: LIKE on a character column or a column of unknown type is pushed down") {
-    Seq("t", "v", "c", "q", "n", "ci", "note").foreach { column =>
+    Seq("t", "v", "c", "q", "q2", "n", "ci", "note").foreach { column =>
       assert(compile(like("STARTS_WITH", column, "a")) ===
         Some(s""""$column" LIKE 'a%' ESCAPE '\\'"""))
     }
