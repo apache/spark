@@ -10294,13 +10294,19 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
             perc_exprs = chain(
                 *[
                     map(F.percentile_approx, column_names, [percentile] * column_length)
-                    for percentile in percentiles
+                    for percentile in sorted(percentiles)
                 ]
             )
             max_exprs = map(F.max, column_names)
             mean_exprs = []
             for column_name, spark_data_type in zip(column_names, spark_data_types):
-                mean_exprs.append(F.mean(column_name).astype(spark_data_type))
+                # Only timestamp means are cast back to the column type.
+                # Casting a numeric mean truncates it, e.g. 26.5 to 26 for
+                # an integer column (SPARK-63410).
+                if isinstance(spark_data_type, (TimestampType, TimestampNTZType)):
+                    mean_exprs.append(F.mean(column_name).astype(spark_data_type))
+                else:
+                    mean_exprs.append(F.mean(column_name))
             exprs = [*count_exprs, *mean_exprs, *min_exprs, *perc_exprs, *max_exprs]
 
             formatted_perc = ["{:.0%}".format(p) for p in sorted(percentiles)]
