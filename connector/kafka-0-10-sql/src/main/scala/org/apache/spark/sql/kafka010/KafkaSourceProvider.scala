@@ -36,6 +36,7 @@ import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric}
 import org.apache.spark.sql.connector.read.{Batch, Scan, ScanBuilder}
 import org.apache.spark.sql.connector.read.streaming.{ContinuousStream, MicroBatchStream}
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, SupportsTruncate, Write, WriteBuilder}
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.streaming.{Sink, Source}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.internal.connector.{SimpleTableProvider, SupportsStreamingUpdateAsAppend}
@@ -242,6 +243,11 @@ private[kafka010] class KafkaSourceProvider extends DataSourceRegister
     }
 
     lowercaseParams.find(x => STRATEGY_OPTION_KEYS.contains(x._1)).get match {
+      case (SUBSCRIBE_PATTERN, null) =>
+        throw QueryExecutionErrors.nullDataSourceOption("subscribePattern")
+      case (option, null) =>
+        throw QueryExecutionErrors.nullDataSourceOption(option)
+
       case (ASSIGN, value) =>
         if (!value.trim.startsWith("{")) {
           throw new IllegalArgumentException(

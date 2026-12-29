@@ -157,6 +157,24 @@ class KafkaSourceProviderSuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-63213: null strategy options are rejected") {
+    Seq("subscribe", "subscribePattern", "assign").foreach { option =>
+      val scan = getKafkaDataSourceScan(new CaseInsensitiveStringMap(
+        Map("kafka.bootstrap.servers" -> "dummy", option -> null).asJava))
+      Seq[Scan => Any](
+        _.toBatch(),
+        _.toMicroBatchStream("dummy"),
+        _.toContinuousStream("dummy")).foreach { read =>
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            read(scan)
+          },
+          condition = "NULL_DATA_SOURCE_OPTION",
+          parameters = Map("option" -> option))
+      }
+    }
+  }
+
   test("SPARK-59328: disallowed Kafka options are rejected on the source path") {
     // KafkaBatch reads its default poll timeout from SparkEnv, so provide a mock one.
     val sparkEnv = mock(classOf[SparkEnv])
