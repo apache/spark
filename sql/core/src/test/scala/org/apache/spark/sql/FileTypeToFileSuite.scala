@@ -428,6 +428,35 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("FILE write builtins and temporary functions in both analyzers") {
+    Seq(false, true).foreach { singlePass =>
+      withSQLConf(
+          SQLConf.FILE_TYPE_ENABLED.key -> "false",
+          SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second",
+          SQLConf.PATH_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        Seq("create_file", "copy_file", "try_copy_file").foreach { name =>
+          try {
+            sql(s"CREATE TEMPORARY FUNCTION $name(s STRING) RETURNS STRING RETURN s")
+            checkAnswer(sql(s"SELECT $name('temp')"), Row("temp"))
+            withSQLConf(
+                SQLConf.FILE_TYPE_ENABLED.key -> "true",
+                SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML.key -> "false") {
+              val args = if (name == "create_file") "'x', '/tmp/out'"
+                else "to_file('/no/such/file'), '/tmp/out'"
+              checkAnswer(sql(s"SELECT typeof($name($args)), system.session.$name('temp')"),
+                Row("file external", "temp"))
+            }
+          } finally {
+            sql(s"DROP TEMPORARY FUNCTION IF EXISTS $name")
+          }
+        }
+      }
+    }
+  }
+
   test("disabled FILE write builtins preserve user function resolution and qualification") {
     Seq(false, true).foreach { singlePass =>
       withSQLConf(
