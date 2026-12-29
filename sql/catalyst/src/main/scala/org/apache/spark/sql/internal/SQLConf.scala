@@ -5260,7 +5260,7 @@ object SQLConf {
   val STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER =
     buildConf("spark.sql.streaming.statefulOperator.allowMultiple.readOnDriver")
       .internal()
-      .doc(s"When true, a deduplication, an aggregation and the other stateful operators that " +
+      .doc("When true, a deduplication, an aggregation and the other stateful operators that " +
         s"evict state by event time use the value of ${STATEFUL_OPERATOR_ALLOW_MULTIPLE.key} " +
         "that the query has when its plan is built on the driver. When false, they read it " +
         "where they first use it, which is usually in tasks: a task run by a job of another " +

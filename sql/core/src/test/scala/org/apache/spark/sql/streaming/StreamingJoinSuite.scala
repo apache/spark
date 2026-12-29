@@ -1638,6 +1638,45 @@ abstract class StreamingInnerJoinSuite extends StreamingInnerJoinBase {
     assert(output.sortBy(_.toString) === Seq((1, 1), (2, 2)))
   }
 
+  test("SPARK-63443: with allowMultiple set to true for the query, the driver rejects two event " +
+      "time columns of a join input whatever the value of the job of each batch") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val readOnDriverKey = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER.key
+    // The join keeps no read of allowMultiple in tasks for checkpoints written before Spark 4.5,
+    // as an earlier version could only fail the query there: with true for the query, the
+    // eviction rules reject two event time columns on the driver, so the value in tasks never
+    // changed rows. A checkpoint written before Spark 4.5 reads false for readOnDriver.
+    Seq("false", "true").foreach { sessionValue =>
+      val leftInput = MemoryStream[(Int, Int)]
+      val rightInput = MemoryStream[(Int, Int)]
+      val left = leftInput.toDF().toDF("lk", "t")
+        .select($"lk", timestamp_seconds($"t").as("lt"))
+        .withWatermark("lt", "10 seconds")
+        .select($"lk", $"lt", $"lt".as("lt2"))
+      val right = rightInput.toDF().toDF("rk", "t")
+        .select($"rk", timestamp_seconds($"t").as("rt"))
+        .withWatermark("rt", "10 seconds")
+      // The output keeps lt2, so that column pruning does not remove the second event time
+      // column from the left input.
+      val joined = left.join(right,
+          expr("lk = rk AND rt BETWEEN lt - INTERVAL 5 SECONDS AND lt + INTERVAL 5 SECONDS"))
+        .select($"lk", $"rk", $"lt2".cast("long"))
+      val e = intercept[StreamingQueryException] {
+        outputOfForeachBatchInAnotherSession(
+            joined, key, queryValue = "true", sessionValue = sessionValue,
+            otherQueryConfs = Seq(readOnDriverKey -> "false")) { query =>
+          leftInput.addData((1, 100))
+          rightInput.addData((1, 101))
+          query.processAllAvailable()
+        }
+      }
+      assert(e.getMessage.contains("MULTIPLE_EVENT_TIME_COLUMNS"))
+      // It is thrown when the driver builds the state watermark predicates, not in a task.
+      val trace = e.getCause.getStackTrace.map(_.toString).mkString("\n")
+      assert(trace.contains("getStateWatermarkPredicates"), trace)
+    }
+  }
+
   test("SPARK-62676: an exact decimal equi-join restarts from a rounding join's checkpoint") {
     // The rounding cast equality of earlier versions and the exact equality have the same
     // join key, and the exact equality's bound checks apply to the rows stored before the
