@@ -830,12 +830,12 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       (misconfigured("nullReader"), "NULL_RESULT",
         table ++ Map("method" -> "ExternalLookupReaderFactory.createReader()")),
       (misconfigured("invalidOrdinal"), "INVALID_INPUT_ORDINAL",
-        table ++ Map("ordinal" -> "5", "numParameterRows" -> "1")),
+        table ++ Map("ordinal" -> "5")),
       // The ordinals just outside the request's parameter rows.
       (misconfigured("negativeOrdinal"), "INVALID_INPUT_ORDINAL",
-        table ++ Map("ordinal" -> "-1", "numParameterRows" -> "1")),
+        table ++ Map("ordinal" -> "-1")),
       (misconfigured("ordinalAtCount"), "INVALID_INPUT_ORDINAL",
-        table ++ Map("ordinal" -> "1", "numParameterRows" -> "1")),
+        table ++ Map("ordinal" -> "1")),
       (misconfigured("nullRow"), "NULL_RESULT",
         table ++ Map("method" -> "ExternalLookupResultCursor.get()")),
       // A value that breaks its column's type, which Spark relied on while it optimized.
