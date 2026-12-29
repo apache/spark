@@ -1843,17 +1843,20 @@ class ClientE2ETestSuite
     checkAnswer(df, Row(LocalTime.of(12, 13, 14)))
   }
 
-  test("typedLit preserves null and optional TIME values over Connect") {
+  test("SPARK-63408: typedLit preserves null and optional TIME values over Connect") {
     withSQLConf("spark.sql.timeType.enabled" -> "true") {
       val time = LocalTime.of(12, 30, 45, 123456000)
-      val df = spark.range(1).select(
-        typedLit[Option[LocalTime]](Some(time)).as("present"),
-        typedLit[Option[LocalTime]](None).as("absent"),
-        typedLit[LocalTime](null).as("missing"),
-        typedLit(Seq(Some(time), None)).as("times"))
+      val df = spark
+        .range(1)
+        .select(
+          typedLit[Option[LocalTime]](Some(time)).as("present"),
+          typedLit[Option[LocalTime]](None).as("absent"),
+          typedLit[LocalTime](null).as("missing"),
+          typedLit(Seq(Some(time), None)).as("times"))
 
-      assert(df.schema.map(_.dataType) ===
-        Seq(TimeType(), TimeType(), TimeType(), ArrayType(TimeType())))
+      assert(
+        df.schema.map(_.dataType) ===
+          Seq(TimeType(), TimeType(), TimeType(), ArrayType(TimeType())))
       checkAnswer(df, Row(time, null, null, Seq(time, null)))
     }
   }
@@ -1978,7 +1981,7 @@ class ClientE2ETestSuite
     assert(nullRows.forall(_.getAs[Int]("actual_p_id") == 0))
   }
 
-  test("observe preserves the type of a null TIME aggregate over Connect") {
+  test("SPARK-63408: observe preserves the type of a null TIME aggregate over Connect") {
     withSQLConf("spark.sql.timeType.enabled" -> "true") {
       val observation = Observation("hours")
       spark

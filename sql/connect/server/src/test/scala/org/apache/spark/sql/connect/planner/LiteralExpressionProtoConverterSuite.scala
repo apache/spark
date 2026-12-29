@@ -162,7 +162,7 @@ class LiteralExpressionProtoConverterSuite extends AnyFunSuite { // scalastyle:i
     assertResult(LocalTime.of(1, 2, 3))(LiteralValueProtoConverter.toScalaValue(literalProto))
   }
 
-  test("TIME literals preserve nulls and optional values in both proto formats") {
+  test("SPARK-63408: TIME literals preserve nulls and optional values in both proto formats") {
     val dt = TimeType(3)
     val time = LocalTime.of(1, 2, 3, 456000000)
     val cases = Seq((null, null), (None, null), (Some(null), null), (Some(time), time))
