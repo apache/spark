@@ -33,7 +33,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.WatermarkSupport.watermarkExpression
-import org.apache.spark.sql.execution.streaming.state.{StateStoreCheckpointInfo, StateStoreCoordinatorRef, StateStoreProviderId}
+import org.apache.spark.sql.execution.streaming.state.{processUnreadOutputOnTaskCompletion, StateStoreCheckpointInfo, StateStoreCoordinatorRef, StateStoreProviderId}
 import org.apache.spark.sql.types.TimestampType
 
 
@@ -590,7 +590,11 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       }
 
       val partitionId = partitions(0).index
-      f(partitionId, rdd1.iterator(partitions(0), context), rdd2.iterator(partitions(1), context))
+      val output =
+        f(partitionId, rdd1.iterator(partitions(0), context), rdd2.iterator(partitions(1), context))
+      // The join commits its state stores when its output is fully read. The operator above it
+      // may not read all of it, so read the rest when the task completes.
+      processUnreadOutputOnTaskCompletion(context, output, () => false)
     }
 
     override def clearDependencies(): Unit = {

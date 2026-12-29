@@ -29,6 +29,33 @@ import org.apache.spark.sql.types.StructType
 
 package object state {
 
+  /**
+   * A stateful operator commits its state when the operator above it has read all of its output.
+   * An operator that stops reading its child in a task, such as a sort-merge join in a partition
+   * in which its other child has no rows, leaves the state of that partition uncommitted, and the
+   * next micro-batch fails because the delta file is missing. This registers a task completion
+   * listener that reads the rest of the `output` when the task has succeeded and `isCommitted`
+   * is false, so that the operator processes its whole input and commits its state, as if the
+   * operator above had read all the rows. It does nothing when the output was fully read, or
+   * when the task has failed or was interrupted.
+   *
+   * Register the listener that aborts an uncommitted state store before calling this, so that it
+   * runs afterwards.
+   */
+  private[streaming] def processUnreadOutputOnTaskCompletion[U](
+      ctxt: TaskContext,
+      output: Iterator[U],
+      isCommitted: () => Boolean): Iterator[U] = {
+    @volatile var taskFailed = false
+    ctxt.addTaskFailureListener((_: TaskContext, _: Throwable) => taskFailed = true)
+    ctxt.addTaskCompletionListener[Unit]((_: TaskContext) => {
+      if (!taskFailed && !ctxt.isInterrupted() && !isCommitted()) {
+        while (output.hasNext) output.next()
+      }
+    })
+    output
+  }
+
   implicit class StateStoreOps[T: ClassTag](dataRDD: RDD[T]) {
 
     /** Map each partition of an RDD along with data in a [[StateStore]]. */
@@ -67,11 +94,13 @@ package object state {
 
       val cleanedF = dataRDD.sparkContext.clean(storeUpdateFunction)
       val wrappedF = (store: StateStore, iter: Iterator[T]) => {
+        val ctxt = TaskContext.get()
         // Abort the state store in case of error
-        TaskContext.get().addTaskCompletionListener[Unit](_ => {
+        ctxt.addTaskCompletionListener[Unit](_ => {
           if (!store.hasCommitted) store.abort()
         })
-        cleanedF(store, iter)
+        // This listener is registered after the one above, so it runs before it.
+        processUnreadOutputOnTaskCompletion(ctxt, cleanedF(store, iter), () => store.hasCommitted)
       }
 
       new StateStoreRDD(
