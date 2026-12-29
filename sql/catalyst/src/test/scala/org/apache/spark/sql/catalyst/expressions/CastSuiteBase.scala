@@ -3905,9 +3905,26 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
           Row(3, 2, 1))
         assert(userCast(null, objectWithNames("aB", "Ab", "c"), objectWithNames("ab", "Ab", "c"))
           .checkInputDataTypes().isFailure)
+        // The first pair is E with an acute accent, and the second one a dotless i and an I, whose
+        // lower-case names differ.
+        // scalastyle:off nonascii
+        checkEvaluation(
+          userCast(Row(1, 2), objectWithNames("\u00c9", "\u0131"), objectWithNames("I", "\u00e9")),
+          Row(2, 1))
+        // scalastyle:on nonascii
         // Both target attributes match `a`.
         assert(userCast(null, objectWithNames("a", "B"), objectWithNames("A", "a"))
           .checkInputDataTypes().isFailure)
+      }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        checkEvaluation(
+          userCast(Row(1, 2), objectWithNames("a", "A"), objectWithNames("A", "a")), Row(2, 1))
+        // scalastyle:off nonascii
+        Seq("a" -> "A", "\u00c9" -> "\u00e9", "\u0131" -> "I").foreach { case (from, to) =>
+          // scalastyle:on nonascii
+          assert(userCast(null, objectWithNames(from, "b"), objectWithNames("b", to))
+            .checkInputDataTypes().isFailure, from)
+        }
       }
     }
 
