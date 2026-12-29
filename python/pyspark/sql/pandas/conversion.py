@@ -890,7 +890,7 @@ class SparkConversionMixin:
                             pdf = pdf.copy()
                             copied = True
                         # By position, as column names can occur more than once
-                        pdf.isetitem(i, s)
+                        pdf.isetitem(i, cast(Any, s))
 
             for column, series in pdf.items():
                 if is_timedelta64_dtype(series):

@@ -639,7 +639,9 @@ class ArrowTestsMixin:
             )
             with self.sql_conf({"spark.sql.timestampType": "TIMESTAMP_NTZ"}):
                 df = self.spark.createDataFrame(pdf)
-                self.assertEqual(df.schema["naive"].dataType, TimestampNTZType())
+                # With Arrow, the type is TIMESTAMP whatever the default is
+                naive_type = TimestampType() if arrow_enabled else TimestampNTZType()
+                self.assertEqual(df.schema["naive"].dataType, naive_type)
                 self.assertEqual(df.schema["aware"].dataType, TimestampType())
                 self.assertEqual(
                     df.selectExpr("CAST(naive AS STRING)", "CAST(aware AS STRING)").collect(),
