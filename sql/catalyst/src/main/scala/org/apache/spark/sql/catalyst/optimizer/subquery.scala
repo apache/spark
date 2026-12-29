@@ -479,14 +479,14 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
    * is observable is rejected. A sub-query referencing both inputs or neither and carrying no
    * correlation is left where it is, as it is at the first level.
    *
-   * With `rejectsUnknownResult` set, every unit whose unknown result is observable is rejected.
-   * It is set for the existence joins built on the sub-query-plan route. For those the EXISTS, NOT
-   * EXISTS and IN arms build, the same shapes failed with an internal error before SPARK-59351.
-   * The NOT IN arm also sets it when its anti join is not reached, and, for correlated units, when
-   * it is only possibly reached, see [[JoinConditionReach]]; before SPARK-59351 that arm appended
-   * its hoisted conditions unchanged, so those shapes lost their correlation in an in-subquery
-   * filter when nothing reached the anti join, and the join-condition handling answered them
-   * when an enclosing query inlined the plan.
+   * With `rejectsUnknownResult` set, every unit that references one input of this join and whose
+   * unknown result is observable is rejected. It is set for the existence joins built on the
+   * sub-query-plan route. For those the EXISTS, NOT EXISTS and IN arms build, the same shapes
+   * failed with an internal error before SPARK-59351. The NOT IN arm also sets it when its anti
+   * join is not reached, and, for correlated units, when it is only possibly reached, see
+   * [[JoinConditionReach]]; before SPARK-59351 that arm appended its hoisted conditions unchanged,
+   * so those shapes lost their correlation in an in-subquery filter when nothing reached the anti
+   * join, and the join-condition handling answered them when an enclosing query inlined the plan.
    *
    * It is not set for the existence joins the NOT IN arm builds for uncorrelated units when its
    * anti join is only possibly reached, nor for any when the join-condition handling certainly
@@ -567,10 +567,11 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
       throw QueryCompilationErrors.nestedSubqueryReferencingOuterAndInnerQueryError(
         referencingBothInputs.toSeq)
     }
-    // With `rejectsUnknownResult` set, every unit whose unknown result is observable is rejected.
-    // Without it an uncorrelated one is not: an existence join built on another route answered
-    // it before this routing existed, three-valued where it was left in place, and that is left
-    // to SPARK-59862. A correlated one may still be rejected below.
+    // With `rejectsUnknownResult` set, every unit that references one input of this join and whose
+    // unknown result is observable is rejected. Without it an uncorrelated one is not: an existence
+    // join built on another route answered it before this routing existed, three-valued where it
+    // was left in place, and that is left to SPARK-59862. A correlated one may still be rejected
+    // below.
     if (rejectsUnknownResult) {
       val unknownResult = carried.filter(sq => referencesOneInput(sq) && observesUnknown(sq))
       if (unknownResult.nonEmpty) {

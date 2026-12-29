@@ -10346,7 +10346,8 @@ object SQLConf {
         "predicate subquery is rewritten against the plan that produces the attributes it " +
         "references, which is the plan of the subquery it is nested in when it references only " +
         "that one. One that references both plans is left in the join condition, or rejected " +
-        "when it is correlated; the NOT IN rewrite can leave one in its anti-join condition; " +
+        "when it is correlated or contains a correlated subquery; the NOT IN rewrite can leave " +
+        "one in its anti-join condition; " +
         "one whose result can be unknown is rejected where that result is observable and it " +
         "would otherwise be rewritten against the plan of the subquery it is nested in; and " +
         "some nested IN subqueries keep their two-valued answer. When false, as " +
