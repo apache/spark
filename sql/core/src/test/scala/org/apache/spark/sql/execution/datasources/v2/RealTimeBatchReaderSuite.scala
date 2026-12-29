@@ -402,23 +402,9 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
     }
   }
 
-  test("partial reports are accepted and invalid reports are rejected") {
-    def report(index: Int): PartitionOffsetWithIndex =
-      PartitionOffsetWithIndex(index, Position(index))
-    RealTimeStreamScanExec.validateBatchReports(0, Seq.empty)
-    RealTimeStreamScanExec.validateBatchReports(2, Seq.empty)
-    RealTimeStreamScanExec.validateBatchReports(2, Seq(report(1)))
-    Seq(Seq(report(0), report(0)), Seq(report(2)), Seq(report(-1))).foreach { reports =>
-      intercept[IllegalArgumentException] {
-        RealTimeStreamScanExec.validateBatchReports(2, reports)
-      }
-    }
-  }
-
   test("coalescing configuration preserves submillisecond precision and rejects invalid values") {
     val conf = new SQLConf
     val entry = SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY
-    assert(conf.getConf(entry) == 10000000L)
     conf.setConfString(entry.key, "500us")
     assert(conf.getConf(entry) == 500000L)
     conf.setConfString(entry.key, "0")

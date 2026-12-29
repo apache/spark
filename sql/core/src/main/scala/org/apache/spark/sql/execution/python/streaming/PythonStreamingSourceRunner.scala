@@ -56,15 +56,17 @@ object PythonStreamingSourceRunner {
   val REPORT_LATEST_OFFSET_FUNC_ID = 892
   val MERGE_OFFSETS_FUNC_ID = 893
   val PREPARE_FOR_REAL_TIME_MODE_FUNC_ID = 894
+  val POLL_FUNC_ID = 895
+  val STOP_FUNC_ID = 897
+  val PLAN_REAL_TIME_PARTITIONS_FUNC_ID = 898
+  val INITIALIZE_REAL_TIME_PARTITION_FUNC_ID = 899
+
+  // Real-time response frame and status codes.
   val POLL_RESULT = 0
   val POLL_DATA = 2
   val POLL_DATA_END = 3
   val POLL_COMPLETED = 0
   val POLL_SKIPPED = 1
-  val POLL_FUNC_ID = 895
-  val STOP_FUNC_ID = 897
-  val PLAN_REAL_TIME_PARTITIONS_FUNC_ID = 898
-  val INITIALIZE_REAL_TIME_PARTITION_FUNC_ID = 899
   val WORKER_ROLE_ENV_VAR = "SPARK_PYTHON_STREAMING_SOURCE_ROLE"
   val WORKER_STOP_TIMEOUT_MS = 10000L
 
@@ -75,6 +77,40 @@ object PythonStreamingSourceRunner {
         action, PythonWorkerUtils.readUTF(in))
     }
     status
+  }
+
+  private[streaming] def readExpectedStatus(
+      in: DataInputStream,
+      action: String,
+      expected: Int): Unit = {
+    val status = readStatus(in, action)
+    if (status != expected) {
+      throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+        action, s"Expected status $expected, got $status")
+    }
+  }
+
+  private[streaming] def readNonnegativeCount(
+      in: DataInputStream,
+      action: String,
+      name: String): Int = {
+    val count = readStatus(in, action)
+    if (count < 0) {
+      throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+        action, s"Expected nonnegative $name (>= 0), got $count")
+    }
+    count
+  }
+
+  private[streaming] def readRealTimePreparation(in: DataInputStream): Unit = {
+    readExpectedStatus(in, "prepare real-time mode", 0)
+  }
+
+  private[streaming] def readRealTimePartitions(in: DataInputStream): Array[Array[Byte]] = {
+    val count = readNonnegativeCount(in, "plan real-time partitions", "partition count")
+    Array.fill(count) {
+      PythonWorkerUtils.readBytes(in)
+    }
   }
 
   // Status code for JVM to decide how to receive prefetched record batches
@@ -205,7 +241,7 @@ class PythonStreamingSourceRunner(
   def prepareForRealTimeMode(): Unit = {
     dataOut.writeInt(PREPARE_FOR_REAL_TIME_MODE_FUNC_ID)
     dataOut.flush()
-    require(readStatus(dataIn, "prepare real-time mode") == 0)
+    readRealTimePreparation(dataIn)
     realTimeMode = true
   }
 
@@ -213,11 +249,7 @@ class PythonStreamingSourceRunner(
     dataOut.writeInt(PLAN_REAL_TIME_PARTITIONS_FUNC_ID)
     PythonWorkerUtils.writeUTF(start, dataOut)
     dataOut.flush()
-    val count = readStatus(dataIn, "plan real-time partitions")
-    require(count >= 0)
-    Array.fill(count) {
-      PythonWorkerUtils.readBytes(dataIn)
-    }
+    readRealTimePartitions(dataIn)
   }
 
   def mergeOffsets(offsets: Array[String]): String = {

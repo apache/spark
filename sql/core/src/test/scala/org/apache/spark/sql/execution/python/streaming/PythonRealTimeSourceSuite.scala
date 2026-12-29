@@ -34,7 +34,7 @@ import org.apache.spark.{SparkConf, SparkException, SparkThrowable, SparkUnsuppo
 import org.apache.spark.api.python.{PythonFunction, PythonWorker, PythonWorkerFactory}
 import org.apache.spark.sql.{DataFrame, ForeachWriter, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs, TestPythonUDF}
-import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, ReadLimit, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
+import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, PartitionOffset, ReadLimit, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceRDD, LowLatencyClock, LowLatencyReaderFactoryWrap, RealTimeBatchReaderWrap, RealTimeStreamScanExec, SupportsRealTimeBatchRead}
 import org.apache.spark.sql.execution.datasources.v2.python._
 import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
@@ -375,6 +375,9 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       try {
         assert(stream.isInstanceOf[SupportsAdmissionControl] == admissionControl)
         stream.asInstanceOf[SupportsRealTimeMode].prepareForRealTimeMode()
+        val initial = stream.latestOffset()
+        assert(parse(initial.json()) == parse("""{"0":0}"""))
+        assert(parse(stream.initialOffset().json()) == parse(initial.json()))
         val restored = stream.deserializeOffset("""{"0": 2}""")
         stream.asInstanceOf[AcceptsLatestSeenOffset].setLatestSeenOffset(restored)
         assert(parse(stream.latestOffset().json()) == parse(restored.json()))
@@ -382,20 +385,61 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           val admission = stream.asInstanceOf[SupportsAdmissionControl]
           val nextStart = stream.deserializeOffset("""{"0": 3}""")
           assert(admission.latestOffset(nextStart, ReadLimit.allAvailable()) == nextStart)
+          assert(stream.latestOffset() == nextStart)
+          assert(admission.reportLatestOffset() == nextStart)
         }
         val realTime = stream.asInstanceOf[SupportsRealTimeMode]
         assert(realTime.planInputPartitions(restored).length == 1)
         val advanced = realTime.mergeOffsets(Array(
           PythonStreamingSourcePartitionOffset("""{"partition":0,"offset":5}""")))
         assert(parse(stream.latestOffset().json()) == parse(advanced.json()))
+        assert(parse(stream.initialOffset().json()) == parse(initial.json()))
+        assert(parse(stream.latestOffset().json()) == parse(advanced.json()))
       } finally stream.stop()
     }
   }
 
-  Seq(false, true).foreach { codegen =>
-    test(s"finite poll reaches sink and checkpoint after deadline - codegen=$codegen") {
-      registerSource(sourceScript.replace("    def read(self, partition):", """
-        |    def latestOffset(self):
+  test("Python RTM rejects invalid reports before invoking a custom merger") {
+    registerSource(sourceScript.replace("    def read(self, partition):", """
+      |    def mergeOffsets(self, start, offsets):
+      |        with open(self.options["mergepath"], "w") as output:
+      |            output.write("merged")
+      |        return start
+      |    def read(self, partition):""".stripMargin))
+    withTempDir { directory =>
+      val marker = new File(directory, "merge")
+      val ds = new PythonDataSourceV2
+      ds.setShortName(sourceName)
+      val options = new CaseInsensitiveStringMap(Map("mergepath" -> marker.getCanonicalPath).asJava)
+      Seq(
+        """[{"partition":0,"offset":5},{"partition":0,"offset":5}]""",
+        """[{"partition":0,"offset":5},{"partition":0,"offset":6}]""",
+        """[{"partition":-1,"offset":5}]""",
+        """[{"partition":1,"offset":5}]""").foreach { reports =>
+        val stream = new PythonScan(ds, sourceName, StructType.fromDDL("id INT"),
+          options, Array.empty).toMicroBatchStream("")
+        try {
+          val realTime = stream.asInstanceOf[SupportsRealTimeMode]
+          realTime.prepareForRealTimeMode()
+          assert(realTime.planInputPartitions(stream.deserializeOffset("""{"0":0}""")).length == 1)
+          val offsets = parse(reports).children.map(report =>
+            PythonStreamingSourcePartitionOffset(
+              org.json4s.jackson.JsonMethods.compact(report))).toArray[PartitionOffset]
+          val error = intercept[SparkException] { realTime.mergeOffsets(offsets) }
+          assert(error.getMessage.contains("real-time partition report"))
+          assert(!marker.exists(), "Invalid reports reached the connector's merger")
+          assert(parse(stream.latestOffset().json()) == parse("""{"0":0}"""))
+        } finally stream.stop()
+      }
+    }
+  }
+
+  Seq((false, false), (true, true)).foreach { case (codegen, admissionControl) =>
+    test(s"finite poll reaches sink and checkpoint after deadline - " +
+        s"codegen=$codegen admission=$admissionControl") {
+      val parameters = if (admissionControl) "self, start, limit" else "self"
+      registerSource(sourceScript.replace("    def read(self, partition):", s"""
+        |    def latestOffset($parameters):
         |        raise AssertionError("RTM uses the restored start offset")
         |    def read(self, partition):""".stripMargin))
       withSQLConf(
@@ -460,14 +504,18 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                     assert(seen.value.asScala.map(_.intValue()).toVector ==
                       Vector(start + 1, start + 2, start + 3))
                     assert(commits.getLatest().map(_._1) != committedBefore)
-                    if (start > 0) {
-                      val progress = firstProgress.get()
-                      assert(progress != null)
-                      assert(parse(progress.sources.head.endOffset) ==
-                        parse(s"""{"0":$end}"""))
-                      assert(parse(progress.sources.head.latestOffset) ==
-                        parse(s"""{"0":$start}"""))
-                    }
+                    val progress = firstProgress.get()
+                    assert(progress != null)
+                    assert(parse(progress.sources.head.endOffset) ==
+                      parse(s"""{"0":$end}"""))
+                    assert(parse(progress.sources.head.latestOffset) ==
+                      parse(s"""{"0":$start}"""))
+                    val scans = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
+                      .lastExecution.executedPlan.collect {
+                        case scan: RealTimeStreamScanExec => scan
+                      }
+                    assert(scans.size == 1)
+                    assert(scans.head.stream.isInstanceOf[PythonMicroBatchStreamBase])
                   }
                 } finally {
                   PythonRealTimeSinkGate.release.countDown()
@@ -724,78 +772,92 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     }
   }
 
-  test("RTM batch 0 commits the start offset when the scan is pruned") {
-    // A reader without admission control, so only the start seeded by the engine names the
-    // start of batch 0 when no scan runs.
-    val script = sourceScript.replace(
-      "        raise AssertionError(\"Use the real-time batch reader\")",
-      """        return iter([(partition.value + i,) for i in (1, 2, 3)])
-        |    def latestOffset(self):
-        |        return {"0": int(self.options.get("end", "3"))}
-        |    def partitions(self, start, end):
-        |        return [InputPartition(start["0"])] if end["0"] > start["0"] else []
-        |""".stripMargin).replace(
-      """        return {"0": 0}""",
-      """        return {"0": int(self.options.get("initial", "42"))}""")
-    registerSource(script)
-    withSQLConf(
-      SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
-      SQLConf.PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN.key -> "true",
-      SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
-      SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
-        "false") {
-      withTempDir { directory =>
-        val checkpoint = new File(directory, "checkpoint").getCanonicalPath
-        val pollPath = new File(directory, "polls")
-        val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
-        val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
-        val start42 = parse("""{"0":42}""")
-        def start(initial: Int): StreamingQuery = {
-          spark.readStream.format(sourceName).option("initial", initial)
-            .option("pollPath", pollPath.getCanonicalPath).load()
-            .filter("false")
-            .writeStream.outputMode("update").option("checkpointLocation", checkpoint)
-            .foreach(new ForeachWriter[Row] {
-              override def open(partitionId: Long, epochId: Long): Boolean = true
-              override def process(row: Row): Unit = {}
-              override def close(errorOrNull: Throwable): Unit = {}
-            }).trigger(RealTimeTrigger("1 second")).start()
+  Seq(false, true).foreach { admissionControl =>
+    test(s"Python RTM start is durable without a scan and survives restart - " +
+        s"admission=$admissionControl") {
+      val parameters = if (admissionControl) "self, start, limit" else "self"
+      val script = sourceScript.replace(
+        "        raise AssertionError(\"Use the real-time batch reader\")",
+        s"""        raise AssertionError("No scan may run")
+          |    def latestOffset($parameters):
+          |        raise AssertionError("RTM must report its current start")
+          |""".stripMargin).replace(
+        """        return {"0": 0}""",
+        """        with open(self.options["initialpath"], "a") as output:
+          |            output.write("initial" + chr(10))
+          |        return {"0": int(self.options.get("initial", "42"))}""".stripMargin)
+      registerSource(script)
+      withSQLConf(
+        SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+        SQLConf.PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN.key -> "true",
+        SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
+        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+          "false") {
+        withTempDir { directory =>
+          val checkpoint = new File(directory, "checkpoint").getCanonicalPath
+          val pollPath = new File(directory, "polls")
+          val initialPath = new File(directory, "initial")
+          val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+          val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+          val start42 = parse("""{"0":42}""")
+          def start(initial: Int): StreamingQuery = {
+            spark.readStream.format(sourceName).option("initial", initial)
+              .option("pollPath", pollPath.getCanonicalPath)
+              .option("initialPath", initialPath.getCanonicalPath).load()
+              .filter("false")
+              .writeStream.outputMode("update").option("checkpointLocation", checkpoint)
+              .foreach(new ForeachWriter[Row] {
+                override def open(partitionId: Long, epochId: Long): Boolean = true
+                override def process(row: Row): Unit = {}
+                override def close(errorOrNull: Throwable): Unit = {}
+              }).trigger(RealTimeTrigger("1 second")).start()
+          }
+          def batchOffset(batchId: Long): Seq[org.json4s.JValue] =
+            offsets.get(batchId).get.offsets.flatten.map(offset => parse(offset.json()))
+          def progress(query: StreamingQuery, batchId: Long): StreamingQueryProgress =
+            query.recentProgress.find(_.batchId == batchId).get
+
+          val first = start(42)
+          try {
+            eventually(timeout(45.seconds)) {
+              assert(first.exception.isEmpty, first.exception.toString)
+              assert(commits.get(0).isDefined)
+              assert(first.recentProgress.exists(_.batchId == 0))
+            }
+            assert(!pollPath.exists(), "Python polled although the scan was pruned")
+            val scans = first.asInstanceOf[StreamingQueryWrapper].streamingQuery.lastExecution
+              .executedPlan.collect { case scan: RealTimeStreamScanExec => scan }
+            assert(scans.isEmpty)
+            assert(batchOffset(0) == Seq(start42))
+            val sources = progress(first, 0).sources
+            assert(sources.length == 1)
+            assert(parse(sources.head.endOffset) == start42)
+            assert(parse(sources.head.latestOffset) == start42)
+          } finally first.stop()
+
+          val lastBefore = commits.getLatest().get._1
+          val restarted = start(7)
+          try {
+            eventually(timeout(45.seconds)) {
+              assert(restarted.exception.isEmpty, restarted.exception.toString)
+              assert(commits.getLatest().get._1 > lastBefore)
+              assert(restarted.recentProgress.exists(_.batchId > lastBefore))
+            }
+            val batchId = restarted.recentProgress.map(_.batchId).filter(_ > lastBefore).min
+            assert(batchOffset(batchId) == Seq(start42))
+            val source = progress(restarted, batchId).sources.head
+            assert(parse(source.startOffset) == start42)
+            assert(parse(source.endOffset) == start42)
+            assert(parse(source.latestOffset) == start42)
+            val scans = restarted.asInstanceOf[StreamingQueryWrapper].streamingQuery.lastExecution
+              .executedPlan.collect { case scan: RealTimeStreamScanExec => scan }
+            assert(scans.isEmpty)
+            assert(!pollPath.exists(), "Python polled although the scan was pruned")
+          } finally restarted.stop()
+          val initialCalls = scala.io.Source.fromFile(initialPath)
+          try assert(initialCalls.getLines().toVector == Vector("initial"))
+          finally initialCalls.close()
         }
-        def batchOffset(batchId: Long): Seq[org.json4s.JValue] =
-          offsets.get(batchId).get.offsets.flatten.map(offset => parse(offset.json()))
-        def progress(query: StreamingQuery, batchId: Long): StreamingQueryProgress =
-          query.recentProgress.find(_.batchId == batchId).get
-
-        val first = start(42)
-        try {
-          eventually(timeout(45.seconds)) {
-            assert(first.exception.isEmpty, first.exception.toString)
-            assert(commits.get(0).isDefined)
-            assert(first.recentProgress.exists(_.batchId == 0))
-          }
-          assert(!pollPath.exists(), "Python polled although the scan was pruned")
-          val scans = first.asInstanceOf[StreamingQueryWrapper].streamingQuery.lastExecution
-            .executedPlan.collect { case scan: RealTimeStreamScanExec => scan }
-          assert(scans.isEmpty)
-          assert(batchOffset(0) == Seq(start42))
-          val sources = progress(first, 0).sources
-          assert(sources.length == 1)
-          assert(parse(sources.head.endOffset) == start42)
-        } finally first.stop()
-
-        val lastBefore = commits.getLatest().get._1
-        val restarted = start(7)
-        try {
-          eventually(timeout(45.seconds)) {
-            assert(restarted.exception.isEmpty, restarted.exception.toString)
-            assert(commits.getLatest().get._1 > lastBefore)
-            assert(restarted.recentProgress.exists(_.batchId > lastBefore))
-          }
-          val batchId = restarted.recentProgress.map(_.batchId).filter(_ > lastBefore).min
-          assert(batchOffset(batchId) == Seq(start42))
-          assert(parse(progress(restarted, batchId).sources.head.startOffset) == start42)
-          assert(!pollPath.exists(), "Python polled although the scan was pruned")
-        } finally restarted.stop()
       }
     }
   }
@@ -1688,7 +1750,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                   }
                   if (gate && !forceStop && row.getInt(0) == 7) {
                     PythonRealTimeSinkGate.firstRow.countDown()
-                    PythonRealTimeSinkGate.release.await()
+                    assert(PythonRealTimeSinkGate.release.await(180, TimeUnit.SECONDS),
+                      "Timed out waiting to release the row 7 sink gate")
                   }
                 }
                 override def close(errorOrNull: Throwable): Unit = {}

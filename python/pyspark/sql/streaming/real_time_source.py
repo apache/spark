@@ -63,14 +63,14 @@ class _RealTimePartitionReader:
             )
         return records, offset
 
-    def windowDeadline(self, budget_ms: int) -> float:
+    def window_deadline(self, budget_ms: int) -> float:
         """
         Returns the monotonic deadline of the window that starts when the JVM's budget is
         received. The window is at most the configured batch delay and at most the budget.
         """
         return time.monotonic() + min(budget_ms / 1000.0, self.batch_delay_seconds)
 
-    def pollBatch(self, deadline: float) -> Iterator[Tuple]:
+    def poll_batch(self, deadline: float) -> Iterator[Tuple]:
         """
         Polls until the fixed monotonic deadline of one window, without asking the JVM again.
 

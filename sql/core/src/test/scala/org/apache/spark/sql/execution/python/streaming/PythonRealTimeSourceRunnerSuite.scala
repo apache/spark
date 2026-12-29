@@ -27,7 +27,9 @@ import java.io.InterruptedIOException
 import java.io.IOException
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
-import java.nio.channels.Channels
+import java.net.InetSocketAddress
+import java.nio.channels.{Channel, Channels, ServerSocketChannel, SocketChannel}
+import java.util.{ArrayList, HashMap}
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 
@@ -39,17 +41,34 @@ import scala.jdk.CollectionConverters._
 import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
+import org.mockito.Mockito.{mock, verify, when}
 
-import org.apache.spark.{SparkException, SparkFunSuite}
-import org.apache.spark.api.python.{PythonWorkerUtils, SpecialLengths}
+import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite, TaskContext}
+import org.apache.spark.api.python.{PythonWorker, PythonWorkerFactory, PythonWorkerUtils, SimplePythonFunction, SpecialLengths}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.arrow.ArrowWriter
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.ArrowUtils
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.util.{CollectionAccumulator, ThreadUtils}
 
-class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
+class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkContext {
   private val schema = StructType.fromDDL("id INT")
+  private val scriptedMonitors = ArrayBuffer.empty[Thread]
+
+  override def afterAll(): Unit = {
+    try {
+      val deadline = System.nanoTime() + 10.seconds.toNanos
+      scriptedMonitors.foreach { monitor =>
+        val remaining = deadline - System.nanoTime()
+        if (remaining > 0) monitor.join(math.max(1L, TimeUnit.NANOSECONDS.toMillis(remaining)))
+        assert(!monitor.isAlive, s"Fixture monitor ${monitor.threadId()} is still alive")
+      }
+      logInfo(s"Verified termination of ${scriptedMonitors.size} fixture-owned RTM monitors " +
+        s"(thread IDs: ${scriptedMonitors.map(_.threadId()).mkString(", ")})")
+    } finally {
+      super.afterAll()
+    }
+  }
 
   test("Arrow rows are available before the next batch is written") {
     val input = new PipedInputStream(1024 * 1024)
@@ -301,7 +320,8 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
       val invalidOut = new DataOutputStream(invalid)
       invalidOut.writeInt(POLL_DATA)
       invalidOut.writeInt(length)
-      intercept[Exception] {
+      checkProtocolError("poll data length",
+        s"Expected positive Arrow chunk length (> 0), got $length") {
         new PythonRealTimeArrowInput(new DataInputStream(
           new ByteArrayInputStream(invalid.toByteArray))).read()
       }
@@ -397,7 +417,8 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
   test("a skipped poll window cannot follow poll data") {
     import PythonStreamingSourceRunner._
     val (responseInput, dataIn) = emptyResponse()(_.writeInt(POLL_SKIPPED))
-    intercept[IllegalArgumentException] {
+    checkProtocolError("complete poll",
+      "Expected hadData=false for POLL_SKIPPED (1), got hadData=true") {
       PythonRealTimePollCompletion.complete(responseInput, dataIn, hadData = true, Some("1"))
     }
   }
@@ -434,15 +455,18 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     }
     assert(PythonRealTimePollCompletion.complete(
       responseInput, dataIn, hadData = false, None).isEmpty)
-    intercept[IllegalArgumentException](PythonRealTimePollCompletion.readResponseStart(dataIn))
+    checkProtocolError("poll", "Expected status 0, got 4") {
+      PythonRealTimePollCompletion.readResponseStart(dataIn)
+    }
   }
 
   test("poll completion rejects bytes after the Arrow response") {
     import PythonStreamingSourceRunner._
     val (emptyInput, emptyIn) = emptyResponse(Array[Byte](9))(writeSuccessTrailer(_, "1"))
-    assert(intercept[IllegalArgumentException] {
+    checkProtocolError("complete poll",
+      "Expected end of framed Arrow response (-1), got trailing byte 9") {
       PythonRealTimePollCompletion.complete(emptyInput, emptyIn, hadData = false, None)
-    }.getMessage.contains("Unexpected bytes after Arrow response"))
+    }
 
     val dataIn = stream { out =>
       val data = new ByteArrayOutputStream()
@@ -469,9 +493,10 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
       rows.close()
       allocator.close()
     }
-    assert(intercept[IllegalArgumentException] {
+    checkProtocolError("complete poll",
+      "Expected end of framed Arrow response (-1), got trailing byte 9") {
       PythonRealTimePollCompletion.complete(responseInput, dataIn, hadData = true, None)
-    }.getMessage.contains("Unexpected bytes after Arrow response"))
+    }
   }
 
   test("poll completion requires an explicit success trailer") {
@@ -505,6 +530,407 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite {
     assert(error.getCondition == "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR")
     assert(error.getMessageParameters.get("action") == "complete poll")
     assert(error.getMessageParameters.get("msg") == "serialization failed")
+  }
+
+  private def checkProtocolError(action: String, message: String)(read: => Any): Unit = {
+    val error = intercept[SparkException](read)
+    assert(error.getCondition == "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR")
+    assert(error.getMessageParameters.asScala.toMap == Map("action" -> action, "msg" -> message))
+  }
+
+  private def writePythonError(out: DataOutputStream): Unit = {
+    out.writeInt(SpecialLengths.PYTHON_EXCEPTION_THROWN)
+    PythonWorkerUtils.writeUTF("original worker message", out)
+  }
+
+  test("RTM protocol error: status and count readers preserve subsequent fields") {
+    import PythonStreamingSourceRunner._
+    Seq(
+      ("initialize real-time reader", 0),
+      ("initialize real-time partition", 0),
+      ("poll", SpecialLengths.START_ARROW_STREAM),
+      ("stop", SpecialLengths.END_OF_STREAM)).foreach { case (action, expected) =>
+      val accepted = stream { out => out.writeInt(expected); out.writeInt(42) }
+      readExpectedStatus(accepted, action, expected)
+      assert(accepted.readInt() == 42)
+      val malformed = stream { out => out.writeInt(7); out.writeInt(42) }
+      checkProtocolError(action, s"Expected status $expected, got 7") {
+        readExpectedStatus(malformed, action, expected)
+      }
+      assert(malformed.readInt() == 42)
+      val pythonError = stream { out => writePythonError(out); out.writeInt(42) }
+      checkProtocolError(action, "original worker message") {
+        readExpectedStatus(pythonError, action, expected)
+      }
+      assert(pythonError.readInt() == 42)
+      intercept[EOFException](readExpectedStatus(stream(_.writeShort(0)), action, expected))
+    }
+    Seq("close partition" -> "accumulator-update count",
+      "plan real-time partitions" -> "partition count").foreach { case (action, name) =>
+      Seq(0, 1).foreach { count =>
+        val accepted = stream { out => out.writeInt(count); out.writeInt(42) }
+        assert(readNonnegativeCount(accepted, action, name) == count)
+        assert(accepted.readInt() == 42)
+      }
+      val malformed = stream { out => out.writeInt(-7); out.writeInt(42) }
+      checkProtocolError(action, s"Expected nonnegative $name (>= 0), got -7") {
+        readNonnegativeCount(malformed, action, name)
+      }
+      assert(malformed.readInt() == 42)
+      val pythonError = stream { out => writePythonError(out); out.writeInt(42) }
+      checkProtocolError(action, "original worker message") {
+        readNonnegativeCount(pythonError, action, name)
+      }
+      assert(pythonError.readInt() == 42)
+      intercept[EOFException](readNonnegativeCount(stream(_.writeShort(0)), action, name))
+    }
+  }
+
+  test("RTM protocol error: driver preparation and poll start read one status") {
+    import PythonStreamingSourceRunner._
+    Seq[(String, DataInputStream => Unit)](
+      "prepare real-time mode" -> readRealTimePreparation,
+      "poll" -> PythonRealTimePollCompletion.readResponseStart).foreach { case (action, read) =>
+      val accepted = stream { out => out.writeInt(0); out.writeInt(42) }
+      read(accepted)
+      assert(accepted.readInt() == 42)
+      val malformed = stream { out => out.writeInt(7); out.writeInt(42) }
+      checkProtocolError(action, "Expected status 0, got 7")(read(malformed))
+      assert(malformed.readInt() == 42)
+      val pythonError = stream { out => writePythonError(out); out.writeInt(42) }
+      checkProtocolError(action, "original worker message")(read(pythonError))
+      assert(pythonError.readInt() == 42)
+      (0 to 3).foreach { length =>
+        intercept[EOFException] {
+          read(new DataInputStream(new ByteArrayInputStream(Array.fill[Byte](length)(0))))
+        }
+      }
+    }
+  }
+
+  test("RTM protocol error: driver partition count preserves payloads and failures") {
+    import PythonStreamingSourceRunner._
+    Seq(0, 1).foreach { count =>
+      val input = stream { out =>
+        out.writeInt(count)
+        if (count == 1) PythonWorkerUtils.writeBytes(Array[Byte](5, 6), out)
+        out.writeInt(42)
+      }
+      val partitions = readRealTimePartitions(input)
+      assert(partitions.length == count)
+      if (count == 1) assert(partitions.head.toSeq == Seq[Byte](5, 6))
+      assert(input.readInt() == 42)
+    }
+    val invalid = stream { out => out.writeInt(-7); out.writeInt(42) }
+    checkProtocolError("plan real-time partitions",
+      "Expected nonnegative partition count (>= 0), got -7")(readRealTimePartitions(invalid))
+    assert(invalid.readInt() == 42)
+    val pythonError = stream { out => writePythonError(out); out.writeInt(42) }
+    checkProtocolError("plan real-time partitions", "original worker message") {
+      readRealTimePartitions(pythonError)
+    }
+    assert(pythonError.readInt() == 42)
+    intercept[EOFException](readRealTimePartitions(stream(_.writeShort(0))))
+  }
+
+  test("RTM protocol error: Arrow lengths preserve the next field and Python errors") {
+    import PythonStreamingSourceRunner._
+    Seq(0, -7).foreach { length =>
+      val input = stream { out =>
+        out.writeInt(POLL_DATA)
+        out.writeInt(length)
+        out.writeInt(42)
+      }
+      checkProtocolError("poll data length",
+        s"Expected positive Arrow chunk length (> 0), got $length") {
+        new PythonRealTimeArrowInput(input).read()
+      }
+      assert(input.readInt() == 42)
+    }
+    val pythonError = stream { out =>
+      out.writeInt(POLL_DATA)
+      writePythonError(out)
+      out.writeInt(42)
+    }
+    checkProtocolError("poll data length", "original worker message") {
+      new PythonRealTimeArrowInput(pythonError).read()
+    }
+    assert(pythonError.readInt() == 42)
+    val truncated = stream { out => out.writeInt(POLL_DATA); out.writeShort(0) }
+    intercept[EOFException](new PythonRealTimeArrowInput(truncated).read())
+  }
+
+  test("RTM protocol error: completion consumes one byte and preserves trailers") {
+    import PythonStreamingSourceRunner._
+    val trailer = stream { out => writeSuccessTrailer(out, "3"); out.writeInt(42) }
+    val extra = stream { out => out.writeByte(9); out.writeInt(42) }
+    checkProtocolError("complete poll",
+      "Expected end of framed Arrow response (-1), got trailing byte 9") {
+      PythonRealTimePollCompletion.complete(extra, trailer, hadData = true, None)
+    }
+    assert(extra.readInt() == 42)
+    assert(PythonRealTimePollCompletion.complete(
+      new ByteArrayInputStream(Array.emptyByteArray), trailer, hadData = true, None).contains("3"))
+    assert(trailer.readInt() == 42)
+    val truncated = new PythonRealTimeArrowInput(stream(_.writeShort(0)))
+    intercept[EOFException] {
+      PythonRealTimePollCompletion.complete(truncated, stream(_ => ()), hadData = false, None)
+    }
+    val skipped = stream { out => out.writeInt(POLL_SKIPPED); out.writeInt(42) }
+    checkProtocolError("complete poll",
+      "Expected hadData=false for POLL_SKIPPED (1), got hadData=true") {
+      PythonRealTimePollCompletion.readWindow(skipped, hadData = true)
+    }
+    assert(skipped.readInt() == 42)
+  }
+
+  private def withScriptedRunner(
+      write: DataOutputStream => Unit,
+      channels: ArrayBuffer[Channel] = ArrayBuffer.empty)(
+      check: (PythonRealTimeSourceRunner, CollectionAccumulator[Array[Byte]]) => Unit): Unit = {
+    val previousContext = TaskContext.get()
+    val earlierThreads = Thread.getAllStackTraces.keySet().asScala.toSet
+    val fixtureMonitors = ArrayBuffer.empty[Thread]
+    var context: org.apache.spark.TaskContextImpl = null
+    var runner: PythonRealTimeSourceRunner = null
+    var factory: PythonWorkerFactory = null
+    var worker: PythonWorker = null
+    var contextInstalled = false
+    var workerCreated = false
+    var failure: Throwable = null
+    def cleanup(action: => Unit): Unit = {
+      try action catch {
+        case error: Throwable =>
+          if (failure == null) failure = error else if (failure ne error) {
+            failure.addSuppressed(error)
+          }
+      }
+    }
+    try {
+      val server = ServerSocketChannel.open()
+      channels += server
+      server.bind(new InetSocketAddress("127.0.0.1", 0))
+      val channel = SocketChannel.open(server.getLocalAddress)
+      channels += channel
+      val peer = server.accept()
+      channels += peer
+      context = TaskContext.empty()
+      val accumulator = new CollectionAccumulator[Array[Byte]]
+      val function = SimplePythonFunction(Seq.empty, new HashMap[String, String],
+        new ArrayList[String], "unused", "3.12", new ArrayList, accumulator)
+      // Socket exchanges are real; process launch and factory shutdown are mocked.
+      // The fixture closes its real channels after stopping the runner.
+      factory = mock(classOf[PythonWorkerFactory])
+      worker = PythonWorker(channel)
+      when(factory.createSimpleWorker(blockingMode = true)).thenAnswer { _ =>
+        workerCreated = true
+        (worker, None)
+      }
+      contextInstalled = true
+      TaskContext.setTaskContext(context)
+      runner = new PythonRealTimeSourceRunner(
+        function, schema, 100, Array.emptyByteArray, 0, None, Map.empty, 0L) {
+        override private[streaming] def createWorkerFactory(): PythonWorkerFactory = factory
+
+        override def init(): Unit = {
+          try super.init() finally cleanup {
+            // Capture identities before the caller can stop an initialized runner.
+            val monitors = Thread.getAllStackTraces.keySet().asScala.filter { thread =>
+              !earlierThreads.contains(thread) && !fixtureMonitors.contains(thread) &&
+                thread.getName == "Python real-time source worker monitor for partition 0"
+            }
+            fixtureMonitors ++= monitors
+            scriptedMonitors ++= monitors
+          }
+        }
+      }
+      val output = new DataOutputStream(Channels.newOutputStream(peer))
+      write(output)
+      output.flush()
+      peer.shutdownOutput()
+      check(runner, accumulator)
+    } catch {
+      case error: Throwable =>
+        if (failure != null && (failure ne error)) error.addSuppressed(failure)
+        failure = error
+    } finally {
+      if (workerCreated) cleanup {
+        assert(fixtureMonitors.size == 1,
+          s"Expected one fixture monitor, got ${fixtureMonitors.size}")
+      }
+      if (runner != null) cleanup(runner.stop())
+      if (context != null) cleanup(context.markTaskCompleted(None))
+      if (contextInstalled) cleanup {
+        if (previousContext == null) TaskContext.unset()
+        else TaskContext.setTaskContext(previousContext)
+      }
+      channels.reverseIterator.foreach(channel => cleanup(channel.close()))
+      if (workerCreated) {
+        cleanup(verify(factory).stopWorker(worker))
+        cleanup(verify(factory).stop())
+      }
+    }
+    if (failure != null) throw failure
+  }
+
+  test("RTM protocol error: fixture preserves pre-init failures and releases every channel") {
+    sc = new SparkContext(new SparkConf().setMaster("local[1]")
+      .setAppName("RTM protocol fixture cleanup").set("spark.ui.enabled", "false"))
+    Seq(false, true).foreach { failCompletion =>
+      val channels = ArrayBuffer.empty[Channel]
+      val previousContext = TaskContext.get()
+      val original = new IOException("scripted writer failed before init")
+      val error = intercept[IOException] {
+        withScriptedRunner({ _ =>
+          if (failCompletion) {
+            TaskContext.get().addTaskCompletionListener[Unit] { _ =>
+              throw new IOException("injected completion failure")
+            }
+          }
+          throw original
+        }, channels) { (_, _) => fail("Writer failure must prevent initialization") }
+      }
+      assert(error eq original)
+      assert(channels.size == 3)
+      assert(channels.forall(!_.isOpen))
+      assert(TaskContext.get() eq previousContext)
+      if (failCompletion) {
+        assert(error.getSuppressed.exists(_.getMessage.contains("injected completion failure")))
+      } else {
+        assert(error.getSuppressed.isEmpty)
+      }
+    }
+  }
+
+  test("RTM protocol error: executor initialization uses each reply exactly once") {
+    sc = new SparkContext(new SparkConf().setMaster("local[1]")
+      .setAppName("RTM protocol initialization").set("spark.ui.enabled", "false"))
+    withScriptedRunner { out =>
+      out.writeInt(0)
+      out.writeInt(0)
+      out.writeInt(7)
+    } { (runner, _) =>
+      runner.init()
+      checkProtocolError("poll", "Expected status 0, got 7")(runner.poll(Long.MaxValue))
+    }
+    Seq("initialize real-time reader", "initialize real-time partition").foreach { action =>
+      Seq("malformed", "python", "eof").foreach { reply =>
+        withClue(s"$action / $reply: ") {
+          withScriptedRunner { out =>
+            if (action == "initialize real-time partition") out.writeInt(0)
+            reply match {
+              case "malformed" => out.writeInt(7)
+              case "python" => writePythonError(out)
+              case "eof" => out.writeShort(0)
+            }
+          } { (runner, _) =>
+            reply match {
+              case "malformed" =>
+                checkProtocolError(action, "Expected status 0, got 7")(runner.init())
+              case "python" =>
+                checkProtocolError(action, "original worker message")(runner.init())
+              case "eof" => intercept[EOFException](runner.init())
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("RTM protocol error: Arrow start is checked by the executor poll path") {
+    import PythonStreamingSourceRunner._
+    sc = new SparkContext(new SparkConf().setMaster("local[1]")
+      .setAppName("RTM protocol Arrow start").set("spark.ui.enabled", "false"))
+    Seq("malformed", "accepted", "python", "eof").foreach { reply =>
+      withClue(s"$reply: ") {
+        withScriptedRunner { out =>
+          out.writeInt(0)
+          out.writeInt(0)
+          out.writeInt(POLL_RESULT)
+          val body = new ByteArrayOutputStream()
+          val bodyOut = new DataOutputStream(body)
+          bodyOut.writeInt(NON_EMPTY_PYARROW_RECORD_BATCHES)
+          reply match {
+            case "malformed" => bodyOut.writeInt(7)
+            case "python" => writePythonError(bodyOut)
+            case "eof" => bodyOut.writeShort(0)
+            case "accepted" =>
+              bodyOut.writeInt(SpecialLengths.START_ARROW_STREAM)
+              body.write(arrowStreamBytes(Seq(Seq(8))))
+          }
+          out.writeInt(POLL_DATA)
+          PythonWorkerUtils.writeBytes(body.toByteArray, out)
+          if (reply != "eof") {
+            out.writeInt(POLL_DATA_END)
+            writeSuccessTrailer(out, "3")
+            out.writeInt(0)
+            out.writeInt(SpecialLengths.END_OF_STREAM)
+          }
+        } { (runner, _) =>
+          runner.init()
+          reply match {
+            case "malformed" =>
+              checkProtocolError("poll", "Expected status -6, got 7") {
+                runner.poll(Long.MaxValue)
+              }
+            case "python" =>
+              checkProtocolError("poll", "original worker message")(runner.poll(Long.MaxValue))
+            case "eof" => intercept[EOFException](runner.poll(Long.MaxValue))
+            case "accepted" =>
+              assert(runner.poll(Long.MaxValue).get.getInt(0) == 8)
+              assert(runner.poll(Long.MaxValue).isEmpty)
+              assert(runner.getOffset().contains("""{"partition":0,"offset":3}"""))
+          }
+        }
+      }
+    }
+  }
+
+  test("RTM protocol error: stop thread rethrows count and acknowledgment errors then cleans up") {
+    sc = new SparkContext(new SparkConf().setMaster("local[1]")
+      .setAppName("RTM protocol stop").set("spark.ui.enabled", "false"))
+    Seq(0, 1).foreach { updates =>
+      withScriptedRunner { out =>
+        out.writeInt(0)
+        out.writeInt(0)
+        out.writeInt(updates)
+        if (updates == 1) PythonWorkerUtils.writeBytes(Array[Byte](5, 6), out)
+        out.writeInt(SpecialLengths.END_OF_STREAM)
+      } { (runner, accumulator) =>
+        runner.init()
+        runner.stop()
+        val expected = if (updates == 1) Seq(Seq[Byte](5, 6)) else Seq.empty
+        assert(accumulator.value.asScala.map(_.toSeq).toSeq == expected)
+      }
+    }
+    Seq("close partition", "stop").foreach { action =>
+      Seq("malformed", "python", "eof").foreach { reply =>
+        withClue(s"$action / $reply: ") {
+          withScriptedRunner { out =>
+            out.writeInt(0)
+            out.writeInt(0)
+            if (action == "stop") out.writeInt(0)
+            reply match {
+              case "malformed" => out.writeInt(if (action == "stop") 7 else -7)
+              case "python" => writePythonError(out)
+              case "eof" => out.writeShort(0)
+            }
+          } { (runner, _) =>
+            runner.init()
+            reply match {
+              case "malformed" =>
+                val message = if (action == "stop") "Expected status -4, got 7" else {
+                  "Expected nonnegative accumulator-update count (>= 0), got -7"
+                }
+                checkProtocolError(action, message)(runner.stop())
+              case "python" =>
+                checkProtocolError(action, "original worker message")(runner.stop())
+              case "eof" => intercept[EOFException](runner.stop())
+            }
+          }
+        }
+      }
+    }
   }
 
   private def newReaderAllocator(): BufferAllocator =

@@ -209,12 +209,12 @@ class RealTimeSourceTests(unittest.TestCase):
     def _window(self, helper, clock, budget_ms):
         """Starts one window at the clock's current time, as the worker does on receipt."""
         with self._patch_clock(clock):
-            return helper.windowDeadline(budget_ms)
+            return helper.window_deadline(budget_ms)
 
     def _poll_window(self, helper, clock, budget_ms):
         deadline = self._window(helper, clock, budget_ms)
         with self._patch_clock(clock):
-            return list(helper.pollBatch(deadline))
+            return list(helper.poll_batch(deadline))
 
     def test_zero_delay_admits_one_complete_poll(self):
         reader = self.Reader([(iter([(1,), (2,), (3,)]), 3)])
@@ -233,7 +233,7 @@ class RealTimeSourceTests(unittest.TestCase):
         clock = self.Clock()
         deadline = self._window(helper, clock, 100)
         with self._patch_clock(clock):
-            helper.pollBatch(deadline).close()
+            helper.poll_batch(deadline).close()
         self.assertEqual(reader.calls, [])
         self.assertIsNone(helper.offset)
         self.assertFalse(helper.polled)
@@ -389,7 +389,7 @@ class RealTimeSourceTests(unittest.TestCase):
         helper = _RealTimePartitionReader(reader, InputPartition(0))
         deadline = self._window(helper, clock, 1000)
         with self._patch_clock(clock):
-            records = helper.pollBatch(deadline)
+            records = helper.poll_batch(deadline)
             self.assertEqual(next(records), (1,))
             self.assertEqual(clock.sleeps, [])
             self.assertEqual(list(records), [])
@@ -423,7 +423,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 helper = _RealTimePartitionReader(reader, InputPartition(0))
                 deadline = self._window(helper, clock, 1000)
                 with self._patch_clock(clock):
-                    records = helper.pollBatch(deadline)
+                    records = helper.poll_batch(deadline)
                     if case == "close":
                         self.assertEqual(next(records), (1,))
                         records.close()
@@ -455,7 +455,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 deadline = self._window(helper, clock, 1000)
                 error = ValueError("stop")
                 with self._patch_clock(clock):
-                    batch = helper.pollBatch(deadline)
+                    batch = helper.poll_batch(deadline)
                     for _ in range(index):
                         next(batch)
                     if action == "close":
@@ -490,7 +490,7 @@ class RealTimeSourceTests(unittest.TestCase):
         deadline = self._window(helper, clock, 1000)
         clock.now = 0.004
         with self._patch_clock(clock):
-            self.assertEqual(list(helper.pollBatch(deadline)), [(1,)])
+            self.assertEqual(list(helper.poll_batch(deadline)), [(1,)])
         self.assertEqual(len(reader.calls), 1)
         self.assertAlmostEqual(reader.calls[0], 0.006, places=9)
 
@@ -513,7 +513,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 deadline = self._window(helper, clock, 1000)
                 clock.now += 0.012
                 with self._patch_clock(clock):
-                    self.assertEqual(list(helper.pollBatch(deadline)), [])
+                    self.assertEqual(list(helper.poll_batch(deadline)), [])
                 self.assertEqual(reader.calls, calls)
                 self.assertFalse(helper.polled)
                 self.assertEqual(helper.offset, before)
@@ -528,7 +528,7 @@ class RealTimeSourceTests(unittest.TestCase):
                 deadline = self._window(helper, clock, 1000)
                 clock.now = delay
                 with self._patch_clock(clock):
-                    self.assertEqual(list(helper.pollBatch(deadline)), [(1,)])
+                    self.assertEqual(list(helper.poll_batch(deadline)), [(1,)])
                 self.assertEqual(reader.calls, [0.0])
                 self.assertTrue(helper.polled)
 
@@ -608,7 +608,7 @@ class RealTimeSourceTests(unittest.TestCase):
         helper = _RealTimePartitionReader(reader, InputPartition(0))
         deadline = self._window(helper, clock, 1000)
         with self._patch_clock(clock):
-            rows = helper.pollBatch(deadline)
+            rows = helper.poll_batch(deadline)
             self.assertEqual(next(rows), (1,))
             rows.close()
         self.assertEqual(len(reader.calls), 1)
@@ -1338,8 +1338,8 @@ class RealTimeSourceTests(unittest.TestCase):
                 )
         self.assertEqual(len(reader.reports), 3)
 
-    def _driver_round_trip(self, data_source, commands):
-        request = self._driver_request(data_source, plan=False)
+    def _driver_round_trip(self, data_source, commands, prepare=True):
+        request = self._driver_request(data_source, plan=False, prepare=prepare)
         for operation, payload in commands:
             write_int(operation, request)
             if payload is not None:
@@ -1358,8 +1358,131 @@ class RealTimeSourceTests(unittest.TestCase):
             SparkFiles._root_directory = old_root
             sys.path[:] = old_path
         response.seek(0)
-        self.assertEqual([read_int(response), read_int(response)], [0, 0])
+        self.assertEqual(read_int(response), 0)
+        if prepare:
+            self.assertEqual(read_int(response), 0)
         return response
+
+    def _partition_worker_round_trip(self, role, delay_ns=0, initialize=True):
+        from pyspark.core.files import SparkFiles
+        from pyspark.taskcontext import TaskContext
+
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def __init__(self):
+                self.calls = []
+                self.closed = False
+
+            def planInputPartitions(self, start):
+                return [InputPartition(start)]
+
+            def poll(self, timeout):
+                self.calls.append(timeout)
+                return iter([]), 1
+
+            def close(self):
+                self.closed = True
+
+        class Source(DataSource):
+            def streamReader(self, schema):
+                return Reader()
+
+        request = io.BytesIO()
+        write_with_length(f"{sys.version_info.major}.{sys.version_info.minor}".encode(), request)
+        if role == "executor":
+            context = dict(
+                stageId=0,
+                partitionId=0,
+                attemptNumber=0,
+                taskAttemptId=0,
+                cpus=1,
+                resources={},
+                localProperties={},
+            )
+            write_with_length(json.dumps(context).encode(), request)
+        write_with_length(b"", request)
+        write_int(0, request)
+        if role == "executor":
+            request.write(b"\x00")  # No broadcast decryption server.
+            write_int(0, request)
+        pickleSer._write_with_length(Source({}), request)
+        write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
+        write_int(1, request)
+        if role == "executor":
+            write_long(delay_ns, request)
+        if initialize:
+            write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
+            pickleSer._write_with_length(InputPartition(0), request)
+        write_int(worker.POLL_FUNC_ID, request)
+        write_long(1000, request)
+        write_int(worker.STOP_FUNC_ID, request)
+        write_int(SpecialLengths.END_OF_STREAM, request)
+        request.seek(0)
+        response, readers, clock = io.BytesIO(), [], self.Clock()
+        stream_reader = worker._streamReader
+
+        def record_reader(source, schema):
+            reader = stream_reader(source, schema)
+            readers.append(reader)
+            return reader
+
+        old_root, old_path = SparkFiles._root_directory, sys.path[:]
+        old_running, old_context = SparkFiles._is_running_on_worker, TaskContext.get()
+        try:
+            TaskContext._setTaskContext(None)
+            # Observe the real source-created reader; startup and dispatch still run unchanged.
+            with (
+                patch.object(worker, "_WORKER_ROLE", role),
+                patch.object(worker, "_streamReader", side_effect=record_reader),
+                self._patch_clock(clock),
+            ):
+                if initialize:
+                    worker.main(request, response)
+                else:
+                    with self.assertRaises(SystemExit) as error:
+                        worker.main(request, response)
+                    self.assertEqual(error.exception.code, -1)
+        finally:
+            SparkFiles._root_directory = old_root
+            SparkFiles._is_running_on_worker = old_running
+            TaskContext._setTaskContext(old_context)
+            sys.path[:] = old_path
+        self.assertEqual(len(readers), 1)
+        response.seek(0)
+        return request, response, readers[0]
+
+    def test_poll_before_partition_initialization_fails(self):
+        _, response, reader = self._partition_worker_round_trip("executor", initialize=False)
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+        message = response.read(read_int(response)).decode()
+        self.assertIn("PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR", message)
+        self.assertIn("Real-time partition has not been initialized", message)
+        self.assertEqual(reader.calls, [])
+        # No POLL_RESULT, success footer or accumulator updates follow the Python error.
+        self.assertEqual(response.read(), b"")
+
+    def test_partition_worker_delay_wire_alignment_and_driver_default(self):
+        for role, delay_ns, expected_timeout in (
+            ("executor", 0, 0.0),
+            ("executor", 500_000, 0.0005),
+            ("driver", None, 0.01),
+        ):
+            with self.subTest(role=role, delay_ns=delay_ns):
+                request, response, reader = self._partition_worker_round_trip(role, delay_ns)
+                self.assertEqual([read_int(response), read_int(response)], [0, 0])
+                self.assertEqual(read_int(response), worker.POLL_RESULT)
+                arrow_data = self._read_arrow_frames(response)
+                self.assertEqual(read_int(arrow_data), worker.EMPTY_PYARROW_RECORD_BATCHES)
+                self.assertEqual(arrow_data.read(), b"")
+                self.assertEqual(read_int(response), worker.POLL_COMPLETED)
+                self.assertEqual(json.loads(response.read(read_int(response))), 1)
+                self.assertEqual(read_int(response), 0)  # No accumulator updates.
+                self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
+                self.assertEqual(response.read(), b"")
+                self.assertEqual(request.read(), b"")
+                self.assertEqual(len(reader.calls), 1)
+                self.assertAlmostEqual(reader.calls[0], expected_timeout, places=9)
+                self.assertEqual(reader.closed, role == "executor")
 
     def test_driver_plan_snapshot_survives_connector_mutation_merge_latest_and_commit(self):
         class Reader(DataSourceStreamReader, SupportsRealTimeMode):
@@ -1601,6 +1724,176 @@ class RealTimeSourceTests(unittest.TestCase):
         self.assertEqual(json.loads(unchanged), {"0": 5, "1": 9})
         self.assertEqual(calls, [reports])
 
+    def test_driver_empty_and_partial_reports_use_the_current_plan_start(self):
+        for count in (0, 2):
+            for custom in (False, True):
+                with self.subTest(count=count, custom=custom):
+
+                    class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+                        def planInputPartitions(self, start):
+                            self.calls = 0
+                            return [InputPartition(i) for i in range(count)]
+
+                        def poll(self, timeout):
+                            raise AssertionError("The driver must not poll")
+
+                    class CustomReader(Reader):
+                        def mergeOffsets(self, start, reports):
+                            self.calls += 1
+                            if not reports or self.calls > 1:
+                                raise AssertionError("Unexpected custom merge invocation")
+                            result = dict(start)
+                            result.update({str(r["partition"]): r["offset"] for r in reports})
+                            return result
+
+                    class Source(DataSource):
+                        def streamReader(self, schema):
+                            return CustomReader() if custom else Reader()
+
+                    start = {"0": 5, "1": 9}
+                    commands = [
+                        (worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, start),
+                        (worker.MERGE_OFFSETS_FUNC_ID, []),
+                        (worker.LATEST_OFFSET_FUNC_ID, None),
+                    ]
+                    if count:
+                        commands += [
+                            (worker.MERGE_OFFSETS_FUNC_ID, [{"partition": 0, "offset": None}]),
+                            (worker.LATEST_OFFSET_FUNC_ID, None),
+                        ]
+                    response = self._driver_round_trip(Source({}), commands)
+                    self.assertEqual(read_int(response), count)
+                    for _ in range(count):
+                        pickleSer._read_with_length(response)
+                    for expected in [start, start] + ([{"0": None, "1": 9}] * 2 if count else []):
+                        self.assertEqual(json.loads(response.read(read_int(response))), expected)
+                    self.assertEqual(read_int(response), 0)
+                    self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
+
+    def test_initial_offset_is_cached_before_and_after_prepare_without_rewinding_latest(self):
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def __init__(self, empty):
+                self.calls = 0
+                self.initial = {} if empty else {"0": {"cursor": 42}}
+
+            def initialOffset(self):
+                self.calls += 1
+                if self.calls != 1:
+                    raise AssertionError("initialOffset called more than once")
+                return self.initial
+
+            def planInputPartitions(self, start):
+                self.initial.clear()
+                return [InputPartition(0)]
+
+            def poll(self, timeout):
+                raise AssertionError("The driver must not poll")
+
+        class Source(DataSource):
+            def streamReader(self, schema):
+                return Reader(self.options["empty"])
+
+        for empty in (False, True):
+            for first in ("latest", "initial", "before-prepare"):
+                with self.subTest(empty=empty, first=first):
+                    initial = {} if empty else {"0": {"cursor": 42}}
+                    commands = []
+                    if first == "before-prepare":
+                        commands += [(worker.INITIAL_OFFSET_FUNC_ID, None)]
+                        commands += [(worker.PREPARE_FOR_REAL_TIME_MODE_FUNC_ID, None)]
+                    commands += [
+                        (
+                            worker.LATEST_OFFSET_FUNC_ID
+                            if first == "latest"
+                            else worker.INITIAL_OFFSET_FUNC_ID,
+                            None,
+                        ),
+                        (worker.INITIAL_OFFSET_FUNC_ID, None),
+                        (worker.LATEST_OFFSET_FUNC_ID, None),
+                        (worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, {"0": 50}),
+                        (worker.INITIAL_OFFSET_FUNC_ID, None),
+                        (worker.MERGE_OFFSETS_FUNC_ID, [{"partition": 0, "offset": 55}]),
+                        (worker.INITIAL_OFFSET_FUNC_ID, None),
+                        (worker.LATEST_OFFSET_FUNC_ID, None),
+                    ]
+                    response = self._driver_round_trip(
+                        Source({"empty": empty}), commands, prepare=first != "before-prepare"
+                    )
+
+                    def read_json():
+                        return json.loads(response.read(read_int(response)))
+
+                    if first == "before-prepare":
+                        self.assertEqual(read_json(), initial)
+                        self.assertEqual(read_int(response), 0)
+                    for _ in range(3):
+                        self.assertEqual(read_json(), initial)
+                    self.assertEqual(read_int(response), 1)
+                    pickleSer._read_with_length(response)
+                    self.assertEqual(read_json(), initial)
+                    self.assertEqual(read_json(), {"0": 55})
+                    self.assertEqual(read_json(), initial)
+                    self.assertEqual(read_json(), {"0": 55})
+                    self.assertEqual(read_int(response), 0)
+                    self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
+
+    def test_driver_rejects_invalid_reports_before_default_or_custom_merge(self):
+        from pyspark.core.files import SparkFiles
+
+        for custom in (False, True):
+            for reports, count in [
+                ([{"partition": 0, "offset": 5}] * 2, 2),
+                ([{"partition": 0, "offset": 5}, {"partition": 0, "offset": 6}], 2),
+                ([{"partition": -1, "offset": 5}], 2),
+                ([{"partition": 2, "offset": 5}], 2),
+                ([{"partition": 1, "offset": 5}], 1),
+                ([{"partition": 0, "offset": 5}], 0),
+            ]:
+                with self.subTest(custom=custom, reports=reports, count=count):
+
+                    class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+                        def planInputPartitions(self, start):
+                            return [InputPartition(i) for i in range(start["0"])]
+
+                        def poll(self, timeout):
+                            raise AssertionError("The driver must not poll")
+
+                    class CustomReader(Reader):
+                        def mergeOffsets(self, start, offsets):
+                            raise AssertionError("Custom merge ran before validation")
+
+                    class Source(DataSource):
+                        def streamReader(self, schema):
+                            return CustomReader() if custom else Reader()
+
+                    request = self._driver_request(Source({}), start=b'{"0":2}')
+                    write_int(worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, request)
+                    write_with_length(json.dumps({"0": count}).encode(), request)
+                    write_int(worker.MERGE_OFFSETS_FUNC_ID, request)
+                    write_with_length(json.dumps(reports).encode(), request)
+                    request.seek(0)
+                    response = io.BytesIO()
+                    old_root, old_path = SparkFiles._root_directory, sys.path[:]
+                    try:
+                        with patch.object(worker, "_WORKER_ROLE", "driver"):
+                            with self.assertRaises(SystemExit):
+                                worker.main(request, response)
+                    finally:
+                        SparkFiles._root_directory = old_root
+                        sys.path[:] = old_path
+                    response.seek(0)
+                    self.assertEqual([read_int(response), read_int(response)], [0, 0])
+                    for expected_count in (2, count):
+                        self.assertEqual(read_int(response), expected_count)
+                        for _ in range(expected_count):
+                            pickleSer._read_with_length(response)
+                    self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+                    message = response.read(read_int(response)).decode()
+                    expected = "Duplicate" if len(reports) == 2 else "Out-of-range"
+                    self.assertIn(expected + " real-time partition report", message)
+                    self.assertNotIn("Custom merge ran", message)
+                    self.assertEqual(response.read(), b"")
+
     def test_initial_latest_snapshot_does_not_alias_connector_owned_offset(self):
         class Reader(DataSourceStreamReader, SupportsRealTimeMode):
             def read(self, partition):
@@ -1757,7 +2050,7 @@ class RealTimeSourceTests(unittest.TestCase):
                     {"seen": start, "shards": {"A": {"o": 6}}},
                 )
 
-    def _driver_request(self, data_source, plan=True, start=b'{"A":17,"B":29}'):
+    def _driver_request(self, data_source, plan=True, start=b'{"A":17,"B":29}', prepare=True):
         request = io.BytesIO()
         write_with_length(f"{sys.version_info.major}.{sys.version_info.minor}".encode(), request)
         write_with_length(b"", request)
@@ -1765,7 +2058,8 @@ class RealTimeSourceTests(unittest.TestCase):
         pickleSer._write_with_length(data_source, request)
         write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
         write_int(1, request)
-        write_int(worker.PREPARE_FOR_REAL_TIME_MODE_FUNC_ID, request)
+        if prepare:
+            write_int(worker.PREPARE_FOR_REAL_TIME_MODE_FUNC_ID, request)
         if plan:
             write_int(worker.PLAN_REAL_TIME_PARTITIONS_FUNC_ID, request)
             write_with_length(start, request)
@@ -1871,7 +2165,7 @@ class RealTimeSourceTests(unittest.TestCase):
                             return invalid
 
                         def planInputPartitions(self, start):
-                            return []
+                            return [InputPartition(0)]
 
                         def poll(self, timeout):
                             raise AssertionError("The driver must not poll")
@@ -1903,7 +2197,8 @@ class RealTimeSourceTests(unittest.TestCase):
                     self.assertEqual(read_int(response), 0)
                     self.assertEqual(read_int(response), 0)
                     if action == "merge":
-                        self.assertEqual(read_int(response), 0)
+                        self.assertEqual(read_int(response), 1)
+                        pickleSer._read_with_length(response)
                     self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
                     message = response.read(read_int(response)).decode()
                     self.assertIn(

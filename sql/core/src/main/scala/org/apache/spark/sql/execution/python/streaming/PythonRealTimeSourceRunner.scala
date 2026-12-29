@@ -64,6 +64,7 @@ class PythonRealTimeSourceRunner(
   require(context != null, "Python real-time readers require a task context")
   private val conf = env.conf
   private val taskKillTimeoutMs = conf.get(PYTHON_TASK_KILL_TIMEOUT)
+  private val workerMonitorIntervalMs = 2000L
   private val bufferSize = conf.get(BUFFER_SIZE)
   private val envVars = new HashMap[String, String](workerEnvVars.asJava)
   private val pythonExec = func.pythonExec
@@ -95,7 +96,7 @@ class PythonRealTimeSourceRunner(
 
   private def monitorWorker(pythonWorker: PythonWorker, factory: PythonWorkerFactory): Unit = {
     while (!context.isInterrupted() && !context.isCompleted() && !stopped.get()) {
-      Thread.sleep(2000)
+      Thread.sleep(workerMonitorIntervalMs)
     }
     if (context.isCompleted() || stopped.get() || !context.isInterrupted()) {
       return
@@ -179,12 +180,12 @@ class PythonRealTimeSourceRunner(
     dataOut.writeInt(maxRecordsPerBatch)
     dataOut.writeLong(batchDelayNs)
     dataOut.flush()
-    require(readStatus(dataIn, "initialize real-time reader") == 0)
+    readExpectedStatus(dataIn, "initialize real-time reader", 0)
 
     dataOut.writeInt(INITIALIZE_REAL_TIME_PARTITION_FUNC_ID)
     PythonWorkerUtils.writeBytes(pickledPartition, dataOut)
     dataOut.flush()
-    require(readStatus(dataIn, "initialize real-time partition") == 0)
+    readExpectedStatus(dataIn, "initialize real-time partition", 0)
     initialized = true
   }
 
@@ -237,7 +238,7 @@ class PythonRealTimeSourceRunner(
   }
 
   private def startArrowResponse(): Unit = {
-    require(readStatus(responseInput, "poll") == SpecialLengths.START_ARROW_STREAM)
+    readExpectedStatus(responseInput, "poll", SpecialLengths.START_ARROW_STREAM)
     arrowRows = Some(IncrementalArrowRows(responseInput, allocator, outputSchema))
   }
 
@@ -289,13 +290,12 @@ class PythonRealTimeSourceRunner(
           dataOut.writeInt(STOP_FUNC_ID)
           dataOut.writeInt(SpecialLengths.END_OF_STREAM)
           dataOut.flush()
-          val updates = readStatus(dataIn, "close partition")
-          require(updates >= 0)
+          val updates = readNonnegativeCount(dataIn, "close partition", "accumulator-update count")
           (0 until updates).foreach { _ =>
             val update = PythonWorkerUtils.readBytes(dataIn)
             Option(func.accumulator).foreach(_.add(update))
           }
-          require(readStatus(dataIn, "stop") == SpecialLengths.END_OF_STREAM)
+          readExpectedStatus(dataIn, "stop", SpecialLengths.END_OF_STREAM)
         } catch {
           case error: Throwable => stopError.set(error)
         }
@@ -377,7 +377,10 @@ private[streaming] final class PythonRealTimeArrowInput(
       readStatus(input, "poll data") match {
         case POLL_DATA =>
           remaining = readStatus(input, "poll data length")
-          require(remaining > 0, s"Invalid real-time Arrow chunk length $remaining")
+          if (remaining <= 0) {
+            throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+              "poll data length", s"Expected positive Arrow chunk length (> 0), got $remaining")
+          }
         case POLL_DATA_END => finished = true
         case status =>
           throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
@@ -397,7 +400,7 @@ private[streaming] object PythonRealTimePollCompletion {
 
   /** Reads the start of a poll response. */
   def readResponseStart(dataIn: DataInputStream): Unit = {
-    require(readStatus(dataIn, "poll") == POLL_RESULT)
+    readExpectedStatus(dataIn, "poll", POLL_RESULT)
   }
 
   /**
@@ -410,7 +413,11 @@ private[streaming] object PythonRealTimePollCompletion {
       dataIn: DataInputStream,
       hadData: Boolean,
       current: Option[String]): Option[String] = {
-    require(responseInput.read() == -1, "Unexpected bytes after Arrow response")
+    val trailing = responseInput.read()
+    if (trailing != -1) {
+      throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+        "complete poll", s"Expected end of framed Arrow response (-1), got trailing byte $trailing")
+    }
     readWindow(dataIn, hadData).orElse(current)
   }
 
@@ -422,7 +429,10 @@ private[streaming] object PythonRealTimePollCompletion {
     readStatus(dataIn, "complete poll") match {
       case POLL_COMPLETED => Some(readOffset(dataIn))
       case POLL_SKIPPED =>
-        require(!hadData, "A skipped poll window cannot have data")
+        if (hadData) {
+          throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+            "complete poll", "Expected hadData=false for POLL_SKIPPED (1), got hadData=true")
+        }
         None
       case status =>
         throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(

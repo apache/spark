@@ -279,14 +279,3 @@ case class RealTimeStreamScanExec(
     inputRDD
   }
 }
-
-object RealTimeStreamScanExec {
-  private[sql] def validateBatchReports(
-      plannedCount: Int,
-      reports: Seq[PartitionOffsetWithIndex]): Unit = {
-    val indices = reports.map(_.index)
-    require(indices.distinct.size == indices.size &&
-      indices.forall(i => i >= 0 && i < plannedCount),
-      "Python real-time source received duplicate or out-of-range partition reports")
-  }
-}
