@@ -99,6 +99,27 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(MapType(StringType, IntegerType, true) === map)
   }
 
+  test("SPARK-63364: merge OBJECT types that differ in nullability") {
+    def objectType(name: String, nullable: Boolean, innerNullable: Boolean): DataType =
+      SqlObjectType(Array(
+        StructField(name, IntegerType, nullable),
+        StructField("s", new StructType().add("i", IntegerType, innerNullable), !nullable)))
+    val left = objectType("a", nullable = true, innerNullable = false)
+    val right = objectType("a", nullable = false, innerNullable = true)
+    val merged = SqlObjectType(Array(
+      StructField("a", IntegerType), StructField("s", new StructType().add("i", IntegerType))))
+    assert(StructType.unionLikeMerge(left, right) === merged)
+    assert(StructType.unionLikeMerge(ArrayType(left, false), ArrayType(right, false)) ===
+      ArrayType(merged, false))
+    intercept[SparkException] {
+      StructType.unionLikeMerge(left, objectType("b", nullable = true, innerNullable = false))
+    }
+    // Equal types are not merged by name, which fails for names that differ only in case.
+    val equal = SqlObjectType(
+      Array(StructField("s", new StructType().add("x", IntegerType).add("X", StringType))))
+    assert(StructType.merge(equal, equal, caseSensitive = false) === equal)
+  }
+
   test("construct a SqlObjectType") {
     val fields = Array(
       StructField("a", IntegerType, nullable = false),

@@ -662,6 +662,9 @@ object StructType extends AbstractDataType {
 
       case (s1: StructType, s2: StructType) => mergeStruct(s1, s2)
 
+      case (o1: SqlObjectType, o2: SqlObjectType) if DataType.equalsIgnoreFieldMetadata(o1, o2) =>
+        o1
+
       // Only the nullability of the attributes is merged, as names and types must be the same.
       // Like a STRUCT, the result has the field metadata of the left side.
       case (o1: SqlObjectType, o2: SqlObjectType)

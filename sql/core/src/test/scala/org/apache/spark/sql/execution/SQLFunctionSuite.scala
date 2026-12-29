@@ -1051,7 +1051,8 @@ class SQLFunctionSuite extends SharedSparkSession {
   }
 
   test("SPARK-63364: the type of a parameter or result with a NOT NULL field") {
-    withUserDefinedFunction("f" -> true, "f_cast" -> true, "f_result" -> true) {
+    withUserDefinedFunction(
+        "f" -> true, "f_cast" -> true, "f_result" -> true, "f_const" -> true) {
       val struct = "STRUCT<a: INT NOT NULL>"
       sql(s"CREATE TEMPORARY FUNCTION f(s $struct) RETURNS $struct RETURN s")
       sql(s"CREATE TEMPORARY FUNCTION f_cast(s $struct) RETURNS $struct RETURN CAST(s AS $struct)")
@@ -1085,6 +1086,10 @@ class SQLFunctionSuite extends SharedSparkSession {
             }
           }
         }
+        // The body of the function is a constant that needs such a cast.
+        sql(s"CREATE TEMPORARY FUNCTION f_const() RETURNS $struct RETURN named_struct('a', '5')")
+        checkAnswer(sql("SELECT CAST(f_const() AS STRUCT<a: BIGINT NOT NULL>)"), Row(Row(5L)))
+        checkAnswer(sql("SELECT f(f_const()) FROM range(2)"), Seq(Row(Row(5)), Row(Row(5))))
       }
       // CREATE FUNCTION records the declared type.
       val function = spark.sessionState.catalog.lookupFunctionInfo(FunctionIdentifier("f_result"))
