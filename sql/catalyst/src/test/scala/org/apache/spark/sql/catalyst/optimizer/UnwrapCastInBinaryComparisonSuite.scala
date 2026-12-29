@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import java.time.{LocalDate, LocalDateTime, LocalTime, ZoneId}
+import java.time.{Instant, LocalDate, LocalDateTime, LocalTime, ZoneId, ZoneOffset}
 
 import scala.collection.immutable.HashSet
 
@@ -600,6 +600,89 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     doTest(tsNtzLit3)
     val tsNtzLit4 = Literal.create(ts.withSecond(30), TimestampNTZType)
     doTest(tsNtzLit4)
+  }
+
+  private val comparisons: Seq[(Expression, Expression) => Expression] =
+    Seq(_ > _, _ >= _, _ === _, _ <=> _, _ <= _, _ < _)
+
+  private def unwrapped(cond: Expression): Boolean = {
+    val plan = Optimize.execute(testRelation.where(cond).analyze)
+    !plan.expressions.exists(_.exists {
+      case Cast(_: BoundReference, _, _, _) => true
+      case _ => false
+    })
+  }
+
+  test("SPARK-63330: do not unwrap a cast to date if clocks go back across midnight") {
+    // At 00:01 on 2010-11-07 clocks went back to 23:01 on 2010-11-06.
+    val tz = Some("America/St_Johns")
+    def date(day: Int): Literal = Literal(LocalDate.of(2010, 11, day))
+    Seq(6 -> Seq(false, true, false, false, false, true),
+      7 -> Seq(true, false, false, false, true, false),
+      8 -> Seq.fill(6)(true)).foreach { case (day, expected) =>
+      val actual = comparisons.map(op => unwrapped(op(Cast(f5, DateType, tz), date(day))))
+      assert(actual === expected, s"day $day")
+      assert(unwrapped(Cast(f6, DateType, tz) < date(day)))
+    }
+  }
+
+  test("SPARK-63330: unwrap a cast to date if a clock change leaves the start of the date alone") {
+    Seq(
+      "America/Los_Angeles" -> LocalDate.of(2024, 11, 3),
+      "America/Los_Angeles" -> LocalDate.of(2024, 3, 10),
+      // Clocks went back from 01:00 to 00:00.
+      "America/Havana" -> LocalDate.of(2024, 11, 3),
+      // Clocks went forward from 00:00 to 01:00.
+      "America/Sao_Paulo" -> LocalDate.of(2018, 11, 4)).foreach { case (tz, date) =>
+      Seq(-1, 0, 1).foreach { i =>
+        val cast = Cast(f5, DateType, Some(tz))
+        assert(unwrapped(cast === Literal(date.plusDays(i))), s"$tz $date $i")
+      }
+    }
+  }
+
+  test("SPARK-63330: do not unwrap a cast of date if a date starts twice or is skipped") {
+    def check(tz: String, instant: String, expected: Boolean): Unit = {
+      val lit = Literal(Instant.parse(instant))
+      comparisons.foreach { op =>
+        assert(unwrapped(op(Cast(f7, TimestampType, Some(tz)), lit)) === expected,
+          s"$tz $instant")
+      }
+    }
+    check("America/St_Johns", "2010-11-07T02:30:59Z", true)
+    check("America/St_Johns", "2010-11-07T02:31:00Z", false)
+    check("America/St_Johns", "2010-11-07T03:29:59Z", false)
+    check("America/St_Johns", "2010-11-07T03:30:00Z", true)
+    // 2011-12-30 was skipped, so it starts together with 2011-12-31.
+    check("Pacific/Apia", "2011-12-30T09:59:59Z", true)
+    check("Pacific/Apia", "2011-12-30T10:00:00Z", false)
+    check("Pacific/Apia", "2011-12-30T10:00:01Z", true)
+    // The next and the previous midnight do not fit in a timestamp.
+    val oneDay = SparkDateTimeUtils.daysToMicros(1, ZoneOffset.UTC)
+    Seq("UTC", "America/Los_Angeles", "Asia/Tokyo").foreach { tz =>
+      Seq(Long.MaxValue, Long.MinValue + oneDay).foreach { micros =>
+        check(tz, SparkDateTimeUtils.microsToInstant(micros).toString, true)
+      }
+    }
+  }
+
+  test("SPARK-63330: do not unwrap casts between timestamp types around a clock change") {
+    val tz = Some("America/Los_Angeles")
+    def check(cast: Cast, lit: Literal, expected: Boolean): Unit = {
+      comparisons.foreach(op => assert(unwrapped(op(cast, lit)) === expected, lit))
+    }
+    // Local times from 01:00 to 02:00 occurred twice.
+    Seq("00:59:59" -> true, "01:00:00" -> false, "01:59:59" -> false, "02:00:00" -> true)
+      .foreach { case (time, expected) =>
+        val lit = Literal(LocalDateTime.parse(s"2024-11-03T$time"))
+        check(Cast(f5, TimestampNTZType, tz), lit, expected)
+      }
+    // Clocks went forward from 02:00 to 03:00 at 10:00 UTC.
+    Seq("09:59:59" -> true, "10:00:00" -> false, "10:59:59" -> false, "11:00:00" -> true)
+      .foreach { case (time, expected) =>
+        val lit = Literal(Instant.parse(s"2024-03-10T${time}Z"))
+        check(Cast(f6, TimestampType, tz), lit, expected)
+      }
   }
 
   test("SPARK-60355: Support unwrap time type to time type with a larger precision") {

@@ -18,7 +18,9 @@
 package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, PythonUDF}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.{DefaultSqlApiConf, SQLConf}
@@ -164,6 +166,7 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
     val nested = StructType(StructField("f", ArrayType(FileType.external)) :: Nil)
     withSQLConf(
         SQLConf.FILE_TYPE_ENABLED.key -> "false",
+        SQLConf.VECTOR_TYPE_ENABLED.key -> "false",
         SQLConf.TIME_TYPE_ENABLED.key -> "false",
         SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
       Seq(FileType.external, FileType(), nested).foreach { dt =>
@@ -176,6 +179,7 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
       }
       TypeUtils.failIfFileTypeDisabled(TimeType(), SQLConf.get)
       TypeUtils.failIfFileTypeDisabled(TimestampNTZNanosType(9), SQLConf.get)
+      TypeUtils.failIfFileTypeDisabled(VectorDataType(FloatType, 3), SQLConf.get)
     }
     withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
       TypeUtils.failIfFileTypeDisabled(nested, SQLConf.get)
@@ -236,13 +240,76 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
-  test("SPARK-62609: skip the UUID setting for ordinary schemas when FILE is disabled") {
+  test("SPARK-63230: a concurrent SET cannot turn a FILE or VECTOR error into a UUID error") {
+    val checks = Seq[(DataType, SQLConf) => Unit](
+      TypeUtils.failIfPythonTypeDisabled, TypeUtils.failUnsupportedDataType)
+    for (check <- checks; (dt, expected) <- Seq(
+        FileType() -> "UNSUPPORTED_FILE_TYPE",
+        VectorDataType(FloatType, 3) -> "FEATURE_NOT_ENABLED")) {
+      val conf = new SQLConf {
+        private var fileReads = 0
+        private var vectorReads = 0
+        override def isFileTypeEnabled: Boolean = {
+          fileReads += 1
+          fileReads > 1
+        }
+        override def isVectorTypeEnabled: Boolean = {
+          vectorReads += 1
+          vectorReads > 1
+        }
+      }
+      val error = intercept[SparkThrowable](check(new StructType().add("v", dt), conf))
+      assert(error.getCondition === expected)
+    }
+  }
+
+  test("SPARK-62609: skip VECTOR and UUID settings for ordinary schemas when FILE is disabled") {
     // The default FILE check already walks this schema.
     val conf = new SQLConf {
+      override def isVectorTypeEnabled: Boolean = fail("unexpected VECTOR setting lookup")
       override def isUuidTypeEnabled: Boolean = fail("unexpected UUID setting lookup")
     }
     conf.setConf(SQLConf.FILE_TYPE_ENABLED, false)
-    TypeUtils.failUnsupportedDataType(new StructType().add("a", ArrayType(StringType)), conf)
+    val schema = new StructType().add("a", ArrayType(StringType))
+    TypeUtils.failUnsupportedDataType(schema, conf)
+    TypeUtils.failIfPythonTypeDisabled(schema, conf)
+  }
+
+  test("SPARK-62609: Python schema validation checks UUID in UDT storage") {
+    val udt = new PythonUserDefinedType(ArrayType(UuidType), "test.UUIDs", "")
+    val inner = new PythonUserDefinedType(UuidType, "test.UUID", "")
+    val nested = new PythonUserDefinedType(new StructType().add("id", inner), "test.Nested", "")
+    Seq(udt, nested).foreach { dt =>
+      val schema = new StructType().add("ids", dt)
+      val conf = new SQLConf
+      conf.setConf(SQLConf.UUID_TYPE_ENABLED, false)
+      val err = intercept[SparkThrowable](TypeUtils.failIfPythonTypeDisabled(schema, conf))
+      assert(err.getCondition === "UNSUPPORTED_UUID_TYPE")
+      conf.setConf(SQLConf.UUID_TYPE_ENABLED, true)
+      TypeUtils.failIfPythonTypeDisabled(schema, conf)
+    }
+  }
+
+  test("SPARK-62609: UUID arguments and results force pickle independently of UDT fallback") {
+    val storage = new PythonUserDefinedType(ArrayType(UuidType), "test.UUIDs", "")
+    val other = new PythonUserDefinedType(StringType, "test.String", "")
+    def mode(input: DataType, output: DataType, legacy: Boolean): Int = {
+      // Selecting an execution mode only needs the signature, never a Python worker.
+      val udf = PythonUDF("f", null, output, Seq(AttributeReference("i", input)()),
+        PythonEvalType.SQL_ARROW_BATCHED_UDF, udfDeterministic = true)
+      PythonUDF.correctEvalType(udf, legacy)
+    }
+    for (legacy <- Seq(true, false)) {
+      for (input <- Seq(UuidType, ArrayType(UuidType), storage)) {
+        assert(mode(input, StringType, legacy) == PythonEvalType.SQL_BATCHED_UDF)
+      }
+      for (output <- Seq(UuidType, new StructType().add("id", UuidType), storage)) {
+        assert(mode(StringType, output, legacy) == PythonEvalType.SQL_BATCHED_UDF)
+      }
+      assert(mode(StringType, StringType, legacy) == PythonEvalType.SQL_ARROW_BATCHED_UDF)
+    }
+    assert(mode(other, StringType, false) == PythonEvalType.SQL_ARROW_BATCHED_UDF)
+    assert(mode(other, StringType, true) == PythonEvalType.SQL_BATCHED_UDF)
   }
 
   test("SPARK-62609: disabled types are reported in FILE, VECTOR, UUID order") {

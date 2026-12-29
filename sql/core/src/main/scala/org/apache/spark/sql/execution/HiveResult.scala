@@ -147,7 +147,7 @@ object HiveResult extends SQLConfHelper {
         toHiveString((key, kType), true, formatters, binaryFormatter) + ":" +
           toHiveString((value, vType), true, formatters, binaryFormatter)
       }.toSeq.sorted.mkString("{", ",", "}")
-    case (struct: Row, StructType(fields)) =>
+    case (struct: Row, StructLike(fields)) =>
       struct.toSeq.zip(fields).map { case (v, t) =>
         s""""${t.name}":${toHiveString((v, t.dataType), true, formatters, binaryFormatter)}"""
       }.mkString("{", ",", "}")

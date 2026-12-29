@@ -638,6 +638,27 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
     rpcEnv.shutdown()
   }
 
+  test("SPARK-63191: map status conversion returns the blocks of the map index range") {
+    val shuffleId = 10
+    val numMaps = 10
+    // Map output 4 is empty for reduce partition 0.
+    val statuses = Array.tabulate[MapStatus](numMaps) { mapIndex =>
+      MapStatus(BlockManagerId(s"exec${mapIndex % 2}", s"host${mapIndex % 2}", 1000),
+        Array(if (mapIndex == 4) 0L else 1000L), 100 + mapIndex)
+    }
+    val ranges =
+      Seq((0, numMaps), (3, 7), (8, 20), (numMaps, numMaps + 2), (5, 5), (7, 3), (-1, 3))
+    for ((start, end) <- ranges) {
+      val converted = MapOutputTracker.convertMapStatuses(shuffleId, 0, 1, statuses, start, end)
+      val expected = (math.max(start, 0) until math.min(end, numMaps))
+        .filter(_ != 4)
+        .groupMap(i => statuses(i).location) { i =>
+          (ShuffleBlockId(shuffleId, 100 + i, 0), statuses(i).getSizeForBlock(0), i)
+        }
+      assert(converted.iter.toMap === expected, s"map index range [$start, $end)")
+    }
+  }
+
   test("SPARK-32921: master register and unregister merge result") {
     conf.set(PUSH_BASED_SHUFFLE_ENABLED, true)
     conf.set(IS_TESTING, true)
@@ -1348,6 +1369,34 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
       tracker.stop()
       rpcEnv.shutdown()
     }
+  }
+
+  test("getMapLocation preserves ordered host hints for a large shuffle") {
+    val localityConf = new SparkConf(false)
+      .set(SHUFFLE_REDUCE_LOCALITY_ENABLE, true)
+      .set(PUSH_BASED_SHUFFLE_ENABLED, false)
+      .set("spark.ui.enabled", "false")
+    sc = new SparkContext("local", "MapOutputTrackerSuite", localityConf)
+    val tracker = sc.env.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+    val numMaps = 1001
+    val numReducers = 2000
+    val dep = new ShuffleDependency[Int, Int, Int](
+      sc.parallelize(Seq(0 -> 0), numMaps), new HashPartitioner(numReducers))
+    tracker.registerShuffle(dep.shuffleId, numMaps, numReducers)
+    val blockSizes = Array.fill(numReducers)(1L)
+    for ((index, host) <- Seq((0, "hostB"), (997, "hostC"), (999, "hostA"), (1000, "hostC"))) {
+      val location = BlockManagerId(s"exec-$index", host, 1000)
+      tracker.registerMapOutput(dep.shuffleId, index, MapStatus(location, blockSizes, index))
+    }
+    assert(tracker.getMapLocation(dep, 997, 998) === Seq("hostC"))
+    assert(tracker.getMapLocation(dep, 998, 999) === Nil)
+    assert(tracker.getMapLocation(dep, 995, 997) === Nil)
+    assert(tracker.getMapLocation(dep, 997, 1001) === Seq("hostC", "hostA"))
+    for ((start, end) <- Seq((-1, 1), (1000, 1002), (997, 997), (998, 997))) {
+      assert(tracker.getMapLocation(dep, start, end) === Nil)
+    }
+    tracker.unregisterShuffle(dep.shuffleId)
+    assert(tracker.getMapLocation(dep, 997, 998) === Nil)
   }
 
   test("SPARK-44109: Remove duplicate preferred locations of each RDD partition") {
