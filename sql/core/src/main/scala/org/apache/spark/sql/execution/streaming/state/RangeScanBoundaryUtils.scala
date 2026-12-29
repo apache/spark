@@ -55,6 +55,9 @@ import org.apache.spark.unsafe.types.UTF8String
  *     already rejects VariantType in state-store key positions before reaching
  *     the range-scan helpers, so this assertion is defensive only.
  *
+ * Known gap: the encoding of a nested row (`StructType`, `SqlObjectType`) includes its size in
+ * little-endian order and its null bits, so a larger nested row can sort before the default one.
+ *
  * A cleaner long-term fix would extend the state store API to accept an
  * ordering-column-only range bound and avoid synthesizing boundary rows at all.
  *

@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Coal
   CollationKey, EqualNullSafe, EqualTo, EvalMode, Expression, IsNull, Literal, Or, RaiseError}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti}
 import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, Join, LocalRelation}
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, DataType, ExampleObjectUDT, IntegerType, MetadataBuilder, SqlObjectType, StringType, StructField, StructType}
 
@@ -153,9 +154,11 @@ class ExtractEquiJoinKeysSuite extends SparkFunSuite with SQLConfHelper {
 
     assert(keysOf(join(EqualTo(l, r))) === ((Seq(l), Seq(r), None)))
     assert(keysOf(join(EqualTo(r, l) && a === z)) === ((Seq(l, a), Seq(r, z), None)))
-    assert(keysOf(join(EqualNullSafe(l, r))) ===
-      ((Seq(Coalesce(Seq(l, Literal.default(leftType))), IsNull(l)),
-        Seq(Coalesce(Seq(r, Literal.default(rightType))), IsNull(r)), None)))
+    def nullSafeKeys(e: Expression): Seq[Expression] = {
+      val value = if (TypeUtils.hasObjectType(e.dataType)) Cast(e, e.dataType.asNullable) else e
+      Seq(Coalesce(Seq(value, Literal.default(value.dataType))), IsNull(e))
+    }
+    assert(keysOf(join(EqualNullSafe(l, r))) === ((nullSafeKeys(l), nullSafeKeys(r), None)))
 
     // Only `=` gives a key of an AS OF join.
     assert(AsOfJoin.extractEquiJoinKeys(EqualTo(l, r), leftWithObject, rightWithObject) ===

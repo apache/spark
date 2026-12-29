@@ -244,13 +244,11 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
         // be joined together. `nullSafeKeysWithNullDefault` recognizes this shape, so keep the two
         // in sync.
         case EqualNullSafe(l, r) if canEvaluate(l, left) && canEvaluate(r, right) =>
-          Seq((Coalesce(Seq(l, Literal.default(l.dataType))),
-            Coalesce(Seq(r, Literal.default(r.dataType)))),
+          Seq((withDefault(l), withDefault(r)),
             (IsNull(l), IsNull(r))
           )  // (coalesce(l, default) = coalesce(r, default)) and (isnull(l) = isnull(r))
         case EqualNullSafe(l, r) if canEvaluate(l, right) && canEvaluate(r, left) =>
-          Seq((Coalesce(Seq(r, Literal.default(r.dataType))),
-            Coalesce(Seq(l, Literal.default(l.dataType)))),
+          Seq((withDefault(r), withDefault(l)),
             (IsNull(r), IsNull(l))
           )  // Same as above with left/right reversed.
         case _ => None
@@ -273,6 +271,16 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
       } else {
         None
       }
+  }
+
+  /**
+   * Returns `coalesce(e, default)`. The arguments must have the same type, which for an OBJECT
+   * includes the nullability of its attributes. A filter below the join can still make an attribute
+   * NOT NULL in the physical plan, so this fixes the type of `e` to the nullable one.
+   */
+  private def withDefault(e: Expression): Expression = {
+    val value = if (TypeUtils.hasObjectType(e.dataType)) Cast(e, e.dataType.asNullable) else e
+    Coalesce(Seq(value, Literal.default(value.dataType)))
   }
 
   /**

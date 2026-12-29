@@ -317,9 +317,13 @@ class SortMergeAsOfJoinSuite extends QueryTest
         withAsOfJoinCodegenOffAndOn { codegen =>
           val df = sql(s"""
             |SELECT l.ts, r.ts FROM
-            |  (SELECT id + 2 AS ts, object('f', -(id * 0D)) AS o FROM range(1)) l
+            |  (SELECT id + 2 AS ts,
+            |    object('f', -(id * 0D), 's', concat('a', id) COLLATE UTF8_LCASE) AS o
+            |   FROM range(1)) l
             |LEFT ASOF JOIN
-            |  (SELECT id + 1 AS ts, object('f', IF(id = 0, 0D, 1D)) AS o FROM range(2)) r
+            |  (SELECT id + 1 AS ts,
+            |    object('f', IF(id = 0, 0D, 1D), 's', concat('A', id) COLLATE UTF8_LCASE) AS o
+            |   FROM range(2)) r
             |MATCH_CONDITION (l.ts >= r.ts) ON l.o $op r.o
             |""".stripMargin)
           checkAnswer(df, Row(2L, 1L))

@@ -151,6 +151,22 @@ class SqlObjectJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("SPARK-62163: null-safe keys whose attributes become NOT NULL in the physical plan") {
+    val query = "SELECT nullif(id, 3) AS id, nullif(id, 3) * -0.0D AS d FROM range(1, 4)"
+    withViews(query, query) {
+      // The first equality adds a filter below the join, which makes `id` NOT NULL.
+      Seq[String => String](
+        t => s"object('a', $t.id)",
+        t => s"object('d', $t.d, 'a', $t.id)",
+        t => s"array(object('a', $t.id))",
+        t => s"struct(object('a', $t.id))").foreach { value =>
+        val condition = s"l.id = r.id AND ${value("l")} <=> ${value("r")}"
+        checkJoin(s"SELECT HINT l.id, r.id FROM t l JOIN u r ON $condition",
+          Seq(Row(1, 1), Row(2, 2)))
+      }
+    }
+  }
+
   test("SPARK-62163: keys with collated attributes") {
     // Only the strings `c` need a collation key, at two levels of the OBJECT.
     def query(value: String, number: String): String =
@@ -222,19 +238,34 @@ class SqlObjectJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
     withObjectConf() {
       Seq(
         ("object('a', l.id)", "object('a', r.id)"),
-        ("object('a', named_struct('x', l.id))", "object('a', named_struct('y', r.id))")
+        ("object('a', named_struct('x', l.id))", "object('a', named_struct('y', r.id))"),
+        // 'v2' and 'V2' are equal, but not their bytes.
+        ("l.o", "r.o"),
+        ("object('s', l.s)", "object('s', r.s)"),
+        ("array(l.o)", "array(r.o)"),
+        ("struct(l.s)", "struct(r.s)")
       ).foreach { case (left, right) =>
         withTempView("l", "r") {
           val leftInput = MemoryStream[Int]
           val rightInput = MemoryStream[Int]
-          leftInput.toDF().toDF("id").createOrReplaceTempView("l")
-          rightInput.toDF().toDF("id").createOrReplaceTempView("r")
-          val df = sql(s"SELECT l.id, r.id FROM l JOIN r ON l.id = r.id AND $left = $right")
-          testStream(df)(
-            MultiAddData(leftInput, 1, 2)(rightInput, 2, 3),
-            CheckNewAnswer((2, 2)),
-            AddData(leftInput, 3),
-            CheckNewAnswer((3, 3)))
+          Seq(("l", leftInput, "v"), ("r", rightInput, "V")).foreach { case (view, input, prefix) =>
+            input.toDF().toDF("id")
+              .selectExpr("id", s"concat('$prefix', id) COLLATE UTF8_LCASE AS s")
+              .selectExpr("*", "object('s', s) AS o")
+              .createOrReplaceTempView(view)
+          }
+          Seq("=", "<=>").foreach { op =>
+            withClue(s"$left $op $right: ") {
+              leftInput.reset()
+              rightInput.reset()
+              val df = sql(s"SELECT l.id, r.id FROM l JOIN r ON l.id = r.id AND $left $op $right")
+              testStream(df)(
+                MultiAddData(leftInput, 1, 2)(rightInput, 2, 3),
+                CheckNewAnswer((2, 2)),
+                AddData(leftInput, 3),
+                CheckNewAnswer((3, 3)))
+            }
+          }
         }
       }
     }
