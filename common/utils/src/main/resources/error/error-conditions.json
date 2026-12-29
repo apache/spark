@@ -3082,6 +3082,12 @@
     ],
     "sqlState" : "42822"
   },
+  "EXTERNAL_LOOKUP_HINT_RELATION_NOT_FOUND" : {
+    "message" : [
+      "The `EXTERNAL_LOOKUP` hint cannot mark the relation(s) <relations>, which the top-level query does not read by that name."
+    ],
+    "sqlState" : "42P01"
+  },
   "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED" : {
     "message" : [
       "The join cannot be executed as an external lookup join:"
@@ -3120,6 +3126,11 @@
       "MISSING_JOIN_CONDITION" : {
         "message" : [
           "The join has no condition that compares the lookup side with the stream side."
+        ]
+      },
+      "NOT_ON_LOOKUP_SIDE" : {
+        "message" : [
+          "The `EXTERNAL_LOOKUP` hint must be on the lookup side, the right side of the join."
         ]
       },
       "NO_LOOKUP_CANDIDATE" : {
@@ -4957,33 +4968,42 @@
           "The option <option> must have the form key=value."
         ]
       },
-      "INVALID_OPTION_VALUE" : {
-        "message" : [
-          "The value of the option <option> must be <expected>."
-        ]
-      },
-      "NOT_ON_LOOKUP_SIDE" : {
-        "message" : [
-          "The hint must be placed on the right lookup side of the join."
-        ]
-      },
-      "RELATION_NOT_FOUND" : {
-        "message" : [
-          "Cannot find the relation(s) <relations> named by the hint. A string parameter that does not contain `=` is a relation name. Write a cache option as key=value, such as 'cache_enabled=false'."
-        ]
-      },
       "UNSUPPORTED_OPTION" : {
         "message" : [
           "The option <option> is not supported. Supported options are <supportedOptions>."
         ]
-      },
-      "UNSUPPORTED_PARAMETER" : {
-        "message" : [
-          "The hint accepts only relation names and string options, but got <parameter>."
-        ]
       }
     },
     "sqlState" : "42601"
+  },
+  "INVALID_EXTERNAL_LOOKUP_HINT_OPTION_VALUE" : {
+    "message" : [
+      "The value of the option <option> of the `EXTERNAL_LOOKUP` hint is invalid:"
+    ],
+    "subClass" : {
+      "BOOLEAN" : {
+        "message" : [
+          "It must be true or false."
+        ]
+      },
+      "DURATION" : {
+        "message" : [
+          "It must be a non-negative duration, such as 500ms, 5s or 10m."
+        ]
+      },
+      "SIZE" : {
+        "message" : [
+          "It must be a positive size, such as 64k, 16m or 1g."
+        ]
+      }
+    },
+    "sqlState" : "22023"
+  },
+  "INVALID_EXTERNAL_LOOKUP_HINT_PARAMETER" : {
+    "message" : [
+      "The `EXTERNAL_LOOKUP` hint accepts only relation names and string options, but got <parameter>."
+    ],
+    "sqlState" : "22023"
   },
   "INVALID_EXTERNAL_TYPE" : {
     "message" : [

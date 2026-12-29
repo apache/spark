@@ -100,7 +100,8 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
       return NotLookupJoin
     }
     if (lookupHints(join.left).nonEmpty) {
-      return Ineligible(QueryCompilationErrors.invalidExternalLookupHintError("NOT_ON_LOOKUP_SIDE"))
+      return Ineligible(
+        QueryCompilationErrors.unsupportedExternalLookupJoinError("NOT_ON_LOOKUP_SIDE"))
     }
     // The lookup-only table must be on the right side; the sides are never swapped.
     val leftLookupOnlyTable = ExternalLookupRelations.lookupOnlyTable(input(join.left))
@@ -170,7 +171,7 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
     }
     if (!join.containsPattern(EXTERNAL_LOOKUP_HINT)) None else {
       if (lookupHints(left).nonEmpty) {
-        Some(QueryCompilationErrors.invalidExternalLookupHintError("NOT_ON_LOOKUP_SIDE"))
+        Some(QueryCompilationErrors.unsupportedExternalLookupJoinError("NOT_ON_LOOKUP_SIDE"))
       } else {
         right.filter(lookupHints(_).nonEmpty).map { lookupSide =>
           lookupTable(lookupSide) match {
@@ -456,7 +457,7 @@ object CheckExternalLookupJoin extends (LogicalPlan => Unit) {
       if (plan.containsPattern(EXTERNAL_LOOKUP_HINT)) {
         plan.foreach {
           case marker: ExternalLookupHint if readsJoin(marker.child) =>
-            throw QueryCompilationErrors.invalidExternalLookupHintError("NOT_ON_LOOKUP_SIDE")
+            throw QueryCompilationErrors.unsupportedExternalLookupJoinError("NOT_ON_LOOKUP_SIDE")
           case _ =>
         }
       }
