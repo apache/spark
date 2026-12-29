@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.WalkedTypePath
 import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, MutableValue}
 import org.apache.spark.sql.catalyst.types.{PhysicalArrayType, PhysicalBooleanType, PhysicalByteType, PhysicalDataType, PhysicalFloatType, PhysicalIntegerType, PhysicalMapType, PhysicalShortType, PhysicalStructType}
 import org.apache.spark.sql.execution.arrow.ArrowFieldWriter
-import org.apache.spark.sql.types.{ArrayType, DataType, FileType, MapType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimeType, UuidType}
+import org.apache.spark.sql.types.{ArrayType, DataType, FileType, MapType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimeType, UuidType, VectorDataType}
 
 /**
  * Server-side (catalyst) type operations for the Types Framework.
@@ -336,6 +336,7 @@ object TypeOps {
     case t: TimestampNTZNanosType => Some(TimestampNTZNanosTypeOps(t))
     case t: TimestampLTZNanosType => Some(TimestampLTZNanosTypeOps(t))
     case ft: FileType => Some(FileTypeOps(ft))
+    case vector: VectorDataType => Some(VectorTypeOps(vector))
     // Add new types here - single registration point
     case ft: TestableFrameworkType => Some(ft.createTypeOps())
     case _ => None
