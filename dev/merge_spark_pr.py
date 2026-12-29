@@ -5664,10 +5664,8 @@ def initialize_jira():
 
 
 def _update_checkout_commands() -> str:
-    # Checking out paths alone (`git checkout <ref> -- ...`) leaves HEAD unchanged, so
-    # `git merge-base --is-ancestor` would keep failing on the next run and pathspecs break when
-    # the script is invoked from `dev/`. Updating HEAD to the fetched master tip fixes both and
-    # keeps the script and `dev/prmerge/` in sync.
+    # Move HEAD, not just the files: check_script_up_to_date() checks HEAD's ancestry,
+    # and advancing HEAD keeps the script and dev/prmerge/ in sync from any subdirectory.
     return (
         f"    git fetch {PUSH_REMOTE_NAME} master && git checkout --detach FETCH_HEAD\n"
         f"(or `git pull --ff-only {PUSH_REMOTE_NAME} master` if you are on local master)"
