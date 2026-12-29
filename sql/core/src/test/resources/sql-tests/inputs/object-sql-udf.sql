@@ -164,7 +164,8 @@ SELECT array(obj_one(1), obj_one(if(n > 0 OR 1 = 1, 5, NULL)), obj_one(nn), obj_
 SELECT CASE WHEN l.id > 0 THEN obj_one(r.nn) ELSE obj_one(l.n) END
   FROM testcat.obj_t l LEFT JOIN testcat.obj_t r ON l.id = r.id WHERE r.nn > 8;
 
--- The function and its result keep the case sensitivity of its creation.
+-- The function resolves its body and RETURNS type under the case sensitivity of its creation;
+-- the caller reads the attributes of its result under its own setting.
 CREATE FUNCTION obj_case(x INT) RETURNS OBJECT<A INT> RETURN object('a', x);
 CREATE TEMPORARY FUNCTION obj_case_temp(x INT) RETURNS OBJECT<A BIGINT> RETURN object('a', x);
 SET spark.sql.caseSensitive=true;

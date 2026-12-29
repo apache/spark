@@ -1853,6 +1853,60 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62179: OBJECT_DELETE keeps the other OBJECT fields and NULL input") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      val metadata = new MetadataBuilder().putString("source", "c").build()
+      // Attributes that differ only in case, which a case-sensitive session allows, stay.
+      val objectType = SqlObjectType(Array(
+        StructField("a", IntegerType, nullable = false),
+        StructField("B", StringType, nullable = true),
+        StructField("c", ArrayType(IntegerType, containsNull = false), nullable = false, metadata),
+        StructField("C", LongType, nullable = true)))
+      val row = create_row(7, null, Seq(1, 2), 3L)
+
+      Seq(true, false).foreach { nullable =>
+        val input = BoundReference(0, objectType, nullable)
+        def delete(keys: String*): Expression =
+          ObjectDeleteExpressionBuilder.build("object_delete", input +: keys.map(Literal(_)))
+
+        val one = delete("b")
+        assert(one.dataType == SqlObjectType(objectType.fields.patch(1, Nil, 1)))
+        checkEvaluation(one, create_row(7, Seq(1, 2), 3L), create_row(row))
+        val two = delete("b", "A")
+        assert(two.dataType == SqlObjectType(objectType.fields.drop(2)))
+        checkEvaluation(two, create_row(Seq(1, 2), 3L), create_row(row))
+        if (nullable) {
+          checkEvaluation(one, null, create_row(null))
+        }
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+          val all = delete("C", "a", "c", "B")
+          assert(all.dataType == SqlObjectType(Array.empty))
+          checkEvaluation(all, create_row(), create_row(row))
+          if (nullable) {
+            checkEvaluation(all, null, create_row(null))
+          }
+        }
+        checkError(
+          exception = intercept[AnalysisException](delete("a", "A")),
+          condition = "DUPLICATE_KEY",
+          parameters = Map("keyColumn" -> "`A`"))
+        checkError(
+          exception = intercept[AnalysisException](delete("c")),
+          condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+          parameters = Map("field" -> "`c`", "count" -> "2"))
+      }
+
+      // A key is one name, whatever characters it has.
+      val input = CreateSqlObject(Seq(Literal("a`b.c"), Literal(1), Literal("d"), Literal(2)))
+      checkError(
+        exception = intercept[AnalysisException](ObjectDeleteExpressionBuilder.build(
+          "object_delete", Seq(input, Literal("a`b.c"), Literal("a`b.c")))),
+        condition = "DUPLICATE_KEY",
+        parameters = Map("keyColumn" -> "`a``b.c`"))
+    }
+  }
+
   test("SPARK-62180: OBJECT_APPEND preserves OBJECT fields and evaluates typed updates") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         SQLConf.CASE_SENSITIVE.key -> "false") {

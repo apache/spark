@@ -433,6 +433,20 @@ class DataFrameToSchemaSuite extends SharedSparkSession {
         // A CHAR is compared with padding, which its metadata tells.
         checkAnswer(result.selectExpr("o.c AS c").where("c = 'ab'"), Row("ab   "))
         checkAnswer(result.selectExpr("l[0].n.c AS c").where("c = 'ab'"), Row("ab   "))
+
+        // The attribute is a STRUCT, ARRAY or MAP.
+        val nested = sql("SELECT object('s', named_struct('c', c), " +
+          "'l', array(named_struct('c', c)), 'm', map('k', named_struct('c', c))) AS o FROM t")
+        val struct = new StructType().add(attribute)
+        val nestedResult = nested.to(new StructType().add("o", SqlObjectType(Array(
+          StructField("s", struct),
+          StructField("l", ArrayType(struct)),
+          StructField("m", MapType(StringType, struct))))))
+        Seq("o.s.c", "o.l[0].c", "o.m['k'].c").foreach { field =>
+          val column = nestedResult.selectExpr(s"$field AS c")
+          assert(column.schema.head.getComment() === Some("x"), field)
+          checkAnswer(column.where("c = 'ab'"), Row("ab   "))
+        }
       }
     }
   }

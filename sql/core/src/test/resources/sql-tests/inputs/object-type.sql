@@ -160,6 +160,58 @@ SELECT object_pick(object('a', 1), 'A');
 SET spark.sql.objectType.enabled=false;
 SELECT object_pick(named_struct('a', 1), 'a');
 
+-- OBJECT_DELETE removes attributes and keeps the order of the others.
+SET spark.sql.objectType.enabled=true;
+SET spark.sql.caseSensitive=false;
+SELECT object_delete(object('a', 1, 'b', 'x', 'c', 2.5), 'b');
+SELECT typeof(object_delete(object('a', 1, 'b', 'x', 'c', 2.5), 'b'));
+SELECT object_delete(object('a', 1, 'b', 'x', 'c', 2.5), 'c', 'a');
+SELECT object_delete(object('Camel', 1, 'b', 2), concat('CA', 'mel'));
+SELECT object_delete(object('a', 1, 'n', object('a', 2, 'b', CAST(NULL AS INT))), 'a');
+-- Removing all attributes gives an empty OBJECT, which is not NULL.
+SELECT object_delete(object('a', 1), 'a') AS o, object_delete(object('a', 1), 'a') IS NULL;
+SELECT typeof(object_delete(object('a', 1), 'a'));
+SELECT object_delete(CAST(NULL AS OBJECT<a INT>), 'a');
+SELECT object_delete(CAST(NULL AS OBJECT<a INT, b STRING>), 'b');
+SELECT typeof(object_delete(CAST(NULL AS OBJECT<a INT NOT NULL, b STRING>), 'b'));
+SELECT id, object_delete(IF(id = 1, NULL, object('a', id, 'b', id * 10)), 'a') FROM range(3)
+  ORDER BY id;
+SELECT object_delete(object('a', 1, 'b', 2), 'b').a;
+-- With object_append, an attribute can move to the end or get another type.
+SELECT object_append(object_delete(object('a', 1, 'b', 2), 'a'), 'a', 'x');
+SELECT object_delete(object('a', 1, 'b', 2), 'a') = object_pick(object('a', 1, 'b', 2), 'b');
+-- Attributes that ROLLUP makes nullable.
+SELECT object_delete(object('x', id, 'y', 1), 'y') FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_delete(object('n', array(object('x', id)), 'y', 1), 'y') FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id;
+
+-- ASSERT ERROR: at least one key is required.
+SELECT object_delete(object('a', 1));
+
+-- ASSERT ERROR: keys must resolve once, be unique, and be nonempty foldable strings.
+SELECT object_delete(object('a', 1), 'missing');
+SELECT object_delete(object('a', 1, 'b', 2), 'a', 'A');
+SELECT object_delete(object('a', 1), k) FROM VALUES ('a') AS t(k);
+SELECT object_delete(object('a', 1), NULL);
+SELECT object_delete(object('a', 1), '');
+SELECT object_delete(object('a', 1), 1);
+-- ASSERT ERROR: a key names a top-level attribute, not a path.
+SELECT object_delete(object('n', object('x', 1)), 'n.x');
+
+-- ASSERT ERROR: the first argument must be OBJECT.
+SELECT object_delete(named_struct('a', 1), 'a');
+SELECT object_delete(NULL, 'a');
+
+SET spark.sql.caseSensitive=true;
+SELECT object_delete(object('A', 1, 'a', 2), 'a');
+SELECT object_delete(object('A', 1, 'a', 2), 'a', 'A');
+-- ASSERT ERROR: differently cased keys do not resolve in case-sensitive mode.
+SELECT object_delete(object('a', 1), 'A');
+
+-- ASSERT ERROR: OBJECT_DELETE is feature gated even when its input is not OBJECT.
+SET spark.sql.objectType.enabled=false;
+SELECT object_delete(named_struct('a', 1), 'a');
+
 -- Equality compares OBJECT values whose attribute names match in order (SPARK-62160).
 SET spark.sql.objectType.enabled=true;
 SET spark.sql.caseSensitive=false;
