@@ -881,7 +881,8 @@ case object SparkShreddingUtils {
           (schema.variantIdx < 0 || row.isNullAt(schema.variantIdx))) {
           return null
         }
-      } else if (path.rawPath == ArrayWildcardExtraction) {
+      } else if (path.extractionIdx < 0) {
+        // The segment is `[*]`.
         return extractWildcardMatches(row, topLevelMetadata, schema, field, pathIdx)
       } else {
         val arr = row.getArray(path.typedIdx)
@@ -945,7 +946,7 @@ case object SparkShreddingUtils {
       } else {
         val arr = row.getArray(path.typedIdx)
         val elementSchema = schema.arraySchema
-        val isWildcard = path.rawPath == ArrayWildcardExtraction
+        val isWildcard = path.extractionIdx < 0
         // `[*]` visits every element, an index at most one.
         var i = if (isWildcard) 0 else path.extractionIdx
         val end = if (isWildcard) arr.numElements() else math.min(i + 1, arr.numElements())
