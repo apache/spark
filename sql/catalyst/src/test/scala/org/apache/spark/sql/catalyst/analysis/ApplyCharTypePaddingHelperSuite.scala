@@ -259,13 +259,15 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
       assertUnchanged(where(In(row(c, i), Seq(row(Literal("US"), Literal(1)), row(v, Literal(2))))))
     }
 
-    // A foldable array that is not a literal or a constructor is padded as its value.
-    pad(where(EqualTo(CreateArray(Seq(c)), ArrayRepeat(Literal("US"), Literal(1))))).expressions
-      match {
-        case Seq(EqualTo(CreateArray(Seq(`c`), _), Literal(value: ArrayData, _))) =>
-          assert(value.numElements() == 1 && value.getUTF8String(0).toString == "US   ")
-        case other => fail(s"Unexpected padding: $other")
-      }
+    // A foldable array that is not a literal or a constructor is padded in place.
+    val repeat = ArrayRepeat(Literal("US"), Literal(1))
+    pad(where(EqualTo(CreateArray(Seq(c)), repeat))).expressions match {
+      case Seq(EqualTo(CreateArray(Seq(`c`), _), padded)) =>
+        assert(padded.exists(_ == repeat))
+        val value = padded.eval().asInstanceOf[ArrayData]
+        assert(value.numElements() == 1 && value.getUTF8String(0).toString == "US   ")
+      case other => fail(s"Unexpected padding: $other")
+    }
   }
 
   test("an array column padded for a longer constant compares the sizes first") {

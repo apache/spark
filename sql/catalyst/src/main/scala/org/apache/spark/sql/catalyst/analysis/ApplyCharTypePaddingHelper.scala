@@ -350,6 +350,7 @@ object ApplyCharTypePaddingHelper {
             case PaddedLiteral if valueCharType.isEmpty => nestedComparison.padIn(in).getOrElse(in)
             case PaddedLiteral => padInWithLiterals(in, padCharCol, constantString, valueCharType)
             case _: PaddedColumn => padInWithColumns(in, padCharCol)
+            case _: PaddedNested => nestedComparison.padIn(in).getOrElse(in)
             case NotPadded => in
           }
         }
@@ -580,6 +581,9 @@ object ApplyCharTypePaddingHelper {
   // A column whose type has CHAR, padded together with the columns of the same type, regardless
   // of the CHAR and VARCHAR lengths.
   private case class PaddedColumn(typeWithoutLengths: DataType) extends InElementPadding
+  // A row value or array built from columns, compared with a struct or array column, padded at
+  // the CHAR positions that its comparison with the value pads.
+  private case class PaddedNested(positions: DataType) extends InElementPadding
 
   private def inElementPadding(
       valueIsChar: Boolean,
@@ -631,8 +635,15 @@ object ApplyCharTypePaddingHelper {
           val valueHasNestedChar = nestedComparison.enabled &&
             NestedComparisonPadding.isNestedType(valueRawType) &&
             valueRawType.existsRecursively(_.isInstanceOf[CharType])
-          val paddings =
-            in.list.map(inElementPadding(valueIsChar, valueHasNestedChar, _, constantString))
+          val paddings = in.list.map { element =>
+            inElementPadding(valueIsChar, valueHasNestedChar, element, constantString) match {
+              case NotPadded if valueHasNestedChar && AttrOrOuterRef.unapply(element).isEmpty =>
+                nestedComparison.paddedPositions(in.value, element)
+                  .map(PaddedNested)
+                  .getOrElse(NotPadded)
+              case padding => padding
+            }
+          }
           groupInElements(in.list, paddings).map(valueCharType -> _)
         }
       case _ => None
@@ -711,13 +722,14 @@ object ApplyCharTypePaddingHelper {
      * Returns None if the IN is not split, or if no split IN pads anything.
      */
     private def splitIn(i: In): Option[Expression] = {
-      if (SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST)) {
+      // Each split IN evaluates the value, so a value that is not deterministic, such as
+      // `(c, rand())`, is not split.
+      // TODO: Split it over a value that is evaluated once, so that its list is padded too.
+      if (SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST) ||
+          !i.value.deterministic) {
         None
       } else {
-        val layouts = i.list.map { element =>
-          CharVarcharUtils.nestedComparisonCharType(Seq(i.value, element))
-            .map(_.transformRecursively { case c: CharType => CharType(0, c.collation) })
-        }
+        val layouts = i.list.map(paddedPositions(i.value, _))
         groupInElements(i.list, layouts).flatMap { groups =>
           val ins = groups.map { case (_, group) => i.copy(list = group) }
           val newIns = ins.map(in => padIn(in).getOrElse(in))
@@ -729,6 +741,14 @@ object ApplyCharTypePaddingHelper {
         }
       }
     }
+
+    /**
+     * The CHAR positions that the comparison of `value` with `element` pads, without the CHAR
+     * lengths, or None if it pads none.
+     */
+    def paddedPositions(value: Expression, element: Expression): Option[DataType] =
+      CharVarcharUtils.nestedComparisonCharType(Seq(value, element))
+        .map(_.transformRecursively { case c: CharType => CharType(0, c.collation) })
 
     /** Pads `value IN (list)` whose value is a struct or array. */
     def padIn(i: In): Option[Expression] =

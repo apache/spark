@@ -1191,12 +1191,19 @@ trait CharVarcharTestSuite extends QueryTest {
         // IN lists that mix constants with struct columns that are padded in another way.
         "s IN (named_struct('c', 'us', 'i', 1), ss)", "s IN (ss, named_struct('c', 'us', 'i', 1))",
         "s IN (named_struct('c', 'eu', 'i', 2), s5)", "NOT s NOT IN (s5, ss)",
+        // IN lists of a struct column that mix constants with row values built from columns.
+        "s IN (named_struct('c', 'eu', 'i', 2), named_struct('c', 'us', 'i', i))",
+        "NOT s NOT IN (named_struct('c', 'eu', 'i', 2), named_struct('c', 'us', 'i', i))",
+        "s IN (ss, named_struct('c', 'us', 'i', i))",
         // IN lists of row values that mix constants with row values of STRING or VARCHAR fields.
         "(c, i) IN (('NY', 1), (v, 2))", "(c, i) IN ((v, 2), ('NY', 1))",
         "(c, i) IN (('NY', 1), (vc, 2))", "NOT (c, i) NOT IN ((v, 1), ('NY', 1))",
         // Foldable structs and arrays that are not literals or constructors.
         "array(c) = array_repeat('NY', 1)", "(c, i) <=> IF(true, ('NY', 1), ('CA', 2))",
         "array(c) IN (array_repeat('NY   ', 1), array('abcdef'))",
+        // A query-time function in a field that is not CHAR keeps the time of the query.
+        "(c, current_timestamp()) <=> " +
+          "IF(true, ('NY', current_timestamp()), ('CA', current_timestamp()))",
         "a = array('q', 'ab')", "NOT a <> array('q', 'ab')", "a = array('q ', 'ab   ')",
         "a <=> array('q', 'ab   ')", "NOT a <> array('q', 'ab   ')")
       // A STRING or VARCHAR at the position, also mixed with CHAR, and NULL or empty values are
@@ -1281,6 +1288,19 @@ trait CharVarcharTestSuite extends QueryTest {
       checkAnswer(sql("SELECT i FROM t WHERE (c, i) IN (('NY', 1), ('CA', 2))"),
         Seq(Row(1), Row(2)))
       checkAnswer(sql("SELECT i FROM t WHERE (c, i) NOT IN (('NY', 1), ('CA', 2))"), Row(3))
+    }
+  }
+
+  test("char type comparison: IN list of row values whose value is not deterministic") {
+    withTable("t") {
+      sql(s"CREATE TABLE t(i INT, c CHAR(5), v STRING) USING $format")
+      sql("INSERT INTO t VALUES (1, 'NY', 'NY   '), (2, 'NY', 'NY   ')")
+      // The value is evaluated once per row, so only the row whose id is 0 matches `(v, 0L)`.
+      val df = spark.table("t").coalesce(1)
+        .where("(c, monotonically_increasing_id()) IN (('NY', 0L), (v, 0L))")
+      assert(df.collect().length == 1)
+      val ins = df.queryExecution.analyzed.expressions.flatMap(_.collect { case i: In => i })
+      assert(ins.size == 1)
     }
   }
 

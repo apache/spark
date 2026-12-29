@@ -959,7 +959,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   /**
    * The value of a foldable struct or array expression that is not a literal or a constructor,
    * such as `array_repeat('a', 2)`, or None when it fails to evaluate: an error is left to the
-   * query's own evaluation, which may never reach it, and such a value is not padded.
+   * query's own evaluation, which may never reach it, and such a value is not padded. The value
+   * is only read for the lengths of its strings.
    */
   private def foldableValue(expr: Expression): Option[Literal] = expr.dataType match {
     case _: StructType | _: ArrayType =>
@@ -1040,11 +1041,29 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case (e, _) if !e.foldable =>
         padCharToTargetLength(e, nestedRawType(e), target, alwaysPad, padWithoutTruncation)
           .getOrElse(e)
-      case (e, _) =>
-        foldableValue(e)
-          .flatMap(l => padFoldable(l.value, l.dataType, target).map(Literal(_, l.dataType)))
-          .getOrElse(e)
+      // Padded in place rather than replaced by its value, so that query-time functions in it,
+      // such as `current_timestamp()`, are still evaluated with the rest of the query. Its
+      // strings are padded without truncation, as its value when the query runs is not known.
+      // A value whose strings already have the target lengths, such as one padded here before,
+      // is left as it is.
+      case (e, _)
+          if foldableValue(e).exists(l => padFoldable(l.value, l.dataType, target).isDefined) =>
+        padCharToTargetLength(e, foldableRawType(e.dataType, target), target, alwaysPad = false,
+          padWithoutTruncation).getOrElse(e)
+      case (e, _) => e
     }
+
+  /** The type of a foldable value with its strings at the CHAR positions of `target` as CHAR(0). */
+  private def foldableRawType(dt: DataType, target: DataType): DataType = (dt, target) match {
+    case (_: StringType, t: CharType) => CharType(0, t.collation)
+    case (StructType(fields), StructType(targets)) if fields.length == targets.length =>
+      StructType(fields.zip(targets).map { case (f, t) =>
+        f.copy(dataType = foldableRawType(f.dataType, t.dataType))
+      })
+    case (ArrayType(et, containsNull), ArrayType(t, _)) =>
+      ArrayType(foldableRawType(et, t), containsNull)
+    case _ => dt
+  }
 
   private def padWithRPad(expr: Expression, length: Int): Expression =
     createStringRPad(expr, Literal(length))
