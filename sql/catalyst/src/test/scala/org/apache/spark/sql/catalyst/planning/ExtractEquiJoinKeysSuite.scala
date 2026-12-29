@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Coal
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti}
 import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, Join, LocalRelation}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StringType, StructField}
+import org.apache.spark.sql.types.{ArrayType, DataType, ExampleObjectUDT, IntegerType, SqlObjectType, StringType, StructField, StructType}
 
 class ExtractEquiJoinKeysSuite extends SparkFunSuite with SQLConfHelper {
 
@@ -83,7 +83,14 @@ class ExtractEquiJoinKeysSuite extends SparkFunSuite with SQLConfHelper {
   }
 
   test("SPARK-62160: OBJECT equalities remain residual join predicates") {
-    val dt = SqlObjectType(Array(StructField("x", IntegerType)))
+    val objectType = SqlObjectType(Array(StructField("x", IntegerType)))
+    // SPARK-62161: also when the OBJECT is nested in another type, or the storage of a UDT.
+    val udt = new ExampleObjectUDT
+    Seq(objectType, ArrayType(objectType), new StructType().add("o", objectType), udt,
+      ArrayType(udt)).foreach(checkResidual)
+  }
+
+  private def checkResidual(dt: DataType): Unit = {
     val l = AttributeReference("l", dt)()
     val r = AttributeReference("r", dt)()
     val leftWithObject = LocalRelation(a, l)

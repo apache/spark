@@ -992,27 +992,26 @@ object SQLConf {
         "from a file. The limit bounds the bytes that the value asks for, which are its range, " +
         "or the whole file when it has no size. A larger request fails the cast, or gives NULL " +
         "for TRY_CAST, before any byte is read, and a range of a larger file that fits is read. " +
-        "The value must be positive and at most 2147483632 bytes, the largest byte array that " +
-        "Spark supports, which is also the default. The bytes that a FILE value stores inline " +
+        "A value above 2147483632 bytes, the largest byte array that Spark supports, which is " +
+        "also the default, is capped to it. With 0 only an empty file or range is read, and a " +
+        "negative value fails every read of a file. The bytes that a FILE value stores inline " +
         "are not limited.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
-      .checkValue(v => v > 0 && v <= ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
-        "The value must be positive and at most the largest byte array, " +
-          s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
 
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
-      .doc("When true, enables the object constructor function, and OBJECT in SQL type " +
-        "declarations, CAST targets and schema strings written as DDL or JSON. This setting does " +
-        "not affect reading a stored schema from its JSON form. While it is off, a user function " +
-        "named object takes precedence over the constructor. While it is on, the lexer treats a " +
-        "'<' after OBJECT as opening a type list, so SQL that compares an identifier named " +
-        "object with '<' and later uses a shift '>>' or '>>>', with no '>' comparison in " +
-        "between, fails to parse.")
+      .doc("When true, enables the object constructor function, the object_append, " +
+        "object_delete and object_pick functions, and OBJECT in SQL type declarations, CAST " +
+        "targets and schema strings written as DDL or JSON. This setting does not affect reading " +
+        "a stored schema from its JSON form. While it is off, a user function named object, " +
+        "object_append, object_delete or object_pick takes precedence over the builtin. While " +
+        "it is on, the lexer treats a '<' after OBJECT as opening a type list, so SQL that " +
+        "compares an identifier named object with '<' and later uses a shift '>>' or '>>>', " +
+        "with no '>' comparison in between, fails to parse.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -1022,9 +1021,16 @@ object SQLConf {
     buildConf("spark.sql.uuidType.enabled")
       .internal()
       .doc("When true, enables the SQL functions uuidv4, uuidv7, uuid_extract_version and " +
-        "uuid_extract_timestamp, as well as preview UUID schemas, JVM values, SQL typed literals " +
-        "and explicit character casts. Spark can read and write UUID data columns in Parquet. " +
-        "Partition columns and other file formats do not support UUID yet. " +
+        "uuid_extract_timestamp. The preview supports explicit casts between UUID and VARIANT, " +
+        "UUID extraction with variant_get and try_variant_get, and UUID values in " +
+        "to_variant_object, variant_from_arrays, variant_from_entries, variant_insert, " +
+        "variant_set, variant_array_append, try_variant_insert, try_variant_set and " +
+        "try_variant_array_append. A stored existence default containing native VARIANT UUIDs " +
+        "can be decoded regardless of this setting if the column type contains VARIANT " +
+        "and declares no UUID. It also enables UUID schemas, JVM values, SQL typed literals " +
+        "and explicit character casts. Only Parquet and JSON support UUID data columns. " +
+        "Spark file tables support UUID directory partitions regardless of file format. " +
+        "Hive SerDe tables do not support UUID partition columns. " +
         "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -9823,8 +9829,7 @@ object SQLConf {
         "of the list pad them in different ways, e.g. if the list mixes a CHAR column of " +
         "another length with a STRING column or a string literal, in which case it is not " +
         "padded at all. It can then return other results than `value = e1 OR value = e2 OR " +
-        "...`, but an unaliased subquery whose correlated condition is such an IN keeps its " +
-        "column name, e.g. `exists(c)` rather than `exists(c, c)`.")
+        "...`.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

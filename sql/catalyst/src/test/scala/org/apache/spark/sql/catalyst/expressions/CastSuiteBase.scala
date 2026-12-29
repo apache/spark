@@ -3697,7 +3697,12 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   test("cast variant to FILE: a FILE in a slot that is not nullable is rejected") {
     // A missing key, or under TRY an invalid FILE object, gives a NULL FILE, which the slot
     // cannot hold.
+    val objectWithRequiredFile =
+      SqlObjectType(Array(StructField("f", FileType(), nullable = false)))
     val rejected = Seq(
+      objectWithRequiredFile,
+      ArrayType(objectWithRequiredFile),
+      new StructType().add("o", objectWithRequiredFile),
       new StructType().add("f", FileType(), nullable = false),
       ArrayType(FileType(), containsNull = false),
       MapType(StringType, FileType(), valueContainsNull = false),
@@ -3708,6 +3713,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       assert(result.isFailure, s"VARIANT -> $to: $result")
     }
     val accepted = Seq(
+      SqlObjectType(Array(StructField("f", FileType()))),
       new StructType().add("f", FileType()),
       ArrayType(FileType()),
       MapType(StringType, FileType()))
@@ -3821,6 +3827,59 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast(array, ArrayType(FileType.external)).checkInputDataTypes().isFailure)
   }
 
+  test("SPARK-62167: an OBJECT cast depends on the time zone as its attributes do") {
+    def objectType(dataType: DataType): SqlObjectType =
+      SqlObjectType(Array(StructField("v", dataType)))
+    def sameInBothZones(from: DataType, to: DataType): Boolean = {
+      val child = AttributeReference("o", objectType(from))()
+      Cast(child, objectType(to), Some("UTC"))
+        .semanticEquals(Cast(child, objectType(to), Some("America/Los_Angeles")))
+    }
+    assert(Cast.needsTimeZone(objectType(TimestampNTZType), objectType(TimestampType)))
+    assert(!sameInBothZones(TimestampNTZType, TimestampType))
+    assert(!Cast.needsTimeZone(objectType(IntegerType), objectType(LongType)))
+    assert(sameInBothZones(IntegerType, LongType))
+  }
+
+  test("SPARK-62168: a user CAST converts between OBJECT types with the same names in order") {
+    def objectType(fields: (String, DataType)*): SqlObjectType =
+      SqlObjectType(fields.map { case (name, dt) => StructField(name, dt) }.toArray)
+    def userCast(value: Any, from: DataType, to: DataType): Cast = {
+      val userCast = cast(Literal.create(value, from), to)
+      userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+      assert(!userCast.resolved)
+      Cast.recordCaseSensitivity(userCast, SQLConf.get)
+      userCast
+    }
+
+    val from = objectType("a" -> IntegerType, "o" -> objectType("b" -> StringType))
+    val to = objectType("a" -> LongType, "o" -> objectType("b" -> IntegerType))
+    if (evalMode == EvalMode.TRY) {
+      // TRY_CAST between OBJECT types is not supported yet (SPARK-62171).
+      assert(userCast(null, from, to).checkInputDataTypes().isFailure)
+    } else {
+      checkEvaluation(userCast(Row(1, Row("2")), from, to), Row(1L, Row(2)))
+      checkEvaluation(userCast(Row(null, null), from, to), Row(null, null))
+      checkEvaluation(userCast(null, from, to), null)
+      checkEvaluation(
+        userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(to)),
+        Seq(Row(1L, Row(2)), null))
+    }
+
+    // Without a tag, a cast between OBJECT types may change only field metadata and make
+    // attributes or their nested values nullable, so it does not convert INT to BIGINT or
+    // STRING to INT here.
+    assert(cast(Literal.create(null, from), to).checkInputDataTypes().isFailure)
+    Seq(
+      objectType("a" -> LongType),
+      objectType("o" -> objectType("b" -> StringType), "a" -> IntegerType),
+      objectType("a" -> LongType, "o" -> objectType("c" -> StringType)),
+      StructType(to.fields)).foreach { target =>
+      assert(userCast(null, from, target).checkInputDataTypes().isFailure, target.sql)
+      assert(userCast(null, target, from).checkInputDataTypes().isFailure, target.sql)
+    }
+  }
+
   test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {
     // Pins the formatting invariants UnwrapCastInBinaryComparison relies on: under default
     // policies years > 9999 print with '+', years < 0 with '-', and 0..9999 as 4 unsigned digits.
@@ -3841,6 +3900,48 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
           checkEvaluation(cast(dateLiteral, StringType), expectedStr)
         }
       }
+    }
+  }
+
+  test("SPARK-62183: an OBJECT casts to one with attributes that become nullable") {
+    def obj(
+        name: String,
+        dt: DataType,
+        nullable: Boolean,
+        metadata: Metadata = Metadata.empty): SqlObjectType =
+      SqlObjectType(Array(StructField(name, dt, nullable, metadata)))
+    val metadata = new MetadataBuilder().putString("k", "v").build()
+    val array = new GenericArrayData(Array(1, 2))
+    Seq[(DataType, DataType, Any)](
+      (obj("a", IntegerType, false), obj("a", IntegerType, true), InternalRow(1)),
+      (obj("a", IntegerType, false, metadata), obj("a", IntegerType, true), InternalRow(1)),
+      (obj("a", ArrayType(IntegerType, false), true), obj("a", ArrayType(IntegerType, true), true),
+        InternalRow(array)),
+      (obj("a", MapType(IntegerType, IntegerType, false), true),
+        obj("a", MapType(IntegerType, IntegerType, true), true),
+        InternalRow(new ArrayBasedMapData(array, array))),
+      (obj("a", obj("b", IntegerType, false), false), obj("a", obj("b", IntegerType, true), false),
+        InternalRow(InternalRow(1))),
+      (obj("a", new StructType().add("b", IntegerType, false), false),
+        obj("a", new StructType().add("b", IntegerType, true), true), InternalRow(InternalRow(1)))
+    ).foreach { case (from, to, value) =>
+      assert(Cast.canUpCast(from, to), s"$from -> $to")
+      assert(cast(Literal.create(value, from), to).resolved, s"$from -> $to")
+      checkEvaluation(cast(Literal.create(value, from), to), value)
+      checkEvaluation(cast(Literal.create(null, from), to), null)
+      assert(cast(Literal.create(null, ArrayType(from)), ArrayType(to)).resolved, s"$from -> $to")
+      // The other direction could put NULL into a NOT NULL attribute.
+      if (from.asInstanceOf[SqlObjectType].fields.head.metadata == Metadata.empty) {
+        assert(!Cast.canUpCast(to, from), s"$to -> $from")
+        assert(!cast(Literal.create(null, to), from).resolved, s"$to -> $from")
+      }
+    }
+    val from = obj("a", IntegerType, false)
+    Seq(obj("b", IntegerType, true), obj("A", IntegerType, true), obj("a", LongType, true),
+        SqlObjectType(Array.empty[StructField]),
+        new StructType().add("a", IntegerType)).foreach { to =>
+      assert(!Cast.canUpCast(from, to), to)
+      assert(!cast(Literal.create(null, from), to).resolved, to)
     }
   }
 }

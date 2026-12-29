@@ -31,7 +31,8 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.VariantVal
 
 /**
- * `JackGenerator` can only be initialized with a `StructType`, a `MapType` or an `ArrayType`.
+ * `JackGenerator` can only be initialized with a `StructType`, a `SqlObjectType`, a `MapType`, an
+ * `ArrayType` or a `VariantType`. A `SqlObjectType` is written as a `StructType`.
  * Once it is initialized with `StructType`, it can be used to write out a struct or an array of
  * struct. Once it is initialized with `MapType`, it can be used to write out a map or an array
  * of map. An exception will be thrown if trying to write out a struct if it is initialized with
@@ -40,7 +41,13 @@ import org.apache.spark.unsafe.types.VariantVal
 class JacksonGenerator(
     dataType: DataType,
     writer: Writer,
-    options: JSONOptions) {
+    options: JSONOptions,
+    allowUuid: Boolean) {
+  // JSON expressions and file writes validate their input on the driver. Dataset.toJSON
+  // passes its own decision because an RDD action need not propagate the session SQLConf.
+  def this(dataType: DataType, writer: Writer, options: JSONOptions) =
+    this(dataType, writer, options, allowUuid = true)
+
   // A `ValueWriter` is responsible for writing a field of an `InternalRow` to appropriate
   // JSON data. Here we are using `SpecializedGetters` rather than `InternalRow` so that
   // we can directly access data in `ArrayData` without the help of `SpecificMutableRow`.
@@ -50,16 +57,16 @@ class JacksonGenerator(
   // Like a `ValueWriter`, it is made once for a type, the key type of the map.
   private type MapKeyNamer = (ArrayData, Int) => String
 
-  // `JackGenerator` can only be initialized with a `StructType`, a `MapType`, a `ArrayType` or a
-  // `VariantType`.
-  require(dataType.isInstanceOf[StructType] || dataType.isInstanceOf[MapType]
+  // `JackGenerator` can only be initialized with a `StructType`, a `SqlObjectType`, a `MapType`,
+  // an `ArrayType` or a `VariantType`.
+  require(StructLike.unapply(dataType).isDefined || dataType.isInstanceOf[MapType]
     || dataType.isInstanceOf[ArrayType] || dataType.isInstanceOf[VariantType],
     s"JacksonGenerator only supports to be initialized with a ${StructType.simpleString}, " +
-      s"${MapType.simpleString}, ${ArrayType.simpleString} or ${VariantType.simpleString} but " +
-      s"got ${dataType.catalogString}")
+      s"object, ${MapType.simpleString}, ${ArrayType.simpleString} or " +
+      s"${VariantType.simpleString} but got ${dataType.catalogString}")
 
   private lazy val rootStructWriter: StructWriter = dataType match {
-    case st: StructType => new StructWriter(st)
+    case StructLike(fields) => new StructWriter(StructType(fields))
     case _ => throw QueryExecutionErrors.initialTypeNotTargetDataTypeError(
       dataType, StructType.simpleString)
   }
@@ -67,7 +74,7 @@ class JacksonGenerator(
   // `ValueWriter` for array data storing rows of the schema.
   private lazy val arrElementWriter: ValueWriter = dataType match {
     case at: ArrayType => makeWriter(at.elementType)
-    case _: StructType | _: MapType => makeWriter(dataType)
+    case StructLike(_) | _: MapType => makeWriter(dataType)
     case _ => throw QueryExecutionErrors.initialTypeNotTargetDataTypesError(dataType)
   }
 
@@ -216,6 +223,10 @@ class JacksonGenerator(
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeBinary(row.getBinary(ordinal))
 
+    case UuidType if allowUuid =>
+      (row: SpecializedGetters, ordinal: Int) =>
+        gen.writeString(UuidUtils.fromBytes(row.getBinary(ordinal)).toString)
+
     case UuidType =>
       (_: SpecializedGetters, _: Int) =>
         throw QueryExecutionErrors.unsupportedJsonValueTypeError(dataType)
@@ -341,7 +352,7 @@ class JacksonGenerator(
   // type but not the key. The expressions reject such keys at analysis; this covers
   // `Dataset.toJSON`, which has no check.
   private def makeMapKeyNamer(keyType: DataType): MapKeyNamer = keyType match {
-    case _ if keyType.existsRecursively(_.isInstanceOf[UuidType]) =>
+    case _ if TypeUtils.containsUuid(keyType) =>
       (_: ArrayData, _: Int) => throw QueryExecutionErrors.unsupportedJsonMapKeyTypeError(keyType)
     case _: StringType =>
       (keyArray: ArrayData, ordinal: Int) => keyArray.getUTF8String(ordinal).toString

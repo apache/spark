@@ -741,8 +741,13 @@ class CodegenContext extends Logging {
    */
   def addBufferedState(dataType: DataType, variableName: String, initCode: String): ExprCode = {
     val value = addMutableState(javaType(dataType), variableName)
-    val sqlType = UserDefinedType.sqlType(dataType)
-    val resolved = TypeOps.rowRepresentationOrSelf(sqlType)
+    // The SQL type of a UDT can be another UDT, so every level is unwrapped to choose the copy.
+    @tailrec
+    def unwrapUDT(dt: DataType): DataType = dt match {
+      case udt: UserDefinedType[_] => unwrapUDT(udt.sqlType)
+      case other => other
+    }
+    val resolved = TypeOps.rowRepresentationOrSelf(unwrapUDT(dataType))
     val code = resolved match {
       case _: StringType => code"$value = $initCode.clone();"
       case StructLike(_) | _: ArrayType | _: MapType => code"$value = $initCode.copy();"
@@ -1086,8 +1091,7 @@ class CodegenContext extends Logging {
     case dt: DataType if dt.isInstanceOf[AtomicType] => s"$c1.equals($c2)"
     case array: ArrayType => genComp(array, c1, c2) + " == 0"
     case struct: StructType => genComp(struct, c1, c2) + " == 0"
-    // OBJECT values are struct-shaped rows; only equality is reachable for them (SPARK-62160),
-    // so reuse the struct comparison.
+    // OBJECT values are struct-shaped rows, so reuse the struct comparison.
     case o: SqlObjectType => genComp(StructType(o.fields), c1, c2) + " == 0"
     case udt: UserDefinedType[_] => genEqual(udt.sqlType, c1, c2)
     case CalendarIntervalType => s"$c1.equals($c2)"
@@ -1171,8 +1175,7 @@ class CodegenContext extends Logging {
           }
         """
       s"${addNewFunction(compareFunc, funcCode)}($c1, $c2)"
-    // OBJECT values are struct-shaped rows; only the equality path reaches them here
-    // (SPARK-62160), so reuse the struct comparison.
+    // OBJECT values are struct-shaped rows, so reuse the struct comparison.
     case o: SqlObjectType => genComp(StructType(o.fields), c1, c2)
     case map: MapType =>
       val compareFunc = freshName("compareMapData")

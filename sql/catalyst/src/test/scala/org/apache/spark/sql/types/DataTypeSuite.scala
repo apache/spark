@@ -55,6 +55,38 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(first !== differentSqlType)
   }
 
+  test("SPARK-62184: comparisons of OBJECT types ignore only field metadata") {
+    val metadata = new MetadataBuilder().putString("comment", "c").build()
+    def struct(name: String, nullable: Boolean, metadata: Metadata): DataType =
+      StructType(Array(StructField(name, IntegerType, nullable, metadata)))
+    def obj(name: String, nullable: Boolean, metadata: Metadata): DataType =
+      SqlObjectType(Array(StructField(name, IntegerType, nullable, metadata)))
+    def inObject(dt: DataType): DataType = SqlObjectType(Array(StructField("n", dt)))
+    val wrappers = Seq[DataType => DataType](
+      identity, inObject, dt => ArrayType(dt), dt => MapType(StringType, dt),
+      dt => inObject(ArrayType(dt)))
+    val comparisons = Seq[(DataType, DataType) => Boolean](
+      DataType.equalsIgnoreNullability,
+      DataType.equalsIgnoreCaseAndNullability,
+      DataType.equalsIgnoreCompatibleNullability,
+      DataType.equalsStructurally(_, _, ignoreNullability = true),
+      DataType.equalsStructurally(_, _, ignoreNullability = false))
+    val cases = wrappers.map(w => (n: String, b: Boolean, m: Metadata) => w(obj(n, b, m))) :+
+      ((n: String, b: Boolean, m: Metadata) => inObject(struct(n, b, m)))
+    for (dt <- cases; compare <- comparisons) {
+      val from = dt("a", true, Metadata.empty)
+      assert(from !== dt("a", true, metadata))
+      assert(compare(from, dt("a", true, metadata)), from)
+      // The names and the nullability must match, also those of a STRUCT in an OBJECT.
+      assert(!compare(from, dt("b", true, Metadata.empty)), from)
+      assert(!compare(from, dt("A", true, Metadata.empty)), from)
+      assert(!compare(from, dt("a", false, Metadata.empty)), from)
+    }
+    val (left, right) = (obj("a", true, metadata), obj("a", true, Metadata.empty))
+    assert(StructType.unionLikeMerge(left, right) === left)
+    assert(StructType.unionLikeMerge(right, left) === right)
+  }
+
   test("construct an ArrayType") {
     val array = ArrayType(StringType)
 

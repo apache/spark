@@ -371,6 +371,12 @@ object FunctionRegistry {
       Some(CatalogManager.BUILTIN_NAMESPACE),
       Some(CatalogManager.SYSTEM_CATALOG_NAME))
 
+  /** True if `name` is that of a builtin that needs `spark.sql.objectType.enabled`. */
+  private[sql] def isObjectFunction(name: String): Boolean =
+    objectFunctions.contains(name.toLowerCase(Locale.ROOT))
+
+  private val objectFunctions = Set("object", "object_append", "object_delete", "object_pick")
+
   val FUNC_ALIAS = TreeNodeTag[String]("functionAliasName")
 
   // ==============================================================================================
@@ -789,6 +795,9 @@ object FunctionRegistry {
     // struct functions
     expression[CreateNamedStruct]("named_struct"),
     expressionBuilder("object", CreateSqlObjectExpressionBuilder),
+    expressionBuilder("object_append", ObjectAppendExpressionBuilder),
+    expressionBuilder("object_delete", ObjectDeleteExpressionBuilder),
+    expressionBuilder("object_pick", ObjectPickExpressionBuilder),
     CreateStruct.registryEntry
   )
 

@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, ArrayTransform, CaseWhen, Coalesce, CreateArray, CreateMap, CreateNamedStruct, Equality, EqualTo, ExpectsInputTypes, Expression, GetStructField, If, IsNull, KnownFloatingPointNormalized, LambdaFunction, Literal, NamedExpression, NamedLambdaVariable, NoThrow, Or, PredicateHelper, PythonUDAF, TransformValues, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, ArrayTransform, CaseWhen, Coalesce, CreateArray, CreateMap, CreateNamedStruct, CreateObjectValue, CreateSqlObject, Equality, EqualTo, ExpectsInputTypes, Expression, GetStructField, If, IsNull, KnownFloatingPointNormalized, LambdaFunction, Literal, NamedExpression, NamedLambdaVariable, NoThrow, Or, PredicateHelper, PythonUDAF, TransformValues, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
@@ -200,7 +200,7 @@ object NormalizeFloatingNumbers extends Rule[LogicalPlan] with PredicateHelper {
 
   private[sql] def needNormalize(dt: DataType): Boolean = dt match {
     case FloatType | DoubleType => true
-    case StructType(fields) => fields.exists(f => needNormalize(f.dataType))
+    case StructLike(fields) => fields.exists(f => needNormalize(f.dataType))
     case ArrayType(et, _) => needNormalize(et)
     case MapType(_, vt, _) => needNormalize(vt)
     case _ => false
@@ -214,6 +214,12 @@ object NormalizeFloatingNumbers extends Rule[LogicalPlan] with PredicateHelper {
 
     case CreateNamedStruct(children) =>
       CreateNamedStruct(children.map(normalize))
+
+    case o: CreateSqlObject =>
+      // The type of an OBJECT is derived from its values, and normalizing a value can change the
+      // nullability of its nested fields. OBJECT types have to match exactly, so keep the type.
+      KnownFloatingPointNormalized(
+        CreateObjectValue(CreateNamedStruct(o.children.map(normalize)), o.dataType))
 
     case CreateArray(children, useStringTypeWhenEmpty) =>
       CreateArray(children.map(normalize), useStringTypeWhenEmpty)
@@ -233,11 +239,16 @@ object NormalizeFloatingNumbers extends Rule[LogicalPlan] with PredicateHelper {
     case Coalesce(children) =>
       Coalesce(children.map(normalize))
 
-    case _ if expr.dataType.isInstanceOf[StructType] =>
-      val fields = expr.dataType.asInstanceOf[StructType].fieldNames.zipWithIndex.map {
-        case (name, i) => Seq(Literal(name), normalize(GetStructField(expr, i)))
+    case _ if StructLike.unapply(expr.dataType).isDefined =>
+      val StructLike(structFields) = expr.dataType
+      val fields = structFields.zipWithIndex.map {
+        case (field, i) => Seq(Literal(field.name), normalize(GetStructField(expr, i)))
       }
-      val struct = CreateNamedStruct(fields.flatten.toImmutableArraySeq)
+      val namedStruct = CreateNamedStruct(fields.flatten.toImmutableArraySeq)
+      val struct = expr.dataType match {
+        case o: SqlObjectType => CreateObjectValue(namedStruct, o)
+        case _ => namedStruct
+      }
       // For nested structs (and other complex types), this branch is called again with either a
       // `GetStructField` or a `NamedLambdaVariable` expression. Even if the field for which this
       // has been recursively called might have `nullable = false`, directly creating an `If`
