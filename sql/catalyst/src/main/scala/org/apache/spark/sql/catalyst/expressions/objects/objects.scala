@@ -2231,7 +2231,7 @@ object AssertNestedNotNull {
     val nested = checker(dataType, path)
     // Only these types have a nested check. Choosing the getter here avoids doing it per value.
     val getNested: (SpecializedGetters, Int) => Any = dataType match {
-      case s: StructType => (container, i) => container.getStruct(i, s.length)
+      case StructLike(fields) => (container, i) => container.getStruct(i, fields.length)
       case _: ArrayType => (container, i) => container.getArray(i)
       case _: MapType => (container, i) => container.getMap(i)
       case _ => (container, i) => container.get(i, dataType)
