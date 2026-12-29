@@ -25,7 +25,6 @@ import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction.{mapper, propertiesToFunctionResources, INDEX_LENGTH}
 import org.apache.spark.sql.connector.catalog.procedures.Procedure
 import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 
 /** A SQL stored procedure definition. */
@@ -71,12 +70,13 @@ object StoredProcedure {
   val CLASS_NAME = "sqlProcedure."
 
   /**
-   * Whether a stored function record is a SQL procedure. While SQL stored procedures are off,
-   * which is the default, the class name is not special: function commands treat a record with
-   * this class name like any other function, as before this class name was reserved.
+   * Whether a stored function record is a SQL procedure. The class name is the only marker the
+   * metastore can hold, so it is recognized in every session whatever
+   * `spark.sql.sqlStoredProcedure.enabled` says: with the setting off, function commands do not
+   * see or change a procedure record that another session created. The setting gates only the
+   * procedure commands, in the parser.
    */
-  def isSQLProcedure(className: String): Boolean =
-    className == CLASS_NAME && SQLConf.get.getConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED)
+  def isSQLProcedure(className: String): Boolean = className == CLASS_NAME
 
   def toCatalogFunction(procedure: StoredProcedure): CatalogFunction = {
     val props = Map(
@@ -88,7 +88,7 @@ object StoredProcedure {
       procedure.deterministic.map(d => "deterministic" -> d.toString) ++
       procedure.owner.map("owner" -> _)
     CatalogFunction(procedure.ident, CLASS_NAME,
-      propertiesToFunctionResources(props, procedure.ident))
+      propertiesToFunctionResources(props, procedure.ident, escapeNonAscii = true))
   }
 
   def fromCatalogFunction(function: CatalogFunction): StoredProcedureDefinition = {

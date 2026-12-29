@@ -1499,11 +1499,29 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
     client.listFunctions(db, pattern)
   }
 
-  override def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] =
-    withClient {
+  /**
+   * Lists matching names in the given database, then fetches each matching function to read its
+   * class marker. The Hive client lists names only, so this costs one metastore call per match on
+   * top of the listing. The marker is read in every session: procedures created by other
+   * sessions, which are stored as functions, have to stay hidden from function listings. This
+   * only reads, so the catalog lock is not held across the calls: the database check and the
+   * name listing are one client call, and each function is read in its own. A function dropped
+   * in between is skipped, as it can be by another application sharing the metastore anyway.
+   * Clients and metastores that return full function records for a database and pattern
+   * (`getFunctionsRequest` with `returnNames = false`, Hive 4.1 and later) could avoid the
+   * per-function calls; that is left as a follow-up.
+   */
+  override def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] = {
+    val names = withClient {
       requireDbExists(db)
-      client.listFunctionsWithClass(db, pattern)
+      client.listFunctions(db, pattern)
     }
+    names.flatMap { name =>
+      withClient {
+        client.getFunctionOption(db, name).map(f => name -> f.className)
+      }
+    }
+  }
 
 }
 

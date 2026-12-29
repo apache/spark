@@ -101,15 +101,6 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
 
   import utils._
 
-  // The tests run with SQL stored procedures on, which is when the class name of a procedure
-  // record is reserved. The tests of the setting off turn it off themselves.
-  override protected def test(testName: String, testTags: org.scalatest.Tag*)(
-      testFun: => Any)(implicit pos: org.scalactic.source.Position): Unit = {
-    super.test(testName, testTags: _*) {
-      withSQLConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "true") { testFun }
-    }
-  }
-
   private def withBasicCatalog(f: SessionCatalog => Unit): Unit = {
     val catalog = new SessionCatalog(newBasicCatalog())
     try {
@@ -1946,30 +1937,96 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
     assert(StoredProcedure.fromCatalogFunction(withOptionalKey) == procedure)
   }
 
-  test("the class name of procedures is not special while stored procedures are off") {
-    withEmptyCatalog { catalog =>
-      withSQLConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> "false") {
-        val ident = FunctionIdentifier("legacy_fn", Some("default"))
-        val function = CatalogFunction(ident, StoredProcedure.CLASS_NAME, Nil)
-        // The statements of the base branch still succeed, and the record is a function.
-        catalog.createFunction(function, ignoreIfExists = false)
-        catalog.alterFunction(function)
-        assert(catalog.functionExists(ident))
-        assert(catalog.listFunctions("default", "*").exists(_._1.funcName == "legacy_fn"))
-        assert(catalog.getFunctionMetadata(ident).className == StoredProcedure.CLASS_NAME)
-        catalog.dropFunction(ident, ignoreIfNotExists = false)
-        assert(!catalog.functionExists(ident))
+  test("a procedure record is a procedure whatever the stored procedures setting says") {
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key -> enabled) {
+        withEmptyCatalog { catalog =>
+          val ident = FunctionIdentifier("shared_proc", Some("default"))
+          val procedure = StoredProcedureDefinition(ident, None, "BEGIN SELECT 1; END", None, None,
+            Map.empty, None, 1L)
+          // The record is created as a session with stored procedures on would, which is a
+          // session that shares the metastore with this one.
+          catalog.externalCatalog.createFunction("default", procedure.toCatalogFunction)
+          assert(catalog.procedureExists(ident))
+          assert(catalog.getProcedure(ident).codeLiteral == "BEGIN SELECT 1; END")
+          // Function commands neither see nor change it.
+          assert(!catalog.functionExists(ident))
+          assert(!catalog.isPersistentFunction(ident))
+          assert(!catalog.listFunctions("default", "*").exists(_._1.funcName == "shared_proc"))
+          intercept[NoSuchPermanentFunctionException] { catalog.getFunctionMetadata(ident) }
+          intercept[NoSuchPermanentFunctionException] {
+            catalog.dropFunction(ident, ignoreIfNotExists = false)
+          }
+          Seq(
+            () => catalog.alterFunction(newFunc("shared_proc", Some("default"))),
+            () => catalog.createFunction(newFunc("shared_proc", Some("default")),
+              ignoreIfExists = true)).foreach { statement =>
+            checkError(
+              exception = intercept[AnalysisException] { statement() },
+              condition = "ROUTINE_KIND_CONFLICT",
+              parameters = Map(
+                "routineName" -> "`spark_catalog`.`default`.`shared_proc`",
+                "newRoutineType" -> "function",
+                "existingRoutineType" -> "procedure"))
+          }
+          assert(catalog.getProcedure(ident).codeLiteral == "BEGIN SELECT 1; END")
+          // The class name is reserved for procedures in every session.
+          val reserved = CatalogFunction(
+            FunctionIdentifier("reserved_fn", Some("default")), StoredProcedure.CLASS_NAME, Nil)
+          Seq(
+            () => catalog.createFunction(reserved, ignoreIfExists = false),
+            () => catalog.alterFunction(reserved)).foreach { statement =>
+            checkError(
+              exception = intercept[AnalysisException] { statement() },
+              condition = "RESERVED_ROUTINE_CLASS",
+              parameters = Map("className" -> StoredProcedure.CLASS_NAME))
+          }
+        }
       }
-      // With stored procedures on, the class name is reserved for them.
-      val reserved = CatalogFunction(
-        FunctionIdentifier("reserved_fn", Some("default")), StoredProcedure.CLASS_NAME, Nil)
-      checkError(
-        exception = intercept[AnalysisException] {
-          catalog.createFunction(reserved, ignoreIfExists = false)
-        },
-        condition = "RESERVED_ROUTINE_CLASS",
-        parameters = Map("className" -> StoredProcedure.CLASS_NAME))
     }
+  }
+
+  // Characters of two and three UTF-8 bytes, and one outside the BMP (a surrogate pair).
+  private def twoBytes: String = new String(Character.toChars(0xe9))
+  private def threeBytes: String = new String(Character.toChars(0x4e2d))
+  private def surrogatePair: String = new String(Character.toChars(0x1f600))
+
+  test("a procedure definition is stored as ASCII parts") {
+    withEmptyCatalog { catalog =>
+      val ident = FunctionIdentifier("unicode_proc", Some("default"))
+      // A part holds 3,997 characters after the index. Escaped, the characters below take 6, 6
+      // and 12 of them, so the offsets put a part boundary inside the escape of each kind of
+      // character, including the second half of a surrogate pair.
+      (0 until 12).foreach { padding =>
+        val chars = (twoBytes + threeBytes + surrogatePair) * 1500
+        val body = "BEGIN SELECT '" + "x" * padding + chars + "'; END"
+        val procedure = StoredProcedureDefinition(ident, None, body,
+          Some(s"$twoBytes $surrogatePair"), None, Map("k" -> threeBytes), None, 1L)
+        val raw = procedure.toCatalogFunction
+        assert(raw.resources.size > 1)
+        raw.resources.foreach { r =>
+          assert(r.uri.length <= 4000 && r.uri.forall(_ < 128))
+        }
+        assert(StoredProcedure.fromCatalogFunction(raw) == procedure)
+        catalog.createProcedure(procedure, ignoreIfExists = false)
+        val loaded = catalog.getProcedure(ident)
+        assert(loaded == procedure.copy(ident = loaded.ident))
+        catalog.dropProcedure(ident, ignoreIfNotExists = false)
+      }
+    }
+  }
+
+  test("a procedure record that was stored with non-ASCII characters is still read") {
+    val procedure = StoredProcedureDefinition(FunctionIdentifier("legacy_proc", Some("default")),
+      None, s"BEGIN SELECT '$twoBytes$surrogatePair'; END", None, None, Map.empty, None, 1L)
+    val raw = procedure.toCatalogFunction
+    val blob = raw.resources.map(_.uri.drop(UserDefinedFunction.INDEX_LENGTH)).mkString
+    val props = UserDefinedFunction.mapper.readValue(blob, classOf[Map[String, String]])
+    // The form that earlier writers produced: the characters are not escaped.
+    val unescaped = raw.copy(resources =
+      UserDefinedFunction.propertiesToFunctionResources(props, raw.identifier))
+    assert(unescaped.resources.exists(_.uri.exists(_ >= 128)))
+    assert(StoredProcedure.fromCatalogFunction(unescaped) == procedure)
   }
 
   test("replacing a procedure puts back the record that it dropped") {
