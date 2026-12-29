@@ -17,12 +17,14 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
+import scala.collection.mutable
+
 import org.apache.spark.sql.catalyst.analysis.ExternalLookupJoinEligibility
 import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, AppendData, Command, CreateView, InsertOnlyMerge, Join, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic}
+import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, AppendData, Command, CreateView, CTERelationDef, CTERelationRef, InsertOnlyMerge, Join, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, WithCTE}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
-import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, DATA_SOURCE_V2_RELATION,
-  PLAN_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMAND, CTE, EXTERNAL_LOOKUP_HINT,
+  LOOKUP_ONLY_RELATION, PLAN_EXPRESSION}
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.catalog.TableCapability._
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -95,9 +97,11 @@ object TableCapabilityCheck extends (LogicalPlan => Unit) {
     // definition stores its query without reading it, for a lookup join that reads the view.
     // Other plans, such as a query, hold no command, so they need no walk.
     if (plan.containsPattern(COMMAND)) {
+      // The CTE definitions of the whole plan, as a WITH clause can sit above the command.
+      lazy val cteDefs = ExternalLookupJoinEligibility.cteDefinitions(plan)
       plan.foreach {
         case _: CreateViewCommand | _: AlterViewAsCommand | _: CreateView | _: AlterViewAs =>
-        case command: Command => rejectLookupOnlyReads(command)
+        case command: Command => rejectLookupOnlyReads(command, cteDefs)
         case _ =>
       }
     }
@@ -132,38 +136,97 @@ object TableCapabilityCheck extends (LogicalPlan => Unit) {
    * that a node holds outside its children, as a V1 write command holds its query, and in
    * subqueries. A join over a lookup-only table is classified as for a lookup join, so a join that
    * cannot run fails with its named reason, and the lookup side of one that can is not a scan. The
-   * walk enters only the plans that can read a DSv2 table, or hold a subquery that can.
+   * walk enters only the plans that read a lookup-only table or have the `EXTERNAL_LOOKUP` hint,
+   * or hold a subquery that can, because each error that it raises needs one of them. It also
+   * enters a reference to a WITH clause, whose definition it walks once per command.
+   *
+   * A join is classified with the CTE definitions of the plans that hold it, as
+   * CheckExternalLookupJoin classifies it in a query, so that a lookup side that reads a WITH
+   * clause gets the reason that the same join gets in a query. `cteDefs` holds the definitions of
+   * the whole plan that holds the command, and of each inner plan and subquery that the walk
+   * enters.
    */
-  private def rejectLookupOnlyReads(plan: LogicalPlan): Unit = {
-    if (plan.containsAnyPattern(DATA_SOURCE_V2_RELATION, PLAN_EXPRESSION)) {
+  private def rejectLookupOnlyReads(plan: LogicalPlan, cteDefs: Map[Long, CTERelationDef]): Unit =
+    rejectLookupOnlyReads(plan, cteDefs, mutable.Set.empty[Long])
+
+  /**
+   * `walkedCTEs` holds the CTE definitions that the walk has entered. The check of a definition
+   * does not depend on where it is referenced, so each is walked once, however often it is
+   * referenced.
+   */
+  private def rejectLookupOnlyReads(
+      plan: LogicalPlan,
+      cteDefs: Map[Long, CTERelationDef],
+      walkedCTEs: mutable.Set[Long]): Unit = {
+    def walk(child: LogicalPlan): Unit = rejectLookupOnlyReads(child, cteDefs, walkedCTEs)
+    def enter(inner: LogicalPlan): Unit = rejectLookupOnlyReads(
+      inner, cteDefs ++ ExternalLookupJoinEligibility.cteDefinitions(inner), walkedCTEs)
+    // A WITH clause's definition is read where the plan references it, and not where it is
+    // defined, also when InlineCTE keeps it. So a join that reads a lookup-only definition is
+    // classified before its table is reached, and gets the reason that the same join gets in a
+    // query, and the lookup side of a lookup join is not read at all. `walkedCTEs` ends a recursive
+    // reference: a definition is walked once.
+    plan match {
+      case withCTE: WithCTE =>
+        walk(withCTE.plan)
+        // A definition that the walk did not reach is not read, as InlineCTE drops it, but lookup
+        // join formation runs before InlineCTE and fails on an ineligible join in it, as the
+        // analysis check of a query does. So its joins are checked here, before the command runs.
+        withCTE.cteDefs.filterNot(cteDef => walkedCTEs.contains(cteDef.id)).foreach { cteDef =>
+          rejectIneligibleJoins(cteDef.child, cteDefs)
+        }
+        return
+      case ref: CTERelationRef if cteDefs.contains(ref.cteId) =>
+        if (walkedCTEs.add(ref.cteId)) walk(cteDefs(ref.cteId).child)
+        return
+      case _ =>
+    }
+    // A CTE reference reads its definition. CTE marks a reference, as well as a definition.
+    if (plan.containsAnyPattern(LOOKUP_ONLY_RELATION, EXTERNAL_LOOKUP_HINT, PLAN_EXPRESSION) ||
+        cteDefs.nonEmpty && plan.containsPattern(CTE)) {
       plan match {
         case join: Join =>
-          ExternalLookupJoinEligibility(join) match {
+          ExternalLookupJoinEligibility.classify(join, cteDefs)._2 match {
             case ExternalLookupJoinEligibility.Ineligible(error) => throw error
             // The command is checked before its query is optimized, so a key that predicate
             // pushdown could move into the join from a filter above does not count here.
             case ExternalLookupJoinEligibility.MissingCondition =>
               throw QueryCompilationErrors.unsupportedExternalLookupJoinError(
                 "MISSING_JOIN_CONDITION")
-            case ExternalLookupJoinEligibility.NotLookupJoin =>
-              join.children.foreach(rejectLookupOnlyReads)
-            case ExternalLookupJoinEligibility.Eligible => rejectLookupOnlyReads(join.left)
+            case ExternalLookupJoinEligibility.NotLookupJoin => join.children.foreach(walk)
+            case ExternalLookupJoinEligibility.Eligible => walk(join.left)
           }
         case node =>
           ExternalLookupRelations.lookupOnlyTable(node).foreach { table =>
             throw QueryCompilationErrors.unsupportedBatchReadError(table)
           }
-          node.children.foreach(rejectLookupOnlyReads)
+          node.children.foreach(walk)
       }
     }
     // A node's inner children are its subqueries unless it holds other plans, such as a V1 write
     // command's query, so each plan is walked once: the inner children, then the subqueries that
     // are not among them. Walking both would double the work at each level of nested subqueries.
     val innerPlans = plan.innerChildren.collect { case inner: LogicalPlan => inner }
-    innerPlans.foreach(rejectLookupOnlyReads)
+    innerPlans.foreach(enter)
     if (plan.containsPattern(PLAN_EXPRESSION)) {
-      plan.subqueries.filterNot(subquery => innerPlans.exists(_ eq subquery))
-        .foreach(rejectLookupOnlyReads)
+      plan.subqueries.filterNot(subquery => innerPlans.exists(_ eq subquery)).foreach(enter)
+    }
+  }
+
+  /** Fails on a join in `plan` that must run as an external lookup join but cannot. */
+  private def rejectIneligibleJoins(
+      plan: LogicalPlan,
+      cteDefs: Map[Long, CTERelationDef]): Unit = {
+    if (plan.containsAnyPattern(LOOKUP_ONLY_RELATION, EXTERNAL_LOOKUP_HINT) ||
+        cteDefs.nonEmpty && plan.containsPattern(CTE)) {
+      plan.foreachUp {
+        case join: Join if join.resolved =>
+          ExternalLookupJoinEligibility.classify(join, cteDefs)._2 match {
+            case ExternalLookupJoinEligibility.Ineligible(error) => throw error
+            case _ =>
+          }
+        case _ =>
+      }
     }
   }
 }
