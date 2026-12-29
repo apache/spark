@@ -1579,17 +1579,20 @@ case class Cast(
     case _ => castWithoutSuggestion
   }
 
-  // The cast to suggest for a cast from or to a type with an OBJECT that is not valid: a user CAST
-  // for an assignment, e.g. if only the order of the attributes differs, and TRY_CAST for a CAST
-  // that only ANSI mode rejects.
+  // The cast to suggest for a cast from or to a type with an OBJECT that is not valid. For an
+  // assignment, e.g. if only the order of the attributes differs, this is a user CAST, which
+  // depends on ANSI mode. If ANSI mode rejects that, or for a user CAST, it is TRY_CAST.
   private def suggestedObjectCast: Option[String] = {
     def userCastIsValid(canCast: (DataType, DataType) => Boolean): Boolean =
       Cast.containsObject(child.dataType, dataType) && Cast.canCastMatchingObjects(
         child.dataType, dataType, comparesCase, byUser = true, canCast, addsFields)
+    def tryCast: Option[String] = Option.when(userCastIsValid(Cast.canTryCast))("try_cast")
     if (containsTag(Cast.BY_TABLE_INSERTION) || containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
-      Option.when(userCastIsValid(Cast.canAnsiCast))("cast")
+      val canUserCast: (DataType, DataType) => Boolean =
+        if (SQLConf.get.ansiEnabled) Cast.canAnsiCast else Cast.canCast
+      Option.when(userCastIsValid(canUserCast))("cast").orElse(tryCast)
     } else if (containsTag(Cast.USER_SPECIFIED_CAST) && evalMode == EvalMode.ANSI) {
-      Option.when(userCastIsValid(Cast.canTryCast))("try_cast")
+      tryCast
     } else {
       None
     }
@@ -1663,7 +1666,12 @@ case class Cast(
   override def nullable: Boolean = if (!isTryCast) {
     child.nullable || Cast.forceNullable(child.dataType, dataType)
   } else {
-    Cast.objectsToStructs(child.dataType, dataType) match {
+    val types = if (Cast.containsObject(child.dataType, dataType)) {
+      Cast.objectsToStructs(child.dataType, dataType)
+    } else {
+      (child.dataType, dataType)
+    }
+    types match {
       case (_: StringType, BinaryType) => child.nullable
       // An up-cast that can still overflow, and the TRY cast returns NULL for it.
       case (from, to) if Cast.tryUpCastCanOverflow(from, to) => true
@@ -2555,9 +2563,10 @@ case class Cast(
     if (!isTryCast || canUseLegacyCastForTryCast || !toNullable) {
       castInternal(from, to)
     } else {
+      val castFunc = castInternal(from, to)
       (input: Any) =>
         try {
-          castInternal(from, to)(input)
+          castFunc(input)
         } catch {
           case _: Exception =>
             null
