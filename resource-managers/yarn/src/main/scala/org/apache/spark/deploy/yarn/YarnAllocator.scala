@@ -19,13 +19,15 @@ package org.apache.spark.deploy.yarn
 
 import java.util.LinkedHashMap
 import java.util.Map.Entry
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import javax.annotation.concurrent.GuardedBy
 
 import scala.collection.mutable
 import scala.collection.mutable.{ArrayBuffer, HashMap, HashSet}
+import scala.concurrent.Future
 import scala.jdk.CollectionConverters._
+import scala.util.{Failure, Success}
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.yarn.api.protocolrecords.AllocateResponse
@@ -49,7 +51,8 @@ import org.apache.spark.rpc.{RpcCallContext, RpcEndpointRef}
 import org.apache.spark.scheduler.{ExecutorExited, ExecutorLossReason}
 import org.apache.spark.scheduler.cluster.CoarseGrainedClusterMessages.{DecommissionExecutorsOnHost, RemoveExecutor, RetrieveLastAllocatedExecutorId}
 import org.apache.spark.scheduler.cluster.SchedulerBackendUtils
-import org.apache.spark.util.{Clock, SystemClock, ThreadUtils}
+import org.apache.spark.scheduler.cluster.YarnSchedulerBackend.{ExpireUnregisteredExecutors, ReserveExecutorIds}
+import org.apache.spark.util.{Clock, RpcUtils, SystemClock, ThreadUtils}
 
 /**
  * YarnAllocator is charged with requesting containers from the YARN ResourceManager and deciding
@@ -94,7 +97,17 @@ private[yarn] class YarnAllocator(
   private val releasedContainers = collection.mutable.HashSet[ContainerId]()
 
   @GuardedBy("this")
-  private val launchingExecutorContainerIds = collection.mutable.HashSet[ContainerId]()
+  private val launchingContainers = new HashMap[ContainerId, Int]()
+
+  private val registrationTimeout =
+    sparkConf.get(EXECUTOR_REGISTRATION_TIMEOUT).map(TimeUnit.MILLISECONDS.toNanos)
+  private val attempt = appAttemptId.getAttemptId
+
+  @GuardedBy("this")
+  private val launches = mutable.LinkedHashMap.empty[String, Launch]
+
+  @GuardedBy("this")
+  private var checking: Option[(Seq[String], Future[Seq[String]])] = None
 
   @GuardedBy("this")
   private val runningExecutorsPerResourceProfileId = new HashMap[Int, mutable.Set[String]]()
@@ -161,8 +174,9 @@ private[yarn] class YarnAllocator(
    * @see SPARK-12864
    */
   @GuardedBy("this")
-  private var executorIdCounter: Int =
-    driverRef.askSync[Int](RetrieveLastAllocatedExecutorId)
+  private var executorIdCounter: Int = driverRef.askSync[Int](
+    if (registrationTimeout.isDefined) ReserveExecutorIds(attempt, 0)
+    else RetrieveLastAllocatedExecutorId)
 
   private[spark] val failureTracker = new ExecutorFailureTracker(sparkConf, clock)
 
@@ -414,6 +428,58 @@ private[yarn] class YarnAllocator(
     }
   }
 
+  // Only the driver can close registration. Poll one ordered batch without blocking RM heartbeats.
+  private def checkRegistrations(timeout: Long, pending: Map[Int, Seq[ContainerRequest]]): Unit = {
+    def check(ids: Seq[String]): Unit = {
+      val request = ExpireUnregisteredExecutors(attempt, ids)
+      checking = Some((ids, driverRef.ask[Seq[String]](request)))
+    }
+    checking.foreach { case (ids, reply) =>
+      reply.value.foreach {
+        case Failure(e) =>
+          logWarning("Retrying executor registration check", e)
+          check(ids)
+        case Success(expired) =>
+          expired.foreach(eid => expireExecutor(eid, pending))
+          launches --= ids
+          checking = None
+      }
+    }
+    if (checking.isEmpty && launches.nonEmpty) {
+      val now = clock.nanoTime()
+      // The driver closes registration through the last ID in the batch. Stop at the first
+      // queued or unexpired launch, even if a later executor has already timed out.
+      val due = launches.iterator.takeWhile { case (_, launch) =>
+        !isLive(launch.container.getId) || launch.startNs.exists(t => now - t >= timeout)
+      }.map(_._1).toList
+      if (due.nonEmpty) check(due)
+    }
+  }
+
+  private def isLive(id: ContainerId): Boolean = launchingContainers.contains(id) ||
+    (containerIdToExecutorIdAndResourceProfileId.contains(id) && !releasedContainers.contains(id))
+
+  private def expireExecutor(eid: String, pending: Map[Int, Seq[ContainerRequest]]): Unit = {
+    val container = launches(eid).container
+    val id = container.getId
+    if (!isLive(id) || pendingLossReasonRequests.contains(eid)) return
+    val rp = getResourceProfileIdFromPriority(container.getPriority)
+    logWarning(log"Executor ${MDC(LogKeys.EXECUTOR_ID, eid)} did not register. " +
+      log"Releasing container ${MDC(LogKeys.CONTAINER_ID, id)}.")
+    internalReleaseContainer(container)
+    finishLaunching(id)
+    val running = getOrUpdateRunningExecutorForRPId(rp)
+    running.remove(eid)
+    executorIdToContainer.remove(eid)
+    containerIdToExecutorIdAndResourceProfileId.remove(id)
+    removeContainerFromHost(id, rp)
+    val starting = getOrUpdateNumExecutorsStartingForRPId(rp).get
+    val allocated = running.size + starting + pending.getOrElse(rp, Nil).size
+    if (allocated < getOrUpdateTargetNumExecutorsForRPId(rp)) {
+      allocatorNodeHealthTracker.handleResourceAllocationFailure(Some(container.getNodeId.getHost))
+    }
+  }
+
   /**
    * Request that the ResourceManager release the container running the specified executor.
    */
@@ -502,6 +568,9 @@ private[yarn] class YarnAllocator(
    */
   def updateResourceRequests(): Unit = synchronized {
     val pendingAllocatePerResourceProfileId = getPendingAllocate
+    if (!shutdown) {
+      registrationTimeout.foreach(checkRegistrations(_, pendingAllocatePerResourceProfileId))
+    }
     val missingPerProfile = targetNumExecutorsPerResourceProfileId.map { case (rpId, targetNum) =>
       val starting = getOrUpdateNumExecutorsStartingForRPId(rpId).get
       val pending = pendingAllocatePerResourceProfileId.getOrElse(rpId, Seq.empty).size
@@ -758,12 +827,17 @@ private[yarn] class YarnAllocator(
    * Launches executors in the allocated containers.
    */
   private def runAllocatedContainers(containersToUse: ArrayBuffer[Container]): Unit = synchronized {
+    // Reserve a batch before dispatch to the NM. Only launcher threads wait for the reply.
+    val reservation = registrationTimeout.filter(_ => containersToUse.nonEmpty).map { _ =>
+      driverRef.ask[Int](ReserveExecutorIds(attempt, executorIdCounter + containersToUse.size))
+    }
     for (container <- containersToUse) {
       val rpId = getResourceProfileIdFromPriority(container.getPriority)
       executorIdCounter += 1
       val executorHostname = container.getNodeId.getHost
       val containerId = container.getId
       val executorId = executorIdCounter.toString
+      reservation.foreach(_ => launches(executorId) = new Launch(container))
       val yarnResourceForRpId = rpIdToYarnResource.get(rpId)
       assert(container.getResource.getMemorySize >= yarnResourceForRpId.getMemorySize)
       logInfo(log"Launching container ${MDC(LogKeys.CONTAINER_ID, containerId)} " +
@@ -783,11 +857,14 @@ private[yarn] class YarnAllocator(
       val rpRunningExecs = getOrUpdateRunningExecutorForRPId(rpId).size
       if (rpRunningExecs < getOrUpdateTargetNumExecutorsForRPId(rpId)) {
         getOrUpdateNumExecutorsStartingForRPId(rpId).incrementAndGet()
-        launchingExecutorContainerIds.add(containerId)
+        launchingContainers(containerId) = rpId
         if (launchContainers) {
           launcherPool.execute(() => {
+            var reserving = reservation.isDefined
             try {
-              new ExecutorRunnable(
+              reservation.foreach(RpcUtils.askRpcTimeout(sparkConf).awaitResult(_))
+              reserving = false
+              val runner = new ExecutorRunnable(
                 Some(container),
                 conf,
                 sparkConf,
@@ -800,25 +877,35 @@ private[yarn] class YarnAllocator(
                 securityMgr,
                 localResources,
                 rp.id
-              ).run()
-              updateInternalState(rpId, executorId, container)
+              )
+              if (reservation.isEmpty || beginLaunch(executorId, containerId)) {
+                runner.run()
+                updateInternalState(rpId, executorId, container)
+              }
             } catch {
+              case NonFatal(e) if reserving =>
+                synchronized {
+                  if (finishLaunching(containerId)) {
+                    internalReleaseContainer(container)
+                    logError(log"Failed to reserve executor ID " +
+                      log"${MDC(LogKeys.EXECUTOR_ID, executorId)}", e)
+                  }
+                }
               case e: Throwable =>
-                getOrUpdateNumExecutorsStartingForRPId(rpId).decrementAndGet()
-                launchingExecutorContainerIds.remove(containerId)
-                if (NonFatal(e)) {
+                val launching = synchronized { finishLaunching(containerId, Some(rpId)) }
+                if (!NonFatal(e)) throw e
+                if (launching) {
                   logError(log"Failed to launch executor ${MDC(LogKeys.EXECUTOR_ID, executorId)} " +
                     log"on container ${MDC(LogKeys.CONTAINER_ID, containerId)}", e)
                   // Assigned container should be released immediately
                   // to avoid unnecessary resource occupation.
                   amClient.releaseAssignedContainer(containerId)
-                } else {
-                  throw e
                 }
             }
           })
         } else {
           // For test only
+          reservation.foreach(_ => beginLaunch(executorId, containerId))
           updateInternalState(rpId, executorId, container)
         }
       } else {
@@ -830,10 +917,25 @@ private[yarn] class YarnAllocator(
     }
   }
 
+  private def beginLaunch(eid: String, id: ContainerId): Boolean = synchronized {
+    val active = launchingContainers.contains(id)
+    if (active) launches(eid).startNs = Some(clock.nanoTime())
+    active
+  }
+
+  // With timeouts the first of RM completion, launcher callback or expiry owns the decrement.
+  // Otherwise keep the original callback-only accounting.
+  private def finishLaunching(id: ContainerId, callback: Option[Int] = None): Boolean = {
+    val rp = launchingContainers.remove(id)
+    val completed = if (registrationTimeout.isDefined) rp else callback
+    completed.foreach(p => getOrUpdateNumExecutorsStartingForRPId(p).decrementAndGet())
+    rp.isDefined
+  }
+
   private def updateInternalState(rpId: Int, executorId: String,
       container: Container): Unit = synchronized {
     val containerId = container.getId
-    if (launchingExecutorContainerIds.contains(containerId)) {
+    if (finishLaunching(containerId, Some(rpId))) {
       getOrUpdateRunningExecutorForRPId(rpId).add(executorId)
       executorIdToContainer(executorId) = container
       containerIdToExecutorIdAndResourceProfileId(containerId) = (executorId, rpId)
@@ -844,9 +946,17 @@ private[yarn] class YarnAllocator(
         new HashSet[ContainerId])
       containerSet += containerId
       allocatedContainerToHostMap.put(containerId, executorHostname)
-      launchingExecutorContainerIds.remove(containerId)
     }
-    getOrUpdateNumExecutorsStartingForRPId(rpId).decrementAndGet()
+  }
+
+  private def removeContainerFromHost(id: ContainerId, rp: Int): Unit = {
+    allocatedContainerToHostMap.remove(id).foreach { host =>
+      val hosts = getOrUpdateAllocatedHostToContainersMapForRPId(rp)
+      hosts.get(host).foreach { containers =>
+        containers.remove(id)
+        if (containers.isEmpty) hosts.remove(host)
+      }
+    }
   }
 
   // Visible for testing.
@@ -854,7 +964,7 @@ private[yarn] class YarnAllocator(
       completedContainers: Seq[ContainerStatus]): Unit = synchronized {
     for (completedContainer <- completedContainers) {
       val containerId = completedContainer.getContainerId
-      launchingExecutorContainerIds.remove(containerId)
+      finishLaunching(containerId)
       val (_, rpId) = containerIdToExecutorIdAndResourceProfileId.getOrElse(containerId,
         ("", DEFAULT_RESOURCE_PROFILE_ID))
       val alreadyReleased = releasedContainers.remove(containerId)
@@ -940,26 +1050,12 @@ private[yarn] class YarnAllocator(
         }
         ExecutorExited(exitStatus, exitCausedByApp, containerExitReason.message)
       } else {
-        // If we have already released this container, then it must mean
-        // that the driver has explicitly requested it to be killed
+        // The driver or the allocator has already requested termination.
         ExecutorExited(completedContainer.getExitStatus, exitCausedByApp = false,
           s"Container $containerId exited from explicit termination request.")
       }
 
-      for {
-        host <- hostOpt
-        containerSet <- getOrUpdateAllocatedHostToContainersMapForRPId(rpId).get(host)
-      } {
-        containerSet.remove(containerId)
-        if (containerSet.isEmpty) {
-          getOrUpdateAllocatedHostToContainersMapForRPId(rpId).remove(host)
-        } else {
-          getOrUpdateAllocatedHostToContainersMapForRPId(rpId).update(host, containerSet)
-        }
-
-        allocatedContainerToHostMap.remove(containerId)
-      }
-
+      removeContainerFromHost(containerId, rpId)
       containerIdToExecutorIdAndResourceProfileId.remove(containerId).foreach { case (eid, _) =>
         executorIdToContainer.remove(eid)
         pendingLossReasonRequests.remove(eid) match {
@@ -1056,6 +1152,8 @@ private[yarn] class YarnAllocator(
 }
 
 private object YarnAllocator {
+  private class Launch(val container: Container, var startNs: Option[Long] = None)
+
   val MEM_REGEX = "[0-9.]+ [KMG]B"
   val DECOMMISSIONING_NODES_CACHE_SIZE = 200
 

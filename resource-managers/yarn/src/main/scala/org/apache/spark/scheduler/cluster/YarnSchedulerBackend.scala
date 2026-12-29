@@ -20,6 +20,7 @@ package org.apache.spark.scheduler.cluster
 import java.util.EnumSet
 import java.util.concurrent.atomic.AtomicBoolean
 
+import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
 import scala.util.control.NonFatal
@@ -29,6 +30,7 @@ import org.apache.hadoop.yarn.api.records.{ApplicationAttemptId, ApplicationId}
 
 import org.apache.spark.SparkContext
 import org.apache.spark.deploy.security.HadoopDelegationTokenManager
+import org.apache.spark.deploy.yarn.config.EXECUTOR_REGISTRATION_TIMEOUT
 import org.apache.spark.internal.{config, Logging}
 import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.config.UI._
@@ -48,7 +50,11 @@ private[spark] abstract class YarnSchedulerBackend(
     sc: SparkContext)
   extends CoarseGrainedSchedulerBackend(scheduler, sc.env.rpcEnv) {
 
+  import YarnSchedulerBackend._
+
   private val stopped = new AtomicBoolean(false)
+
+  private val registrationTrackingEnabled = conf.get(EXECUTOR_REGISTRATION_TIMEOUT).isDefined
 
   override val minRegisteredRatio =
     if (conf.get(config.SCHEDULER_MIN_REGISTERED_RESOURCES_RATIO).isEmpty) {
@@ -273,6 +279,64 @@ private[spark] abstract class YarnSchedulerBackend(
    */
   private class YarnDriverEndpoint extends DriverEndpoint {
 
+    // Only this endpoint handles registrations, reservations and timeouts. Remember successful
+    // registrations until checked, even if an executor disconnects before its deadline.
+    private val registered = mutable.HashSet.empty[String]
+    private var activeAttempt = -1
+    private var closedThrough = 0
+    private var lastExpired = Seq.empty[String]
+
+    private def registrations(context: RpcCallContext): PartialFunction[Any, Unit] = {
+      case ReserveExecutorIds(attempt, _) if attempt < activeAttempt =>
+        context.sendFailure(new IllegalStateException(s"Stale YARN application attempt $attempt"))
+
+      case ReserveExecutorIds(attempt, through) =>
+        // On client-mode AM restart, retire even IDs that never reached RegisterExecutor.
+        if (attempt > activeAttempt) {
+          activeAttempt = attempt
+          closedThrough = currentExecutorIdCounter
+          registered.clear()
+          lastExpired = Seq.empty
+        }
+        currentExecutorIdCounter = math.max(currentExecutorIdCounter, through)
+        context.reply(currentExecutorIdCounter)
+
+      case r: RegisterExecutor if r.executorId.toInt <= closedThrough ||
+          r.executorId.toInt > currentExecutorIdCounter =>
+        context.sendFailure(new IllegalStateException(
+          s"Registration is closed for YARN executor ${r.executorId}"))
+
+      case r: RegisterExecutor =>
+        // A connection can be recorded before registration finishes. Record only success,
+        // before forwarding the reply so a lost reply cannot turn it into a timeout.
+        val tracking = new RpcCallContext {
+          override def senderAddress: RpcAddress = context.senderAddress
+          override def sendFailure(e: Throwable): Unit = context.sendFailure(e)
+          override def reply(response: Any): Unit = {
+            if (response == true) registered += r.executorId
+            context.reply(response)
+          }
+        }
+        super.receiveAndReply(tracking)(r)
+
+      case ExpireUnregisteredExecutors(attempt, ids) =>
+        // There is only one ordered batch in flight. Replay the answer after a lost reply.
+        val through = ids.lastOption.fold(-1)(_.toInt)
+        if (attempt == activeAttempt && through > closedThrough) {
+          lastExpired = ids.filterNot(registered.remove)
+          closedThrough = through
+          // An unlaunched container can be retired before its reservation arrives.
+          currentExecutorIdCounter = math.max(currentExecutorIdCounter, through)
+        }
+        val current = attempt == activeAttempt && through == closedThrough
+        context.reply(if (current) lastExpired else Seq.empty[String])
+    }
+
+    override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
+      val base = super.receiveAndReply(context)
+      if (registrationTrackingEnabled) registrations(context).orElse(base) else base
+    }
+
     /**
      * When onDisconnected is received at the driver endpoint, the superclass DriverEndpoint
      * handles it by assuming the Executor was lost for a bad reason and removes the executor
@@ -393,6 +457,12 @@ private[spark] abstract class YarnSchedulerBackend(
             context.reply(false)
         }
 
+      case check: RegistrationRequest =>
+        driverEndpoint.ask[Any](check).onComplete {
+          case Success(result) => context.reply(result)
+          case Failure(e) => context.sendFailure(e)
+        }(ThreadUtils.sameThread)
+
       case RetrieveLastAllocatedExecutorId =>
         context.reply(currentExecutorIdCounter)
 
@@ -412,4 +482,9 @@ private[spark] abstract class YarnSchedulerBackend(
 
 private[spark] object YarnSchedulerBackend {
   val ENDPOINT_NAME = "YarnScheduler"
+
+  sealed trait RegistrationRequest
+  case class ReserveExecutorIds(attempt: Int, through: Int) extends RegistrationRequest
+  case class ExpireUnregisteredExecutors(attempt: Int, ids: Seq[String])
+    extends RegistrationRequest
 }
