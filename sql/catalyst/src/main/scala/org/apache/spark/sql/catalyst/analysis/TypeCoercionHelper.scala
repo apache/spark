@@ -840,8 +840,7 @@ abstract class TypeCoercionHelper {
      * STRUCTs that are compared. Returns the comparison with both operands cast to the common type,
      * or None to leave the comparison unchanged (the type check then rejects a name/order
      * mismatch). The inserted casts carry the [[Cast.OBJECT_COMPARISON]] tag so only this path
-     * validates them; user-facing CAST between OBJECT types (SPARK-62168) stays rejected, unless
-     * they differ only in field metadata and in values that become nullable, also nested ones.
+     * validates them.
      */
     private def objectComparisonCasts(b: BinaryOperator): Option[Expression] = b match {
       case _: BinaryComparison if hasObject(b.left.dataType) && hasObject(b.right.dataType) =>
