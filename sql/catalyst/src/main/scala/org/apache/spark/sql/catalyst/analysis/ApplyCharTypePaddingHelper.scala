@@ -397,7 +397,7 @@ object ApplyCharTypePaddingHelper {
       parsedCharType: Option[CharType] = None): Expression = i.value match {
     case e @ AttrOrOuterRef(attr) =>
       parsedCharType
-        .orElse(CharVarcharUtils.getRawType(attr.metadata))
+        .orElse(CharVarcharUtils.getRawType(attr.dataType, attr.metadata))
         .flatMap {
           case c: CharType =>
             // Compute the length of every list element in place, so that each length stays
@@ -426,7 +426,7 @@ object ApplyCharTypePaddingHelper {
   private def padInSetWithLiterals(i: InSet, padCharCol: Boolean): Expression = i.child match {
     case e @ AttrOrOuterRef(attr) =>
       CharVarcharUtils
-        .getRawType(attr.metadata)
+        .getRawType(attr.dataType, attr.metadata)
         .collect {
           case c: CharType =>
             val lengths = i.hset.toSeq.collect { case s: UTF8String => s.numChars() }
@@ -564,7 +564,7 @@ object ApplyCharTypePaddingHelper {
           if valueIsChar && constantString.isCandidate(e) && constantString.unapply(e).isDefined =>
         PaddedLiteral
       case a: Attribute =>
-        CharVarcharUtils.getRawType(a.metadata)
+        CharVarcharUtils.getRawType(a.dataType, a.metadata)
           .filter(_.existsRecursively(_.isInstanceOf[CharType]))
           .map { rawType =>
             PaddedColumn(rawType.transformRecursively {
@@ -599,7 +599,7 @@ object ApplyCharTypePaddingHelper {
       // A list of only constants is padded the same way, so do not parse any raw type for it.
       case AttrOrOuterRef(attr) if in.resolved && !in.list.forall(_.foldable) =>
         // Parse the raw type of the value once, not once per element.
-        CharVarcharUtils.getRawType(attr.metadata).flatMap { valueRawType =>
+        CharVarcharUtils.getRawType(attr.dataType, attr.metadata).flatMap { valueRawType =>
           val valueCharType = Some(valueRawType).collect { case c: CharType => c }
           val valueIsChar = valueCharType.isDefined
           val paddings = in.list.map(inElementPadding(valueIsChar, _, constantString))
@@ -643,7 +643,7 @@ object ApplyCharTypePaddingHelper {
   /** The char type of a string column, parsed from its metadata. */
   private def charTypeOf(attr: Attribute): Option[CharType] =
     if (attr.dataType.isInstanceOf[StringType]) {
-      CharVarcharUtils.getRawType(attr.metadata).collect { case c: CharType => c }
+      CharVarcharUtils.getRawType(attr.dataType, attr.metadata).collect { case c: CharType => c }
     } else {
       None
     }

@@ -23,7 +23,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
-import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.connector.catalog.Column
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -169,7 +169,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     } else if (restoreDeclaredTypes) {
       // Some tables (e.g. JDBC) report fields converted to STRING by the session that loaded
       // them. The declaration supplies the bounds and collation for this read.
-      getRawType(field.metadata).fold(field) { declared =>
+      getRawType(field.dataType, field.metadata).fold(field) { declared =>
         field.copy(dataType = restoreCharVarcharType(field.dataType, declared, firstClassTypes))
       }
     } else {
@@ -331,6 +331,25 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       val dt = dataType
       val parsed = parseRawType(quoteRawFieldNames(dt, raw))
       mergeParsedRawType(dt, parsed)
+    }
+  }
+
+  /**
+   * The metadata of a column of type `dataType` once its type is pruned to `prunedType`, with the
+   * CHAR/VARCHAR declaration pruned to the same fields. The declaration is parsed against
+   * `dataType`: struct field names that need quoting only parse against the type it was recorded
+   * for. A declaration that does not parse against it is kept as it is, so that pruning does not
+   * fail a query that does not read it.
+   */
+  private[sql] def pruneRawTypeMetadata(
+      metadata: Metadata,
+      dataType: DataType,
+      prunedType: DataType): Metadata = {
+    val declared = try getRawType(dataType, metadata) catch { case _: ParseException => None }
+    declared.fold(metadata) { rawType =>
+      val pruned = mapStringLeaves(prunedType, rawType)((_, target) => target)
+      new MetadataBuilder().withMetadata(metadata)
+        .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, pruned.catalogString).build()
     }
   }
 

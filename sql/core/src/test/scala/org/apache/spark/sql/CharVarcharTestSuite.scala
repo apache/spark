@@ -1848,6 +1848,73 @@ trait CharVarcharTestSuite extends QueryTest {
       }
     }
   }
+
+  test("CHAR/VARCHAR nested in struct fields whose names need quoting") {
+    assume(!format.startsWith("hive"), "Hive serde tables reject these struct field names")
+    // The declared type is stored as `catalogString`, which leaves struct field names unquoted.
+    val schema = "id INT, s STRUCT<`zip-code`: CHAR(5), city: STRING>, " +
+      "m MAP<STRING, STRUCT<`unit price`: INT, tag: VARCHAR(4)>>, " +
+      "a ARRAY<STRUCT<`select`: CHAR(3), `a:b`: VARCHAR(2)>>"
+    val row = "1, named_struct('zip-code', '941', 'city', 'SF'), " +
+      "map('k', named_struct('unit price', 2, 'tag', 'ab')), " +
+      "array(named_struct('select', 'x', 'a:b', 'y'))"
+    val expected = Row(1, Row("941  ", "SF"), Map("k" -> Row(2, "ab")), Seq(Row("x  ", "y")))
+    for {
+      readSidePadding <- Seq("true", "false")
+      reservedKeywords <- Seq("true", "false")
+    } {
+      withSQLConf(
+          SQLConf.READ_SIDE_CHAR_PADDING.key -> readSidePadding,
+          SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> reservedKeywords) {
+        withClue(s"readSideCharPadding=$readSidePadding, " +
+            s"enforceReservedKeywords=$reservedKeywords: ") {
+          withView("spark_catalog.default.v") {
+            withTable("t", "ctas") {
+              sql(s"CREATE TABLE t ($schema) USING $format")
+              sql(s"INSERT INTO t VALUES ($row)")
+              sql("INSERT INTO t SELECT * FROM t")
+              assertLengthCheckFailure("INSERT INTO t SELECT 2, " +
+                "named_struct('zip-code', '941050', 'city', 'SF'), NULL, NULL")
+              assertLengthCheckFailure(() => sql("INSERT INTO t SELECT 2, NULL, " +
+                "map('k', named_struct('unit price', 1, 'tag', 'abcde')), NULL"), limit = 4)
+              checkAnswer(sql("SELECT * FROM t"), Seq(expected, expected))
+              checkAnswer(
+                sql("SELECT s.`zip-code`, m['k'].tag, a[0].`select` FROM t WHERE id = 1"),
+                Seq.fill(2)(Row("941  ", "ab", "x  ")))
+              checkAnswer(sql("SELECT id FROM t WHERE s.`zip-code` IN ('941  ', 'x')"),
+                Seq(Row(1), Row(1)))
+
+              val described = sql("DESCRIBE TABLE t").collect()
+                .map(r => r.getString(0) -> r.getString(1)).toMap
+              assert(described("s").contains("char(5)"))
+              assert(described("m").contains("varchar(4)"))
+              assert(described("a").contains("char(3)"))
+              assert(sql("SHOW CREATE TABLE t").head().getString(0).contains("CHAR(5)"))
+
+              sql("ALTER TABLE t ADD COLUMNS (n STRUCT<`first name`: VARCHAR(3)>)")
+              // The Hive style syntax restates the column type.
+              sql("ALTER TABLE t CHANGE COLUMN s s STRUCT<`zip-code`: CHAR(5), city: STRING> " +
+                "COMMENT 'address'")
+              sql("ALTER TABLE t CHANGE COLUMN a a " +
+                "ARRAY<STRUCT<`select`: CHAR(3), `a:b`: VARCHAR(2)>> COMMENT 'items'")
+              sql("ALTER TABLE t CHANGE COLUMN n n STRUCT<`first name`: VARCHAR(3)> COMMENT 'name'")
+              sql("INSERT INTO t (id, n) VALUES (3, named_struct('first name', 'abc'))")
+              assertLengthCheckFailure(() => sql(
+                "INSERT INTO t (id, n) VALUES (4, named_struct('first name', 'abcd'))"), limit = 3)
+              checkAnswer(sql("SELECT n.`first name` FROM t WHERE id = 3"), Row("abc"))
+
+              sql(s"CREATE TABLE ctas USING $format AS SELECT * FROM t")
+              checkAnswer(sql("SELECT s FROM ctas WHERE id = 1"),
+                Seq.fill(2)(Row(Row("941  ", "SF"))))
+              sql("CREATE VIEW spark_catalog.default.v AS SELECT * FROM t")
+              checkAnswer(sql("SELECT s, a FROM spark_catalog.default.v WHERE id = 1"),
+                Seq.fill(2)(Row(Row("941  ", "SF"), Seq(Row("x  ", "y")))))
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 // Some basic char/varchar tests which doesn't rely on table implementation.

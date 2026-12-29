@@ -51,7 +51,7 @@ private[sql] object RowLevelAssignmentResolution {
     }
     val rawKeyType = assignment.key.transform {
       case a: AttributeReference =>
-        CharVarcharUtils.getRawType(a.metadata).map(a.withDataType).getOrElse(a)
+        CharVarcharUtils.getRawType(a.dataType, a.metadata).map(a.withDataType).getOrElse(a)
     }.dataType
     val finalValue = if (CharVarcharUtils.hasCharVarchar(rawKeyType)) {
       CharVarcharUtils.stringLengthCheck(casted, rawKeyType)

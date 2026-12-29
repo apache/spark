@@ -493,7 +493,8 @@ object ExternalLookupKeyTypes {
    * metadata, so the column's data type alone does not tell.
    */
   def supportsEquality(column: Attribute): Boolean =
-    supportsEquality(CharVarcharUtils.getRawType(column.metadata).getOrElse(column.dataType))
+    supportsEquality(
+      CharVarcharUtils.getRawType(column.dataType, column.metadata).getOrElse(column.dataType))
 
   private def supportsEquality(dataType: DataType): Boolean = dataType match {
     case ByteType | ShortType | IntegerType | LongType | BooleanType | DateType | TimestampType |
