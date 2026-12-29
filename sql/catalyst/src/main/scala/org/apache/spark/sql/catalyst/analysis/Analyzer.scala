@@ -1984,7 +1984,9 @@ class Analyzer(
           // if there are duplicate output columns, give them unique expr ids
           if (u.allChildrenCompatible &&
           conf.getConf(SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION)) &&
-          children.exists(c => c.output.map(_.exprId).distinct.length < c.output.length) =>
+          children.exists(c => c.output.map(_.exprId).distinct.length < c.output.length) &&
+          // Type coercion comes first, also if it only changes the nullability in an OBJECT.
+          !u.needsNullabilityCasts =>
         DeduplicateUnionChildOutput.deduplicateOutputPerChild(u)
 
       // A special case for Generate, because the output of Generate should not be resolved by

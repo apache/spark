@@ -42,7 +42,9 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LogicalPlan,
   Project,
   ReplaceTable,
+  SetOperation,
   Union,
+  UnionBase,
   UnionLoop,
   Unpivot
 }
@@ -51,7 +53,7 @@ import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
 import org.apache.spark.sql.errors.DataTypeErrors.cannotMergeIncompatibleDataTypesError
-import org.apache.spark.sql.types.{DataType, NullType, SqlObjectType, StructType}
+import org.apache.spark.sql.types.{DataType, Metadata, NullType, SqlObjectType, StructType}
 
 abstract class TypeCoercionBase extends TypeCoercionHelper {
 
@@ -229,7 +231,10 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
           if (newChildren.isEmpty) {
             s -> Nil
           } else {
-            val attrMapping = s.children.head.output.zip(newChildren.head.output)
+            // A union with duplicate columns is resolved if
+            // `unionIsResolvedWhenDuplicatesPerChildResolved` is off.
+            val attrMapping =
+              s.children.head.output.zip(newChildren.head.output).distinctBy(_._1.exprId)
             s.copy(children = newChildren) -> attrMapping
           }
 
@@ -245,7 +250,12 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
           val columns = s.anchor.output.zip(s.recursion.output).zip(columnsToCoerce(s))
           val targetTypes = columns.map {
             case ((anchor, attr), true) =>
-              val widerType = findWiderUnionColumnType(anchor.dataType, attr.dataType)
+              val widerType = if (hasObject(anchor.dataType)) {
+                findWiderUnionColumnType(anchor.dataType, attr.dataType)
+              } else {
+                // The common type takes the field names of the first type.
+                findWiderTypeForTwo(attr.dataType, anchor.dataType)
+              }
               if (!widerType.exists(isRecursiveCteType(_, anchor.dataType))) {
                 throw cannotMergeIncompatibleDataTypesError(anchor.dataType, attr.dataType)
               }
@@ -262,24 +272,26 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       !plan.resolved || columnsToCoerce(plan).contains(true)
 
     /**
-     * For each column, whether it is cast to the common type of the children. If the operator is
-     * resolved, columns that need no cast stay as they are when another one needs it.
+     * For each column, whether it is cast to the common type of the children. If the types of all
+     * columns are compatible, columns that need no cast stay as they are when an OBJECT needs one.
      */
     private def columnsToCoerce(plan: LogicalPlan): Seq[Boolean] = {
-      plan.children.map(_.output.map(_.dataType)).transpose.map { types =>
-        !plan.resolved || types.tail.exists(needsNullabilityCast(types.head, _))
+      val columns = plan.children.map(_.output.map(_.dataType)).transpose
+      val casts = columns.map { types =>
+        hasObject(types.head) && types.tail.exists(Union.needsNullabilityCast(types.head, _))
+      }
+      // An operator with duplicate columns is not resolved, but can have compatible types.
+      def areTypesCompatible(left: DataType, right: DataType): Boolean = plan match {
+        case _: UnionBase => Union.areTypesCompatible(left, right)
+        case _ => SetOperation.areTypesCompatible(left, right)
+      }
+      if (casts.contains(true) &&
+          columns.forall(types => types.tail.forall(areTypesCompatible(types.head, _)))) {
+        casts
+      } else {
+        casts.map(_ => !plan.resolved)
       }
     }
-
-    /**
-     * Whether two columns with compatible types need casts because the nullability of OBJECT
-     * attributes differs. The operator would be resolved without them, but the optimizer moves
-     * expressions into the children of a union, and there e.g. a coalesce of OBJECTs is only valid
-     * if the column has the common type.
-     */
-    private[analysis] def needsNullabilityCast(left: DataType, right: DataType): Boolean =
-      !DataType.equalsStructurally(left, right, ignoreNullability = true) &&
-        findWiderUnionColumnType(left, right).isDefined
 
     private[analysis] def hasObject(dataType: DataType): Boolean =
       dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
@@ -338,6 +350,23 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       cast
     }
 
+    /**
+     * The metadata to keep on the cast of a column. If a column with an OBJECT only changes
+     * nullability, it keeps all metadata, as a STRUCT column does, which gets no cast then.
+     */
+    private[analysis] def castMetadata(
+        column: Attribute,
+        dataType: DataType,
+        isUnion: Boolean): Option[Metadata] = {
+      if (hasObject(dataType) && Union.areTypesCompatible(column.dataType, dataType)) {
+        Some(column.metadata)
+      } else if (isUnion) {
+        Union.coercionCastMetadata(column, dataType)
+      } else {
+        None
+      }
+    }
+
     /** Build new children with the widest types for each attribute among all the children */
     private def buildNewChildrenWithWiderTypes(
         plan: LogicalPlan,
@@ -387,7 +416,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
      * Given a plan, add an extra project on top to widen some columns' data types. For a union,
      * a cast that changes only nullability keeps the column's declared CHAR/VARCHAR type, see
      * Union.coercionCastMetadata. INTERSECT and EXCEPT take their output from the first child
-     * only, so their casts keep no metadata.
+     * only, so their casts keep no metadata, except for a column with an OBJECT, see castMetadata.
      */
     private def widenTypes(
         plan: LogicalPlan,
@@ -400,8 +429,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
             if hasObject(dt) && DataType.equalsIgnoreFieldMetadata(e.dataType, dt) => e
         case (e, Some(dt)) if e.dataType != dt =>
           changed = true
-          val metadata = if (isUnion) Union.coercionCastMetadata(e, dt) else None
-          Alias(castColumn(e, dt), e.name)(explicitMetadata = metadata)
+          Alias(castColumn(e, dt), e.name)(explicitMetadata = castMetadata(e, dt, isUnion))
         case (e, _) => e
       }
       if (changed) {

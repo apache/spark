@@ -371,25 +371,24 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
    *   coercion with more diagnostics.
    * - Output data types differ between children. We don't care about nullability for type coercion,
    *   it will be correctly assigned later by [[SetOperationLikeResolver.mergeChildOutputs]]. The
-   *   exception are OBJECT attributes, see
-   *   [[TypeCoercionBase.WidenSetOperationTypes.needsNullabilityCast]].
+   *   exception are OBJECT attributes, see [[Union.needsNullabilityCast]].
    */
   private def needToCoerceChildOutputs(
       childOutputs: Seq[Seq[Attribute]],
       unresolvedOperator: LogicalPlan): Boolean = {
     val firstChildOutput = childOutputs.head
+    val hasObject = firstChildOutput.map(attribute =>
+      getTypeCoercion.WidenSetOperationTypes.hasObject(attribute.dataType))
     childOutputs.tail.exists { childOutput =>
       childOutput.length != firstChildOutput.length ||
-      childOutput.zip(firstChildOutput).exists {
-        case (lhsAttribute, rhsAttribute) =>
+      childOutput.zip(firstChildOutput).zip(hasObject).exists {
+        case ((lhsAttribute, rhsAttribute), firstHasObject) =>
           !areDataTypesCompatibleInTheContextOfOperator(
             unresolvedOperator,
             lhsAttribute.dataType,
             rhsAttribute.dataType
-          ) || getTypeCoercion.WidenSetOperationTypes.needsNullabilityCast(
-            rhsAttribute.dataType,
-            lhsAttribute.dataType
-          )
+          ) || (firstHasObject &&
+            Union.needsNullabilityCast(rhsAttribute.dataType, lhsAttribute.dataType))
       }
     }
   }
@@ -442,7 +441,7 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
     }
     val isUnchanged: Seq[Boolean] = childDataTypes.head.zipWithIndex.map { case (lhs, index) =>
       areAllCompatible && !childDataTypes.tail.exists(types =>
-        coercion.needsNullabilityCast(lhs, types(index)))
+        Union.needsNullabilityCast(lhs, types(index)))
     }
 
     val widenedDataTypes = childDataTypes.tail.zipWithIndex.foldLeft(childDataTypes.head) {
@@ -520,8 +519,8 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
   /**
    * Coerce `childOutputs` to the previously calculated `widenedTypes`. If the data types for
    * child output has changed, we have to add a [[Project]] operator with a [[Cast]] to the new
-   * type. For a union, a cast that changes only nullability keeps the declared CHAR/VARCHAR type,
-   * as in [[TypeCoercionBase.WidenSetOperationTypes]], see [[Union.coercionCastMetadata]].
+   * type. A cast that changes only nullability can keep metadata, e.g. the declared CHAR/VARCHAR
+   * type for a union, see [[TypeCoercionBase.WidenSetOperationTypes.castMetadata]].
    */
   private def coerceChildOutputs(
       children: Seq[LogicalPlan],
@@ -551,8 +550,8 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
                   child =
                     getTypeCoercion.WidenSetOperationTypes.castColumn(attribute, widenedType),
                   name = Some(attribute.name),
-                  explicitMetadata =
-                    if (isUnion) Union.coercionCastMetadata(attribute, widenedType) else None
+                  explicitMetadata = getTypeCoercion.WidenSetOperationTypes
+                    .castMetadata(attribute, widenedType, isUnion)
                 )
               }
           }
