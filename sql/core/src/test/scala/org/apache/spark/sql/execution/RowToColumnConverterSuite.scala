@@ -37,6 +37,26 @@ private class StructBackedUDT extends UserDefinedType[InternalRow] {
 }
 
 class RowToColumnConverterSuite extends SparkFunSuite {
+  test("OBJECT nested nullable row conversion") {
+    val nested = SqlObjectType(Array(StructField("value", IntegerType)))
+    val outer = SqlObjectType(Array(StructField("nested", nested)))
+    val schema = StructType(Seq(StructField("object", outer)))
+    val rows = Seq(InternalRow(InternalRow(InternalRow(42))),
+      InternalRow(InternalRow(InternalRow(null))), InternalRow(InternalRow(null)),
+      InternalRow(InternalRow(InternalRow(43))), InternalRow(null))
+    val vector = convertRows(rows, schema).head
+    try {
+      assert(vector.getStruct(0).getStruct(0, 1).getInt(0) == 42)
+      assert(vector.getStruct(1).getStruct(0, 1).isNullAt(0))
+      assert(!vector.isNullAt(2))
+      assert(vector.getStruct(2).isNullAt(0))
+      assert(vector.getStruct(3).getStruct(0, 1).getInt(0) == 43)
+      assert(vector.isNullAt(4))
+    } finally {
+      vector.close()
+    }
+  }
+
   def convertRows(rows: Seq[InternalRow], schema: StructType): Seq[WritableColumnVector] = {
     val converter = new RowToColumnConverter(schema)
     val vectors =

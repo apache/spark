@@ -181,6 +181,7 @@ abstract class AlignAssignmentsSuiteBase extends AnalysisTest {
 
   private val catalogManager = {
     val manager = mock(classOf[CatalogManager])
+    when(manager.transaction).thenReturn(None)
     when(manager.catalog(any())).thenAnswer((invocation: InvocationOnMock) => {
       invocation.getArguments()(0).asInstanceOf[String] match {
         case "testcat" => v2Catalog

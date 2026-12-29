@@ -28,7 +28,7 @@ import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.{SparkException, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.{Dataset, Encoders, Row}
+import org.apache.spark.sql.{Column, Dataset, Encoders, Row}
 import org.apache.spark.sql.catalyst.util.stringToFile
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.execution.datasources.v2.state.StateSourceOptions
@@ -38,7 +38,7 @@ import org.apache.spark.sql.execution.streaming.operators.stateful.transformwith
 import org.apache.spark.sql.execution.streaming.runtime._
 import org.apache.spark.sql.execution.streaming.runtime.StreamingCheckpointConstants.DIR_NAME_OFFSETS
 import org.apache.spark.sql.execution.streaming.state._
-import org.apache.spark.sql.functions.timestamp_seconds
+import org.apache.spark.sql.functions.{expr, timestamp_seconds}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types._
@@ -1046,6 +1046,27 @@ class TestListStateExistsInInit extends StatefulProcessor[String, String, String
   }
 }
 
+private class KeepFirstValue(valueSchema: StructType)
+  extends StatefulProcessor[Row, Row, Row] {
+
+  @transient private var first: ValueState[Row] = _
+
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {
+    first = getHandle.getValueState("first", Encoders.row(valueSchema), TTLConfig.NONE)
+  }
+
+  override def handleInputRows(
+      key: Row,
+      rows: Iterator[Row],
+      timerValues: TimerValues): Iterator[Row] = {
+    val row = rows.next()
+    if (!first.exists()) {
+      first.update(Row(row.get(1)))
+    }
+    Iterator(Row(key.get(0), first.get().get(0)))
+  }
+}
+
 /**
  * Class that adds tests for transformWithState stateful streaming operator
  */
@@ -1053,6 +1074,72 @@ abstract class TransformWithStateSuite extends StateStoreMetricsTest
   with AlsoTestWithRocksDBFeatures {
 
   import testImplicits._
+
+  Seq("key", "value").foreach { role =>
+    test(s"transformWithState - recover UUID state $role") {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "true",
+          SQLConf.STATE_SCHEMA_CHECK_ENABLED.key -> "true",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
+        val input = MemoryStream[(String, String)]
+        val byId = role == "key"
+        def query(id: Column): Dataset[Row] = {
+          val data = input.toDS().toDF("raw", "label")
+          val cols = if (byId) Seq(id, $"label") else Seq($"label", id)
+          val pairs = data.select(cols: _*).toDF("k", "v")
+          val keySchema = StructType(Seq(pairs.schema("k")))
+          val valueSchema = StructType(Seq(pairs.schema("v")))
+          pairs.groupByKey((row: Row) => Row(row.get(0)))(Encoders.row(keySchema))
+            .transformWithState(new KeepFirstValue(valueSchema), TimeMode.None(),
+              OutputMode.Update())(Encoders.row(pairs.schema))
+        }
+
+        val a = new UUID(Long.MinValue, Long.MinValue + 1)
+        val b = new UUID(Long.MinValue, Long.MinValue + 2)
+        val result = query($"raw".cast(UuidType))
+        val saved = if (byId) Row(a, "old") else Row("old", a)
+        val fresh = if (byId) Row(b, "new") else Row("new", b)
+        withTempDir { dir =>
+          val start = StartStream(checkpointLocation = dir.getAbsolutePath)
+          testStream(result, OutputMode.Update())(
+            start,
+            AddData(input, (a.toString, "old"), (null, null)),
+            CheckAnswer(saved, Row(null, null)))
+
+          // Use new values for the old keys so an empty store cannot give the right answer.
+          val update = if (byId) (a.toString, "changed") else (b.toString, "old")
+          val updateNull = if (byId) (null, "changed") else (b.toString, null)
+          testStream(result, OutputMode.Update())(
+            start,
+            AddData(input, update, updateNull, (b.toString, "new")),
+            CheckAnswer(saved, Row(null, null), fresh))
+
+          spark.streamingCheckpointManager.repartition(dir.getAbsolutePath, 3)
+          val state = spark.read.format("statestore")
+            .option(StateSourceOptions.STATE_VAR_NAME, "first")
+            .load(dir.getAbsolutePath)
+          checkAnswer(state.select("key.k", "value.v"), Seq(saved, Row(null, null), fresh))
+          testStream(result, OutputMode.Update())(
+            start,
+            AddData(input, update, updateNull),
+            CheckAnswer(saved, Row(null, null)))
+
+          val binary = query(expr("unhex(replace(raw, '-', ''))"))
+          val failure: StreamAction = if (byId) {
+            ExpectFailure[StateStoreKeySchemaNotCompatible]()
+          } else if (spark.sessionState.conf.stateStoreEncodingFormat == "avro") {
+            ExpectFailure[StateStoreInvalidValueSchemaEvolution]()
+          } else {
+            ExpectFailure[StateStoreValueSchemaNotCompatible]()
+          }
+          testStream(binary, OutputMode.Update())(
+            start,
+            AddData(input, (a.toString, "old")),
+            failure)
+        }
+      }
+    }
+  }
 
   test("transformWithState - streaming with rocksdb and" +
     " invalid processor should fail") {
