@@ -1264,6 +1264,15 @@ class StructTypeSuite extends SparkFunSuite with SQLHelper {
     assert(res3Wrapper.value > 0)
   }
 
+  test("SPARK-62157: existence defaults keep the instants of TIMESTAMP values in an OBJECT") {
+    val objectType = SqlObjectType(Array(StructField("t", TimestampType, nullable = false)))
+    val sql = withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+      ResolveDefaultColumns.existenceDefaultSQL(
+        Literal.create(InternalRow(1767225600000000L), objectType))
+    }
+    assert(sql == "OBJECT('t', TIMESTAMP '2026-01-01 00:00:00Z')")
+  }
+
   test("existence defaults keep the instants of TIMESTAMP values in every session") {
     // 01:30 PST on the fall-back day of America/Los_Angeles, whose wall clock there also denotes
     // 01:30 PDT, one hour earlier.

@@ -30,7 +30,7 @@ import scala.language.existentials
 import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.types.ops.{FileTypeOps, TypeOps}
+import org.apache.spark.sql.catalyst.types.ops.{FileTypeOps, TypeOps, UuidTypeOps}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -628,6 +628,8 @@ object CatalystTypeConverters {
    *  This is used to create an RDD or test results with correct types for Catalyst.
    */
   def convertToCatalyst(a: Any): Any = a match {
+    // With the preview off, preserve external UUIDs (e.g. UDT filter values) unchanged.
+    case u: java.util.UUID if SQLConf.get.isUuidTypeEnabled => UuidTypeOps.toCatalyst(u)
     case s: String => StringConverter.toCatalyst(s)
     case c: Char => StringConverter.toCatalyst(c.toString)
     case d: Date => DateConverter.toCatalyst(d)

@@ -642,6 +642,35 @@ class SelectedFieldSuite extends AnalysisTest {
     }
   }
 
+  // An OBJECT keeps its logical identity, so SelectedField keeps the whole OBJECT type instead of
+  // a one-field struct of the accessed attribute.
+  test("SPARK-62158: SelectedField keeps the whole OBJECT type") {
+    val innerType = SqlObjectType(Array(
+      StructField("x", IntegerType),
+      StructField("y", StringType)))
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType),
+      StructField("inner", innerType)))
+    val parentType = StructType(
+      StructField("owner", StringType) ::
+      StructField("o", objectType) :: Nil)
+    val parentAttr = AttributeReference("parent", parentType)()
+    val objectAccess = GetStructField(parentAttr, 1, Some("o"))
+    val innerAccess = GetStructField(objectAccess, 1, Some("inner"))
+    Seq(
+      GetStructField(objectAccess, 0, Some("a")),
+      innerAccess,
+      GetStructField(innerAccess, 0, Some("x"))).foreach { access =>
+      SelectedField.unapply(access) match {
+        case Some(field) =>
+          assert(field.name == "parent")
+          assert(field.dataType === StructType(StructField("o", objectType) :: Nil))
+        case None =>
+          fail(s"SelectedField did not match $access")
+      }
+    }
+  }
+
   private def parseAsCatalystExpression(exprs: Seq[String]) = {
     exprs.map(CatalystSqlParser.parseExpression(_) match {
       case namedExpr: NamedExpression => namedExpr

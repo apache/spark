@@ -70,8 +70,8 @@ private[sql] class AvroSerializer(
     val actualAvroType = resolveNullableType(rootAvroType, nullable)
     val baseConverter = try {
       rootCatalystType match {
-        case st: StructType =>
-          newStructConverter(st, actualAvroType, Nil, Nil).asInstanceOf[Any => Any]
+        case StructLike(_) =>
+          newStructConverter(rootCatalystType, actualAvroType, Nil, Nil).asInstanceOf[Any => Any]
         case _ =>
           val tmpRow = new SpecificInternalRow(Seq(rootCatalystType))
           val converter = newConverter(rootCatalystType, actualAvroType, Nil, Nil)
@@ -243,9 +243,9 @@ private[sql] class AvroSerializer(
           java.util.Arrays.asList(result: _*)
         }
 
-      case (st: StructType, RECORD) =>
-        val structConverter = newStructConverter(st, avroType, catalystPath, avroPath)
-        val numFields = st.length
+      case (StructLike(fields), RECORD) =>
+        val structConverter = newStructConverter(catalystType, avroType, catalystPath, avroPath)
+        val numFields = fields.length
         (getter, ordinal) => structConverter(getter.getStruct(ordinal, numFields))
 
       case (st: StructType, UNION) =>
@@ -294,7 +294,7 @@ private[sql] class AvroSerializer(
   }
 
   private def newStructConverter(
-      catalystStruct: StructType,
+      catalystStruct: DataType,
       avroStruct: Schema,
       catalystPath: Seq[String],
       avroPath: Seq[String]): InternalRow => Record = {
@@ -313,7 +313,7 @@ private[sql] class AvroSerializer(
         (avroField.pos(), converter)
     }.toArray.unzip
 
-    val numFields = catalystStruct.length
+    val numFields = StructLike.unapply(catalystStruct).get.length
     val avroFields = avroStruct.getFields()
     val isSchemaNullable = avroFields.asScala.map(_.schema().isNullable)
     row: InternalRow =>

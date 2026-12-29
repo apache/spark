@@ -1680,6 +1680,11 @@
           "<query> is not a valid relation for SQL with references"
         ]
       },
+      "INVALID_UUID_LITERAL_LENGTH" : {
+        "message" : [
+          "A UUID literal must contain exactly 16 bytes, but received <length> bytes."
+        ]
+      },
       "INVALID_WITH_RELATION_REFERENCE" : {
         "message" : [
           "Invalid WithRelation reference"
@@ -2228,7 +2233,7 @@
       },
       "INVALID_JSON_SCHEMA" : {
         "message" : [
-          "Input schema <schema> must be a struct, an array, a map or a variant."
+          "Input schema <schema> must be a struct, an object, an array, a map or a variant."
         ]
       },
       "INVALID_JSON_TABLE_PATH" : {
@@ -2523,12 +2528,12 @@
       },
       "DUPLICATE_SELECTED_PREDICATE" : {
         "message" : [
-          "`selectLookupPredicates()` returned the position <position>, of the predicate <predicate>, more than once."
+          "`selectLookupPredicates()` returned the position <position> of <predicate> more than once."
         ]
       },
       "INVALID_INPUT_ORDINAL" : {
         "message" : [
-          "The lookup result cursor returned the input ordinal <ordinal>, but the request had <numParameterRows> parameter rows."
+          "The lookup result cursor returned input ordinal <ordinal>, which matches no parameter row."
         ]
       },
       "INVALID_RESULT_TYPE" : {
@@ -2538,12 +2543,12 @@
       },
       "INVALID_SELECTED_PREDICATE_POSITION" : {
         "message" : [
-          "`selectLookupPredicates()` returned the position <position>, but the valid positions are from 0 to <maxPosition>."
+          "`selectLookupPredicates()` returned position <position>, outside 0 to <maxPosition>."
         ]
       },
       "LOOKUP_ONLY_TABLE_WITH_V1_READ" : {
         "message" : [
-          "The table reports EXTERNAL_LOOKUP without BATCH_READ, but its provider <provider> also has a V1 read path. A table that supports both batch reads and lookups must report BATCH_READ and EXTERNAL_LOOKUP. Otherwise, remove the V1 read path from the provider."
+          "The table reports EXTERNAL_LOOKUP without BATCH_READ, but provider <provider> has a V1 read path."
         ]
       },
       "MISSING_SCAN_FIELD" : {
@@ -2553,7 +2558,7 @@
       },
       "MODIFIED_CANDIDATES" : {
         "message" : [
-          "`selectLookupPredicates()` modified its input array of candidates at the position <position>, which Spark offered as <predicate>. It must leave the array as Spark offered it, because the returned positions refer to the offered order."
+          "`selectLookupPredicates()` changed the offered array at position <position>, which held <predicate>."
         ]
       },
       "NON_POSITIVE_MAX_PARAMETER_ROWS" : {
@@ -2563,7 +2568,7 @@
       },
       "NULL_IN_NOT_NULL_FIELD" : {
         "message" : [
-          "The lookup result cursor returned NULL in the field <field>, which the table or the read schema declares NOT NULL."
+          "The lookup result cursor returned NULL in the NOT NULL field <field>."
         ]
       },
       "NULL_RESULT" : {
@@ -2831,6 +2836,14 @@
     ],
     "sqlState" : "23505"
   },
+  "DUPLICATE_PARTITION_DIRECTORIES" : {
+    "message" : [
+      "Cannot repair table <tableName> because directories <firstPath> and <secondPath> both map to partition <partitionSpec>.",
+      "Move the files into the first directory and remove the empty second directory before retrying.",
+      "If the first directory no longer exists, retry with MSCK REPAIR TABLE ... SYNC PARTITIONS."
+    ],
+    "sqlState" : "428FT"
+  },
   "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT" : {
     "message" : [
       "Call to routine <routineName> is invalid because it includes multiple argument assignments to the same parameter name <parameterName>."
@@ -3071,12 +3084,12 @@
     "subClass" : {
       "CONFLICTING_JOIN_STRATEGY" : {
         "message" : [
-          "The join strategy hint <strategy> cannot be honored by an external lookup join over <relation>. Remove the <strategy> hint."
+          "The join strategy hint <strategy> cannot apply to the lookup join over <relation>. Remove the hint."
         ]
       },
       "JOIN_TYPE" : {
         "message" : [
-          "The join type <joinType> is not supported by an external lookup join over <relation>. Supported join types are <supportedJoinTypes>."
+          "Join type <joinType> is not supported over <relation>. Supported join types are <supportedJoinTypes>."
         ]
       },
       "LOOKUP_PLAN" : {
@@ -3091,7 +3104,7 @@
       },
       "MATERIALIZED_CTE" : {
         "message" : [
-          "The lookup side reads the CTE <cteName>, which Spark evaluates once instead of inlining it, as for a `MATERIALIZED` CTE. An external lookup join must read the lookup table itself. Remove the `MATERIALIZED` option of the CTE."
+          "The lookup side reads the CTE <cteName>, which Spark keeps materialized instead of inlining it."
         ]
       },
       "METADATA_COLUMN" : {
@@ -3101,17 +3114,17 @@
       },
       "MISSING_JOIN_CONDITION" : {
         "message" : [
-          "The join has no condition from which Spark can plan a lookup. Compare a lookup column with a stream-side value in the join, such as in its `ON` clause or the condition argument of `join()`, or in a `WHERE` clause above an inner join."
+          "The join has no condition that compares the lookup side with the stream side."
         ]
       },
       "NO_LOOKUP_CANDIDATE" : {
         "message" : [
-          "The join condition has no lookup predicate that Spark can offer to table <table>. A lookup predicate is a comparison `=`, `<=>`, `<`, `<=`, `>` or `>=` between a lookup column, with no cast or other expression applied to it, and an expression over the streaming side. The lookup column must have a type that stores compare as Spark does, and a range comparison needs a streaming-side expression that cannot fail; the Javadoc of `SupportsExternalLookup.selectLookupPredicates()` lists both. Instead of casting the lookup column, cast the streaming-side expression to its type, if every streaming-side value is exactly representable in that type."
+          "No comparison of an uncast lookup column with a stream-side value can be offered to table <table>."
         ]
       },
       "NO_LOOKUP_PREDICATE" : {
         "message" : [
-          "The data source of table <table> did not select any of the lookup predicates that Spark offered from the join condition and the lookup-side filters."
+          "The data source of table <table> did not select any lookup predicate that Spark offered."
         ]
       },
       "SCAN_BUILDER" : {
@@ -3121,7 +3134,7 @@
       },
       "STATIC_LEFT_SIDE" : {
         "message" : [
-          "An external lookup join must be a stream-static join, but the left side of the join over <relation> is not a streaming query."
+          "The left side of the join over <relation> must be a streaming query."
         ]
       },
       "STREAMING_LOOKUP_SIDE" : {
@@ -3136,7 +3149,7 @@
       },
       "TABLE" : {
         "message" : [
-          "Table <table> does not support external lookup."
+          "Table <table> cannot be read for an external lookup."
         ]
       }
     },
@@ -3476,6 +3489,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "GAP_FILL_DATETIME_OVERFLOW" : {
+    "message" : [
+      "GAP FILL cannot compute a bin start because the computation overflows the range of supported datetime values."
+    ],
+    "sqlState" : "22008"
+  },
   "GAP_FILL_DUPLICATE_FILL_COLUMN" : {
     "message" : [
       "Column <columnName> appears multiple times in the GAP FILL FILL clause."
@@ -3544,7 +3563,7 @@
   },
   "GAP_FILL_TOO_MANY_ROWS" : {
     "message" : [
-      "GAP FILL would add <numRows> rows for one input row, more than the limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or MAX GAP."
+      "One input row would add <numRows> rows, over the GAP FILL limit of <limit>. Use a wider BIN WIDTH, a shorter RANGE BETWEEN, or add or shorten MAX GAP."
     ],
     "sqlState" : "54000"
   },
@@ -3658,6 +3677,12 @@
       "The <dataFrameKind> DataFrame must not be null."
     ],
     "sqlState" : "22004"
+  },
+  "GRAPH_PARAMETER_TYPE_MISMATCH" : {
+    "message" : [
+      "The <parameter> of <operation> must have the type <expectedType>, but it has the type <actualType>."
+    ],
+    "sqlState" : "42K09"
   },
   "GRAPH_PROPERTIES_KEY_TYPE_MISMATCH" : {
     "message" : [
@@ -4242,6 +4267,39 @@
     ],
     "sqlState" : "XX000"
   },
+  "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN" : {
+    "message" : [
+      "An external lookup join reached an inconsistent state:"
+    ],
+    "subClass" : {
+      "CURSOR_EXHAUSTED" : {
+        "message" : [
+          "The lookup result cursor was read past its end."
+        ]
+      },
+      "NULL_SEMANTICS_MISMATCH" : {
+        "message" : [
+          "The null-safe flags (<numNullSemantics>) do not match the lookup parameters (<numParameters>)."
+        ]
+      },
+      "OUTPUT_EXHAUSTED" : {
+        "message" : [
+          "The join's output was read past its end."
+        ]
+      },
+      "READER_CLOSED" : {
+        "message" : [
+          "A lookup reader was used after it was closed."
+        ]
+      },
+      "UNEXPECTED_JOIN_TYPE" : {
+        "message" : [
+          "Unexpected join type <joinType>."
+        ]
+      }
+    },
+    "sqlState" : "XX000"
+  },
   "INTERNAL_ERROR_HIVE_METASTORE_PARTITION_FILTER" : {
     "message" : [
       "Failed to get partition metadata by filter from Hive metastore.",
@@ -4466,7 +4524,7 @@
   },
   "INVALID_BUCKET_COLUMN_DATA_TYPE" : {
     "message" : [
-      "Cannot use <type> for bucket column. Collated data types are not supported for bucketing."
+      "Cannot use <type> for bucket column. Collated data types and OBJECT types are not supported for bucketing."
     ],
     "sqlState" : "42601"
   },
@@ -6258,6 +6316,11 @@
           "option or property key <key> is invalid; only <supported> are supported"
         ]
       },
+      "ORDER_BY_IN_ARGUMENTS_AND_WITHIN_GROUP" : {
+        "message" : [
+          "The function <funcName> cannot have both an ORDER BY in its argument list and WITHIN GROUP (ORDER BY ...). Use one of them."
+        ]
+      },
       "REPETITIVE_WINDOW_DEFINITION" : {
         "message" : [
           "The definition of window <windowName> is repetitive."
@@ -6622,7 +6685,7 @@
   },
   "INVALID_WITHIN_GROUP_EXPRESSION" : {
     "message" : [
-      "Invalid function <funcName> with WITHIN GROUP."
+      "Invalid ordering for the function <funcName>."
     ],
     "subClass" : {
       "DISTINCT_UNSUPPORTED" : {
@@ -6632,12 +6695,12 @@
       },
       "MISMATCH_WITH_DISTINCT_INPUT" : {
         "message" : [
-          "The function is invoked with DISTINCT and WITHIN GROUP but expressions <funcArg> and <orderingExpr> do not match. The WITHIN GROUP ordering expression must be picked from the function inputs."
+          "The function is invoked with DISTINCT and ORDER BY but expressions <funcArg> and <orderingExpr> do not match. The ORDER BY expression must be picked from the function inputs."
         ]
       },
       "MISMATCH_WITH_DISTINCT_INPUT_UNSAFE_CAST" : {
         "message" : [
-          "The function <funcName> with DISTINCT and WITHIN GROUP (ORDER BY) is not supported for <inputType> input. Explicitly cast the input to <castType> before passing it to both the function argument and ORDER BY expression."
+          "The function <funcName> with DISTINCT and ORDER BY is not supported for <inputType> input. Explicitly cast the input to <castType> before passing it to both the function argument and ORDER BY expression."
         ]
       },
       "WITHIN_GROUP_MISSING" : {
@@ -7707,6 +7770,18 @@
     ],
     "sqlState" : "42826"
   },
+  "OBJECT_DUPLICATE_ATTRIBUTE" : {
+    "message" : [
+      "Duplicate attribute name <attributeName> in <objectType>. OBJECT attribute names must be unique."
+    ],
+    "sqlState" : "42711"
+  },
+  "OBJECT_EMPTY_ATTRIBUTE_NAME" : {
+    "message" : [
+      "The attribute at position <attributePosition> in <objectType> has an empty name. OBJECT attribute names must not be empty."
+    ],
+    "sqlState" : "42602"
+  },
   "OPERATION_CANCELED" : {
     "message" : [
       "Operation has been canceled."
@@ -8071,6 +8146,24 @@
       "Not enough memory to grow pointer array"
     ],
     "sqlState" : "82002"
+  },
+  "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT" : {
+    "message" : [
+      "The NOT NULL parameter <parameterName> cannot have a NULL default value."
+    ],
+    "sqlState" : "42601"
+  },
+  "PROCEDURE_CREATION_PARAMETER_OUT_INOUT_WITH_DEFAULT" : {
+    "message" : [
+      "The parameter <parameterName> is defined with parameter mode <parameterMode>.  OUT and INOUT parameter cannot be omitted when invoking a routine and therefore do not support a DEFAULT expression. To proceed, remove the DEFAULT clause or change the parameter mode to IN."
+    ],
+    "sqlState" : "42601"
+  },
+  "PROCEDURE_NOT_SUPPORTED" : {
+    "message" : [
+      "SQL stored procedures are not supported."
+    ],
+    "sqlState" : "0A000"
   },
   "PROTOBUF_DEPENDENCY_NOT_FOUND" : {
     "message" : [
@@ -8562,6 +8655,12 @@
       "SQL Scripts in EXECUTE IMMEDIATE commands are not allowed. Please ensure that the SQL query provided (<sqlString>) is not SQL Script. Make sure the sql_string is a well-formed SQL statement and does not contain BEGIN and END."
     ],
     "sqlState" : "07501"
+  },
+  "SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT_EXCEEDED" : {
+    "message" : [
+      "Maximum number of nested procedure calls has been exceeded with procedure <procedureName>. The maximum allowed number of nested procedure calls is <limit>."
+    ],
+    "sqlState" : "54000"
   },
   "STAGE_MATERIALIZATION_MULTIPLE_FAILURES" : {
     "message" : [
@@ -11174,6 +11273,18 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_JSON_MAP_KEY_TYPE" : {
+    "message" : [
+      "Cannot write a map whose key type is <keyType> to JSON: a key of this type cannot be written as a JSON object name yet. Cast the map keys to STRING first."
+    ],
+    "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_JSON_VALUE_TYPE" : {
+    "message" : [
+      "Cannot write a value of type <dataType> to JSON. Cast it to STRING first."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_MERGE_ACTION_VALUE" : {
     "message" : [
       "MERGE operation contains an unsupported <actionName> value."
@@ -11668,6 +11779,13 @@
       "To tolerate the error on drop use DROP VARIABLE IF EXISTS."
     ],
     "sqlState" : "42883"
+  },
+  "VARIABLE_TYPE_CHANGED" : {
+    "message" : [
+      "The type of the variable <variableName> changed from <resolvedType> to <currentType> after the statement was analyzed, so the variable cannot be assigned.",
+      "Run the statement again."
+    ],
+    "sqlState" : "42K09"
   },
   "VARIANT_CONSTRUCTOR_SIZE_LIMIT" : {
     "message" : [

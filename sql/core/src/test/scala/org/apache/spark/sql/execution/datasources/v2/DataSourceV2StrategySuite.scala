@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, Limit, LogicalPlan, Offset, OneRowRelation, Project, Sort}
 import org.apache.spark.sql.catalyst.util.{CharVarcharCodegenUtils, CharVarcharUtils, V2ExpressionBuilder}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.functions.YearsFunction
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, Extract => V2Extract, FieldReference, GeneralScalarExpression, LiteralValue, SortOrder => V2SortOrder, VariantGet => V2VariantGet}
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate}
@@ -48,7 +49,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources.{BaseRelation, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DateType, DoubleType, FloatType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructField, StructType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, DateType, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructField, StructType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VariantType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.udf.worker.UDFWorkerSpecification
@@ -1241,6 +1242,45 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     Seq("false", "true").foreach { legacy =>
       withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> legacy) {
         assert(new V2ExpressionBuilder(gt, isPredicate = true).build().contains(v2Gt))
+      }
+    }
+  }
+
+  test("SPARK-62936: decimal arithmetic that Spark rounds to its result scale is not translated") {
+    // The result types below, and so which cases Spark rounds, assume precision loss is allowed.
+    withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "true") {
+      val d = AttributeReference("d", DecimalType(10, 2))()
+      val big = AttributeReference("big", DecimalType(38, 18))()
+      val three = Literal(BigDecimal("3"))
+      val tiny = Literal(BigDecimal("0.000000000000000004"))
+      // Spark rounds these to DECIMAL(14, 6), DECIMAL(38, 6) and DECIMAL(38, 17).
+      val rounded = Seq(
+        Divide(d, three, EvalMode.ANSI),
+        Multiply(big, big, EvalMode.ANSI),
+        Add(big, tiny, EvalMode.ANSI),
+        Subtract(big, tiny, EvalMode.ANSI))
+      val exact = Seq(
+        Add(d, d, EvalMode.ANSI),
+        Subtract(d, three, EvalMode.ANSI),
+        Multiply(d, three, EvalMode.ANSI),
+        Remainder(d, three, EvalMode.ANSI),
+        Divide(AttributeReference("x", DoubleType)(), Literal(2.0), EvalMode.ANSI))
+      rounded.foreach { e =>
+        assert(new V2ExpressionBuilder(e).build().isEmpty, e)
+        assert(new V2ExpressionBuilder(EqualTo(e, d), isPredicate = true).build().isEmpty, e)
+        // DDL metadata is converted back to catalyst expressions, which apply Spark's types.
+        assert(new V2ExpressionBuilder(e, checkResultScale = false).build().isDefined, e)
+      }
+      exact.foreach { e => assert(new V2ExpressionBuilder(e).build().isDefined, e) }
+      // The scale of an addition is not reduced without precision loss, but a multiplication whose
+      // exact scale exceeds 38 is still rounded.
+      withSQLConf(SQLConf.DECIMAL_OPERATIONS_ALLOW_PREC_LOSS.key -> "false") {
+        assert(new V2ExpressionBuilder(Add(big, tiny, EvalMode.ANSI)).build().isDefined)
+        val wide = AttributeReference("wide", DecimalType(38, 20))()
+        assert(new V2ExpressionBuilder(Multiply(wide, wide, EvalMode.ANSI)).build().isEmpty)
+      }
+      withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE.key -> "true") {
+        rounded.foreach { e => assert(new V2ExpressionBuilder(e).build().isDefined, e) }
       }
     }
   }
@@ -3201,6 +3241,41 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     // no subquery result, so no row can match
     assert(DataSourceV2Strategy.translateRuntimeFilterV2(
       runtimeFilter($"cint".int, Array.empty[Any])).contains(new AlwaysFalse()))
+  }
+
+  test("SPARK-62922: NULL comparison over a data source function becomes ALWAYS_FALSE") {
+    val years = ApplyFunctionExpression(YearsFunction, Seq($"cts".timestamp))
+    val nullInt = Literal(null, IntegerType)
+    Seq(
+      GreaterThan(years, nullInt),
+      GreaterThan(Add(years, nullInt), Literal(5)),
+      EqualTo(Cast(Add(years, nullInt), StringType), Literal("113"))).foreach { filter =>
+      assert(DataSourceV2Strategy.translateScalarSubqueryFilterV2(filter)
+        .contains(new AlwaysFalse()), filter)
+    }
+  }
+
+  test("SPARK-62922: NULL comparisons keep the rows of the original filter") {
+    val nullInt = Literal(null, IntegerType)
+    val nullCmp = EqualTo($"cint".int, nullInt)
+    val three = EqualTo($"cint".int, Literal(3))
+    def rewrite(e: Expression): Option[Predicate] =
+      DataSourceV2Strategy.translateScalarSubqueryFilterV2(e)
+    def translate(e: Expression): Option[Predicate] =
+      DataSourceV2Strategy.translateFilterV2(e)
+    // a NULL under a NULL-tolerant expression does not make the predicate NULL
+    Seq(
+      EqualNullSafe($"cint".int, nullInt),
+      IsNull(nullCmp),
+      GreaterThan(Coalesce(Seq($"cint".int, nullInt)), Literal(5)),
+      In($"cint".int, Seq(nullInt, Literal(3)))).foreach { e =>
+      assert(rewrite(e) == translate(e), e)
+    }
+    // the constants are folded out of AND, OR and NOT
+    assert(rewrite(Or(And(nullCmp, three), three)) == translate(three))
+    assert(rewrite(Not(And(nullCmp, three))) == translate(Not(three)))
+    assert(rewrite(Not(Or(nullCmp, three))).contains(new AlwaysFalse()))
+    assert(rewrite(Not(Not(nullCmp))).contains(new AlwaysFalse()))
   }
 
   test("SPARK-59301: translate runtime IN filter on a cast column") {

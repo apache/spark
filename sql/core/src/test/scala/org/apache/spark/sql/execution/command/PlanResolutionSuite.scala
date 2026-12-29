@@ -233,6 +233,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
 
   private val catalogManagerWithDefault = {
     val manager = mock(classOf[CatalogManager])
+    when(manager.transaction).thenReturn(None)
     when(manager.catalog(any())).thenAnswer((invocation: InvocationOnMock) => {
       invocation.getArguments()(0).asInstanceOf[String] match {
         case "testcat" =>
@@ -261,6 +262,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
 
   private val catalogManagerWithoutDefault = {
     val manager = mock(classOf[CatalogManager])
+    when(manager.transaction).thenReturn(None)
     when(manager.catalog(any())).thenAnswer((invocation: InvocationOnMock) => {
       invocation.getArguments()(0).asInstanceOf[String] match {
         case "testcat" =>
@@ -4111,6 +4113,7 @@ class PlanResolutionSuite extends SharedSparkSession with AnalysisTest {
       })
 
       val manager = mock(classOf[CatalogManager])
+      when(manager.transaction).thenReturn(None)
       when(manager.catalog(any())).thenReturn(catalog)
       when(manager.v1SessionCatalog).thenReturn(v1SessionCatalog)
       val ident = Identifier.of(Array.empty[String], "tab")

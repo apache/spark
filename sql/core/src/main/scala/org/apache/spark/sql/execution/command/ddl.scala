@@ -810,13 +810,40 @@ case class RepairTableCommand(
         val pathFilter = getPathFilter(hadoopConf)
 
         val evalPool = ThreadUtils.newForkJoinPool("RepairTableCommand", 8)
-        val partitionSpecsAndLocs: Seq[(TablePartitionSpec, Path)] =
+        val discovered: Seq[(TablePartitionSpec, Path)] =
           try {
             scanPartitions(spark, fs, pathFilter, root, Map(), table.partitionColumnNames,
               threshold, spark.sessionState.conf.resolver, new ForkJoinTaskSupport(evalPool))
           } finally {
             evalPool.shutdown()
           }
+        val uuidKeys = table.partitionSchema.filter(_.dataType == UuidType).map(_.name)
+        val partitionSpecsAndLocs = if (uuidKeys.isEmpty) {
+          discovered
+        } else {
+          val seen = scala.collection.mutable.HashMap.empty[TablePartitionSpec, Path]
+          // Check both registered locations and directories discovered by this repair.
+          // SYNC has already dropped entries whose locations no longer exist.
+          catalog.listPartitions(tableName).foreach { partition =>
+            partition.storage.locationUri.foreach { uri =>
+              val location = new Path(uri).makeQualified(fs.getUri, fs.getWorkingDirectory)
+              seen.put(partition.spec, location)
+            }
+          }
+          discovered.map { case (spec, path) =>
+            val normalized = uuidKeys.foldLeft(spec) { (result, key) =>
+              result.updated(key, PartitioningUtils.canonicalUuidPartition(spec(key)))
+            }
+            val qualified = fs.makeQualified(path)
+            seen.put(normalized, qualified).foreach { previous =>
+              if (previous != qualified) {
+                throw QueryCompilationErrors.duplicatePartitionDirectoriesError(
+                  tableIdentWithDB, normalized, previous, qualified)
+              }
+            }
+            normalized -> path
+          }
+        }
         val notNullColumns = table.partitionSchema.filterNot(_.nullable).map(_.name).toSet
         val nullValueColumns = partitionSpecsAndLocs.flatMap { case (spec, _) =>
           val columns = spec.collect {
