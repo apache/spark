@@ -964,9 +964,8 @@ object SQLConf {
         "file once, sort or join on a materialized column that holds the read. A global sort " +
         "into multiple ranges samples its input in a separate job, so a read below it is " +
         "evaluated twice; reading after the sort avoids this. A sort on a read evaluates it " +
-        "again on both rows of each comparison with tied 8-byte prefixes. A runtime filter " +
-        "of a join key computed by a projection with a read reads that side again. A read in " +
-        "a non-equi join condition is evaluated for each pair of rows compared. The planner " +
+        "again on both rows of each comparison with tied 8-byte prefixes. A read in a " +
+        "non-equi join condition is evaluated for each pair of rows compared. The planner " +
         "estimates a read at the default size of a BINARY or STRING value, whatever the size " +
         "of the file, so a join can broadcast a side that projects one; reading the file after " +
         "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter with " +
@@ -974,8 +973,9 @@ object SQLConf {
         "filter that reads a file is not used to prune partitions, so such a filter on a " +
         "partition column scans every partition the other filters keep and is evaluated for " +
         "each row. A condition that reads a file is not used to turn an outer join into an " +
-        "inner join, and a join gets no runtime filter from a side whose filter, or join key " +
-        "in the join condition, reads a file. With spark.sql.optimizer.metadataOnly on, an " +
+        "inner join. A runtime bloom filter is not built from a side whose filter or join key " +
+        "reads a file, even when a projection computes the key. With " +
+        "spark.sql.optimizer.metadataOnly on, an " +
         "aggregate whose filter or projection reads a file is computed from the scan, not from " +
         "the partition metadata. TO_FILE and TRY_TO_FILE, which make a FILE value from a " +
         "path, look up the metadata of the file where they are evaluated. A sort or join key " +

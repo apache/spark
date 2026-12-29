@@ -26,7 +26,7 @@ import org.apache.hadoop.fs.{FileStatus, Path, RawLocalFileSystem}
 import org.apache.spark.{SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
-import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
+import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, CodegenObjectFactoryMode}
 import org.apache.spark.sql.catalyst.expressions.fileref.{FileStorageExpression, LoadFileContent, ToFile, TryToFile}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.execution.ExtendedMode
@@ -184,9 +184,13 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
           val df = sql(s"SELECT id, f.size FROM ($projected) WHERE id < 3")
           val optimized = df.queryExecution.optimizedPlan
           val toFileProject = optimized.collectFirst {
-            case p: Project if toFilesIn(p).nonEmpty => p
-          }.get
+            case p: Project if p.projectList.exists(_.exists(_.isInstanceOf[ToFile])) => p
+          }.getOrElse(fail(s"No TO_FILE projection in $optimized"))
           assert(toFileProject.child.isInstanceOf[Filter], optimized)
+          assert(!optimized.exists {
+            case Filter(_, child) => child.exists(_ eq toFileProject)
+            case _ => false
+          }, optimized)
           assertNoDriverAccess()
           // Collected once, as checkAnswer may run the query more than once.
           assert(df.collect().toSet === Set(Row(1, 3L), Row(2, 2L)))
@@ -216,6 +220,53 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
               "WHERE f IS NULL"),
             Row(3))
           assertNoDriverAccess()
+        }
+      }
+    }
+  }
+
+  for ((toFile, cached) <- Seq(("to_file", false), ("try_to_file", true))) {
+    test(s"a projected $toFile join key does not create a bloom filter (cached = $cached)") {
+      withSQLConf(
+          SQLConf.FILE_TYPE_ENABLED.key -> "true",
+          SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "true",
+          SQLConf.RUNTIME_BLOOM_FILTER_PER_PARTITION_ENABLED.key -> "false",
+          SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "0",
+          SQLConf.RUNTIME_BLOOM_FILTER_CREATION_SIDE_THRESHOLD.key -> "10MB",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2") {
+        withTempDir { dir =>
+          val kept = writeFile(dir, "kept.txt", "abc")
+          val dropped = writeFile(dir, "dropped.txt", "de")
+          withDriverAccessFs {
+            withPathsView(
+                (1, FileTypeDriverAccessFileSystem.uriOf(kept)),
+                (2, FileTypeDriverAccessFileSystem.uriOf(dropped))) {
+              val paths = spark.table("paths")
+              if (cached) paths.cache().count()
+              try {
+                def join(key: String): DataFrame = sql(
+                  s"SELECT r.id FROM (SELECT $key AS k FROM paths WHERE id = 1) l " +
+                    "LEFT OUTER JOIN range(4) r ON l.k = r.id")
+                def hasBloomFilter(plan: LogicalPlan): Boolean = plan.exists { p =>
+                  p.expressions.exists(_.exists(_.isInstanceOf[BloomFilterMightContain]))
+                }
+                val control = join("CAST(length(path) AS BIGINT)").queryExecution.optimizedPlan
+                assert(hasBloomFilter(control), control)
+
+                val df = join(s"$toFile(path).size")
+                val optimized = df.queryExecution.optimizedPlan
+                assert(df.collect().toSeq === Seq(Row(3L)))
+                assert(FileTypeDriverAccessFileSystem.statusLookupsOf(kept) === 1, optimized)
+                assert(FileTypeDriverAccessFileSystem.statusLookupsOf(dropped) === 0)
+                assert(!hasBloomFilter(optimized), optimized)
+                assertNoDriverAccess()
+              } finally {
+                if (cached) paths.unpersist(blocking = true)
+              }
+            }
+          }
         }
       }
     }

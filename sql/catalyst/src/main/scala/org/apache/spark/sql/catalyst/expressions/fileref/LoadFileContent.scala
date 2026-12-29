@@ -39,19 +39,17 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  *
  * The expression reads when it is evaluated, in the tasks. It is marked expensive, as a UDF is,
  * so that the optimizer does not copy it into a filter that it pushes below a projection, which
- * would read each file twice. InjectRuntimeFilter rejects its `LOAD_FILE_CONTENT` tree pattern,
- * so a join gets no runtime filter, whose subquery would read the files again, from a side whose
- * filter, or join key in the join condition, reads a file. It is not foldable, so that the
- * optimizer never folds a read into a constant.
+ * would read each file twice. InjectRuntimeFilter rejects its `LOAD_FILE_CONTENT` tree pattern
+ * in the creation side's filters and join key, including a key computed by a projection. This
+ * prevents the bloom filter's subquery from reading the files again. It is not foldable, so that
+ * the optimizer never folds a read into a constant.
  *
  * A read is evaluated each time an operator evaluates the expression that holds it, as any
  * deterministic expression is. A read in a sort key or a join key is evaluated several times for
  * one row: by the shuffle that partitions the rows, by the sort and its comparisons, and by the
- * join, so each such row reads its file more than once. A join key that a projection below the
- * join computes with a read, and that no filter uses, still gets a runtime filter, whose subquery
- * reads the files of that side again. To read each file once, project the read into a column and
- * sort or join on that column after it is materialized, for example with `Dataset.localCheckpoint`,
- * or join on another key and read the file after the join.
+ * join, so each such row reads its file more than once. To read each file once, project the read
+ * into a column and sort or join on that column after it is materialized, for example with
+ * `Dataset.localCheckpoint`, or join on another key and read the file after the join.
  *
  * No planner reads a file while it analyzes, optimizes or explains a query: planner paths that
  * evaluate expressions on the driver check for reads first; see [[LoadFileContent.readsFile]].

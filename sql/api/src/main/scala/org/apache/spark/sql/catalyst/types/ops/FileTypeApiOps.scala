@@ -31,6 +31,7 @@ import org.apache.spark.sql.types.{DataType, FileRef, FileRefInternals, FileType
  *   - String formatting: the canonical JSON of a value (see [[FileTypeApiOps.formatJson]])
  *   - Row encoding: FileRefEncoder for [[FileRef]]
  *   - Hive and Row JSON formatting of a FileRef
+ *   - Thrift type mapping (SparkExecuteStatementOperation): FILE columns map to STRING_TYPE
  *
  * RELATIONSHIP TO FileTypeOps: FileTypeOps (in catalyst package) extends this class to inherit
  * client-side operations while adding server-side operations (physical type, literals, etc.).
