@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.rdd.{ParallelCollectionRDD, RDD}
 import org.apache.spark.serializer.Serializer
 import org.apache.spark.sql.catalyst.InternalRow
@@ -27,8 +27,9 @@ import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
-import org.apache.spark.sql.execution.metric.{SQLShuffleReadMetricsReporter, SQLShuffleWriteMetricsReporter}
+import org.apache.spark.sql.execution.metric.{SQLMetrics, SQLShuffleReadMetricsReporter, SQLShuffleWriteMetricsReporter}
 import org.apache.spark.sql.execution.python.HybridRowQueue
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.collection.Utils
 
 /**
@@ -46,7 +47,10 @@ trait LimitExec extends UnaryExecNode {
  * This operator will be used when a logical `Limit` and/or `Offset` operation is the final operator
  * in an logical plan, which happens when the user is collecting results back to the driver.
  */
-case class CollectLimitExec(limit: Int = -1, child: SparkPlan, offset: Int = 0) extends LimitExec {
+case class CollectLimitExec(
+    limit: Int = -1,
+    child: SparkPlan,
+    offset: Int = 0) extends LimitExec {
   assert(limit >= 0 || (limit == -1 && offset > 0))
 
   override def output: Seq[Attribute] = child.output
@@ -67,7 +71,36 @@ case class CollectLimitExec(limit: Int = -1, child: SparkPlan, offset: Int = 0) 
     SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(sparkContext)
   private lazy val readMetrics =
     SQLShuffleReadMetricsReporter.createShuffleReadMetrics(sparkContext)
-  override lazy val metrics = readMetrics ++ writeMetrics
+  private lazy val numMapOutputsFetchedInOrder =
+    SQLMetrics.createMetric(sparkContext, "number of map outputs fetched in order")
+  // Like the shuffle metrics, this reads 0 when the rows are collected on the driver.
+  override lazy val metrics = readMetrics ++ writeMetrics ++
+    (if (orderedGather) {
+      Map(ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER -> numMapOutputsFetchedInOrder)
+    } else {
+      Map.empty
+    })
+
+  /**
+   * Whether `doExecute` asks the executor-side gather for an ordered read: true when
+   * `spark.sql.execution.collectLimit.orderedGather.enabled` is on and the child reads sorted
+   * input, by the same sorted input detection as a non-root LIMIT/OFFSET. `ShuffledRowRDD.gather`
+   * still reads in arrival order, and logs a warning, when the blocking shuffle manager is not a
+   * `SortShuffleManager`.
+   */
+  private lazy val childOrderedForGather: Boolean =
+    conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED) &&
+      InsertSortForLimitAndOffset.readsSortedInput(child, applyGenerateFlag = false)
+
+  /**
+   * Whether the executor-side gather returns the child partitions in partition index order, so
+   * that LIMIT and OFFSET apply to the same rows as on the driver, which matters when the child is
+   * sorted and not planned as a top-K sort (see `SpecialLimits`). It only supports the sort shuffle
+   * manager. Decided once, so that the metrics and the execution agree.
+   */
+  private lazy val orderedGather: Boolean = childOrderedForGather &&
+    ShuffledRowRDD.supportsOrderedGather(SparkEnv.get.blockingShuffleManager)
+
   protected override def doExecute(): RDD[InternalRow] = {
     val childRDD = child.execute()
     if (childRDD.getNumPartitions == 0 || limit == 0) {
@@ -81,14 +114,24 @@ case class CollectLimitExec(limit: Int = -1, child: SparkPlan, offset: Int = 0) 
         } else {
           childRDD
         }
-        new ShuffledRowRDD(
-          ShuffleExchangeExec.prepareShuffleDependency(
-            locallyLimited,
-            child.output,
-            SinglePartition,
-            serializer,
-            writeMetrics),
-          readMetrics)
+        val dependency = ShuffleExchangeExec.prepareShuffleDependency(
+          locallyLimited,
+          child.output,
+          SinglePartition,
+          serializer,
+          writeMetrics)
+        // The ordered read counts the map outputs it fetches in order; the arrival-order read
+        // does not, and then the metric is not registered either (see `metrics`).
+        ShuffledRowRDD.gather(
+          dependency,
+          if (orderedGather) {
+            readMetrics +
+              (ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER -> numMapOutputsFetchedInOrder)
+          } else {
+            readMetrics
+          },
+          conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT),
+          ordered = childOrderedForGather)
       }
       if (limit >= 0) {
         if (offset > 0) {
@@ -136,6 +179,10 @@ case class CollectTailExec(limit: Int, child: SparkPlan) extends LimitExec {
     if (childRDD.getNumPartitions == 0 || limit == 0) {
       new ParallelCollectionRDD(sparkContext, Seq.empty[InternalRow], 1, Map.empty)
     } else {
+      // TODO: unlike `CollectLimitExec` with the ordered gather, this gather returns the child
+      // partitions in arrival order, so the last rows of a sorted child can be wrong. It is not
+      // covered by `spark.sql.execution.collectLimit.orderedGather.enabled`, and will get the
+      // ordered gather, without a limit, under its own flag in a follow-up.
       val singlePartitionRDD = if (childRDD.getNumPartitions == 1) {
         childRDD
       } else {
