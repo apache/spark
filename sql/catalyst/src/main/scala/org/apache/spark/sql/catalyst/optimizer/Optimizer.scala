@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{AUTO_GENERATED_ALIAS, TypeUtils, UnsafeRowUtils}
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
@@ -3849,7 +3849,7 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
         // inner when the filter rejects nulls. A semi or anti join outputs no lookup column.
         case LeftOuter | LeftSemi | LeftAnti => (Nil, Nil)
         case other =>
-          throw SparkException.internalError(s"Unexpected external lookup join type: $other")
+          throw QueryExecutionErrors.unexpectedExternalLookupJoinTypeError(other)
       }
       val pushed = leftFilterConditions ++ rightFilterConditionsToPush ++ newJoinConditions
       if (pushed.isEmpty) {
@@ -3876,7 +3876,7 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
         // fail, as ExprUtils.canEvaluateUnconditionally decides, and otherwise on the joined rows.
         case LeftOuter | LeftAnti => Nil
         case other =>
-          throw SparkException.internalError(s"Unexpected external lookup join type: $other")
+          throw QueryExecutionErrors.unexpectedExternalLookupJoinTypeError(other)
       }
       if (leftJoinConditionsToPush.isEmpty && rightJoinConditions.isEmpty) {
         j

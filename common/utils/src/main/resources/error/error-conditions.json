@@ -4266,6 +4266,39 @@
     ],
     "sqlState" : "XX000"
   },
+  "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN" : {
+    "message" : [
+      "An external lookup join reached an inconsistent state:"
+    ],
+    "subClass" : {
+      "CURSOR_EXHAUSTED" : {
+        "message" : [
+          "The lookup result cursor was read past its end."
+        ]
+      },
+      "NULL_SEMANTICS_MISMATCH" : {
+        "message" : [
+          "The null-safe flags (<numNullSemantics>) do not match the lookup parameters (<numParameters>)."
+        ]
+      },
+      "OUTPUT_EXHAUSTED" : {
+        "message" : [
+          "The join's output was read past its end."
+        ]
+      },
+      "READER_CLOSED" : {
+        "message" : [
+          "A lookup reader was used after it was closed."
+        ]
+      },
+      "UNEXPECTED_JOIN_TYPE" : {
+        "message" : [
+          "Unexpected join type <joinType>."
+        ]
+      }
+    },
+    "sqlState" : "XX000"
+  },
   "INTERNAL_ERROR_HIVE_METASTORE_PARTITION_FILTER" : {
     "message" : [
       "Failed to get partition metadata by filter from Hive metastore.",
