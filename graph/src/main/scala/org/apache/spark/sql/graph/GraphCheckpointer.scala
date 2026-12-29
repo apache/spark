@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.util.QuotingUtils.quoteIdentifier
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.functions.col
+import org.apache.spark.storage.StorageLevel
 
 /**
  * An ordered stack of intermediate results of one run of an iterative graph algorithm. This is a
@@ -329,9 +330,32 @@ private[spark] object GraphCheckpointer extends Logging {
    *   `CHECKPOINT_DIRECTORY_NOT_SET` if `useLocalCheckpoint` is false and the checkpoint
    *   directory of the `SparkContext` is not set
    */
-  def checkpointResult(df: DataFrame, useLocalCheckpoint: Boolean): DataFrame = {
+  def checkpointResult(df: DataFrame, useLocalCheckpoint: Boolean): DataFrame =
+    checkpointResult(df, useLocalCheckpoint, GraphConf.storageLevel(df.sparkSession))
+
+  /**
+   * Checkpoints the result of an algorithm eagerly with `Dataset.localCheckpoint` or
+   * `Dataset.checkpoint`, with an explicit storage level for local checkpoints. Use it when the
+   * algorithm sets both the checkpoint type and the storage level explicitly.
+   *
+   * @param df
+   *   the data to checkpoint
+   * @param useLocalCheckpoint
+   *   true for `Dataset.localCheckpoint`, false for `Dataset.checkpoint`
+   * @param storageLevel
+   *   the storage level of a local checkpoint; ignored for a reliable checkpoint
+   * @return
+   *   the checkpointed data; it can be freed with `releaseResult`
+   * @throws org.apache.spark.SparkException
+   *   `CHECKPOINT_DIRECTORY_NOT_SET` if `useLocalCheckpoint` is false and the checkpoint
+   *   directory of the `SparkContext` is not set
+   */
+  def checkpointResult(
+      df: DataFrame,
+      useLocalCheckpoint: Boolean,
+      storageLevel: StorageLevel): DataFrame = {
     if (useLocalCheckpoint) {
-      df.localCheckpoint(eager = true, storageLevel = GraphConf.storageLevel(df.sparkSession))
+      df.localCheckpoint(eager = true, storageLevel = storageLevel)
     } else {
       df.checkpoint(eager = true)
     }

@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.analysis.V2TableReference.TableInfo
 import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.plans.logical.LeafNode
 import org.apache.spark.sql.catalyst.plans.logical.Statistics
-import org.apache.spark.sql.catalyst.util.truncatedString
+import org.apache.spark.sql.catalyst.util.{truncatedString, CharVarcharReadMode, CharVarcharReadPolicy}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.CatalogHelper
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.connector.catalog.Column
@@ -38,6 +38,7 @@ import org.apache.spark.sql.connector.catalog.TableCatalog
 import org.apache.spark.sql.connector.catalog.V2TableUtil
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.util.SchemaValidationMode.{ALLOW_NEW_TOP_LEVEL_FIELDS, PROHIBIT_CHANGES}
 import org.apache.spark.util.ArrayImplicits._
@@ -65,6 +66,10 @@ private[sql] sealed abstract class V2Reference
 
   def context: Context
 
+  /** The read mode that the referenced relation recorded, see [[DataSourceV2Relation]]. */
+  def charVarcharReadMode: Option[CharVarcharReadMode]
+  def readPolicy: CharVarcharReadPolicy
+
   override def newInstance(): V2Reference
 
   override def name: String = V2TableUtil.toQualifiedName(catalog, identifier)
@@ -76,8 +81,9 @@ private[sql] sealed abstract class V2Reference
     s"${nodeName.stripPrefix("V2")}$outputString $name"
   }
 
-  def toRelation(table: Table): DataSourceV2Relation = {
-    DataSourceV2Relation(table, output, Some(catalog), Some(identifier), options)
+  def toRelation(table: Table, resolvedCatalog: TableCatalog = catalog): DataSourceV2Relation = {
+    DataSourceV2Relation(table, output, Some(resolvedCatalog), Some(identifier), options,
+      timeTravelSpec = None, charVarcharReadMode = charVarcharReadMode)(readPolicy)
   }
 }
 
@@ -88,7 +94,10 @@ private[sql] case class V2TableReference private[analysis](
     options: CaseInsensitiveStringMap,
     info: TableInfo,
     output: Seq[AttributeReference],
-    context: Context) extends V2Reference {
+    context: Context,
+    charVarcharReadMode: Option[CharVarcharReadMode] = None,
+    readPolicy: CharVarcharReadPolicy = CharVarcharReadPolicy.fromConf(SQLConf.get))
+    extends V2Reference {
 
   override def newInstance(): V2TableReference = {
     copy(output = output.map(_.newInstance()))
@@ -114,7 +123,10 @@ private[sql] case class V2ChangelogReference private[analysis](
     changelog: ChangelogTable,
     info: TableInfo,
     output: Seq[AttributeReference],
-    context: Context) extends V2Reference {
+    context: Context,
+    charVarcharReadMode: Option[CharVarcharReadMode] = None,
+    readPolicy: CharVarcharReadPolicy = CharVarcharReadPolicy.fromConf(SQLConf.get))
+    extends V2Reference {
 
   override def newInstance(): V2ChangelogReference = {
     copy(output = output.map(_.newInstance()))
@@ -173,9 +185,10 @@ private[sql] object V2Reference {
     val ref = relation.table match {
       case changelog: ChangelogTable =>
         V2ChangelogReference(catalog, identifier, relation.options, changelog, info,
-          relation.output, context)
+          relation.output, context, relation.charVarcharReadMode, relation.readPolicy)
       case _ =>
-        V2TableReference(catalog, identifier, relation.options, info, relation.output, context)
+        V2TableReference(catalog, identifier, relation.options, info, relation.output, context,
+          relation.charVarcharReadMode, relation.readPolicy)
     }
     ref.copyTagsFrom(relation)
     ref

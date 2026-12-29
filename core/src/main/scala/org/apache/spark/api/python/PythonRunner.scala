@@ -56,13 +56,15 @@ private[spark] object PythonEvalType {
   val SQL_ARROW_BATCHED_UDF = 101
   // A scalar Python UDF applied element-wise over the elements of an array column, used to
   // support Python UDFs inside higher-order function lambdas. See ExtractPythonUDFFromLambda.
-  // 102 lifts a row-at-a-time UDF (SQL_BATCHED_UDF / SQL_ARROW_BATCHED_UDF); 103-106 lift the
+  // 102 lifts an Arrow-optimized row-at-a-time UDF (SQL_ARROW_BATCHED_UDF) and 107 a pickled one
+  // (SQL_BATCHED_UDF), so that each keeps its own type conversion semantics; 103-106 lift the
   // vectorized scalar UDFs, preserving pandas- vs. Arrow-shaped batches and the iterator contract.
   val SQL_ARROW_ELEMENTWISE_UDF = 102
   val SQL_SCALAR_PANDAS_ELEMENTWISE_UDF = 103
   val SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF = 104
   val SQL_SCALAR_ARROW_ELEMENTWISE_UDF = 105
   val SQL_SCALAR_ARROW_ITER_ELEMENTWISE_UDF = 106
+  val SQL_BATCHED_ELEMENTWISE_UDF = 107
 
   val SQL_SCALAR_PANDAS_UDF = 200
   val SQL_GROUPED_MAP_PANDAS_UDF = 201
@@ -115,6 +117,7 @@ private[spark] object PythonEvalType {
     case SQL_BATCHED_UDF => "SQL_BATCHED_UDF"
     case SQL_ARROW_BATCHED_UDF => "SQL_ARROW_BATCHED_UDF"
     case SQL_ARROW_ELEMENTWISE_UDF => "SQL_ARROW_ELEMENTWISE_UDF"
+    case SQL_BATCHED_ELEMENTWISE_UDF => "SQL_BATCHED_ELEMENTWISE_UDF"
     case SQL_SCALAR_PANDAS_ELEMENTWISE_UDF => "SQL_SCALAR_PANDAS_ELEMENTWISE_UDF"
     case SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF => "SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF"
     case SQL_SCALAR_ARROW_ELEMENTWISE_UDF => "SQL_SCALAR_ARROW_ELEMENTWISE_UDF"
@@ -161,6 +164,7 @@ private[spark] object PythonEvalType {
   // applied element-wise inside the Python worker. See ExtractPythonUDFFromLambda.
   def isElementwiseUDF(evalType: Int): Boolean = evalType match {
     case SQL_ARROW_ELEMENTWISE_UDF |
+         SQL_BATCHED_ELEMENTWISE_UDF |
          SQL_SCALAR_PANDAS_ELEMENTWISE_UDF |
          SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF |
          SQL_SCALAR_ARROW_ELEMENTWISE_UDF |

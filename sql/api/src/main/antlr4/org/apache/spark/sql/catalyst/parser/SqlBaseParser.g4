@@ -66,12 +66,9 @@ options { tokenVocab = SqlBaseLexer; }
   public boolean file_type_enabled = false;
 
   /**
-   * When true, optional references (`x?`) are enabled. A statement that is not valid with every
-   * `?` as a positional parameter marker is parsed again with QUESTION_WITH_OPTIONAL_REFERENCES
-   * tokens in place of its QUESTION tokens, and a `?` after a named parameter marker is not a
-   * positional parameter marker.
+   * When true, the parser recognizes VECTOR in SQL type declarations.
    */
-  public boolean optional_references_enabled = false;
+  public boolean vector_type_enabled = false;
 
   /**
    * Checks if the next token after PIPE can start an operator pipe right side.
@@ -122,45 +119,15 @@ options { tokenVocab = SqlBaseLexer; }
   }
 
   /**
-   * Checks if the IN predicate at the next token has a subquery that starts with SELECT or VALUES
-   * and a positional parameter marker, such as `c IN (SELECT ?)`, in a statement that is parsed
-   * with optional references. SELECT and VALUES are non-reserved, so the subquery would otherwise
-   * also be a list of expressions that starts with an optional reference to a column named
-   * `select` or `values`.
-   */
-  public boolean isInSubqueryWithLeadingParameterMarker() {
-    int offset = 1;
-    if (_input.LA(offset) == NOT || _input.LA(offset) == BANG) {
-      offset++;
-    }
-    if (_input.LA(offset) != IN || _input.LA(offset + 1) != LEFT_PAREN) {
-      return false;
-    }
-    int queryStart = _input.LA(offset + 2);
-    return (queryStart == SELECT || queryStart == VALUES) &&
-        _input.LA(offset + 3) == QUESTION_WITH_OPTIONAL_REFERENCES;
-  }
-
-  /**
-   * Checks if the next token is a `?` that follows a named parameter marker while optional
-   * references are enabled. Such a `?` makes the marker optional (`:name?`), so it is not a
-   * positional parameter marker that continues a string literal. Without optional references,
-   * such a string literal is an error because it mixes named and positional parameter markers.
+   * Checks if the next token is a `?` that directly follows a named parameter marker in a string
+   * literal while optional references are enabled: in a string literal, only the name of a named
+   * parameter marker is a name that a QUESTION_WITH_OPTIONAL_REFERENCES token can follow. Such a
+   * `?` makes the marker optional (`:name?`), so it is not a positional parameter marker that
+   * continues the string literal. Without optional references, such a string literal is an error
+   * because it mixes named and positional parameter markers.
    */
   public boolean isOptionalMarkerOfNamedParameterMarker() {
-    if (!optional_references_enabled) {
-      return false;
-    }
-    int next = _input.LA(1);
-    if (next != QUESTION && next != QUESTION_WITH_OPTIONAL_REFERENCES) {
-      return false;
-    }
-    // The part of the string literal before the `?` is a string, a `?`, or a named parameter
-    // marker, which ends with the name of the parameter. A double-quoted name is an identifier.
-    int previous = _input.LA(-1);
-    return previous != STRING_LITERAL &&
-        (previous != DOUBLEQUOTED_STRING || double_quoted_identifiers) &&
-        previous != QUESTION && previous != QUESTION_WITH_OPTIONAL_REFERENCES;
+    return _input.LA(1) == QUESTION_WITH_OPTIONAL_REFERENCES;
   }
 
   /**
@@ -634,6 +601,11 @@ statement
         (RETURNS (dataType | TABLE LEFT_PAREN returnParams=colTypeList RIGHT_PAREN))?
         routineCharacteristics
         RETURN (query | expression)                                    #createUserDefinedFunction
+    | CREATE (OR REPLACE)? PROCEDURE (IF errorCapturingNot EXISTS)?
+        identifierReference LEFT_PAREN parameters=procedureParamList? RIGHT_PAREN
+        routineCharacteristics
+        (AS)? body=beginEndCompoundBlock                               #createProcedure
+    | DROP PROCEDURE (IF EXISTS)? identifierReference                  #dropProcedure
     | DROP TEMPORARY? FUNCTION (IF EXISTS)? identifierReference        #dropFunction
     | DECLARE (OR REPLACE)? variable?
         identifierReferences+=identifierReference
@@ -1734,6 +1706,11 @@ functionArgument
     | namedArgumentExpression
     ;
 
+// Kept out of `primaryExpression` so its generated method stays under the JIT size limit.
+functionArgumentOrder
+    : ORDER BY sortItem (COMMA sortItem)*
+    ;
+
 expressionSeq
     : expression (COMMA expression)*
     ;
@@ -1748,8 +1725,7 @@ booleanExpression
 
 predicate
     : errorCapturingNot? kind=BETWEEN lower=valueExpression AND upper=valueExpression
-    | {!isInSubqueryWithLeadingParameterMarker()}?
-      errorCapturingNot? kind=IN (LEFT_PAREN RIGHT_PAREN | LEFT_PAREN expression (COMMA expression)* RIGHT_PAREN)
+    | errorCapturingNot? kind=IN (LEFT_PAREN RIGHT_PAREN | LEFT_PAREN expression (COMMA expression)* RIGHT_PAREN)
     | errorCapturingNot? kind=IN LEFT_PAREN query RIGHT_PAREN
     | errorCapturingNot? kind=RLIKE pattern=valueExpression
     | errorCapturingNot? kind=(LIKE | ILIKE) quantifier=(ANY | SOME | ALL) (LEFT_PAREN RIGHT_PAREN | LEFT_PAREN expression (COMMA expression)* RIGHT_PAREN)
@@ -1798,6 +1774,7 @@ primaryExpression
     | primaryExpression collateClause                                                      #collate
     | primaryExpression DOUBLE_COLON dataType                                                  #castByColon
     | STRUCT LEFT_PAREN (argument+=namedExpression (COMMA argument+=namedExpression)*)? RIGHT_PAREN #struct
+    | objectConstructorExpression                                                              #objectConstructor
     | FIRST LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                                  #first
     | ANY_VALUE LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                              #any_value
     | LAST LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                                   #last
@@ -1828,7 +1805,7 @@ primaryExpression
     | LEFT_PAREN namedExpression (COMMA namedExpression)+ RIGHT_PAREN                          #rowConstructor
     | LEFT_PAREN query RIGHT_PAREN                                                             #subqueryExpression
     | functionName LEFT_PAREN (setQuantifier? argument+=functionArgument
-       (COMMA argument+=functionArgument)*)? RIGHT_PAREN
+       (COMMA argument+=functionArgument)* functionArgumentOrder?)? RIGHT_PAREN
        (WITHIN GROUP LEFT_PAREN ORDER BY sortItem (COMMA sortItem)* RIGHT_PAREN)?
        (FILTER LEFT_PAREN WHERE where=booleanExpression RIGHT_PAREN)?
        (nullsOption=(IGNORE | RESPECT) NULLS)? ( OVER windowSpec)?                             #functionCall
@@ -1862,6 +1839,13 @@ primaryExpression
 overlayExpression
     : OVERLAY LEFT_PAREN input=valueExpression PLACING replace=valueExpression
       FROM position=valueExpression (FOR length=valueExpression)? RIGHT_PAREN
+    ;
+
+// Kept out of `primaryExpression` so its generated method stays under the JIT size limit. The form
+// `OBJECT(name, value, ...)` and the empty `OBJECT()` are ordinary function calls.
+objectConstructorExpression
+    : OBJECT LEFT_PAREN values+=expression AS names+=errorCapturingIdentifier
+      (COMMA values+=expression AS names+=errorCapturingIdentifier)* RIGHT_PAREN
     ;
 
 // The behavior selected by a JSON_VALUE `... ON EMPTY` / `... ON ERROR` clause. NULL and ERROR are
@@ -1983,12 +1967,14 @@ jsonPathFirstPart
     : jsonPathIdentifier
     | jsonPathBracketedIdentifier
     | LEFT_BRACKET integerValue RIGHT_BRACKET
+    | LEFT_BRACKET ASTERISK RIGHT_BRACKET
     ;
 
 jsonPathParts
     : DOT jsonPathIdentifier
     | jsonPathBracketedIdentifier
     | LEFT_BRACKET integerValue RIGHT_BRACKET
+    | LEFT_BRACKET ASTERISK RIGHT_BRACKET
     | LEFT_BRACKET identifier RIGHT_BRACKET
     ;
 
@@ -1998,6 +1984,7 @@ literalType
     | TIMESTAMP | TIMESTAMP_LTZ | TIMESTAMP_NTZ
     | INTERVAL
     | BINARY_HEX
+    | UUID
     | unsupportedType=identifier
     ;
 
@@ -2109,6 +2096,7 @@ trivialPrimitiveType
     | BINARY
     | VOID
     | VARIANT
+    | UUID
     ;
 
 withLocalTimeZone
@@ -2129,6 +2117,9 @@ dataType
     : complex=ARRAY (LT dataType GT)?                           #complexDataType
     | complex=MAP (LT dataType COMMA dataType GT)?              #complexDataType
     | complex=STRUCT ((LT complexColTypeList? GT) | NEQ {((SqlBaseLexer) getTokenStream().getTokenSource()).decComplexTypeLevelCounter();})?       #complexDataType
+    | complex=OBJECT ((LT complexColTypeList? GT) | NEQ)        #complexDataType
+    | {vector_type_enabled}? VECTOR LEFT_PAREN dimension=integerValue COMMA
+        elementType=dataType RIGHT_PAREN                        #vectorDataType
     | primitiveType                                             #primitiveDataType
     ;
 
@@ -2266,6 +2257,21 @@ rightsClause
     : SQL SECURITY INVOKER
     | SQL SECURITY DEFINER
    ;
+
+procedureParamList
+    : procedureParam (COMMA procedureParam)*
+    ;
+
+procedureParam
+    : procedureParamMode? paramName=errorCapturingIdentifier dataType
+        (errorCapturingNot NULL)? defaultExpression? commentSpec?
+    ;
+
+procedureParamMode
+    : IN
+    | INOUT
+    | OUT
+    ;
 
 whenClause
     : WHEN condition=expression THEN result=expression
@@ -2713,6 +2719,7 @@ ansiNonReserved
     | INCREMENT
     | INDEX
     | INDEXES
+    | INOUT
     | INPATH
     | INPUT
     | INPUTFORMAT
@@ -2925,12 +2932,14 @@ ansiNonReserved
     | UPDATE
     | UPDATES
     | USE
+    | UUID
     | VALUE
     | VALUES
     | VARCHAR
     | VAR
     | VARIABLE
     | VARIANT
+    | VECTOR
     | VERSION
     | VIEW
     | VIEWS
@@ -3178,6 +3187,7 @@ nonReserved
     | INCREMENT
     | INDEX
     | INDEXES
+    | INOUT
     | INPATH
     | INPUT
     | INPUTFORMAT
@@ -3416,12 +3426,14 @@ nonReserved
     | UPDATES
     | USE
     | USER
+    | UUID
     | VALUE
     | VALUES
     | VARCHAR
     | VAR
     | VARIABLE
     | VARIANT
+    | VECTOR
     | VERSION
     | VIEW
     | VIEWS

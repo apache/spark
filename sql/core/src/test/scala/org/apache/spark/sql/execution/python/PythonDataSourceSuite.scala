@@ -21,6 +21,8 @@ import java.io.{File, FileWriter}
 
 import scala.collection.mutable.ArrayBuffer
 
+import org.scalatest.exceptions.TestFailedException
+
 import org.apache.spark.api.python.PythonException
 import org.apache.spark.api.python.PythonUtils
 import org.apache.spark.sql.{AnalysisException, IntegratedUDFTestUtils, Row}
@@ -52,6 +54,8 @@ abstract class PythonDataSourceSuiteBase
       |        yield (2, partition.value)
       |""".stripMargin
   protected val staticSourceName = "custom_source"
+  // A static data source that implements `lookupReader()` but not `reader()`.
+  protected val staticLookupOnlySourceName = "custom_lookup_only_source"
   protected var tempDir: File = _
 
   override def beforeAll(): Unit = {
@@ -81,6 +85,24 @@ abstract class PythonDataSourceSuiteBase
     assert(packageDir.mkdir())
     Utils.tryWithResource(
       new FileWriter(new File(packageDir, "__init__.py")))(_.write(dataSourceScript))
+    val lookupOnlyPackageDir = new File(tempDir, "pyspark_mylookuponlysource")
+    assert(lookupOnlyPackageDir.mkdir())
+    Utils.tryWithResource(new FileWriter(new File(lookupOnlyPackageDir, "__init__.py")))(
+      _.write(
+        s"""
+           |from pyspark.sql.datasource import DataSource
+           |
+           |class DefaultSource(DataSource):
+           |    def schema(self) -> str:
+           |        return "id BIGINT"
+           |
+           |    def lookupReader(self, schema):
+           |        raise NotImplementedError
+           |
+           |    @classmethod
+           |    def name(cls):
+           |        return "$staticLookupOnlySourceName"
+           |""".stripMargin))
     // So Spark Session initialization can lookup this temporary directory.
     DataSourceManager.dataSourceBuilders = None
     PythonUtils.additionalTestingPath = Some(tempDir.toString)
@@ -101,7 +123,8 @@ abstract class PythonDataSourceSuiteBase
   protected def dataSourceName = "SimpleDataSource"
 }
 
-class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
+class PythonDataSourceSuite extends PythonDataSourceSuiteBase
+    with PythonPlannerInterruptTestHelper {
   import IntegratedUDFTestUtils._
 
   test("SPARK-50426: should not trigger static Python data source lookup") {
@@ -935,6 +958,46 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
     checkAnswer(df, Seq(Row(0, 1), Row(1, 2), Row(2, 3), Row(3, 4)))
   }
 
+  test("SPARK-62713: Python metrics should not accumulate across tasks and queries") {
+    assume(shouldTestPandasUDFs)
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
+         |class SimpleDataSourceReader(DataSourceReader):
+         |    def partitions(self):
+         |        return [InputPartition(i) for i in range(3)]
+         |
+         |    def read(self, partition):
+         |        yield (partition.value, )
+         |
+         |class $dataSourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "id INT"
+         |
+         |    def reader(self, schema):
+         |        return SimpleDataSourceReader()
+         |""".stripMargin
+    val dataSource = createUserDefinedPythonDataSource(dataSourceName, dataSourceScript)
+    spark.dataSource.registerPython(dataSourceName, dataSource)
+
+    // Reads the data source and returns the sizes that the UI shows for its Python metrics.
+    def readAndGetPythonMetrics(): Seq[String] = {
+      val df = spark.read.format(dataSourceName).load()
+      val execId = runAndWaitForExecution(df.collect())
+      val scan = df.queryExecution.executedPlan.collectFirst { case p: BatchScanExec => p }.get
+      val metrics = spark.sharedState.statusStore.executionMetrics(execId)
+      Seq("pythonDataSent", "pythonDataReceived").flatMap { name =>
+        """[\d.]+ \w*B""".r.findAllIn(metrics(scan.metrics(name).id))
+      }
+    }
+
+    // Each task sends and receives the same data in both reads, so both should show the same.
+    val first = readAndGetPythonMetrics()
+    val second = readAndGetPythonMetrics()
+    assert(first.nonEmpty && !first.contains("0.0 B"))
+    assert(second === first)
+  }
+
   test("SPARK-46424: Support Python metrics") {
     assume(shouldTestPandasUDFs)
     val dataSourceScript =
@@ -976,6 +1039,46 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
     assert(metrics(pythonDataSent.id).asInstanceOf[String].endsWith("B"))
     assert(metrics.contains(pythonDataReceived.id))
     assert(metrics(pythonDataReceived.id).asInstanceOf[String].endsWith("B"))
+  }
+
+  test("SPARK-62710: Python metrics of multiple tasks should not say driver") {
+    assume(shouldTestPandasUDFs)
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
+         |class SimpleDataSourceReader(DataSourceReader):
+         |    def partitions(self):
+         |        return [InputPartition(i) for i in range(3)]
+         |
+         |    def read(self, partition):
+         |        yield (partition.value, )
+         |
+         |class $dataSourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "id INT"
+         |
+         |    def reader(self, schema):
+         |        return SimpleDataSourceReader()
+         |""".stripMargin
+    val dataSource = createUserDefinedPythonDataSource(dataSourceName, dataSourceScript)
+    spark.dataSource.registerPython(dataSourceName, dataSource)
+    val df = spark.read.format(dataSourceName).load()
+
+    val statusStore = spark.sharedState.statusStore
+    val execId = runAndWaitForExecution(df.collect())
+
+    val scan = df.queryExecution.executedPlan.collectFirst {
+      case p: BatchScanExec => p
+    }
+    assert(scan.isDefined)
+
+    val metrics = statusStore.executionMetrics(execId)
+    val size = """[\d.]+ \w*B"""
+    Seq("pythonDataSent", "pythonDataReceived").foreach { name =>
+      val value = metrics(scan.get.metrics(name).id)
+      assert(value.matches(s"total \\(min, med, max \\(stageId: taskId\\)\\)\n" +
+        s"$size \\($size, $size, $size \\(stage \\d+\\.\\d+: task \\d+\\)\\)"), value)
+    }
   }
 
   test("simple data source write") {
@@ -1406,5 +1509,84 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
       .format(dataSourceName).load()
     checkAnswer(df, Row("1", "2", "true"))
     df.write.option("foo", 1).option("bar", 2).format(dataSourceName).mode("append").save()
+  }
+
+  test("SPARK-62898: the interrupt check fails at once for a planning call that ends before " +
+      "it writes its marker") {
+    withTempDir { dir =>
+      val marker = new File(dir, "marker")
+      val start = System.nanoTime()
+      val thrown = intercept[TestFailedException] {
+        checkInterruptEndsPlanning(marker) {
+          throw new IllegalStateException("the call failed for the test")
+        }
+      }
+      assert(thrown.getMessage.contains("failed before it wrote the marker"), thrown)
+      assert(thrown.getCause.getMessage === "the call failed for the test")
+      val returned = intercept[TestFailedException] {
+        checkInterruptEndsPlanning(marker) {}
+      }
+      assert(returned.getMessage.contains("returned before it wrote the marker"), returned)
+      // Both end without the 60-second wait for the marker.
+      assert((System.nanoTime() - start) / 1000000000L < 30)
+    }
+  }
+
+  Seq("schema", "pushFilters", "partitions").foreach { stage =>
+    test(s"SPARK-62898: interrupting the planning thread ends a data source planning call " +
+        s"blocked in $stage") {
+      assume(shouldTestPandasUDFs)
+      val dataSourceScript =
+        s"""
+           |import os
+           |import time
+           |from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
+           |
+           |def block_in(options, stage):
+           |    if options["block"] == stage:
+           |        with open(options["marker"], "w") as f:
+           |            f.write(str(os.getpid()))
+           |        time.sleep(60)
+           |
+           |class BlockingReader(DataSourceReader):
+           |    def __init__(self, options):
+           |        self.options = options
+           |
+           |    def pushFilters(self, filters):
+           |        block_in(self.options, "pushFilters")
+           |        yield from filters
+           |
+           |    def partitions(self):
+           |        block_in(self.options, "partitions")
+           |        return [InputPartition(0)]
+           |
+           |    def read(self, partition):
+           |        yield (1,)
+           |
+           |class $dataSourceName(DataSource):
+           |    def schema(self):
+           |        block_in(self.options, "schema")
+           |        return "id BIGINT"
+           |
+           |    def reader(self, schema):
+           |        return BlockingReader(self.options)
+           |""".stripMargin
+      spark.dataSource.registerPython(
+        dataSourceName, createUserDefinedPythonDataSource(dataSourceName, dataSourceScript))
+      withSQLConf(SQLConf.PYTHON_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+        withTempDir { dir =>
+          val marker = new File(dir, "planning-started")
+          val options = Map("block" -> stage, "marker" -> marker.getAbsolutePath)
+          checkInterruptEndsPlanning(marker) {
+            val reader = spark.read.format(dataSourceName).options(options)
+            stage match {
+              case "schema" => reader.load()
+              case "pushFilters" => reader.schema("id BIGINT").load().filter("id = 1").collect()
+              case "partitions" => reader.schema("id BIGINT").load().collect()
+            }
+          }
+        }
+      }
+    }
   }
 }

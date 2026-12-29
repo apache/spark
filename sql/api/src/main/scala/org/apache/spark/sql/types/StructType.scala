@@ -662,6 +662,10 @@ object StructType extends AbstractDataType {
 
       case (s1: StructType, s2: StructType) => mergeStruct(s1, s2)
 
+      // Like a STRUCT, the result has the field metadata of the left side.
+      case (o1: SqlObjectType, o2: SqlObjectType) if DataType.equalsIgnoreFieldMetadata(o1, o2) =>
+        o1
+
       case (
             DecimalType.Fixed(leftPrecision, leftScale),
             DecimalType.Fixed(rightPrecision, rightScale)) =>

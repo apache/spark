@@ -90,7 +90,7 @@ Configuration of in-memory caching can be done via `spark.conf.set` or by runnin
     <td>Default Parallelism</td>
     <td>
       The suggested (not guaranteed) minimum number of split file partitions. If not set, the default
-      value is `spark.sql.leafNodeDefaultParallelism`. This configuration is effective only when using file-based
+      value is <code>spark.sql.leafNodeDefaultParallelism</code>. This configuration is effective only when using file-based
       sources such as Parquet, JSON and ORC.
     </td>
     <td>3.1.0</td>
@@ -846,7 +846,7 @@ The following SQL properties enable Storage Partition Join in different join que
       <td><code>spark.sql.sources.v2.bucketing.allowKeysSubsetOfPartitionKeys.enabled</code></td>
       <td>false</td>
       <td>
-        When enabled, try to avoid shuffle if join or MERGE condition does not include all partition columns. This config requires <code>spark.sql.sources.v2.bucketing.enabled</code> to be true.
+        When enabled, try to avoid shuffle if join or MERGE condition does not include all partition columns. The two sides can also be paired on the partition keys they share, with one side's keys reordered or positions the other side does not have dropped, even where the condition includes every partition column; the join then runs on the partitions of the kept layout, which can be fewer than a shuffle would give. A position that is the only coverage of a join key is dropped only when <code>spark.sql.sources.v2.bucketing.requireAllClusterKeysForCoPartition.enabled</code> is false. This config requires <code>spark.sql.sources.v2.bucketing.enabled</code> to be true.
       </td>
       <td>4.0.0</td>
     </tr>

@@ -21,6 +21,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -348,6 +349,57 @@ class ParquetFieldIdIOSuite extends ParquetTest with SharedSparkSession  {
       withAllParquetReaders {
         checkFieldRequestedMoreThanOnce(
           spark.read.schema(readSchema).parquet(dir.getCanonicalPath), Seq("x", "y"), "A")
+      }
+    }
+  }
+
+  test("existence defaults of fields whose field id the file lacks") {
+    def withIdAndDefault(id: Int, default: String): Metadata =
+      new MetadataBuilder()
+        .putLong(ParquetUtils.FIELD_ID_METADATA_KEY, id)
+        .putString(ResolveDefaultColumns.CURRENT_DEFAULT_COLUMN_METADATA_KEY, default)
+        .putString(ResolveDefaultColumns.EXISTS_DEFAULT_COLUMN_METADATA_KEY, default)
+        .build()
+
+    withTempDir { dir =>
+      val writeSchema =
+        new StructType()
+          .add("id", IntegerType, true, withId(1))
+          .add("a", StringType, true, withId(5))
+      spark.createDataFrame(Seq(Row(1, "stored")).asJava, writeSchema)
+        .write.mode("overwrite").parquet(dir.getCanonicalPath)
+      // `a` was dropped and re-added under the same name, so it has a new field id: the file has a
+      // column named `a`, but not this one. `b` matches a file column by id under another name.
+      val readSchema =
+        new StructType()
+          .add("id", IntegerType, true, withId(1))
+          .add("a", StringType, true, withIdAndDefault(7, "'x'"))
+          .add("b", StringType, true, withIdAndDefault(5, "'y'"))
+
+      Seq(true, false).foreach { pruning =>
+        withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning.toString) {
+          withAllParquetReaders {
+            checkAnswer(spark.read.schema(readSchema).parquet(dir.getCanonicalPath),
+              Row(1, "x", "stored"))
+            checkAnswer(spark.read.schema(readSchema).parquet(dir.getCanonicalPath)
+              .select("a"), Row("x"))
+          }
+        }
+      }
+    }
+
+    withTempDir { dir =>
+      spark.range(1).selectExpr("cast(id as int) as id", "'stored' as a")
+        .write.mode("overwrite").parquet(dir.getCanonicalPath)
+      // The file has no field ids, so no field of the read schema matches it.
+      val readSchema =
+        new StructType()
+          .add("id", IntegerType, true, withId(1))
+          .add("a", StringType, true, withIdAndDefault(7, "'x'"))
+      withSQLConf(SQLConf.IGNORE_MISSING_PARQUET_FIELD_ID.key -> "true") {
+        withAllParquetReaders {
+          checkAnswer(spark.read.schema(readSchema).parquet(dir.getCanonicalPath), Row(null, "x"))
+        }
       }
     }
   }

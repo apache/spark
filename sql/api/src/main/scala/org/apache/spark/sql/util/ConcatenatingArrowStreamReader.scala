@@ -30,7 +30,8 @@ import org.apache.spark.SparkException
 /**
  * An [[ArrowReader]] that concatenates multiple [[MessageIterator]]s into a single stream. Each
  * iterator represents a single IPC stream. The concatenated streams all must have the same
- * schema. If the schema is different an exception is thrown.
+ * schema. A UUID extension and its tagged 16-byte storage form count as the same field. Any other
+ * schema difference raises an exception.
  *
  * In some cases we want to retain the messages (see `SparkResult`). Normally a stream reader
  * closes its messages when it consumes them. In order to prevent that from happening in
@@ -63,7 +64,7 @@ private[sql] class ConcatenatingArrowStreamReader(
     while (!current.hasNext && input.hasNext) {
       totalBytesRead += current.bytesRead
       current = input.next()
-      if (current.schema != getVectorSchemaRoot.getSchema) {
+      if (!ArrowUtils.sameStreamSchema(current.schema, getVectorSchemaRoot.getSchema)) {
         throw SparkException.internalError("IPC Streams have different schemas.")
       }
     }

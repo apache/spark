@@ -40,6 +40,9 @@ from pyspark.sql.types import (
     DayTimeIntervalType,
     DecimalType,
     DoubleType,
+    FileRef,
+    FileType,
+    FileTypeMode,
     FloatType,
     Geography,
     GeographyType,
@@ -99,6 +102,94 @@ def _with_timestamp_nanos_precision(
         merged[timestamp_nanos_precision_key] = str(dt.precision).encode("utf-8")
         return merged
     return metadata
+
+
+# Arrow field metadata of the ``uri`` child that tags a struct as a FILE value, and the key of the
+# tag that carries the mode of the FILE. This is the layout of the Arrow serialization of FILE in
+# ``org.apache.spark.sql.util.ArrowUtils``.
+_ARROW_FILE_TAG_KEY = b"file"
+_ARROW_FILE_TAG_VAL = b"true"
+_ARROW_FILE_MODE_KEY = b"file_mode"
+
+
+def _file_ref_dict(value: FileRef) -> Dict[str, Any]:
+    """The fields of a FILE value as a dict keyed by field name, for an Arrow struct builder."""
+    return {
+        "uri": value.uri,
+        "offset": value.offset,
+        "size": value.size,
+        "content_type": value.content_type,
+        "checksum": value.checksum,
+        "inline": value._inline,
+    }
+
+
+_FIRST_PRESENT_MAX_SLICE = 1 << 14
+
+
+def _first_present_position(is_present: Callable[[Any], Any], values: Any) -> Optional[int]:
+    """
+    The position of the first entry of ``values`` for which the vectorized ``is_present``
+    returns True, or None. It checks slices that grow fourfold up to
+    ``_FIRST_PRESENT_MAX_SLICE`` entries, so a column whose first entry is present costs one
+    lookup, leading missing entries are skipped in C, not in Python, and fewer than that many
+    entries past the first present one are checked.
+    """
+    n = len(values)
+    start, size = 0, 1
+    while start < n:
+        present = is_present(values[start : start + size])
+        if present.any():
+            return start + int(present.argmax())
+        start += size
+        size = min(size * 4, _FIRST_PRESENT_MAX_SLICE)
+    return None
+
+
+def _file_ref_column_positions(pdf: "PandasDataFrameLike") -> List[int]:
+    """
+    The positions of the columns of a pandas DataFrame whose first non-missing value is a
+    :class:`FileRef`. Only numpy object columns, and categorical columns through their
+    categories, are read. Every other column is decided from its dtype alone and never read,
+    so a sparse object column is not detected even when it holds FileRef values. Positions are
+    used because the labels of a frame need not be unique or strings.
+
+    Cost: on a frame without FileRef values, each object column is read up to its first present
+    value, so an all-missing column is read in full, in vectorized slices that grow up to
+    ``_FIRST_PRESENT_MAX_SLICE`` entries (about 7 ns per leading missing row). Only detecting FileRef columns after PyArrow's own inference
+    rejects the frame or a column would avoid that read, at the cost of handling that failure and
+    inferring again. The read is accepted.
+    """
+    import pandas as pd
+
+    positions: List[int] = []
+    if len(pdf) == 0:
+        return positions
+    for i, dtype in enumerate(pdf.dtypes):
+        if isinstance(dtype, pd.CategoricalDtype):
+            col = pdf.iloc[:, i]
+            codes = col.cat.codes.to_numpy()
+            first = _first_present_position(lambda c: c >= 0, codes)
+            if first is not None and isinstance(col.cat.categories[codes[first]], FileRef):
+                positions.append(i)
+        elif pd.api.types.is_object_dtype(dtype) and not isinstance(dtype, pd.SparseDtype):
+            values = pdf.iloc[:, i].to_numpy()
+            first = _first_present_position(lambda v: ~pd.isna(v), values)
+            if first is not None and isinstance(values[first], FileRef):
+                positions.append(i)
+    return positions
+
+
+def _without_file_refs(pdf: "PandasDataFrameLike", positions: List[int]) -> "PandasDataFrameLike":
+    """
+    A shallow copy of a pandas DataFrame in which the columns at ``positions`` are replaced by
+    all-None columns, which PyArrow can infer a type for, where it has no rule for a FileRef.
+    The caller's frame is not modified.
+    """
+    standin = pdf.copy(deep=False)
+    for i in positions:
+        standin.isetitem(i, [None] * len(pdf))
+    return standin
 
 
 def to_arrow_metadata(metadata: Optional[Dict[str, Any]] = None) -> Optional[Dict[bytes, bytes]]:
@@ -281,6 +372,25 @@ def to_arrow_type(
             ),
         ]
         arrow_type = pa.struct(fields)
+    elif isinstance(dt, FileType):
+        string_type = pa.large_string() if prefers_large_types else pa.string()
+        fields = [
+            pa.field(
+                "uri",
+                string_type,
+                nullable=True,
+                metadata={
+                    _ARROW_FILE_TAG_KEY: _ARROW_FILE_TAG_VAL,
+                    _ARROW_FILE_MODE_KEY: dt.mode.value.encode("utf-8"),
+                },
+            ),
+            pa.field("offset", pa.int64()),
+            pa.field("size", pa.int64()),
+            pa.field("content_type", string_type),
+            pa.field("checksum", string_type),
+            pa.field("inline", pa.large_binary() if prefers_large_types else pa.binary()),
+        ]
+        arrow_type = pa.struct(fields)
     else:
         raise PySparkTypeError(
             errorClass="UNSUPPORTED_DATA_TYPE_FOR_ARROW_CONVERSION",
@@ -383,6 +493,58 @@ def is_geography(at: "pa.DataType") -> bool:
         )
         for field in at
     ) and any(field.name == "srid" for field in at)
+
+
+def is_file_ref(at: "pa.DataType") -> bool:
+    """Check if a PyArrow struct data type represents a FILE value.
+
+    The check is strict: the struct has exactly the fields of :attr:`FileType.FIELDS` in order,
+    with the types of the Arrow layout of FILE, all nullable, and the ``uri`` field is tagged.
+    """
+    import pyarrow.types as types
+
+    assert types.is_struct(at)
+
+    if at.num_fields != len(FileType.FIELDS) or [f.name for f in at] != list(FileType.FIELDS):
+        return False
+    if not all(f.nullable for f in at):
+        return False
+    uri = at.field("uri")
+    if uri.metadata is None or uri.metadata.get(_ARROW_FILE_TAG_KEY) != _ARROW_FILE_TAG_VAL:
+        return False
+
+    def is_string_like(t: "pa.DataType") -> bool:
+        return (
+            types.is_string(t)
+            or types.is_large_string(t)
+            or (hasattr(types, "is_string_view") and types.is_string_view(t))
+        )
+
+    def is_binary_like(t: "pa.DataType") -> bool:
+        return (
+            types.is_binary(t)
+            or types.is_large_binary(t)
+            or (hasattr(types, "is_binary_view") and types.is_binary_view(t))
+        )
+
+    return (
+        is_string_like(uri.type)
+        and types.is_int64(at.field("offset").type)
+        and types.is_int64(at.field("size").type)
+        and is_string_like(at.field("content_type").type)
+        and is_string_like(at.field("checksum").type)
+        and is_binary_like(at.field("inline").type)
+    )
+
+
+def _file_ref_mode(at: "pa.DataType") -> FileTypeMode:
+    """The mode of a FILE struct, from the ``file_mode`` tag of its ``uri`` field."""
+    mode = at.field("uri").metadata.get(_ARROW_FILE_MODE_KEY)
+    if mode is not None:
+        for m in FileTypeMode:
+            if m.value.encode("utf-8") == mode:
+                return m
+    return FileTypeMode.UNKNOWN
 
 
 def from_arrow_type(
@@ -494,6 +656,8 @@ def from_arrow_type(
                 return GeographyType("ANY")
             else:
                 return GeographyType(srid)
+        elif is_file_ref(at):
+            return FileType(_file_ref_mode(at))
         return StructType(
             [
                 StructField(
@@ -1356,6 +1520,42 @@ def _create_converter_to_pandas(
 
             return convert_geometry
 
+        elif isinstance(dt, FileType):
+
+            def to_int(value: Any) -> Optional[int]:
+                # Without integer_object_nulls, pandas gives an int64 field that has nulls as a
+                # float: 5.0 for 5, and None for null. toPandas does not set the option; the
+                # worker's Arrow-to-pandas route does.
+                return None if value is None else int(value)
+
+            def convert_file_ref(value: Any) -> Any:
+                if value is None:
+                    return None
+                if isinstance(value, FileRef):
+                    return value
+                if (
+                    isinstance(value, dict)
+                    and "uri" in value
+                    and (value["uri"] is None or isinstance(value["uri"], str))
+                ):
+                    return FileRef(
+                        value["uri"],
+                        to_int(value.get("offset")),
+                        to_int(value.get("size")),
+                        value.get("content_type"),
+                        value.get("checksum"),
+                        value.get("inline"),
+                    )
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                    messageParameters={
+                        "expected": "FileRef or dict with 'uri'",
+                        "actualType": type(value).__name__,
+                    },
+                )
+
+            return convert_file_ref
+
         else:
             return None
 
@@ -1673,6 +1873,46 @@ def _create_converter_from_pandas(
                 return {"srid": value.srid, "wkb": value.wkb}
 
             return convert_geometry
+
+        elif isinstance(dt, FileType):
+
+            def convert_file_ref(value: Any) -> Any:
+                # PyArrow's struct builder takes a dict keyed by field name, so a FileRef
+                # becomes the dict of its fields, and a dict whose keys are all FILE field
+                # names, with or without a uri, is passed on unchanged. A scalar pandas
+                # missing marker (NaN, NaT, pd.NA) is returned as None: at the top level of
+                # the series, the null mask built from the series then makes it a NULL FILE
+                # value, and in a struct, array or map value, PyArrow stores the None as null.
+                if value is None:
+                    return None
+                if isinstance(value, dict):
+                    # PyArrow fills only the fields whose names match a key exactly and leaves
+                    # the rest NULL, so a misspelled key would silently become a NULL field.
+                    unknown = [str(k) for k in value if k not in FileType.FIELDS]
+                    if unknown:
+                        raise PySparkValueError(
+                            errorClass="MALFORMED_FILE_REF.UNKNOWN_FIELD",
+                            messageParameters={
+                                "fields": ", ".join(unknown),
+                                "expected": ", ".join(FileType.FIELDS),
+                            },
+                        )
+                    return value
+                # TODO: reject a value with neither a uri nor inline bytes with
+                # MALFORMED_FILE_REF.EMPTY_VALUE, as the pickle path does. The check is deferred.
+                if isinstance(value, FileRef):
+                    return _file_ref_dict(value)
+                if pd.api.types.is_scalar(value) and pd.isna(value):
+                    return None
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                    messageParameters={
+                        "expected": "FileRef or dict keyed by FILE field names",
+                        "actualType": type(value).__name__,
+                    },
+                )
+
+            return convert_file_ref
 
         return None
 

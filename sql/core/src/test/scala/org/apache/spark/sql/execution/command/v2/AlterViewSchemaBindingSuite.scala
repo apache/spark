@@ -17,12 +17,41 @@
 
 package org.apache.spark.sql.execution.command.v2
 
+import scala.jdk.CollectionConverters._
+
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier}
 import org.apache.spark.sql.execution.command
 import org.apache.spark.tags.DataSourceV2Test
 
 @DataSourceV2Test
 class AlterViewSchemaBindingSuite
   extends command.AlterViewSchemaBindingSuiteBase with ViewCommandSuiteBase {
+
+  override protected def storedViewProperties(name: String): Map[String, String] =
+    viewCatalog.getStoredView(Array(namespace), name).properties.asScala.toMap
+
+  override protected def setStoredQueryColumnNames(name: String, names: Seq[String]): Unit = {
+    val stored = viewCatalog.getStoredView(Array(namespace), name)
+    viewCatalog.replaceView(
+      Identifier.of(Array(namespace), name),
+      CatalogV2Util.viewInfoBuilderFrom(stored).withQueryColumnNames(names.toArray).build())
+  }
+
+  override protected def setStoredSchemaModeWithoutQueryColumnNames(
+      name: String,
+      mode: String): Unit = {
+    val stored = viewCatalog.getStoredView(Array(namespace), name)
+    viewCatalog.replaceView(
+      Identifier.of(Array(namespace), name),
+      CatalogV2Util.viewInfoBuilderFrom(stored)
+        .withSchemaMode(mode)
+        .withQueryColumnNames(Array.empty[String])
+        .build())
+  }
+
+  override protected def storedQueryColumnNames(name: String): Seq[String] =
+    Option(viewCatalog.getStoredView(Array(namespace), name).queryColumnNames)
+      .map(_.toSeq).getOrElse(Seq.empty)
 
   test("V2: catalog stores the new schema mode on View") {
     val view = s"$catalog.$namespace.v2_schema_mode"

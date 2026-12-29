@@ -36,6 +36,8 @@ import org.apache.spark.sql.catalyst.analysis.CastSupport
 import org.apache.spark.sql.catalyst.catalog.{ExternalCatalogUtils, HiveTableRelation}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.QueryPlan
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.CharVarcharReadNormalization
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.hive._
@@ -47,37 +49,55 @@ import org.apache.spark.util.Utils
 /**
  * The Hive table scan operator.  Column and partition pruning are both handled.
  *
- * @param requestedAttributes Attributes to be fetched from the Hive table.
+ * @param requestedAttributes Attributes to fetch from the Hive table, in SerDe read order.
  * @param relation The Hive table be scanned.
  * @param partitionPruningPred An optional partition pruning predicate for partitioned table.
+ * @param rowFilters Safe predicates on raw values to evaluate before normalizing the output.
+ * @param projectedAttributes The selected columns, in output order, for a normalizing scan.
  */
 private[hive]
 case class HiveTableScanExec(
     requestedAttributes: Seq[Attribute],
     relation: HiveTableRelation,
-    partitionPruningPred: Seq[Expression])(
+    partitionPruningPred: Seq[Expression],
+    rowFilters: Seq[Expression] = Nil,
+    projectedAttributes: Option[Seq[Attribute]] = None)(
     @transient private val sparkSession: SparkSession)
   extends LeafExecNode with CastSupport with SessionStateHelper {
 
   require(partitionPruningPred.isEmpty || relation.isPartitioned,
     "Partition pruning predicates only supported for partitioned tables.")
+  require(rowFilters.isEmpty || projectedAttributes.isDefined,
+    "Filtering inside a Hive scan requires an output projection.")
 
   override def conf: SQLConf = getSqlConf(sparkSession)
 
   override def nodeName: String = s"Scan hive ${relation.tableMeta.qualifiedName}"
 
+  override protected def stringArgs: Iterator[Any] = {
+    val scan = Iterator(requestedAttributes, relation, partitionPruningPred)
+    val filters = if (rowFilters.isEmpty) Iterator.empty else Iterator("Row filters:", rowFilters)
+    scan ++ filters ++ projectedAttributes.iterator.flatMap(cols => Iterator("Output:", cols))
+  }
+
   override lazy val metrics = Map(
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"))
 
-  override def producedAttributes: AttributeSet = outputSet ++
+  override def producedAttributes: AttributeSet = AttributeSet(readAttributes) ++
     AttributeSet(partitionPruningPred.flatMap(_.references))
 
   private val originalAttributes = AttributeMap(relation.output.map(a => a -> a))
 
-  override val output: Seq[Attribute] = {
-    // Retrieve the original attributes based on expression ID so that capitalization matches.
-    requestedAttributes.map(originalAttributes)
-  }
+  // Retrieve the original attributes based on expression ID so that capitalization matches.
+  private[hive] val readAttributes: Seq[Attribute] = requestedAttributes.map(originalAttributes)
+
+  override val output: Seq[Attribute] = projectedAttributes.getOrElse(readAttributes)
+
+  private[hive] val normalization: Option[CharVarcharReadNormalization] =
+    projectedAttributes.flatMap { columns =>
+      CharVarcharReadNormalization.ofRelation(relation.charVarcharReadMode,
+        columns.map(originalAttributes))
+    }
 
   // Bind all partition key attribute references in the partition pruning predicate for later
   // evaluation.
@@ -105,7 +125,7 @@ case class HiveTableScanExec(
   }
 
   @transient private lazy val hadoopReader = new HadoopTableReader(
-    output,
+    readAttributes,
     relation.partitionCols,
     tableDesc,
     sparkSession,
@@ -119,8 +139,8 @@ case class HiveTableScanExec(
   private def addColumnMetadataToConf(hiveConf: Configuration): Unit = {
     // Specifies needed column IDs for those non-partitioning columns.
     val columnOrdinals = AttributeMap(relation.dataCols.zipWithIndex)
-    val neededColumnIDs = output.flatMap(columnOrdinals.get).map(o => o: Integer)
-    val neededColumnNames = output.filter(columnOrdinals.contains).map(_.name)
+    val neededColumnIDs = readAttributes.flatMap(columnOrdinals.get).map(o => o: Integer)
+    val neededColumnNames = readAttributes.filter(columnOrdinals.contains).map(_.name)
 
     HiveShim.appendReadColumns(hiveConf, neededColumnIDs, neededColumnNames)
 
@@ -212,15 +232,37 @@ case class HiveTableScanExec(
         hadoopReader.makeRDDForPartitionedTable(prunedPartitions)
       }
     }
+    // Avoid serializing the relation, whose schema is lazy (SPARK-15649).
     val numOutputRows = longMetric("numOutputRows")
-    // Avoid to serialize MetastoreRelation because schema is lazy. (see SPARK-15649)
-    val outputSchema = schema
+    val readSchema = DataTypeUtils.fromAttributes(readAttributes)
+    val exprs = projectedAttributes.map { columns =>
+      val normalize = CharVarcharReadNormalization.refNormalizer(normalization, output)
+      BindReferences.bindReferences(columns.map(normalize), readAttributes)
+    }
+    val condition = rowFilters.reduceLeftOption(And).map(
+      BindReferences.bindReference(_, readAttributes))
     rdd.mapPartitionsWithIndexInternal { (index, iter) =>
-      val proj = UnsafeProjection.create(outputSchema)
-      proj.initialize(index)
-      iter.map { r =>
+      val copyRaw = UnsafeProjection.create(readSchema)
+      copyRaw.initialize(index)
+      val (rows, proj) = exprs match {
+        case Some(expressions) =>
+          // A SerDe need not return values of the declared types. Materialize *all* raw fields
+          // before filtering or checking CHAR/VARCHAR, as the ordinary Hive scan does.
+          val raw = iter.map(copyRaw)
+          val kept = condition.fold(raw) { expr =>
+            val predicate = Predicate.create(expr)
+            predicate.initialize(index)
+            raw.filter(predicate.eval)
+          }
+          val project = UnsafeProjection.create(expressions)
+          project.initialize(index)
+          (kept, project)
+        case None => (iter, copyRaw)
+      }
+      rows.map { row =>
+        val result = proj(row)
         numOutputRows += 1
-        proj(r)
+        result
       }
     }
   }
@@ -252,7 +294,9 @@ case class HiveTableScanExec(
       requestedAttributes.map(QueryPlan.normalizeExpressions(_, input)),
       relation.canonicalized.asInstanceOf[HiveTableRelation],
       QueryPlan.normalizePredicates(
-        filterUnusedDynamicPruningExpressions(partitionPruningPred), input))(sparkSession)
+        filterUnusedDynamicPruningExpressions(partitionPruningPred), input),
+      QueryPlan.normalizePredicates(rowFilters, input),
+      projectedAttributes.map(_.map(QueryPlan.normalizeExpressions(_, input))))(sparkSession)
   }
 
   override def otherCopyArgs: Seq[AnyRef] = Seq(sparkSession)

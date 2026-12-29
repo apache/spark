@@ -31,7 +31,7 @@ import org.apache.spark.sql.YearUDT
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.encoders.RowEncoder.{encoderFor => toRowEncoder}
-import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
+import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.{Geography => InternalGeography, Geometry => InternalGeometry}
 import org.apache.spark.sql.types._
@@ -41,6 +41,67 @@ import org.apache.spark.unsafe.types.{BinaryView, CalendarInterval, TimestampNan
 import org.apache.spark.util.MaybeNull
 
 class ArrowWriterSuite extends SparkFunSuite {
+
+  test("SPARK-62609: UUIDs keep network order and nulls through Arrow IPC") {
+    val schema = new StructType().add("id", UuidType).add("ids", ArrayType(UuidType))
+    val bytes = Array.tabulate[Byte](16)(i => (i * 17).toByte)
+    val writer = ArrowWriter.create(schema, "UTC")
+    val out = new java.io.ByteArrayOutputStream()
+    val stream = new org.apache.arrow.vector.ipc.ArrowStreamWriter(writer.root, null, out)
+    try {
+      writer.write(InternalRow(bytes, new GenericArrayData(Array[Any](bytes, null))))
+      writer.write(InternalRow(null, null))
+      writer.finish()
+      stream.start()
+      stream.writeBatch()
+      stream.end()
+    } finally {
+      stream.close()
+      writer.root.close()
+    }
+
+    val reader = new org.apache.arrow.vector.ipc.ArrowStreamReader(
+      new java.io.ByteArrayInputStream(out.toByteArray), ArrowUtils.rootAllocator)
+    try {
+      assert(reader.loadNextBatch())
+      val root = reader.getVectorSchemaRoot
+      assert(ArrowUtils.fromArrowSchema(root.getSchema) == schema)
+      val vector = root.getVector(0)
+      val expected = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+      assert(vector.getObject(0) == expected)
+      val id = new ArrowColumnVector(vector)
+      assert(id.getValueVector eq vector)
+      assert(id.getBinary(0).sameElements(bytes))
+      assert(id.isNullAt(1))
+      val ids = new ArrowColumnVector(root.getVector(1))
+      assert(ids.getArray(0).getBinary(0).sameElements(bytes))
+      assert(ids.getArray(0).isNullAt(1))
+      assert(ids.isNullAt(1))
+    } finally {
+      reader.close()
+    }
+  }
+
+  test("SPARK-62609: read and write the tagged UUID storage vector without an extension") {
+    val metadata = Map("ARROW:extension:name" -> "arrow.uuid").asJava
+    val storage = new FieldType(true, new ArrowType.FixedSizeBinary(16), null, metadata)
+    val field = new org.apache.arrow.vector.types.pojo.Field("id", storage, null)
+    val root = VectorSchemaRoot.create(
+      new org.apache.arrow.vector.types.pojo.Schema(Seq(field).asJava), ArrowUtils.rootAllocator)
+    try {
+      val writer = ArrowWriter.create(root)
+      val bytes = Array.fill[Byte](16)(-1)
+      writer.write(InternalRow(bytes))
+      writer.write(InternalRow(null))
+      writer.finish()
+      val id = new ArrowColumnVector(root.getVector(0))
+      assert(id.dataType() == UuidType)
+      assert(id.getBinary(0).sameElements(bytes))
+      assert(id.isNullAt(1))
+    } finally {
+      root.close()
+    }
+  }
 
   test("simple") {
     def check(
@@ -1023,6 +1084,115 @@ class ArrowWriterSuite extends SparkFunSuite {
     writer.root.close()
   }
 
+  test("FILE") {
+    def file(
+        uri: String,
+        offset: java.lang.Long = null,
+        size: java.lang.Long = null,
+        contentType: String = null,
+        checksum: String = null,
+        inline: Array[Byte] = null): InternalRow = InternalRow(
+      UTF8String.fromString(uri),
+      offset,
+      size,
+      UTF8String.fromString(contentType),
+      UTF8String.fromString(checksum),
+      inline)
+    def checkFile(
+        struct: InternalRow,
+        uri: String,
+        offset: java.lang.Long,
+        size: java.lang.Long,
+        contentType: String,
+        checksum: String,
+        inline: Array[Byte]): Unit = {
+      assert(struct.numFields === 6)
+      assert(struct.getUTF8String(0) === UTF8String.fromString(uri))
+      assert(if (offset == null) struct.isNullAt(1) else struct.getLong(1) === offset)
+      assert(if (size == null) struct.isNullAt(2) else struct.getLong(2) === size)
+      assert(struct.getUTF8String(3) === UTF8String.fromString(contentType))
+      assert(struct.getUTF8String(4) === UTF8String.fromString(checksum))
+      if (inline == null) assert(struct.isNullAt(5)) else assert(struct.getBinary(5) === inline)
+    }
+
+    Seq(FileType(), FileType.external).foreach { ft =>
+      Seq(false, true).foreach { largeVarTypes =>
+        val schema = new StructType().add("value", ft)
+        // GenericInternalRow input and UnsafeRow input take different paths to getStruct.
+        val rows = Seq(
+          file("s3://bucket/a.pdf", 10L, 2048L, "application/pdf", "MD5:abc", Array[Byte](1, 2)),
+          file("/data/b.txt"),
+          null,
+          file("/data/c.txt", inline = Array.empty[Byte])).map(f => InternalRow(f))
+        val unsafeRows = rows.map(r => UnsafeProjection.create(schema)(r).copy())
+        Seq(rows, unsafeRows).foreach { input =>
+          val writer = ArrowWriter.create(schema, null, largeVarTypes = largeVarTypes)
+          assert(writer.schema === schema)
+          input.foreach(writer.write)
+          writer.finish()
+
+          val reader = new ArrowColumnVector(writer.root.getFieldVectors().get(0))
+          assert(reader.dataType === ft)
+          checkFile(
+            reader.getStruct(0),
+            "s3://bucket/a.pdf",
+            10L,
+            2048L,
+            "application/pdf",
+            "MD5:abc",
+            Array[Byte](1, 2))
+          checkFile(reader.getStruct(1), "/data/b.txt", null, null, null, null, null)
+          assert(reader.isNullAt(2))
+          checkFile(reader.getStruct(3), "/data/c.txt", null, null, null, null, Array.empty[Byte])
+
+          // Reset and write again.
+          writer.reset()
+          writer.write(InternalRow(file("/data/d.txt")))
+          writer.finish()
+          val again = new ArrowColumnVector(writer.root.getFieldVectors().get(0))
+          checkFile(again.getStruct(0), "/data/d.txt", null, null, null, null, null)
+          writer.root.close()
+        }
+      }
+    }
+  }
+
+  test("nested FILE") {
+    val schema = new StructType()
+      .add("s", new StructType().add("f", FileType.external))
+      .add("a", ArrayType(FileType()))
+      .add("m", MapType(StringType, FileType.external))
+    val f = InternalRow(UTF8String.fromString("/data/b.txt"), null, null, null, null, null)
+    val writer = ArrowWriter.create(schema, null)
+    assert(writer.schema === schema)
+    writer.write(
+      InternalRow(
+        InternalRow(f),
+        new GenericArrayData(Array[Any](f, null)),
+        ArrayBasedMapData(Array[Any](UTF8String.fromString("k")), Array[Any](f))))
+    writer.write(InternalRow(InternalRow(null), null, null))
+    writer.finish()
+
+    val s = new ArrowColumnVector(writer.root.getFieldVectors().get(0))
+    assert(s.dataType === schema("s").dataType)
+    assert(
+      s.getStruct(0).getStruct(0, 6).getUTF8String(0) === UTF8String.fromString("/data/b.txt"))
+    assert(s.getStruct(1).isNullAt(0))
+    val a = new ArrowColumnVector(writer.root.getFieldVectors().get(1))
+    assert(a.dataType === ArrayType(FileType()))
+    val arr = a.getArray(0)
+    assert(arr.numElements() === 2)
+    assert(arr.getStruct(0, 6).getUTF8String(0) === UTF8String.fromString("/data/b.txt"))
+    assert(arr.isNullAt(1))
+    val m = new ArrowColumnVector(writer.root.getFieldVectors().get(2))
+    assert(m.dataType === MapType(StringType, FileType.external))
+    val map = m.getMap(0)
+    assert(
+      map.valueArray().getStruct(0, 6).getUTF8String(0) ===
+        UTF8String.fromString("/data/b.txt"))
+    writer.root.close()
+  }
+
   test("struct") {
     val schema = new StructType()
       .add("struct", new StructType().add("i", IntegerType).add("str", StringType))
@@ -1311,8 +1481,11 @@ class ArrowWriterSuite extends SparkFunSuite {
     val context = TaskContext.empty()
     try {
       intercept[IOException] {
-        ArrowWriterWrapper.createAndStartArrowWriter(new StructType().add("s", StringType),
-          "UTC", "ArrowWriterSuite", largeVarTypes = false, failingOut, context)
+        val input = new ArrowWriterWrapper.InputWriter(context)
+        input.withInputWrite {
+          input.createAndStartArrowWriter(new StructType().add("s", StringType),
+            "UTC", "ArrowWriterSuite", largeVarTypes = false, failingOut)
+        }
       }
     } finally {
       context.markTaskCompleted(None)

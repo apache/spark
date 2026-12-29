@@ -43,10 +43,11 @@ import org.apache.spark.sql.types.{ArrayType, IntegerType, MapType}
  *
  * `plus_one_over_array` is the same function re-typed as `array<T> => array<R>` and run with an
  * element-wise eval type chosen from the UDF's own flavor (see
- * [[PythonUDF.liftedElementwiseEvalType]]): the row-at-a-time UDFs share the pickle-based
- * [[org.apache.spark.api.python.PythonEvalType]]'s SQL_ARROW_ELEMENTWISE_UDF, while a scalar pandas
- * / Arrow UDF (and its iterator variant) lifts to its own element-wise type so the worker keeps
- * that flavor's batching contract.
+ * [[PythonUDF.liftedElementwiseEvalType]]): a pickled UDF and an Arrow-optimized UDF lift to
+ * [[org.apache.spark.api.python.PythonEvalType]]'s SQL_BATCHED_ELEMENTWISE_UDF and
+ * SQL_ARROW_ELEMENTWISE_UDF, so the worker applies each one's own type conversions and the call
+ * returns what it would outside the lambda, while a scalar pandas / Arrow UDF (and its iterator
+ * variant) lifts to its own element-wise type so the worker keeps that flavor's batching contract.
  * The array-at-a-time behaviour lives in the Python worker: it flattens each list column once,
  * calls the function over all elements of the batch, and re-nests by the input's offsets - one row
  * in, one row out, one Python round trip per batch.
@@ -85,8 +86,9 @@ object ExtractPythonUDFFromLambda extends Rule[LogicalPlan] {
       // rewritable - has its entire nest rewritten in one action by `rewriteNest`. Handling the
       // nest atomically means a UDF in a nested lambda is never momentarily left as a free-variable
       // `PythonUDF` that downstream could not evaluate (SPARK-48706): the rule either rewrites a
-      // nest completely or leaves it untouched for `CheckAnalysis` to reject. The gate mirrors
-      // `CheckAnalysis` exactly, so analysis accepts precisely what this rewrites.
+      // nest completely or leaves it untouched for `CheckAnalysis` to reject. CheckAnalysis
+      // and ArrowEvalPythonExec handle legacy pandas conversion of UUID arguments. Do not
+      // read that setting here, since changing it must not leave an accepted call unlifted.
       plan.transformUpWithPruning(
         _.containsAllPatterns(PYTHON_UDF, HIGH_ORDER_FUNCTION)) {
         case p =>

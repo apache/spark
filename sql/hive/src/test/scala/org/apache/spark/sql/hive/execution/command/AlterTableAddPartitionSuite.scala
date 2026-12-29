@@ -17,8 +17,12 @@
 
 package org.apache.spark.sql.hive.execution.command
 
+import org.apache.spark.SparkRuntimeException
+import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils.DEFAULT_PARTITION_NAME
 import org.apache.spark.sql.execution.command.v1
+import org.apache.spark.sql.hive.HiveUtils
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 
 /**
  * The class contains tests for the `ALTER TABLE .. ADD PARTITION` command to check
@@ -44,6 +48,29 @@ class AlterTableAddPartitionSuite
             sql(s"ALTER TABLE $t ADD PARTITION (part=2)")
           }
         }
+      }
+    }
+  }
+
+  test("SPARK-62815: check a NULL partition value against the read schema") {
+    withSQLConf(
+      HiveUtils.CONVERT_METASTORE_PARQUET.key -> "true",
+      HiveUtils.CONVERT_METASTORE_AS_NULLABLE.key -> "false",
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> StoreAssignmentPolicy.ANSI.toString) {
+      withNamespaceAndTable("ns", "tbl") { t =>
+        sql(s"CREATE TABLE $t (c INT, p INT NOT NULL) PARTITIONED BY (p) STORED AS PARQUET")
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql(s"ALTER TABLE $t ADD PARTITION (p = NULL)")
+          },
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> "\np\n"))
+        checkPartitions(t)
+      }
+      withNamespaceAndTable("ns", "tbl") { t =>
+        sql(s"CREATE TABLE $t (c INT, p INT NOT NULL) $defaultUsing PARTITIONED BY (p)")
+        sql(s"ALTER TABLE $t ADD PARTITION (p = NULL)")
+        checkPartitions(t, Map("p" -> DEFAULT_PARTITION_NAME))
       }
     }
   }

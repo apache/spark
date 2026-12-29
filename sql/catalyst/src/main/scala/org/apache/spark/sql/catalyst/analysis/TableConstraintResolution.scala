@@ -22,7 +22,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, Cast, CheckInvariant, EqualNullSafe, Expression, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, RowLevelWrite, V2WriteCommand}
 import org.apache.spark.sql.catalyst.trees.TreePattern.LAMBDA_VARIABLE
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, StoredExpressionText}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, StoredExpressionText, StoredSqlText}
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.connector.catalog.constraints.Check
 import org.apache.spark.sql.connector.write.RowLevelOperation
@@ -58,6 +58,9 @@ private[sql] class TableConstraintResolution(
   }
 
   private def buildCheckInvariant(c: Check, input: Seq[Attribute]): Expression = {
+    // TODO: A CHECK constraint added before Spark 4.4 on decimals whose common type needs more
+    // than 38 digits stored the rounding cast comparison as its predicate, so it keeps enforcing
+    // that comparison. Comparing it exactly needs the constraint to be stored again.
     Option(c.predicate()).flatMap(V2ExpressionUtils.toCatalyst) match {
       case Some(expr) => resolveCondition(toCheckInvariant(c, expr), input)
       case None if SQLConf.get.getConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT) =>
@@ -97,7 +100,9 @@ private[sql] class TableConstraintResolution(
 
   private def parseCondition(c: Check): Expression =
     StoredExpressionFunctions.qualifyBuiltinFunctions(
-      catalogManager.v1SessionCatalog.parser.parseExpression(c.predicateSql))
+      StoredSqlText.withStoredText {
+        catalogManager.v1SessionCatalog.parser.parseExpression(c.predicateSql)
+      })
 
   /**
    * For each generated column whose value was provided by the write, add a CheckInvariant that

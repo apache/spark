@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.command.v2
 
+import java.util.TimeZone
+
 import test.org.apache.spark.sql.connector.catalog.functions.JavaAverage
 import test.org.apache.spark.sql.connector.catalog.functions.JavaStrLen.JavaStrLenStaticMagic
 
@@ -237,6 +239,26 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
         "CONSTRAINT c1 CHECK (from_json(j, 'a INT').a > 1) ENFORCED NORELY")
       assert(constraint.predicateSql() == "from_json(j, 'a INT').a > 1")
       assert(constraint.predicate() == null)
+    }
+  }
+
+  test("SPARK-62678: CREATE TABLE stores the predicate of a row value comparison by its fields") {
+    // As for the comparisons of the fields written out, so that a write checks the predicate.
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      Seq(
+        "(a, b) IS NOT NULL" -> "a IS NOT NULL AND b IS NOT NULL",
+        "(a, b) <> (1, 2)" -> "NOT (a = 1 AND b = 2)").foreach { case (rowValues, fields) =>
+        val predicates = Seq(rowValues, fields).map { cond =>
+          var predicate: AnyRef = null
+          withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+            sql(s"CREATE TABLE $t (a INT, b INT, CONSTRAINT c1 CHECK ($cond)) $defaultUsing")
+            predicate = getCheckConstraint(loadTable(nonPartitionCatalog, "ns", "tbl")).predicate()
+          }
+          predicate
+        }
+        assert(predicates.head != null, rowValues)
+        assert(predicates.head == predicates(1), rowValues)
+      }
     }
   }
 
@@ -713,6 +735,56 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
     }
   }
 
+  test("SPARK-61560: Check constraint with a time-zone-dependent cast in another session time " +
+      "zone") {
+    // `CAST(ts AS DATE)` depends on the session time zone, which the V2 cast does not carry. The
+    // predicate is stored anyway: it describes the condition, and a write enforces it with the
+    // constants of this session. Stored without it, a write would re-parse `predicateSql` and read
+    // the TIMESTAMP bound in its own time zone.
+    assert(TimeZone.getDefault.getID == "America/Los_Angeles")
+    val cond = "ts <= TIMESTAMP '2024-01-01 00:00:00' AND CAST(ts AS DATE) >= DATE '2023-01-01'"
+    def checkEnforced(ddlTimeZone: String)(addConstraint: String => Unit): Unit = {
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> ddlTimeZone) {
+          addConstraint(t)
+        }
+        assert(getCheckConstraint(loadTable(nonPartitionCatalog, "ns", "tbl")).predicate() != null)
+        // The write runs in America/Los_Angeles, where the bound reads as 2024-01-01 08:00:00 UTC.
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          // 2023-12-31 12:00:00 UTC meets the bound in both zones.
+          sql(s"INSERT INTO $t VALUES (1, timestamp_seconds(1704024000))")
+          // 2024-01-01 00:30:00 UTC is beyond the bound read in UTC, but before the bound read in
+          // America/Los_Angeles. Its date in the writer's zone, 2023-12-31, meets the date
+          // conjunct.
+          val insertBeyondUtcBound = s"INSERT INTO $t VALUES (2, timestamp_seconds(1704069000))"
+          if (ddlTimeZone == "UTC") {
+            val error = intercept[SparkRuntimeException](sql(insertBeyondUtcBound))
+            assert(error.getCondition == "CHECK_CONSTRAINT_VIOLATION")
+            checkAnswer(spark.table(t).select("id"), Row(1))
+          } else {
+            sql(insertBeyondUtcBound)
+            checkAnswer(spark.table(t).select("id"), Seq(Row(1), Row(2)))
+          }
+        }
+      }
+    }
+    Seq("UTC", "America/Los_Angeles").foreach { ddlTimeZone =>
+      checkEnforced(ddlTimeZone) { t =>
+        sql(s"CREATE TABLE $t (id INT, ts TIMESTAMP, CONSTRAINT c1 CHECK ($cond)) $defaultUsing")
+      }
+      checkEnforced(ddlTimeZone) { t =>
+        sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+        sql(s"REPLACE TABLE $t (id INT, ts TIMESTAMP, CONSTRAINT c1 CHECK ($cond)) $defaultUsing")
+      }
+      checkEnforced(ddlTimeZone) { t =>
+        sql(s"CREATE TABLE $t (id INT, ts TIMESTAMP) $defaultUsing")
+        sql(s"ALTER TABLE $t ADD CONSTRAINT c1 CHECK ($cond)")
+      }
+    }
+  }
+
   test("SPARK-60032: Check constraint added by ALTER TABLE under the legacy config") {
     withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
       sql(s"CREATE TABLE $t (id INT, ts TIMESTAMP) $defaultUsing")
@@ -983,6 +1055,27 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
           }
         } finally {
           sql("DROP TEMPORARY FUNCTION upper")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62157: OBJECT constructor of a check constraint is not shadowed") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.PATH_ENABLED.key -> "false") {
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+        sql(s"ALTER TABLE $t ADD CONSTRAINT c1 CHECK (typeof(object('a', id)) = 'object<a:int>')")
+        spark.udf.register("object", (_: String, _: Int) => "shadow")
+        try {
+          withSQLConf(SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "first") {
+            checkAnswer(sql("SELECT object('a', 1)"), Row("shadow"))
+            sql(s"INSERT INTO $t VALUES (1)")
+            checkAnswer(spark.table(t), Row(1))
+          }
+        } finally {
+          sql("DROP TEMPORARY FUNCTION object")
         }
       }
     }
@@ -2394,6 +2487,46 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
     val catalogKey = s"spark.sql.catalog.$catalog"
     assert(StoredExpressionText.fixedConf(SQLConf.get).getConfString(catalogKey) ==
       SQLConf.get.getConfString(catalogKey))
+  }
+
+  test("SPARK-62156: a constraint with case-sensitive OBJECT attributes is read in any session") {
+    Seq("true", "false").foreach { useCurrentConfigs =>
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT.key -> useCurrentConfigs) {
+        withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+          sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+          // The constraint has only the text of its condition, as in a catalog that stores no
+          // connector expression.
+          val check = Constraint.check("c1")
+            .predicateSql("id > 0 AND CAST(NULL AS OBJECT<x: INT, X: INT>) IS NULL").build()
+          spark.sessionState.catalogManager.catalog(nonPartitionCatalog).asInstanceOf[TableCatalog]
+            .alterTable(Identifier.of(Array("ns"), "tbl"), TableChange.addConstraint(check, null))
+          sql(s"INSERT INTO $t VALUES (1)")
+          val e = intercept[SparkRuntimeException](sql(s"INSERT INTO $t VALUES (-1)"))
+          assert(e.getCondition == "CHECK_CONSTRAINT_VIOLATION")
+          checkAnswer(spark.table(t), Row(1))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62156: constraint mentioning object keeps session case sensitivity for regex") {
+    withSQLConf(
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.SUPPORT_QUOTED_REGEX_COLUMN_NAME.key -> "true",
+        SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT.key -> "true") {
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+        val check = Constraint.check("c1")
+          .predicateSql("size(array(`(ID)`)) = 1 OR 'object' = 'x'").build()
+        spark.sessionState.catalogManager.catalog(nonPartitionCatalog).asInstanceOf[TableCatalog]
+          .alterTable(Identifier.of(Array("ns"), "tbl"), TableChange.addConstraint(check, null))
+        sql(s"INSERT INTO $t VALUES (1)")
+        checkAnswer(spark.table(t), Row(1))
+      }
+    }
   }
 
   test("SPARK-61893: a writer with first-class CHAR/VARCHAR types reads a constraint") {

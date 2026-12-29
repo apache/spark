@@ -17,12 +17,17 @@
 
 package org.apache.spark.sql.catalyst.plans.logical
 
+import java.util.Locale
+
+import scala.collection.mutable
+
 import org.apache.spark.sql.catalyst.{AliasIdentifier, InternalRow, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{Analyzer, AnsiStringPromotionTypeCoercion, AnsiTypeCoercion, MultiInstanceRelation, Resolver, TypeCoercion, TypeCoercionBase, UnresolvedException, UnresolvedUnaryNode, WidenStatefulOpNullability}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable}
 import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_STORING_ANALYZED_PLAN
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, TypedImperativeAggregate}
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning, ShufflePartitionIdPassThrough, SinglePartition}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -120,9 +125,21 @@ object Project {
   val hiddenOutputTag: TreeNodeTag[Seq[Attribute]] = TreeNodeTag[Seq[Attribute]]("hidden_output")
 
   def matchSchema(plan: LogicalPlan, schema: StructType, conf: SQLConf): Project = {
+    matchSchema(plan, schema, conf, allowTimePrecisionNarrowing = false)
+  }
+
+  private[sql] def matchSchema(
+      plan: LogicalPlan,
+      schema: StructType,
+      conf: SQLConf,
+      allowTimePrecisionNarrowing: Boolean): Project = {
     assert(plan.resolved)
-    val projectList =
-      reorderFields(plan.output.map(a => (a.name, a)), schema.fields.toImmutableArraySeq, Nil, conf)
+    val projectList = reorderFields(
+      plan.output.map(a => (a.name, a)),
+      schema.fields.toImmutableArraySeq,
+      Nil,
+      conf,
+      allowTimePrecisionNarrowing)
     Project(projectList, plan)
   }
 
@@ -131,7 +148,8 @@ object Project {
       columnPath: Seq[String],
       dt: DataType,
       nullable: Boolean,
-      conf: SQLConf): Expression = {
+      conf: SQLConf,
+      allowTimePrecisionNarrowing: Boolean): Expression = {
     if (col.nullable && !nullable) {
       throw QueryCompilationErrors.nullableColumnOrFieldError(columnPath)
     }
@@ -147,7 +165,8 @@ object Project {
           }.toImmutableArraySeq,
           expected.fields.toImmutableArraySeq,
           columnPath,
-          conf)
+          conf,
+          allowTimePrecisionNarrowing)
         if (col.nullable) {
           If(IsNull(col), Literal(null, dt), CreateStruct(newFields))
         } else {
@@ -160,7 +179,8 @@ object Project {
         }
         val param = NamedLambdaVariable("x", et, containsNull)
         val reconciledElement = reconcileColumnType(
-          param, columnPath :+ "element", expected.elementType, expected.containsNull, conf)
+          param, columnPath :+ "element", expected.elementType,
+          expected.containsNull, conf, allowTimePrecisionNarrowing)
         val func = LambdaFunction(reconciledElement, Seq(param))
         ArrayTransform(col, func)
 
@@ -171,14 +191,23 @@ object Project {
         val keyParam = NamedLambdaVariable("key", kt, nullable = false)
         val valueParam = NamedLambdaVariable("value", vt, valueContainsNull)
         val reconciledKey = reconcileColumnType(
-          keyParam, columnPath :+ "key", expected.keyType, false, conf)
+          keyParam, columnPath :+ "key", expected.keyType, false, conf, allowTimePrecisionNarrowing)
         val reconciledValue = reconcileColumnType(
-          valueParam, columnPath :+ "value", expected.valueType, expected.valueContainsNull, conf)
+          valueParam, columnPath :+ "value", expected.valueType,
+          expected.valueContainsNull, conf, allowTimePrecisionNarrowing)
         val keyFunc = LambdaFunction(reconciledKey, Seq(keyParam))
         val valueFunc = LambdaFunction(reconciledValue, Seq(valueParam))
         val newKeys = ArrayTransform(MapKeys(col), keyFunc)
         val newValues = ArrayTransform(MapValues(col), valueFunc)
         MapFromArrays(newKeys, newValues)
+
+      case (from: TimeType, to: TimeType)
+          if allowTimePrecisionNarrowing && from.precision > to.precision =>
+        storeAssignCast(col, from, to, conf)
+
+      case (from: SqlObjectType, to: SqlObjectType)
+          if UpCastRule.onlyWidensNullability(from, to) =>
+        storeAssignCast(col, from, addFieldMetadata(from, to), conf)
 
       case (other, target) =>
         if (other == target) {
@@ -188,6 +217,28 @@ object Project {
         } else {
           throw QueryCompilationErrors.invalidColumnOrFieldDataTypeError(columnPath, other, target)
         }
+    }
+  }
+
+  /**
+   * Returns `to` with the metadata of the fields of `from` that `to` does not overwrite, like
+   * `createNewColumn` does for a column. The two types differ only in metadata and nullability.
+   */
+  private def addFieldMetadata(from: DataType, to: DataType): DataType = {
+    def addToFields(from: Array[StructField], to: Array[StructField]): Array[StructField] =
+      from.zip(to).map { case (f, t) =>
+        val metadata =
+          new MetadataBuilder().withMetadata(f.metadata).withMetadata(t.metadata).build()
+        t.copy(dataType = addFieldMetadata(f.dataType, t.dataType), metadata = metadata)
+      }
+    (from, to) match {
+      case (SqlObjectType(f), SqlObjectType(t)) => SqlObjectType(addToFields(f, t))
+      case (StructType(f), StructType(t)) => StructType(addToFields(f, t))
+      case (ArrayType(f, _), ArrayType(t, containsNull)) =>
+        ArrayType(addFieldMetadata(f, t), containsNull)
+      case (MapType(fk, fv, _), MapType(tk, tv, valueContainsNull)) =>
+        MapType(addFieldMetadata(fk, tk), addFieldMetadata(fv, tv), valueContainsNull)
+      case _ => to
     }
   }
 
@@ -226,7 +277,8 @@ object Project {
       fields: Seq[(String, Expression)],
       expected: Seq[StructField],
       columnPath: Seq[String],
-      conf: SQLConf): Seq[NamedExpression] = {
+      conf: SQLConf,
+      allowTimePrecisionNarrowing: Boolean): Seq[NamedExpression] = {
     expected.map { f =>
       val matched = fields.filter(field => conf.resolver(field._1, f.name))
       if (matched.isEmpty) {
@@ -257,7 +309,7 @@ object Project {
 
         val newColumnPath = columnPath :+ matched.head._1
         val newColumnExpr = reconcileColumnType(
-          columnExpr, newColumnPath, f.dataType, f.nullable, conf)
+          columnExpr, newColumnPath, f.dataType, f.nullable, conf, allowTimePrecisionNarrowing)
         createNewColumn(newColumnExpr, f.name, f.metadata, originalMetadata)
       }
     }
@@ -313,6 +365,11 @@ case class DataFrameDropColumns(dropList: Seq[Expression], child: LogicalPlan) e
  *                             only in the exploded data and not in the original array. before this
  *                             optimization the array got duplicated for each of its elements,
  *                             causing O(n^^2) memory consumption. (see [SPARK-21657])
+ *                             The analyzer sets it for the Generate of GAP FILL, whose generator
+ *                             is `GapFillRows`, so that only the PARTITION BY columns pass
+ *                             through: each row that GAP FILL adds is joined with the passed
+ *                             columns of the input row it is made from. A rule that recomputes it
+ *                             must still pass only the PARTITION BY columns through.
  * @param outer when true, each input row will be output at least once, even if the output of the
  *              given `generator` is empty.
  * @param qualifier Qualifier for the attributes of generator(UDTF)
@@ -506,17 +563,196 @@ object Union {
 
   // updating nullability to make all the children consistent
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
+    val mergeVarchar = mergesVarcharTypes(SQLConf.get)
+    // A declared type parses the same way for every column of one call, so parse it only once.
+    val parsedTypes = mutable.HashMap.empty[String, Option[DataType]]
     childOutputs.transpose.map { attrs =>
       val firstAttr = attrs.head
       val nullable = attrs.exists(_.nullable)
       val newDt = attrs.map(_.dataType).reduce(StructType.unionLikeMerge)
-      if (firstAttr.dataType == newDt) {
+      val merged = if (firstAttr.dataType == newDt) {
         firstAttr.withNullability(nullable)
       } else {
         AttributeReference(firstAttr.name, newDt, nullable, firstAttr.metadata)(
           firstAttr.exprId, firstAttr.qualifier)
       }
+      if (mergeVarchar) mergeVarcharTypes(attrs, merged, parsedTypes) else merged
     }
+  }
+
+  /**
+   * Whether a union merges the declared VARCHAR types of its children. VARCHAR is a STRING whose
+   * declared type is in its metadata only in the default mode. With first-class CHAR/VARCHAR
+   * types the declared types are data types, which the merge leaves alone.
+   */
+  def mergesVarcharTypes(conf: SQLConf): Boolean =
+    !conf.getConf(SQLConf.LEGACY_UNION_VARCHAR_FIRST_CHILD_LENGTH) &&
+      !conf.charVarcharFirstClassTypes
+
+  /**
+   * The metadata to keep on the cast that union type coercion adds to a child's column, or None.
+   * A cast that changes only nullability keeps the column's values, so it keeps the declared type
+   * and the union keys that the merge reads. Without them a column that needs no other change
+   * would lose its declared type only because another column of the union needs a cast, and the
+   * optimizer, which later removes such a cast, would give the union a different declared type.
+   */
+  def coercionCastMetadata(attr: Attribute, targetType: DataType): Option[Metadata] = {
+    import CharVarcharUtils._
+    val keys = Seq(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, UNION_FIRST_SELECT_TYPE_METADATA_KEY,
+      UNION_VARCHAR_NOT_WIDENED_METADATA_KEY)
+    if (mergesVarcharTypes(SQLConf.get) &&
+        attr.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) &&
+        DataType.equalsIgnoreNullability(attr.dataType, targetType)) {
+      val builder = new MetadataBuilder()
+      keys.filter(attr.metadata.contains).foreach { key =>
+        if (key == UNION_VARCHAR_NOT_WIDENED_METADATA_KEY) {
+          builder.putBoolean(key, attr.metadata.getBoolean(key))
+        } else {
+          builder.putString(key, attr.metadata.getString(key))
+        }
+      }
+      Some(builder.build())
+    } else {
+      None
+    }
+  }
+
+  /**
+   * The output of a union takes the metadata of its first child, which holds the declared type
+   * of a CHAR or VARCHAR column. When every SELECT of the union declares a VARCHAR type, and the
+   * declared types differ only in VARCHAR lengths, this gives the output the widest length at
+   * each position. Otherwise, for example when a SELECT returns a STRING, a CHAR or a NULL
+   * literal, the output keeps the first SELECT's declared type, as before.
+   *
+   * SQL and Spark Connect build `a UNION ALL b UNION ALL c` as nested unions, while classic
+   * `Dataset.union` and CombineUnions build one union, so the result must not depend on the
+   * nesting. A union's output carries two internal keys for an enclosing union: the first
+   * SELECT's declared type when the merge widened it, which an enclosing union that cannot widen
+   * restores, and a mark when the merge could not widen, which makes an enclosing union keep the
+   * first SELECT's declared type too.
+   *
+   * TODO: Tables and views created from a union store only its declared type, so a
+   * union over them widens it even when it came from a union that could not widen. A Data
+   * Source V2 write of a widened union always checks the lengths, so such a union cannot store
+   * longer values, see V2WriteCommand.areCompatible.
+   */
+  private def mergeVarcharTypes(
+      attrs: Seq[Attribute],
+      merged: Attribute,
+      parsedTypes: mutable.Map[String, Option[DataType]]): Attribute = {
+    import CharVarcharUtils._
+    // The union keys are set only together with a declared type, so a column without any
+    // declared type, the common case, has nothing to merge.
+    if (!attrs.exists(_.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))) {
+      return merged
+    }
+    val declared = attrs.map(a => getRawTypeString(a.metadata))
+    val distinct = declared.distinct
+    val notWidened = attrs.exists(_.metadata.contains(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY))
+    if (!notWidened && distinct.size == 1) {
+      // The same declared type in every child: the first child's metadata is right.
+      return merged
+    }
+    val first = attrs.head.metadata
+    val firstSelect = if (first.contains(UNION_FIRST_SELECT_TYPE_METADATA_KEY)) {
+      Some(first.getString(UNION_FIRST_SELECT_TYPE_METADATA_KEY))
+    } else {
+      declared.head
+    }
+    def hasVarchar(t: String): Boolean = t.toLowerCase(Locale.ROOT).contains("varchar")
+    val widest = if (notWidened || !distinct.forall(_.exists(hasVarchar))) {
+      None
+    } else {
+      widestVarcharType(distinct.flatten, merged.dataType, parsedTypes)
+    }
+    val builder = new MetadataBuilder().withMetadata(first)
+      .remove(UNION_FIRST_SELECT_TYPE_METADATA_KEY)
+      .remove(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY)
+    (widest, firstSelect) match {
+      case (Some(w), Some(t)) if w.catalogString != t =>
+        builder.putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, w.catalogString)
+          .putString(UNION_FIRST_SELECT_TYPE_METADATA_KEY, t)
+      case (_, Some(t)) =>
+        builder.putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, t)
+        if (widest.isEmpty && hasVarchar(t)) {
+          builder.putBoolean(UNION_VARCHAR_NOT_WIDENED_METADATA_KEY, true)
+        }
+      case (_, None) =>
+        builder.remove(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)
+    }
+    val metadata = builder.build()
+    if (metadata == merged.metadata) merged else merged.withMetadata(metadata)
+  }
+
+  // A top-level VARCHAR without a collation, as catalogString writes it.
+  private val PLAIN_VARCHAR = "varchar\\((\\d+)\\)".r
+
+  /**
+   * The widest of the given distinct declared types, in the order of the children, or None if
+   * they cannot be widened to one type. Plain top-level VARCHAR types, the common case, need no
+   * parsing, because the union's output is computed again for each union node that analysis and
+   * optimization create, and on every read when spark.sql.lazySetOperatorOutput.enabled is false;
+   * other types are parsed once per merge call. The widest type must be the union output's data
+   * type once CHAR/VARCHAR are replaced with STRING, which also rejects a type that the parser
+   * reads differently in this session, such as a TIMESTAMP field under
+   * spark.sql.timestampType=TIMESTAMP_NTZ.
+   *
+   * TODO: Declared types other than plain VARCHAR are parsed again for each union node that
+   * analysis and optimization create, which slows the analysis of long union chains over nested
+   * or collated VARCHAR types. Merging declared strings that differ only in their VARCHAR lengths
+   * without the parser, or caching parsed types by the string and the settings the type parser
+   * reads, such as spark.sql.timestampType, would avoid it.
+   */
+  private def widestVarcharType(
+      declared: Seq[String],
+      outputType: DataType,
+      parsedTypes: mutable.Map[String, Option[DataType]]): Option[DataType] = {
+    val plainLengths = declared.collect { case PLAIN_VARCHAR(n) => n.toInt }
+    val widest = if (plainLengths.length == declared.length) {
+      Some(VarcharType(plainLengths.max))
+    } else {
+      val parsed = declared.map { t =>
+        parsedTypes.getOrElseUpdate(t, try {
+          Some(CharVarcharUtils.parseRawType(t))
+        } catch {
+          // catalogString leaves struct field names unquoted, so names with special characters
+          // (for example `a.b`) cannot be parsed back.
+          case _: ParseException => None
+        })
+      }
+      parsed.reduce { (a, b) =>
+        for (x <- a; y <- b; wider <- widerVarcharType(x, y)) yield wider
+      }
+    }
+    widest.filter { wider =>
+      DataType.equalsIgnoreNullability(
+        CharVarcharUtils.replaceCharVarcharWithString(wider), outputType)
+    }
+  }
+
+  /**
+   * The type with the widest VARCHAR length of two declared types, or None. At each VARCHAR
+   * position it takes the larger length when both types have the same effective collation there.
+   * It pairs struct fields by position and keeps the first type's field names, combines the
+   * nullability of array elements, map values and struct fields, and returns None when any other
+   * part differs.
+   */
+  private def widerVarcharType(a: DataType, b: DataType): Option[DataType] = (a, b) match {
+    case (x: VarcharType, y: VarcharType) if x.collationId == y.collationId =>
+      Some(if (x.length >= y.length) x else x.copy(length = y.length))
+    case (ArrayType(e1, n1), ArrayType(e2, n2)) =>
+      widerVarcharType(e1, e2).map(ArrayType(_, n1 || n2))
+    case (MapType(k1, v1, n1), MapType(k2, v2, n2)) =>
+      for (k <- widerVarcharType(k1, k2); v <- widerVarcharType(v1, v2))
+        yield MapType(k, v, n1 || n2)
+    case (StructType(f1), StructType(f2)) if f1.length == f2.length =>
+      val fields = f1.zip(f2).map { case (x, y) =>
+        widerVarcharType(x.dataType, y.dataType).map(dt =>
+          x.copy(dataType = dt, nullable = x.nullable || y.nullable))
+      }
+      if (fields.forall(_.isDefined)) Some(StructType(fields.flatten)) else None
+    case _ if a == b => Some(a)
+    case _ => None
   }
 }
 
@@ -2784,7 +3020,9 @@ object LateralJoin {
  *                                  streaming side, or built with
  *                                  spark.sql.legacy.asOfJoin.keepBothUsingColumns, is not
  *                                  marked, and `AsOfJoin.keepBothUsingColumns` clears the mark
- *                                  of each join it restores.
+ *                                  of each join it restores. The canonical form leaves the mark
+ *                                  out, so it is read on the analyzed plan, before a cache
+ *                                  replaces any part of it.
  */
 case class AsOfJoin(
     left: LogicalPlan,
@@ -2811,6 +3049,21 @@ case class AsOfJoin(
     s"Unsupported as-of join type $joinType")
 
   override protected def stringArgs: Iterator[Any] = super.stringArgs.take(5)
+
+  // The mark changes neither the rows nor the columns of the join, so it does not keep a SQL ASOF
+  // JOIN USING and the same DataFrame join on column names from sharing a cache. Once the match
+  // condition is materialized, `asOfCondition` says whether exact matches count, so the canonical
+  // form leaves out `allowExactMatches` as well; a SQL join keeps it true even for `>` and `<`.
+  // With the sort-merge as-of join off, the batch DataFrame join takes another execution
+  // strategy, so the two still do not share one.
+  override protected def doCanonicalize(): LogicalPlan = {
+    val join = super.doCanonicalize().asInstanceOf[AsOfJoin]
+    val materialized = join.matchLeftOperand.isEmpty && join.matchOperator.isEmpty &&
+      join.matchRightOperand.isEmpty
+    join.copy(
+      fromDataFrameUsingColumns = false,
+      allowExactMatches = materialized || join.allowExactMatches)
+  }
 
   override def output: Seq[Attribute] =
     AsOfJoin.computeOutput(joinType, left.output, right.output)
@@ -2873,7 +3126,14 @@ object AsOfJoin extends PredicateHelper {
     val residuals =
       new scala.collection.mutable.ArrayBuffer[Expression]()
 
+    // OBJECT values are not join keys yet, also when nested in another type (SPARK-62163).
+    def hasObjectType(e: Expression): Boolean = e match {
+      case c: Cast => TypeUtils.hasObjectType(c.dataType)
+      case _ => e.resolved && TypeUtils.hasObjectType(e.dataType)
+    }
     splitConjunctivePredicates(condition).foreach {
+      case e @ EqualTo(l, r) if hasObjectType(l) || hasObjectType(r) =>
+        residuals += e
       case EqualTo(l, r)
           if l.references.subsetOf(left.outputSet) &&
             r.references.subsetOf(right.outputSet) =>
@@ -2921,8 +3181,8 @@ object AsOfJoin extends PredicateHelper {
    * filter that names hidden right keys of two joins through their DataFrames, since that
    * Project is removed only when all of its joins are restored; a cache entry built from the
    * DataFrame of such a join then no longer matches it either. Every other join keeps its Project
-   * with one column per name and its mark, so a cache entry built from its DataFrame still
-   * matches it. The checks that keep the plan as it is still look at every join of the plan.
+   * with one column per name and its mark, so a cache entry of the same join still matches it.
+   * The checks that keep the plan as it is still look at every join of the plan.
    */
   def keepBothUsingColumns(
       plan: LogicalPlan,
@@ -3277,7 +3537,10 @@ object AsOfJoin extends PredicateHelper {
 
     def isValidOperandType(dataType: DataType): Boolean = RowOrdering.isOrderable(dataType)
 
-    /** Whether the `>=` this join builds can compare the two operands. */
+    /**
+     * Whether the `>=` this join builds can compare the two operands. OBJECT operands need the
+     * same type here, although `>=` also compares OBJECTs whose attribute types differ.
+     */
     def areOperandsCompatible(leftType: DataType, rightType: DataType): Boolean = {
       if (!isValidOperandType(leftType) || !isValidOperandType(rightType)) {
         false

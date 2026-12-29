@@ -22,7 +22,7 @@ import org.apache.spark.sql.Row
 class DeltaBasedNoMetadataColumnUpdateTableSuite extends UpdateTableSuiteBase
   with ColumnUpdateTableSharedTests {
 
-  override protected def deltaUpdate: Boolean = true
+  override protected def deltaBasedUpdate: Boolean = true
 
   override protected def extraTableProps: java.util.Map[String, String] = {
     val props = new java.util.HashMap[String, String]()

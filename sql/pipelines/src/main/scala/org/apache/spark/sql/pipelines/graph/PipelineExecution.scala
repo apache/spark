@@ -46,6 +46,9 @@ class PipelineExecution(context: PipelineUpdateContext) {
   def startPipeline(): Unit = synchronized {
     // Initialize the graph.
     val resolvedGraph = resolveGraph()
+    // Reject FILE columns that a table cannot store before State.reset rolls any checkpoint, so a
+    // rejected update leaves every table and checkpoint as it was.
+    DatasetManager.validateFileTypeUsage(resolvedGraph, context)
     if (context.fullRefreshTables.nonEmpty) {
       State.reset(resolvedGraph, context)
     }

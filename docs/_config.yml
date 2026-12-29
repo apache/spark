@@ -25,6 +25,11 @@ SCALA_BINARY_VERSION: "2.13"
 SCALA_VERSION: "2.13.18"
 SPARK_ISSUE_TRACKER_URL: https://issues.apache.org/jira/browse/SPARK
 SPARK_GITHUB_URL: https://github.com/apache/spark
+# Base URL for links to the main Spark website and /static/versions.json.
+# Kept absolute so published docs work on spark.apache.org, archive.apache.org,
+# RC staging on dist.apache.org, standalone local builds, and file://.
+# Combined local previews can override this to "" via an extra --config file.
+SPARK_WEBSITE_URL: https://spark.apache.org
 # The DocSearch index is maintained by the Algolia crawler at https://crawler.algolia.com/.
 # The crawler indexes only https://spark.apache.org/docs/latest/ and tags every page with
 # `version:latest`. All release branches share this single index, so `facetFilters` stays

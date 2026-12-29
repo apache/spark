@@ -19,14 +19,20 @@ package org.apache.spark.sql.artifact
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.zip.{ZipEntry, ZipOutputStream}
 
 import scala.collection.mutable.ArrayBuffer
+import scala.jdk.CollectionConverters._
 
-import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
+import org.apache.spark.{JobArtifactSet, JobArtifactState, SparkConf, SparkException, SparkRuntimeException}
+import org.apache.spark.executor.ExecutorClassLoader
 import org.apache.spark.metrics.source.CodegenMetrics
 import org.apache.spark.sql.{AnalysisException, Artifact}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.execution.{SparkPlan, SparkStrategy}
+import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, QueryExecutionThread, StreamExecution, StreamingQueryWrapper}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -379,6 +385,33 @@ class ArtifactManagerSuite extends SharedSparkSession {
     session3.artifactManager.withResources {
       val result3 = session3.range(10).select(udf3(col("id").cast("string"))).collect()
       assert(result3.forall(_.getString(0).contains("Ahri")))
+    }
+  }
+
+  test("SPARK-62823: Executors load the classes of a session remotely only after a class file " +
+    "is added to it") {
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ALWAYS_APPLY_CLASSLOADER.key, false)
+    import session.implicits._
+    val hasExecutorClassLoader = session.range(1).map { _ =>
+      Iterator.iterate(Thread.currentThread.getContextClassLoader)(_.getParent)
+        .takeWhile(_ != null).exists(_.isInstanceOf[ExecutorClassLoader])
+    }.head()
+    assert(!hasExecutorClassLoader)
+
+    val copyDir = Utils.createTempDir().toPath
+    Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+    session.artifactManager.addArtifact(
+      Paths.get("classes/Hello.class"), copyDir.resolve("Hello.class"), None)
+    val hello = session.artifactManager.classloader
+      .loadClass("Hello")
+      .getDeclaredConstructor(classOf[String])
+      .newInstance("Talon")
+      .asInstanceOf[String => String]
+    val helloUdf = org.apache.spark.sql.functions.udf(hello)
+    session.artifactManager.withResources {
+      val result = session.range(1).select(helloUdf(col("id").cast("string"))).collect()
+      assert(result.head.getString(0) == "Hello Talon! Nice to meet you!")
     }
   }
 
@@ -847,6 +880,64 @@ class ArtifactManagerSuite extends SharedSparkSession {
       assert(count4 == count3,
         s"$msg: codegen should not happen again as classloader is not changed")
     }
+  }
+
+  /**
+   * Runs one micro-batch of a streaming query of `session`, and returns the query with the
+   * artifact states that its stream thread saw while it planned the batch.
+   */
+  private def artifactStatesWhilePlanningStream(
+      session: SparkSession): (StreamExecution, Seq[Option[JobArtifactState]]) = {
+    import testImplicits._
+    val states = new ConcurrentLinkedQueue[Option[JobArtifactState]]()
+    object RecordArtifactState extends SparkStrategy {
+      override def apply(plan: LogicalPlan): Seq[SparkPlan] = {
+        if (Thread.currentThread().isInstanceOf[QueryExecutionThread]) {
+          states.add(JobArtifactSet.getCurrentJobArtifactState)
+        }
+        Nil
+      }
+    }
+    session.experimental.extraStrategies = RecordArtifactState :: Nil
+    val input = MemoryStream[Int](session)
+    val query = input.toDF().writeStream.format("noop").start()
+    try {
+      input.addData(1)
+      query.processAllAvailable()
+    } finally {
+      query.stop()
+    }
+    (query.asInstanceOf[StreamingQueryWrapper].streamingQuery, states.asScala.toSeq)
+  }
+
+  test("SPARK-61959: Streaming query plans its batches with the artifact state of its session") {
+    val session = spark.newSession()
+    session.conf.set(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, "true")
+    val (query, states) = artifactStatesWhilePlanningStream(session)
+    // The batches run in a clone of the session, which has its own copy of the artifacts.
+    val streamState = query.sparkSessionForStream.artifactManager.state
+    assert(streamState.uuid !== session.sessionUUID)
+    assert(states.nonEmpty)
+    assert(states.forall(_.contains(streamState)), states)
+  }
+
+  test("SPARK-61959: Streaming query plans with no artifact state without propagation") {
+    val session = spark.newSession()
+    session.conf.set(SQLConf.STREAMING_PROPAGATE_ARTIFACT_STATE_ENABLED.key, "false")
+    val (query, states) = artifactStatesWhilePlanningStream(session)
+    // The previous behavior: the stream thread has no artifact state, even with isolation on.
+    assert(query.sparkSessionForStream.artifactManager.state !== null)
+    assert(states.nonEmpty)
+    assert(states.forall(_.isEmpty), states)
+  }
+
+  test("SPARK-61959: Streaming query without artifact isolation plans with no artifact state") {
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ENABLED.key, "false")
+    val (query, states) = artifactStatesWhilePlanningStream(session)
+    assert(query.sparkSessionForStream.artifactManager.state === null)
+    assert(states.nonEmpty)
+    assert(states.forall(_.isEmpty), states)
   }
 }
 

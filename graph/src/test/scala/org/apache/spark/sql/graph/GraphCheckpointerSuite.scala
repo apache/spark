@@ -192,6 +192,24 @@ class GraphCheckpointerSuite
     }
   }
 
+  test("parquet: apply prefers the given workDir to the configuration") {
+    withTempDir { confDir =>
+      withTempDir { givenDir =>
+        withSQLConf(GraphConf.WORK_DIR.key -> confDir.getCanonicalPath) {
+          val checkpointer = ParquetCheckpointer(spark, "test", Some(givenDir.getCanonicalPath))
+          try {
+            checkpointer.push(ids(1), "a")
+            assert(givenDir.list().exists(_.startsWith("test-")))
+            assert(confDir.list().isEmpty)
+          } finally {
+            checkpointer.close()
+          }
+          assert(givenDir.list().isEmpty)
+        }
+      }
+    }
+  }
+
   test("parquet: removed checkpoints are deleted in order") {
     withParquet { (checkpointer, dir) =>
       Seq("a", "b", "c", "d").foreach(checkpointer.push(ids(1), _))

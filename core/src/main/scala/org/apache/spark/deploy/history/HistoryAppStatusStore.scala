@@ -17,8 +17,7 @@
 
 package org.apache.spark.deploy.history
 
-import org.apache.spark.{SparkConf, SparkContext}
-import org.apache.spark.executor.ExecutorLogUrlHandler
+import org.apache.spark.{LogUrlHandler, SparkConf, SparkContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.History._
 import org.apache.spark.status.AppStatusStore
@@ -55,10 +54,10 @@ private[spark] class HistoryAppStatusStore(
   private val hasCustomLogUrlPattern: Boolean =
     logUrlPattern.nonEmpty || driverLogUrlPattern.nonEmpty
 
-  private val logUrlHandler = new ExecutorLogUrlHandler(logUrlPattern, CUSTOM_EXECUTOR_LOG_URL.key)
+  private val logUrlHandler = new LogUrlHandler(logUrlPattern, CUSTOM_EXECUTOR_LOG_URL.key)
 
   private val driverLogUrlHandler =
-    new ExecutorLogUrlHandler(driverLogUrlPattern, CUSTOM_DRIVER_LOG_URL.key)
+    new LogUrlHandler(driverLogUrlPattern, CUSTOM_DRIVER_LOG_URL.key)
 
   override def executorList(activeOnly: Boolean): Seq[v1.ExecutorSummary] = {
     val execList = super.executorList(activeOnly)
@@ -91,8 +90,10 @@ private[spark] class HistoryAppStatusStore(
     // Not every cluster manager records log urls for the driver, and driver attributes are only
     // recorded together with them. APP_ID from the application info is provided only if the
     // driver recorded no log urls, so that log urls the cluster manager recorded (e.g. in YARN or
-    // standalone cluster mode) are never replaced by a link that only the application ID could
-    // fill. Recorded attributes always take precedence over the provided APP_ID.
+    // standalone cluster mode) are not replaced by a link that only the application ID could
+    // fill, unless the recorded attributes include APP_ID (e.g. on Kubernetes with
+    // spark.ui.custom.driver.log.url). Recorded attributes always take precedence over the
+    // provided APP_ID.
     val attributes = if (exec.executorLogs.isEmpty) {
       Map("APP_ID" -> appInfo.id) ++ exec.attributes
     } else {

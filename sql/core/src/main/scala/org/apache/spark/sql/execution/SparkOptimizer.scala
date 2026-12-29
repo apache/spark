@@ -24,8 +24,8 @@ import org.apache.spark.sql.catalyst.optimizer._
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.execution.datasources.{MarkSingleTaskExecution, PruneFileSourcePartitions, PullOutVariantExtractions, PushVariantIntoScan, SchemaPruning, V1Writes}
-import org.apache.spark.sql.execution.datasources.v2.{GroupBasedRowLevelOperationScanPlanning, OptimizeMetadataOnlyDeleteFromTable, PrepareExternalLookupJoin, V2ScanPartitioningAndOrdering, V2ScanRelationPushDown, V2Writes}
+import org.apache.spark.sql.execution.datasources.{MarkSingleTaskExecution, PrepareHiveScanRead, PruneFileSourcePartitions, PullOutVariantExtractions, PushVariantIntoScan, SchemaPruning, V1Writes}
+import org.apache.spark.sql.execution.datasources.v2.{GroupBasedRowLevelOperationScanPlanning, OptimizeMetadataOnlyDeleteFromTable, PrepareExternalLookupJoin, PrepareV2ScanRead, V2ScanPartitioningAndOrdering, V2ScanRelationPushDown, V2Writes}
 import org.apache.spark.sql.execution.dynamicpruning.{CleanupDynamicPruningFilters, PartitionPruning, RowLevelOperationRuntimeGroupFiltering}
 import org.apache.spark.sql.execution.externalUDF.{ExtractExternalUDFFromWindow, PlanExternalUDFs}
 import org.apache.spark.sql.execution.planmerging.MergeSubplans
@@ -36,6 +36,16 @@ class SparkOptimizer(
     catalog: SessionCatalog,
     experimentalMethods: ExperimentalMethods)
   extends Optimizer(catalogManager) {
+
+  // A custom rule or strategy may introduce consumers that did not occur in the analyzed query.
+  protected def hasOptimizerOrPlannerExtensions: Boolean = true
+
+  private val allowDirectRead = () =>
+    !hasOptimizerOrPlannerExtensions && experimentalMethods.extraOptimizations.isEmpty &&
+      experimentalMethods.extraStrategies.isEmpty
+
+  private val prepareHiveScanRead = new PrepareHiveScanRead(allowDirectRead)
+  private val prepareV2ScanRead = new PrepareV2ScanRead(allowDirectRead)
 
   override def earlyScanPushDownRules: Seq[Rule[LogicalPlan]] =
     // TODO: move SchemaPruning into catalyst
@@ -76,6 +86,9 @@ class SparkOptimizer(
     val finishAnalysis = superBatches.indexWhere(_.name == "Finish Analysis")
     assert(finishAnalysis >= 0, "Finish Analysis batch is missing")
     flattenBatches(Seq(
+      // Decide before rewriting consumers, including CTEs, subqueries and external functions.
+      Batch("Prepare Hive Scan Read", Once, prepareHiveScanRead),
+      Batch("Prepare V2 Scan Read", Once, prepareV2ScanRead),
       // Must run before Finish Analysis and operator optimization, which eliminate hints, push
       // predicates into joins and prune columns: it converts joins in the shapes that analysis
       // validated.
@@ -150,6 +163,8 @@ class SparkOptimizer(
 
   override def nonExcludableRules: Seq[String] = super.nonExcludableRules ++
     Seq(
+      prepareHiveScanRead.ruleName,
+      prepareV2ScanRead.ruleName,
       // ANALYZE needs the driver session; do not leave it to ConstantFolding.
       EvaluateParseSql.ruleName,
       // The placeholder of a per-partition runtime bloom filter cannot be evaluated.

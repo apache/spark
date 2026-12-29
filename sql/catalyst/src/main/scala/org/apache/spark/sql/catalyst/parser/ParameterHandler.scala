@@ -77,8 +77,7 @@ object ParameterHandler {
   }
 
   private def noSubstitution(sqlText: String): ParameterSubstitution =
-    ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText),
-      parsedWithOptionalReferences = false)
+    ParameterSubstitution(sqlText, 0, PositionMapper.identity(sqlText))
 
   /**
    * Converts a value to an Expression, handling different input types safely.
@@ -151,8 +150,8 @@ object ParameterHandler {
    *
    * @param sqlText The SQL text containing parameter markers
    * @param context The parameter context (named or positional)
-   * @return The substituted SQL, with the position mapper for error reporting and the optional
-   *   references with which the parser has to parse it, see [[ParameterSubstitution]]
+   * @return The substituted SQL, with the position mapper for error reporting, see
+   *   [[ParameterSubstitution]]
    * @throws IllegalArgumentException if context is null
    */
   def substituteParameters(
@@ -171,8 +170,10 @@ object ParameterHandler {
           positionalParams = params.map(expr =>
             convertToSql(expr)).toList)
 
-      case HybridParameterContext(args, paramNames) =>
-        handleHybridParameters(sqlText, args.toSeq, paramNames.toSeq)
+      case params: HybridParameterContext =>
+        handleHybridParameters(sqlText, params, Set.empty)
+      case AnalyzeParameterContext(params, deferredPositions) =>
+        handleHybridParameters(sqlText, params, deferredPositions)
     }
   }
 
@@ -181,14 +182,14 @@ object ParameterHandler {
    * Validates parameter consistency and routes to appropriate substitution method.
    *
    * @param sqlText The SQL text containing parameter markers
-   * @param args The parameter values
-   * @param paramNames The parameter names (empty string for positional parameters)
+   * @param params The USING values and their names (empty string for positional parameters)
+   * @param deferredPositions Positions to bind during analysis, after parsing
    * @return A tuple of (substituted SQL, optional position mapper)
    */
   private def handleHybridParameters(
       sqlText: String,
-      args: Seq[Any],
-      paramNames: Seq[String]): ParameterSubstitution = {
+      params: HybridParameterContext,
+      deferredPositions: Set[Int]): ParameterSubstitution = {
 
     // Optimize: Skip parsing if no parameter markers are present in the SQL text.
     if (!parameterMarkerPattern.matcher(sqlText).find()) {
@@ -196,6 +197,7 @@ object ParameterHandler {
     }
 
     // Prepare parameters for both types.
+    val HybridParameterContext(args, paramNames) = params
     val positionalParams = args.map(convertToExpression).map(convertToSql).toList
     val namedParams = paramNames.zip(args).collect {
       case (name, value) if name.nonEmpty =>
@@ -206,7 +208,7 @@ object ParameterHandler {
     val hasOnlyNamedParams = !paramNames.exists(_.isEmpty)
 
     // Perform substitution; the substitutor validates parameter consistency internally.
-    val substitutor = new SubstituteParamsParser()
+    val substitutor = new SubstituteParamsParser(deferredPositions)
     substitutor.substitute(
       sqlText, namedParams, positionalParams, ParameterExpectation.Unknown,
       hasOnlyNamedParams, args, paramNames)

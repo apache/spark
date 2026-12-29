@@ -16,9 +16,10 @@
  */
 package org.apache.spark.sql.execution.datasources.v2.python
 
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, Table, TableCapability}
 import org.apache.spark.sql.connector.catalog.TableCapability.{BATCH_READ, BATCH_WRITE, EXTERNAL_LOOKUP, MICRO_BATCH_READ, STREAMING_WRITE, TRUNCATE}
-import org.apache.spark.sql.connector.read.ScanBuilder
+import org.apache.spark.sql.connector.read.{ScanBuilder, ScanContext}
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, WriteBuilder}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
@@ -39,28 +40,37 @@ class PythonTable(
       capabilities.add(EXTERNAL_LOOKUP)
       // A data source that serves lookups but no batch reads is lookup-only: Spark reads it by
       // lookups with no hint, and rejects a batch read of it.
-      if (!ds.source.lookupSupport.supportsBatchRead) {
+      if (!ds.source.implementsReader) {
         capabilities.remove(BATCH_READ)
       }
     }
     capabilities
   }
 
+  override def newScanBuilder(
+      context: ScanContext,
+      options: CaseInsensitiveStringMap): ScanBuilder = {
+    TypeUtils.failIfVectorTypeDisabled(outputSchema, SQLConf.get)
+    newScanBuilder(options)
+  }
+
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
     val servesLookups = supportsExternalLookup
-    val lookupOnly = servesLookups && !ds.source.lookupSupport.supportsBatchRead
+    val lookupOnly = servesLookups && !ds.source.implementsReader
     new PythonScanBuilder(ds, shortName, outputSchema, options, lookupOnly, servesLookups)
   }
 
   override def schema(): StructType = outputSchema
 
   override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
+    TypeUtils.failIfVectorTypeDisabled(info.schema(), SQLConf.get)
     new PythonWriteBuilder(ds, shortName, info)
   }
 
   // Whether the data source serves lookups. Only with the lookup support turned on, so that
   // Python data sources keep their capabilities while it is off. Python finds it out on the
-  // class, without creating the data source.
+  // class where the class is registered, without creating the data source, so telling the
+  // capabilities needs no Python process.
   private def supportsExternalLookup: Boolean =
-    SQLConf.get.pythonExternalLookupEnabled && ds.source.lookupSupport.supportsLookup
+    SQLConf.get.pythonExternalLookupEnabled && ds.source.implementsLookupReader
 }
