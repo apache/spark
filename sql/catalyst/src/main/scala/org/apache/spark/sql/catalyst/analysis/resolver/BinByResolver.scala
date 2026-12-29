@@ -126,9 +126,8 @@ class BinByResolver(operatorResolver: Resolver, expressionResolver: ExpressionRe
 
     val distributeReplacements =
       AttributeMap(distributeAttributes.zip(scaledDistributeColumns))
-    val childOutput = scopes.current.output.map { attribute =>
-      distributeReplacements.getOrElse(attribute, attribute)
-    }
+    val childOutput =
+      BinBy.replaceDistributeColumns(scopes.current.output, distributeReplacements)
 
     scopes.overwriteOutputAndExtendHiddenOutput(
       output = childOutput ++ appendedAttributes,

@@ -2080,7 +2080,8 @@ case class UnresolvedBinBy(
  * @param scaledDistributeColumns
  *                            Produced output attributes holding the rescaled values (fresh
  *                            `ExprId`s, same names/types as `distributeColumns`); they replace
- *                            `distributeColumns` in `output`.
+ *                            `distributeColumns` in `output`, with the names that
+ *                            `child.output` has.
  * @param appendedAttributes  The three output attributes appended after the child columns.
  * @param child               Input relation.
  * @param timeZoneId          Captured session local time zone for LTZ inputs; `None` for NTZ.
@@ -2113,7 +2114,7 @@ case class BinBy(
     AttributeMap(distributeColumns.zip(scaledDistributeColumns))
 
   override def output: Seq[Attribute] =
-    child.output.map(a => distributeReplacements.getOrElse(a, a)) ++ appendedAttributes
+    BinBy.replaceDistributeColumns(child.output, distributeReplacements) ++ appendedAttributes
 
   override def producedAttributes: AttributeSet =
     AttributeSet(scaledDistributeColumns ++ appendedAttributes)
@@ -2137,6 +2138,18 @@ case class BinBy(
 }
 
 object BinBy {
+
+  /**
+   * Replaces each DISTRIBUTE column in the input columns by its scaled column. Each output column
+   * keeps the name of its input column, because the clause can use another letter case, and the
+   * input can list one column in several letter cases.
+   */
+  private[sql] def replaceDistributeColumns(
+      inputColumns: Seq[Attribute],
+      distributeReplacements: AttributeMap[Attribute]): Seq[Attribute] =
+    inputColumns.map { column =>
+      distributeReplacements.get(column).map(_.withName(column.name)).getOrElse(column)
+    }
 
   // Builds the `stringArgs` for EXPLAIN. LTZ formats `alignTo` in the captured zone and appends
   // `zone=`, NTZ formats in UTC and omits it.
