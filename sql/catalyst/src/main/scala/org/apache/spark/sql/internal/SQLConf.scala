@@ -3197,6 +3197,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(Utils.isTesting)
 
+  val DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION =
+    buildConf("spark.sql.optimizer.datasourceV2JoinPushdown.validation.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .version("4.5.0")
+      .doc("When true, Spark validates pushed-down JDBC joins if the dialect provides a " +
+        "zero-row query, and runs the join itself if validation throws an error. SQL Server " +
+        "joins with a nonempty prepareQuery are then not pushed down.")
+      .booleanConf
+      .createWithDefault(true)
+
   val LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE =
     buildConf("spark.sql.legacy.dataSource.pushDownDatetimeIgnoringTimeZone")
       .internal()
@@ -11574,6 +11585,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   override def optionalReferencesEnabled: Boolean = getConf(OPTIONAL_REFERENCES_ENABLED)
 
   def dataSourceV2JoinPushdown: Boolean = getConf(DATA_SOURCE_V2_JOIN_PUSHDOWN)
+
+  def dataSourceV2JoinPushdownValidation: Boolean =
+    getConf(DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION)
 
   def dynamicPartitionPruningEnabled: Boolean = getConf(DYNAMIC_PARTITION_PRUNING_ENABLED)
 
