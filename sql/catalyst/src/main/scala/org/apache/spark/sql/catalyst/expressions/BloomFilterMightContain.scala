@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import scala.annotation.tailrec
+
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
@@ -33,8 +35,8 @@ import org.apache.spark.util.sketch.BloomFilter
  * for values of `valueExpression` in the Bloom filter represented by `bloomFilterExpression`.
  * Not that since the function is "might contain", always returning true regardless is not
  * wrong.
- * Note that this expression requires that `bloomFilterExpression` is either a constant value or
- * an uncorrelated scalar subquery. This is sufficient for the Bloom filter join rewrite.
+ * Note that this expression requires that `bloomFilterExpression` is a constant value,
+ * an uncorrelated scalar subquery, or a field nested in its result.
  *
  * @param bloomFilterExpression the Binary data of Bloom filter.
  * @param valueExpression the Long value to be tested for the membership of `bloomFilterExpression`.
@@ -48,26 +50,28 @@ case class BloomFilterMightContain(
   override def right: Expression = valueExpression
   override def prettyName: String = "might_contain"
 
+  @tailrec
+  private def isUncorrelatedSubquery(expr: Expression): Boolean = expr match {
+    case GetStructField(child, _, _) => isUncorrelatedSubquery(child)
+    case subquery: PlanExpression[_] => !subquery.containsPattern(OUTER_REFERENCE)
+    case _: ScalarSubqueryReference => true
+    case _ => false
+  }
+
   override def checkInputDataTypes(): TypeCheckResult = {
     (left.dataType, right.dataType) match {
       case (BinaryType, NullType) | (NullType, LongType) | (NullType, NullType) |
            (BinaryType, LongType) =>
-        bloomFilterExpression match {
-          case e : Expression if e.foldable => TypeCheckResult.TypeCheckSuccess
-          case subquery : PlanExpression[_] if !subquery.containsPattern(OUTER_REFERENCE) =>
-            TypeCheckResult.TypeCheckSuccess
-          case GetStructField(subquery: PlanExpression[_], _, _)
-            if !subquery.containsPattern(OUTER_REFERENCE) =>
-            TypeCheckResult.TypeCheckSuccess
-          case _: ScalarSubqueryReference => TypeCheckResult.TypeCheckSuccess
-          case _ =>
-            DataTypeMismatch(
-              errorSubClass = "BLOOM_FILTER_BINARY_OP_WRONG_TYPE",
-              messageParameters = Map(
-                "functionName" -> toSQLId(prettyName),
-                "actual" -> toSQLExpr(bloomFilterExpression)
-              )
+        if (bloomFilterExpression.foldable || isUncorrelatedSubquery(bloomFilterExpression)) {
+          TypeCheckResult.TypeCheckSuccess
+        } else {
+          DataTypeMismatch(
+            errorSubClass = "BLOOM_FILTER_BINARY_OP_WRONG_TYPE",
+            messageParameters = Map(
+              "functionName" -> toSQLId(prettyName),
+              "actual" -> toSQLExpr(bloomFilterExpression)
             )
+          )
         }
       case _ =>
         DataTypeMismatch(
