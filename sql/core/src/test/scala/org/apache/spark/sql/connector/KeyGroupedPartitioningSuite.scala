@@ -2680,6 +2680,59 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-63362: partial clustering does not replicate a cached nondeterministic side") {
+    // `SparkPlan.deterministic` does not look into the plan a cached scan reads. Where the cache
+    // misses, every task that holds a copy of the replicated side runs that plan itself, so the
+    // copies can disagree like those of an uncached side.
+    withUserDefinedFunction("keep_in_first_task" -> true) {
+      spark.udf.register("keep_in_first_task",
+        udf(() => TaskContext.get().partitionId() == 0).asNondeterministic())
+      withSQLConf(
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+        withTable(s"testcat.ns.$items", s"testcat.ns.$purchases") {
+          createTable(items, itemsColumns, Array(identity("id")))
+          sql(s"INSERT INTO testcat.ns.$items VALUES " +
+              s"(1, 'aa', 40.0, cast('2020-01-01' as timestamp))")
+          createTable(purchases, purchasesColumns, Array(identity("item_id")))
+          sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
+              (1 to 8).map(i => s"(1, $i.0, cast('2020-01-01' as timestamp))").mkString(", "))
+
+          // Cached lazily: the first join's own tasks fill the cache.
+          val cachedItems = sql(s"SELECT id FROM testcat.ns.$items WHERE keep_in_first_task()")
+          cachedItems.cache()
+          try {
+            cachedItems.createOrReplaceTempView("cached_items")
+            Seq(false, true).foreach { aqe =>
+              withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+                Seq(
+                  s"SELECT p.price FROM testcat.ns.$purchases p JOIN cached_items i " +
+                    "ON p.item_id = i.id",
+                  s"SELECT p.price FROM cached_items i JOIN testcat.ns.$purchases p " +
+                    "ON i.id = p.item_id"
+                ).foreach { query =>
+                  val df = sql(query)
+                  checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
+                  val plan = stripAQEPlan(df.queryExecution.executedPlan)
+                  assert(collect(plan) { case s: InMemoryTableScanExec => s }.nonEmpty,
+                    s"aqe=$aqe: the join reads the cache:\n$plan")
+                  assert(collectShuffles(plan).isEmpty, s"aqe=$aqe: the join stays SPJ:\n$plan")
+                  val gpes = collectGroupPartitions(plan)
+                  assert(gpes.size == 2 && gpes.forall(_.ungroupingOrigin.isEmpty),
+                    s"aqe=$aqe: both sides group instead of spreading:\n$plan")
+                }
+              }
+            }
+          } finally {
+            cachedItems.unpersist()
+            spark.catalog.dropTempView("cached_items")
+          }
+        }
+      }
+    }
+  }
+
   test("partitioned join: exact distribution (same number of buckets) from both sides") {
     val customers_partitions = Array(bucket(4, "customer_id"))
     val orders_partitions = Array(bucket(4, "customer_id"))

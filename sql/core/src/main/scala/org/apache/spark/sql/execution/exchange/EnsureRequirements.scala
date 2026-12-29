@@ -29,7 +29,8 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution._
-import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
+import org.apache.spark.sql.execution.adaptive.{ShuffleQueryStageExec, TableCacheQueryStageExec}
+import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
@@ -929,7 +930,7 @@ case class EnsureRequirements(
               log"'${MDC(LogKeys.JOIN_TYPE, joinType)}'. Skipping partially clustered " +
               log"distribution.")
             replicateRightSide = false
-          } else if (!(if (replicateLeftSide) rawLeft else rawRight).deterministic) {
+          } else if (!readsDeterministically(if (replicateLeftSide) rawLeft else rawRight)) {
             // A replicated side is read again for every copy, so a non-deterministic expression
             // in it could give each copy different rows, and the rows of one key on the other side
             // would disagree on their matches.
@@ -1094,6 +1095,22 @@ case class EnsureRequirements(
     val leftSpecs = ownSpecs(left, leftRequired)
     val rightSpecs = ownSpecs(right, rightRequired)
     leftSpecs.exists(l => rightSpecs.exists(l.isCompatibleWith))
+  }
+
+  /**
+   * Whether every run of `plan` computes the same rows. `SparkPlan.deterministic` checks the
+   * expressions and children of each node only, so it does not see the plan a cached scan computes
+   * on a cache miss, whether the scan stands alone or in a table cache stage. A cached plan that
+   * runs adaptively needs no case: `AdaptiveSparkPlanExec` reports no keyed partitioning, so the
+   * scan over it is never a side to replicate.
+   */
+  private def readsDeterministically(plan: SparkPlan): Boolean = plan match {
+    case scan: InMemoryTableScanExec =>
+      scan.expressions.forall(_.deterministic) &&
+        readsDeterministically(scan.relation.cachedPlan)
+    case stage: TableCacheQueryStageExec => readsDeterministically(stage.plan)
+    case _ =>
+      plan.expressions.forall(_.deterministic) && plan.children.forall(readsDeterministically)
   }
 
   private def checkShufflePartitionIdPassThroughCompatible(
