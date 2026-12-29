@@ -21,6 +21,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.catalyst.{InternalRow, SQLConfHelper}
+import org.apache.spark.sql.catalyst.analysis.SchemaEvolution
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.util.{escapeSingleQuotedString, quoteIfNeeded, ResolveDefaultColumns}
@@ -83,7 +84,11 @@ case class ShowCreateV2ViewExec(
 
   private def showViewDataColumns(builder: StringBuilder): Unit = {
     val schema = viewInfo.schema
-    if (schema.nonEmpty) {
+    // A column list makes CREATE VIEW ... WITH SCHEMA EVOLUTION create a TYPE EVOLUTION view, and
+    // an EVOLUTION view takes its column names from its query, so its query is enough.
+    val isEvolutionView =
+      conf.viewSchemaBindingEnabled && viewInfo.schemaMode == SchemaEvolution.toString
+    if (schema.nonEmpty && !isEvolutionView) {
       val cols = schema.map { f =>
         val comment = f.getComment().map(c => s" COMMENT '${escapeSingleQuotedString(c)}'")
         s"${quoteIfNeeded(f.name)}${comment.getOrElse("")}"

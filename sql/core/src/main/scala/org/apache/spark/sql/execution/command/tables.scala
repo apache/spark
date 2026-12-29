@@ -28,7 +28,7 @@ import org.apache.hadoop.fs.permission.{AclEntry, AclEntryScope, AclEntryType, F
 
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.{SQLConfHelper, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{ResolvedPersistentView, ResolvedTable, ResolvedTempView, UnresolvedAttribute}
+import org.apache.spark.sql.catalyst.analysis.{ResolvedPersistentView, ResolvedTable, ResolvedTempView, SchemaEvolution, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType._
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
@@ -1188,7 +1188,9 @@ trait ShowCreateTableCommandBase extends SQLConfHelper {
   }
 
   private def showViewDataColumns(metadata: CatalogTable, builder: StringBuilder): Unit = {
-    if (metadata.schema.nonEmpty) {
+    // A column list makes CREATE VIEW ... WITH SCHEMA EVOLUTION create a TYPE EVOLUTION view, and
+    // an EVOLUTION view takes its column names from its query, so its query is enough.
+    if (metadata.schema.nonEmpty && metadata.viewSchemaMode != SchemaEvolution) {
       val viewColumns = metadata.schema.map { f =>
         val comment = f.getComment()
           .map(escapeSingleQuotedString)
