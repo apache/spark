@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, ExpressionsEvaluato
 import org.apache.spark.sql.catalyst.plans.logical.DefaultValueExpression
 import org.apache.spark.sql.connector.catalog.Identifier
 import org.apache.spark.sql.execution.datasources.v2.LeafV2CommandExec
+import org.apache.spark.sql.types.DataType
 
 /**
  * Physical plan node for creating variables.
@@ -36,6 +37,7 @@ import org.apache.spark.sql.execution.datasources.v2.LeafV2CommandExec
 case class CreateVariableExec(
     resolvedIdentifiers: Seq[ResolvedIdentifier],
     defaultExpr: DefaultValueExpression,
+    dataType: DataType,
     replace: Boolean) extends LeafV2CommandExec with ExpressionsEvaluator {
 
   override def stringArgs: Iterator[Any] =
@@ -47,7 +49,7 @@ case class CreateVariableExec(
 
     val exprs = prepareExpressions(Seq(defaultExpr.child), subExprEliminationEnabled = false)
     initializeExprs(exprs, 0)
-    val initValue = Literal(exprs.head.eval(), defaultExpr.dataType)
+    val initValue = Literal(exprs.head.eval(), dataType)
 
     val variableTuples = resolvedIdentifiers.map(resolvedIdentifier => {
       val normalizedIdentifier = if (session.sessionState.conf.caseSensitiveAnalysis) {

@@ -30,7 +30,8 @@ import org.apache.spark.sql.catalyst.expressions.{ExprUtils, GenericInternalRow,
 import org.apache.spark.sql.catalyst.json.{CreateJacksonParser, JacksonGenerator, JacksonParser, JsonInferSchema, JSONOptions}
 import org.apache.spark.sql.catalyst.util.{ArrayData, FailFastMode, FailureSafeParser, MapData, PermissiveMode}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructField, StructType, VariantType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, SqlObjectType, StringType,
+  StructField, StructLike, StructType, VariantType}
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 import org.apache.spark.util.Utils
 
@@ -125,7 +126,7 @@ case class JsonToStructsEvaluator(
   // This converts parsed rows to the desired output by the given schema.
   @transient
   private lazy val converter = nullableSchema match {
-    case _: StructType =>
+    case StructLike(_) =>
       (rows: Iterator[InternalRow]) => if (rows.hasNext) rows.next() else null
     case _: ArrayType =>
       (rows: Iterator[InternalRow]) => if (rows.hasNext) rows.next().getArray(0) else null
@@ -146,6 +147,10 @@ case class JsonToStructsEvaluator(
       case s: StructType =>
         ExprUtils.verifyColumnNameOfCorruptRecord(s, parsedOptions.columnNameOfCorruptRecord)
         (s, StructType(s.filterNot(_.name == parsedOptions.columnNameOfCorruptRecord)))
+      case o: SqlObjectType =>
+        val s = StructType(o.fields)
+        ExprUtils.verifyColumnNameOfCorruptRecord(s, parsedOptions.columnNameOfCorruptRecord)
+        (s, SqlObjectType(o.fields.filterNot(_.name == parsedOptions.columnNameOfCorruptRecord)))
       case other =>
         (StructType(Array(StructField("value", other))), other)
     }
@@ -190,7 +195,7 @@ case class StructsToJsonEvaluator(
     }
 
     inputSchema match {
-      case _: StructType =>
+      case StructLike(_) =>
         (row: Any) =>
           gen.write(row.asInstanceOf[InternalRow])
           getAndReset()
@@ -661,8 +666,7 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
    * The check skips values without reading them, so a value that fails only when it is read is
    * found only when its row is resolved. A row path without `[*]` resolves its one row here: a
    * failure Jackson reports as a `JsonProcessingException`, such as a string over its length
-   * limit, yields `None`, while a number whose exponent is beyond BigDecimal's range throws a
-   * `NumberFormatException`. A `[*]` row source throws either failure while the rows are pulled.
+   * limit, yields `None`. A `[*]` row source throws the failure while the rows are pulled.
    */
   final def streamRows(
       json: UTF8String,
@@ -1203,13 +1207,19 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
    * Returns the text that a value column casts for the non-null value at the parser's current
    * token, and consumes the value: a string's unescaped content, `true`/`false`, an object's or
    * array's JSON text, or a number as [[serializeCurrentValue]] writes it (`BigDecimal.toString`
-   * for a fraction or exponent, so precision is kept), without creating a generator for scalars.
+   * for a fraction or exponent, so precision is kept, or the source text for an exponent beyond
+   * `BigDecimal`'s range), without creating a generator for scalars.
    */
   private def valueText(parser: JsonParser): UTF8String = parser.currentToken match {
     case JsonToken.START_OBJECT | JsonToken.START_ARRAY =>
       serializeCurrentValue(parser)
     case JsonToken.VALUE_NUMBER_INT | JsonToken.VALUE_NUMBER_FLOAT =>
-      UTF8String.fromString(parser.getNumberValueExact.toString)
+      try {
+        UTF8String.fromString(parser.getNumberValueExact.toString)
+      } catch {
+        case _: NumberFormatException if parser.currentToken == JsonToken.VALUE_NUMBER_FLOAT =>
+          UTF8String.fromString(parser.getText)
+      }
     case _ =>
       UTF8String.fromString(parser.getText)
   }
@@ -1281,12 +1291,40 @@ case class JsonTableEvaluator(containerPath: Seq[PathInstruction], explodeRoot: 
   private def serializeCurrentValue(parser: JsonParser): UTF8String = {
     val output = new ByteArrayOutputStream()
     Utils.tryWithResource(jsonFactory.createGenerator(output, JsonEncoding.UTF8)) {
-      // `copyCurrentStructureExact` preserves floating-point tokens byte-for-byte; the plain
-      // `copyCurrentStructure` may round them for textual formats, which would corrupt a
-      // high-precision fraction before JSON_TABLE casts the reserialized text to DECIMAL/STRING.
-      generator => generator.copyCurrentStructureExact(parser)
+      generator => copyCurrentValueExact(generator, parser)
     }
     UTF8String.fromBytes(output.toByteArray)
+  }
+
+  /**
+   * Copies the value at the parser's current token with Jackson's `copyCurrentStructureExact`,
+   * leaving the parser on the value's last token. The exact copy writes a floating-point number
+   * through `BigDecimal`, so a high-precision fraction keeps all its digits instead of being
+   * rounded to a double. For a number whose exponent `BigDecimal` cannot hold (e.g.
+   * `1e9999999999`), Jackson throws `NumberFormatException` with the parser still on that number
+   * and nothing written for it. The number is then written as its source text, and the containers
+   * still open around it are finished here, copying each remaining member the same way.
+   */
+  private def copyCurrentValueExact(generator: JsonGenerator, parser: JsonParser): Unit = {
+    val token = parser.currentToken
+    val depth = parser.getParsingContext.getNestingDepth
+    try {
+      generator.copyCurrentStructureExact(parser)
+    } catch {
+      case _: NumberFormatException if parser.currentToken == JsonToken.VALUE_NUMBER_FLOAT =>
+        generator.writeNumber(parser.getText)
+        // The depth of the context around the value. On its first token, a container is already
+        // in its own context.
+        val outerDepth = if (token.isStructStart) depth - 1 else depth
+        while (parser.getParsingContext.getNestingDepth > outerDepth) {
+          parser.nextToken() match {
+            case JsonToken.END_OBJECT => generator.writeEndObject()
+            case JsonToken.END_ARRAY => generator.writeEndArray()
+            case JsonToken.FIELD_NAME => generator.writeFieldName(parser.currentName)
+            case _ => copyCurrentValueExact(generator, parser)
+          }
+        }
+    }
   }
 
   /**

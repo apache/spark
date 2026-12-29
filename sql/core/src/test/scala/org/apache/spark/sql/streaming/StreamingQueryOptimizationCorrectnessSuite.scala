@@ -586,4 +586,36 @@ class StreamingQueryOptimizationCorrectnessSuite extends StreamTest {
       }
     )
   }
+
+  test("SPARK-60338: a restarted query keeps the Variant canonicalization it started with") {
+    val enabledKey = SQLConf.INSERT_VARIANT_CANONICALIZATION_ENABLED.key
+    Seq(false, true).foreach { startedWith =>
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[String]
+        val df = input.toDF()
+          .selectExpr("parse_json(value) AS v")
+          .agg(expr("size(collect_set(v))"))
+          .as[Int]
+
+        testStream(df, OutputMode.Complete())(
+          StartStream(
+            checkpointLocation = checkpointDir.getAbsolutePath,
+            additionalConfs = Map(enabledKey -> startedWith.toString)),
+          AddData(input, "1.0"),
+          CheckLastBatch(1),
+          StopStream)
+
+        // The state holds the value as the first run stored it: raw bytes with the feature
+        // off, the canonical encoding with it on. If the restarted query followed the session
+        // instead, the same value would arrive in the other form and be added a second time.
+        testStream(df, OutputMode.Complete())(
+          StartStream(
+            checkpointLocation = checkpointDir.getAbsolutePath,
+            additionalConfs = Map(enabledKey -> (!startedWith).toString)),
+          AddData(input, "1.0"),
+          CheckLastBatch(1),
+          StopStream)
+      }
+    }
+  }
 }

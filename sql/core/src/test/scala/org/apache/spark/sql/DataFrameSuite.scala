@@ -1914,6 +1914,20 @@ class DataFrameSuite extends SharedSparkSession
       expr = "cast((_1 + _2) as boolean)", expectedNonNullableColumns = Seq("_1", "_2"))
   }
 
+  test("SPARK-63058: infer FilterExec output nullability through an OR under IS NOT NULL") {
+    val df = Seq[String]("foo", "bar", "baz", null).toDF("value")
+    val predicate = contains($"value", lit("foo")) || contains($"value", lit("bar"))
+    val filtered = df.filter(predicate.isNotNull)
+    val filter = filtered.queryExecution.executedPlan.collectFirst {
+      case f: FilterExec => f
+    }.getOrElse(fail(s"FilterExec not found in ${filtered.queryExecution.executedPlan}"))
+
+    // A false containment result is also non-null, so "baz" survives. Every surviving row has
+    // a non-null input, which FilterExec should reflect in its output schema.
+    assert(filter.output.find(_.name == "value").exists(!_.nullable))
+    checkAnswer(filtered, Seq(Row("foo"), Row("bar"), Row("baz")))
+  }
+
   test("SPARK-17897: Fixed IsNotNull Constraint Inference Rule") {
     val data = Seq[java.lang.Integer](1, null).toDF("key")
     checkAnswer(data.filter(!$"key".isNotNull), Row(null))

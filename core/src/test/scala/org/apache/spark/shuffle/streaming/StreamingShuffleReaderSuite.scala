@@ -18,10 +18,10 @@
 package org.apache.spark.shuffle.streaming
 
 import java.util.Properties
-import java.util.concurrent.{CountDownLatch, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{CountDownLatch, LinkedBlockingQueue, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
-import scala.concurrent.{Future, Promise}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration._
 import scala.reflect.ClassTag
 
@@ -45,6 +45,7 @@ import org.apache.spark.network.shuffle.streaming.{DataMessage, StreamingShuffle
 import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcTimeout}
 import org.apache.spark.shuffle.ShuffleHandle
 import org.apache.spark.shuffle.streaming.StreamingShuffleManager.QUERY_ID_PROPERTY_KEY
+import org.apache.spark.util.ThreadUtils
 
 /**
  * Reader-side unit tests that do not require a shuffle writer. End-to-end writer <-> reader
@@ -401,6 +402,48 @@ class StreamingShuffleReaderSuite
         assert(!appender.loggingEvents.exists(
           _.getMessage.getFormattedMessage.contains("Error creating transport client")))
         assert(reader.errorNotifier.getError().isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62779: reader of a shuffle with no writers returns no records") {
+    withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+      SparkEnv.get.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+        .registerShuffle(shuffleId = 0, numMaps = 0, numReduces = 1, jobId = 0)
+      val dep =
+        new ShuffleDependency[Int, Int, Int](sc.emptyRDD[(Int, Int)], new HashPartitioner(1))
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val reader = new StreamingShuffleReader[Int, Int](
+          new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0)
+        eventually(timeout(10.seconds), interval(10.milliseconds)) {
+          assert(reader.taskDiscoveryExecutor.getCompletedTaskCount == 1)
+        }
+        val records = Future(reader.read().toSeq)(ExecutionContext.global)
+        ThreadUtils.awaitResult(records, 10.seconds) shouldBe empty
+      } finally {
+        context.markTaskCompleted(None)
+      }
+    }
+  }
+
+  test("SPARK-62779: reader does not finish while the number of writers is unknown") {
+    withSpark(new SparkContext("local", "StreamingShuffleReaderSuite", newConf())) { sc =>
+      val dep =
+        new ShuffleDependency[Int, Int, Int](sc.emptyRDD[(Int, Int)], new HashPartitioner(1))
+      val context = createTaskContext(sc.conf, 0)
+      try {
+        val reader = new StreamingShuffleReader[Int, Int](
+          new StreamingShuffleHandle(0, dep), context, reducePartitionId = 0)
+        val records = Future(reader.read().toSeq)(ExecutionContext.global)
+        intercept[TimeoutException](ThreadUtils.awaitResult(records, 500.milliseconds))
+        SparkEnv.get.streamingShuffleOutputTracker.get
+          .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+          .registerShuffle(shuffleId = 0, numMaps = 0, numReduces = 1, jobId = 0)
+        ThreadUtils.awaitResult(records, 10.seconds) shouldBe empty
+      } finally {
+        context.markTaskCompleted(None)
       }
     }
   }

@@ -22,13 +22,7 @@ import java.util.UUID
 import org.apache.spark.SparkSQLException
 import org.apache.spark.sql.test.SharedSparkSession
 
-class SparkConnectCloneSessionSuite extends SharedSparkSession {
-
-  override def beforeEach(): Unit = {
-    super.beforeEach()
-    SparkConnectService.sessionManager.invalidateAllSessions()
-    SparkConnectService.sessionManager.initializeBaseSession(() => spark.newSession())
-  }
+class SparkConnectCloneSessionSuite extends SharedSparkSession with SharedSparkConnectSession {
 
   test("clone session with invalid target session ID format") {
     val sourceKey = SessionKey("testUser", UUID.randomUUID.toString)

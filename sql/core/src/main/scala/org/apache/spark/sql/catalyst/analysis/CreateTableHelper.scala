@@ -363,7 +363,8 @@ private[sql] object CreateTableHelper extends SQLConfHelper with Logging with Al
 
     if (schema.isEmpty) {
       if (partitioning.nonEmpty) {
-        throw QueryCompilationErrors.specifyPartitionNotAllowedWhenTableSchemaNotDefinedError()
+        throw QueryCompilationErrors.specifyPartitionNotAllowedWhenTableSchemaNotDefinedError(
+          partitioning)
       }
       if (create.writeOrdering.nonEmpty) {
         throw QueryCompilationErrors

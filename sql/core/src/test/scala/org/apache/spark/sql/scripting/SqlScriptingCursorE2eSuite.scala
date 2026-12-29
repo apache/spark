@@ -18,8 +18,8 @@
 // scalastyle:off line.size.limit
 package org.apache.spark.sql.scripting
 
-import org.apache.spark.{SparkArithmeticException, SparkConf}
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException}
+import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.internal.SQLConf
@@ -585,6 +585,17 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
     checkAnswer(result, Seq(Row(45)))
   }
 
+  test("OPEN rejects a subquery in USING as an unsupported parameter expression") {
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("BEGIN DECLARE c CURSOR FOR SELECT ?; OPEN c USING (SELECT 1); END")
+      },
+      condition = "UNSUPPORTED_EXPR_FOR_PARAMETER",
+      sqlState = "42K0E",
+      parameters = Map("invalidExprSql" -> "\"scalarsubquery()\""),
+      context = ExpectedContext(fragment = "(SELECT 1)", start = 50, stop = 59))
+  }
+
   test("Test 25: USING clause - various data types (matching EXECUTE IMMED...") {
     val result = sql(
       """
@@ -627,6 +638,35 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
         |END;
         |""".stripMargin)
     checkAnswer(result, Seq(Row("BOOLEAN", true)))
+  }
+
+  for (legacy <- Seq(false, true)) {
+    test(s"OPEN USING bare NULL and complex typed NULLs (legacy=$legacy)") {
+      withSQLConf(SQLConf.LEGACY_PARAMETER_SUBSTITUTION_CONSTANTS_ONLY.key -> legacy.toString) {
+        val result = sql(
+          """BEGIN
+            |  DECLARE types ARRAY<STRING>;
+            |  DECLARE n INT;
+            |  DECLARE a ARRAY<INT>;
+            |  DECLARE m MAP<INT, BIGINT>;
+            |  DECLARE s STRUCT<f: INT>;
+            |  DECLARE c CURSOR FOR
+            |    SELECT array(typeof(:n), typeof(:a), typeof(:m), typeof(:s)), :n, :a, :m, :s;
+            |  OPEN c USING NULL AS n, CAST(NULL AS ARRAY<INT>) AS a,
+            |    CAST(NULL AS MAP<INT, BIGINT>) AS m, CAST(NULL AS STRUCT<f: INT>) AS s;
+            |  FETCH c INTO types, n, a, m, s;
+            |  CLOSE c;
+            |  SELECT types, n, a, m, s;
+            |END""".stripMargin)
+        // Text substitution renders a complex NULL as bare NULL; legacy binds the typed literal.
+        val types = if (legacy) {
+          Seq("void", "array<int>", "map<int,bigint>", "struct<f:int>")
+        } else {
+          Seq.fill(4)("void")
+        }
+        checkAnswer(result, Row(types, null, null, null, null))
+      }
+    }
   }
 
   test("Test 26: USING clause - positional vs named parameters") {
@@ -1095,6 +1135,38 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
     )
   }
 
+  test("SPARK-62609: FETCH INTO requires explicit UUID conversions, including struct fields") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val id = "00112233-4455-6677-8899-aabbccddeeff"
+      def fetch(source: String, target: String): Unit = {
+        sql(s"""BEGIN
+               |  DECLARE v $target;
+               |  DECLARE c CURSOR FOR SELECT $source;
+               |  OPEN c;
+               |  FETCH c INTO v;
+               |  CLOSE c;
+               |END""".stripMargin).collect()
+      }
+      for ((source, target) <- Seq(
+          (s"'$id'", "UUID"),
+          (s"UUID '$id'", "STRING"),
+          (s"'$id', 1", "STRUCT<a: UUID, b: INT>"))) {
+        val e = intercept[AnalysisException] { fetch(source, target) }
+        assert(e.getCondition == "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", e.getMessage)
+      }
+      val result = sql(s"""BEGIN
+                          |  DECLARE u UUID;
+                          |  DECLARE n INT;
+                          |  DECLARE c CURSOR FOR SELECT CAST('$id' AS UUID), '42';
+                          |  OPEN c;
+                          |  FETCH c INTO u, n;
+                          |  CLOSE c;
+                          |  SELECT CAST(u AS STRING), n;
+                          |END""".stripMargin)
+      checkAnswer(result, Row(id, 42))
+    }
+  }
+
   test("Test 48: FETCH INTO with type casting (store assignment)") {
     val result = sql(
       """
@@ -1195,6 +1267,105 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
       condition = "ASSIGNMENT_ARITY_MISMATCH",
       parameters = Map("numExpr" -> "3", "numTarget" -> "2")
     )
+  }
+
+  test("SPARK-63364: FETCH INTO keeps a NULL in a variable whose type is inferred") {
+    Seq(
+      ("named_struct('a', 1)", "named_struct('a', CAST(NULL AS INT))", "v.a"),
+      ("named_struct('a', 1, 'b', 1)", "CAST(NULL AS INT), 2", "v.a"),
+      ("array(1)", "array(CAST(NULL AS INT))", "transform(v, x -> coalesce(x, -1))[0]"),
+      ("map('k', 1)", "map('k', CAST(NULL AS INT))",
+        "transform(map_values(v), x -> coalesce(x, -1))[0]")
+    ).foreach { case (default, query, result) =>
+      withClue(s"$default, $query: ") {
+        checkAnswer(
+          sql(
+            s"""
+               |BEGIN
+               |  DECLARE v = $default;
+               |  DECLARE cur CURSOR FOR SELECT $query;
+               |  OPEN cur;
+               |  FETCH cur INTO v;
+               |  SELECT coalesce($result, -1);
+               |END;""".stripMargin),
+          Row(-1))
+      }
+    }
+  }
+
+  test("SPARK-63364: FETCH INTO of values whose type rules out a NULL in a NOT NULL field") {
+    // The type of the variable only allows more NULLs, so the value is stored as it is.
+    checkAnswer(
+      sql(
+        """
+          |BEGIN
+          |  DECLARE v = array(1);
+          |  DECLARE fetched ARRAY<INT>;
+          |  DECLARE cur CURSOR FOR SELECT sequence(1, 5);
+          |  OPEN cur;
+          |  FETCH cur INTO v;
+          |  SET fetched = v;
+          |  SET v = array(CAST(NULL AS INT));
+          |  SELECT fetched, v;
+          |END;""".stripMargin),
+      Row(Seq(1, 2, 3, 4, 5), Seq(null)))
+    // Only the cast is needed.
+    checkAnswer(
+      sql(
+        """
+          |BEGIN
+          |  DECLARE v ARRAY<STRUCT<a: BIGINT NOT NULL>>;
+          |  DECLARE cur CURSOR FOR SELECT transform(sequence(1, 3), x -> named_struct('a', x));
+          |  OPEN cur;
+          |  FETCH cur INTO v;
+          |  SELECT v;
+          |END;""".stripMargin),
+      Row(Seq(Row(1L), Row(2L), Row(3L))))
+  }
+
+  test("SPARK-63364: FETCH INTO rejects a NULL in a field that is declared as NOT NULL") {
+    def fetch(varType: String, query: String): DataFrame = sql(
+      s"""
+         |BEGIN
+         |  DECLARE v $varType;
+         |  DECLARE cur CURSOR FOR SELECT $query;
+         |  OPEN cur;
+         |  FETCH cur INTO v;
+         |  SELECT v;
+         |END;""".stripMargin)
+
+    val struct = "STRUCT<a: INT NOT NULL, b: INT>"
+    // Only an actual NULL is rejected, like for the columns of an INSERT.
+    def rejectsNull(varType: String, query: String, path: String): Unit = withClue(s"$query: ") {
+      checkError(
+        exception = intercept[SparkRuntimeException](fetch(varType, query)),
+        condition = "NOT_NULL_ASSERT_VIOLATION",
+        parameters = Map("walkedTypePath" -> path))
+    }
+
+    // One column of the type of the variable
+    checkAnswer(fetch(struct, "named_struct('a', 1, 'b', CAST(NULL AS INT))"), Row(Row(1, null)))
+    checkAnswer(fetch(struct, "named_struct('a', nullif(1, 2), 'b', 1)"), Row(Row(1, 1)))
+    checkAnswer(fetch(struct, s"CAST(NULL AS $struct)"), Row(null))
+    rejectsNull(struct, "named_struct('a', CAST(NULL AS INT), 'b', 1)", "\nv\na\n")
+    rejectsNull(s"ARRAY<$struct>",
+      "array(named_struct('a', nullif(1, 1), 'b', 1))", "\nv\nelement\na\n")
+    // The names of the fields do not matter, also for a type that cannot be cast to NOT NULL.
+    checkAnswer(fetch("STRUCT<a: INT NOT NULL>", "named_struct('x', 1)"), Row(Row(1)))
+    assert(fetch("STRUCT<a: VARIANT NOT NULL>", "named_struct('x', parse_json('1'))")
+      .head().getStruct(0).get(0).toString === "1")
+    assert(fetch("STRUCT<a: VARIANT NOT NULL, b: BIGINT>",
+      "named_struct('a', parse_json('1'), 'b', 1)").head().getStruct(0).getLong(1) === 1L)
+
+    // Values without a nested NOT NULL field are cast as before.
+    assert(fetch("VARIANT", "named_struct('a', 1)").head().get(0).toString === "{\"a\":1}")
+
+    // One column per field
+    checkAnswer(fetch(struct, "id, NULL FROM (SELECT IF(id = 0, 7, NULL) AS id FROM range(1))"),
+      Row(Row(7, null)))
+    rejectsNull(struct, "CAST(NULL AS INT), 1", "\nv\na\n")
+    rejectsNull(s"STRUCT<s: $struct, c: INT>",
+      "named_struct('a', nullif(1, 1), 'b', 1), 2", "\nv\ns\na\n")
   }
 
   test("Test 54: FETCH INTO non-STRUCT single variable with multiple columns") {
