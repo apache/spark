@@ -138,6 +138,40 @@ class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
     }
   }
 
+  test("an idle worker whose channel is closed is discarded instead of reused") {
+    val factory = new PythonWorkerFactory("python3", "pyspark.worker", Map.empty, true)
+    // The processes of both workers are alive.
+    val aliveHandle = new PythonWorkerHandle {
+      override def isAlive(): Boolean = true
+      override def destroy(): Boolean = true
+      override def terminationDiagnostics(): Option[String] = None
+    }
+    // The pipelined Python UDF path leaves the channels in blocking mode. An interrupt of its
+    // writer thread during a write closes the channel of a worker that may already be idle.
+    val workers = Seq.fill(2) {
+      val channel = java.nio.channels.SocketChannel.open()
+      channel.configureBlocking(true)
+      PythonWorker(channel)
+    }
+    val Seq(closedWorker, openWorker) = workers
+    try {
+      factory.synchronized {
+        workers.foreach(factory.daemonWorkers.put(_, aliveHandle))
+      }
+      workers.foreach(factory.releaseWorker)
+      closedWorker.channel.close()
+
+      // Reusing the closed worker would fail with a ClosedChannelException.
+      val (worker, handle) = factory.create()
+      assert(worker eq openWorker)
+      assert(handle.contains(aliveHandle))
+      assert(!worker.channel.isBlocking)
+      assert(factory.idleWorkers.isEmpty)
+    } finally {
+      workers.foreach(factory.stopWorker)
+    }
+  }
+
   test("idle worker pool is bounded when idleWorkerMaxPoolSize is set") {
     sc.conf.set("spark.python.factory.idleWorkerMaxPoolSize", "2")
 

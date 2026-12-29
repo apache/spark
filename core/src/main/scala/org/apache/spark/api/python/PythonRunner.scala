@@ -194,6 +194,12 @@ private[spark] object BasePythonRunner extends Logging {
   private val pipelinedWriterExitWarnIntervalMs = 10000L
 
   /**
+   * How long the reader waits for the pipelined writer to exit before it releases the worker
+   * for reuse; see `ReaderIterator.pipelinedWriterLeftWorkerReusable`.
+   */
+  private val pipelinedWriterExitBeforeReleaseTimeoutMs = 10000L
+
+  /**
    * Runs `writer` on [[pipelinedWriterThreadPool]] and registers a task pre-completion listener
    * that interrupts it and blocks until it has exited.
    *
@@ -218,7 +224,9 @@ private[spark] object BasePythonRunner extends Logging {
    * a positive `spark.task.reaper.killTimeout` bounds how long it may stay in this state, by
    * killing the executor JVM, except in local mode, where the reaper only logs an error.
    */
-  private[python] def startPipelinedWriter(writer: Runnable, context: TaskContext): Unit = {
+  private[python] def startPipelinedWriter(
+      writer: Runnable,
+      context: TaskContext): PipelinedWriterTask = {
     val writerTask = new PipelinedWriterTask(writer, context, taskIdentifier(context))
     // The writer is submitted only if the task has not completed once the listener is added,
     // which can happen when this runs on a helper thread such as PipedRDD's stdin writer.
@@ -232,6 +240,7 @@ private[spark] object BasePythonRunner extends Logging {
     if (!context.isCompleted()) {
       pipelinedWriterThreadPool.submit(writerTask)
     }
+    writerTask
   }
 
   /** The state of a [[PipelinedWriterTask]]. */
@@ -284,6 +293,15 @@ private[spark] object BasePythonRunner extends Logging {
         }
       }
     }
+
+    /**
+     * Waits up to `timeoutMs` for the writer to exit, or to be stopped before it starts, without
+     * interrupting it. Returns whether it has. Once it has, stopping the writer does not
+     * interrupt its thread anymore.
+     */
+    @throws[InterruptedException]
+    def awaitExitWithoutInterrupt(timeoutMs: Long): Boolean =
+      exited.await(timeoutMs, TimeUnit.MILLISECONDS)
 
     /**
      * Interrupts `thread`, the thread running the writer, unless it is the current thread, and
@@ -1048,8 +1066,8 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
     val initComplete = new CompletableFuture[Boolean]()
     try {
       // Enter the timed read while setup is being sent: SO_TIMEOUT does not bound writes.
-      BasePythonRunner.startPipelinedWriter(
-        new PipelinedWriterRunnable(worker, writer, bufferSize, context, initComplete), context)
+      writer.pipelinedWriterTask = Some(BasePythonRunner.startPipelinedWriter(
+        new PipelinedWriterRunnable(worker, writer, bufferSize, context, initComplete), context))
       initComplete.complete(reader.initialize())
     } finally {
       // Also release the writer if reading init fails or the task is interrupted.
@@ -1182,6 +1200,12 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
      * mode, if it has one. It is set and used only on the thread that reads from the worker.
      */
     private[python] var pipelinedIdleTimeoutHandler: Option[IdleTimeoutHandler] = None
+
+    /**
+     * The task that runs this writer in pipelined mode, on a thread of its own. It is set and
+     * used only on the thread that reads from the worker.
+     */
+    private[python] var pipelinedWriterTask: Option[BasePythonRunner.PipelinedWriterTask] = None
 
     /**
      * Writes a command section to the stream connected to the Python worker.
@@ -1523,12 +1547,47 @@ private[spark] abstract class BasePythonRunner[IN, OUT](
 
       // Check whether the worker is ready to be re-used.
       if (stream.readInt() == SpecialLengths.END_OF_STREAM) {
-        if (reuseWorker && releasedOrClosed.compareAndSet(false, true)) {
+        if (reuseWorker && pipelinedWriterLeftWorkerReusable() &&
+            releasedOrClosed.compareAndSet(false, true)) {
           env.releasePythonWorker(
             pythonExec, workerModule, daemonModule, envVars.asScala.toMap, worker)
         }
       }
       eos = true
+    }
+
+    /**
+     * Whether the worker can be released for reuse as far as the pipelined writer is concerned.
+     * Always true without a pipelined writer.
+     *
+     * The worker has read all its input at this point, but the thread of the pipelined writer
+     * may not have returned from its last write to the channel of the worker yet. Task
+     * completion interrupts a writer that is still running, and an interrupt during a write to
+     * the channel closes the channel. If the worker were already in the idle pool, the next
+     * task to take it, possibly a concurrent one that is already using it, would then fail
+     * with a ClosedChannelException. So this waits for the writer to exit first, after which
+     * it is not interrupted anymore, and checks that it left the channel open.
+     *
+     * The writer has nothing left to write, so it exits right away. If it does not, or if this
+     * thread is interrupted, the worker is not released, and is stopped when the task completes.
+     */
+    private def pipelinedWriterLeftWorkerReusable(): Boolean = {
+      writer.pipelinedWriterTask.forall { writerTask =>
+        val exited = try {
+          writerTask.awaitExitWithoutInterrupt(
+            BasePythonRunner.pipelinedWriterExitBeforeReleaseTimeoutMs)
+        } catch {
+          case _: InterruptedException =>
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!exited) {
+          logWarning(log"The pipelined Python writer of " +
+            log"${MDC(TASK_NAME, taskIdentifier(context))} has not exited after the worker " +
+            log"finished; not reusing the worker.")
+        }
+        exited && worker.channel.isOpen
+      }
     }
 
     /**
