@@ -77,7 +77,8 @@ trait WindowEvaluatorFactoryBase {
         case udt: UserDefinedType[_] => storageType(udt.sqlType)
       }
       val ordering = InterpretedOrdering.forSchema(partitionSpec.map(e => storageType(e.dataType)))
-      (key1, key2) => ordering.compare(key1, key2) == 0
+      // Keys with the same bytes hold the same values, so only others need the slower ordering.
+      (key1, key2) => key1.equals(key2) || ordering.compare(key1, key2) == 0
     }
   }
 

@@ -3296,7 +3296,8 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     // 1. All the expressions are part of window partitioning key. The expressions can be compound.
     // 2. Deterministic.
     // 3. Not throwable, if a predicate written before it stays up (see `splitPushable`).
-    // 4. The same for all rows of a partition (see `pushablePartitionAttrs`).
+    // 4. Reads no partition column whose type holds an OBJECT and whose equal values can be
+    //    stored differently (see `pushablePartitionAttrs`).
     case filter @ Filter(condition, w: Window)
       if w.partitionSpec.forall(_.isInstanceOf[AttributeReference]) =>
       val partitionAttrs = pushablePartitionAttrs(w)
