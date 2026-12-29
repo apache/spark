@@ -991,7 +991,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     // TimSort first compares a[1] with a[0], which fixes the expected value order below.
     withSQLConf(
         SQLConf.LEGACY_ALLOW_NULL_COMPARISON_RESULT_IN_ARRAY_SORT.key -> "false") {
-      // The error message should show both compared elements, not the first one twice.
+      // The error message should show both elements, not the first one twice.
       checkErrorInExpression[SparkException](
         expression = arraySort(Literal.create(Seq(3, 2, 1)),
           (_, _) => Literal.create(null, IntegerType)),
