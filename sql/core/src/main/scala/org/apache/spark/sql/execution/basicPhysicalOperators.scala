@@ -267,16 +267,30 @@ trait GeneratePredicateHelper extends PredicateHelper {
 
   /**
    * Returns the checks of `notNullPreds` that precede the k-th other conjunct `conjunct` in the
-   * condition and are not generated yet, and marks them generated, when `afterNullable` is set
-   * and the conjunct or one of these checks `mayRaise`, or Nil.
+   * condition, are not generated yet, and are to be generated before it, and marks them
+   * generated. The checks are otherwise generated lazily, before the first conjunct that
+   * references their column, or after all conjuncts, so that a column is not loaded until a
+   * conjunct needs it. `And.eval` evaluates the condition in its order instead, so a check is
+   * generated at its position when the difference is observable:
    *
-   * With the NULL-conjunct flag, a NULL conjunct no longer drops the row, so the conjuncts after
-   * it are evaluated in the order of the condition, as `And.eval` does: a FALSE IsNotNull check
-   * drops the row before an error a later conjunct raises on it (SPARK-60315). `afterNullable`
-   * is set once a conjunct that can be NULL has been generated. The conjuncts before it are
-   * never reached after a NULL conjunct, so the checks before them keep the lazy placement. So
-   * do the checks before a conjunct when neither it nor one of them can raise: their order is
-   * not observable, and the checks are still generated before the next conjunct that can raise.
+   *  - With the NULL-conjunct flag, a NULL conjunct no longer drops the row, so the conjuncts
+   *    after it are evaluated in the order of the condition: a FALSE IsNotNull check drops the
+   *    row before an error a later conjunct raises on it (SPARK-60315). Once a conjunct that can
+   *    be NULL has been generated (`afterNullable`), all the pending checks before a conjunct
+   *    are generated when it or one of them `mayRaise`. The conjuncts before the first one that
+   *    can be NULL are never reached after a NULL conjunct, so the checks before them keep the
+   *    lazy placement. So do the checks before a conjunct when neither it nor one of them can
+   *    raise: their order is not observable, and the checks are still generated before the next
+   *    conjunct that can raise.
+   *  - Before a conjunct that contains the expression of a check on an expression that can raise,
+   *    the check and the pending checks before it, when it is written before the conjunct
+   *    (SPARK-60377). `And.eval` evaluates the check before the conjunct, so that the conjunct
+   *    does not raise an error on a row that the check drops, as in
+   *    `a[i] IS NOT NULL AND coalesce(a[i], cast(s AS INT)) > 0`. The checks before it are
+   *    generated with it, in their order, so that it is not evaluated, and does not raise, on a
+   *    row that one of them drops. A check that can raise among them is then evaluated before
+   *    the conjunct too, as with `And.eval`. A check written after the conjunct keeps the lazy
+   *    placement, so that it does not raise an error on a row that the conjunct drops.
    *
    * The exception to the order is a check on a column, or on an expression over the column, that
    * a later conjunct references: the check on the column is generated before the first such
@@ -284,7 +298,8 @@ trait GeneratePredicateHelper extends PredicateHelper {
    * non-nullable, and so before the conjuncts between that one and its own position. The check
    * is never NULL, so it only drops a row that `And.eval` drops too, unless one of these
    * conjuncts raises an error on the row first. Also, the first conjunct that can be NULL keeps
-   * the checks on the expressions it contains before it (SPARK-51356).
+   * before it the checks on the expressions it contains that cannot raise (SPARK-51356), and
+   * those generated here.
    */
   protected def precedingNotNullChecks(
       notNullPreds: Seq[Expression],
@@ -293,20 +308,25 @@ trait GeneratePredicateHelper extends PredicateHelper {
       conjunct: Expression,
       afterNullable: Boolean,
       generated: Array[Boolean]): Seq[Expression] = {
-    if (afterNullable) {
-      val pending = notNullPreds.take(precedingNotNulls(k)).zipWithIndex.filterNot {
-        case (_, idx) => generated(idx)
-      }
-      if (pending.nonEmpty && (mayRaise(conjunct) || pending.exists(p => mayRaise(p._1)))) {
-        pending.map { case (p, idx) =>
-          generated(idx) = true
-          p
-        }
-      } else {
-        Nil
-      }
-    } else {
+    val pending = notNullPreds.take(precedingNotNulls(k)).zipWithIndex.filterNot {
+      case (_, idx) => generated(idx)
+    }
+    val toGenerate = if (pending.isEmpty) {
       Nil
+    } else if (afterNullable) {
+      if (mayRaise(conjunct) || pending.exists(p => mayRaise(p._1))) pending else Nil
+    } else {
+      // The last pending check on an expression that can raise and that the conjunct contains.
+      // It is generated with the pending checks before it.
+      val lastRequired = pending.collect {
+        case (IsNotNull(n), idx) if !n.isInstanceOf[Attribute] && mayRaise(n) &&
+            conjunct.exists(_.semanticEquals(n)) => idx
+      }.lastOption.getOrElse(-1)
+      pending.filter { case (_, idx) => idx <= lastRequired }
+    }
+    toGenerate.map { case (p, idx) =>
+      generated(idx) = true
+      p
     }
   }
 
@@ -329,8 +349,10 @@ trait GeneratePredicateHelper extends PredicateHelper {
    *     is bound with the column non-nullable. A column that only a check on an expression over
    *     it covers gets a synthetic check instead, so that the expression, which may be expensive
    *     or raise an error, is not evaluated on a row that an earlier conjunct drops.
-   *  2. A check on an expression that a conjunct contains is generated before the conjunct
-   *     (SPARK-51356).
+   *  2. A check on an expression that a conjunct contains is generated before the conjunct when
+   *     the expression cannot raise (SPARK-51356), or when it is written before the conjunct,
+   *     together with the checks before it, see `precedingNotNullChecks` (SPARK-60377).
+   *     Otherwise, the check is left to (6), as in (1).
    *  3. With the NULL-conjunct flag, once a conjunct that can be NULL is generated, the checks
    *     are evaluated in the order of the condition, as `And.eval` does (SPARK-60315): the ones
    *     written before a conjunct go before it, see `precedingNotNullChecks`, and (2) does not
@@ -467,14 +489,19 @@ trait GeneratePredicateHelper extends PredicateHelper {
       }.mkString("\n").trim
 
       // A check on an expression that the predicate contains is generated before the predicate
-      // (SPARK-51356). After a predicate that can be NULL, the checks written before this one
-      // are generated above when one of them or the predicate can raise, and a check written
-      // after it is left to the remaining checks, as `And.eval` evaluates it after the
-      // predicate, so that it does not raise an error on a row that the predicate drops. The
-      // columns of the expression are covered by the checks above.
+      // when the expression cannot raise, such as a struct field (SPARK-51356). Such a check
+      // only drops a row earlier, and the columns it reads are loaded before the predicate
+      // anyway. A check on an expression that can raise is generated above, with the checks
+      // before it, when it is written before the predicate, see `precedingNotNullChecks`, and is
+      // otherwise left to the remaining checks, so that it does not raise an error on a row that
+      // a conjunct drops (SPARK-60377), see (1).
+      // After a predicate that can be NULL, the checks written before this one are generated
+      // above when one of them or the predicate can raise, and a check written after it is left
+      // to the remaining checks, as `And.eval` evaluates it after the predicate. The columns of
+      // the expression are covered by the checks above.
       val nestedNullChecks = if (afterNullable) "" else notNullPreds.zipWithIndex.collect {
         case (p @ IsNotNull(n), idx)
-            if !generatedIsNotNullChecks(idx) && !n.isInstanceOf[Attribute] &&
+            if !generatedIsNotNullChecks(idx) && !n.isInstanceOf[Attribute] && !mayRaise(n) &&
               c.exists(_.semanticEquals(n)) =>
           generatedIsNotNullChecks(idx) = true
           genNotNull(p)
