@@ -26,9 +26,10 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.Dataset
 import org.apache.spark.sql.catalyst.csv.CSVExprUtils
 import org.apache.spark.sql.catalyst.csv.CSVOptions
+import org.apache.spark.sql.catalyst.expressions.{GreaterThan, Length, Literal, Not, StartsWith, StringTrim}
+import org.apache.spark.sql.classic.ExpressionUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.CodecStreams
-import org.apache.spark.sql.functions._
 
 object CSVUtils {
   /**
@@ -39,11 +40,16 @@ object CSVUtils {
     // Note that this was separately made by SPARK-18362. Logically, this should be the same
     // with the one below, `filterCommentAndEmpty` but execution path is different. One of them
     // might have to be removed in the near future if possible.
+    // The filters are built from builtin expressions: unresolved functions such as `length` or
+    // `>` would be looked up on the session PATH, which may not contain the builtin functions.
     import lines.sparkSession.implicits._
     val aliased = lines.toDF("value")
-    val nonEmptyLines = aliased.filter(length(trim($"value")) > 0)
+    val value = ExpressionUtils.expression($"value")
+    val nonEmptyLines =
+      aliased.filter(ExpressionUtils.column(GreaterThan(Length(StringTrim(value)), Literal(0))))
     if (options.isCommentSet) {
-      nonEmptyLines.filter(!$"value".startsWith(options.comment.toString)).as[String]
+      val comment = Literal(options.comment.toString)
+      nonEmptyLines.filter(ExpressionUtils.column(Not(StartsWith(value, comment)))).as[String]
     } else {
       nonEmptyLines.as[String]
     }

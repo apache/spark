@@ -42,6 +42,7 @@ import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.encoders._
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{agnosticEncoderFor, ProductEncoder, StructEncoder}
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.Count
 import org.apache.spark.sql.catalyst.json.{JacksonGenerator, JSONOptions}
 import org.apache.spark.sql.catalyst.parser.{ParseException, ParserUtils}
 import org.apache.spark.sql.catalyst.plans._
@@ -1678,8 +1679,13 @@ class Dataset[T] private[sql](
   }
 
   /** @inheritdoc */
-  def count(): Long = withAction("count", groupBy().count().queryExecution) { plan =>
-    plan.executeCollect().head.getLong(0)
+  def count(): Long = {
+    // Build the builtin row count directly: an unresolved `count` would be looked up on the
+    // session PATH, which may not contain the builtin functions.
+    val rowCount = Column(Count(Literal(1)).toAggregateExpression()).as("count")
+    withAction("count", groupBy().agg(rowCount).queryExecution) { plan =>
+      plan.executeCollect().head.getLong(0)
+    }
   }
 
   /** @inheritdoc */

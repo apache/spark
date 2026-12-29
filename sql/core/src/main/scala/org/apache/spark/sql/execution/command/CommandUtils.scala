@@ -42,7 +42,7 @@ import org.apache.spark.sql.execution.{QueryExecution, RemoveShuffleFiles}
 import org.apache.spark.sql.execution.datasources.{DataSourceUtils, InMemoryFileIndex,
   LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.v2.ExtractV2CatalogAndIdentifier
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.{SessionState, SQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.PartitioningUtils
@@ -571,32 +571,38 @@ object CommandUtils extends Logging {
       sparkSession: SparkSession,
       tableMeta: CatalogTable,
       partitionValueSpec: Option[TablePartitionSpec]): Map[TablePartitionSpec, BigInt] = {
+    // Build the filter and the row count from builtin expressions: unresolved functions such as
+    // `=`, `and` or `count` would be looked up on the session PATH, which may not contain the
+    // builtin functions.
     val filter = if (partitionValueSpec.isDefined) {
       val schema = tableMeta.partitionSchema
       val filters = partitionValueSpec.get.map { case (columnName, value) =>
-        val column = col(columnName)
+        val column = ExpressionUtils.expression(col(columnName))
         if (schema(columnName).dataType == UuidType) {
           // The catalog stores text, but equality does not implicitly cast STRING to UUID.
           if (value == null || value == ExternalCatalogUtils.DEFAULT_PARTITION_NAME) {
-            column.isNull
+            IsNull(column)
           } else {
             val uuid = PartitioningUtils.castPartitionSpec(
               value, UuidType, sparkSession.sessionState.conf)
-            column === ExpressionUtils.column(uuid)
+            EqualTo(column, uuid)
           }
         } else {
-          column === lit(value)
+          EqualTo(column, Literal(value))
         }
       }
-      filters.reduce(_ && _)
+      filters.reduce(And)
     } else {
-      lit(true)
+      Literal.TrueLiteral
     }
 
     val tableDf = sparkSession.table(tableMeta.identifier)
     val partitionColumns = tableMeta.partitionColumnNames.map(col)
+    val rowCount =
+      ExpressionUtils.column(Count(Literal(1)).toAggregateExpression()).as("count")
 
-    val df = tableDf.filter(filter).groupBy(partitionColumns: _*).count()
+    val df = tableDf.filter(ExpressionUtils.column(filter))
+      .groupBy(partitionColumns: _*).agg(rowCount)
 
     df.collect().map { r =>
       val partitionColumnValues = partitionColumns.indices.map { i =>
