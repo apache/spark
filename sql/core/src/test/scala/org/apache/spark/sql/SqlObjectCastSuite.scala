@@ -541,6 +541,7 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     Seq(true, false).foreach { singlePass =>
       // `checkAnswer` does not work with the single-pass analyzer, so it only analyzes the query.
       def analyze(caseSensitive: Boolean): DataFrame = withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
           SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString) {
         sql(s"SELECT $cast AS o FROM range(1)")
@@ -891,7 +892,9 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     for (query <- queries; caseSensitive <- Seq(true, false); singlePass <- Seq(true, false)) {
       // `checkAnswer` does not work with the single-pass analyzer, so it only analyzes the query.
       def analyze(name: String): DataFrame =
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
           sql(query.format(cast(name)))
         }
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString) {
