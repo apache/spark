@@ -374,12 +374,12 @@ private[execution] object ShuffledRowRDD extends Logging {
   private[execution] val arrivalOrderGatherLogged = new AtomicBoolean(false)
 
   /**
-   * Logs, once per JVM, that the executor-side gather returns the child partitions in arrival
+   * Logs, once per JVM, that the `CollectLimitExec` gather returns the child partitions in arrival
    * order, since the ordered gather cannot read the shuffles of `shuffleManager`.
    */
   def logArrivalOrderGather(shuffleManager: ShuffleManager): Unit = {
     if (arrivalOrderGatherLogged.compareAndSet(false, true)) {
-      logWarning(log"The executor-side gather returns the child partitions in arrival order: " +
+      logWarning(log"The CollectLimitExec gather returns the child partitions in arrival order: " +
         log"the ordered gather only reads the shuffles of the sort shuffle manager, not of " +
         log"${MDC(CLASS_NAME, shuffleManager.getClass.getName)}. This warning is logged once.")
     }

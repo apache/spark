@@ -38,6 +38,7 @@ import org.apache.spark.sql.connect.planner.{InvalidInputErrors, SparkConnectPla
 import org.apache.spark.sql.connect.service.ExecuteHolder
 import org.apache.spark.sql.connect.utils.{ErrorUtils, MetricGenerator, PipelineAnalysisContextUtils}
 import org.apache.spark.sql.execution.{CollectLimitExec, CollectTailExec, DoNotCleanup, LocalTableScanExec, QueryExecution, RemoveShuffleFiles, SkipMigration, SQLExecution}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, StructType}
@@ -238,6 +239,13 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
       case collectTail: CollectTailExec =>
         SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectTailArrow")) {
           sendCollectedRows(collectTail.executeCollect())
+        }
+      // With adaptive execution, the root CollectTailExec is wrapped. Running executeCollect on
+      // the wrapper reaches CollectTailExec.executeCollect, the driver-side tail as in classic
+      // Dataset.tail.
+      case aqe: AdaptiveSparkPlanExec if aqe.inputPlan.isInstanceOf[CollectTailExec] =>
+        SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectTailArrow")) {
+          sendCollectedRows(aqe.executeCollect())
         }
       case _ =>
         SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectArrow")) {

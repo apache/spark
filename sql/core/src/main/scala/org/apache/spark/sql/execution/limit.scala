@@ -173,50 +173,28 @@ case class CollectTailExec(limit: Int, child: SparkPlan) extends LimitExec {
     SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(sparkContext)
   private lazy val readMetrics =
     SQLShuffleReadMetricsReporter.createShuffleReadMetrics(sparkContext)
-  private lazy val numMapOutputsFetchedInOrder =
-    SQLMetrics.createMetric(sparkContext, "number of map outputs fetched in order")
-  override lazy val metrics = readMetrics ++ writeMetrics ++
-    (if (orderedGather) {
-      Map(ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER -> numMapOutputsFetchedInOrder)
-    } else {
-      Map.empty
-    })
-
-  /** Whether the executor-side gather should read sorted child partitions in order. */
-  private lazy val childOrderedForGather: Boolean =
-    conf.getConf(SQLConf.COLLECT_TAIL_ORDERED_GATHER_ENABLED) &&
-      InsertSortForLimitAndOffset.readsSortedInput(child, applyGenerateFlag = false)
-
-  /** Whether the shuffle manager supports the requested ordered gather. */
-  private lazy val orderedGather: Boolean = childOrderedForGather &&
-    ShuffledRowRDD.supportsOrderedGather(SparkEnv.get.blockingShuffleManager)
-
+  override lazy val metrics = readMetrics ++ writeMetrics
   protected override def doExecute(): RDD[InternalRow] = {
     val childRDD = child.execute()
     if (childRDD.getNumPartitions == 0 || limit == 0) {
       new ParallelCollectionRDD(sparkContext, Seq.empty[InternalRow], 1, Map.empty)
     } else {
-      // Preserve partition order for sorted input before selecting the final rows.
+      // TODO: unlike `CollectLimitExec` with the ordered gather, this gather returns the child
+      // partitions in arrival order, so the last rows of a sorted child can be wrong. It is not
+      // covered by `spark.sql.execution.collectLimit.orderedGather.enabled`, and will get the
+      // ordered gather, without a limit, under its own flag in a follow-up.
       val singlePartitionRDD = if (childRDD.getNumPartitions == 1) {
         childRDD
       } else {
         val locallyLimited = childRDD.mapPartitionsInternal(takeRight)
-        val dependency = ShuffleExchangeExec.prepareShuffleDependency(
-          locallyLimited,
-          child.output,
-          SinglePartition,
-          serializer,
-          writeMetrics)
-        ShuffledRowRDD.gather(
-          dependency,
-          if (orderedGather) {
-            readMetrics +
-              (ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER -> numMapOutputsFetchedInOrder)
-          } else {
-            readMetrics
-          },
-          conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT),
-          ordered = childOrderedForGather)
+        new ShuffledRowRDD(
+          ShuffleExchangeExec.prepareShuffleDependency(
+            locallyLimited,
+            child.output,
+            SinglePartition,
+            serializer,
+            writeMetrics),
+          readMetrics)
       }
       singlePartitionRDD.mapPartitionsInternal(takeRight)
     }

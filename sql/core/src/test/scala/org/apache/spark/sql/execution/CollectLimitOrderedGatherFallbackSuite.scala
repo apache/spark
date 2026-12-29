@@ -164,41 +164,4 @@ class CollectLimitOrderedGatherFallbackSuite
       }
     }
   }
-
-  test("SPARK-63432: tail gather falls back with a non-sort shuffle manager") {
-    sc = new SparkContext(new SparkConf()
-      .setMaster("local[2]")
-      .setAppName("test")
-      .set("spark.shuffle.manager", classOf[DelegatingSortShuffleManager].getName))
-    val spark = new SparkSession(sc)
-    spark.withActive {
-      withSQLConf(
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-        SQLConf.SHUFFLE_PARTITIONS.key -> "4",
-        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false",
-        SQLConf.COLLECT_TAIL_ORDERED_GATHER_ENABLED.key -> "true",
-        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED.key -> "false",
-        SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT.key -> "100") {
-        val sorted = spark.range(0, 80, 1, 4).orderBy(col("id"))
-        val tail = CollectTailExec(15, physicalPlan(sorted.queryExecution.executedPlan))
-        val appender = new LogAppender("tail gather fallback")
-        ShuffledRowRDD.arrivalOrderGatherLogged.set(false)
-        withLogAppender(appender, loggerNames = Seq(classOf[ShuffledRowRDD].getName)) {
-          assert(!tail.metrics.contains(ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER))
-        }
-        assert(!appender.loggingEvents.exists(
-          _.getMessage.getFormattedMessage.contains("in arrival order")))
-        var rdd: RDD[InternalRow] = null
-        withLogAppender(appender, loggerNames = Seq(classOf[ShuffledRowRDD].getName)) {
-          rdd = tail.execute()
-          CollectTailExec(15, tail.child).execute()
-        }
-        assert(appender.loggingEvents.count(
-          _.getMessage.getFormattedMessage.contains("in arrival order")) === 1)
-        assert(!isOrderedGather(gatherRDD(rdd)))
-        assert(!tail.metrics.contains(ShuffledRowRDD.NUM_MAP_OUTPUTS_FETCHED_IN_ORDER))
-        assert(rdd.map(_.getLong(0)).collect().length === 15)
-      }
-    }
-  }
 }
