@@ -102,7 +102,14 @@ class RecoverySuite extends MasterSuiteBase {
       Master.startRpcEnvAndEndpoint("127.0.0.1", 0, 0, conf)
 
     try {
-      rpcEnv.setupEndpointRef(rpcEnv.address, Master.ENDPOINT_NAME)
+      val masterRef = rpcEnv.setupEndpointRef(rpcEnv.address, Master.ENDPOINT_NAME)
+      // `startRpcEnvAndEndpoint` can return before the master has handled `ElectedLeader`.
+      // Wait for that first: a master that finds the data persisted below when it is elected
+      // starts a recovery, which removes the driver from the persistence engine again.
+      eventually(timeout(10.seconds)) {
+        val masterState = masterRef.askSync[MasterStateResponse](RequestMasterState)
+        assert(masterState.status === RecoveryState.ALIVE, "Master is not alive")
+      }
 
       CustomPersistenceEngine.lastInstance.isDefined shouldBe true
       val persistenceEngine = CustomPersistenceEngine.lastInstance.get
