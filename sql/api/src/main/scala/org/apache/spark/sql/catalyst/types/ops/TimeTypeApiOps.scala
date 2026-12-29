@@ -81,9 +81,8 @@ class TimeTypeApiOps(val t: TimeType) extends TypeApiOps {
       case c: Int => c.toLong
     })
 
-  override def formatExternal(value: Any): Option[String] = value match {
-    case time: LocalTime => Some(timeFormatter.format(time))
-    case _ => None
+  override def formatExternal(value: Any): Option[String] = {
+    Some(timeFormatter.format(value.asInstanceOf[LocalTime]))
   }
 
   override def thriftTypeName: Option[String] = Some("STRING_TYPE")

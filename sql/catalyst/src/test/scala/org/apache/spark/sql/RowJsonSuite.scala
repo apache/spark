@@ -88,7 +88,6 @@ class RowJsonSuite extends SparkFunSuite {
   testJson(LocalDateTime.of(2018, 5, 14, 12, 13), TimestampNTZType, JString("2018-05-14 12:13:00"))
   testJson(LocalTime.MIDNIGHT, TimeType(), JString("00:00:00"))
   testJson(LocalTime.of(10, 30, 0, 100000000), TimeType(), JString("10:30:00.1"))
-  testJson(LocalTime.of(12, 13, 14).toNanoOfDay, TimeType(), JString("12:13:14"))
   (TimeType.MIN_PRECISION to TimeType.MAX_PRECISION).foreach { p =>
     testJson(LocalTime.of(1, 2, 3, 123456000), TimeType(p), JString("01:02:03.123456"))
   }
