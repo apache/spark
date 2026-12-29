@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.streaming
 
+import java.time.LocalDate
+
 import org.apache.hadoop.fs.Path
 import org.scalactic.source.Position
 import org.scalatest.Tag
@@ -25,7 +27,7 @@ import org.scalatest.matchers.should.Matchers.convertToAnyShouldWrapper
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.SparkUnsupportedOperationException
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{Encoders, Row}
 import org.apache.spark.sql.execution.datasources.v2.state.StateSourceOptions
 import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, MicroBatchExecution}
@@ -35,6 +37,39 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.tags.StreamingSQLTest
+
+/** Keeps the first date of each key and emits it again on the next row and on its timer. */
+class FirstDateWithTimerProcessor
+  extends StatefulProcessor[LocalDate, LocalDate, (LocalDate, LocalDate)] {
+  @transient private var firstDate: ValueState[LocalDate] = _
+
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {
+    firstDate = getHandle.getValueState[LocalDate]("firstDate", Encoders.LOCALDATE,
+      TTLConfig.NONE)
+  }
+
+  override def handleInputRows(
+      key: LocalDate,
+      inputRows: Iterator[LocalDate],
+      timerValues: TimerValues): Iterator[(LocalDate, LocalDate)] = {
+    if (firstDate.exists()) {
+      Iterator.single((key, firstDate.get()))
+    } else {
+      firstDate.update(inputRows.next())
+      getHandle.registerTimer(timerValues.getCurrentProcessingTimeInMs() + 5000)
+      Iterator.empty
+    }
+  }
+
+  override def handleExpiredTimer(
+      key: LocalDate,
+      timerValues: TimerValues,
+      expiredTimerInfo: ExpiredTimerInfo): Iterator[(LocalDate, LocalDate)] = {
+    val result = Iterator.single((key, firstDate.get()))
+    firstDate.clear()
+    result
+  }
+}
 
 @StreamingSQLTest
 class TransformWithStateAvroSuite extends TransformWithStateSuite {
@@ -47,6 +82,43 @@ class TransformWithStateAvroSuite extends TransformWithStateSuite {
       withSQLConf(SQLConf.STREAMING_STATE_STORE_ENCODING_FORMAT.key -> "avro") {
         testBody
       }
+    }
+  }
+
+  test("transformWithState - dates before 1582-10-15 in keys and values read back as " +
+      "written") {
+    withSQLConf(
+      SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
+      SQLConf.AVRO_REBASE_MODE_IN_WRITE.key -> "CORRECTED",
+      SQLConf.AVRO_REBASE_MODE_IN_READ.key -> "LEGACY") {
+      val clock = new StreamManualClock
+      val inputData = MemoryStream[LocalDate]
+      val result = inputData.toDS()
+        .groupByKey(x => x)
+        .transformWithState(new FirstDateWithTimerProcessor(),
+          TimeMode.ProcessingTime(),
+          OutputMode.Update())
+
+      val ancient = LocalDate.of(1, 1, 1)
+      val modern = LocalDate.of(2000, 1, 1)
+      testStream(result, OutputMode.Update())(
+        StartStream(Trigger.ProcessingTime("1 second"), triggerClock = clock),
+        AddData(inputData, ancient),
+        AdvanceManualClock(1 * 1000),
+        CheckNewAnswer(),
+        AddData(inputData, ancient),
+        AdvanceManualClock(1 * 1000),
+        CheckNewAnswer((ancient, ancient)),
+        // The timer of the ancient key fires with that key and finds its state.
+        AddData(inputData, modern),
+        AdvanceManualClock(10 * 1000),
+        CheckNewAnswer((ancient, ancient)),
+        // It was deleted, so it does not fire again.
+        AddData(inputData, modern),
+        AdvanceManualClock(1 * 1000),
+        CheckNewAnswer((modern, modern)),
+        StopStream
+      )
     }
   }
 

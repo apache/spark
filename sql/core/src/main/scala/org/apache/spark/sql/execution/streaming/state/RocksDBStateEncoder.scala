@@ -33,13 +33,15 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.avro.{AvroDeserializer, AvroOptions, AvroSerializer, SchemaConverters}
-import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.{InternalRow, NoopFilters}
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, JoinedRow, Literal, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.codegen.UnsafeRowWriter
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.StateStoreColumnFamilySchemaUtils
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider.{SCHEMA_ID_PREFIX_BYTES, STATE_ENCODING_NUM_VERSION_BYTES, STATE_ENCODING_VERSION}
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.Platform
 
@@ -839,17 +841,23 @@ class AvroStateEncoder(
     }
   }
 
-  private def getAvroSerializer(schema: StructType): AvroSerializer = {
+  private def getAvroSerializer(
+      schema: StructType,
+      datetimeRebaseMode: LegacyBehaviorPolicy.Value): AvroSerializer = {
     val avroType = SchemaConverters.toAvroTypeWithDefaults(schema)
-    new AvroSerializer(converterSchema(schema), avroType, nullable = false)
+    new AvroSerializer(converterSchema(schema), avroType, nullable = false,
+      positionalFieldMatch = false, datetimeRebaseMode)
   }
 
-  private def getAvroDeserializer(schema: StructType): AvroDeserializer = {
+  private def getAvroDeserializer(
+      schema: StructType,
+      datetimeRebaseSpec: RebaseSpec): AvroDeserializer = {
     val avroType = SchemaConverters.toAvroTypeWithDefaults(schema)
     val avroOptions = AvroOptions(Map.empty)
-    new AvroDeserializer(avroType, converterSchema(schema),
-      avroOptions.datetimeRebaseModeInRead, avroOptions.useStableIdForUnionType,
-      avroOptions.stableIdPrefixForUnionType, avroOptions.recursiveFieldMaxDepth)
+    new AvroDeserializer(avroType, converterSchema(schema), positionalFieldMatch = false,
+      datetimeRebaseSpec, new NoopFilters, avroOptions.useStableIdForUnionType,
+      avroOptions.stableIdPrefixForUnionType, avroOptions.recursiveFieldMaxDepth,
+      dataSchema = None)
   }
 
   /**
@@ -870,8 +878,19 @@ class AvroStateEncoder(
   private def createAvroEnc(
       keyStateEncoderSpec: KeyStateEncoderSpec,
       valueSchema: StructType): AvroEncoder = {
-    val valueSerializer = getAvroSerializer(valueSchema)
-    val valueDeserializer = getAvroDeserializer(valueSchema)
+    // State is read back only by this encoder, so read it with the calendar and time zone it was
+    // written with, not spark.sql.avro.datetimeRebaseModeInRead, which is for Avro files.
+    // EXCEPTION writes values unchanged, like CORRECTED.
+    val writeRebaseMode = SQLConf.get.getConf(SQLConf.AVRO_REBASE_MODE_IN_WRITE)
+    val readRebaseMode = if (writeRebaseMode == LegacyBehaviorPolicy.LEGACY) {
+      LegacyBehaviorPolicy.LEGACY
+    } else {
+      LegacyBehaviorPolicy.CORRECTED
+    }
+    val readRebaseSpec = RebaseSpec(readRebaseMode, Some(SQLConf.get.sessionLocalTimeZone))
+
+    val valueSerializer = getAvroSerializer(valueSchema, writeRebaseMode)
+    val valueDeserializer = getAvroDeserializer(valueSchema, readRebaseSpec)
 
     // Get key schema based on encoder spec type
     val keySchema = keyStateEncoderSpec match {
@@ -900,8 +919,8 @@ class AvroStateEncoder(
         None
     }
 
-    val keySerializer = getAvroSerializer(keySchema)
-    val keyDeserializer = getAvroDeserializer(keySchema)
+    val keySerializer = getAvroSerializer(keySchema, writeRebaseMode)
+    val keyDeserializer = getAvroDeserializer(keySchema, readRebaseSpec)
 
     // Create the AvroEncoder with all components
     AvroEncoder(
@@ -909,8 +928,8 @@ class AvroStateEncoder(
       keyDeserializer,
       valueSerializer,
       valueDeserializer,
-      suffixKeySchema.map(getAvroSerializer),
-      suffixKeySchema.map(getAvroDeserializer)
+      suffixKeySchema.map(getAvroSerializer(_, writeRebaseMode)),
+      suffixKeySchema.map(getAvroDeserializer(_, readRebaseSpec))
     )
   }
 

@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.streaming.state
 
 import java.io.File
+import java.time.{Instant, LocalDate}
 import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 
@@ -39,11 +40,12 @@ import org.apache.spark.sql.LocalSparkSession.withSparkSession
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.catalyst.util.{quietly, GenericArrayData, UuidUtils}
+import org.apache.spark.sql.catalyst.util.{quietly, DateTimeUtils, GenericArrayData, UuidUtils}
+import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, LA, UTC}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, ChecksumCheckpointFileManager, ChecksumFile}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
 import org.apache.spark.sql.execution.streaming.runtime.StreamExecution
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.tags.ExtendedSQLTest
@@ -661,6 +663,59 @@ class RocksDBStateStoreSuite extends StateStoreSuiteBase[RocksDBStateStoreProvid
       }.toSeq
       assert(result === timerTimestamps.sorted)
       store.abort()
+    }
+  }
+
+  testWithEncoding("avro")("AvroStateEncoder - dates and timestamps before 1582-10-15 " +
+      "read back as written") {
+    val schema = new StructType().add("d", DateType).add("ts", TimestampType)
+    val family = StateStore.DEFAULT_COL_FAMILY_NAME
+    val provider = new TestStateSchemaProvider()
+    provider.captureSchema(family, schema, schema)
+    def newEncoder(): AvroStateEncoder =
+      new AvroStateEncoder(NoPrefixKeyStateEncoderSpec(schema), schema, Some(provider), family)
+
+    val proj = UnsafeProjection.create(schema)
+    // LEGACY's hybrid calendar has no 1582-10-05 to 1582-10-14. 1800-01-01 shifts only as a
+    // timestamp, in time zones such as America/Los_Angeles that used local mean time then.
+    val rows = Seq("0001-01-01", "1000-03-01", "1582-10-04", "1800-01-01").map { date =>
+      proj(InternalRow(
+        LocalDate.parse(date).toEpochDay.toInt,
+        DateTimeUtils.instantToMicros(Instant.parse(s"${date}T12:34:56Z")))).copy()
+    }
+
+    // The LEGACY rebase of timestamps depends on the time zone, so make the session and JVM
+    // time zones differ.
+    withDefaultTimeZone(UTC) {
+      for {
+        writeMode <- Seq(LegacyBehaviorPolicy.LEGACY, LegacyBehaviorPolicy.CORRECTED)
+        readMode <- LegacyBehaviorPolicy.values
+      } {
+        withSQLConf(
+            SQLConf.AVRO_REBASE_MODE_IN_WRITE.key -> writeMode.toString,
+            SQLConf.AVRO_REBASE_MODE_IN_READ.key -> readMode.toString,
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> LA.getId) {
+          val encoder = newEncoder()
+          rows.foreach { row =>
+            val clue = s"write mode $writeMode, read mode $readMode, row $row"
+            assert(encoder.decodeKey(encoder.encodeKey(row)) === row, clue)
+            assert(encoder.decodeValue(encoder.encodeValue(row)) === row, clue)
+          }
+        }
+      }
+    }
+
+    // EXCEPTION mode writes no such value, but reads the ones written in CORRECTED mode.
+    val written = withSQLConf(SQLConf.AVRO_REBASE_MODE_IN_WRITE.key -> "CORRECTED") {
+      val encoder = newEncoder()
+      rows.map(row => (encoder.encodeKey(row), encoder.encodeValue(row)))
+    }
+    withSQLConf(SQLConf.AVRO_REBASE_MODE_IN_WRITE.key -> "EXCEPTION") {
+      val encoder = newEncoder()
+      rows.zip(written).foreach { case (row, (key, value)) =>
+        assert(encoder.decodeKey(key) === row)
+        assert(encoder.decodeValue(value) === row)
+      }
     }
   }
 
