@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.io.{ObjectInputStream, ObjectOutputStream}
 import java.time.{ZoneId, ZoneOffset}
 import java.util.Locale
 import java.util.concurrent.TimeUnit._
@@ -42,6 +43,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{BinaryView, TimestampNanosVal, UTF8String, VariantVal}
 import org.apache.spark.unsafe.types.UTF8String.{IntWrapper, LongWrapper}
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.Utils
 
 object Cast extends QueryErrorsBase {
   /**
@@ -379,6 +381,11 @@ object Cast extends QueryErrorsBase {
    * under another setting.
    */
   private val OBJECT_CASE_SENSITIVE = TreeNodeTag[Boolean]("object_case_sensitive")
+
+  /** The tags that decide whether a cast from or to an OBJECT is valid. */
+  private def objectCastTags: Seq[TreeNodeTag[_]] = Seq(
+    BY_TABLE_INSERTION, BY_VARIABLE_ASSIGNMENT, USER_SPECIFIED_CAST, OBJECT_COMPARISON,
+    OBJECT_CASE_SENSITIVE)
 
   /** Marks `cast` as an assignment, by `BY_TABLE_INSERTION` or `BY_VARIABLE_ASSIGNMENT`. */
   private[sql] def tagAssignment(cast: Cast, tag: TreeNodeTag[Unit], conf: SQLConf): Cast = {
@@ -1512,6 +1519,21 @@ case class Cast(
     Some(origin.context)
   } else {
     None
+  }
+
+  // `TreeNode` is not serializable, so its tags would be lost on the executors. There, a cast from
+  // or to an OBJECT would no longer be resolved, and an `object(...)` around it would have the type
+  // of an unresolved one, which has no attributes.
+  private def writeObject(out: ObjectOutputStream): Unit = Utils.tryOrIOException {
+    out.defaultWriteObject()
+    out.writeObject(Cast.objectCastTags.flatMap(tag => getTagValue(tag).map(tag -> _)).toArray)
+  }
+
+  private def readObject(in: ObjectInputStream): Unit = Utils.tryOrIOException {
+    in.defaultReadObject()
+    in.readObject().asInstanceOf[Array[(TreeNodeTag[Any], Any)]].foreach {
+      case (tag, value) => setTagValue(tag, value)
+    }
   }
 
   // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it is

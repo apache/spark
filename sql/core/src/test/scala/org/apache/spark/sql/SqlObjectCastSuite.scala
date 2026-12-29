@@ -331,4 +331,27 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       }
     }
   }
+
+  test("SPARK-62168: casts in the attributes of an OBJECT stay valid on the executors") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val o = "object('o', CAST(object('a', CAST(id AS INT)) AS OBJECT<a BIGINT>), 'p', 7)"
+      val expected = (0 to 2).map(i => Row(Row(i.toLong), 7))
+      for (wholeStage <- Seq("true", "false");
+           mode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")) {
+        withSQLConf(
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+          withClue(s"$wholeStage, $mode: ") {
+            checkAnswer(sql(s"SELECT $o FROM range(3)"), expected.map(Row(_)))
+            checkAnswer(sql(s"SELECT sort_array(collect_list($o)) FROM range(3)"), Row(expected))
+            checkAnswer(sql(s"SELECT max($o) FROM range(3) GROUP BY id"), expected.map(Row(_)))
+            checkAnswer(sql(s"SELECT DISTINCT $o FROM range(3)"), expected.map(Row(_)))
+            checkAnswer(
+              sql(s"SELECT $o AS o, count(*) FROM range(3) GROUP BY o"),
+              expected.map(Row(_, 1L)))
+          }
+        }
+      }
+    }
+  }
 }
