@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.connector.catalog.functions._
-import org.apache.spark.sql.execution.{BinaryExecNode, DummySparkPlan, LeafExecNode, SafeForKWayMerge, SortExec, UnaryExecNode}
+import org.apache.spark.sql.execution.{BinaryExecNode, DummySparkPlan, FilterExec, LeafExecNode, SafeForKWayMerge, SortExec, UnaryExecNode}
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, GroupPartitionsExec}
@@ -3277,6 +3277,46 @@ class EnsureRequirementsSuite extends SharedSparkSession {
     // A full outer join may duplicate neither side: both group, whichever is picked.
     assert(stampsOf(smj(FullOuter, threeSplits, twoKeys)) ===
       Seq((None, true), (None, true)))
+  }
+
+  test("SPARK-63362: a non-deterministic picked side declines the spread, on every pass") {
+    // The replicate side is the one with fewer pre-alignment partitions (the dummy plans carry no
+    // `logicalLink`, which forces the fallback): here the right side. A filter on a
+    // non-deterministic condition makes a side non-deterministic and keeps its partitioning. Only
+    // the picked side must be deterministic, for both shuffled joins, and a second pass over the
+    // first pass's output makes the same choice.
+    def stampsOf(plan: SparkPlan): Seq[(Option[UngroupingOrigin], Boolean)] =
+      plan.children.map { child =>
+        val gpe = child.collectFirst { case g: GroupPartitionsExec => g }.get
+        (gpe.ungroupingOrigin, gpe.outputPartitioning.asInstanceOf[KeyedPartitioning].isGrouped)
+      }
+    def nondeterministic(child: SparkPlan): SparkPlan =
+      FilterExec(GreaterThanOrEqual(Rand(Literal(0L)), Literal(0.0)), child)
+    val left = DummySparkPlan(outputPartitioning =
+      KeyedPartitioning(Seq(exprA), Seq(InternalRow(1), InternalRow(1), InternalRow(1))))
+    val right = DummySparkPlan(outputPartitioning =
+      KeyedPartitioning(Seq(exprB), Seq(InternalRow(1), InternalRow(2))))
+    val joins: Seq[(SparkPlan, SparkPlan) => SparkPlan] = Seq(
+      (l, r) => SortMergeJoinExec(Seq(exprA), Seq(exprB), Inner, None, l, r),
+      (l, r) => ShuffledHashJoinExec(Seq(exprA), Seq(exprB), Inner, BuildRight, None, l, r))
+    val grouped = Seq((None, true), (None, true))
+    val spread = Seq((Some(SPLIT_FOR_JOIN), false), (Some(REPLICATED_FOR_JOIN), false))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
+      joins.foreach { join =>
+        Seq(
+          join(left, nondeterministic(right)) -> grouped,
+          join(nondeterministic(left), right) -> spread,
+          join(left, right) -> spread
+        ).foreach { case (plan, expected) =>
+          val firstPass = EnsureRequirements.apply(plan)
+          assert(stampsOf(firstPass) === expected, s"first pass:\n$plan")
+          assert(stampsOf(EnsureRequirements.apply(firstPass)) === expected,
+            s"second pass:\n$plan")
+        }
+      }
+    }
   }
 
   test("SPARK-59671: an as-of join gets no keyed alignment, so its sides shuffle") {

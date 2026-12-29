@@ -2621,15 +2621,18 @@ class KeyGroupedPartitioningSuite
   }
 
   test("SPARK-63362: partial clustering does not replicate a nondeterministic side") {
-    withUserDefinedFunction("keep_in_first_task" -> true) {
+    withUserDefinedFunction("keep_in_first_task" -> true, "keep_all" -> true) {
       // The filter keeps a row only in the task of partition 0. A replicated side runs its scan
       // and filter again in every task that holds a copy, so copies outside partition 0 would
       // drop the row, and the rows of the other side in those tasks would lose their match.
       spark.udf.register("keep_in_first_task",
         udf(() => TaskContext.get().partitionId() == 0).asNondeterministic())
+      // Non-deterministic in name only: it keeps every row, so a spread side may carry it.
+      spark.udf.register("keep_all", udf(() => true).asNondeterministic())
       withSQLConf(
           SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
-          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
         withTable(s"testcat.ns.$items", s"testcat.ns.$purchases") {
           createTable(items, itemsColumns, Array(identity("id")))
           sql(s"INSERT INTO testcat.ns.$items VALUES " +
@@ -2641,16 +2644,36 @@ class KeyGroupedPartitioningSuite
               (1 to 8).map(i => s"(1, $i.0, cast('2020-01-01' as timestamp))").mkString(", "))
 
           val filteredItems = s"(SELECT id FROM testcat.ns.$items WHERE keep_in_first_task())"
-          Seq(
-            s"SELECT p.price FROM testcat.ns.$purchases p JOIN $filteredItems i " +
-              "ON p.item_id = i.id",
-            s"SELECT p.price FROM $filteredItems i JOIN testcat.ns.$purchases p " +
-              "ON i.id = p.item_id"
-          ).foreach { query =>
-            val df = sql(query)
-            checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
-            assert(collectShuffles(df.queryExecution.executedPlan).isEmpty,
-              "the join stays storage-partitioned")
+          val filteredPurchases = s"(SELECT item_id, price FROM testcat.ns.$purchases " +
+            "WHERE keep_all())"
+          def joins(left: String, right: String): Seq[String] = Seq(
+            s"SELECT p.price FROM $left p JOIN $right i ON p.item_id = i.id",
+            s"SELECT p.price FROM $right i JOIN $left p ON i.id = p.item_id")
+          Seq(false, true).foreach { aqe =>
+            withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+              // The picked side is not deterministic: both sides group, one partition each.
+              joins(s"testcat.ns.$purchases", filteredItems).foreach { query =>
+                val df = sql(query)
+                checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
+                val plan = stripAQEPlan(df.queryExecution.executedPlan)
+                assert(collectShuffles(plan).isEmpty, s"aqe=$aqe: the join stays SPJ:\n$plan")
+                val gpes = collectGroupPartitions(plan)
+                assert(gpes.size == 2 && gpes.forall(_.ungroupingOrigin.isEmpty) &&
+                  gpes.forall(_.outputPartitioning.numPartitions == 1),
+                  s"aqe=$aqe: both sides group instead of spreading:\n$plan")
+              }
+              // Only the picked side must be deterministic: a non-deterministic spread side
+              // still spreads, against a deterministic side that repeats.
+              joins(filteredPurchases, s"testcat.ns.$items").foreach { query =>
+                val df = sql(query)
+                checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
+                val plan = stripAQEPlan(df.queryExecution.executedPlan)
+                assert(collectShuffles(plan).isEmpty, s"aqe=$aqe: the join stays SPJ:\n$plan")
+                assert(collectGroupPartitions(plan).flatMap(_.ungroupingOrigin).toSet ==
+                  Set(SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN),
+                  s"aqe=$aqe: one side spreads and the other repeats:\n$plan")
+              }
+            }
           }
         }
       }
