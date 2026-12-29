@@ -1593,6 +1593,25 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62181: SET VARIABLE restores a DEFAULT that can be NULL in a NOT NULL attribute") {
+    withObjectAssignmentConf() {
+      withSessionVariable("object_var") {
+        // The type of the CAST is nullable also after constant folding, unlike that of
+        // object('a', nullif(1, 2)).
+        sql("DECLARE VARIABLE object_var OBJECT<a BIGINT NOT NULL> " +
+          "DEFAULT CAST(object('a', 1) AS OBJECT<a INT>)")
+        Seq(
+          "SET VARIABLE object_var = DEFAULT",
+          "SET VARIABLE (object_var) = (SELECT DEFAULT FROM VALUES (1) AS t(c))").foreach { set =>
+          sql("SET VARIABLE object_var = object('a', 5)")
+          checkAnswer(sql("SELECT object_var.a"), Row(5L))
+          sql(set)
+          checkAnswer(sql("SELECT object_var.a"), Row(1L))
+        }
+      }
+    }
+  }
+
   test("SPARK-62181: local OBJECT variables of a SQL script") {
     withObjectAssignmentConf() {
       checkAnswer(

@@ -545,6 +545,8 @@ CREATE TEMPORARY FUNCTION object_return_struct()
   RETURNS OBJECT<a INT> RETURN named_struct('a', 1);
 CREATE TEMPORARY FUNCTION struct_return_object()
   RETURNS STRUCT<a: INT> RETURN object('a', 1);
+
+-- A body that can return a NULL in a NOT NULL attribute is accepted.
 CREATE TEMPORARY FUNCTION object_return_nullable()
   RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
 -- ASSERT ERROR: a call fails for an actual NULL in a NOT NULL attribute.
