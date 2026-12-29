@@ -19,6 +19,7 @@ import unittest
 
 from pyspark.errors import AnalysisException
 from pyspark.sql.tests.arrow.test_arrow import ArrowTestsMixin
+from pyspark.sql.types import TimestampType
 from pyspark.testing.connectutils import ReusedConnectTestCase
 from pyspark.testing.pandasutils import PandasOnSparkTestUtils
 
@@ -69,7 +70,8 @@ class ArrowParityTests(ArrowTestsMixin, ReusedConnectTestCase, PandasOnSparkTest
         self.check_createDataFrame_pandas_respect_session_timezone(True)
 
     def test_createDataFrame_pandas_no_schema_respect_session_timezone(self):
-        self.check_createDataFrame_pandas_no_schema_respect_session_timezone(True)
+        # Spark Connect doesn't use the default timestamp type here
+        self.check_createDataFrame_pandas_no_schema_respect_session_timezone(True, TimestampType())
 
     @unittest.skip("Spark Connect always uses Arrow in createDataFrame.")
     def test_createDataFrame_pandas_fallback_respect_session_timezone(self):

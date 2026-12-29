@@ -617,7 +617,9 @@ class ArrowTestsMixin:
             with self.subTest(arrow_enabled=arrow_enabled):
                 self.check_createDataFrame_pandas_no_schema_respect_session_timezone(arrow_enabled)
 
-    def check_createDataFrame_pandas_no_schema_respect_session_timezone(self, arrow_enabled):
+    def check_createDataFrame_pandas_no_schema_respect_session_timezone(
+        self, arrow_enabled, naive_ntz_type=TimestampNTZType()
+    ):
         # SPARK-63353: the time zone of the Python process is America/Los_Angeles
         pdf = pd.DataFrame(
             {
@@ -639,9 +641,7 @@ class ArrowTestsMixin:
             )
             with self.sql_conf({"spark.sql.timestampType": "TIMESTAMP_NTZ"}):
                 df = self.spark.createDataFrame(pdf)
-                # With Arrow, the type is TIMESTAMP whatever the default is
-                naive_type = TimestampType() if arrow_enabled else TimestampNTZType()
-                self.assertEqual(df.schema["naive"].dataType, naive_type)
+                self.assertEqual(df.schema["naive"].dataType, naive_ntz_type)
                 self.assertEqual(df.schema["aware"].dataType, TimestampType())
                 self.assertEqual(
                     df.selectExpr("CAST(naive AS STRING)", "CAST(aware AS STRING)").collect(),
