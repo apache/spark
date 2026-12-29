@@ -2392,7 +2392,16 @@ case class FormatString(children: Expression*) extends Expression with ImplicitC
           toSQLId(prettyName), Seq("> 0"), children.length
       )
     } else {
-      super.checkInputDataTypes()
+      // java.util.Formatter would render a UUID's 16-byte array as the array's JVM identity, so
+      // reject UUID in any argument until format_string can render it as text.
+      children.tail.map(_.dataType).find(TypeUtils.containsUuid) match {
+        case Some(dt) => DataTypeMismatch(
+          errorSubClass = "UNSUPPORTED_INPUT_TYPE",
+          messageParameters = Map(
+            "functionName" -> toSQLId(prettyName),
+            "dataType" -> toSQLType(dt)))
+        case None => super.checkInputDataTypes()
+      }
     }
   }
 
@@ -3093,6 +3102,7 @@ case class Levenshtein(
     val thresholdEval = threshold.map(_.eval(input))
     thresholdEval match {
       case Some(v) =>
+        if (v == null) return null
         leftEval.asInstanceOf[UTF8String].levenshteinDistance(rightEval.asInstanceOf[UTF8String],
           v.asInstanceOf[Int])
       case _ =>

@@ -1263,12 +1263,12 @@ class ExpressionResolver(
    * ([[ColumnResolutionHelper.PIVOT_RELATION]]) is not on the query block's aggregation, so it
    * keeps that fallback, as in the fixed-point Analyzer.
    *
-   * TODO: A name in a subquery of an ORDER BY that reaches the aggregation through other
-   * operators, such as SELECT DISTINCT or the [[Project]] of a HAVING with an aggregate function
-   * missing from the SELECT list, or of a [[Filter]] on an aggregation that is not a HAVING, such
-   * as a DataFrame `filter`, still resolves to a same-named variable here, because this check
-   * applies to the clauses of the query block itself, not to those of a subquery in them, while
-   * the fixed-point Analyzer keeps it unresolved (see
+   * TODO(SPARK-63418): A name in a subquery of an ORDER BY that reaches the aggregation through
+   * other operators, such as SELECT DISTINCT or the [[Project]] of a HAVING with an aggregate
+   * function missing from the SELECT list, or of a [[Filter]] on an aggregation that is not a
+   * HAVING, such as a DataFrame `filter`, still resolves to a same-named variable here, because
+   * this check applies to the clauses of the query block itself, not to those of a subquery in
+   * them, while the fixed-point Analyzer keeps it unresolved (see
    * [[ColumnResolutionHelper.outerReferenceSources]]).
    */
   private def isAggregateInputOwningClause: Boolean = {

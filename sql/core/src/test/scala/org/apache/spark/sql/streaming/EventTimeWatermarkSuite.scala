@@ -336,6 +336,29 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
     )
   }
 
+  test("SPARK-62184: an OBJECT attribute keeps the watermark of its value") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val inputData = MemoryStream[Int]
+      // Append mode needs the watermark, on a column that is only the attribute.
+      val windowedAggregation = inputData.toDF()
+        .withColumn("eventTime", timestamp_seconds($"value"))
+        .withWatermark("eventTime", "10 seconds")
+        .selectExpr("object('ts', eventTime) AS o")
+        .selectExpr("o.ts AS ts")
+        .groupBy(window($"ts", "5 seconds") as Symbol("window"))
+        .agg(count("*") as Symbol("count"))
+        .select($"window".getField("start").cast("long").as[Long], $"count".as[Long])
+
+      testStream(windowedAggregation)(
+        AddData(inputData, 10, 11, 12, 13, 14, 15),
+        CheckNewAnswer(),
+        AddData(inputData, 25),   // Advance watermark to 15 seconds
+        CheckNewAnswer((10, 5)),
+        assertNumStateRows(2)
+      )
+    }
+  }
+
   test("append mode") {
     val inputData = MemoryStream[Int]
 
@@ -1046,34 +1069,43 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
       .groupBy($"w")
       .agg(count("*").as("count"))
       .select($"w.start".cast("long"), $"count")
-    val output = new ju.concurrent.ConcurrentLinkedQueue[(Long, Long)]()
-    withTempDir { checkpoint =>
-      // A new query records true in its checkpoint.
-      val query = withSQLConf(key -> "true") {
-        counts.writeStream
-          .option("checkpointLocation", checkpoint.getCanonicalPath)
-          .foreachBatch { (batch: DataFrame, _: Long) =>
-            // The tasks of the batch run in a job of `spark`, which has the other value.
-            spark.createDataFrame(batch.rdd, batch.schema).collect().foreach { row =>
-              output.add((row.getLong(0), row.getLong(1)))
-            }
-          }
-          .start()
+    // A new query records true in its checkpoint, and the tasks of each batch get false.
+    val output = outputOfForeachBatchInAnotherSession(
+        counts, key, queryValue = "true", sessionValue = "false") { query =>
+      Seq(100001, 100002, 100012, 100003, 100022).foreach { time =>
+        input.addData(time)
+        query.processAllAvailable()
       }
-      try {
-        withSQLConf(key -> "false") {
-          Seq(100001, 100002, 100012, 100003, 100022).foreach { time =>
-            input.addData(time)
-            query.processAllAvailable()
-          }
-        }
-      } finally {
-        query.stop()
-      }
-    }
+    }.map(row => (row.getLong(0), row.getLong(1)))
     // The batch at 100012 moves the watermark to 100005, before the end of window
     // [100000, 100010), so the row at 100003 is counted, and the batch at 100022 emits it.
-    assert(output.toArray.toSeq === Seq((100000L, 3L)))
+    assert(output === Seq((100000L, 3L)))
+  }
+
+  test("SPARK-63110: aggregation in foreachBatch that runs a batch in a job of another " +
+      "session keeps the allowMultiple value of the query") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val input = MemoryStream[Int]
+    // Two event time columns, which only the legacy mode allows.
+    val counts = input.toDF()
+      .select(timestamp_seconds($"value").as("t"))
+      .withWatermark("t", "10 seconds")
+      .select($"t", $"t".as("t2"))
+      .groupBy($"t", $"t2")
+      .agg(count("*").as("count"))
+      .select($"t".cast("long"), $"count")
+    // The legacy mode for the query, and the other value for the tasks of each batch.
+    val output = outputOfForeachBatchInAnotherSession(
+        counts, key, queryValue = "false", sessionValue = "true") { query =>
+      Seq(100, 100, 200, 300).foreach { t =>
+        input.addData(t)
+        query.processAllAvailable()
+      }
+    }.map(row => (row.getLong(0), row.getLong(1)))
+    // With the value of `spark`, the tasks would fail the query with MULTIPLE_EVENT_TIME_COLUMNS.
+    // The watermark of 190 after the batch at 200 closes the group at 100, and the one of 290
+    // after the batch at 300 closes the group at 200.
+    assert(output === Seq((100L, 2L), (200L, 1L)))
   }
 
   test("test no-data flag") {

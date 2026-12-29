@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{DoubleType, IntegerType, SqlObjectType, StringType, StructField}
 
 class LeftSemiAntiJoinPushDownSuite extends PlanTest {
 
@@ -108,6 +108,27 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       .analyze
 
     comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-63142: Aggregate: stream-stream LeftSemi join stays above a streaming Aggregate") {
+    val streamingLeft = LocalRelation(Seq($"a".int, $"b".int, $"c".int), isStreaming = true)
+    // The plan of a streaming source without data in a micro-batch, which can be broadcast.
+    val streamingRight = LocalRelation(Seq($"d".int), isStreaming = true)
+    // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+    def query(right: LogicalPlan): LogicalPlan = streamingLeft
+      .groupBy($"b")($"b", sum($"c"))
+      .join(right, joinType = LeftSemi, condition = Some($"b" === right.output.head)).analyze
+    def pushedDown(right: LogicalPlan): LogicalPlan = streamingLeft
+      .join(right, joinType = LeftSemi, condition = Some($"b" === right.output.head))
+      .groupBy($"b")($"b", sum($"c")).analyze
+
+    comparePlans(Optimize.execute(query(streamingRight)), query(streamingRight))
+    // A stream-static join is stateless, so it is still pushed down.
+    comparePlans(Optimize.execute(query(testRelation1)), pushedDown(testRelation1))
+
+    withSQLConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key -> "true") {
+      comparePlans(Optimize.execute(query(streamingRight)), pushedDown(streamingRight))
+    }
   }
 
   test("Aggregate: LeftSemi join no pushdown - non-deterministic aggr expressions") {
@@ -250,6 +271,39 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       .select($"a", $"b", $"c", $"window").analyze
 
     comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-62164: Window: join pushdown with an OBJECT as partition key") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      // Equal values with a DOUBLE can be stored differently.
+      for {
+        (attributeType, pushed) <- Seq(IntegerType -> true, DoubleType -> false)
+        joinType <- Seq(LeftSemi, LeftAnti)
+      } {
+        val key = AttributeReference("k", SqlObjectType(Array(StructField("a", attributeType))))()
+        val relation = LocalRelation(key, $"i".int)
+        val window = windowExpr(count($"i"), windowSpec(key :: Nil, Nil, UnspecifiedFrame)).as("w")
+        def plan(child: LogicalPlan): LogicalPlan = child.window(window :: Nil, key :: Nil, Nil)
+        def join(child: LogicalPlan): LogicalPlan = child.join(
+          testRelation1, joinType, Some(key.cast(StringType) === $"d".cast(StringType)))
+        val expected = if (pushed) plan(join(relation)) else join(plan(relation))
+        comparePlans(Optimize.execute(join(plan(relation)).analyze), expected.analyze)
+      }
+
+      // A condition on another partition column is still moved.
+      Seq(LeftSemi, LeftAnti).foreach { joinType =>
+        val key = AttributeReference("k", SqlObjectType(Array(StructField("a", DoubleType))))()
+        val i = AttributeReference("i", IntegerType)()
+        val relation = LocalRelation(key, i)
+        val keys = Seq(key, i)
+        val window = windowExpr(count(i), windowSpec(keys, Nil, UnspecifiedFrame)).as("w")
+        def plan(child: LogicalPlan): LogicalPlan = child.window(window :: Nil, keys, Nil)
+        def join(child: LogicalPlan): LogicalPlan =
+          child.join(testRelation1, joinType, Some(i === $"d"))
+        comparePlans(
+          Optimize.execute(join(plan(relation)).analyze), plan(join(relation)).analyze)
+      }
+    }
   }
 
   test("Window: LeftAnti no pushdown") {

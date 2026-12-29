@@ -123,7 +123,8 @@ trait ExpressionEvalHelper extends ScalaCheckDrivenPropertyChecks with PlanTestB
       case (result: Double, expected: Spread[Double @unchecked]) =>
         expected.isWithin(result)
       case (result: InternalRow, expected: InternalRow) =>
-        val st = dataType.asInstanceOf[StructType]
+        val StructLike(fields) = dataType: @unchecked
+        val st = StructType(fields)
         assert(result.numFields == st.length && expected.numFields == st.length)
         st.zipWithIndex.forall { case (f, i) =>
           checkResult(

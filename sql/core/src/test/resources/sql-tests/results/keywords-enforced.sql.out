@@ -208,6 +208,7 @@ INCREMENT	false
 INDEX	false
 INDEXES	false
 INNER	true
+INOUT	false
 INPATH	false
 INPUT	false
 INPUTFORMAT	false
@@ -453,6 +454,7 @@ UPDATES	false
 USE	false
 USER	true
 USING	true
+UUID	false
 VALUE	false
 VALUES	false
 VAR	false

@@ -1232,6 +1232,50 @@ class PlanParserSuite extends AnalysisTest {
     }
   }
 
+  test("asof join - row value match condition stays a struct comparison") {
+    def rowValueFunction(name: String, fields: Expression*): Expression = UnresolvedFunction(
+      Seq(name), fields, isDistinct = false, isInternal = true)
+    withSQLConf(
+        SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+        SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      // Only the match condition orders row values as structs, also in redundant parentheses.
+      // A row value comparison in the ON clause is compared field by field.
+      Seq(
+        "select * from t asof join u match_condition ((t.a, t.b) >= (u.a, u.b)) " +
+          "on (t.c, t.d) = (u.c, u.d)",
+        "select * from t asof join u match_condition ((((t.a, t.b) >= (u.a, u.b)))) " +
+          "on (t.c, t.d) = (u.c, u.d)").foreach { sql =>
+        assertEqual(
+          sql,
+          AsOfJoin.fromMatchCondition(
+            table("t"),
+            table("u"),
+            CreateStruct(Seq($"t.a", $"t.b")),
+            GreaterThanOrEqualOp,
+            CreateStruct(Seq($"u.a", $"u.b")),
+            Some(rowValueFunction("row_value_eq", $"t.c", $"t.d", $"u.c", $"u.d")),
+            Inner).select(star()))
+      }
+      // Row values anywhere in the match condition's operands keep struct semantics too, and
+      // the ON clause still checks every field.
+      assertEqual(
+        "select * from t asof join u " +
+          "match_condition (if((t.a, t.b) is null and (t.c, t.d) < (1, 2), t.k + 2, t.k) >= u.k) " +
+          "on (t.c, t.d) is not null",
+        AsOfJoin.fromMatchCondition(
+          table("t"),
+          table("u"),
+          $"if".function(
+            CreateStruct(Seq($"t.a", $"t.b")).isNull &&
+              CreateStruct(Seq($"t.c", $"t.d")) < CreateStruct(Seq(Literal(1), Literal(2))),
+            $"t.k" + 2, $"t.k"),
+          GreaterThanOrEqualOp,
+          $"u.k",
+          Some(rowValueFunction("row_value_fields_is_not_null", $"t.c", $"t.d")),
+          Inner).select(star()))
+    }
+  }
+
   test("asof join - using with a single join column") {
     withSQLConf(SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true") {
       assertEqual(
@@ -3291,6 +3335,54 @@ class PlanParserSuite extends AnalysisTest {
         Some(GreaterThan(UnresolvedAttribute("id"), Literal(10))),
         orderingWithinGroup = Seq(SortOrder(UnresolvedAttribute("col"), Ascending)))
     )
+  }
+
+  test("SPARK-62803: ORDER BY in the argument list of a function call") {
+    def assertFunction(inputSQL: String, expectedExpression: Expression): Unit = {
+      comparePlans(
+        parsePlan(inputSQL),
+        Project(Seq(UnresolvedAlias(expectedExpression)), OneRowRelation())
+      )
+    }
+
+    assertFunction(
+      "SELECT array_agg(x ORDER BY y DESC, z)",
+      UnresolvedFunction(
+        Seq("array_agg"),
+        Seq(UnresolvedAttribute("x")),
+        false,
+        orderingWithinGroup = Seq(
+          SortOrder(UnresolvedAttribute("y"), Descending),
+          SortOrder(UnresolvedAttribute("z"), Ascending)),
+        isOrderingInArguments = true)
+    )
+    assertFunction(
+      "SELECT string_agg(DISTINCT x, ',' ORDER BY x NULLS LAST) FILTER (WHERE id > 10)",
+      UnresolvedFunction(
+        Seq("string_agg"),
+        Seq(UnresolvedAttribute("x"), Literal(",")),
+        true,
+        Some(GreaterThan(UnresolvedAttribute("id"), Literal(10))),
+        orderingWithinGroup =
+          Seq(SortOrder(UnresolvedAttribute("x"), Ascending, NullsLast, Seq.empty)),
+        isOrderingInArguments = true)
+    )
+    // WITHIN GROUP keeps isOrderingInArguments = false.
+    assertFunction(
+      "SELECT array_agg(x) WITHIN GROUP (ORDER BY y)",
+      UnresolvedFunction(
+        Seq("array_agg"),
+        Seq(UnresolvedAttribute("x")),
+        false,
+        orderingWithinGroup = Seq(SortOrder(UnresolvedAttribute("y"), Ascending)))
+    )
+
+    val sql = "SELECT array_agg(x ORDER BY y) WITHIN GROUP (ORDER BY z)"
+    checkError(
+      exception = parseException(sql),
+      condition = "INVALID_SQL_SYNTAX.ORDER_BY_IN_ARGUMENTS_AND_WITHIN_GROUP",
+      parameters = Map("funcName" -> "`array_agg`"),
+      context = ExpectedContext(fragment = sql.stripPrefix("SELECT "), start = 7, stop = 55))
   }
 
   test("SPARK-41271: parameter substitution before parsing") {

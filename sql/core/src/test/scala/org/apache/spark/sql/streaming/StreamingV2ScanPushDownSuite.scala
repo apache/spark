@@ -31,7 +31,7 @@ import org.scalatest.BeforeAndAfter
 import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.sql.{DataFrame, Encoder, Encoders, Row}
 import org.apache.spark.sql.catalyst.{InternalRow, ProjectingInternalRow, StructFilters}
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayContains, AttributeReference, AttributeSet, BoundReference, Cast, Divide, EqualTo, EvalMode, Expression, GetArrayItem, GetStructField, GreaterThan, IsNotNull, LeafExpression, LessThan, Literal, Or, Pow, Predicate => CatalystPredicate, Rand, RLike, ScalarSubquery, ScalaUDF, TypeOf}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, And, ArrayContains, AttributeReference, AttributeSet, BoundReference, Cast, Divide, EqualTo, EvalMode, Expression, GetArrayItem, GetStructField, GreaterThan, IsNotNull, LeafExpression, LessThan, Literal, Or, Pow, Predicate => CatalystPredicate, Rand, RLike, ScalarSubquery, ScalaUDF, TypeOf, UnsafeProjection}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InferFiltersFromConstraints, InferFiltersFromGenerate, PruneFilters}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, WithCTE}
@@ -52,7 +52,7 @@ import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{PredicateUtils, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources.{Filter => SourceFilter}
-import org.apache.spark.sql.types.{ArrayType, BooleanType, CharType, DataType, DoubleType, IntegerType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, CharType, DataType, DoubleType, IntegerType, LongType, SqlObjectType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -1159,6 +1159,25 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
         assertNotOverSources("> 0"),
         CheckAnswer(Row("x")))
     }
+    // An OBJECT key has the rules of a struct key (SPARK-62161).
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq("int" -> Seq("GreaterThan(k.a,0)"), "double" -> Nil).foreach { case (dataType, pushed) =>
+        withTable(tbl) {
+          createTable(tbl, s"k object<a $dataType>, v string", filtering)
+          // `nullif` makes the attribute nullable, like the one of the column.
+          sql(s"INSERT INTO $tbl VALUES (object('a', CAST(nullif(1, 0) AS $dataType)), 'x'), " +
+            s"(object('a', CAST(nullif(-1, 0) AS $dataType)), 'y')")
+          val source = spark.readStream.table(tbl).where("k.a > 0")
+          val static = spark.range(0, 1)
+            .selectExpr(s"object('a', CAST(id + 1 AS $dataType)) AS sk")
+            .where(s"sk = object('a', CAST(1 AS $dataType))")
+          testStream(source.join(static, source("k") === static("sk")).select("v"))(
+            ProcessAllAvailable(),
+            assertPushedFilters(pushed: _*),
+            CheckAnswer(Row("x")))
+        }
+      }
+    }
     withTable(tbl) {
       createTable(tbl, "d double, v string", filtering)
       sql(s"INSERT INTO $tbl VALUES (0.0, 'a'), (CAST('-0.0' AS DOUBLE), 'b'), (1.0, 'c')")
@@ -1593,6 +1612,18 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
         GreaterThan(Pow(Literal(zero), Cast(id, DoubleType)), Literal(0.0))
       assert(accepts(power(-0.0))(Filter(power(-0.0), _)))
       assert(!accepts(power(-0.0))(Filter(power(0.0), _)))
+      // Also for the zero in a struct or an object, whichever class of row has the value.
+      val zeroField = Array(StructField("z", DoubleType))
+      Seq(StructType(zeroField), SqlObjectType(zeroField)).foreach { dataType =>
+        def powerOfField(row: InternalRow): Expression =
+          GreaterThan(Pow(GetStructField(Literal.create(row, dataType), 0, Some("z")),
+            Cast(id, DoubleType)), Literal(0.0))
+        val filter = powerOfField(InternalRow(-0.0))
+        val unsafeRow = UnsafeProjection.create(Array[DataType](DoubleType))(InternalRow(-0.0))
+        assert(accepts(filter)(Filter(filter, _)))
+        assert(accepts(filter)(Filter(powerOfField(unsafeRow), _)))
+        assert(!accepts(filter)(Filter(powerOfField(InternalRow(0.0)), _)))
+      }
       // And once the optimizer of the micro-batch rewrote it, as it rewrites the plan: the plans
       // below are those that the optimizer makes of the pushed filter with the conditions.
       def optimized(conditions: Expression*)(relation: LogicalPlan): LogicalPlan = {

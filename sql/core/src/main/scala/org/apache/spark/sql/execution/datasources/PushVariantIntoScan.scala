@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources
 
 import scala.collection.mutable.HashMap
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant._
@@ -49,10 +50,15 @@ case class VariantMetadata(
     // reordering of struct fields preserves names but may shift positions.
     castErrorFor: Option[String] = None,
     // Path parser mode captured from the originating VariantGet.
-    legacyPathBackslashAsLiteral: Boolean = false) {
+    legacyPathBackslashAsLiteral: Boolean = false,
+    // The value of `spark.sql.legacy.castMapAllowDuplicateKeys` when the extraction was pushed,
+    // which also decided whether it was pushed, see `VariantInRelation.isPushableTarget`. The
+    // reader uses it, so that both decide from one value whether a map deduplicates its keys.
+    allowDuplicateMapKeys: Boolean = false) {
   // Produce a metadata contain one key-value pair. The key is the special `METADATA_KEY`.
   // The value contains key-value pairs for `path`, `failOnError`, `timeZoneId`,
-  // `legacyPathBackslashAsLiteral`, and -- for companion fields only -- `castErrorFor`.
+  // `legacyPathBackslashAsLiteral`, `allowDuplicateMapKeys`, and -- for companion fields only --
+  // `castErrorFor`.
   def toMetadata: Metadata = {
     val inner = new MetadataBuilder()
       .putString(VariantMetadata.PATH_KEY, path)
@@ -60,6 +66,7 @@ case class VariantMetadata(
       .putString(VariantMetadata.TIME_ZONE_ID_KEY, timeZoneId)
       .putBoolean(
         VariantMetadata.LEGACY_PATH_BACKSLASH_AS_LITERAL_KEY, legacyPathBackslashAsLiteral)
+      .putBoolean(VariantMetadata.ALLOW_DUPLICATE_MAP_KEYS_KEY, allowDuplicateMapKeys)
     castErrorFor.foreach { name =>
       inner.putString(VariantMetadata.CAST_ERROR_FOR_KEY, name)
     }
@@ -67,10 +74,15 @@ case class VariantMetadata(
   }
 
   def parsedPath(): Array[VariantPathSegment] = {
-    VariantPathParser.parse(path, legacyPathBackslashAsLiteral).getOrElse {
+    val parsed = VariantPathParser.parse(path, legacyPathBackslashAsLiteral).getOrElse {
       val name = if (failOnError) "variant_get" else "try_variant_get"
       throw QueryExecutionErrors.invalidVariantGetPath(path, name)
     }
+    if (parsed.contains(ArrayWildcardExtraction)) {
+      throw SparkException.internalError(
+        s"A requested variant field path cannot have a `[*]` segment: $path")
+    }
+    parsed
   }
 }
 
@@ -80,6 +92,7 @@ object VariantMetadata {
   val FAIL_ON_ERROR_KEY = "failOnError"
   val TIME_ZONE_ID_KEY = "timeZoneId"
   val LEGACY_PATH_BACKSLASH_AS_LITERAL_KEY = "legacyPathBackslashAsLiteral"
+  val ALLOW_DUPLICATE_MAP_KEYS_KEY = "allowDuplicateMapKeys"
   // Optional metadata key marking a struct field as a synthetic cast-error companion. When
   // present, the value is the NAME of the paired data field in the same variant struct. We tag
   // in metadata (rather than by a field-name convention or sentinel path) so the marker can't
@@ -128,7 +141,8 @@ object VariantMetadata {
       value.getBoolean(FAIL_ON_ERROR_KEY),
       value.getString(TIME_ZONE_ID_KEY),
       castErrorFor,
-      value.getBoolean(LEGACY_PATH_BACKSLASH_AS_LITERAL_KEY)
+      value.getBoolean(LEGACY_PATH_BACKSLASH_AS_LITERAL_KEY),
+      value.getBoolean(ALLOW_DUPLICATE_MAP_KEYS_KEY)
     )
   }
 }
@@ -141,16 +155,20 @@ object RequestedVariantField {
   def fullVariant: RequestedVariantField =
     RequestedVariantField(VariantMetadata("$", failOnError = true, "UTC"), VariantType)
 
-  def apply(v: VariantGet): RequestedVariantField = {
+  // `allowDuplicateMapKeys` is the value of `spark.sql.legacy.castMapAllowDuplicateKeys` that
+  // decided whether the extraction is pushed, see `VariantMetadata`.
+  def apply(v: VariantGet, allowDuplicateMapKeys: Boolean): RequestedVariantField = {
     assert(v.path.foldable)
     RequestedVariantField(
       VariantMetadata(v.path.eval().toString, v.failOnError, v.timeZoneId.get,
-        legacyPathBackslashAsLiteral = v.legacyPathBackslashAsLiteral), v.dataType)
+        legacyPathBackslashAsLiteral = v.legacyPathBackslashAsLiteral,
+        allowDuplicateMapKeys = allowDuplicateMapKeys), v.dataType)
   }
 
-  def apply(c: Cast): RequestedVariantField =
+  def apply(c: Cast, allowDuplicateMapKeys: Boolean): RequestedVariantField =
     RequestedVariantField(
-      VariantMetadata("$", c.evalMode != EvalMode.TRY, c.timeZoneId.get), c.dataType)
+      VariantMetadata("$", c.evalMode != EvalMode.TRY, c.timeZoneId.get,
+        allowDuplicateMapKeys = allowDuplicateMapKeys), c.dataType)
 }
 
 // Extract a nested struct access path. Return the (root attribute id, a sequence of ordinals to
@@ -173,7 +191,10 @@ object StructPath {
 // 3. Call `rewriteType` to produce a new output schema for the relation.
 // 4. Call `rewriteExpr` to rewrite the previously visited expressions by replacing variant
 // extractions with struct accessed.
-class VariantInRelation {
+// `forDataSourceV2` is true when the requested fields are offered to a DSv2 scan builder through
+// `SupportsPushDownVariantExtractions`, rather than to Spark's own file-source Parquet reader, see
+// `isPushableTarget`.
+class VariantInRelation(forDataSourceV2: Boolean = false) {
   // First level key: root attribute id.
   // Second level key: struct access paths to the variant type.
   // Third level key: requested fields of a variant type.
@@ -283,12 +304,33 @@ class VariantInRelation {
     map.getOrElseUpdate(field, idx)
   }
 
+  private lazy val allowDuplicateMapKeys =
+    SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
+
   // The Parquet variant readers cannot produce a FILE, so an extraction whose type contains one
-  // reads the whole variant and is evaluated above the scan, in `VariantGet.cast`. The same check
-  // is applied in `collectRequestedFields` and `rewriteExpr`, as the rewrite looks up the field
-  // that collection requested.
-  private def isPushableTarget(dataType: DataType): Boolean =
-    !dataType.existsRecursively(_.isInstanceOf[FileType])
+  // reads the whole variant and is evaluated above the scan, in `VariantGet.cast`. So does an
+  // extraction whose type contains a map that applies `spark.sql.mapKeyDedupPolicy` to its keys,
+  // see `VariantGet.buildMap`, when it would be offered to a DSv2 scan builder, as the connector
+  // form carries no dedup policy. Spark's own file-source reader applies the policy, so such an
+  // extraction stays above that scan only when it is strict and cast errors are deferred: the
+  // deferral covers only an invalid cast, so in the scan the error would also fail rows that the
+  // query does not cast. The same check is applied in `collectRequestedFields` and `rewriteExpr`,
+  // as the rewrite looks up the field that collection requested.
+  // TODO: An extraction into a map that deduplicates its keys is not offered to any DSv2 scan
+  // builder, including Spark's own Parquet scan builder, whose readers apply
+  // `spark.sql.mapKeyDedupPolicy` themselves, until a follow-up carries the dedup decision to
+  // scan builders as a documented `VariantExtraction` metadata key.
+  private def isPushableTarget(dataType: DataType, failOnError: Boolean): Boolean =
+    !dataType.existsRecursively(_.isInstanceOf[FileType]) &&
+      !((forDataSourceV2 || (failOnError && deferCastErrorEnabled)) &&
+        dataType.existsRecursively {
+          case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys)
+          case _ => false
+        })
+
+  // The Parquet variant readers cannot evaluate a path with `[*]` either.
+  private def isPushable(v: VariantGet): Boolean =
+    v.path.foldable && !v.hasWildcardPath && isPushableTarget(v.dataType, v.failOnError)
 
   // Update `mapping` with any access to a variant. Add the requested fields of each variant and
   // potentially remove non-eligible variants.
@@ -297,11 +339,11 @@ class VariantInRelation {
   // fields, which also changes the struct type containing it, and it is difficult to reconstruct
   // the original struct value. This is not a big loss, because we need the full variant anyway.
   def collectRequestedFields(expr: Expression): Unit = expr match {
-    case v@VariantGet(StructPathToVariant(fields), path, _, _, _, _)
-        if path.foldable && isPushableTarget(v.dataType) =>
-      addField(fields, RequestedVariantField(v))
-    case c@Cast(StructPathToVariant(fields), _, _, _) if isPushableTarget(c.dataType) =>
-      addField(fields, RequestedVariantField(c))
+    case v@VariantGet(StructPathToVariant(fields), _, _, _, _, _) if isPushable(v) =>
+      addField(fields, RequestedVariantField(v, allowDuplicateMapKeys))
+    case c@Cast(StructPathToVariant(fields), _, _, _)
+        if isPushableTarget(c.dataType, c.evalMode != EvalMode.TRY) =>
+      addField(fields, RequestedVariantField(c, allowDuplicateMapKeys))
     case IsNotNull(StructPath(_, _)) | IsNull(StructPath(_, _)) =>
     case StructPath(attrId, path) =>
       mapping.get(attrId) match {
@@ -354,13 +396,15 @@ class VariantInRelation {
 
     // Rewrite patterns should be consistent with visit patterns in `collectRequestedFields`.
     expr.transformDown {
-      case g@VariantGet(v@StructPathToVariant(fields), path, _, _, _, _)
-          if path.foldable && isPushableTarget(g.dataType) =>
+      case g@VariantGet(v@StructPathToVariant(fields), _, _, _, _, _) if isPushable(g) =>
         // Rewrite the attribute in advance, rather than depending on the last branch to rewrite it.
         // Ww need to avoid the `v@StructPathToVariant(fields)` branch to rewrite the child again.
-        accessRequestedField(fields, RequestedVariantField(g), rewriteAttribute(v))
-      case c@Cast(v@StructPathToVariant(fields), _, _, _) if isPushableTarget(c.dataType) =>
-        accessRequestedField(fields, RequestedVariantField(c), rewriteAttribute(v))
+        accessRequestedField(
+          fields, RequestedVariantField(g, allowDuplicateMapKeys), rewriteAttribute(v))
+      case c@Cast(v@StructPathToVariant(fields), _, _, _)
+          if isPushableTarget(c.dataType, c.evalMode != EvalMode.TRY) =>
+        accessRequestedField(
+          fields, RequestedVariantField(c, allowDuplicateMapKeys), rewriteAttribute(v))
       case i@IsNotNull(StructPath(_, _)) => rewriteAttribute(i)
       case i@IsNull(StructPath(_, _)) => rewriteAttribute(i)
       case v@StructPathToVariant(fields) =>
