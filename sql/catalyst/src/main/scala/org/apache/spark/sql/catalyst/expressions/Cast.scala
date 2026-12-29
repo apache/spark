@@ -184,23 +184,23 @@ object Cast extends QueryErrorsBase {
     case (_: TimeType, _: TimestampLTZNanosType) => true
     case (_: TimestampLTZNanosType, _: TimeType) => true
 
-    // non-null variants can generate nulls even in ANSI mode
     case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
-      canAnsiCast(fromType, toType) && resolvableNullability(fn || (fromType == VariantType), tn)
+      canAnsiCast(fromType, toType) &&
+        resolvableNullability(fn || ansiCastMayReturnNull(fromType, toType), tn)
 
-    // non-null variants can generate nulls even in ANSI mode
     case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
       !castsToFile(fromKey, toKey) &&
-        canAnsiCast(fromKey, toKey) && canAnsiCast(fromValue, toValue) &&
-        resolvableNullability(fn || (fromValue == VariantType), tn)
+        canAnsiCast(fromKey, toKey) && !ansiCastMayReturnNull(fromKey, toKey) &&
+        canAnsiCast(fromValue, toValue) &&
+        resolvableNullability(fn || ansiCastMayReturnNull(fromValue, toValue), tn)
 
-    // non-null variants can generate nulls even in ANSI mode
     case (StructType(fromFields), StructType(toFields)) =>
       fromFields.length == toFields.length &&
         fromFields.zip(toFields).forall {
           case (fromField, toField) =>
             canAnsiCast(fromField.dataType, toField.dataType) &&
-              resolvableNullability(fromField.nullable || (fromField.dataType == VariantType),
+              resolvableNullability(
+                fromField.nullable || ansiCastMayReturnNull(fromField.dataType, toField.dataType),
                 toField.nullable)
         }
 
@@ -226,6 +226,19 @@ object Cast extends QueryErrorsBase {
     case (geom: GeometryType, geog: GeographyType) if geom.srid == geog.srid =>
       true
 
+    case _ => false
+  }
+
+  /**
+   * Whether an ANSI cast of a value that is not NULL can return NULL, so that `canAnsiCast` must
+   * not put it into a map key, or into an array element, map value or struct field that is NOT
+   * NULL. A VARIANT can lack the requested value, and a STRING that is not an interval casts to
+   * NULL. A FLOAT or DOUBLE NaN or infinity casts to a NULL DECIMAL too, but it is not counted:
+   * store assignment relies on this cast to write numbers into NOT NULL nested fields.
+   */
+  private def ansiCastMayReturnNull(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (VariantType, _) => true
+    case (_: StringType, _: CalendarIntervalType) => true
     case _ => false
   }
 
@@ -1097,9 +1110,8 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Whether a cast to `to`, which can have nested NOT NULL fields, never returns a NULL in such a
-   * field in LEGACY and ANSI mode. `canAnsiCast` is not enough: also in ANSI mode, a cast of STRING
-   * to INTERVAL returns NULL for a string that is not an interval, and a cast of DOUBLE to DECIMAL
-   * returns NULL for NaN. The cast can still be invalid in ANSI mode.
+   * field in LEGACY and ANSI mode. `canAnsiCast` is not enough: also in ANSI mode, a cast of DOUBLE
+   * to DECIMAL returns NULL for NaN. The cast can still be invalid in ANSI mode.
    */
   private[catalyst] def neverAddsNestedNull(from: DataType, to: DataType): Boolean = {
     canCast(from, to) && !(from.existsRecursively(_ == VariantType) &&
