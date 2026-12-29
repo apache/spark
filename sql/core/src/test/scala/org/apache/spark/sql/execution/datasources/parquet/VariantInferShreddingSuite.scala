@@ -906,4 +906,30 @@ class VariantInferShreddingSuite extends SharedSparkSession with ParquetTest {
     // Verify the variant values round-trip correctly (catches metadata mis-encoding).
     checkStringAndSchema(dir, df)
   }
+
+  testWithTempDir("SPARK-63243: object keys that differ only in case") { dir =>
+    val df = spark.sql(
+      """
+        |select parse_json(j) as v from values
+        |  ('{"id": 1, "ID": 100}'),
+        |  ('{"id": 2, "ID": "x"}'),
+        |  ('{"id": 3, "ID": 300, "o": {"k": 1, "K": true}, "a": [{"k": 1, "K": 2}]}')
+        |  as t(j)
+      """.stripMargin).repartition(1)
+    df.write.mode("overwrite").parquet(dir.getAbsolutePath)
+
+    val schema = getFileSchema(dir)
+    val vSchema = schema("v").dataType.asInstanceOf[StructType]
+    val typedValue = vSchema("typed_value").dataType.asInstanceOf[StructType]
+    assert(typedValue.fieldNames.contains("id"))
+    assert(typedValue.fieldNames.contains("ID"))
+
+    Seq(true, false).foreach { vectorizedReader =>
+      withSQLConf(
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorizedReader.toString) {
+        checkStringAndSchema(dir, df)
+      }
+    }
+  }
 }
