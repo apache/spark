@@ -34,15 +34,19 @@ import org.apache.spark.{SparkConf, SparkException, SparkThrowable, SparkUnsuppo
 import org.apache.spark.api.python.{PythonFunction, PythonWorker, PythonWorkerFactory}
 import org.apache.spark.sql.{DataFrame, ForeachWriter, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs, TestPythonUDF}
+import org.apache.spark.sql.catalyst.optimizer.BuildRight
+import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, PartitionOffset, ReadLimit, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
+import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceRDD, LowLatencyClock, LowLatencyReaderFactoryWrap, RealTimeBatchReaderWrap, RealTimeStreamScanExec, SupportsRealTimeBatchRead}
 import org.apache.spark.sql.execution.datasources.v2.python._
+import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
 import org.apache.spark.sql.execution.streaming.RealTimeTrigger
 import org.apache.spark.sql.execution.streaming.checkpointing.{CommitLog, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.runtime.{AsyncProgressTrackingMicroBatchExecution, StreamingQueryWrapper}
 import org.apache.spark.sql.execution.streaming.state.{FailureInjectionCheckpointFileManager, FailureInjectionFileSystem, RocksDBStateStoreProvider}
-import org.apache.spark.sql.functions.broadcast
+import org.apache.spark.sql.functions.{broadcast, max}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener, StreamingQueryProgress, Trigger}
@@ -529,6 +533,94 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             LowLatencyClock.setClock(previousClock)
           }
         }
+      }
+    }
+  }
+
+  test("Python real-time source joins a grouped static relation") {
+    registerSource()
+    withSQLConf(
+      SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "true",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+      SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
+      SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+      SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+        "false",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+      SQLConf.STREAMING_STOP_TIMEOUT.key -> "10s") {
+      withTempDir { directory =>
+        val checkpoint = new File(directory, "checkpoint").getCanonicalPath
+        val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+        val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+        val seen = spark.sparkContext.collectionAccumulator[String]
+        val staticDf = spark.range(1, 31, 1, 10)
+          .selectExpr("id AS join_key", "id AS join_value")
+          .groupBy("join_key")
+          .agg(max($"join_value").as("join_value"))
+        val input = spark.readStream.format(sourceName).option("end", 3)
+          .option("idleAfter", "true").load().selectExpr("'a' AS key", "id AS value")
+        val frame = input.join(broadcast(staticDf), $"value" === $"join_key", "inner")
+          .selectExpr("concat(key, '-', value, '-', join_value) AS output")
+        val query = frame.writeStream.outputMode("update").option("mode", "atLeastOnce")
+          .option("checkpointLocation", checkpoint)
+          .foreach(new ForeachWriter[Row] {
+            override def open(partitionId: Long, epochId: Long): Boolean = true
+            override def process(row: Row): Unit = seen.add(row.getString(0))
+            override def close(errorOrNull: Throwable): Unit = {}
+          }).trigger(RealTimeTrigger("1 second")).start()
+        var primaryError: Throwable = null
+        try {
+          eventually(timeout(60.seconds)) {
+            assert(query.exception.isDefined || {
+              assert(seen.value.asScala.toVector.sorted == Vector("a-1-1", "a-2-2", "a-3-3"))
+              val progress = query.lastProgress
+              assert(progress != null)
+              assert(progress.sources.length == 1)
+              val expectedOffset = parse("""{"0":3}""")
+              assert(parse(progress.sources.head.endOffset) == expectedOffset)
+              val committedBatch = commits.getLatest().get._1
+              val committedOffsets = offsets.get(committedBatch).get.offsets
+              assert(committedOffsets.length == 1)
+              assert(committedOffsets.head.exists(offset => parse(offset.json()) == expectedOffset))
+              true
+            })
+          }
+          query.exception.foreach(throw _)
+          val plan = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
+            .lastExecution.executedPlan
+          info(s"Python grouped-static join plan:\n${plan.treeString}")
+          val scans = plan.collect { case scan: RealTimeStreamScanExec => scan }
+          assert(scans.size == 1, plan.treeString)
+          assert(scans.head.stream.isInstanceOf[PythonMicroBatchStreamBase])
+          val joins = plan.collect { case join: BroadcastHashJoinExec => join }
+          assert(joins.size == 1, plan.treeString)
+          val join = joins.head
+          assert(join.joinType == Inner && join.buildSide == BuildRight, join.treeString)
+          assert(join.leftKeys.nonEmpty && join.rightKeys.nonEmpty)
+          val aggregates = join.right.collect {
+            case aggregate: HashAggregateExec
+                if !aggregate.isStreaming && aggregate.groupingExpressions.nonEmpty => aggregate
+            case aggregate: SortAggregateExec
+                if !aggregate.isStreaming && aggregate.groupingExpressions.nonEmpty => aggregate
+          }
+          assert(aggregates.nonEmpty, join.right.treeString)
+          assert(!join.right.exists(_.isInstanceOf[RealTimeStreamScanExec]), join.right.treeString)
+        } catch {
+          case error: Throwable =>
+            primaryError = error
+            throw error
+        } finally {
+          try {
+            query.stop()
+            assert(!query.isActive)
+            assert(spark.streams.get(query.id) == null)
+          } catch {
+            case error: Throwable =>
+              if (primaryError == null) throw error
+              if (primaryError ne error) primaryError.addSuppressed(error)
+          }
+        }
+        query.exception.foreach(throw _)
       }
     }
   }
@@ -2351,6 +2443,233 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         } finally restarted.stop()
         assert(mergeStarts()(mergedBefore) == committed)
       }
+    }
+  }
+
+  private def modeSwitchScript(custom: Boolean): String = {
+    val merge = if (custom) {
+      """    def mergeOffsets(self, start, offsets):
+        |        merged = dict(start, shards=dict(start["shards"]))
+        |        for report in offsets:
+        |            merged["shards"][str(report["partition"])] = report["offset"]
+        |        return merged
+        |""".stripMargin
+    } else ""
+    s"""
+       |import json
+       |import time
+       |from pyspark.sql.datasource import DataSource, DataSourceStreamReader, InputPartition
+       |from pyspark.sql.streaming.datasource import SupportsRealTimeMode
+       |
+       |class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+       |    def __init__(self, options):
+       |        self.options = options
+       |        self.end = int(options["end"])
+       |    def shape(self, position):
+       |        return ${if (custom) "{'shards': {'0': position}, 'version': 2}"
+                         else "{'0': position}"}
+       |    def position(self, offset):
+       |        return ${if (custom) "offset['shards']['0']" else "offset['0']"}
+       |    def record(self, method, start):
+       |        with open(self.options["plannedpath"], "a") as output:
+       |            output.write(json.dumps({"method": method, "start": start}) + chr(10))
+       |    def initialOffset(self):
+       |        return self.shape(0)
+       |    def latestOffset(self):
+       |        return self.shape(self.end)
+       |    def partitions(self, start, end):
+       |        self.record("partitions", start)
+       |        s, e = self.position(start), self.position(end)
+       |        return [InputPartition((s, e))] if e > s else []
+       |    def read(self, partition):
+       |        s, e = partition.value
+       |        return iter((i,) for i in range(s + 1, e + 1))
+       |    def planInputPartitions(self, start):
+       |        self.record("planInputPartitions", start)
+       |        s = self.position(start)
+       |        return [InputPartition(s)] if s < self.end else []
+       |    def open(self, partition):
+       |        self.start = partition.value
+       |        self.polled = False
+       |    def poll(self, timeout):
+       |        if self.polled:
+       |            time.sleep(min(timeout, 0.01))
+       |            return iter([]), self.end
+       |        self.polled = True
+       |        return iter((i,) for i in range(self.start + 1, self.end + 1)), self.end
+       |$merge
+       |class $sourceName(DataSource):
+       |    def schema(self):
+       |        return "id INT"
+       |    def streamReader(self, schema):
+       |        return Reader(self.options)
+       |""".stripMargin
+  }
+
+  Seq(("MBM", false), ("RTM", false), ("MBM", true)).foreach { case (first, custom) =>
+    val shapeName = if (custom) "custom" else "ordinal"
+    test(s"Python source mode switch keeps durable offsets - first=$first offsets=$shapeName") {
+      registerSource(modeSwitchScript(custom))
+      def shape(position: Int): org.json4s.JValue = parse(if (custom) {
+        s"""{"shards":{"0":$position},"version":2}"""
+      } else {
+        s"""{"0":$position}"""
+      })
+      // Leave these keys absent so RTM defaults and MBM checkpoint recovery are exercised.
+      val defaultKeys = Seq(SQLConf.STATE_STORE_CHECKPOINT_FORMAT_VERSION.key,
+        SQLConf.STATE_STORE_PROVIDER_CLASS.key, SQLConf.SORT_BEFORE_REPARTITION.key)
+      val saved = defaultKeys.map { key =>
+        key -> spark.sessionState.conf.getAllConfs.get(key)
+      }.toMap
+      try {
+        defaultKeys.foreach(spark.conf.unset)
+        withSQLConf(
+          SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+          SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
+          SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "true",
+          SQLConf.STREAMING_OFFSET_LOG_FORMAT_VERSION.key -> "1",
+          SQLConf.ENABLE_STREAMING_SOURCE_EVOLUTION.key -> "false",
+          SQLConf.STREAMING_STOP_TIMEOUT.key -> "30000ms",
+          SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+            "false") {
+          withTempDir { directory =>
+            val checkpoint = new File(directory, "checkpoint")
+            val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+            val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+            val seen = spark.sparkContext.collectionAccumulator[String]
+            var allCommitted = Vector.empty[Int]
+            (1 to 3).foreach { run =>
+              val realTime = if (first == "RTM") run != 2 else run == 2
+              val start = (run - 1) * 3
+              val end = run * 3
+              val previous = commits.getLatest().map(_._1).getOrElse(-1L)
+              val plans = new File(directory, s"planned-$run.jsonl")
+              val creationSettings = if (run == 1 && first == "MBM") {
+                Seq(SQLConf.STATE_STORE_CHECKPOINT_FORMAT_VERSION.key -> "2",
+                  SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider]
+                    .getName)
+              } else Seq.empty
+              withSQLConf(creationSettings: _*) {
+                if (!realTime && run > 1) {
+                  assert(spark.sessionState.conf.stateStoreCheckpointFormatVersion == 1)
+                }
+                val terminated =
+                  new AtomicReference[StreamingQueryListener.QueryTerminatedEvent]()
+                val listener = new StreamingQueryListener {
+                  override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent)
+                      : Unit = {}
+                  override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent)
+                      : Unit = {}
+                  override def onQueryTerminated(event: StreamingQueryListener.QueryTerminatedEvent)
+                      : Unit = terminated.set(event)
+                }
+                spark.streams.addListener(listener)
+                var query: StreamingQuery = null
+                var primary: Throwable = null
+                try {
+                  query = spark.readStream.format(sourceName).option("end", end)
+                    .option("plannedPath", plans.getCanonicalPath).load()
+                    .writeStream.outputMode("update").option("mode", "atLeastOnce")
+                    .option("asyncProgressTrackingEnabled", "false")
+                    .option("checkpointLocation", checkpoint.getCanonicalPath)
+                    .foreach(new ForeachWriter[Row] {
+                      private var epoch = -1L
+                      override def open(partitionId: Long, epochId: Long): Boolean = {
+                        epoch = epochId
+                        true
+                      }
+                      override def process(row: Row): Unit = {
+                        seen.add(s"$run,$epoch,${row.getInt(0)}")
+                      }
+                      override def close(errorOrNull: Throwable): Unit = {}
+                    }).trigger(if (realTime) RealTimeTrigger("1 second")
+                      else Trigger.ProcessingTime("1 second")).start()
+                  eventually(timeout(45.seconds)) {
+                    assert(query.exception.isDefined || commits.getLatest().exists {
+                      case (id, _) => id > previous && offsets.get(id).exists { entry =>
+                        parse(entry.offsets.flatten.head.json()) == shape(end)
+                      }
+                    })
+                  }
+                  query.exception.foreach(throw _)
+                  val execution = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
+                  assert(!execution.isInstanceOf[AsyncProgressTrackingMicroBatchExecution])
+                  assert(execution.trigger.isInstanceOf[RealTimeTrigger] == realTime)
+                  assert(execution.lastExecution.executedPlan.exists {
+                    case _: RealTimeStreamScanExec => true
+                    case _ => false
+                  } == realTime)
+                  val conf = execution.sparkSessionForStream.sessionState.conf
+                  assert(conf.stateStoreCheckpointFormatVersion == 2)
+                  assert(!conf.getConf(
+                    SQLConf.STREAMING_REAL_TIME_MODE_DANGEROUSLY_ALLOW_CHECKPOINT_V1))
+                  info(s"Mode switch run=$run realTime=$realTime provider=" +
+                    conf.getConf(SQLConf.STATE_STORE_PROVIDER_CLASS))
+                } catch {
+                  case NonFatal(error) =>
+                    primary = error
+                    throw error
+                } finally {
+                  try {
+                    if (query != null) {
+                      try query.stop() catch {
+                        case NonFatal(error) if primary != null => primary.addSuppressed(error)
+                      }
+                      if (primary == null) {
+                        assert(!query.isActive)
+                        query.exception.foreach(throw _)
+                        spark.sparkContext.listenerBus.waitUntilEmpty(10000)
+                        assert(terminated.get() != null)
+                        assert(terminated.get().runId == query.runId)
+                        assert(terminated.get().exception.isEmpty)
+                      }
+                    }
+                  } finally spark.streams.removeListener(listener)
+                }
+              }
+              val committed = commits.listBatchesOnDisk.filter(_ > previous).toSet
+              assert(committed.nonEmpty)
+              info(s"Mode switch run=$run commits=${commits.listBatchesOnDisk.toSeq} " +
+                s"offsets=${offsets.listBatchesOnDisk.toSeq}")
+              committed.foreach { id =>
+                assert(Files.readString(new File(checkpoint, s"commits/$id").toPath)
+                  .linesIterator.next() == "v2")
+              }
+              offsets.listBatchesOnDisk.filter(_ > previous).foreach { id =>
+                assert(Files.readString(new File(checkpoint, s"offsets/$id").toPath)
+                  .linesIterator.next() == "v1")
+              }
+              val durable = offsets.get(commits.getLatest().get._1).get.offsets.flatten
+              assert(durable.length == 1)
+              assert(parse(durable.head.json()) == shape(end))
+              val planned = Files.readAllLines(plans.toPath).asScala.map(parse(_))
+              assert(planned.nonEmpty)
+              assert((planned.head \ "start") == shape(start))
+              assert(planned.forall { entry =>
+                val restored = entry \ "start"
+                restored == shape(start) || restored == shape(end)
+              })
+              val ids = seen.value.asScala.toVector.flatMap { row =>
+                val parts = row.split(",")
+                if (parts(0).toInt == run && committed.contains(parts(1).toLong)) {
+                  Some(parts(2).toInt)
+                } else None
+              }.sorted
+              assert(ids == ((start + 1) to end).toVector)
+              allCommitted ++= ids
+            }
+            assert(allCommitted.sorted == (1 to 9).toVector)
+          }
+        }
+      } finally {
+        saved.foreach {
+          case (key, Some(value)) => spark.conf.set(key, value)
+          case (key, None) => spark.conf.unset(key)
+        }
+      }
+      assert(defaultKeys.map { key =>
+        key -> spark.sessionState.conf.getAllConfs.get(key)
+      }.toMap == saved)
     }
   }
 
