@@ -31,7 +31,7 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, ResultQueryStageExec,
   ShuffleQueryStageExec, TableCacheQueryStageExec}
-import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
+import org.apache.spark.sql.execution.columnar.{InMemoryTableScanExec, InMemoryTableScanLike}
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
@@ -1109,6 +1109,8 @@ case class EnsureRequirements(
     case scan: InMemoryTableScanExec =>
       scan.expressions.forall(_.deterministic) &&
         readsDeterministically(scan.relation.cachedPlan)
+    // Another cache scan hides the plan it caches: assume the worst.
+    case _: InMemoryTableScanLike => false
     case stage: TableCacheQueryStageExec => readsDeterministically(stage.plan)
     case adaptive: AdaptiveSparkPlanExec => readsDeterministically(adaptive.executedPlan)
     case result: ResultQueryStageExec => readsDeterministically(result.plan)
