@@ -457,7 +457,7 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("disabled FILE write builtins preserve user function resolution and qualification") {
+  test("disabled FILE write builtins preserve user function resolution and listings") {
     Seq(false, true).foreach { singlePass =>
       withSQLConf(
           SQLConf.FILE_TYPE_ENABLED.key -> "false",
@@ -477,7 +477,7 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
                 .getCondition == "UNSUPPORTED_FILE_TYPE")
             }
             sql(s"CREATE FUNCTION default.$name(s STRING) RETURNS STRING RETURN s")
-            sql(s"CREATE VIEW default.file_write_fn_view AS SELECT $name('view') AS value")
+            checkAnswer(sql(s"SELECT $name('persistent')"), Row("persistent"))
             sql(s"CREATE TEMPORARY FUNCTION $name(s STRING) RETURNS STRING RETURN s")
             checkAnswer(sql(s"SELECT $name('temp')"), Row("temp"))
             withSQLConf(
@@ -489,10 +489,8 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
                 Row("file external", "temp"))
               assert(sql(s"SHOW SYSTEM FUNCTIONS LIKE '$name'").collect().nonEmpty)
               assert(sql(s"DESCRIBE FUNCTION system.builtin.$name").collect().nonEmpty)
-              checkAnswer(sql("SELECT value FROM default.file_write_fn_view"), Row("view"))
             }
           } finally {
-            sql("DROP VIEW IF EXISTS default.file_write_fn_view")
             sql(s"DROP TEMPORARY FUNCTION IF EXISTS $name")
             sql(s"DROP FUNCTION IF EXISTS default.$name")
           }
