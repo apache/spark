@@ -922,6 +922,50 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
           "v", "z", null, "v", "z", "y", null, "va")))
   }
 
+  test("SPARK-63411: lead/lag with a NULL inside the default") {
+    def struct(nullable: Boolean): StructType = new StructType().add("a", LongType, nullable)
+    val nullValue = "CAST(NULL AS BIGINT)"
+    Seq[(String => String, Boolean => DataType, Any => Any)](
+      (v => s"named_struct('a', $v)", struct, Row(_)),
+      (v => s"array($v)", ArrayType(LongType, _), Seq(_)),
+      (v => s"map('k', $v)", MapType(StringType, LongType, _), v => Map("k" -> v)),
+      (v => s"array(named_struct('a', $v))",
+        nullable => ArrayType(struct(nullable), containsNull = false), v => Seq(Row(v))),
+      (v => s"map(named_struct('a', $v), 1)",
+        nullable => MapType(struct(nullable), IntegerType, valueContainsNull = false),
+        v => Map(Row(v) -> 1))
+    ).foreach { case (wrap, dataType, result) =>
+      for {
+        (function, order) <- Seq("lag" -> "id", "lead" -> "id DESC")
+        nulls <- Seq("", "IGNORE NULLS")
+      } {
+        def check(value: String, default: String, nullable: Boolean, expected: Any*): Unit = {
+          val query = s"SELECT $function(${wrap(value)}, 1, $default) $nulls " +
+            s"OVER (ORDER BY $order) AS r FROM range(2)"
+          withClue(s"$query: ") {
+            val df = sql(query)
+            assert(df.schema.head.dataType === dataType(nullable))
+            checkAnswer(df, expected.map(Row(_)))
+          }
+        }
+        check("id", wrap(nullValue), nullable = true, result(null), result(0L))
+        check("id", wrap("7L"), nullable = false, result(7L), result(0L))
+        check("id", "NULL", nullable = false, null, result(0L))
+        check(nullValue, wrap("7L"), nullable = true, result(7L), result(null))
+      }
+    }
+
+    // Only the nullability of the type changes, not the names and the metadata.
+    val comment = new MetadataBuilder().putString("comment", "c").build()
+    val value = $"id".cast(LongType).as("a", comment)
+    val df = spark.range(2).select(
+      lag(functions.struct(value), 1, functions.struct(lit(null).cast(LongType).as("A")))
+        .over(Window.orderBy($"id")).as("r"))
+    assert(df.schema.head.dataType ===
+      new StructType().add("a", LongType, nullable = true, comment))
+    checkAnswer(df.selectExpr("r.a", "r.a IS NULL"), Seq(Row(null, true), Row(0L, false)))
+  }
+
   test("counter_diff with and without startTime") {
     import java.sql.Timestamp
     val df = Seq(

@@ -499,7 +499,15 @@ sealed abstract class FrameLessOffsetWindowFunction
     }
   }
 
-  override def dataType: DataType = input.dataType
+  // The result is a value of `input` or of `default`, so a field, an array element or a map value
+  // in it is nullable if it is nullable in either of them.
+  override def dataType: DataType = {
+    if (DataType.equalsStructurally(input.dataType, default.dataType, ignoreNullability = true)) {
+      StructType.unionLikeMerge(input.dataType, default.dataType)
+    } else {
+      input.dataType
+    }
+  }
 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(AnyDataType, IntegerType, TypeCollection(input.dataType, NullType))
