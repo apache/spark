@@ -226,9 +226,12 @@ object NormalizeFloatingNumbers extends Rule[LogicalPlan] with PredicateHelper {
     case o @ CreateObjectValue(CreateNamedStruct(children), _) =>
       KnownFloatingPointNormalized(o.copy(child = CreateNamedStruct(children.map(normalize))))
 
-    // The null-safe key of a value with an OBJECT (see `ExtractEquiJoinKeys`).
+    // The null-safe key of a value with an OBJECT (see `ExtractEquiJoinKeys`). Normalizing a
+    // nullable STRUCT makes its fields nullable, which other casts, e.g. to the common type of two
+    // compared values, may not accept.
     case c: Cast if TypeUtils.hasObjectType(c.dataType) &&
-        UpCastRule.onlyWidensNullability(c.child.dataType, c.dataType) =>
+        UpCastRule.onlyWidensNullability(c.child.dataType, c.dataType) &&
+        UpCastRule.onlyWidensNullability(normalize(c.child).dataType, c.dataType) =>
       c.withNewChildren(Seq(normalize(c.child)))
 
     case CreateArray(children, useStringTypeWhenEmpty) =>

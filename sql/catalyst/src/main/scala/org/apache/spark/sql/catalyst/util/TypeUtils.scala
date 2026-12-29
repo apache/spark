@@ -56,9 +56,11 @@ object TypeUtils extends QueryErrorsBase {
    * An OBJECT can't be in a key together with a user-defined type, which can also be the one that
    * is stored as an OBJECT: neither the normalization of floating point numbers nor the rewrite of
    * collated strings looks into the storage of a user-defined type, so equal values could have
-   * different hashes. The types of both sides must also be the same except for nullability, as the
-   * operators that use the keys require it. A comparison accepts more, e.g. OBJECT attributes that
-   * are STRUCTs with other field names.
+   * different hashes. The operators that use the keys require the types of both sides to be the
+   * same once made nullable, as `DataTypeUtils.sameType` compares them: it also ignores field
+   * metadata and, when analysis is case-insensitive, the case of STRUCT field names outside an
+   * OBJECT. A comparison accepts more, e.g. OBJECT attributes that are STRUCTs with other field
+   * names.
    */
   def canBeJoinKeys(left: DataType, right: DataType): Boolean = {
     def hasUdt(dt: DataType): Boolean = dt.existsRecursively(_.isInstanceOf[UserDefinedType[_]])

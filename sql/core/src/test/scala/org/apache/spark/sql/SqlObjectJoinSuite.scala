@@ -20,7 +20,7 @@ package org.apache.spark.sql
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, CodegenObjectFactoryMode, CollationKey, CreateObjectValue, CreateSqlObject, DynamicPruningSubquery, GetStructField}
+import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, CodegenObjectFactoryMode, CollationKey, CreateObjectValue, CreateSqlObject, DynamicPruningSubquery, Expression, GetStructField}
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
@@ -188,20 +188,48 @@ class SqlObjectJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
 
   test("SPARK-62163: a key with collated and floating point attributes is built once") {
     def query(value: String, number: String): String =
-      s"SELECT id, object('s', '$value' COLLATE UTF8_LCASE, 'd', $number) AS o FROM range(2)"
-    withViews(query("a", "id * 0.0D"), query("A", "-(id * 0.0D)")) {
-      checkJoin("SELECT HINT count(*) FROM t l JOIN u r ON l.o = r.o", Seq(Row(4)))
-      withObjectConf() {
-        val plan = sql("SELECT * FROM t l JOIN u r ON l.o = r.o").queryExecution.optimizedPlan
-        val keys = plan.collect { case ExtractEquiJoinKeys(_, l, r, _, _, _, _, _) => l ++ r }
-        assert(keys.flatten.size === 2, plan)
-        keys.flatten.foreach { key =>
-          assert(key.collect { case c: CollationKey => c }.size === 1, key)
-          assert(!key.exists {
-            case GetStructField(_: CreateObjectValue | _: CreateSqlObject, _, _) => true
-            case _ => false
-          }, key)
+      s"SELECT id, IF(id = 2, NULL, object('s', '$value' COLLATE UTF8_LCASE, 'd', $number)) AS o " +
+        "FROM range(3)"
+    def collationKeys(key: Expression): Int = key.collect { case c: CollationKey => c }.size
+    // The FLOAT makes the analyzer cast one side to the common type.
+    Seq("-(id * 0.0D)", "float(-(id * 0.0D))").foreach { number =>
+      withViews(query("a", "id * 0.0D"), query("A", number)) {
+        Seq("=" -> 4, "<=>" -> 5).foreach { case (op, count) =>
+          checkJoin(s"SELECT HINT count(*) FROM t l JOIN u r ON l.o $op r.o", Seq(Row(count)))
+          withObjectConf() {
+            val plan =
+              sql(s"SELECT * FROM t l JOIN u r ON l.o $op r.o").queryExecution.optimizedPlan
+            val sides = plan.collect {
+              case ExtractEquiJoinKeys(_, l, r, _, _, _, _, _) => Seq(l, r)
+            }.flatten
+            assert(sides.size === 2, plan)
+            sides.foreach(keys => assert(keys.map(collationKeys).max === 1, plan))
+            sides.flatten.foreach { key =>
+              assert(!key.exists {
+                case GetStructField(child, _, _) => child.exists {
+                  case _: CreateObjectValue | _: CreateSqlObject => true
+                  case _ => false
+                }
+                case _ => false
+              }, key)
+            }
+          }
         }
+      }
+    }
+  }
+
+  test("SPARK-62163: keys that are nullable STRUCTs with a NOT NULL field and an OBJECT") {
+    // Only the attribute differs in nullability, and the DOUBLE needs to be normalized.
+    withViews(
+        "SELECT id, IF(id = 1, NULL, named_struct('d', id * 1.0D, 'o', object('x', id))) AS o " +
+          "FROM range(3)",
+        "SELECT id, named_struct('d', id * 1.0D, 'o', object('x', IF(id = 0, NULL, id))) AS o " +
+          "FROM range(3)") {
+      Seq("=", "<=>").foreach { op =>
+        checkJoin(s"SELECT HINT l.id, r.id FROM t l LEFT JOIN u r ON l.o $op r.o",
+          Seq(Row(0, null), Row(1, null), Row(2, 2)))
+        checkJoin(s"SELECT HINT l.id, r.id FROM t l JOIN u r ON l.o $op r.o", Seq(Row(2, 2)))
       }
     }
   }
@@ -307,9 +335,9 @@ class SqlObjectJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
   }
 
   test("SPARK-62163: IN, NOT IN and EXISTS subqueries") {
-    def query(ids: String): String =
-      s"SELECT id, IF(id = 9, NULL, object('a', id * -0.0D, 'b', id)) AS o FROM VALUES $ids v(id)"
-    withViews(query("(1), (2), (9)"), query("(2), (3), (9)")) {
+    def query(ids: String, factor: String): String =
+      s"SELECT id, IF(id = 9, NULL, object('a', id * $factor, 'b', id)) AS o FROM VALUES $ids v(id)"
+    withViews(query("(1), (2), (9)", "-0.0D"), query("(2), (3), (9)", "0.0D")) {
       withAndWithoutCodegen {
         checkAnswer(sql("SELECT id FROM t WHERE o IN (SELECT o FROM u)"), Row(2))
         checkAnswer(sql("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.o = t.o)"), Row(2))
