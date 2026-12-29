@@ -441,9 +441,7 @@ class ExternalLookupJoinEvaluatorFactory(
     private def requestedEntry(ordinal: Int): KeyEntry = {
       if (ordinal < 0 || ordinal >= keyEntries.length) {
         throw QueryExecutionErrors.invalidDataSourceExternalLookupError(
-          tableName,
-          "INVALID_INPUT_ORDINAL",
-          Map("ordinal" -> ordinal.toString, "numParameterRows" -> keyEntries.length.toString))
+          tableName, "INVALID_INPUT_ORDINAL", Map("ordinal" -> ordinal.toString))
       }
       keyEntries(ordinal)
     }
