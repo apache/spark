@@ -285,15 +285,23 @@ SELECT object('a', 1) < named_struct('a', 2);
 SELECT o FROM (SELECT object('m', map('k', 1)) AS o) ORDER BY o;
 SELECT object('v', parse_json('1')) < object('v', parse_json('2'));
 
--- ASSERT ERROR: an OBJECT is not a partition key yet.
-SELECT rank() OVER (PARTITION BY o ORDER BY o) FROM (SELECT object('a', 1) AS o);
-
 -- A CAST can make attributes nullable.
 SELECT CAST(object('a', 1) AS OBJECT<a INT>) AS o;
 SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT>>) AS l;
--- ASSERT ERROR: explicit CAST between OBJECT types with other differences stays rejected.
+-- Explicit CAST between OBJECT types with the same attribute names in the same order.
 SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>);
+SELECT object('a', '1', 'O', object('b', 2.5)) :: OBJECT<A INT, o OBJECT<b STRING>>;
+SELECT typeof(CAST(array(object('a', 1)) AS ARRAY<OBJECT<a STRING>>));
+-- ASSERT ERROR: other names, another order or number of attributes, or no cast of an attribute.
+SELECT CAST(object('a', 1) AS OBJECT<b INT>);
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>);
+SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT>);
+SELECT CAST(object('a', true) AS OBJECT<a DATE>);
+-- ASSERT ERROR: TRY_CAST between OBJECT types, and CAST between OBJECT and STRUCT.
+SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>);
+SELECT CAST(object('a', 1) AS STRUCT<a INT>);
+SELECT CAST(named_struct('a', 1) AS OBJECT<a INT>);
 
 -- Optimizer nullability changes on one side of an OBJECT equality keep the plan valid.
 SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))
@@ -333,8 +341,14 @@ SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
 SELECT o FROM object_groups GROUP BY o.a;
 -- ASSERT ERROR: a VARIANT attribute cannot be grouped.
 SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o;
--- ASSERT ERROR: an OBJECT cannot be a key of PARTITION BY yet (SPARK-62164).
-SELECT count(*) OVER (PARTITION BY o) FROM object_groups;
+
+-- PARTITION BY has the same groups as GROUP BY.
+SELECT o, v, count(*) OVER (PARTITION BY o), rank() OVER (PARTITION BY o ORDER BY v)
+  FROM object_groups;
+SELECT o, v FROM object_groups
+  QUALIFY row_number() OVER (PARTITION BY o ORDER BY v) = 1;
+-- ASSERT ERROR: an attribute that has no ordering cannot be in a partition key.
+SELECT count(*) OVER (PARTITION BY o) FROM (SELECT object('m', map('k', 1)) AS o);
 DROP VIEW object_groups;
 
 -- NULLIF and USING with OBJECT equality.
@@ -379,8 +393,12 @@ SELECT CAST(parse_json('{"a":"bad"}') AS OBJECT<a INT>);
 -- ASSERT ERROR: a missing attribute cannot fill a NOT NULL attribute.
 SELECT CAST(parse_json('{}') AS OBJECT<a INT NOT NULL>);
 
--- ASSERT ERROR: CHAR and VARCHAR attributes are not supported as cast targets yet.
+-- ASSERT: like in a STRUCT, CHAR and VARCHAR attributes of a cast target are STRING attributes.
 SELECT CAST(parse_json('{"c":"ab"}') AS OBJECT<c CHAR(4)>);
+SELECT CAST(object('c', concat('abc', id)) AS OBJECT<c CHAR(2)>),
+  CAST(named_struct('c', concat('abc', id)) AS STRUCT<c: CHAR(2)>) FROM range(1);
+SELECT length(CAST(object('c', concat('abc', id)) AS OBJECT<c VARCHAR(9)>).c),
+  length((array(object('c', concat('abc', id))) :: ARRAY<OBJECT<c CHAR(9)>>)[0].c) FROM range(1);
 
 -- ASSERT ERROR: like a STRUCT, an OBJECT does not cast to VARIANT.
 SELECT CAST(object('a', 1) AS VARIANT);

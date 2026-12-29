@@ -20,6 +20,7 @@ package org.apache.spark.graph
 import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.GraphErrors.{EDGE_PROPERTIES, EDGES, VERTEX_PROPERTIES, VERTICES}
 import org.apache.spark.graph.lib.{AggregateMessages, AggregateNeighbors, BFS, Pregel}
+import org.apache.spark.graph.lib.clustering.LabelPropagation
 import org.apache.spark.graph.lib.connectivity.{AllPaths, ConnectedComponents}
 import org.apache.spark.graph.lib.subgraphs.MaximalIndependentSet
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame}
@@ -573,6 +574,18 @@ class GraphFrame private (
    * @since 4.5.0
    */
   def connectedComponents: ConnectedComponents = new ConnectedComponents(this)
+
+  /**
+   * Label propagation: communities of the vertices, ignoring the edge directions. See
+   * `LabelPropagation` for detailed documentation.
+   *
+   * @return
+   *   a new `LabelPropagation` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def labelPropagation: LabelPropagation = new LabelPropagation(this)
 
   /**
    * A maximal independent set of the vertices, ignoring the edge directions. See
