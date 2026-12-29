@@ -2499,9 +2499,11 @@ case class CreateVariable(
 
 object CreateVariable {
   /**
-   * The type of a variable that has no declared type, but gets the one of a value. All fields,
-   * array elements and map values are nullable: that this value has no NULL there does not mean
-   * that a value assigned later has none.
+   * The type of a variable that has no declared type, but gets the one of a value. Unless
+   * spark.sql.legacy.keepNestedNotNullInInferredVariableType is true, all fields, array elements
+   * and map values are nullable: that this value has no NULL there does not mean that a value
+   * assigned later has none. If it is true, the type of the value is kept with its NOT NULL
+   * positions, and assigning a NULL to one of them fails.
    */
   def inferredType(valueType: DataType): DataType = {
     if (SQLConf.get.getConf(SQLConf.LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE)) {
