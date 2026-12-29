@@ -32,8 +32,9 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverGuard
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{
-  Alias, ArrayJoin, Attribute, AttributeReference, Cast, Concat, EqualTo, Expression, GreaterThan,
-  In, InSet, KnownNotNull, Literal, ScalarSubquery, StringRPad, StringToMap, Upper
+  Alias, ArrayJoin, ArrayTransform, Attribute, AttributeReference, Cast, Concat, EqualTo,
+  Expression, GreaterThan, If, In, InSet, KnownNotNull, Literal, Not, ScalarSubquery, Size,
+  StringRPad, StringToMap, Upper
 }
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLId
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
@@ -1162,6 +1163,138 @@ trait CharVarcharTestSuite extends QueryTest {
         ("c1 = c2", true),
         ("c1 < c2", false),
         ("c1 IN (c2)", true)))
+    }
+  }
+
+  test("char type comparison: row values, structs and arrays with constants") {
+    withTable("t", "t2") {
+      sql("CREATE TABLE t(i INT, c CHAR(5), c3 CHAR(3), v STRING, vc VARCHAR(5), " +
+        "s STRUCT<c: CHAR(4), i: INT>, s5 STRUCT<c: CHAR(5), i: INT>, " +
+        "ss STRUCT<c: STRING, i: INT>, " +
+        s"a ARRAY<CHAR(3)>) USING $format")
+      sql("INSERT INTO t VALUES (1, 'NY', 'NY', 'NY ', 'NY', struct('us', 1), struct('us', 1), " +
+        "struct('us', 1), array('q', 'ab'))")
+      sql("CREATE TABLE t2(c CHAR(3), i INT, s STRUCT<c: CHAR(3), i: INT>, " +
+        s"a ARRAY<CHAR(3)>) USING $format")
+      sql("INSERT INTO t2 VALUES ('NY', 1, NULL, NULL), ('CA', 2, NULL, NULL)")
+      val conditions = Seq(
+        "(c, i) = ('NY', 1)", "('NY', 1) = (c, i)", "(c, i) = ('NY      ', 1)",
+        "NOT (c, i) <> ('NY', 1)", "(c, i) <=> ('NY', 1)", "(c, i) = ('NY', i)",
+        "(c, i) IN (('CA', 2), ('NY', 1))", "(c, i) IN ((CAST(NULL AS STRING), 2), ('NY', 1))",
+        "NOT (c, i) NOT IN (('NY', 1), ('CA', 2))", "NOT (c, i) > ('NY', 1)",
+        "struct(c, i) = struct('NY', 1)", "named_struct('x', c) = named_struct('x', 'NY')",
+        "array(c) = array('NY')", "array(c, 'NY') = array('NY', 'NY')",
+        "array(c, c3) = array('NY', 'NY')", "(c, c3) <=> (c3, c)",
+        "array(c, CAST(NULL AS STRING)) <=> array('NY', NULL)",
+        "s = named_struct('c', 'us', 'i', 1)",
+        "s IN (named_struct('c', 'eu', 'i', 2), named_struct('c', 'us', 'i', 1))",
+        // IN lists that mix constants with struct columns that are padded in another way.
+        "s IN (named_struct('c', 'us', 'i', 1), ss)", "s IN (ss, named_struct('c', 'us', 'i', 1))",
+        "s IN (named_struct('c', 'eu', 'i', 2), s5)", "NOT s NOT IN (s5, ss)",
+        "a = array('q', 'ab')", "NOT a <> array('q', 'ab')", "a = array('q ', 'ab   ')",
+        "a <=> array('q', 'ab   ')", "NOT a <> array('q', 'ab   ')")
+      // A STRING or VARCHAR at the position, also mixed with CHAR, and NULL or empty values are
+      // compared as before.
+      val unchanged = Seq(
+        "(v, i) = ('NY', 1)" -> false, "(vc, i) <=> ('NY ', 1)" -> false,
+        "array(c, v) = array('NY', 'NY ')" -> false, "array(vc) = array('NY ')" -> false,
+        "(c, i) IN ((CAST(NULL AS STRING), 1))" -> false,
+        "s IN (ss)" -> false, "s = ss" -> false,
+        "s IN (named_struct('c', 'eu', 'i', 2), ss)" -> false,
+        "s = CAST(NULL AS STRUCT<c: STRING, i: INT>)" -> null,
+        "a = CAST(array() AS ARRAY<STRING>)" -> false,
+        "IF(false, (c, i) <=> ('NY', CAST('x' AS INT)), true)" -> true,
+        "IF(false, (c, i) <=> (CAST(1 / 0 AS STRING), 1), true)" -> true,
+        "a = array('q')" -> false, "a <=> array('q', 'ab', 'abcdef')" -> false,
+        "a <> array('abcdef')" -> true, "a = array('q', 'abcdef')" -> false)
+      Seq(true, false).foreach { readSidePadding =>
+        Seq(true, false).foreach { rowValuesAsStructs =>
+          withSQLConf(
+              SQLConf.READ_SIDE_CHAR_PADDING.key -> readSidePadding.toString,
+              SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> rowValuesAsStructs.toString,
+              SQLConf.ANSI_ENABLED.key -> "true") {
+            withClue(s"readSideCharPadding=$readSidePadding, " +
+                s"compareRowValuesAsStructs=$rowValuesAsStructs: ") {
+              checkAnswer(
+                spark.table("t").selectExpr(conditions ++ unchanged.map(_._1): _*),
+                Row.fromSeq(conditions.map(_ => true) ++ unchanged.map(_._2)))
+              // A join on row values of CHAR keys of different lengths matches as a join on
+              // the keys does.
+              Seq(
+                "(t.c, t.i) = (t2.c, t2.i)", "(t.c, t.i) <=> (t2.c, t2.i)",
+                "struct(t.c, t.i) = struct(t2.c, t2.i)", "array(t.c) = array(t2.c)",
+                "t.c = t2.c AND t.i = t2.i").foreach { joinCondition =>
+                checkAnswer(
+                  sql(s"SELECT t.i, t2.c FROM t JOIN t2 ON $joinCondition"), Row(1, "NY "))
+              }
+              // A NULL struct or array column compared with a constant stays NULL.
+              checkAnswer(
+                spark.table("t2").selectExpr("s = named_struct('c', 'us', 'i', 1)",
+                  "a = array('q', 'ab   ')", "a <=> array('q', 'ab   ')", "a <> array('q')"),
+                Seq(Row(null, null, false, null), Row(null, null, false, null)))
+              // The sizes are compared before the array column is padded element by element.
+              val sizeChecks = spark.table("t").selectExpr("a = array('abcdef')")
+                .queryExecution.analyzed.expressions.flatMap(_.collect {
+                  case If(Not(EqualTo(_: Size, _)), Literal(false, _), padded) => padded
+                })
+              assert(sizeChecks.size == 1 &&
+                sizeChecks.head.exists(_.isInstanceOf[ArrayTransform]))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("char type comparison: IN list of row values returns what its equalities return") {
+    withTable("t") {
+      sql(s"CREATE TABLE t(i INT, c CHAR(5), c3 CHAR(3), v STRING) USING $format")
+      sql("INSERT INTO t VALUES (1, 'NY', 'NY', 'NY'), (2, 'CA', 'CA', 'CA '), " +
+        "(3, NULL, 'TX', 'TX')")
+      val lists = Seq(
+        Seq("('NY', 1)", "('CA', 2)"), Seq("('CA', 1)"),
+        Seq("('NY   ', 1)", "(CAST(NULL AS STRING), 3)"),
+        Seq("(c3, 1)", "('CA', 2)"), Seq("(v, 1)", "(v, 2)"))
+      // An IN list of row values compares them as structs, which find a NULL field unequal to
+      // any other value, so the rows with a NULL field are left out here.
+      val df = spark.table("t").where("c IS NOT NULL")
+      val ins = lists.flatMap { list =>
+        val elems = list.mkString(", ")
+        Seq(s"(c, i) IN ($elems)", s"(c, i) NOT IN ($elems)")
+      }
+      val ors = lists.flatMap { list =>
+        val or = list.map(e => s"(c, i) = $e").mkString(" OR ")
+        Seq(or, s"NOT ($or)")
+      }
+      checkAnswer(df.selectExpr(ins: _*), df.selectExpr(ors: _*))
+      checkAnswer(sql("SELECT i FROM t WHERE (c, i) IN (('NY', 1), ('CA', 2))"),
+        Seq(Row(1), Row(2)))
+      checkAnswer(sql("SELECT i FROM t WHERE (c, i) NOT IN (('NY', 1), ('CA', 2))"), Row(3))
+    }
+  }
+
+  test("char type comparison: legacy config keeps row values, structs and arrays unpadded") {
+    withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_NESTED_COMPARISON.key -> "true") {
+      withTable("t") {
+        sql(s"CREATE TABLE t(i INT, c CHAR(5), s STRUCT<c: CHAR(4)>, a ARRAY<CHAR(3)>) " +
+          s"USING $format")
+        sql("INSERT INTO t VALUES (1, 'NY', struct('us'), array('q'))")
+        testConditions(spark.table("t"), Seq(
+          "(c, i) IN (('NY', 1))" -> false,
+          "(c, i) NOT IN (('NY', 1))" -> true,
+          "(c, i) <=> ('NY', 1)" -> false,
+          "array(c) = array('NY')" -> false,
+          "s = named_struct('c', 'us')" -> false,
+          "a = array('q')" -> false,
+          // The comparisons of single CHAR columns are padded either way.
+          "c = 'NY'" -> true,
+          "(c, i) = ('NY', 1)" -> true))
+        val strings = spark.table("t").selectExpr("(c, i) IN (('NY', 1))")
+          .queryExecution.analyzed.expressions.flatMap(_.collect {
+            case Literal(value: UTF8String, _) => value.toString
+          })
+        assert(strings.contains("NY") && !strings.contains("NY   "))
+      }
     }
   }
 
@@ -5055,6 +5188,34 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
   override def format: String = "parquet"
   override protected def sparkConf: SparkConf = {
     super.sparkConf.set(SQLConf.USE_V1_SOURCE_LIST, "parquet")
+  }
+
+  test("char type comparison: row values, structs and arrays keep over-length values whole") {
+    withTempPath { dir =>
+      sql("SELECT * FROM VALUES ('123456', named_struct('c', '123456'), array('123456')), " +
+        "('a', named_struct('c', 'a'), array('a')), (NULL, NULL, NULL) AS v(c, s, a)")
+        .write.format(format).save(dir.toString)
+      withTable("t") {
+        sql("CREATE TABLE t (c CHAR(2), s STRUCT<c: CHAR(2)>, a ARRAY<CHAR(2)>) " +
+          s"USING $format LOCATION '$dir'")
+        val overLength = Seq("(c, 1) <=> ('12', 1)", "(c, 1) IN (('1234', 1))",
+          "s = named_struct('c', '12')", "a = array('12')", "a = array('1234')")
+        val padded = Seq("(c, 1) <=> ('a ', 1)", "s = named_struct('c', 'a ')", "a = array('a  ')")
+        Seq("true", "false").foreach { readSidePadding =>
+          withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
+            val conditions = overLength ++ padded
+            checkAnswer(
+              spark.table("t").selectExpr("c" +: conditions: _*),
+              Seq(
+                Row.fromSeq("123456" +: conditions.map(_ => false)),
+                Row.fromSeq((if (readSidePadding == "true") "a " else "a") +:
+                  conditions.map(cond => padded.contains(cond))),
+                // A row value with a NULL field is not NULL, and does not equal any other row.
+                Row.fromSeq(null +: conditions.map(c => if (c.startsWith("(")) false else null))))
+          }
+        }
+      }
+    }
   }
 
   test("SPARK-62675: char type comparison with a constant subquery over unpadded values") {

@@ -17,18 +17,22 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, Cast,
-  EqualTo, EvalMode, Expression, In, InSubquery, LessThan, ListQuery, Literal, Or,
-  ScalarSubquery, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, Ascending,
+  AttributeReference, Cast, CreateArray, CreateNamedStruct, EqualNullSafe, EqualTo, EvalMode,
+  Expression, If, In, InSubquery, LessThan, ListQuery, Literal, Not, Or, ScalarSubquery, Size,
+  SortOrder}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Distinct,
   Filter, Limit, LocalRelation, LogicalPlan, OneRowRelation, Project, Sort, SubqueryAlias,
   WithCTE}
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{
   createStringRPad,
   CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
 }
-import org.apache.spark.sql.types.{CharType, IntegerType, MetadataBuilder, StringType, VarcharType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{ArrayType, CharType, IntegerType, MetadataBuilder, StringType,
+  VarcharType}
 
 class ApplyCharTypePaddingHelperSuite extends PlanTest {
 
@@ -216,5 +220,47 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
     assertUnchanged(where(InSubquery(Seq(c), ListQuery(failing, numCols = 1))))
     // A string column that is not a char type column.
     assertUnchanged(where(EqualTo(s, ScalarSubquery(constantQuery("US")))))
+  }
+
+  test("row values and arrays with CHAR fields are padded field by field") {
+    val i = AttributeReference("i", IntegerType)()
+    val v = AttributeReference("v", StringType)()
+    def row(fields: Expression*): CreateNamedStruct = CreateNamedStruct(
+      fields.zipWithIndex.flatMap { case (f, n) => Seq(Literal(s"col${n + 1}"), f) })
+
+    // (c, i) IN (('US', 1)), (c, i) <=> ('US', 1) and array(c) = array('US')
+    assert(pad(where(In(row(c, i), Seq(row(Literal("US"), Literal(1)))))) ===
+      where(In(row(c, i), Seq(row(Literal("US   "), Literal(1))))))
+    assert(pad(where(EqualNullSafe(row(c, i), row(Literal("US"), Literal(1))))) ===
+      where(EqualNullSafe(row(c, i), row(Literal("US   "), Literal(1)))))
+    assert(pad(where(EqualTo(CreateArray(Seq(c)), CreateArray(Seq(Literal("US")))))) ===
+      where(EqualTo(CreateArray(Seq(c)), CreateArray(Seq(Literal("US   "))))))
+    // A longer constant pads the column, without truncating a longer stored value.
+    val padded = pad(where(EqualNullSafe(row(c, i), row(Literal("US    "), Literal(1)))))
+    val Seq(paddedRow) = padded.expressions
+    assert(paddedRow.collect {
+      case CharVarcharUtils.ReadSidePadding(child, 6) if child == c => child
+    }.size == 1)
+    // A STRING field at the position, and the legacy config, keep the comparison as it is.
+    assertUnchanged(where(In(row(v, i), Seq(row(Literal("US"), Literal(1))))))
+    assertUnchanged(where(In(row(c, i), Seq(row(v, Literal(1))))))
+    withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_NESTED_COMPARISON.key -> "true") {
+      assertUnchanged(where(In(row(c, i), Seq(row(Literal("US"), Literal(1))))))
+    }
+  }
+
+  test("an array column padded for a longer constant compares the sizes first") {
+    val a = AttributeReference("a", ArrayType(StringType),
+      metadata = new MetadataBuilder()
+        .putString(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, "array<char(3)>").build())()
+    val literal = CreateArray(Seq(Literal("abcdef")))
+    pad(where(EqualTo(a, literal))).expressions match {
+      case Seq(If(Not(EqualTo(Size(`a`, false), Literal(1, IntegerType))), Literal(false, _),
+          EqualTo(_: ArrayTransform, `literal`))) =>
+      case other => fail(s"Unexpected padding: $other")
+    }
+    // A shorter constant is padded on its own.
+    assert(pad(where(EqualTo(a, CreateArray(Seq(Literal("q")))))) ===
+      where(EqualTo(a, CreateArray(Seq(Literal("q  "))))))
   }
 }

@@ -9845,6 +9845,21 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_NO_CHAR_PADDING_IN_NESTED_COMPARISON =
+    buildConf("spark.sql.legacy.noCharPaddingInNestedComparison")
+      .internal()
+      .doc("When true, a comparison of a row value, struct or array value whose fields include " +
+        "a CHAR column with a constant, or with a row value or array built from other columns, " +
+        "such as `(c, i) IN (('a', 1))`, `(c, i) <=> ('a', 1)`, `array(c) = array('a')` or " +
+        "`s = named_struct('f', 'a')`, compares the CHAR fields without padding them, as " +
+        "Spark 4.4 does. It then compares a CHAR column, which is padded when it is read, with " +
+        "the unpadded string, and can miss rows that the comparison of the field on its own " +
+        "matches.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS =
     buildConf("spark.sql.legacy.keepCharVarcharTypesInV2Views")
       .internal()

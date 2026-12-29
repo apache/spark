@@ -21,22 +21,29 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
+  ArrayTransform,
   Attribute,
   BinaryComparison,
   Cast,
+  CreateArray,
+  EqualNullSafe,
+  EqualTo,
   Expression,
   ExprId,
   ExprUtils,
   GroupedRowField,
+  If,
   In,
   InSet,
   InSubquery,
   ListQuery,
   Literal,
   NamedExpression,
+  Not,
   Or,
   OuterReference,
-  ScalarSubquery
+  ScalarSubquery,
+  Size
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
   CTERelationDef,
@@ -54,10 +61,18 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   WithCTE
 }
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY, INSET}
-import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayData, CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, DataType, StringHelper, StringType, VarcharType}
+import org.apache.spark.sql.types.{
+  ArrayType,
+  CharType,
+  DataType,
+  StringHelper,
+  StringType,
+  StructType,
+  VarcharType
+}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -267,8 +282,16 @@ object ApplyCharTypePaddingHelper {
       expression: Expression,
       padCharCol: Boolean,
       constantString: ConstantString): Expression = {
-    val inWithMixedPadding = new InWithMixedPadding(constantString)
+    val nestedComparison = new NestedComparisonPadding(padCharCol)
+    val inWithMixedPadding = new InWithMixedPadding(constantString, nestedComparison)
     expression match {
+      // A row value, struct or array with CHAR fields that is compared with a constant, or with a
+      // row value or array built from columns, such as `(c, 1) <=> ('a', 1)`, `array(c) =
+      // array('a')` or `s = named_struct('f', 'a')`, is padded field by field, as the comparisons
+      // of its fields on their own pad them. Comparisons of columns only are padded by the cases
+      // for columns below. `nestedComparison.InList` pads such an IN.
+      case nestedComparison.Comparison(padded) => padded
+
       // String literal is treated as char type when it's compared to a char type column.
       // We should pad the shorter one to the longer length.
       // The char type of the column is checked before the constant is extracted, so that a
@@ -324,6 +347,7 @@ object ApplyCharTypePaddingHelper {
         val unpaddedIns = groups.map { case (_, group) => i.copy(list = group) }
         val newIns = groups.zip(unpaddedIns).map { case ((padding, _), in) =>
           padding match {
+            case PaddedLiteral if valueCharType.isEmpty => nestedComparison.padIn(in).getOrElse(in)
             case PaddedLiteral => padInWithLiterals(in, padCharCol, constantString, valueCharType)
             case _: PaddedColumn => padInWithColumns(in, padCharCol)
             case NotPadded => in
@@ -333,6 +357,9 @@ object ApplyCharTypePaddingHelper {
         // element.
         val padded = newIns.zip(unpaddedIns).exists { case (newIn, in) => !newIn.fastEquals(in) }
         if (padded) newIns.reduceLeft[Expression](Or(_, _)) else i
+
+      // After the split above, so that the elements of the IN are padded the same way.
+      case nestedComparison.InList(padded) => padded
 
       case i @ In(AttrOrOuterRef(attr), list)
           if i.resolved && attr.dataType.isInstanceOf[StringType] && list.forall(_.foldable) =>
@@ -556,10 +583,11 @@ object ApplyCharTypePaddingHelper {
 
   private def inElementPadding(
       valueIsChar: Boolean,
+      valueHasNestedChar: Boolean,
       element: Expression,
       constantString: ConstantString): InElementPadding =
     element match {
-      case e if e.foldable => if (valueIsChar) PaddedLiteral else NotPadded
+      case e if e.foldable => if (valueIsChar || valueHasNestedChar) PaddedLiteral else NotPadded
       case e
           if valueIsChar && constantString.isCandidate(e) && constantString.unapply(e).isDefined =>
         PaddedLiteral
@@ -592,7 +620,9 @@ object ApplyCharTypePaddingHelper {
    * before an element written ahead of it that matches, so the list is split into its runs of
    * consecutive elements that are padded the same way, in the order written.
    */
-  private class InWithMixedPadding(constantString: ConstantString) {
+  private class InWithMixedPadding(
+      constantString: ConstantString,
+      nestedComparison: NestedComparisonPadding) {
     private type Groups = Seq[(InElementPadding, Seq[Expression])]
 
     def unapply(in: In): Option[(Option[CharType], Groups)] = in.value match {
@@ -602,7 +632,13 @@ object ApplyCharTypePaddingHelper {
         CharVarcharUtils.getRawType(attr.metadata).flatMap { valueRawType =>
           val valueCharType = Some(valueRawType).collect { case c: CharType => c }
           val valueIsChar = valueCharType.isDefined
-          val paddings = in.list.map(inElementPadding(valueIsChar, _, constantString))
+          // The constants compared with a struct or array value with CHAR fields are padded as
+          // the value is compared with a list of only constants.
+          val valueHasNestedChar = nestedComparison.enabled &&
+            NestedComparisonPadding.isNestedType(valueRawType) &&
+            valueRawType.existsRecursively(_.isInstanceOf[CharType])
+          val paddings =
+            in.list.map(inElementPadding(valueIsChar, valueHasNestedChar, _, constantString))
           val distinctPaddings = paddings.distinct
           if (distinctPaddings.length <= 1) {
             None
@@ -620,6 +656,94 @@ object ApplyCharTypePaddingHelper {
             Some(valueCharType -> runs)
           }
         }
+      case _ => None
+    }
+  }
+
+  private object NestedComparisonPadding {
+    /** Whether the type is a struct or an array, which can hold CHAR fields. */
+    def isNestedType(dataType: DataType): Boolean =
+      dataType.isInstanceOf[StructType] || dataType.isInstanceOf[ArrayType]
+
+    def isColumn(expression: Expression): Boolean = AttrOrOuterRef.unapply(expression).isDefined
+  }
+
+  /**
+   * Matches a comparison of struct or array values that are not all columns, and returns it with
+   * the CHAR fields of the values padded (see [[CharVarcharUtils.addPaddingInNestedComparison]]),
+   * or None if no field needs padding.
+   */
+  private class NestedComparisonPadding(padCharCol: Boolean) {
+    import NestedComparisonPadding._
+
+    lazy val enabled: Boolean =
+      !SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_NESTED_COMPARISON)
+
+    object Comparison {
+      def unapply(e: Expression): Option[Expression] = e match {
+        case b @ BinaryComparison(left, right) if b.resolved =>
+          pad(Seq(left, right)).map(withArraySizeCheck(b, _))
+        case _ => None
+      }
+    }
+
+    object InList {
+      def unapply(e: Expression): Option[Expression] = e match {
+        case i: In if i.resolved => padIn(i)
+        case _ => None
+      }
+    }
+
+    /** Pads `value IN (list)` whose value is a struct or array. */
+    def padIn(i: In): Option[Expression] =
+      pad(i.value +: i.list).map(padded => i.copy(value = padded.head, list = padded.tail))
+
+    private def pad(operands: Seq[Expression]): Option[Seq[Expression]] = {
+      if (isNestedType(operands.head.dataType) && !operands.forall(isColumn) && enabled) {
+        CharVarcharUtils.nestedComparisonCharType(operands).flatMap {
+          CharVarcharUtils.addPaddingInNestedComparison(operands, _, padCharCol)
+        }
+      } else {
+        None
+      }
+    }
+
+    /**
+     * Returns the padded comparison. For the equality of an array column whose elements get
+     * padded with an array of constants, the sizes are compared first, so that arrays of another
+     * size are rejected without padding and copying every element.
+     */
+    private def withArraySizeCheck(
+        comparison: BinaryComparison,
+        paddedChildren: Seq[Expression]): Expression = {
+      val padded = comparison.withNewChildren(paddedChildren)
+      val columnAndSize = comparison match {
+        case _: EqualTo | _: EqualNullSafe =>
+          val Seq(left, right) = comparison.children
+          Seq((left, paddedChildren.head, right), (right, paddedChildren.last, left)).collectFirst {
+            case (column, _: ArrayTransform, other)
+                if isColumn(column) && literalSize(other).nonEmpty =>
+              column -> literalSize(other).get
+          }
+        case _ => None
+      }
+      columnAndSize match {
+        case Some((column, size)) =>
+          val sizeDiffers = Not(EqualTo(Size(column, legacySizeOfNull = false), Literal(size)))
+          If(sizeDiffers, Literal(false), padded)
+        case None => padded
+      }
+    }
+
+    /**
+     * The number of elements of a non-NULL array literal or an array of literals, also under a
+     * cast that changes only nullability, which cannot fail.
+     */
+    private def literalSize(expression: Expression): Option[Int] = expression match {
+      case Literal(array: ArrayData, _: ArrayType) => Some(array.numElements())
+      case cast: Cast if CharVarcharUtils.isStructuralCast(cast) => literalSize(cast.child)
+      case array: CreateArray if array.children.forall(_.isInstanceOf[Literal]) =>
+        Some(array.children.length)
       case _ => None
     }
   }
