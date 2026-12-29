@@ -563,9 +563,7 @@ class PandasConversionMixin:
         return batches
 
 
-def _to_aware_datetimes(
-    s: "PandasSeriesLike", timezone: Optional[str] = None
-) -> "PandasSeriesLike":
+def _to_aware_datetimes(s: "pd.Series", timezone: Optional[str] = None) -> "pd.Series":
     """
     Convert timestamps to Python datetimes with a time zone, and missing values to None.
 
@@ -582,7 +580,8 @@ def _to_aware_datetimes(
     pandas.Series
         `pandas.Series` of datetime.datetime with the dtype object
     """
-    from datetime import datetime, timezone as fixed_offset, tzinfo
+    from datetime import datetime, tzinfo
+    from datetime import timezone as fixed_offset
     from zoneinfo import ZoneInfo
 
     import pandas as pd
