@@ -699,7 +699,6 @@ class TorchDistributor(Distributor):
             import os
             import secrets
 
-            import pandas as pd
             import pyarrow
 
             from pyspark import BarrierTaskContext
@@ -810,7 +809,9 @@ class TorchDistributor(Distributor):
                     chunks.append(output_bytes[index : index + chunk_size])
                     index += chunk_size
 
-                yield pyarrow.RecordBatch.from_pandas(pd.DataFrame(data={"chunk": chunks}))
+                yield pyarrow.RecordBatch.from_arrays(
+                    [pyarrow.array(chunks, type=pyarrow.binary())], names=["chunk"]
+                )
 
         return wrapped_train_fn
 
