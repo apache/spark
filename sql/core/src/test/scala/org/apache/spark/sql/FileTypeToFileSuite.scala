@@ -428,23 +428,41 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
-  test("disabled FILE write builtins preserve temporary function resolution") {
-    Seq(false, true).foreach { tentative =>
+  test("disabled FILE write builtins preserve user function resolution and qualification") {
+    Seq(false, true).foreach { singlePass =>
       withSQLConf(
           SQLConf.FILE_TYPE_ENABLED.key -> "false",
           SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second",
           SQLConf.PATH_ENABLED.key -> "false",
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> tentative.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
           SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         Seq("create_file", "copy_file", "try_copy_file").foreach { name =>
           try {
-            assert(intercept[AnalysisException](sql(s"SELECT $name('x')"))
-              .getCondition == "UNSUPPORTED_FILE_TYPE")
+            assert(sql(s"SHOW SYSTEM FUNCTIONS LIKE '$name'").collect().isEmpty)
+            Seq(name, s"system.builtin.$name").foreach { call =>
+              assert(intercept[AnalysisException](sql(s"SELECT $call('x')"))
+                .getCondition == "UNSUPPORTED_FILE_TYPE")
+            }
+            sql(s"CREATE FUNCTION default.$name(s STRING) RETURNS STRING RETURN s")
+            sql(s"CREATE VIEW default.file_write_fn_view AS SELECT $name('view') AS value")
             sql(s"CREATE TEMPORARY FUNCTION $name(s STRING) RETURNS STRING RETURN s")
             checkAnswer(sql(s"SELECT $name('temp')"), Row("temp"))
+            withSQLConf(
+                SQLConf.FILE_TYPE_ENABLED.key -> "true",
+                SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML.key -> "false") {
+              val args = if (name == "create_file") "'x', '/tmp/out'"
+                else "to_file('/no/such/file'), '/tmp/out'"
+              checkAnswer(sql(s"SELECT typeof($name($args)), system.session.$name('temp')"),
+                Row("file", "temp"))
+              assert(sql(s"SHOW SYSTEM FUNCTIONS LIKE '$name'").collect().nonEmpty)
+              assert(sql(s"DESCRIBE FUNCTION system.builtin.$name").collect().nonEmpty)
+              checkAnswer(sql("SELECT value FROM default.file_write_fn_view"), Row("view"))
+            }
           } finally {
+            sql("DROP VIEW IF EXISTS default.file_write_fn_view")
             sql(s"DROP TEMPORARY FUNCTION IF EXISTS $name")
+            sql(s"DROP FUNCTION IF EXISTS default.$name")
           }
         }
       }
