@@ -1414,8 +1414,10 @@ class SparkConnectProtoSuite extends PlanTest with SparkConnectPlanTest {
         .setCast(
           proto.Expression.Cast
             .newBuilder()
-            .setExpr(proto.Expression.newBuilder().setExpressionString(
-              proto.Expression.ExpressionString.newBuilder().setExpression(value)))
+            .setExpr(proto.Expression
+              .newBuilder()
+              .setExpressionString(
+                proto.Expression.ExpressionString.newBuilder().setExpression(value)))
             .setTypeStr(dataType)
             .setEvalMode(proto.Expression.Cast.EvalMode.EVAL_MODE_TRY))
         .build()
