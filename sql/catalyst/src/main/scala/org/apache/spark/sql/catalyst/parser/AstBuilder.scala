@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FUNC_ALIAS
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, ClusterBySpec}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AnyValue, First, Last}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.expressions.variant.{ObjectExtraction, VariantPathParser}
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
 import org.apache.spark.sql.catalyst.plans._
@@ -8453,9 +8454,13 @@ class AstBuilder extends DataTypeAstBuilder
     } else {
       val default = visitVariableDefaultExpression(ctx.variableDefaultExpression())
       dataTypeOpt.map { dt =>
-        val cast = Cast(default.child, dt)
-        cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
-        default.copy(child = cast)
+        val value = AssertNestedNotNull.assign(dt, path = Nil) { nullableType =>
+          val cast = Cast(default.child, nullableType)
+          // The analyzer adds the case sensitivity, see `Cast.recordCaseSensitivity`.
+          cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+          cast
+        }
+        default.copy(child = value)
       }.getOrElse(default)
     }
     CreateVariable(
@@ -8467,7 +8472,8 @@ class AstBuilder extends DataTypeAstBuilder
           withOrigin(identifierReference) { UnresolvedIdentifier(parts) })
       }.toSeq,
       defaultExpression,
-      ctx.REPLACE() != null
+      ctx.REPLACE() != null,
+      isTypeInferred = dataTypeOpt.isEmpty
     )
   }
 

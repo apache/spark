@@ -20,16 +20,8 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.util.SerializableConfiguration
 
-/**
- * An expression that reads or writes files with the session's Hadoop configuration. The analyzer
- * binds the configuration, see the rule `BindFileTypeHadoopConf`, and a task never evaluates the
- * expression without it.
- */
+/** An expression that reads or writes files with the session's Hadoop configuration. */
 trait FileStorageExpression extends Expression {
-
-  /** The Hadoop configuration of the session, or None when the analyzer has not bound it. */
   def hadoopConf: Option[Broadcast[SerializableConfiguration]]
-
-  /** This expression with `conf` as its Hadoop configuration. */
   def withHadoopConf(conf: Broadcast[SerializableConfiguration]): Expression
 }

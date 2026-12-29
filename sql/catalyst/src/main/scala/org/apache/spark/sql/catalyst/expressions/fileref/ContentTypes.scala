@@ -45,6 +45,7 @@ object ContentTypes {
     ascii("GIF87a") -> "image/gif",
     ascii("GIF89a") -> "image/gif",
     hex("504b0304") -> "application/zip",
+    hex("504b0506") -> "application/zip",
     hex("1f8b") -> "application/gzip"
   )
 

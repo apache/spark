@@ -35,6 +35,7 @@ class ContentTypesSuite extends SparkFunSuite {
     assert(infer(bytes("GIF87a")) === Some("image/gif"))
     assert(infer(bytes("GIF89a\u0001\u0000")) === Some("image/gif"))
     assert(infer(hex("504b0304140000")) === Some("application/zip"))
+    assert(infer(hex("504b0506000000")) === Some("application/zip"))
     assert(infer(hex("1f8b0800")) === Some("application/gzip"))
     // RIFF, the size, then WEBP.
     assert(infer(bytes("RIFF") ++ hex("24000000") ++ bytes("WEBPVP8 ")) === Some("image/webp"))

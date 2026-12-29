@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData}
-import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.classic.{ExpressionUtils, SparkSession}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{QueryExecution, RemoveShuffleFiles}
@@ -45,6 +45,7 @@ import org.apache.spark.sql.execution.datasources.v2.ExtractV2CatalogAndIdentifi
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.internal.{SessionState, SQLConf}
 import org.apache.spark.sql.types._
+import org.apache.spark.sql.util.PartitioningUtils
 import org.apache.spark.util.HadoopFSUtils
 import org.apache.spark.util.collection.Utils
 
@@ -571,8 +572,21 @@ object CommandUtils extends Logging {
       tableMeta: CatalogTable,
       partitionValueSpec: Option[TablePartitionSpec]): Map[TablePartitionSpec, BigInt] = {
     val filter = if (partitionValueSpec.isDefined) {
-      val filters = partitionValueSpec.get.map {
-        case (columnName, value) => col(columnName) ===  lit(value)
+      val schema = tableMeta.partitionSchema
+      val filters = partitionValueSpec.get.map { case (columnName, value) =>
+        val column = col(columnName)
+        if (schema(columnName).dataType == UuidType) {
+          // The catalog stores text, but equality does not implicitly cast STRING to UUID.
+          if (value == null || value == ExternalCatalogUtils.DEFAULT_PARTITION_NAME) {
+            column.isNull
+          } else {
+            val uuid = PartitioningUtils.castPartitionSpec(
+              value, UuidType, sparkSession.sessionState.conf)
+            column === ExpressionUtils.column(uuid)
+          }
+        } else {
+          column === lit(value)
+        }
       }
       filters.reduce(_ && _)
     } else {

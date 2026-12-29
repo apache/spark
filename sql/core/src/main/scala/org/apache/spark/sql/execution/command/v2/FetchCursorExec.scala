@@ -23,12 +23,16 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{InternalRow, SqlScriptingContextManager}
 import org.apache.spark.sql.catalyst.analysis.{AnalysisErrorAt, FakeLocalCatalog, FakeSystemCatalog}
+import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, CursorReference, Expression, GenericInternalRow, Literal, VariableReference}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.DataTypeErrorsBase
 import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.LeafV2CommandExec
 import org.apache.spark.sql.scripting.{CursorFetching, CursorOpened}
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, SqlObjectType}
 
 /**
  * Physical plan node for fetching from cursors.
@@ -143,32 +147,53 @@ case class FetchCursorExec(
     // Prepare the assignment of each column to its corresponding variable
     targetVariables.zipWithIndex.map { case (varRef, idx) =>
       val sourceValue = currentRow.get(idx, outputSchema(idx).dataType)
-      val castedValue = applyCastIfNeeded(sourceValue, outputSchema(idx), varRef.dataType)
+      val castedValue = applyCastIfNeeded(
+        sourceValue, outputSchema(idx), varRef.dataType, Seq(varRef.identifier.name))
 
       prepareAssignment(varRef, castedValue)
     }
   }
 
   /**
-   * Applies ANSI store assignment cast if source and target types differ.
+   * Converts a fetched value to `targetType` with the ANSI store assignment cast. Fails for a UUID
+   * conversion, for a conversion whose source or target type contains an OBJECT and whose cast
+   * fails its type check, and with NOT_NULL_ASSERT_VIOLATION if the value is NULL in a nested
+   * struct field, array element, map key or map value that `targetType` declares as NOT NULL.
+   * `path` names the value in that error. Other conversions are evaluated without a type check.
+   * Returns the value unchanged if its type equals `targetType` apart from the case of field names,
+   * under case-insensitive analysis, and `targetType` allowing more NULLs.
    */
   private def applyCastIfNeeded(
       sourceValue: Any,
       source: Attribute,
-      targetType: DataType): Any = {
-    if (source.dataType == targetType) {
+      targetType: DataType,
+      path: Seq[String]): Any = {
+    if (DataTypeUtils.sameType(source.dataType, targetType) &&
+        DataType.equalsIgnoreNameAndCompatibleNullability(source.dataType, targetType)) {
       sourceValue
     } else {
       val cast = Cast(
         Literal(sourceValue, source.dataType),
-        targetType,
+        AssertNestedNotNull.withNullableFields(targetType),
         Option(session.sessionState.conf.sessionLocalTimeZone),
         ansiEnabled = true)
       // FETCH evaluates casts directly, bypassing the analyzer's assignment checks.
       if (Cast.convertsUuid(source.dataType, targetType)) {
         source.dataTypeMismatch(source, cast.castWithoutSuggestion)
       }
-      cast.eval(InternalRow.empty)
+      if (Seq(source.dataType, targetType).exists(
+          _.existsRecursively(_.isInstanceOf[SqlObjectType]))) {
+        Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, session.sessionState.conf)
+        cast.checkInputDataTypes() match {
+          case mismatch: DataTypeMismatch => source.dataTypeMismatch(source, mismatch)
+          case _ =>
+        }
+      }
+      val value = AssertNestedNotNull.assign(targetType, path)(_ => cast) match {
+        case a: AssertNestedNotNull => a.withoutRedundantCheck
+        case other => other
+      }
+      value.eval(InternalRow.empty)
     }
   }
 
@@ -251,7 +276,12 @@ case class FetchCursorExec(
 
     val fields = structType.fields.zipWithIndex.map { case (field, idx) =>
       val sourceValue = currentRow.get(idx, outputSchema(idx).dataType)
-      applyCastIfNeeded(sourceValue, outputSchema(idx), field.dataType)
+      val path = Seq(targetVar.identifier.name, field.name)
+      val castedValue = applyCastIfNeeded(sourceValue, outputSchema(idx), field.dataType, path)
+      if (castedValue == null && !field.nullable) {
+        throw QueryExecutionErrors.notNullAssertViolation(path.mkString("\n", "\n", "\n"))
+      }
+      castedValue
     }
     prepareAssignment(targetVar, new GenericInternalRow(fields))
   }

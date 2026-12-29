@@ -61,6 +61,47 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     "00000000-0000-0000-8000-000000000000",
     "00112233-4455-f677-0899-aabbccddeeff").map(UUID.fromString)
 
+  test("UUID filter literals require a native UUID column") {
+    import org.apache.spark.sql.catalyst.StructFilters
+    import org.apache.spark.sql.sources
+
+    val id = values(2)
+    val eq = sources.EqualTo("id", id)
+    val filters = Seq(
+      eq,
+      sources.EqualNullSafe("id", id),
+      sources.GreaterThan("id", id),
+      sources.In("id", Array[Any](id, values(1))))
+    for (enabled <- Seq("false", "true")) {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
+        for (dt <- Seq(StringType, BinaryType, new UuidAsStringTestUDT)) {
+          val ref = BoundReference(0, dt, nullable = true)
+          filters.foreach { filter =>
+            assert(StructFilters.filterToExpression(filter, _ => Some(ref)).isEmpty)
+          }
+        }
+        val ref = BoundReference(0, UuidType, nullable = true)
+        val converted = StructFilters.filterToExpression(eq, _ => Some(ref))
+        if (enabled.toBoolean) {
+          assert(converted.contains(EqualTo(ref, Literal(id))))
+        } else {
+          assert(converted.isEmpty)
+        }
+        val udt = new StructType().add("id", new UuidAsStringTestUDT).add("n", IntegerType)
+        val isNull = sources.IsNull("id")
+        val safe = sources.Or(isNull, sources.Not(sources.IsNotNull("n")))
+        val mixed = sources.And(sources.IsNotNull("id"), sources.EqualTo("n", 1))
+        val unsafe = sources.Or(eq, sources.IsNull("n"))
+        val candidates = Array[sources.Filter](eq, sources.Not(eq), isNull, safe, mixed, unsafe)
+        assert(StructFilters.pushedFilters(candidates, udt).toSeq == Seq(isNull, safe, mixed))
+        if (enabled.toBoolean) {
+          val native = new StructType().add("id", UuidType).add("n", IntegerType)
+          assert(StructFilters.pushedFilters(candidates, native).toSeq == candidates.toSeq)
+        }
+      }
+    }
+  }
+
   test("UUID parser preserves all bits and returns independent canonical bytes") {
     values.foreach { value =>
       val canonical = value.toString
@@ -484,7 +525,7 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
           assert(!Cast.canANSIStoreAssign(other, UuidType))
           assert(!Cast.canUpCast(UuidType, other))
           for ((from, to) <- Seq((other, UuidType), (UuidType, other))) {
-            val supported = other.isInstanceOf[StringType]
+            val supported = other.isInstanceOf[StringType] || other == VariantType
             assert(Cast.canCast(from, to) == supported)
             assert(Cast.canAnsiCast(from, to) == supported)
             assert(Cast.canTryCast(from, to) == supported)
@@ -502,13 +543,16 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
       val pairs = Seq(
         (UuidType, StringType),
+        (UuidType, VariantType),
+        (ArrayType(UuidType), VariantType),
+        (ArrayType(UuidType), ArrayType(VariantType)),
         (UuidType, CharType(40)),
         (UuidType, VarcharType(36)),
         (ArrayType(UuidType), ArrayType(StringType)),
         (MapType(StringType, UuidType), MapType(StringType, StringType)),
         (MapType(UuidType, IntegerType), MapType(StringType, IntegerType)),
         (new StructType().add("id", UuidType), new StructType().add("id", StringType)))
-      for ((uuid, string) <- pairs; (from, to) <- Seq((uuid, string), (string, uuid))) {
+      for ((uuid, other) <- pairs; (from, to) <- Seq((uuid, other), (other, uuid))) {
         val input = BoundReference(0, from, nullable = true)
         assert(TypeCoercion.implicitCast(input, to).isEmpty)
         assert(AnsiTypeCoercion.implicitCast(input, to).isEmpty)
@@ -589,10 +633,9 @@ class UuidValueSuite extends SparkFunSuite with SQLHelper with ExpressionEvalHel
 
       def toJson(dt: DataType): TypeCheckResult =
         StructsToJson(Map.empty, Literal.create(null, dt), tz).checkInputDataTypes()
-      assert(toJson(struct) == cannotConvertToJson("id", UuidType))
-      assert(toJson(nested) == cannotConvertToJson("id", UuidType))
-      assert(toJson(array) == cannotConvertToJson("ids", UuidType))
-      assert(toJson(ArrayType(UuidType)) == cannotConvertToJson("to_json", UuidType))
+      Seq(struct, nested, array, ArrayType(UuidType)).foreach { dt =>
+        assert(toJson(dt).isSuccess)
+      }
       assert(toJson(mapKey) == cannotConvertToJson("m", MapType(UuidType, IntegerType)))
       assert(toJson(structKey) == cannotConvertToJson("m", MapType(struct, IntegerType)))
       assert(toJson(MapType(UuidType, IntegerType)) ==

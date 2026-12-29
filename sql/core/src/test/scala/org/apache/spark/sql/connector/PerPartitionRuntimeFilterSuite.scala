@@ -33,9 +33,9 @@ import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.PER_PARTITION_RUNTIME_FILTER_SUBQUERY
 import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryRowLevelOperationTableCatalog, SupportsRowLevelOperations, Table}
-import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, BucketFunction, LongDaysFunction, ScalarFunction, UnboundBucketFunction, UnboundFunction, UnboundIntBucketFunction, UnboundPhysicalDaysFunction}
+import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, BucketFunction, LongDaysFunction, ScalarFunction, TagFunction, UnboundBucketFunction, UnboundFunction, UnboundIntBucketFunction, UnboundPhysicalDaysFunction, UnboundTruncateFunction}
 import org.apache.spark.sql.connector.distributions.Distributions
-import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference, NullOrdering, SortDirection, SortOrder, Transform}
+import org.apache.spark.sql.connector.expressions.{Expressions, FieldReference, NamedReference, NullOrdering, SortDirection, SortOrder, Transform}
 import org.apache.spark.sql.connector.expressions.Expressions.{bucket, days, identity, sort}
 import org.apache.spark.sql.connector.read.{Scan, SupportsStorageFilters}
 import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperationInfoImpl, RowLevelOperationTable}
@@ -1164,6 +1164,49 @@ class PerPartitionRuntimeFilterSuite extends KeyGroupedPartitioningSuiteBase {
       checkAnswer(df, Seq(Row(1), Row(2), Row(3)))
       assert(storageFilterScans(df.queryExecution.executedPlan).isEmpty,
         df.queryExecution.executedPlan)
+    }
+  }
+
+  Seq(true, false).foreach { adaptive =>
+    test("a transform with a literal parameter gets a per-partition bloom filter " +
+        s"(AQE $adaptive)") {
+      // `truncate(id, 4)` reports its partitioning like `bucket` does, so a join over it gets a
+      // per-partition bloom filter in the scan of `fact`, with no shuffle. The 6 rows of `dim`
+      // truncate to 3 partition keys. Unlike a bucket, a truncate gives no cap on its partition
+      // keys, as `days` gives none.
+      catalog.createFunction(Identifier.of(Array.empty, "truncate"), UnboundTruncateFunction)
+      val truncate = Array[Transform](
+        Expressions.apply("truncate", Expressions.column("id"), Expressions.literal(4)))
+      createTables(idType = IntegerType, factPartitioning = truncate, dimPartitioning = truncate)
+      withSQLConf(ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
+        withoutGlobalBloomFilter("dim") {
+          val df = join()
+          assert(perPartitionFilters(df).size == 1, df.queryExecution.optimizedPlan)
+          checkAnswer(df, expectedRows)
+          val plan = df.queryExecution.executedPlan
+          assert(storageFilterScans(plan).map(tableOf) == Seq("fact"), plan)
+          assert(executedShuffles(plan).isEmpty, plan)
+          // The readers of `fact` get the bloom filter of their split's key, and keep only the
+          // ids 1, 3, 5 and 9 of the 12 rows of the keys 0, 4 and 8 that the join reads.
+          val (rows, reads, _) = factReadsOf(join())
+          assert(rows == expectedRows.toSet)
+          assert(reads.map(_._3).sum == 4, s"the readers keep only the matching ids: $reads")
+        }
+      }
+    }
+  }
+
+  test("no placeholder for a transform the scan does not report") {
+    // `tag(id, 1)` returns a `VARIANT`, which the key ordering cannot compare, so the scans report
+    // no partitioning, and the join gets no per-partition bloom filter to plan and drop.
+    catalog.createFunction(Identifier.of(Array.empty, "tag"), TagFunction)
+    val tag = Array[Transform](
+      Expressions.apply("tag", Expressions.column("id"), Expressions.literal(1)))
+    createTables(idType = IntegerType, factPartitioning = tag, dimPartitioning = tag)
+    withoutGlobalBloomFilter("dim") {
+      val df = join()
+      assert(perPartitionFilters(df).isEmpty, df.queryExecution.optimizedPlan)
+      checkAnswer(df, expectedRows)
     }
   }
 

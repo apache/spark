@@ -205,6 +205,10 @@ object Project {
           if allowTimePrecisionNarrowing && from.precision > to.precision =>
         storeAssignCast(col, from, to, conf)
 
+      case (from: SqlObjectType, to: SqlObjectType)
+          if UpCastRule.onlyWidensNullability(from, to) =>
+        storeAssignCast(col, from, addFieldMetadata(from, to), conf)
+
       case (other, target) =>
         if (other == target) {
           col
@@ -213,6 +217,28 @@ object Project {
         } else {
           throw QueryCompilationErrors.invalidColumnOrFieldDataTypeError(columnPath, other, target)
         }
+    }
+  }
+
+  /**
+   * Returns `to` with the metadata of the fields of `from` that `to` does not overwrite, like
+   * `createNewColumn` does for a column. The two types differ only in metadata and nullability.
+   */
+  private def addFieldMetadata(from: DataType, to: DataType): DataType = {
+    def addToFields(from: Array[StructField], to: Array[StructField]): Array[StructField] =
+      from.zip(to).map { case (f, t) =>
+        val metadata =
+          new MetadataBuilder().withMetadata(f.metadata).withMetadata(t.metadata).build()
+        t.copy(dataType = addFieldMetadata(f.dataType, t.dataType), metadata = metadata)
+      }
+    (from, to) match {
+      case (SqlObjectType(f), SqlObjectType(t)) => SqlObjectType(addToFields(f, t))
+      case (StructType(f), StructType(t)) => StructType(addToFields(f, t))
+      case (ArrayType(f, _), ArrayType(t, containsNull)) =>
+        ArrayType(addFieldMetadata(f, t), containsNull)
+      case (MapType(fk, fv, _), MapType(tk, tv, valueContainsNull)) =>
+        MapType(addFieldMetadata(fk, tk), addFieldMetadata(fv, tv), valueContainsNull)
+      case _ => to
     }
   }
 
@@ -3100,7 +3126,11 @@ object AsOfJoin extends PredicateHelper {
     val residuals =
       new scala.collection.mutable.ArrayBuffer[Expression]()
 
+    def cannotBeKeys(l: Expression, r: Expression): Boolean =
+      l.resolved && r.resolved && !TypeUtils.canBeJoinKeys(l.dataType, r.dataType)
     splitConjunctivePredicates(condition).foreach {
+      case e @ EqualTo(l, r) if cannotBeKeys(l, r) =>
+        residuals += e
       case EqualTo(l, r)
           if l.references.subsetOf(left.outputSet) &&
             r.references.subsetOf(right.outputSet) =>
@@ -3504,7 +3534,10 @@ object AsOfJoin extends PredicateHelper {
 
     def isValidOperandType(dataType: DataType): Boolean = RowOrdering.isOrderable(dataType)
 
-    /** Whether the `>=` this join builds can compare the two operands. */
+    /**
+     * Whether the `>=` this join builds can compare the two operands. OBJECT operands need the
+     * same type here, although `>=` also compares OBJECTs whose attribute types differ.
+     */
     def areOperandsCompatible(leftType: DataType, rightType: DataType): Boolean = {
       if (!isValidOperandType(leftType) || !isValidOperandType(rightType)) {
         false

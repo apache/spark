@@ -1607,6 +1607,37 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
 abstract class StreamingInnerJoinSuite extends StreamingInnerJoinBase {
   import testImplicits._
 
+  test("SPARK-63110: foreachBatch that runs a batch in a job of another session keeps the " +
+      "allowMultiple value of the query") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    // Two event time columns on the left input, which only the legacy mode allows. The state
+    // manager of state format 4 does not accept such an input.
+    val left = leftInput.toDF().toDF("lk", "t")
+      .select($"lk", timestamp_seconds($"t").as("lt"))
+      .withWatermark("lt", "10 seconds")
+      .select($"lk", $"lt", $"lt".as("lt2"))
+    val right = rightInput.toDF().toDF("rk", "t")
+      .select($"rk", timestamp_seconds($"t").as("rt"))
+      .withWatermark("rt", "10 seconds")
+    val joined = left.join(right,
+        expr("lk = rk AND rt BETWEEN lt - INTERVAL 5 SECONDS AND lt + INTERVAL 5 SECONDS"))
+      .select($"lk", $"rk", $"lt2".cast("long"))
+    // The legacy mode for the query, and the other value for the tasks of each batch.
+    val output = outputOfForeachBatchInAnotherSession(
+        joined, key, queryValue = "false", sessionValue = "true") { query =>
+      leftInput.addData((1, 100), (2, 100))
+      rightInput.addData((1, 101))
+      query.processAllAvailable()
+      rightInput.addData((2, 102))
+      query.processAllAvailable()
+    }.map(row => (row.getInt(0), row.getInt(1)))
+    // With the value of `spark`, the late-row filter in tasks would fail the query with
+    // MULTIPLE_EVENT_TIME_COLUMNS.
+    assert(output.sortBy(_.toString) === Seq((1, 1), (2, 2)))
+  }
+
   test("SPARK-62676: an exact decimal equi-join restarts from a rounding join's checkpoint") {
     // The rounding cast equality of earlier versions and the exact equality have the same
     // join key, and the exact equality's bound checks apply to the rows stored before the
@@ -2889,6 +2920,49 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
           q.lastProgress.stateOperators.head.numRowsTotal == 2
         })
     }
+  }
+
+  test("SPARK-63276: full outer join in foreachBatch that runs a batch in a job of another " +
+      "session keeps the skipNullEqualityKeys value of the query") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val joined = nullableKeyed(leftInput, "l").join(nullableKeyed(rightInput, "r"),
+        expr(s"lk = rk AND $timeRange"), "full_outer")
+      .select($"lk", $"lt".cast("long"), $"rk", $"rt".cast("long"))
+    // The query skips NULL keys, and the tasks of each batch get the other value.
+    val output = outputOfForeachBatchInAnotherSession(joined,
+        SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS.key, queryValue = "true",
+        sessionValue = "false",
+        otherQueryConfs = Seq(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false")) {
+      query =>
+        leftInput.addData((1, 5), (-1, 5))
+        rightInput.addData((1, 6), (-1, 6))
+        query.processAllAvailable()
+    }
+    // As in a batch join, the rows with a NULL key do not match each other.
+    assert(output.toSet ===
+      Set(Row(1, 5L, 1, 6L), Row(null, 5L, null, null), Row(null, null, null, 6L)))
+  }
+
+  test("SPARK-63276: full outer join in foreachBatch that runs a batch in a job of another " +
+      "session keeps the legacy skipNullEqualityKeys value of the query") {
+    val leftInput = MemoryStream[(Int, Int)]
+    val rightInput = MemoryStream[(Int, Int)]
+    val joined = nullableKeyed(leftInput, "l").join(nullableKeyed(rightInput, "r"),
+        expr(s"lk = rk AND $timeRange"), "full_outer")
+      .select($"lk", $"lt".cast("long"), $"rk", $"rt".cast("long"))
+    // The query matches NULL keys, as before the setting, and the tasks of each batch get the
+    // default value.
+    val output = outputOfForeachBatchInAnotherSession(joined,
+        SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS.key, queryValue = "false",
+        sessionValue = "true",
+        otherQueryConfs = Seq(SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false")) {
+      query =>
+        leftInput.addData((1, 5), (-1, 5))
+        rightInput.addData((1, 6), (-1, 6))
+        query.processAllAvailable()
+    }
+    assert(output.toSet === Set(Row(1, 5L, 1, 6L), Row(null, 5L, null, 6L)))
   }
 
   // coalesce is not null intolerant, so the optimizer infers no IS NOT NULL filter on its inputs,

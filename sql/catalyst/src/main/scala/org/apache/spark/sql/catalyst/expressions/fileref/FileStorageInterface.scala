@@ -52,12 +52,14 @@ object FileByteRequest {
 case class FileMetadata(size: Long, checksum: Option[String])
 
 /**
- * The storage layer for reading and writing files and looking up their metadata. It sees paths,
- * not FILE values: [[FileContentReader]] decides which bytes a FILE value refers to.
+ * The storage layer that reads the bytes a FILE value refers to, looks up file metadata and
+ * writes files. It sees paths, not FILE values: [[FileContentReader]] decides which bytes a value
+ * stands for and asks this interface for the ones that live in storage.
  *
- * An instance is not thread safe. The expressions that use it close task-local instances when
- * the task completes, but do not close instances created outside a task. An implementation must
- * not depend on close() to release what it holds.
+ * An instance is not thread safe. A [[FileStorageExpression]] closes an instance that it creates
+ * in a task when the task completes, and never closes one that it creates outside a task, for an
+ * expression that the driver evaluates while a query runs, so an implementation must not depend
+ * on close() to release what it holds.
  */
 trait FileStorageInterface extends Closeable {
 
@@ -82,8 +84,10 @@ trait FileStorageInterface extends Closeable {
 
   /**
    * The metadata of the file at `path`. Throws the Hadoop FileSystem exceptions unmapped:
-   * FileNotFoundException, AccessDeniedException / AccessControlException, and an IOException
-   * for a directory; callers map them to their own error conditions.
+   * FileNotFoundException for a missing file, AccessDeniedException / AccessControlException
+   * for a refused lookup, and PathIsDirectoryException for a directory; a path that Hadoop cannot
+   * parse, such as the empty string, throws InvalidFilePathException. Callers map them to their
+   * own error conditions.
    */
   def getFileMetadata(path: String): FileMetadata
 
@@ -111,33 +115,38 @@ trait FileStorageInterface extends Closeable {
 object FileStorageInterface {
 
   /**
-   * Creates the storage that reads and writes through the Hadoop FileSystem for the path, with
-   * the given Hadoop configuration, as for any other read of Spark. `conf` is the SQL
-   * configuration of the caller, for a storage that is chosen or configured by a SQL setting;
-   * the Hadoop storage does not use it.
+   * Creates the storage that reads and writes through the Hadoop FileSystem configured for the
+   * path, with the given Hadoop configuration, as for any other read or write of Spark. `conf` is
+   * the SQL configuration of the caller, for a storage that is chosen or configured by a SQL
+   * setting; the Hadoop storage does not use it.
    */
   def get(conf: SQLConf, hadoopConf: Configuration): FileStorageInterface =
     new HadoopFileStorage(hadoopConf)
 }
 
-/** The integrity tokens of files, as FILE values carry them in `checksum`. */
+/** The checksums of files, in the `<algorithm>:<digest>` form of the `checksum` of a FILE. */
 object FileChecksums {
 
   /**
-   * The ETag of `status` as an algorithm-tagged checksum, `ETAG:` followed by the quoted tag, or
-   * None when the file system reports no ETag. A tag that is already quoted, or weak, is kept.
+   * The `ETAG` checksum of the file of `status`, when its file system reports an etag through
+   * [[EtagSource]]; None otherwise. An etag that is already quoted (`"..."`) or weak (`W/"..."`)
+   * is kept, and any other is put in double quotes, so that a store whose listings strip the
+   * quotes gives the same checksum as its lookups.
    */
   def fromStatus(status: FileStatus): Option[String] = status match {
-    case source: EtagSource if source.getEtag != null && source.getEtag.nonEmpty =>
-      Some("ETAG:" + quote(source.getEtag))
+    case s: EtagSource =>
+      Option(s.getEtag).filter(_.nonEmpty).map { etag =>
+        if (isQuoted(etag) || (etag.startsWith("W/") && isQuoted(etag.substring(2)))) {
+          "ETAG:" + etag
+        } else {
+          "ETAG:\"" + etag + "\""
+        }
+      }
     case _ => None
   }
 
-  private def quote(etag: String): String = {
-    val quoted = etag.length >= 2 && etag.startsWith("\"") && etag.endsWith("\"")
-    val weak = etag.startsWith("W/\"") && etag.endsWith("\"")
-    if (quoted || weak) etag else "\"" + etag + "\""
-  }
+  private def isQuoted(etag: String): Boolean =
+    etag.length >= 2 && etag.head == '"' && etag.last == '"'
 }
 
 private[fileref] class FileIsDirectoryException(path: String)
@@ -147,9 +156,9 @@ private[fileref] class InvalidFilePathException(cause: IllegalArgumentException)
   extends IllegalArgumentException(cause.getMessage, cause)
 
 /**
- * Reads and writes files through the Hadoop FileSystem API. The FileSystem is found by
- * the scheme of the path. `fs.<scheme>.impl` and the credentials come from the Hadoop
- * configuration, and a path without a scheme resolves against the default file system.
+ * Reads and writes files through the Hadoop FileSystem API. The FileSystem is found by the scheme
+ * of the path, `fs.<scheme>.impl` and the credentials come from the Hadoop configuration, and a
+ * path without a scheme resolves against the default file system.
  */
 class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface {
 
@@ -207,7 +216,9 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
   }
 
   override def getFileMetadata(path: String): FileMetadata = {
-    val hadoopPath = new Path(path)
+    val hadoopPath = try new Path(path) catch {
+      case e: IllegalArgumentException => throw new InvalidFilePathException(e)
+    }
     val status = hadoopPath.getFileSystem(hadoopConf).getFileStatus(hadoopPath)
     if (status.isDirectory) {
       throw new PathIsDirectoryException(path)

@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
 import org.apache.spark.sql.catalyst.expressions.{Expression, RowOrdering}
 import org.apache.spark.sql.catalyst.expressions.st.STExpressionUtils.isGeoSpatialType
-import org.apache.spark.sql.catalyst.types.{PhysicalDataType, PhysicalNumericType}
+import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType, PhysicalNumericType}
 import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -40,6 +40,36 @@ object TypeUtils extends QueryErrorsBase {
   def hasNegativeScale(dt: DataType): Boolean = dt.existsRecursively {
     case d: DecimalType => d.scale < 0
     case _ => false
+  }
+
+  /** Returns true if values of the type contain OBJECT values, also as the storage of a UDT. */
+  def hasObjectType(dt: DataType): Boolean = dt.existsRecursively {
+    case _: SqlObjectType => true
+    case udt: UserDefinedType[_] => hasObjectType(udt.sqlType)
+    case _ => false
+  }
+
+  /**
+   * Whether an equality between values of these types can be evaluated as the key of a join. Types
+   * that do not contain an OBJECT are not restricted here.
+   *
+   * An OBJECT can't be in a key together with a user-defined type, which can also be the one that
+   * is stored as an OBJECT: neither the normalization of floating point numbers nor the rewrite of
+   * collated strings looks into the storage of a user-defined type, so equal values could have
+   * different hashes. The operators that use the keys require the types of both sides to be the
+   * same once made nullable, as `DataTypeUtils.sameType` compares them: it also ignores field
+   * metadata and, when analysis is case-insensitive, the case of STRUCT field names outside an
+   * OBJECT. A comparison accepts more, e.g. OBJECT attributes that are STRUCTs with other field
+   * names.
+   */
+  def canBeJoinKeys(left: DataType, right: DataType): Boolean = {
+    def hasUdt(dt: DataType): Boolean = dt.existsRecursively(_.isInstanceOf[UserDefinedType[_]])
+    if (hasObjectType(left) || hasObjectType(right)) {
+      !hasUdt(left) && !hasUdt(right) &&
+        DataTypeUtils.sameType(left.asNullable, right.asNullable)
+    } else {
+      true
+    }
   }
 
   def checkForOrderingExpr(dt: DataType, caller: String): TypeCheckResult = {
@@ -182,7 +212,7 @@ object TypeUtils extends QueryErrorsBase {
   }
 
   private[sql] def failIfPythonTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
-    checkPreviewTypes(dataType, conf, checkUuid = false)
+    checkPreviewTypes(dataType, conf)
   }
 
   def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit = {
@@ -192,7 +222,7 @@ object TypeUtils extends QueryErrorsBase {
     if (!conf.timestampNanosTypesEnabled && containsTimestampNanosType(dataType)) {
       throw DataTypeErrors.timestampNanosTypesNotEnabledError()
     }
-    checkPreviewTypes(dataType, conf, checkUuid = true)
+    checkPreviewTypes(dataType, conf)
     if (!conf.geospatialEnabled && dataType.existsRecursively(isGeoSpatialType)) {
       throw new org.apache.spark.sql.AnalysisException(
         errorClass = "UNSUPPORTED_FEATURE.GEOSPATIAL_DISABLED",
@@ -200,16 +230,25 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
-  private def checkPreviewTypes(dataType: DataType, conf: SQLConf, checkUuid: Boolean): Unit = {
+  // Python converts a UDT through its SQL storage type. existsRecursively treats UDTs as
+  // leaves, so follow the storage type explicitly, including any further nested UDTs.
+  private[sql] def containsUuid(t: DataType): Boolean = t.existsRecursively {
+    case _: UuidType => true
+    case udt: UserDefinedType[_] => containsUuid(udt.sqlType)
+    case _ => false
+  }
+
+  private def checkPreviewTypes(dataType: DataType, conf: SQLConf): Unit = {
     val fileTypeDisabled = !conf.isFileTypeEnabled
     lazy val vectorTypeDisabled = !conf.isVectorTypeEnabled
-    lazy val uuidDisabled = checkUuid && !conf.isUuidTypeEnabled
+    lazy val uuidDisabled = !conf.isUuidTypeEnabled
     // When FILE is disabled, reuse its traversal for VECTOR and UUID so ordinary schemas
     // need neither an extra traversal nor a lookup of the other two settings.
     def isDisabledPreviewType(t: DataType): Boolean = t match {
       case _: FileType => fileTypeDisabled
       case _: VectorDataType => vectorTypeDisabled
       case _: UuidType => uuidDisabled
+      case udt: UserDefinedType[_] => containsUuid(udt.sqlType) && uuidDisabled
       case _ => false
     }
     if ((fileTypeDisabled || vectorTypeDisabled || uuidDisabled) &&

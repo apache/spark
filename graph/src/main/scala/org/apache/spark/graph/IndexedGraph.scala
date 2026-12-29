@@ -156,7 +156,9 @@ private[graph] object IndexedGraph {
   // The bits of the rank within a bucket, as in monotonically_increasing_id.
   private val BUCKET_SHIFT: Int = 33
 
-  private val INTEGRAL_ID_TYPES: Seq[DataType] = Seq(ByteType, ShortType, IntegerType, LongType)
+  /** The vertex ID types that are cast to `LongType` instead of being numbered. */
+  private[graph] val INTEGRAL_ID_TYPES: Seq[DataType] =
+    Seq(ByteType, ShortType, IntegerType, LongType)
 
   /**
    * Indexes `graph` with `spark.sql.shuffle.partitions` partitions of the mapping. See the

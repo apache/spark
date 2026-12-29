@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.types.PhysicalDataType
 import org.apache.spark.sql.catalyst.util.{ArrayData, CollationFactory, GenericArrayData, MapData, UnsafeRowUtils}
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLType
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, ArrayType, BooleanType, DataType, DoubleType, FloatType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, ArrayType, BooleanType, DataType, DoubleType, FloatType, MapType, StringType, StructField, StructLike}
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.collection.OpenHashMap
@@ -88,7 +88,8 @@ private[aggregate] trait ModeCollationAware { self: Expression =>
       // Key a binary value by content (see BinaryKey), not by array reference.
       case _ if data.isInstanceOf[Array[Byte]] => new BinaryKey(data.asInstanceOf[Array[Byte]])
       case _ if UnsafeRowUtils.isBinaryStable(dataType) => data
-      case st: StructType => processStructTypeWithBuffer(data.asInstanceOf[InternalRow], st)
+      case StructLike(fields) =>
+        processStructTypeWithBuffer(data.asInstanceOf[InternalRow], fields)
       case at: ArrayType => processArrayTypeWithBuffer(at, data.asInstanceOf[ArrayData])
       case mt: MapType => processMapTypeWithBuffer(mt, data.asInstanceOf[MapData])
       case st: StringType =>
@@ -109,8 +110,9 @@ private[aggregate] trait ModeCollationAware { self: Expression =>
   // result in a single pass (one array/map allocation) rather than chaining map/zip/toMap
   // over per-element intermediate collections.
 
-  private def processStructTypeWithBuffer(row: InternalRow, st: StructType): Seq[Any] = {
-    val fields = st.fields
+  private def processStructTypeWithBuffer(
+      row: InternalRow,
+      fields: Array[StructField]): Seq[Any] = {
     Array.tabulate(fields.length) { i =>
       val fieldType = fields(i).dataType
       collationAwareTransform(row.get(i, fieldType).asInstanceOf[AnyRef], fieldType)

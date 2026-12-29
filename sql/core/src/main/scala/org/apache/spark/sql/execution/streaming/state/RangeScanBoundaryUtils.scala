@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.streaming.state
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, Literal, UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.types.{CharType, DataType, StructType, UserDefinedType, VariantType}
+import org.apache.spark.sql.types.{CharType, DataType, StructLike, StructType, UserDefinedType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -42,8 +42,10 @@ import org.apache.spark.unsafe.types.UTF8String
  *   - `CharType(n)`: `Literal.default` is space-padded (0x20) because every
  *     stored value has exactly `n` characters, and real values may legally
  *     contain control bytes (0x00..0x1F). We override with `n` bytes of `0x00`
- *     (U+0000 is a legal 1-byte UTF-8 code point), giving the smallest possible
- *     UnsafeRow encoding (minimum byte length `n`, minimum per-byte content).
+ *     (U+0000 is a legal 1-byte UTF-8 code point), which has the minimum byte
+ *     length `n` and the minimum per-byte content. For `n` of 64 or more, see the
+ *     known gap below.
+ *     This includes a `CharType` nested in a `StructType` or a `SqlObjectType`.
  *
  * Types rejected at runtime because we cannot safely hand-encode a byte-wise
  * minimum:
@@ -53,6 +55,14 @@ import org.apache.spark.unsafe.types.UTF8String
  *     Spark analysis (grouping / hashing checks in `ExprUtils`, `HashExpression`)
  *     already rejects VariantType in state-store key positions before reaching
  *     the range-scan helpers, so this assertion is defensive only.
+ *
+ * Known gap: the encoding of a variable-length field includes its size in little-endian order, so
+ * the lowest byte of the size is compared first. If the default value of the field is not zero
+ * bytes long, a larger value, e.g. one of 256 bytes, can sort before it. This is the case for
+ * nested rows (`StructType`, `SqlObjectType`), which also include their null bits, for arrays (8
+ * bytes when empty), for maps (24 bytes when empty), and for `CharType(n)` with `n` of 64 or more.
+ * A scan over such keys must not start at a default row with the first ordering value it wants.
+ * The eviction scan of stream-stream joins starts at the previous value and skips its entries.
  *
  * A cleaner long-term fix would extend the state store API to accept an
  * ordering-column-only range bound and avoid synthesizing boundary rows at all.
@@ -64,9 +74,9 @@ import org.apache.spark.unsafe.types.UTF8String
 private[sql] object RangeScanBoundaryUtils {
 
   /**
-   * Build an `InternalRow` whose fields are the recursive byte-wise-smallest
-   * defaults of `schema`. See the object-level docstring for the ordering
-   * guarantees and the CharType / VariantType handling.
+   * Build an `InternalRow` whose fields are the recursive defaults of `schema`. See
+   * the object-level docstring for the ordering guarantees, the types for which the
+   * default is not the byte-wise smallest value, and the CharType / VariantType handling.
    */
   def defaultInternalRow(schema: StructType): InternalRow = {
     assertBoundarySchemaSupported(schema)
@@ -84,18 +94,19 @@ private[sql] object RangeScanBoundaryUtils {
   }
 
   /**
-   * Produce the byte-wise smallest legitimate value for `dt`. Falls back to
-   * `Literal.default` for types where it is already byte-wise smallest; overrides
-   * `CharType` with `n` zero-bytes; recurses through `StructType` and unwraps
-   * `UserDefinedType`. `ArrayType` / `MapType` defaults are empty and therefore
-   * already smallest regardless of element type, so no recursion is needed.
+   * Produce the default value for `dt`. This is `Literal.default` for most types;
+   * overrides `CharType` with `n` zero-bytes; recurses through `StructType` and
+   * `SqlObjectType`, which is stored like a struct, and unwraps `UserDefinedType`.
+   * `ArrayType` / `MapType` defaults are empty, so no recursion is needed. For fixed-length
+   * types and those whose default is zero bytes long, this is the byte-wise smallest value.
+   * For the others, see the known gap in the object-level docstring.
    */
   private def recursiveDefaultValue(dt: DataType): Any = dt match {
     case c: CharType =>
       UTF8String.fromBytes(new Array[Byte](c.length))
-    case struct: StructType =>
+    case StructLike(fields) =>
       new GenericInternalRow(
-        struct.fields.map(f => recursiveDefaultValue(f.dataType)))
+        fields.map(f => recursiveDefaultValue(f.dataType)))
     case udt: UserDefinedType[_] =>
       recursiveDefaultValue(udt.sqlType)
     case _ =>

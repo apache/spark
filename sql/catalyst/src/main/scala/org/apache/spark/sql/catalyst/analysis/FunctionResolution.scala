@@ -56,7 +56,7 @@ object FunctionType {
 }
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
-import org.apache.spark.sql.errors.{DataTypeErrors, DataTypeErrorsBase, QueryCompilationErrors}
+import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.V1Function
 import org.apache.spark.sql.types._
@@ -245,7 +245,7 @@ class FunctionResolution(
           case None =>
         }
       }
-      checkObjectConstructorEnabled(unresolvedFunc.nameParts)
+      checkTypeBuiltinEnabled(unresolvedFunc.nameParts)
       throw QueryCompilationErrors.unresolvedRoutineError(
         unresolvedFunc.nameParts,
         sqlResolutionPathEntriesForAnalysis.map(toSQLId),
@@ -254,13 +254,15 @@ class FunctionResolution(
   }
 
   /**
-   * Reports the disabled OBJECT type for a call that found no function, if it would reach the
-   * constructor with the type enabled: lookups treat that builtin as absent while it is disabled.
+   * Reports a disabled type when a call that found no function would reach one of its builtins
+   * with the type enabled (see `FunctionRegistry.isObjectFunction` and
+   * `FunctionRegistry.isFileFunction`): lookups treat those builtins as absent while the type is
+   * disabled.
    */
-  private[analysis] def checkObjectConstructorEnabled(nameParts: Seq[String]): Unit = {
-    if (v1SessionCatalog.disabledObjectBuiltin(nameParts.last) &&
+  private[analysis] def checkTypeBuiltinEnabled(nameParts: Seq[String]): Unit = {
+    if (v1SessionCatalog.disabledTypeBuiltin(nameParts.last) &&
         resolutionCandidates(nameParts).exists(isSystemBuiltinCandidate)) {
-      throw DataTypeErrors.objectTypeNotEnabledError()
+      v1SessionCatalog.checkTypeBuiltinEnabled(nameParts.last)
     }
   }
 
@@ -594,12 +596,12 @@ class FunctionResolution(
    * The name of the routed SQL/JSON built-in or the OBJECT constructor that this unqualified or
    * `builtin`-qualified call could refer to. `object` is left out only while
    * `spark.sql.objectType.enabled` is off and the stock constructor holds its built-in slot, see
-   * `SessionCatalog.disabledObjectBuiltin`.
+   * `SessionCatalog.disabledTypeBuiltin`.
    */
   private def routedSqlJsonBuiltinName(nameParts: Seq[String]): Option[String] =
     starDisallowedBuiltinFunctions.find { name =>
       FunctionResolution.isUnqualifiedOrBuiltinFunctionName(nameParts, name)
-    }.filterNot(v1SessionCatalog.disabledObjectBuiltin(_))
+    }.filterNot(v1SessionCatalog.disabledTypeBuiltin(_))
 
   /** Whether `candidate` is the stock `system.builtin.<name>` terminus of the PATH walk. */
   private def isSystemBuiltinCandidate(candidate: Seq[String]): Boolean =
