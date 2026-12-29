@@ -303,10 +303,29 @@ SELECT CAST(object('a', 1) AS OBJECT<b INT>);
 SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
 SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT>);
 SELECT CAST(object('a', true) AS OBJECT<a DATE>);
--- ASSERT ERROR: TRY_CAST between OBJECT types, and CAST between OBJECT and STRUCT.
+-- ASSERT ERROR: TRY_CAST between OBJECT types.
 SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>);
+-- Explicit CAST between OBJECT and STRUCT: by position to a STRUCT, and by name to an OBJECT.
 SELECT CAST(object('a', 1) AS STRUCT<a INT>);
+SELECT CAST(object('a', '1', 'b', 2) AS STRUCT<b: INT, x: STRING>) AS s;
 SELECT CAST(named_struct('a', 1) AS OBJECT<a INT>);
+SELECT CAST(named_struct('a', '1', 'b', 2) AS OBJECT<b STRING, A INT>);
+SELECT CAST(CAST(NULL AS STRUCT<a: INT, b: INT>) AS OBJECT<b INT, a INT>);
+SELECT CAST(object('s', named_struct('x', '3', 'y', CAST(NULL AS STRING)), 'o', object('z', 4))
+  AS OBJECT<o STRUCT<a: STRING>, s OBJECT<y INT, x INT>>);
+SELECT typeof(CAST(array(named_struct('a', 1)) AS ARRAY<OBJECT<a STRING>>)),
+  typeof(CAST(map('k', object('a', 1)) AS MAP<STRING, STRUCT<x: STRING>>));
+-- ASSERT ERROR: other or repeated names, another number of fields, or no cast of a field.
+SELECT CAST(named_struct('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
+SELECT CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>);
+SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT>);
+SELECT CAST(named_struct('a', true) AS OBJECT<a DATE>);
+SELECT CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
+SELECT CAST(object('a', true) AS STRUCT<a: DATE>);
+-- ASSERT ERROR: TRY_CAST and implicit casts between OBJECT and STRUCT.
+SELECT TRY_CAST(object('a', 1) AS STRUCT<a: INT>);
+SELECT TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>);
+SELECT coalesce(named_struct('a', 1), object('a', 1));
 
 -- Optimizer nullability changes on one side of an OBJECT equality keep the plan valid.
 SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))
