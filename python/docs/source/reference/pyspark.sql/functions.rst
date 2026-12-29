@@ -707,6 +707,10 @@ Misc Functions
     typeof
     user
     uuid
+    uuidv4
+    uuidv7
+    uuid_extract_version
+    uuid_extract_timestamp
     version
 
 Datasketch Functions

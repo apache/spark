@@ -58,12 +58,7 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
   private val mapKeyDedupPolicy = SQLConf.get.getConf(SQLConf.MAP_KEY_DEDUP_POLICY)
 
   private lazy val keyNormalizer: Any => Any =
-    (SQLConf.get.getConf(SQLConf.DISABLE_MAP_KEY_NORMALIZATION), keyType) match {
-      case (false, FloatType) => NormalizeFloatingNumbers.FLOAT_NORMALIZER
-      case (false, DoubleType) => NormalizeFloatingNumbers.DOUBLE_NORMALIZER
-      case _ => identity
-    }
-
+    ArrayBasedMapBuilder.keyNormalizerOpt(keyType).getOrElse[Any => Any](identity)
 
   def put(key: Any, value: Any): Unit = {
     if (key == null) {
@@ -183,6 +178,42 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
 }
 
 object ArrayBasedMapBuilder {
+  private def keyNormalizerOpt(keyType: DataType): Option[Any => Any] =
+    (SQLConf.get.getConf(SQLConf.DISABLE_MAP_KEY_NORMALIZATION), keyType) match {
+      case (false, FloatType) => Some(NormalizeFloatingNumbers.FLOAT_NORMALIZER)
+      case (false, DoubleType) => Some(NormalizeFloatingNumbers.DOUBLE_NORMALIZER)
+      case _ => None
+    }
+
+  /**
+   * Returns a shared key array for distinct, non-null literal keys, or `None` if the key type is
+   * not hashed, float or double keys need normalization, `numKeys` exceeds the map size limit, or
+   * a key is null or duplicated. Constructing an ordering can fail, so keys that need ordering
+   * are left to the builder, which defers the failure until the map is evaluated. Callers must
+   * not modify the returned array, which may be shared across rows.
+   */
+  private[catalyst] def tryBuildKeyArray(
+      keyType: DataType,
+      numKeys: Int,
+      literalKeys: Iterator[Any]): Option[ArrayData] = {
+    if (!hashesKeys(keyType) || keyNormalizerOpt(keyType).isDefined ||
+        numKeys > ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH) {
+      return None
+    }
+    val seen = new java.util.HashSet[Any]()
+    val keyValues = new Array[Any](numKeys)
+    var i = 0
+    while (i < numKeys) {
+      val key = literalKeys.next()
+      if (key == null || !seen.add(key)) {
+        return None
+      }
+      keyValues(i) = key
+      i += 1
+    }
+    Some(new GenericArrayData(keyValues))
+  }
+
   // Whether the builder finds duplicate keys of `keyType` by hashing; otherwise it orders them.
   private def hashesKeys(keyType: DataType): Boolean = keyType match {
     // StringType binary equality support implies hashing support

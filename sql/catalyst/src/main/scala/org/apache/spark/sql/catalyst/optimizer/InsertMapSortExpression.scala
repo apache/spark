@@ -20,13 +20,13 @@ package org.apache.spark.sql.catalyst.optimizer
 import scala.collection.immutable.VectorMap
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, Attribute, CreateNamedStruct, Expression, GetStructField, If, IsNull, LambdaFunction, Literal, MapFromArrays, MapKeys, MapSort, MapValues, NamedExpression, NamedLambdaVariable}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, Attribute, CreateNamedStruct, CreateObjectValue, Expression, GetStructField, If, IsNull, KnownNotNull, LambdaFunction, Literal, MapFromArrays, MapKeys, MapSort, MapValues, NamedExpression, NamedLambdaVariable}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project, RepartitionByExpression}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, REPARTITION_OPERATION}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, MapType, StructType}
+import org.apache.spark.sql.types.{ArrayType, MapType, SqlObjectType, StructLike}
 import org.apache.spark.util.ArrayImplicits.SparkArrayOps
 
 /**
@@ -221,19 +221,24 @@ private[optimizer] object InsertMapSortExpression {
 
         MapSort(mapSortExpr)
 
-      case StructType(fields)
+      case StructLike(fields)
         if fields.exists(_.dataType.existsRecursively(_.isInstanceOf[MapType])) =>
         val struct = CreateNamedStruct(fields.zipWithIndex.flatMap { case (f, i) =>
+          val field = GetStructField(e, i, Some(f.name))
+          // The fields are read only in the non-null branch. Retain their declared nullability, as
+          // the type of an OBJECT built from this struct has to stay the same.
           Seq(Literal(f.name), insertMapSortRecursively(
-            GetStructField(e, i, Some(f.name))))
+            if (!f.nullable && e.nullable) KnownNotNull(field) else field))
         }.toImmutableArraySeq)
         if (struct.valExprs.forall(_.isInstanceOf[GetStructField])) {
           // No field needs MapSort processing, just return the original expression.
           e
-        } else if (e.nullable) {
-          If(IsNull(e), Literal(null, struct.dataType), struct)
         } else {
-          struct
+          val sorted = e.dataType match {
+            case o: SqlObjectType => CreateObjectValue(struct, o)
+            case _ => struct
+          }
+          if (e.nullable) If(IsNull(e), Literal(null, sorted.dataType), sorted) else sorted
         }
 
       case ArrayType(et, containsNull) if et.existsRecursively(_.isInstanceOf[MapType]) =>

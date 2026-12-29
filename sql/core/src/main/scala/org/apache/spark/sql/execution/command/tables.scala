@@ -127,6 +127,17 @@ case class CreateTableLikeCommand(
 
     val newTableSchema = CharVarcharUtils.getRawSchema(
       sourceTableDesc.schema, sparkSession.sessionState.conf)
+    // LIKE copies the catalog schema without DataSource.resolveRelation, so it skips the UUID
+    // checks that DataSourceUtils.verifySchema makes for CREATE TABLE.
+    if (TypeUtils.containsUuid(newTableSchema)) {
+      val conf = sparkSession.sessionState.conf
+      TypeUtils.failUnsupportedDataType(newTableSchema, conf)
+      val providerClass = if (DDLUtils.isHiveTable(newProvider)) None else {
+        newProvider.map(DataSource.lookupDataSource(_, conf))
+      }
+      DataSourceUtils.checkUuidWrite(
+        newProvider.getOrElse(DDLUtils.HIVE_PROVIDER), newTableSchema, conf, providerClass)
+    }
     val newTableDesc =
       CatalogTable(
         identifier = targetTable,
@@ -251,9 +262,6 @@ case class AlterTableAddColumnsCommand(
       colsToAdd.foreach(col => SchemaUtils.checkNoCollationsInMapKeys(col.dataType))
     }
     DDLUtils.checkTableColumns(catalogTable, StructType(colsToAdd))
-    if (DDLUtils.isDatasourceTable(catalogTable)) {
-      DataSourceUtils.checkNoUuidWrite(catalogTable.provider.get, StructType(colsToAdd))
-    }
 
     val existingDataSchema = CharVarcharUtils.getRawSchema(catalogTable.dataSchema)
     catalog.alterTableSchema(table,
@@ -277,19 +285,21 @@ case class AlterTableAddColumnsCommand(
     }
 
     if (DDLUtils.isDatasourceTable(catalogTable)) {
-      DataSource.lookupDataSource(catalogTable.provider.get, conf).
-        getConstructor().newInstance() match {
+      val source = DataSource.lookupDataSource(catalogTable.provider.get, conf)
+        .getConstructor().newInstance()
+      source match {
         // For datasource table, this command can only support the following File format.
         // TextFileFormat only default to one column "value"
         // Hive type is already considered as hive serde table, so the logic will not
         // come in here.
-        case _: CSVFileFormat | _: JsonFileFormat | _: ParquetFileFormat =>
-        case _: JsonDataSourceV2 | _: CSVDataSourceV2 |
-             _: OrcDataSourceV2 | _: ParquetDataSourceV2 =>
+        case _: ParquetFileFormat | _: ParquetDataSourceV2 | _: CSVFileFormat | _: JsonFileFormat |
+             _: JsonDataSourceV2 | _: CSVDataSourceV2 | _: OrcDataSourceV2 =>
         case s if s.getClass.getCanonicalName.endsWith("OrcFileFormat") =>
         case s =>
           throw QueryCompilationErrors.alterAddColNotSupportDatasourceTableError(s, table)
       }
+      DataSourceUtils.checkUuidWrite(
+        catalogTable.provider.get, StructType(colsToAdd), conf, Some(source.getClass))
     }
     catalogTable
   }
