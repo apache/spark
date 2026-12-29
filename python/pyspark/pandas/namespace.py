@@ -89,6 +89,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.dataframe import DataFrame as PySparkDataFrame
 from pyspark.sql.functions import pandas_udf
 from pyspark.sql.types import (
+    ArrayType,
     BooleanType,
     ByteType,
     DataType,
@@ -3680,6 +3681,9 @@ def to_numeric(arg, errors="raise"):
         if isinstance(arg.spark.data_type, (NumericType, BooleanType)):
             return arg.copy()
         if errors == "coerce":
+            # Spark rejects array-to-float casts during analysis, even with try_cast.
+            if isinstance(arg.spark.data_type, ArrayType):
+                return arg._with_new_scol(F.lit(None).cast("float"))
             spark_session = arg._internal.spark_frame.sparkSession
             if is_ansi_mode_enabled(spark_session):
                 return arg._with_new_scol(arg.spark.column.try_cast("float"))
