@@ -172,12 +172,9 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           "CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>)",
           "CAST(object('a', 1) AS OBJECT<a INT, b INT>)",
           "CAST(object('o', object('a', 1)) AS OBJECT<o OBJECT<b INT>>)",
-          "CAST(array(object('a', 1)) AS ARRAY<OBJECT<b INT>>)",
-          "TRY_CAST(object('a', 1) AS STRUCT<a: INT>)",
-          "TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>)",
-          "TRY_CAST(object('o', named_struct('a', 1)) AS OBJECT<o OBJECT<a INT>>)",
-          "TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>)").foreach { cast =>
+          "CAST(array(object('a', 1)) AS ARRAY<OBJECT<b INT>>)").foreach { cast =>
           assertCastFails(s"SELECT $cast")
+          assertCastFails(s"SELECT TRY_$cast")
         }
       }
     }
@@ -461,6 +458,7 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           "CAST(named_struct('a', nullif(1, 2)) AS OBJECT<a INT NOT NULL>)",
           "CAST(object('a', nullif(1, 2)) AS STRUCT<a: INT NOT NULL>)").foreach { cast =>
           assertCastFails(s"SELECT $cast")
+          assertCastFails(s"SELECT TRY_$cast")
         }
       }
     }
@@ -626,6 +624,204 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       val e = intercept[SparkException](
         sql("SELECT CAST(named_struct('a', 1) AS OBJECT<a INT>)"))
       assert(e.getCondition === "FEATURE_NOT_ENABLED")
+    }
+  }
+
+  /**
+   * The casts that `template` stands for: `%v` is `named_struct` or `object`, and `%t` is `STRUCT`
+   * or `OBJECT`. The first one casts a STRUCT to a STRUCT.
+   */
+  private def castsOfBothKinds(template: String): Seq[String] =
+    for (value <- Seq("named_struct", "object"); target <- Seq("STRUCT", "OBJECT")) yield {
+      template.replace("%v", value).replace("%t", target)
+    }
+
+  test("SPARK-62171: TRY_CAST of an OBJECT gives NULL where the one of a STRUCT does") {
+    val templates = Seq(
+      "TRY_CAST(%v('a', 'x', 'b', id) AS %t<a INT, b STRING>)" -> Row(null, "1"),
+      "TRY_CAST(%v('a', 'x', 'b', 'y') AS %t<a INT, b INT>)" -> Row(null, null),
+      "TRY_CAST(%v('a', 'x', 'b', id) AS %t<a INT, b STRING>).b" -> "1",
+      "TRY_CAST(%v('a', id + 1000) AS %t<a TINYINT>)" -> Row(null),
+      "TRY_CAST(%v('a', '2026-13-01') AS %t<a DATE>)" -> Row(null),
+      "hex(TRY_CAST(%v('a', CAST(id AS INT)) AS %t<a BINARY>).a)" -> "00000001",
+      "TRY_CAST(IF(id = 1, NULL, %v('a', 'x')) AS %t<a INT>)" -> null,
+      "TRY_CAST(array(%v('a', 'x'), %v('a', '2')) AS ARRAY<%t<a INT>>)" -> Seq(Row(null), Row(2)),
+      "TRY_CAST(map('k', %v('a', 'x')) AS MAP<STRING, %t<a INT>>)" -> Map("k" -> Row(null)),
+      "map_entries(TRY_CAST(map(%v('a', 'x'), id) AS MAP<%t<a INT>, INT>))" ->
+        Seq(Row(Row(null), 1)),
+      "TRY_CAST(%v('o', %v('a', 'x', 'b', '2'), 'c', 'y') AS %t<o %t<a INT, b INT>, c INT>)" ->
+        Row(Row(null, 2), null),
+      // A NOT NULL attribute never is NULL: the nearest enclosing value that can be NULL is.
+      "TRY_CAST(%v('a', id + 1000) AS %t<a TINYINT NOT NULL>)" -> null,
+      "TRY_CAST(%v('a', id) AS %t<a TINYINT NOT NULL>)" -> Row(1.toByte),
+      "TRY_CAST(%v('a', id + 1000) AS %t<a TINYINT NOT NULL>).a" -> null,
+      "TRY_CAST(%v('o', %v('a', id + 1000), 'b', id) AS %t<o %t<a TINYINT NOT NULL>, b INT>)" ->
+        Row(null, 1),
+      "TRY_CAST(array(%v('a', id + 1000)) AS ARRAY<%t<a TINYINT NOT NULL>>)" -> Seq(null))
+    checkInAllModes(
+      templates.flatMap { case (template, expected) =>
+        castsOfBothKinds(template).map(_ -> expected)
+      },
+      "range(1, 2)")
+
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        // A conversion that can return NULL does not fill a NOT NULL attribute.
+        Seq(
+          "TRY_CAST(%v('a', '1') AS %t<a INT NOT NULL>)",
+          "TRY_CAST(%v('o', %v('a', '1')) AS %t<o %t<a INT NOT NULL>>)",
+          "TRY_CAST(%v('a', id) AS %t<a DATE>)").flatMap(castsOfBothKinds).foreach { cast =>
+          assertCastFails(s"SELECT $cast FROM range(1)")
+        }
+        // The result can be NULL for the same types.
+        Seq(
+          "TRY_CAST(%v('a', id) AS %t<a STRING NOT NULL>)" -> false,
+          "TRY_CAST(%v('a', id) AS %t<a TINYINT NOT NULL>)" -> true,
+          "TRY_CAST(%v('a', '1') AS %t<a INT>)" -> true).foreach { case (template, nullable) =>
+          castsOfBothKinds(template).foreach { cast =>
+            assert(sql(s"SELECT $cast FROM range(1)").schema.head.nullable === nullable, cast)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62171: TRY_CAST matches the attributes of an OBJECT by name") {
+    checkInAllModes(
+      Seq(
+        "TRY_CAST(o AS OBJECT<b INT, a INT>)" -> Row(1, null),
+        "TRY_CAST(s AS OBJECT<b INT, a INT>)" -> Row(1, null),
+        "TRY_CAST(o AS STRUCT<b: INT, a: INT>)" -> Row(null, 1),
+        "TRY_CAST(o AS OBJECT<B INT, A STRING>)" -> Row(1, "x"),
+        "TRY_CAST(array(s) AS ARRAY<OBJECT<b INT, a INT>>)" -> Seq(Row(1, null)),
+        "TRY_CAST(object('p', s, 'q', 'y') AS OBJECT<q INT, p OBJECT<b INT, a INT>>)" ->
+          Row(null, Row(1, null)),
+        "TRY_CAST(object('a', id, 'b', id + 1000) AS OBJECT<b TINYINT, a TINYINT NOT NULL>)" ->
+          Row(null, 1.toByte),
+        "TRY_CAST(object('a', id + 1000, 'b', id) AS OBJECT<b TINYINT, a TINYINT NOT NULL>)" ->
+          null),
+      "(SELECT id, named_struct('a', 'x', 'b', id) AS s, object('a', 'x', 'b', id) AS o " +
+        "FROM range(1, 2))")
+
+    // The optimizer reads the second branch, whose fields have other names.
+    checkAnswer(
+      sql("SELECT TRY_CAST(s AS OBJECT<b INT, a INT>) FROM (" +
+        "SELECT named_struct('a', 'x', 'b', string(id)) AS s FROM range(1) UNION ALL " +
+        "SELECT named_struct('b', 'y', 'a', string(id + 1)) AS s FROM range(1))"),
+      Seq(Row(Row(0, null)), Row(Row(1, null))))
+
+    val df = sql("SELECT named_struct('a', 'x', 'b', '2') AS s, object('a', 'x', 'b', '2') AS o")
+    checkAnswer(
+      df.select(
+        col("s").try_cast("OBJECT<b INT, a INT>"),
+        col("o").try_cast("OBJECT<b INT, a INT>"),
+        col("o").try_cast("STRUCT<b: INT, a: INT>")),
+      Row(Row(2, null), Row(2, null), Row(null, 2)))
+  }
+
+  test("SPARK-62171: TRY_CAST of OBJECT values in aggregates") {
+    Seq("object", "named_struct").foreach { value =>
+      val cast = s"TRY_CAST($value('a', IF(id < 2, 'x', '1'), 'b', id % 2) " +
+        "AS OBJECT<b INT, a INT>)"
+      checkAnswer(
+        sql(s"SELECT $cast, count(*) FROM range(4) GROUP BY $cast"),
+        Seq(Row(Row(0, null), 1), Row(Row(1, null), 1), Row(Row(0, 1), 1), Row(Row(1, 1), 1)))
+      val notNull = s"TRY_CAST($value('a', id * 1000) AS OBJECT<a TINYINT NOT NULL>)"
+      val nullable = s"TRY_CAST($value('a', id * 1000) AS OBJECT<a TINYINT>)"
+      checkAnswer(
+        sql(s"SELECT count(DISTINCT $notNull), count(DISTINCT $nullable) FROM range(4)"),
+        Row(1, 2))
+    }
+  }
+
+  test("SPARK-62171: TRY_CAST keeps its case sensitivity in both analyzers and in stored code") {
+    val casts = Seq("object", "named_struct").map(value =>
+      s"TRY_CAST($value('A', 'x', 'b', string(id)) AS OBJECT<b INT, a INT>)")
+    casts.foreach { cast =>
+      Seq(true, false).foreach { singlePass =>
+        // `checkAnswer` does not work with the single-pass analyzer, so it only analyzes the query.
+        def analyze(caseSensitive: Boolean): DataFrame = withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+            SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString) {
+          sql(s"SELECT $cast AS o FROM range(1)")
+        }
+        checkAnswer(analyze(caseSensitive = false), Row(Row(0, null)))
+        val e = intercept[AnalysisException](analyze(caseSensitive = true))
+        assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+      }
+      withView("v") {
+        withTempView("tv") {
+          withUserDefinedFunction("f" -> false) {
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+              sql(s"CREATE VIEW v AS SELECT $cast AS o FROM range(1)")
+              sql(s"CREATE TEMPORARY VIEW tv AS SELECT $cast AS o FROM range(1)")
+              sql(s"CREATE FUNCTION f(id BIGINT) RETURNS INT RETURN $cast.b")
+            }
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+              Seq("v", "tv").foreach(view => checkAnswer(spark.table(view), Row(Row(0, null))))
+              checkAnswer(sql("SELECT f(id) FROM range(1)"), Row(0))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62171: constraints, generated columns and defaults with TRY_CAST") {
+    withTable("testcat.t") {
+      sql(
+        """CREATE TABLE testcat.t (
+          |  o OBJECT<a STRING, b STRING>,
+          |  g OBJECT<b INT, a INT> GENERATED ALWAYS AS (TRY_CAST(o AS OBJECT<b INT, a INT>)),
+          |  h STRUCT<x: INT, y: INT> GENERATED ALWAYS AS (TRY_CAST(o AS STRUCT<x: INT, y: INT>)),
+          |  d OBJECT<b INT, a INT>
+          |    DEFAULT TRY_CAST(named_struct('a', 'x', 'b', '4') AS OBJECT<b INT, a INT>),
+          |  CONSTRAINT c CHECK (TRY_CAST(o AS OBJECT<b INT, a INT>).b IS NOT NULL))
+          |""".stripMargin)
+      sql("INSERT INTO testcat.t (o) VALUES (object('a', 'x', 'b', '2'))")
+      checkAnswer(
+        spark.table("testcat.t"), Row(Row("x", "2"), Row(2, null), Row(null, 2), Row(4, null)))
+      val e = intercept[SparkRuntimeException](
+        sql("INSERT INTO testcat.t (o) SELECT object('a', '1', 'b', 'x')").collect())
+      assert(e.getCondition === "CHECK_CONSTRAINT_VIOLATION")
+    }
+  }
+
+  test("SPARK-62171: TRY_CAST to an OBJECT needs the OBJECT type to be enabled") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val e = intercept[SparkException](
+        sql("SELECT TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>)"))
+      assert(e.getCondition === "FEATURE_NOT_ENABLED")
+    }
+  }
+
+  test("SPARK-62171: errors suggest a cast that works") {
+    def assertSuggests(function: Option[String], query: String): Unit = withClue(s"$query: ") {
+      val e = intercept[AnalysisException](sql(query).collect())
+      val condition =
+        if (function.isDefined) "CAST_WITH_FUNC_SUGGESTION" else "CAST_WITHOUT_SUGGESTION"
+      assert(e.getCondition === s"DATATYPE_MISMATCH.$condition")
+      assert(e.getMessageParameters.get("functionNames") === function.map(f => s"`$f`").orNull)
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // Only ANSI mode rejects INT to BINARY, and TRY_CAST accepts it in a STRUCT or OBJECT.
+      castsOfBothKinds("CAST(%v('a', 1) AS %t<a BINARY>)").foreach { cast =>
+        assertSuggests(Some("try_cast"), s"SELECT $cast")
+        sql(s"SELECT TRY_$cast").collect()
+      }
+      assertSuggests(None, "SELECT CAST(object('a', 1) AS OBJECT<b BINARY>)")
+      withSessionVariable("x") {
+        sql("DECLARE x OBJECT<b INT, a INT>")
+        // An explicit CAST reorders the attributes and converts a STRUCT.
+        assertSuggests(Some("cast"), "SET VAR x = object('a', 1, 'b', 2)")
+        assertSuggests(Some("cast"), "SET VAR x = named_struct('b', 1, 'a', 2)")
+        // It does not help with other names or types.
+        assertSuggests(None, "SET VAR x = object('b', 1, 'c', 2)")
+        assertSuggests(None, "SET VAR x = object('a', 1, 'b', array(2))")
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+          assertSuggests(None, "SET VAR x = object('A', 1, 'b', 2)")
+        }
+      }
     }
   }
 

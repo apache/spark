@@ -2279,28 +2279,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>)
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"TRY_CAST(object(a, 1) AS OBJECT<a: BIGINT>)\"",
-    "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
-    "targetType" : "\"OBJECT<a: BIGINT>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 51,
-    "fragment" : "TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>)"
-  } ]
-}
-
-
--- !query
 SELECT CAST(object('a', 1) AS STRUCT<a INT>)
 -- !query analysis
 Project [cast(object(a, 1) as struct<a:int>) AS object(a, 1)#x]
@@ -2484,50 +2462,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT TRY_CAST(object('a', 1) AS STRUCT<a: INT>)
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"object(a, 1)\"",
-    "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
-    "targetType" : "\"STRUCT<a: INT>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 49,
-    "fragment" : "TRY_CAST(object('a', 1) AS STRUCT<a: INT>)"
-  } ]
-}
-
-
--- !query
-SELECT TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>)
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"TRY_CAST(named_struct(a, 1) AS OBJECT<a: INT>)\"",
-    "srcType" : "\"STRUCT<a: INT NOT NULL>\"",
-    "targetType" : "\"OBJECT<a: INT>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 54,
-    "fragment" : "TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>)"
-  } ]
-}
-
-
--- !query
 SELECT coalesce(named_struct('a', 1), object('a', 1))
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
@@ -2545,6 +2479,203 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 8,
     "stopIndex" : 53,
     "fragment" : "coalesce(named_struct('a', 1), object('a', 1))"
+  } ]
+}
+
+
+-- !query
+SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>)
+-- !query analysis
+Project [try_cast(object(a, 1) as object<a:bigint>) AS TRY_CAST(object(a, 1) AS OBJECT<a: BIGINT>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT TRY_CAST(object('a', 1) AS STRUCT<a: INT>)
+-- !query analysis
+Project [try_cast(object(a, 1) as struct<a:int>) AS object(a, 1)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>)
+-- !query analysis
+Project [try_cast(named_struct(a, 1) as object<a:int>) AS TRY_CAST(named_struct(a, 1) AS OBJECT<a: INT>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<b INT, a INT>)
+-- !query analysis
+Project [try_cast(object(a, x, b, 2) as object<b:int,a:int>) AS TRY_CAST(object(a, x, b, 2) AS OBJECT<b: INT, a: INT>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT TRY_CAST(named_struct('a', 'x', 'b', '2') AS OBJECT<b INT, a INT>)
+-- !query analysis
+Project [try_cast(named_struct(a, x, b, 2) as object<b:int,a:int>) AS TRY_CAST(named_struct(a, x, b, 2) AS OBJECT<b: INT, a: INT>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS STRUCT<b: INT, a: INT>) AS s
+-- !query analysis
+Project [try_cast(object(a, x, b, 2) as struct<b:int,a:int>) AS s#x]
++- OneRowRelation
+
+
+-- !query
+SELECT TRY_CAST(object('o', object('x', 'bad', 'y', '2'), 'l', array(object('z', 'bad')))
+  AS OBJECT<l ARRAY<OBJECT<z INT>>, o STRUCT<p: INT, q: INT>>)
+-- !query analysis
+Project [try_cast(object(o, object(x, bad, y, 2), l, array(object(z, bad))) as object<l:array<object<z:int>>,o:struct<p:int,q:int>>) AS TRY_CAST(object(o, object(x, bad, y, 2), l, array(object(z, bad))) AS OBJECT<l: ARRAY<OBJECT<z: INT>>, o: STRUCT<p: INT, q: INT>>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT TRY_CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<a INT>)
+-- !query analysis
+Project [try_cast(cast(null as object<a:string>) as object<a:int>) AS TRY_CAST(CAST(NULL AS OBJECT<a: STRING>) AS OBJECT<a: INT>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT TRY_CAST(object('a', 1000) AS OBJECT<a TINYINT NOT NULL>),
+  TRY_CAST(named_struct('a', 1000) AS STRUCT<a: TINYINT NOT NULL>) AS s
+-- !query analysis
+Project [try_cast(object(a, 1000) as object<a:tinyint>) AS TRY_CAST(object(a, 1000) AS OBJECT<a: TINYINT NOT NULL>)#x, try_cast(named_struct(a, 1000) as struct<a:tinyint>) AS s#x]
++- OneRowRelation
+
+
+-- !query
+SELECT TRY_CAST(object('a', '1') AS OBJECT<a INT NOT NULL>)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"TRY_CAST(object(a, 1) AS OBJECT<a: INT NOT NULL>)\"",
+    "srcType" : "\"OBJECT<a: STRING NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 59,
+    "fragment" : "TRY_CAST(object('a', '1') AS OBJECT<a INT NOT NULL>)"
+  } ]
+}
+
+
+-- !query
+SELECT TRY_CAST(named_struct('a', '1') AS STRUCT<a: INT NOT NULL>)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"named_struct(a, 1)\"",
+    "srcType" : "\"STRUCT<a: STRING NOT NULL>\"",
+    "targetType" : "\"STRUCT<a: INT NOT NULL>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 66,
+    "fragment" : "TRY_CAST(named_struct('a', '1') AS STRUCT<a: INT NOT NULL>)"
+  } ]
+}
+
+
+-- !query
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"TRY_CAST(object(a, 1, b, 2) AS OBJECT<b: INT, c: INT>)\"",
+    "srcType" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\"",
+    "targetType" : "\"OBJECT<b: INT, c: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 63,
+    "fragment" : "TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>)"
+  } ]
+}
+
+
+-- !query
+SELECT TRY_CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"TRY_CAST(named_struct(a, 1, a, 2) AS OBJECT<a: INT, b: INT>)\"",
+    "srcType" : "\"STRUCT<a: INT NOT NULL, a: INT NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: INT, b: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 69,
+    "fragment" : "TRY_CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>)"
+  } ]
+}
+
+
+-- !query
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"object(a, 1, b, 2)\"",
+    "srcType" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\"",
+    "targetType" : "\"STRUCT<a: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 57,
+    "fragment" : "TRY_CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>)"
+  } ]
+}
+
+
+-- !query
+SELECT TRY_CAST(object('a', true) AS OBJECT<a DATE>)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "sqlExpr" : "\"TRY_CAST(object(a, true) AS OBJECT<a: DATE>)\"",
+    "srcType" : "\"OBJECT<a: BOOLEAN NOT NULL>\"",
+    "targetType" : "\"OBJECT<a: DATE>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 52,
+    "fragment" : "TRY_CAST(object('a', true) AS OBJECT<a DATE>)"
   } ]
 }
 
@@ -3792,9 +3923,10 @@ CREATE TEMPORARY FUNCTION object_return_reordered()
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"object(b, 1, a, x)\"",
     "srcType" : "\"OBJECT<b: INT NOT NULL, a: STRING NOT NULL>\"",
     "targetType" : "\"OBJECT<a: INT, b: STRING>\""
@@ -3907,9 +4039,10 @@ CREATE TEMPORARY FUNCTION object_return_struct()
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"named_struct(a, 1)\"",
     "srcType" : "\"STRUCT<a: INT NOT NULL>\"",
     "targetType" : "\"OBJECT<a: INT>\""
@@ -3930,9 +4063,10 @@ CREATE TEMPORARY FUNCTION struct_return_object()
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"object(a, 1)\"",
     "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
     "targetType" : "\"STRUCT<a: INT>\""
@@ -3968,9 +4102,10 @@ SELECT object_param(object('b', 1, 'a', 'x'))
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"object(b, 1, a, x)\"",
     "srcType" : "\"OBJECT<b: INT NOT NULL, a: STRING NOT NULL>\"",
     "targetType" : "\"OBJECT<a: BIGINT, b: STRING>\""
@@ -3990,9 +4125,10 @@ SELECT object_param(named_struct('a', 1, 'b', 'x'))
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"named_struct(a, 1, b, x)\"",
     "srcType" : "\"STRUCT<a: INT NOT NULL, b: STRING NOT NULL>\"",
     "targetType" : "\"OBJECT<a: BIGINT, b: STRING>\""
