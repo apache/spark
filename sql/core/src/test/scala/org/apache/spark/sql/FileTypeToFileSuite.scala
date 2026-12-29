@@ -440,6 +440,9 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
         Seq("create_file", "copy_file", "try_copy_file").foreach { name =>
           try {
             assert(sql(s"SHOW SYSTEM FUNCTIONS LIKE '$name'").collect().isEmpty)
+            assert(sql(s"SHOW FUNCTIONS LIKE '$name'").collect().isEmpty)
+            assert(intercept[AnalysisException](sql(s"DESCRIBE FUNCTION $name"))
+              .getCondition == "UNRESOLVED_ROUTINE")
             Seq(name, s"system.builtin.$name").foreach { call =>
               assert(intercept[AnalysisException](sql(s"SELECT $call('x')"))
                 .getCondition == "UNSUPPORTED_FILE_TYPE")
