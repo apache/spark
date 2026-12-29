@@ -2354,6 +2354,13 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     store
   }
 
+  private def assertNoLocks(store: BlockManager, blockId: BlockId): Unit = {
+    val info = store.blockInfoManager.get(blockId)
+    assert(info.isDefined)
+    assert(info.get.readerCount === 0)
+    assert(info.get.writerTask === BlockInfo.NO_WRITER)
+  }
+
   test("SPARK-62400: a disk read interrupted by ClosedByInterruptException keeps the block") {
     val blockId = RDDBlockId(0, 0)
     val store = putBlockWithFailingDiskRead(blockId, () => new ClosedByInterruptException())
@@ -2363,6 +2370,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(e.getCause.isInstanceOf[ClosedByInterruptException])
     assert(store.diskStore.contains(blockId), "an interrupted read must not delete the block")
     assert(store.getStatus(blockId).exists(_.isCached))
+    assertNoLocks(store, blockId)
   }
 
   test("SPARK-62400: an IO error while the task is interrupted keeps the block") {
@@ -2381,6 +2389,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     }
     assert(store.diskStore.contains(blockId), "a read failing during a task kill must keep it")
     assert(store.getStatus(blockId).exists(_.isCached))
+    assertNoLocks(store, blockId)
   }
 
   test("SPARK-62400: an IO error while the reading thread is interrupted keeps the block") {
@@ -2396,6 +2405,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     }
     assert(store.diskStore.contains(blockId), "a read failing on an interrupted thread keeps it")
     assert(store.getStatus(blockId).exists(_.isCached))
+    assertNoLocks(store, blockId)
   }
 
   test("SPARK-62400: isInterruptRelated classifies interrupt causes") {
