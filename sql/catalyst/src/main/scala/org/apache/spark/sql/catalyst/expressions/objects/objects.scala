@@ -2033,7 +2033,14 @@ case class AssertNestedNotNull(child: Expression, target: DataType, path: Seq[St
   override def dataType: DataType = AssertNestedNotNull.withNullabilityOf(child.dataType, target)
   // As for `AssertNotNull`, the optimizer must not fail for a value that no row needs.
   override def foldable: Boolean = false
-  override def nullable: Boolean = child.nullable
+  // The NOT NULL fields of `dataType` only hold once the check has run. If the value was not
+  // nullable, neither would such a field be, and `s.a IS NULL` would be replaced by `false`,
+  // without the check. A value that needs no check keeps its nullability, as the stored schema of a
+  // view or a streaming state can depend on it.
+  override lazy val nullable: Boolean = {
+    val unchecked = withoutRedundantCheck
+    (unchecked eq this) || unchecked.nullable
+  }
   override def nullIntolerant: Boolean = true
 
   final override val nodePatterns: Seq[TreePattern] = Seq(NULL_CHECK)
@@ -2045,6 +2052,22 @@ case class AssertNestedNotNull(child: Expression, target: DataType, path: Seq[St
 
   /** Throws an error if `value`, which is not NULL, has a NULL that `target` does not allow. */
   def check(value: Any): Unit = checkValue(value)
+
+  /**
+   * Returns an expression without the check if the type of the value, or the cast that converts it,
+   * rules out such a NULL. Otherwise returns this expression.
+   */
+  def withoutRedundantCheck: Expression = child match {
+    case c if DataType.equalsIgnoreCompatibleNullability(c.dataType, dataType) => c
+    // `SimplifyCasts` can then remove the cast if it only changes nullability. A TRY_CAST keeps
+    // the check: without it, a failure in a NOT NULL field would make the enclosing value NULL.
+    case c: Cast if !c.isTryCast && Cast.neverAddsNestedNull(c.child.dataType, dataType) =>
+      val cast = c.copy(dataType = dataType)
+      cast.copyTagsFrom(c)
+      // An ANSI cast can be stricter, e.g. for a VARIANT field.
+      if (cast.checkInputDataTypes().isSuccess) cast else this
+    case _ => this
+  }
 
   override protected def nullSafeEval(value: Any): Any = {
     check(value)

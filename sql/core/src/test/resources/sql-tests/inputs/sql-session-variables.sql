@@ -434,7 +434,7 @@ DECLARE OR REPLACE VARIABLE var1 MAP<STRUCT<a: INT NOT NULL>, INT>;
 SET VARIABLE var1 = map(named_struct('a', nullif(1, 2)), 1);
 SET VARIABLE var1 = map(named_struct('a', nullif(1, 1)), 1);
 
--- A TRY_CAST that fails in the field; the message names the column of the query
+-- A TRY_CAST that fails in the field; the message names the variable and the field
 DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1);
 SET VARIABLE (var1) =
   (SELECT try_cast(named_struct('a', id + 3000000000) AS STRUCT<a: INT>) FROM range(1));

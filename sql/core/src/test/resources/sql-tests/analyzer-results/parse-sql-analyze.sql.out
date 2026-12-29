@@ -291,3 +291,57 @@ Project [parse_sql(BEGIN
    END FOR;
  END, ANALYZE)#x]
 +- OneRowRelation
+
+
+-- !query
+SELECT parse_sql(
+'BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT NULL;
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END',
+ 'ANALYZE')
+-- !query analysis
+Project [parse_sql(BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT NULL;
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END, ANALYZE, null, null, null, null, null, null) AS parse_sql(BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT NULL;
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END, ANALYZE)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT parse_sql(
+'BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT named_struct(''a'', CAST(NULL AS INT));
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END',
+ 'ANALYZE')
+-- !query analysis
+Project [parse_sql(BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT named_struct('a', CAST(NULL AS INT));
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END, ANALYZE, null, null, null, null, null, null) AS parse_sql(BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT named_struct('a', CAST(NULL AS INT));
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END, ANALYZE)#x]
++- OneRowRelation

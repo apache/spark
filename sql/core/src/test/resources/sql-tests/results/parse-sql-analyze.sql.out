@@ -307,3 +307,47 @@ struct<parse_sql(BEGIN
  END, ANALYZE):string>
 -- !query output
 [{"start":1,"length":113,"parse_success":true,"statement_identifier":"BEGIN END","statement_code":-22,"analyze_success":true,"function_references":[["system","builtin","array"],["system","builtin","named_struct"]],"statements":[{"start":10,"length":20,"parse_success":true,"statement_identifier":"DECLARE VARIABLE","statement_code":-8,"analyze_success":true,"function_references":[["system","builtin","array"]]},{"start":44,"length":32,"parse_success":true,"statement_identifier":"SELECT","statement_code":21,"analyze_success":true,"function_references":[["system","builtin","named_struct"]],"select_list":[{"name":["s"],"type":{"name":"struct","fields":[{"name":"x","type":{"name":"int"},"nullable":false}]}}]},{"start":85,"length":11,"parse_success":true,"statement_identifier":"SELECT","statement_code":21,"analyze_success":true,"select_list":[{"name":["v"],"type":{"name":"array","element_type":{"name":"int"},"element_nullable":true}},{"name":["s"],"type":{"name":"struct","fields":[{"name":"x","type":{"name":"int"},"nullable":true}]}}]}]}]
+
+
+-- !query
+SELECT parse_sql(
+'BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT NULL;
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END',
+ 'ANALYZE')
+-- !query schema
+struct<parse_sql(BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT NULL;
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END, ANALYZE):string>
+-- !query output
+[{"start":1,"length":173,"parse_success":true,"statement_identifier":"BEGIN END","statement_code":-22,"analyze_success":true,"statements":[{"start":10,"length":46,"parse_success":true,"statement_identifier":"DECLARE VARIABLE","statement_code":-8,"analyze_success":true},{"start":61,"length":34,"parse_success":true,"statement_identifier":"DECLARE CURSOR","statement_code":-38,"analyze_success":true,"select_list":[{"name":["n"]}]},{"start":138,"length":7,"parse_success":true,"statement_identifier":"CLOSE CURSOR","statement_code":9,"analyze_success":true},{"start":150,"length":6,"parse_success":true,"statement_identifier":"OPEN","statement_code":53,"analyze_success":true,"select_list":[{"name":["n"],"type":{"name":"int"}}]},{"start":161,"length":7,"parse_success":true,"statement_identifier":"CLOSE CURSOR","statement_code":9,"analyze_success":true}]}]
+
+
+-- !query
+SELECT parse_sql(
+'BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT named_struct(''a'', CAST(NULL AS INT));
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END',
+ 'ANALYZE')
+-- !query schema
+struct<parse_sql(BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT named_struct('a', CAST(NULL AS INT));
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END, ANALYZE):string>
+-- !query output
+[{"start":1,"length":205,"parse_success":true,"statement_identifier":"BEGIN END","statement_code":-22,"analyze_success":false,"function_references":[["system","builtin","named_struct"]],"statements":[{"start":10,"length":78,"parse_success":true,"statement_identifier":"DECLARE VARIABLE","statement_code":-8,"analyze_success":true,"function_references":[["system","builtin","named_struct"]]},{"start":93,"length":34,"parse_success":true,"statement_identifier":"DECLARE CURSOR","statement_code":-38,"analyze_success":true,"select_list":[{"name":["n"]}]},{"start":170,"length":7,"parse_success":true,"statement_identifier":"CLOSE CURSOR","statement_code":9,"analyze_success":false,"error":{"errorClass":"CURSOR_NOT_FOUND","messageTemplate":"Cursor <cursorName> not found in the current scope.","sqlState":"42883","messageParameters":{"cursorName":"`c`"}}},{"start":182,"length":6,"parse_success":true,"statement_identifier":"OPEN","statement_code":53,"analyze_success":true,"select_list":[{"name":["n"],"type":{"name":"int"}}]},{"start":193,"length":7,"parse_success":true,"statement_identifier":"CLOSE CURSOR","statement_code":9,"analyze_success":true}]}]

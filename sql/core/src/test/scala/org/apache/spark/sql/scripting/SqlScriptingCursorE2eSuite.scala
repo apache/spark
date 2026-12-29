@@ -1293,6 +1293,36 @@ class SqlScriptingCursorE2eSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-63364: FETCH INTO of values whose type rules out a NULL in a NOT NULL field") {
+    // The type of the variable only allows more NULLs, so the value is stored as it is.
+    checkAnswer(
+      sql(
+        """
+          |BEGIN
+          |  DECLARE v = array(1);
+          |  DECLARE fetched ARRAY<INT>;
+          |  DECLARE cur CURSOR FOR SELECT sequence(1, 5);
+          |  OPEN cur;
+          |  FETCH cur INTO v;
+          |  SET fetched = v;
+          |  SET v = array(CAST(NULL AS INT));
+          |  SELECT fetched, v;
+          |END;""".stripMargin),
+      Row(Seq(1, 2, 3, 4, 5), Seq(null)))
+    // Only the cast is needed.
+    checkAnswer(
+      sql(
+        """
+          |BEGIN
+          |  DECLARE v ARRAY<STRUCT<a: BIGINT NOT NULL>>;
+          |  DECLARE cur CURSOR FOR SELECT transform(sequence(1, 3), x -> named_struct('a', x));
+          |  OPEN cur;
+          |  FETCH cur INTO v;
+          |  SELECT v;
+          |END;""".stripMargin),
+      Row(Seq(Row(1L), Row(2L), Row(3L))))
+  }
+
   test("SPARK-63364: FETCH INTO rejects a NULL in a field that is declared as NOT NULL") {
     def fetch(varType: String, query: String): DataFrame = sql(
       s"""

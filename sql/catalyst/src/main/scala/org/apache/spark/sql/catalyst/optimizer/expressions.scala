@@ -1927,20 +1927,11 @@ object NullPropagation extends Rule[LogicalPlan] {
 
       case AssertNotNull(c, _) if !c.nullable => c
 
-      case a @ AssertNestedNotNull(c, _, _)
-        if DataType.equalsIgnoreCompatibleNullability(c.dataType, a.dataType) => c
-      // `SimplifyCasts` can then remove the cast if it only changes nullability. A TRY_CAST keeps
-      // the check: without it, a failure in a NOT NULL field would make the enclosing value NULL.
-      case a @ AssertNestedNotNull(c: Cast, _, _)
-        if !c.isTryCast && Cast.neverAddsNestedNull(c.child.dataType, a.dataType) =>
-        val cast = c.copy(dataType = a.dataType)
-        cast.copyTagsFrom(c)
-        // An ANSI cast can be stricter, e.g. for a VARIANT field.
-        if (cast.checkInputDataTypes().isSuccess) cast else a
       // A value that fails the check must only fail at run time, if a row needs it.
       case a @ AssertNestedNotNull(Literal(value, _), _, _)
         if value == null || Try(a.check(value)).isSuccess =>
         Literal(value, a.dataType)
+      case a: AssertNestedNotNull => a.withoutRedundantCheck
 
       // For Coalesce, remove null literals.
       case e @ Coalesce(children) =>

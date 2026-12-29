@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.analysis.{AnalysisErrorAt, FakeLocalCatalog
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, CursorReference, Expression, GenericInternalRow, Literal, VariableReference}
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.DataTypeErrorsBase
 import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -154,14 +155,16 @@ case class FetchCursorExec(
   }
 
   /**
-   * Applies ANSI store assignment cast if source and target types differ.
+   * Applies ANSI store assignment cast if source and target types differ, other than that the
+   * target allows more NULLs.
    */
   private def applyCastIfNeeded(
       sourceValue: Any,
       source: Attribute,
       targetType: DataType,
       path: Seq[String]): Any = {
-    if (source.dataType == targetType) {
+    if (DataTypeUtils.sameType(source.dataType, targetType) &&
+        DataType.equalsIgnoreNameAndCompatibleNullability(source.dataType, targetType)) {
       sourceValue
     } else {
       val cast = Cast(
@@ -181,7 +184,11 @@ case class FetchCursorExec(
           case _ =>
         }
       }
-      AssertNestedNotNull.assign(targetType, path)(_ => cast).eval(InternalRow.empty)
+      val value = AssertNestedNotNull.assign(targetType, path)(_ => cast) match {
+        case a: AssertNestedNotNull => a.withoutRedundantCheck
+        case other => other
+      }
+      value.eval(InternalRow.empty)
     }
   }
 

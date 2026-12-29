@@ -562,6 +562,15 @@ class ConstantFoldingSuite extends PlanTest {
       CreateNamedStruct(Seq(Literal("v"), Cast(Literal(1), VariantType), Literal("a"), notNullInt))
     val variantCast = Cast(variantStruct, variantTarget.asNullable, Some("UTC"), ansiEnabled = true)
     assert(optimize(variantCast, variantTarget) == AssertNestedNotNull(variantCast, variantTarget))
+    // A cast from VARIANT returns NULL for a missing key, also if a config allows the target.
+    Seq(true, false).foreach { allowed =>
+      withSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key -> allowed.toString) {
+        val variant = AttributeReference("v", VariantType)()
+        val cast = Cast(variant, target.asNullable, Some("UTC"), ansiEnabled = true)
+        assert(cast.copy(dataType = target).checkInputDataTypes().isSuccess == allowed)
+        assert(optimize(cast) == AssertNestedNotNull(cast, target))
+      }
+    }
 
     // These can fail, which must only happen at run time.
     Seq(

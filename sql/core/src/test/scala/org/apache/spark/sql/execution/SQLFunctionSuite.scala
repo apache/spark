@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution
 import java.text.SimpleDateFormat
 import java.util.Locale
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.SQLFunctionExpression
@@ -877,6 +878,65 @@ class SQLFunctionSuite extends SharedSparkSession {
       // Here, the type allows NULL.
       assert(expressions("f_array(array(named_struct('a', nullif(i, 5))))")
         .exists(_.isInstanceOf[AssertNestedNotNull]))
+    }
+  }
+
+  test("SPARK-63364: a call that needs no check for nested NULLs keeps its nullability") {
+    withUserDefinedFunction("f" -> false) {
+      sql("CREATE FUNCTION f(s STRUCT<a: BIGINT NOT NULL>) " +
+        "RETURNS STRUCT<a: BIGINT NOT NULL> RETURN s")
+      def elementNullable(field: String): Boolean = {
+        val df = sql(s"SELECT array(f(named_struct('a', $field))) AS c FROM range(1, 2)")
+        checkAnswer(df, Row(Seq(Row(1L))))
+        df.schema.head.dataType.asInstanceOf[ArrayType].containsNull
+      }
+      // The stored schema of a view has this nullability.
+      assert(!elementNullable("id"))
+      assert(!elementNullable("CAST(id AS INT)"))
+      assert(elementNullable("nullif(id, 5)"))
+    }
+  }
+
+  test("SPARK-63364: a query that only tests a NOT NULL field for NULL runs the check") {
+    withUserDefinedFunction("is_null" -> true, "is_not_null" -> true, "f_result" -> true,
+        "f_table" -> true) {
+      sql("CREATE TEMPORARY FUNCTION is_null(s STRUCT<a: INT NOT NULL>) " +
+        "RETURNS BOOLEAN RETURN s.a IS NULL")
+      sql("CREATE TEMPORARY FUNCTION is_not_null(s STRUCT<a: INT NOT NULL>) " +
+        "RETURNS BOOLEAN RETURN s.a IS NOT NULL")
+      sql("CREATE TEMPORARY FUNCTION f_result(x INT) " +
+        "RETURNS STRUCT<a: INT NOT NULL> RETURN named_struct('a', x)")
+      sql("CREATE TEMPORARY FUNCTION f_table(x INT) " +
+        "RETURNS TABLE(s STRUCT<a: INT NOT NULL>) RETURN SELECT named_struct('a', x)")
+      withTempView("null_view") {
+        sql("CREATE TEMPORARY VIEW null_view AS " +
+          "SELECT nullif(CAST(id AS INT), 0) AS i FROM range(3)")
+        // The query, the name shown in the error, and the result for the rows without a NULL.
+        Seq(
+          ("SELECT is_null(named_struct('a', i)) FROM null_view", "s", Seq(Row(false), Row(false))),
+          ("SELECT is_not_null(named_struct('a', i)) FROM null_view", "s",
+            Seq(Row(true), Row(true))),
+          ("SELECT f_result(i).a IS NULL FROM null_view", "f_result", Seq(Row(false), Row(false))),
+          ("SELECT count(f_result(i).a) FROM null_view", "f_result", Seq(Row(2))),
+          ("SELECT f.s.a FROM null_view, LATERAL f_table(i) f WHERE f.s.a IS NULL", "s", Nil)
+        ).foreach { case (query, name, expected) =>
+          checkError(
+            exception = intercept[SparkRuntimeException](sql(query).collect()),
+            condition = "NOT_NULL_ASSERT_VIOLATION",
+            parameters = Map("walkedTypePath" -> s"\n$name\na\n"))
+          val withoutNull = query.replace("null_view", "(SELECT * FROM null_view WHERE i > 0)")
+          checkAnswer(sql(withoutNull), expected)
+        }
+      }
+      Seq("is_null", "is_not_null").foreach { f =>
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql(s"SELECT $f(named_struct('a', CAST(NULL AS INT)))").collect()
+          },
+          condition = "NOT_NULL_ASSERT_VIOLATION",
+          parameters = Map("walkedTypePath" -> "\ns\na\n"))
+      }
+      checkAnswer(sql("SELECT is_null(named_struct('a', 1)), is_not_null(NULL)"), Row(false, false))
     }
   }
 

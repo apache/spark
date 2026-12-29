@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.{SqlScriptingContextManager, TableIdentifie
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog.{HiveTableRelation, SessionCatalog}
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext}
 import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUtils}
@@ -711,6 +712,8 @@ object ParseSqlResult {
                   case _: Literal => true
                   case c: Cast if c.child.isInstanceOf[Literal] =>
                     Cast.canUpCast(c.child.dataType, c.dataType)
+                  // A NULL has no nested fields to check.
+                  case AssertNestedNotNull(Cast(Literal(null, _), _, _, _), _, _) => true
                   case _ => false
                 }
               case _ => inSafeHeader = false
