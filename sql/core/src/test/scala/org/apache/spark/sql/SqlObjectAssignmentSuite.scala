@@ -18,6 +18,7 @@
 package org.apache.spark.sql
 
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.encoders.{ExamplePoint, ExamplePointUDT}
 import org.apache.spark.sql.catalyst.expressions.{ArrayTransform, CodegenObjectFactoryMode, CreateObjectValue, Expression, UnwrapUDT}
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
@@ -1352,6 +1353,75 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62181: an assignment rejects a NULL that the type of the value rules out") {
+    // A cast of STRING to INTERVAL and a UDF can return NULL for a field declared as NOT NULL.
+    // `b` is only nullable in the type of the value, so that the assignment needs a check.
+    def lie(fieldA: StructField, a: Any): Unit = {
+      val schema = new StructType().add(fieldA).add("b", IntegerType)
+      val function: UDF1[Int, Row] = b => Row(a, b)
+      spark.udf.register("lie", function, schema)
+    }
+    val structType = "STRUCT<a: %s NOT NULL, b: INT%s>"
+    val objectType = "STRUCT<o: OBJECT<a %s NOT NULL>, b: INT%s>"
+    val attribute = StructField("a", IntegerType, nullable = false)
+    // Whether OBJECT is enabled, the declared type, its UDF, and the path of the NULL.
+    val cases = Seq[(Boolean, String, String, () => Unit, Seq[String])](
+      (false, structType, "named_struct('a', 'bad', 'b', nullif(1, %s))",
+        () => lie(attribute, null), Seq("a")),
+      (true, objectType, "named_struct('o', object('a', 'bad'), 'b', nullif(1, %s))",
+        () => lie(StructField("o", SqlObjectType(Array(attribute))), Row(null)), Seq("o", "a")))
+    val source = "FROM VALUES (7) AS t(id)"
+    def setVariable(statement: String => String)(dataType: String, value: String): Unit = {
+      sql(s"DECLARE OR REPLACE VARIABLE v $dataType")
+      sql(statement(value.format("id")))
+    }
+    // How to assign a value, and the name of the assigned value in the error.
+    val assignments = Seq[(String, Seq[String], (String, String) => Unit)](
+      ("DECLARE", Nil, (dataType, value) =>
+        sql(s"DECLARE OR REPLACE VARIABLE v $dataType DEFAULT ${value.format("7")}")),
+      ("SET", Seq("v"), setVariable(value => s"SET VAR (v) = (SELECT $value $source)")),
+      ("EXECUTE IMMEDIATE", Seq("v"),
+        setVariable(value => s"""EXECUTE IMMEDIATE "SELECT $value $source" INTO v""")),
+      ("function argument", Seq("v"), (dataType, value) => {
+        sql(s"CREATE OR REPLACE TEMPORARY FUNCTION f(v $dataType) RETURNS STRING " +
+          "RETURN CAST(v AS STRING)")
+        sql(s"SELECT f(${value.format("id")}) $source").collect()
+      }),
+      ("function result", Seq("f"), (dataType, value) => {
+        sql(s"CREATE OR REPLACE TEMPORARY FUNCTION f(id INT) RETURNS $dataType " +
+          s"RETURN ${value.format("id")}")
+        sql(s"SELECT CAST(f(id) AS STRING) $source").collect()
+      }))
+
+    withUserDefinedFunction("f" -> true, "lie" -> true) {
+      for {
+        (objectEnabled, declared, value, registerUdf, path) <- cases
+        (name, root, assign) <- assignments
+      } withClue(s"$name of $declared: ") {
+        withSQLConf(
+            SQLConf.OBJECT_TYPE_ENABLED.key -> objectEnabled.toString,
+            SQLConf.ANSI_ENABLED.key -> "true") {
+          registerUdf()
+          val cast = s"CAST($value AS ${declared.format("INTERVAL", "")})"
+          assertNullRejected(root ++ path: _*) {
+            assign(declared.format("INTERVAL", " NOT NULL"), cast)
+          }
+          assertNullRejected(root ++ path: _*) {
+            assign(declared.format("INT", " NOT NULL"), "lie(%s)")
+          }
+          if (name == "SET") {
+            // This assigns the result of a scalar subquery.
+            assertNullRejected(root ++ path: _*) {
+              setVariable(value => s"SET VAR v = (SELECT $value $source)")(
+                declared.format("INTERVAL", " NOT NULL"), cast)
+            }
+          }
+        }
+      }
+      sql("DROP TEMPORARY VARIABLE v")
+    }
+  }
+
   test("SPARK-62181: a LEGACY INSERT of a VARIANT checks the NOT NULL attributes of an OBJECT") {
     val notNull = "OBJECT<a INT NOT NULL>"
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
@@ -1380,14 +1450,15 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
                 assertNullRejected("v" +: path: _*)(insert(dataType, json.format("null")))
               }
             }
-            // The fields of a STRUCT keep their behavior, with and without an OBJECT next to them.
+            // The fields of a STRUCT are not checked, with and without an OBJECT next to them.
             val plain = "STRUCT<p: INT NOT NULL>"
             val mixed = s"STRUCT<p: INT NOT NULL, o: $notNull>"
             if (allowed) {
               assert(insert(mixed, "{\"p\":1,\"o\":{\"a\":2}}") === Row(Row(1, Row(2))))
               assertNullRejected("v", "o", "a")(insert(mixed, "{\"p\":1,\"o\":{}}"))
-              assert(insert(mixed, "{\"o\":{\"a\":2}}").getStruct(0).get(0) ===
-                insert(plain, "{}").getStruct(0).get(0))
+              // What a NULL in such a field is stored as is undefined.
+              insert(plain, "{}")
+              assert(insert(mixed, "{\"o\":{\"a\":2}}").getStruct(0).getStruct(1) === Row(2))
             } else {
               Seq(plain, mixed).foreach { dataType =>
                 assertCondition("DATATYPE_MISMATCH.CAST_VARIANT_TO_NON_NULLABLE_TARGET") {

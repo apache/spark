@@ -1054,7 +1054,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
   /**
    * Casts a value to the type of its column. An OBJECT is cast as one value, and so is a VARIANT
    * to a type that contains an OBJECT. So this also checks for a NULL in a NOT NULL attribute,
-   * under every store assignment policy, unless the types rule out such a NULL.
+   * under every store assignment policy, unless the types rule out such a NULL. What is outside of
+   * an OBJECT is not checked here.
    */
   private def castNullChecked(
       expr: Expression,
@@ -1067,7 +1068,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         (direct.resolved && Cast.neverAddsNestedNull(expr.dataType, expectedType))) {
       direct
     } else {
-      AssertNestedNotNull(cast(expr, nullableType, conf, colPath.quoted), expectedType, colPath)
+      val target = AssertNestedNotNull.withNullableFields(expectedType)
+      AssertNestedNotNull(cast(expr, nullableType, conf, colPath.quoted), target, colPath)
     }
   }
 

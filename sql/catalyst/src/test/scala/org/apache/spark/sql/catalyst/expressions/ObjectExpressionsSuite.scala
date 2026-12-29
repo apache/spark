@@ -382,7 +382,8 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       .add("a", ArrayType(new StructType().add("x", IntegerType, nullable = false)))
       .add("m", MapType(StringType, ArrayType(IntegerType, containsNull = false)))
       .add("k", MapType(new StructType().add("x", IntegerType, nullable = false), IntegerType))
-    val nullableTarget = target.asNullable
+    val nullableTarget = AssertNestedNotNull.withNullableFields(target)
+    assert(nullableTarget == target.asNullable)
 
     def assertNotNull(value: Any): Expression = {
       val literal = Literal.create(value, nullableTarget)
