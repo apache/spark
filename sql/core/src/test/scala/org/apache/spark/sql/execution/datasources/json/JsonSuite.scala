@@ -4088,6 +4088,23 @@ abstract class JsonSuite
     }
   }
 
+  test("SPARK-63431: filter pushdown with binary values that fail to decode") {
+    // A one-character Base64 value fails to decode in the middle of its token.
+    val records = Seq(
+      """{"id":1,"payload":"A"}""",
+      """{"id":2,"payload":"QQ==","s":"B"}""",
+      """{"id":3,"arr":["A"],"s":"C"}""",
+      """{"id":4,"st":{"b":"A"},"s":"D"}""")
+    val filters = Seq("id IS NULL", "id = 2", "s = 'C' OR id IS NULL", "payload IS NOT NULL")
+    val schema = "id INT, payload BINARY, arr ARRAY<BINARY>, st STRUCT<b: BINARY>, s STRING"
+    checkFilterPushdownMatchesFullRead(records, schema, filters)
+    checkFilterPushdownMatchesFullRead(
+      records,
+      s"$schema, _corrupt_record STRING",
+      filters :+ "_corrupt_record IS NOT NULL",
+      modes = Seq("PERMISSIVE"))
+  }
+
   test("SPARK-63431: filter pushdown with values that fail to convert") {
     val records = Seq(
       """{"id":1,"s":"A","t":"2020-01-01T00:00:00","d":"2020-01-01","st":{"x":1}}""",

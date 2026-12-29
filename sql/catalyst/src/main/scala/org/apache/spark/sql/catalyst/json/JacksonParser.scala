@@ -138,6 +138,17 @@ class JacksonParser(
     options.parseMode != FailFastMode &&
     SQLConf.get.legacyTimeParserPolicy != LegacyBehaviorPolicy.EXCEPTION
 
+  // Whether a value of this type can be skipped instead of converted. These types are read from
+  // the current token only: a value that fails to convert leaves the parser where skipping it
+  // does, or has a syntax error that skipping finds too. A binary value, which can be nested in
+  // the other types, is decoded from the input as it is read, so one that fails to decode can
+  // leave the parser inside its token and make the rest of the record malformed.
+  private def canSkipConversion(dataType: DataType): Boolean = dataType match {
+    case BooleanType | _: NumericType | _: StringType | _: DatetimeType | _: AnsiIntervalType |
+        CalendarIntervalType | UuidType | NullType => true
+    case _ => false
+  }
+
   // Whether the root converter skipped values of the record that `parse` is parsing.
   private var skippedValuesOfRecord = false
 
@@ -660,7 +671,7 @@ class JacksonParser(
     while (nextUntil(parser, JsonToken.END_OBJECT)) {
       schema.getFieldIndex(parser.currentName) match {
         case Some(index) if filterFailed && skipUnfilteredFieldsOfFailedRows &&
-            !jsonFilters.get.isReferenced(index) =>
+            !jsonFilters.get.isReferenced(index) && canSkipConversion(schema(index).dataType) =>
           // Skipping still tokenizes the value, so a syntax error in it is not missed.
           skippedValuesOfRecord = true
           parser.skipChildren()
