@@ -502,13 +502,15 @@ sealed abstract class FrameLessOffsetWindowFunction
   // The result is a value of `input` or of `default`, so a field, an array element or a map value
   // in it is nullable if it is nullable in either of them. The types differ if `default` is NULL,
   // or before it is cast to the type of `input`.
-  override def dataType: DataType = {
+  @transient private lazy val resultType: DataType = {
     if (DataType.equalsStructurally(input.dataType, default.dataType, ignoreNullability = true)) {
       StructType.unionLikeMerge(input.dataType, default.dataType)
     } else {
       input.dataType
     }
   }
+
+  override def dataType: DataType = resultType
 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(AnyDataType, IntegerType, TypeCollection(input.dataType, NullType))

@@ -956,18 +956,20 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
     }
 
     // Only the nullability of the type changes, not the names and the metadata.
-    val comment = new MetadataBuilder().putString("comment", "c").build()
-    val value = $"id".cast(LongType).as("a", comment)
-    val df = spark.range(2).select(
-      lag(functions.struct(value), 1, functions.struct(lit(null).cast(LongType).as("A")))
-        .over(Window.orderBy($"id")).as("r"))
-    assert(df.schema.head.dataType ===
-      new StructType().add("a", LongType, nullable = true, comment))
-    checkAnswer(df.selectExpr("r.a", "r.a IS NULL"), Seq(Row(null, true), Row(0L, false)))
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val comment = new MetadataBuilder().putString("comment", "c").build()
+      val value = $"id".cast(LongType).as("a", comment)
+      val df = spark.range(2).select(
+        lag(functions.struct(value), 1, functions.struct(lit(null).cast(LongType).as("A")))
+          .over(Window.orderBy($"id")).as("r"))
+      assert(df.schema.head.dataType ===
+        new StructType().add("a", LongType, nullable = true, comment))
+      checkAnswer(df.selectExpr("r.a", "r.a IS NULL"), Seq(Row(null, true), Row(0L, false)))
+    }
 
     // `right("b")` is not nullable, and only becomes so by the outer join. Without the additions,
-    // the structs would keep the Dataset id in the metadata of the columns, which `CleanupAliases`
-    // removes, and the validation of its result would fail.
+    // `CleanupAliases` would remove the aliases in the structs, whose fields then take the Dataset
+    // id from the metadata of the column references, and the validation of its result would fail.
     val left = spark.range(2).toDF("id")
     val right = spark.range(5, 7).select($"id".as("k"), $"id".as("b"))
     val joined = left.join(right, left("id") === right("k"), "left").select(
