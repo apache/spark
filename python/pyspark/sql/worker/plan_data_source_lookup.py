@@ -17,7 +17,7 @@
 
 import json
 from collections.abc import Sequence
-from typing import IO, Any, Dict, List, Optional, Type
+from typing import IO, Any, Dict, List, Type
 
 from pyspark.errors import PySparkAssertionError
 from pyspark.logger.worker_io import capture_outputs
@@ -79,20 +79,33 @@ class LookupContractViolation(Exception):
         self.parameters = parameters
 
     @staticmethod
-    def of_result(
-        method: str, value: Any, expected: str, actual: Optional[str] = None
-    ) -> "LookupContractViolation":
+    def of_result(method: str, value: Any, expected: str) -> "LookupContractViolation":
         """
-        The violation of a method that returned `None`, or a value of the wrong type. `actual`
-        describes the type of `value`, by default its name.
+        The violation of a method that returned `None`, or a value of the wrong type. `expected`
+        is the name of the type that the method must return.
         """
         if value is None:
             return LookupContractViolation("NULL_RESULT", {"method": method})
         return LookupContractViolation(
             "INVALID_RESULT_TYPE",
+            {"method": method, "type": type(value).__name__, "expected": expected},
+        )
+
+    @staticmethod
+    def of_element(
+        method: str, value: Any, element: Any, expected: str
+    ) -> "LookupContractViolation":
+        """
+        The violation of a method that returned a collection with an element of the wrong type.
+        `element` is the first such element, the only one that is reported. `expected` is the name
+        of the type that the method must return.
+        """
+        return LookupContractViolation(
+            "INVALID_RESULT_ELEMENT_TYPE",
             {
                 "method": method,
-                "type": actual if actual is not None else type(value).__name__,
+                "type": type(value).__name__,
+                "elementType": type(element).__name__,
                 "expected": expected,
             },
         )
@@ -125,7 +138,7 @@ def select_lookup_predicates(reader: DataSourceLookupReader, candidates: List[Fi
     only up to its first repeated position, which the JVM then reports.
     """
     method = "DataSourceLookupReader.selectLookupPredicates()"
-    expected = "a sequence of ints"
+    expected = "Sequence[int]"
     offered = list(candidates)
     selected = reader.selectLookupPredicates(candidates)
     if not isinstance(selected, Sequence):
@@ -133,12 +146,7 @@ def select_lookup_predicates(reader: DataSourceLookupReader, candidates: List[Fi
     for position in selected:
         # A bool is an int in Python, but never a meaningful position.
         if not isinstance(position, int) or isinstance(position, bool):
-            raise LookupContractViolation.of_result(
-                method,
-                selected,
-                expected,
-                f"{type(selected).__name__} holding {type(position).__name__}",
-            )
+            raise LookupContractViolation.of_element(method, selected, position, expected)
     if len(selected) > 0:
         check_candidates_unchanged(offered, candidates)
     # The positions refer to the offered candidates, not to any that the reader appended.
@@ -180,7 +188,7 @@ def max_parameter_rows_per_request(reader: DataSourceLookupReader) -> int:
     # A bool is an int in Python, but never a meaningful number of rows.
     if not isinstance(max_rows, int) or isinstance(max_rows, bool):
         raise LookupContractViolation.of_result(
-            "DataSourceLookupReader.maxParameterRowsPerRequest()", max_rows, "an int"
+            "DataSourceLookupReader.maxParameterRowsPerRequest()", max_rows, "int"
         )
     return min(max(max_rows, INT_MIN), INT_MAX)
 
@@ -252,7 +260,7 @@ def _main(infile: IO, outfile: IO) -> None:
             reader = data_source.lookupReader(schema=schema)
             if not isinstance(reader, DataSourceLookupReader):
                 raise LookupContractViolation.of_result(
-                    "DataSource.lookupReader()", reader, "a DataSourceLookupReader"
+                    "DataSource.lookupReader()", reader, "DataSourceLookupReader"
                 )
 
             # Do not silently ignore a pushFilters method while filter pushdown is disabled.
