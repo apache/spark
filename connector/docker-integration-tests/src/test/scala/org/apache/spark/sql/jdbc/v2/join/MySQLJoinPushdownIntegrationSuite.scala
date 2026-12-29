@@ -49,4 +49,28 @@ class MySQLJoinPushdownIntegrationSuite
   override def dataPreparation(connection: Connection): Unit = {
     super.dataPreparation()
   }
+
+  override protected def supportsConflictingCollationJoin: Boolean = true
+
+  override protected def prepareConflictingCollationJoin(): (String, String) = {
+    withConnection { conn =>
+      Seq(
+        "CREATE DATABASE COLLATION_UCI DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci",
+        "CREATE DATABASE COLLATION_GCI DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci",
+        "CREATE TABLE COLLATION_UCI.T (ID INT, NAME VARCHAR(20))",
+        "CREATE TABLE COLLATION_GCI.T (ID INT, NAME VARCHAR(20))",
+        "INSERT INTO COLLATION_UCI.T VALUES (1, 'a'), (2, 'B'), (3, 'c')",
+        "INSERT INTO COLLATION_GCI.T VALUES (2, 'B'), (3, 'c'), (4, 'd')"
+      ).foreach(conn.prepareStatement(_).executeUpdate())
+    }
+    val sqlQuery =
+      s"""
+         |SELECT a.ID, b.ID FROM $catalogName.COLLATION_UCI.T a
+         |JOIN $catalogName.COLLATION_GCI.T b ON a.NAME = b.NAME
+         |""".stripMargin
+    val remoteQuery =
+      "SELECT a.ID, b.ID FROM COLLATION_UCI.T a " +
+        "JOIN COLLATION_GCI.T b ON a.NAME = b.NAME"
+    (sqlQuery, remoteQuery)
+  }
 }
