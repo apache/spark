@@ -51,9 +51,8 @@ public interface SupportsPushDownVariantExtractions extends ScanBuilder {
    * {@code castErrorFor} value names its paired data field in that same output struct.
    * <p>
    * Implementations may still reject individual extractions via
-   * {@link #pushVariantExtractions(VariantExtraction[])}. However, for any data extraction that has
-   * a cast-error companion, accepting the data extraction requires accepting its companion
-   * extraction as well. Accepting only one side of the pair is invalid because Spark rewrites the
+   * {@link #pushVariantExtractions(VariantExtraction[])}. A data extraction and its cast-error
+   * companion belong to the same variant column, so Spark pushes both or neither: it rewrites the
    * consumed expression as a combined value/companion access.
    * <p>
    * A scan that supports this must preserve the companion metadata and populate the companion
@@ -75,7 +74,7 @@ public interface SupportsPushDownVariantExtractions extends ScanBuilder {
    * element indicates whether the corresponding extraction was accepted:
    * <ul>
    *   <li>true: The extraction will be handled by the data source, unless a later call leaves it
-   *       out</li>
+   *       out or rejects it</li>
    *   <li>false: The extraction will be handled by Spark after reading</li>
    * </ul>
    * <p>
@@ -83,8 +82,9 @@ public interface SupportsPushDownVariantExtractions extends ScanBuilder {
    * extractions of a variant column, which are the ones with the same
    * {@link VariantExtraction#columnName()}, only when all of them are accepted, and handles every
    * extraction of any other variant column after reading. When a data source accepts some
-   * extractions and rejects others, Spark calls this method again with only the extractions it
-   * still pushes, possibly none, and those replace the extractions of the earlier call.
+   * extractions of a variant column and rejects others, Spark calls this method again with the
+   * extractions of the variant columns that were accepted in full, possibly none. The answers of
+   * that call replace the answers of the earlier one.
    *
    * @param extractions Array of variant extractions, one per field extraction operation
    * @return Boolean array indicating which extractions were accepted (same length as input)

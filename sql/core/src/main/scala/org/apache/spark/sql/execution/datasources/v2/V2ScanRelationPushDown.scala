@@ -657,29 +657,51 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       return originalPlan
     }
 
-    // The extractions of a variant column are pushed only when the builder accepts all of them.
-    // Spark evaluates a rejected extraction from the variant value, and the scan does not return
-    // that value for a column whose type is rewritten. After a call that accepts some extractions
-    // and rejects others, the builder is called again with the extractions of the columns that it
-    // accepted in full, which replace the ones of the earlier call.
+    // A variant column is pushed only when the builder accepts all of its extractions. Spark
+    // evaluates a rejected extraction from the variant value, and a column whose type is rewritten
+    // holds that value only when the query also requests it. So an extraction that the builder
+    // accepted is withdrawn when it rejected another one of the same column: the builder is called
+    // again with the extractions of the columns that it accepted in full, which replace the ones
+    // of the earlier call.
     var pushedExtractions = extractionInfo
-    var pushedResults = builder.pushVariantExtractions(pushedExtractions.map(_._1).toArray)
-    while (pushedResults.contains(true) && pushedResults.contains(false)) {
-      val rejectedColumns = pushedExtractions.zip(pushedResults).collect {
-        case ((_, topAttr, pathToVariant), false) => (topAttr.exprId, pathToVariant)
-      }.toSet
-      rejectedColumns.foreach { case (attrId, pathToVariant) =>
-        variants.mapping(attrId).remove(pathToVariant)
+    var rejectedAny = false
+    var withdrawn = true
+    while (withdrawn) {
+      val accepted = builder.pushVariantExtractions(pushedExtractions.iterator.map(_._1).toArray)
+      val acceptedColumns = mutable.HashSet.empty[(ExprId, Seq[Int])]
+      val rejectedColumns = mutable.HashSet.empty[(ExprId, Seq[Int])]
+      pushedExtractions.iterator.zipWithIndex.foreach { case ((_, topAttr, pathToVariant), i) =>
+        val column = (topAttr.exprId, pathToVariant)
+        // A flag that the builder did not return counts as a rejection.
+        if (i < accepted.length && accepted(i)) {
+          acceptedColumns += column
+        } else {
+          rejectedColumns += column
+        }
       }
-      variants.mapping.filterInPlace { case (_, pathToFields) => pathToFields.nonEmpty }
-      pushedExtractions = pushedExtractions.filterNot { case (_, topAttr, pathToVariant) =>
-        rejectedColumns.contains((topAttr.exprId, pathToVariant))
+      withdrawn = rejectedColumns.exists(acceptedColumns.contains)
+      if (rejectedColumns.nonEmpty) {
+        rejectedAny = true
+        pushedExtractions = pushedExtractions.filterNot { case (_, topAttr, pathToVariant) =>
+          rejectedColumns.contains((topAttr.exprId, pathToVariant))
+        }
       }
-      pushedResults = builder.pushVariantExtractions(pushedExtractions.map(_._1).toArray)
     }
-    if (!pushedResults.contains(true)) {
+    if (pushedExtractions.isEmpty) {
       sHolder.pushedVariants = Some(new VariantInRelation())
       return originalPlan
+    }
+    if (rejectedAny) {
+      // `variants` rewrites the types and the expressions of the plan, so it keeps only the
+      // variant columns that are pushed: the scan returns every other one as a variant, including
+      // a column that has no extraction to offer.
+      val pushedColumns = pushedExtractions.iterator.map { case (_, topAttr, pathToVariant) =>
+        (topAttr.exprId, pathToVariant)
+      }.toSet
+      variants.mapping.foreach { case (attrId, pathToFields) =>
+        pathToFields.filterInPlace { case (path, _) => pushedColumns.contains((attrId, path)) }
+      }
+      variants.mapping.filterInPlace { case (_, pathToFields) => pathToFields.nonEmpty }
     }
 
     val pushedColumnNames = pushedExtractions.map(_._2.name).toSet
