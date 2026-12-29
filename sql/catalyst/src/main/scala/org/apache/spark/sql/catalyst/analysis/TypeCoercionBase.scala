@@ -195,7 +195,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
             if s.childrenResolved &&
             left.output.length == right.output.length && needsCoercion(s) =>
           val newChildren: Seq[LogicalPlan] = withOrigin(s.origin) {
-            buildNewChildrenWithWiderTypes(left :: right :: Nil)
+            buildNewChildrenWithWiderTypes(s)
           }
           if (newChildren.isEmpty) {
             s -> Nil
@@ -209,7 +209,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
             if s.childrenResolved &&
             left.output.length == right.output.length && needsCoercion(s) =>
           val newChildren: Seq[LogicalPlan] = withOrigin(s.origin) {
-            buildNewChildrenWithWiderTypes(left :: right :: Nil)
+            buildNewChildrenWithWiderTypes(s)
           }
           if (newChildren.isEmpty) {
             s -> Nil
@@ -224,7 +224,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
             s.children.forall(_.output.length == s.children.head.output.length) &&
             needsCoercion(s) =>
           val newChildren: Seq[LogicalPlan] = withOrigin(s.origin) {
-            buildNewChildrenWithWiderTypes(s.children, isUnion = true)
+            buildNewChildrenWithWiderTypes(s, isUnion = true)
           }
           if (newChildren.isEmpty) {
             s -> Nil
@@ -242,12 +242,15 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
           // this point the UnionLoopRefs inside the recursion are already resolved with the
           // narrower anchor type. Only OBJECT attributes of the anchor can become nullable, as
           // they are nullable in the UnionLoopRefs.
-          val targetTypes = s.anchor.output.zip(s.recursion.output).map { case (anchor, attr) =>
-            val widerType = findWiderColumnType(anchor.dataType, attr.dataType)
-            if (!widerType.exists(isRecursiveCteType(_, anchor.dataType))) {
-              throw cannotMergeIncompatibleDataTypesError(anchor.dataType, attr.dataType)
-            }
-            widerType
+          val columns = s.anchor.output.zip(s.recursion.output).zip(columnsToCoerce(s))
+          val targetTypes = columns.map {
+            case ((anchor, attr), true) =>
+              val widerType = findWiderUnionColumnType(anchor.dataType, attr.dataType)
+              if (!widerType.exists(isRecursiveCteType(_, anchor.dataType))) {
+                throw cannotMergeIncompatibleDataTypesError(anchor.dataType, attr.dataType)
+              }
+              widerType
+            case _ => None
           }
           s.copy(
             anchor = widenTypes(s.anchor, targetTypes, isUnion = true),
@@ -255,11 +258,16 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       }
     }
 
-    private def needsCoercion(plan: LogicalPlan): Boolean = {
-      !plan.resolved || plan.children.tail.exists { child =>
-        plan.children.head.output.zip(child.output).exists { case (l, r) =>
-          needsNullabilityCast(l.dataType, r.dataType)
-        }
+    private def needsCoercion(plan: LogicalPlan): Boolean =
+      !plan.resolved || columnsToCoerce(plan).contains(true)
+
+    /**
+     * For each column, whether it is cast to the common type of the children. If the operator is
+     * resolved, columns that need no cast stay as they are when another one needs it.
+     */
+    private def columnsToCoerce(plan: LogicalPlan): Seq[Boolean] = {
+      plan.children.map(_.output.map(_.dataType)).transpose.map { types =>
+        !plan.resolved || types.tail.exists(needsNullabilityCast(types.head, _))
       }
     }
 
@@ -271,9 +279,9 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
      */
     private[analysis] def needsNullabilityCast(left: DataType, right: DataType): Boolean =
       !DataType.equalsStructurally(left, right, ignoreNullability = true) &&
-        findWiderColumnType(left, right).isDefined
+        findWiderUnionColumnType(left, right).isDefined
 
-    private def hasObject(dataType: DataType): Boolean =
+    private[analysis] def hasObject(dataType: DataType): Boolean =
       dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
 
     /**
@@ -285,12 +293,31 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
     private[analysis] def findWiderColumnType(left: DataType, right: DataType): Option[DataType] = {
       (left, right) match {
         case (SqlObjectType(l), SqlObjectType(r)) =>
-          findTypeForComplex(StructType(l), StructType(r), findWiderColumnType).collect {
-            case StructType(fields) => SqlObjectType(fields)
+          // Names that only match by ignoring the case can belong to attributes at other positions.
+          if (Cast.haveSameNamesInOrder(l, r, conf.caseSensitiveAnalysis)) {
+            findTypeForComplex(StructType(l), StructType(r), findWiderColumnType).collect {
+              case StructType(fields) => SqlObjectType(fields)
+            }
+          } else {
+            None
           }
         case _ =>
           findWiderTypeForTwo(left, right)
             .orElse(findTypeForComplex(left, right, findWiderColumnType))
+      }
+    }
+
+    /**
+     * Like `findWiderColumnType`, but for a UNION, which also accepts STRUCTs with different field
+     * names if nothing but nullability has to be widened. It uses the names of the first one.
+     */
+    private[analysis] def findWiderUnionColumnType(
+        left: DataType,
+        right: DataType): Option[DataType] = {
+      findWiderColumnType(left, right).orElse {
+        Option.when(hasObject(left) && Union.areTypesCompatible(left, right)) {
+          StructType.unionLikeMerge(left, right)
+        }
       }
     }
 
@@ -313,14 +340,16 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
 
     /** Build new children with the widest types for each attribute among all the children */
     private def buildNewChildrenWithWiderTypes(
-        children: Seq[LogicalPlan],
+        plan: LogicalPlan,
         isUnion: Boolean = false): Seq[LogicalPlan] = {
+      val children = plan.children
       require(children.forall(_.output.length == children.head.output.length))
 
       // Get a sequence of data types, each of which is the widest type of this specific attribute
       // in all the children
       val targetTypes: Seq[Option[DataType]] =
-        getWidestTypes(children, attrIndex = 0, mutable.Queue[Option[DataType]]())
+        getWidestTypes(children, attrIndex = 0, mutable.Queue[Option[DataType]](), isUnion)
+          .zip(columnsToCoerce(plan)).map { case (dt, coerce) => dt.filter(_ => coerce) }
 
       if (targetTypes.exists(_.isDefined)) {
         // Add an extra Project if the targetTypes are different from the original types.
@@ -334,7 +363,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
     @tailrec private def getWidestTypes(
         children: Seq[LogicalPlan],
         attrIndex: Int,
-        castedTypes: mutable.Queue[Option[DataType]]): Seq[Option[DataType]] = {
+        castedTypes: mutable.Queue[Option[DataType]],
+        isUnion: Boolean): Seq[Option[DataType]] = {
       // Return the result after the widen data types have been found for all the children
       if (attrIndex >= children.head.output.length) return castedTypes.toSeq
 
@@ -342,13 +372,15 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       val types = children.map(_.output(attrIndex).dataType)
       val widenTypeOpt = if (types.exists(hasObject)) {
         types.foldLeft[Option[DataType]](Some(NullType)) { (widened, dataType) =>
-          widened.flatMap(findWiderColumnType(_, dataType))
+          widened.flatMap { w =>
+            if (isUnion) findWiderUnionColumnType(w, dataType) else findWiderColumnType(w, dataType)
+          }
         }
       } else {
         findWiderCommonType(types)
       }
       castedTypes.enqueue(widenTypeOpt)
-      getWidestTypes(children, attrIndex + 1, castedTypes)
+      getWidestTypes(children, attrIndex + 1, castedTypes, isUnion)
     }
 
     /**

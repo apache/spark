@@ -18,6 +18,7 @@
 package org.apache.spark.sql
 
 import org.apache.spark.SparkThrowable
+import org.apache.spark.sql.catalyst.analysis.resolver.ResolverRunner
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{OutputMode, StreamTest}
@@ -27,7 +28,8 @@ import org.apache.spark.sql.types._
 class SqlObjectSetOperationSuite extends StreamTest {
   import testImplicits._
 
-  // Dual run fails if both analyzers accept a query, but return different plans.
+  // Dual run fails if both analyzers accept a query, but return different plans. In tests, the
+  // default is a tentative run of the single-pass analyzer, which comes before a dual run.
   private val analyzers: Seq[(String, Seq[(String, String)])] = Seq(
     "fixed-point" -> Seq(
       SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
@@ -40,6 +42,9 @@ class SqlObjectSetOperationSuite extends StreamTest {
       SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false"))
 
+  private val noTentativeRun =
+    SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false"
+
   private def withObjectConf(pairs: (String, String)*)(f: => Unit): Unit = {
     val conf = Seq(
       SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
@@ -49,7 +54,12 @@ class SqlObjectSetOperationSuite extends StreamTest {
   }
 
   private def withEachAnalyzer(f: => Unit): Unit = analyzers.foreach { case (name, conf) =>
-    withClue(s"$name: ")(withObjectConf(conf: _*)(f))
+    withClue(s"$name: ")(withObjectConf(noTentativeRun +: conf: _*) {
+      val usedSinglePass = sql("SELECT object('a', 1) UNION ALL SELECT object('a', 1L)")
+        .queryExecution.analyzed.getTagValue(ResolverRunner.SINGLE_PASS_ANALYSIS_MARKER)
+      assert(usedSinglePass.contains(true) === (name == "single-pass"))
+      f
+    })
   }
 
   private def objectType(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
@@ -63,7 +73,7 @@ class SqlObjectSetOperationSuite extends StreamTest {
   private def checkDataFrame(df: DataFrame, dataType: DataType, expected: Seq[Row]): Unit = {
     assert(df.schema.head.dataType === dataType)
     // `df` is analyzed. `checkAnswer` adds operators that the single-pass analyzer rejects.
-    withSQLConf(analyzers.head._2: _*)(checkAnswer(df, expected))
+    withSQLConf(noTentativeRun +: analyzers.head._2: _*)(checkAnswer(df, expected))
   }
 
   private def checkFails(query: String, condition: String = "INCOMPATIBLE_COLUMN_TYPE"): Unit = {
@@ -164,6 +174,28 @@ class SqlObjectSetOperationSuite extends StreamTest {
     }
   }
 
+  test("SPARK-62176: a cast that only changes nullability keeps the column metadata") {
+    val comment = new MetadataBuilder().putString("comment", "c").build()
+    withTempView("t") {
+      withObjectConf() {
+        val dataType = a(LongType, nullable = false)
+        spark.createDataFrame(java.util.List.of(Row(Row(1L))),
+          StructType(Array(StructField("o", dataType, nullable = true, comment))))
+          .createTempView("t")
+      }
+      withEachAnalyzer {
+        Seq(
+          s"SELECT o FROM t UNION ALL $nullable",
+          "WITH RECURSIVE r AS (SELECT o FROM t UNION ALL SELECT o FROM r WHERE o.a > 5) " +
+            "SELECT o FROM r").foreach { query =>
+          val field = sql(query).schema.head
+          assert(field.dataType === a(LongType))
+          assert(field.metadata === comment)
+        }
+      }
+    }
+  }
+
   test("SPARK-62176: names, order and number of the attributes must match") {
     val ops = Seq("UNION ALL", "UNION", "INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL")
     withEachAnalyzer {
@@ -244,6 +276,114 @@ class SqlObjectSetOperationSuite extends StreamTest {
         }
         assert(Set("CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE", "INCOMPATIBLE_COLUMN_TYPE")
           .contains(e.getCondition), recursion)
+      }
+    }
+  }
+
+  test("SPARK-62176: columns next to an OBJECT in a recursive CTE do not change") {
+    def query(anchor: String, recursion: String): String =
+      s"""WITH RECURSIVE r(c, o, n) AS (
+         |  SELECT $anchor, 1 UNION ALL SELECT $recursion, n + 1 FROM r WHERE n < 3)
+         |SELECT c, o.a FROM r""".stripMargin
+    withEachAnalyzer {
+      // The attribute is nullable in the reference to the CTE, so the OBJECT needs a cast.
+      checkQuery(query("array(1), object('a', 1)", "array_append(c, n + 1), o"),
+        ArrayType(IntegerType), Seq(Row(Seq(1), 1), Row(Seq(1, 2), 1), Row(Seq(1, 2, 3), 1)))
+      checkQuery(query("array(1), object('a', 1)", "array(nullif(n, 2)), o"),
+        ArrayType(IntegerType), Seq(Row(Seq(1), 1), Row(Seq(1), 1), Row(Seq(null), 1)))
+      checkQuery(query("map('k', 1), object('a', 1)", "map('k', nullif(n, 2)), o"),
+        MapType(StringType, IntegerType),
+        Seq(Row(Map("k" -> 1), 1), Row(Map("k" -> 1), 1), Row(Map("k" -> null), 1)))
+      val struct = StructType(Array(StructField("x", IntegerType)))
+      Seq("x", "y").foreach { name =>
+        checkQuery(
+          query("struct(1 AS x), object('a', 1)", s"named_struct('$name', nullif(n, 2)), o"),
+          struct, Seq(Row(Row(1), 1), Row(Row(1), 1), Row(Row(null), 1)))
+      }
+      // A STRUCT around the OBJECT can also have other field names.
+      checkQuery(
+        s"""WITH RECURSIVE r(s, n) AS (SELECT struct(object('a', 1) AS x), 1 UNION ALL
+           |  SELECT struct(object('a', nullif(n, 2)) AS y), n + 1 FROM r WHERE n < 3)
+           |SELECT s FROM r""".stripMargin,
+        StructType(Array(StructField("x", a(IntegerType), nullable = false))),
+        Seq(Row(Row(Row(1))), Row(Row(Row(1))), Row(Row(Row(null)))))
+      // If another column needs a cast to a wider type, all columns are checked, as without OBJECT.
+      Seq("object('a', 1)" -> "o", "1" -> "o").foreach { case (anchor, recursion) =>
+        val e = intercept[Exception with SparkThrowable](sql(
+          s"""WITH RECURSIVE r(c, o, n) AS (SELECT array(1), $anchor, 1L UNION ALL
+             |  SELECT array(nullif(1, 1)), $recursion, 2 FROM r WHERE n < 2)
+             |SELECT * FROM r""".stripMargin))
+        assert(e.getCondition === "CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE")
+      }
+    }
+  }
+
+  test("SPARK-62176: a UNION of STRUCTs with different field names around an OBJECT") {
+    val left = "SELECT struct(id, object('a', id) AS o) AS s FROM range(2)"
+    val right = "SELECT struct(v, object('a', v) AS p) AS s FROM VALUES (1L), (NULL) AS t(v)"
+    val nullObject = "object('a', CAST(NULL AS BIGINT))"
+    val values = Seq[Any](0L, 1L, 1L, null)
+    withEachAnalyzer {
+      Seq((left, right, "id", "o"), (right, left, "v", "p")).foreach { case (l, r, id, o) =>
+        val union = s"($l UNION ALL $r)"
+        val struct = StructType(Array(
+          StructField(id, LongType), StructField(o, a(LongType), nullable = false)))
+        checkQuery(s"SELECT s FROM $union", struct, values.map(v => Row(Row(v, Row(v)))))
+        checkQuery(s"SELECT coalesce(s.$o, $nullObject) FROM $union",
+          a(LongType), values.map(v => Row(Row(v))))
+        checkQuery(s"SELECT CASE WHEN s.$id = 0 THEN $nullObject ELSE s.$o END FROM $union",
+          a(LongType), Seq(null, 1L, 1L, null).map(v => Row(Row(v))))
+        checkQuery(s"SELECT array(s.$o, $nullObject) FROM $union",
+          ArrayType(a(LongType), containsNull = false),
+          values.map(v => Row(Seq(Row(v), Row(null)))))
+        checkQuery(
+          s"SELECT array(s, named_struct('$id', CAST(NULL AS BIGINT), '$o', $nullObject)) " +
+            s"FROM $union",
+          ArrayType(struct, containsNull = false),
+          values.map(v => Row(Seq(Row(v, Row(v)), Row(null, Row(null))))))
+      }
+      // A STRUCT without an OBJECT in another column has no cast, as always.
+      val otherColumn = sql("SELECT struct(1 AS x) AS s, object('a', 1) AS o UNION ALL " +
+        "SELECT struct(nullif(1, 1) AS y), object('a', nullif(1, 1))")
+      checkDataFrame(otherColumn, new StructType().add("x", IntegerType),
+        Seq(Row(Row(1), Row(1)), Row(Row(null), Row(null))))
+      Seq("INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL").foreach { op =>
+        checkFails(s"$left $op $right")
+        checkFails(s"$right $op $left")
+      }
+      // The attribute names must match there, too, and so must the fields inside an OBJECT.
+      checkFails(
+        "SELECT struct(object('a', 1) AS x) UNION ALL SELECT struct(object('b', 1) AS y)")
+      checkFails("SELECT object('a', struct(1 AS x)) UNION ALL SELECT object('a', struct(1 AS y))")
+    }
+  }
+
+  test("SPARK-62176: attribute names that differ only in case at another position") {
+    withTempView("l", "r") {
+      withObjectConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        // The single-pass analyzer does not support a view whose query calls `object`.
+        def createView(name: String, first: String, second: String): Unit = {
+          val dataType =
+            objectType(StructField(first, IntegerType), StructField(second, IntegerType))
+          spark.createDataFrame(java.util.List.of(Row(Row(1, 2))),
+            StructType(Array(StructField("o", dataType)))).createTempView(name)
+        }
+        createView("l", "A", "a")
+        createView("r", "a", "A")
+      }
+      withEachAnalyzer {
+        Seq("UNION ALL", "UNION", "INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL").foreach {
+          op => Seq("true", "false").foreach { caseSensitive =>
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+              checkFails(s"SELECT o FROM l $op SELECT o FROM r")
+              checkFails(s"SELECT o FROM r $op SELECT o FROM l")
+              checkFails(s"SELECT array(o) FROM l $op SELECT array(o) FROM r")
+            }
+          }
+        }
+        checkQuery("SELECT o FROM l UNION SELECT o FROM l",
+          objectType(StructField("A", IntegerType), StructField("a", IntegerType)),
+          Seq(Row(Row(1, 2))))
       }
     }
   }

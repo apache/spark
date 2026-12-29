@@ -2005,6 +2005,13 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
       checkNotWidened(obj("A", IntegerType), obj("a", LongType))
     }
+    val upperLower =
+      SqlObjectType(Array(StructField("A", IntegerType), StructField("a", IntegerType)))
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkNotWidened(upperLower, SqlObjectType(upperLower.fields.reverse))
+      }
+    }
 
     // Field metadata, e.g. a comment, does not need a cast.
     val comment = new MetadataBuilder().putString("comment", "c").build()
@@ -2019,6 +2026,67 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
 
     // Other expressions do not convert between OBJECT types.
     assert(TypeCoercion.findWiderTypeForTwo(int, nullableInt).isEmpty)
+  }
+
+  test("SPARK-62176: WidenSetOperationTypes for STRUCTs with different names around an OBJECT") {
+    def relation(name: String, nullable: Boolean, objectName: String = "a"): LocalRelation = {
+      val objectType = SqlObjectType(Array(StructField(objectName, IntegerType, nullable)))
+      LocalRelation(AttributeReference("s", new StructType().add(name, objectType))())
+    }
+    Seq(true, false).foreach { nullable =>
+      val (left, right) = (relation("x", nullable), relation("y", !nullable))
+      val union = widenSetOperationTypes(Union(left, right))
+      assert(union.resolved)
+      union.children.foreach { child =>
+        assert(child.output.head.dataType === relation("x", true).output.head.dataType)
+      }
+      comparePlans(widenSetOperationTypes(union), union)
+      assert(!widenSetOperationTypes(Intersect(left, right, isAll = false)).resolved)
+      assert(!widenSetOperationTypes(Except(left, right, isAll = false)).resolved)
+      assert(!widenSetOperationTypes(Union(left, relation("y", nullable, "b"))).resolved)
+    }
+    // Without an OBJECT there is no cast.
+    val structs = Union(
+      LocalRelation(AttributeReference("s", new StructType().add("x", IntegerType, false))()),
+      LocalRelation(AttributeReference("s", new StructType().add("y", IntegerType))()))
+    assert(widenSetOperationTypes(structs) eq structs)
+  }
+
+  test("SPARK-62176: a recursive CTE only casts the OBJECT if its nullability differs") {
+    def objectType(nullable: Boolean): DataType =
+      SqlObjectType(Array(StructField("a", IntegerType, nullable)))
+    def loop(anchor: Seq[DataType], recursion: Seq[DataType]): UnionLoop = {
+      def relation(types: Seq[DataType]): LocalRelation =
+        LocalRelation(types.map(AttributeReference("c", _)()))
+      val outputIds = anchor.map(_ => NamedExpression.newExprId)
+      UnionLoop(1, relation(anchor), relation(recursion), outputIds)
+    }
+    Seq(
+      ArrayType(IntegerType, false) -> ArrayType(IntegerType),
+      ArrayType(IntegerType) -> ArrayType(IntegerType, false),
+      new StructType().add("x", IntegerType, false) -> new StructType().add("y", IntegerType)
+    ).foreach { case (anchorType, recursionType) =>
+      val original = loop(
+        Seq(anchorType, objectType(false)), Seq(recursionType, objectType(true)))
+      val widened = widenSetOperationTypes(original).asInstanceOf[UnionLoop]
+      assert(widened.resolved)
+      assert(widened.anchor.output.map(_.dataType) === Seq(anchorType, objectType(true)))
+      assert(widened.anchor.output.head == original.anchor.output.head)
+      assert(widened.recursion === original.recursion)
+    }
+  }
+
+  test("SPARK-62176: compatible types of set operations are not made nullable to compare them") {
+    case object TestType extends DataType {
+      override def defaultSize: Int = 1
+      override private[spark] def asNullable: DataType = throw new UnsupportedOperationException
+    }
+    def relation(nullable: Boolean): LocalRelation =
+      LocalRelation(AttributeReference("s", new StructType().add("x", TestType, nullable))())
+    val (left, right) = (relation(true), relation(false))
+    assert(Union(left, right).resolved)
+    assert(Intersect(left, right, isAll = false).resolved)
+    assert(Except(left, right, isAll = false).resolved)
   }
 
   test("SPARK-62176: set operations stay valid if the optimizer makes an attribute NOT NULL") {
