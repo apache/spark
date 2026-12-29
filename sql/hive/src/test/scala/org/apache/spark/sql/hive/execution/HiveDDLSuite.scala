@@ -3747,7 +3747,9 @@ class HiveDDLSuite
           withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
             val columns = sql("DESCRIBE TABLE v_object_char").collect()
               .map(r => r.getString(0) -> r.getString(1)).toMap
-            assert(columns("o") == "object<a:char(3),A:int>")
+            // As for a STRUCT, a cast to CHAR is one to STRING if the type is not preserved.
+            val charType = if (preserve.toBoolean) "char(3)" else "string"
+            assert(columns("o") == s"object<a:$charType,A:int>")
           }
           sql("DROP VIEW v_object_char")
           assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object_char")))
