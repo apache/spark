@@ -540,6 +540,21 @@ trait InsertIntoSQLOnlyTests
       }
     }
 
+    test("SPARK-63425: InsertInto: overwrite - static DATE partition - dynamic mode") {
+      val t1 = s"${catalogAndNamespace}tbl"
+      withTable(t1) {
+        sql(s"CREATE TABLE $t1 (id bigint, d date) USING $v2Format PARTITIONED BY (d)")
+        sql(s"INSERT INTO $t1 VALUES (1L, date'2026-10-01'), (2L, date'2026-10-02')")
+        withSQLConf(PARTITION_OVERWRITE_MODE.key -> PartitionOverwriteMode.DYNAMIC.toString) {
+          sql(s"INSERT OVERWRITE TABLE $t1 PARTITION (d = '2026-10-02') SELECT 3L")
+          verifyTable(t1, sql(
+            "SELECT * FROM VALUES (1L, date'2026-10-01'), (3L, date'2026-10-02') AS v(id, d)"))
+          sql(s"INSERT OVERWRITE TABLE $t1 PARTITION (d = '2026-10-02') SELECT 4L WHERE false")
+        }
+        verifyTable(t1, sql("SELECT * FROM VALUES (1L, date'2026-10-01') AS v(id, d)"))
+      }
+    }
+
     test("SPARK-63425: InsertInto: overwrite - NULL static partition with no rows - " +
         "dynamic mode") {
       val t1 = s"${catalogAndNamespace}tbl"

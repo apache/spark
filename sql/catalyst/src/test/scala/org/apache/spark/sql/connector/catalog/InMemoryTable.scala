@@ -20,7 +20,7 @@ package org.apache.spark.sql.connector.catalog
 import java.util
 import java.util.{Objects, UUID}
 
-import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.distributions.{Distribution, Distributions}
 import org.apache.spark.sql.connector.expressions.{SortOrder, Transform}
@@ -30,7 +30,6 @@ import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.types.{LongType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -222,14 +221,12 @@ object InMemoryTable {
   // so that the row-level operation tests on this table do not become metadata-only deletes.
   val ACCEPT_IN_FILTER = "accept-in-filter"
 
-  // Convert UTF8String to string to make sure equality checks between filters and partitions
-  // work correctly.
+  // V1 filters carry external values, such as a String or a java.sql.Date, while the partition
+  // keys carry Catalyst values, such as a UTF8String or the days of a DATE, so compare both in
+  // their Catalyst form.
   private def valuesEqual(filterValue: Any, partitionValue: Any): Boolean =
-    (filterValue, partitionValue) match {
-      case (s: String, u: UTF8String) => u.toString == s
-      case (u: UTF8String, s: String) => u.toString == s
-      case _ => filterValue == partitionValue
-    }
+    CatalystTypeConverters.convertToCatalyst(filterValue) ==
+      CatalystTypeConverters.convertToCatalyst(partitionValue)
 
   def filtersToKeys(
       keys: Iterable[Seq[Any]],
