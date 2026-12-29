@@ -1179,6 +1179,20 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     assert(translate(PercentileDisc(ts, Literal(0.5))).isDefined)
   }
 
+  test("SPARK-63422: COUNT of a literal is translated to COUNT(*) only without DISTINCT") {
+    def translate(child: Expression, isDistinct: Boolean): Option[String] =
+      new V2ExpressionBuilder(AggregateExpression(Count(child), Complete, isDistinct)).build()
+        .map(_.toString)
+    Seq(Literal("x"), Literal(Double.NaN)).foreach { literal =>
+      assert(translate(literal, isDistinct = false).contains("COUNT(*)"), literal)
+      assert(translate(literal, isDistinct = true).contains("COUNT(DISTINCT 1)"), literal)
+    }
+    // COUNT(NULL) is 0. The optimizer folds it before push-down, so it is only checked here.
+    Seq(false, true).foreach { isDistinct =>
+      assert(translate(Literal(null, StringType), isDistinct).isEmpty)
+    }
+  }
+
   test("SPARK-62950: a null-on-error date_add from try_add is not pushed down") {
     val d = AttributeReference("d", DateType)()
     val n = AttributeReference("n", IntegerType)()

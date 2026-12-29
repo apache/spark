@@ -498,7 +498,11 @@ class V2ExpressionBuilder(
     case aggregate.Max(PushableExpression(expr)) => Some(new Max(expr))
     case count: aggregate.Count if count.children.length == 1 =>
       count.children.head match {
-        // COUNT(any literal) is the same as COUNT(*)
+        // COUNT(non-null literal) is COUNT(*), but COUNT(DISTINCT non-null literal) is at most 1
+        // and COUNT(NULL) is 0. The distinct literal is pushed as 1 because some literals
+        // (NaN, arrays) have no SQL rendering.
+        case Literal(null, _) => None
+        case Literal(_, _) if isDistinct => Some(new Count(LiteralValue(1, IntegerType), true))
         case Literal(_, _) => Some(new CountStar())
         case PushableExpression(expr) => Some(new Count(expr, isDistinct))
         case _ => None

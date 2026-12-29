@@ -2786,6 +2786,27 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df, Seq(Row(3)))
   }
 
+  test("SPARK-63422: scan with aggregate push-down: COUNT(DISTINCT literal)") {
+    // NaN and arrays have no SQL rendering, so every distinct literal is pushed as 1.
+    Seq("'x'", "CAST('NaN' AS DOUBLE)", "array(1, NULL)").foreach { literal =>
+      val df = sql(s"SELECT dept, COUNT(DISTINCT $literal) FROM h2.test.employee GROUP BY dept")
+      checkAggregateRemoved(df)
+      checkPushedInfo(df, "PushedAggregates: [COUNT(DISTINCT 1)]")
+      checkAnswer(df, Seq(Row(1, 1), Row(2, 1), Row(6, 1)))
+    }
+    // Empty input: 0 globally, no rows per group.
+    Seq("" -> Seq(Row(0)), " GROUP BY dept" -> Nil).foreach { case (groupBy, rows) =>
+      val df = sql(s"SELECT COUNT(DISTINCT 'x') FROM h2.test.employee WHERE dept > 100$groupBy")
+      checkPushedInfo(df, "PushedAggregates: [COUNT(DISTINCT 1)]")
+      checkAnswer(df, rows)
+    }
+    // COUNT(literal) without DISTINCT is still pushed as COUNT(*).
+    val df = sql("SELECT dept, COUNT(1), SUM(SALARY) FROM h2.test.employee GROUP BY dept")
+    checkAggregateRemoved(df)
+    checkPushedInfo(df, "PushedAggregates: [COUNT(*), SUM(SALARY)]")
+    checkAnswer(df, Seq(Row(1, 2, 19000.00), Row(2, 2, 22000.00), Row(6, 1, 12000.00)))
+  }
+
   test("scan with aggregate push-down: SUM without filer and group by") {
     val df = sql("SELECT SUM(SALARY) FROM h2.test.employee")
     checkAggregateRemoved(df)
