@@ -457,7 +457,7 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
               val args = if (name == "create_file") "'x', '/tmp/out'"
                 else "to_file('/no/such/file'), '/tmp/out'"
               checkAnswer(sql(s"SELECT typeof($name($args)), system.session.$name('temp')"),
-                Row("file", "temp"))
+                Row("file external", "temp"))
               assert(sql(s"SHOW SYSTEM FUNCTIONS LIKE '$name'").collect().nonEmpty)
               assert(sql(s"DESCRIBE FUNCTION system.builtin.$name").collect().nonEmpty)
               checkAnswer(sql("SELECT value FROM default.file_write_fn_view"), Row("view"))
