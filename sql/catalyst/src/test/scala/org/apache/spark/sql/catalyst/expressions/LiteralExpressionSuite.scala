@@ -96,6 +96,13 @@ class LiteralExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(Literal.default(ArrayType(StringType)), Array())
     checkEvaluation(Literal.default(MapType(IntegerType, StringType)), Map())
     checkEvaluation(Literal.default(StructType(StructField("a", StringType) :: Nil)), Row(""))
+    // SPARK-62163: every attribute of an OBJECT has the default value of its type.
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("n", SqlObjectType(Array(StructField("s", StringType))))))
+    assert(Literal.default(objectType).dataType === objectType)
+    checkEvaluation(Literal.default(objectType), Row(0, Row("")))
+    checkEvaluation(Literal.default(SqlObjectType(Array.empty[StructField])), Row())
     // ExamplePointUDT.sqlType is ArrayType(DoubleType, false).
     checkEvaluation(Literal.default(new ExamplePointUDT), Array())
 
