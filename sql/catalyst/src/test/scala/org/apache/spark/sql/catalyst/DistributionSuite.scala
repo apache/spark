@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst
 
+import scala.collection.immutable.BitSet
+
 import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.serializer.JavaSerializer
 /* Implicit conversions */
@@ -450,7 +452,7 @@ class DistributionSuite extends SparkFunSuite with SQLHelper {
   test("SPARK-59289: satisfies accepts a partition expression that is itself a cluster key") {
     val ts = AttributeReference("ts", IntegerType)()
     val other = AttributeReference("other", IntegerType)()
-    val years = TransformExpression(TestYearsFunction, Seq(ts))
+    val years = TransformExpression(TestYearsFunction, Seq(ts), BitSet.empty)
     val partitioning = KeyedPartitioning(Seq(years), Seq(InternalRow(1), InternalRow(2)))
     assert(partitioning.isGrouped)
 

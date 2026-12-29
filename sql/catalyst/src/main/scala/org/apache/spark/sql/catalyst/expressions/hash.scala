@@ -708,12 +708,12 @@ abstract class HashExpression[E] extends Expression {
     case CalendarIntervalType => genHashCalendarInterval(input, result)
     case _: DayTimeIntervalType => genHashLong(input, result)
     case _: YearMonthIntervalType => genHashInt(input, result)
-    case BinaryType => genHashBytes(input, result)
+    case BinaryType | UuidType => genHashBytes(input, result)
     case st: StringType => genHashString(ctx, st, input, result)
     case ArrayType(et, containsNull) => genHashForArray(ctx, input, result, et, containsNull)
     case MapType(kt, vt, valueContainsNull) =>
       genHashForMap(ctx, input, result, kt, vt, valueContainsNull)
-    case StructType(fields) => genHashForStruct(ctx, input, result, fields)
+    case StructLike(fields) => genHashForStruct(ctx, input, result, fields)
     case udt: UserDefinedType[_] => computeHashWithTailRec(input, udt.sqlType, result, ctx)
     case ft: FileType =>
       // FILE is not comparable, so its values cannot be hashed. Only a non-null value reaches
@@ -868,10 +868,8 @@ abstract class InterpretedHashFunction {
         result
 
       case struct: InternalRow =>
-        val types: Array[DataType] = dataType match {
-          case udt: UserDefinedType[_] =>
-            udt.sqlType.asInstanceOf[StructType].map(_.dataType).toArray
-          case StructType(fields) => fields.map(_.dataType)
+        val types: Array[DataType] = UserDefinedType.sqlType(dataType) match {
+          case StructLike(fields) => fields.map(_.dataType)
           // FILE is not comparable, so its values cannot be hashed.
           case ft: FileType => throw QueryExecutionErrors.unsupportedDataTypeError(ft)
         }
@@ -1410,10 +1408,8 @@ object HiveHashFunction extends InterpretedHashFunction {
         result
 
       case struct: InternalRow =>
-        val types: Array[DataType] = dataType match {
-          case udt: UserDefinedType[_] =>
-            udt.sqlType.asInstanceOf[StructType].map(_.dataType).toArray
-          case StructType(fields) => fields.map(_.dataType)
+        val types: Array[DataType] = UserDefinedType.sqlType(dataType) match {
+          case StructLike(fields) => fields.map(_.dataType)
           // FILE is not comparable, so its values cannot be hashed.
           case ft: FileType => throw QueryExecutionErrors.unsupportedDataTypeError(ft)
         }

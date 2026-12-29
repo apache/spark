@@ -28,8 +28,8 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLExpr
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types.{
-  ArrayType, DataType, IndeterminateStringType, MapType, NullType, StringHelper,
-  StringType, StructType
+  ArrayType, DataType, IndeterminateStringType, MapType, NullType, SqlObjectType, StringHelper,
+  StringType, StructField, StructLike, StructType
 }
 import org.apache.spark.sql.util.SchemaUtils
 
@@ -85,6 +85,10 @@ object CollationTypeCoercion extends SQLConfHelper {
       // since each child is separate we should not coerce them at all
       namedStruct
 
+    case sqlObj: CreateSqlObject =>
+      // since each child is separate we should not coerce them at all
+      sqlObj
+
     case getMap @ GetMapValue(child, key) if getMap.keyType != key.dataType =>
       key match {
         case Literal(_, _: StringType) =>
@@ -135,6 +139,14 @@ object CollationTypeCoercion extends SQLConfHelper {
       case Some(newDataType) if newDataType != expr.dataType =>
         assert(!newDataType.existsRecursively(_.isInstanceOf[StringTypeWithContext]))
 
+        if (objectTypeChanged(expr.dataType, newDataType)) {
+          expr match {
+            case _: Literal =>
+            case cast: Cast if cast.child.dataType == NullType =>
+            case _ => return expr
+          }
+        }
+
         expr match {
           case lit: Literal if stringConstraintChanged(lit.dataType, newDataType) =>
             Cast(lit, newDataType, timeZoneId = Some(conf.sessionLocalTimeZone))
@@ -142,10 +154,9 @@ object CollationTypeCoercion extends SQLConfHelper {
           case cast: Cast if stringConstraintChanged(cast.dataType, newDataType) =>
             Cast(cast, newDataType, timeZoneId = Some(conf.sessionLocalTimeZone))
           case cast: Cast =>
-            val retargeted = cast.copy(dataType = newDataType)
-            if (cast.containsTag(Cast.USER_SPECIFIED_CAST)) {
-              retargeted.setTagValue(Cast.USER_SPECIFIED_CAST, ())
-            }
+            // copyUserCastTags keeps the user-written marks (and OBJECT case sensitivity);
+            // FUNCTION_CAST and the file cast's original child are kept here.
+            val retargeted = Cast.copyUserCastTags(cast, cast.copy(dataType = newDataType))
             if (cast.containsTag(Cast.FUNCTION_CAST)) {
               retargeted.setTagValue(Cast.FUNCTION_CAST, ())
             }
@@ -162,6 +173,24 @@ object CollationTypeCoercion extends SQLConfHelper {
       case _ =>
         expr
     }
+  }
+
+  /**
+   * True when `from` and `to` differ inside an OBJECT type at any depth of nesting.
+   * A cast without a tag, such as one that collation coercion adds, does not convert between
+   * distinct OBJECT types unless they differ only in field metadata and in values that become
+   * nullable, also nested ones, so collation coercion leaves non-literal / non-null-cast OBJECT
+   * operands unchanged. This includes a user CAST, although a retargeted copy of it would keep its
+   * user CAST tags.
+   */
+  private def objectTypeChanged(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (f: SqlObjectType, t: SqlObjectType) => f != t
+    case (ArrayType(fe, _), ArrayType(te, _)) => objectTypeChanged(fe, te)
+    case (MapType(fk, fv, _), MapType(tk, tv, _)) =>
+      objectTypeChanged(fk, tk) || objectTypeChanged(fv, tv)
+    case (StructType(ff), StructType(tf)) if ff.length == tf.length =>
+      ff.zip(tf).exists { case (l, r) => objectTypeChanged(l.dataType, r.dataType) }
+    case _ => false
   }
 
   /**
@@ -257,21 +286,31 @@ object CollationTypeCoercion extends SQLConfHelper {
         mergeStructurally(left, elementType)(baseCase)
 
       case (StructType(leftFields), StructType(rightFields)) =>
-        if (leftFields.length != rightFields.length) {
-          return None
-        }
-        val newFields = leftFields.zip(rightFields).map {
-          case (leftField, rightField) =>
-            val newType = mergeStructurally(leftField.dataType, rightField.dataType)(baseCase)
-            if (newType.isEmpty) {
-              return None
-            }
-            leftField.copy(dataType = newType.get)
-        }
-        Some(StructType(newFields))
+        mergeStructFields(leftFields, rightFields)(baseCase).map(StructType(_))
+
+      case (SqlObjectType(leftFields), SqlObjectType(rightFields)) =>
+        mergeStructFields(leftFields, rightFields)(baseCase).map(SqlObjectType(_))
 
       case _ => None
     }
+  }
+
+  private def mergeStructFields(
+      leftFields: Array[StructField],
+      rightFields: Array[StructField])(
+      baseCase: PartialFunction[(DataType, DataType), DataType]): Option[Array[StructField]] = {
+    if (leftFields.length != rightFields.length) {
+      return None
+    }
+    val newFields = leftFields.zip(rightFields).map {
+      case (leftField, rightField) =>
+        val newType = mergeStructurally(leftField.dataType, rightField.dataType)(baseCase)
+        if (newType.isEmpty) {
+          return None
+        }
+        leftField.copy(dataType = newType.get)
+    }
+    Some(newFields)
   }
 
   /**
@@ -329,9 +368,8 @@ object CollationTypeCoercion extends SQLConfHelper {
       case getStruct: GetStructField =>
         val childContext = findCollationContext(getStruct.child)
         childContext match {
-          case Some(struct: StructType) =>
-            val field = struct.fields(getStruct.ordinal)
-            Some(field.dataType)
+          case Some(StructLike(fields)) =>
+            Some(fields(getStruct.ordinal).dataType)
           case _ => None
         }
 
@@ -364,6 +402,19 @@ object CollationTypeCoercion extends SQLConfHelper {
           case (field, None) => field
         }
         Some(StructType(newFields))
+
+      case sqlObj: CreateSqlObject =>
+        val valExprs = sqlObj.children.grouped(2).collect { case Seq(_, v) => v }.toSeq
+        val childrenContexts = valExprs.map(findCollationContext)
+        if (childrenContexts.isEmpty) {
+          return None
+        }
+        val newFields = sqlObj.dataType.fields.zip(childrenContexts).map {
+          case (field, Some(context)) =>
+            field.copy(dataType = context)
+          case (field, None) => field
+        }
+        Some(SqlObjectType(newFields))
 
       case map: CreateMap =>
         val keyContexts = map.keys.flatMap(findCollationContext)

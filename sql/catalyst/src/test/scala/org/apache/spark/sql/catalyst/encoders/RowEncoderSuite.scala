@@ -25,7 +25,7 @@ import org.apache.spark.sql.{AnalysisException, RandomDataGenerator, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.plans.CodegenInterpretedPlanTest
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.{ArrayData, DateTimeUtils, GenericArrayData, IntervalUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayData, CollationFactory, DateTimeUtils, GenericArrayData, IntervalUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearMonthIntervalTypes}
@@ -696,6 +696,77 @@ class RowEncoderSuite extends CodegenInterpretedPlanTest {
       val encoder = ExpressionEncoder(schema).resolveAndBind()
       val row = toRow(encoder, Row("ab", "cd"))
       assert(fromRow(encoder, row) === Row("ab   ", "cd"))
+    }
+  }
+
+  test("SPARK-63310: encode/decode explicit OBJECT schema") {
+    val objectType = SqlObjectType(Array(
+      StructField("A", LongType, nullable = false),
+      StructField("b", StringType, nullable = true)))
+    val schema = new StructType().add("o", objectType, nullable = false)
+    val encoder = ExpressionEncoder(schema).resolveAndBind()
+
+    // The encoder schema has the OBJECT type, but the schema of the external Row is a StructType.
+    assert(encoder.schema("o").dataType == objectType)
+    val decoded = roundTrip(encoder, Row(Row(1L, "x")))
+    assert(decoded == Row(Row(1L, "x")))
+    assert(decoded.getStruct(0).schema.isInstanceOf[StructType])
+    assert(decoded.getStruct(0).schema == new StructType()
+      .add("A", LongType, false).add("b", StringType))
+
+    // The serializer output keeps the OBJECT layout under the declared type.
+    val serialized = toRow(encoder, Row(Row(1L, "x"))).getStruct(0, 2)
+    assert(serialized.getLong(0) == 1L)
+    assert(serialized.getUTF8String(1).toString == "x")
+  }
+
+  test("SPARK-63310: encode/decode nullable and nested OBJECT values") {
+    val inner = SqlObjectType(Array(StructField("a", IntegerType, nullable = false)))
+    val structOfObject = new StructType().add("s", inner, nullable = true)
+    val outer = SqlObjectType(Array(
+      StructField("n", structOfObject, nullable = true),
+      StructField("arr", ArrayType(inner, containsNull = true), nullable = true),
+      StructField("m", MapType(StringType, inner, valueContainsNull = true), nullable = true)))
+    val schema = new StructType()
+      .add("o", outer, nullable = true)
+      .add("empty", SqlObjectType(Array.empty[StructField]), nullable = true)
+
+    val encoder = ExpressionEncoder(schema).resolveAndBind()
+    assert(encoder.schema("o").dataType == outer)
+
+    val input = Row(
+      Row(Row(Row(1)), Seq(Row(2), null), Map("k" -> Row(3))),
+      Row.empty)
+    val decoded = roundTrip(encoder, input)
+    assert(decoded == input)
+    assert(decoded.getStruct(0).schema == new StructType()
+      .add("n", structOfObject, true)
+      .add("arr", ArrayType(inner, true))
+      .add("m", MapType(StringType, inner, true)))
+    // Null and empty values survive the round trip.
+    assert(roundTrip(encoder, Row(null, Row.empty)) == Row(null, Row.empty))
+  }
+
+  test("SPARK-62178: OBJECT encoder keeps declared collated and interval attribute types") {
+    val objectType = SqlObjectType(Array(
+      StructField("s", StringType(CollationFactory.UTF8_LCASE_COLLATION_ID), nullable = false),
+      StructField("d", DayTimeIntervalType(DayTimeIntervalType.HOUR), nullable = false)))
+    val schema = new StructType().add("o", objectType, nullable = false)
+    val encoder = ExpressionEncoder(schema).resolveAndBind()
+    assert(encoder.schema == schema)
+  }
+
+  test("SPARK-63310: OBJECT encoder accepts names that differ only in case") {
+    val objectType = SqlObjectType(Array(
+      StructField("A", IntegerType, nullable = false),
+      StructField("a", IntegerType, nullable = false)))
+    val schema = new StructType().add("o", objectType, nullable = false)
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        val encoder = ExpressionEncoder(schema).resolveAndBind()
+        assert(encoder.schema == schema)
+        assert(roundTrip(encoder, Row(Row(1, 2))) == Row(Row(1, 2)))
+      }
     }
   }
 }

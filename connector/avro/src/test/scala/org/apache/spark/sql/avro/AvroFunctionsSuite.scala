@@ -31,20 +31,24 @@ import org.apache.avro.generic.{GenericDatumReader, GenericDatumWriter, GenericR
 import org.apache.avro.io.{DecoderFactory, EncoderFactory}
 
 import org.apache.spark.{SparkException, SparkRuntimeException}
-import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
+import org.apache.spark.api.python.PythonEvalType
+import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Row}
 import org.apache.spark.sql.avro.{functions => Fns}
 import org.apache.spark.sql.avro.functions.{from_avro, to_avro}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CreateMap, ElementAt, Expression, ExprId, FromAvro, LeafExpression, Literal, RuntimeReplaceable, SchemaOfAvro => SchemaOfAvroExpression, ToAvro}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, CreateMap, ElementAt, Expression, ExprId, FromAvro, LeafExpression, Literal, PythonUDF, RuntimeReplaceable, SchemaOfAvro => SchemaOfAvroExpression, ToAvro, TranspiledPythonUDF}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans.QueryPlan
+import org.apache.spark.sql.classic.ClassicConversions
 import org.apache.spark.sql.execution.LocalTableScanExec
-import org.apache.spark.sql.functions.{col, lit, map, struct}
+import org.apache.spark.sql.execution.python.UserDefinedPythonFunction
+import org.apache.spark.sql.functions.{array, col, lit, map, struct}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{
-  BinaryType, CharType, DataType, IntegerType, MapType, StringType, StructField, StructType,
-  VarcharType
+  ArrayType, BinaryType, CharType, DataType, IntegerType, LongType, MapType, StringType,
+  StructField, StructType, VarcharType
 }
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ThreadUtils
@@ -261,6 +265,102 @@ class AvroFunctionsSuite extends SharedSparkSession {
     val avroStructDF = df.select(functions.to_avro($"struct", avroTypeStruct).as("avro"))
     checkAnswer(avroStructDF.select(
       functions.from_avro($"avro", avroTypeStruct)), df)
+  }
+
+  // Checks that to_avro without a schema writes the bytes of the Avro schema of the type and
+  // nullability that `input` has at analysis, and that from_avro with that schema reads them back.
+  private def checkToAvroFollowsAnalyzedType(df: DataFrame, input: Column): Unit = {
+    val field = df.select(input).schema.head
+    val avroType = SchemaConverters.toAvroType(field.dataType, field.nullable).toString
+    checkAnswer(df.select(to_avro(input)), df.select(to_avro(input, avroType)))
+    checkAnswer(df.select(from_avro(to_avro(input), avroType)), df.select(input))
+  }
+
+  test("SPARK-63084: to_avro without a schema follows the nullability its input has at analysis") {
+    val df = spark.range(10).select($"id")
+    // Each cast only makes values nullable: struct fields, array elements or map values. The
+    // optimizer removes such a cast, but the derived Avro schema must still follow its type.
+    Seq(
+      struct($"id", $"id".cast("string").as("str")).cast("struct<id: bigint, str: string>"),
+      array($"id").cast("array<bigint>"),
+      map(lit("key"), $"id").cast("map<string, bigint>")
+    ).foreach(checkToAvroFollowsAnalyzedType(df, _))
+
+    // The union is nullable at the top level because its empty branch is. The optimizer prunes
+    // that branch, an empty local relation, and the column becomes non-nullable, but the derived
+    // Avro schema must still be a union with null.
+    val union = df.union(Seq.empty[Option[Long]].toDF("id"))
+    assert(union.schema.head.nullable)
+    assert(!union.queryExecution.optimizedPlan.output.head.nullable)
+    checkToAvroFollowsAnalyzedType(union, $"id")
+  }
+
+  test("SPARK-63084: to_avro without a schema follows the analyzed type of a transpiled " +
+      "Python UDF") {
+    withSQLConf(
+        SQLConf.ATTEMPT_TRANSPILATION_OF_PYTHON_UDFS.key -> "true",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      // A Python UDF `lambda x: x + 1` with its transpiled option. `func` is null because a call
+      // that transpiles never reaches Python, so a fallback to the Python UDF fails the test.
+      val option = ClassicConversions.column(Add(UnresolvedAttribute("_udf_param_0"), Literal(1L)))
+      val plusOne = UserDefinedPythonFunction(
+        "plus_one",
+        null,
+        LongType,
+        PythonEvalType.SQL_BATCHED_UDF,
+        udfDeterministic = true,
+        List(option).asJava,
+        List(List("numeric").asJava).asJava)
+      val df = spark.range(10).select($"id")
+      val input = plusOne($"id")
+      // The call is nullable at analysis, like every Python UDF. The optimizer lowers it to
+      // `id + 1`, which is not nullable, before it builds the replacement of to_avro.
+      assert(df.select(input).schema.head.nullable)
+      assert(!df.select(input).queryExecution.optimizedPlan.output.head.nullable)
+      val plan = df.select(to_avro(input)).queryExecution.optimizedPlan
+      assert(!plan.exists(_.expressions.exists(_.exists {
+        case _: PythonUDF | _: TranspiledPythonUDF => true
+        case _ => false
+      })), s"Expected the Python UDF to be transpiled:\n$plan")
+      checkToAvroFollowsAnalyzedType(df, input)
+    }
+  }
+
+  test("SPARK-63084: to_avro without a schema follows the nullability that analysis gives a " +
+      "column of an outer join") {
+    val left = spark.range(3).toDF("k")
+    val right = spark.range(2).select($"id".as("k"), ($"id" * 10).as("v"))
+    val joined = left.join(right, left("k") === right("k"), "left_outer")
+    // `right("v")` refers to `v` as `right` has it, not nullable. The analyzer makes it nullable
+    // in the join, where the left row with k = 2 has no match.
+    val input = struct(right("v"))
+    assert(!right.schema("v").nullable)
+    assert(joined.select(input).schema.head.dataType.asInstanceOf[StructType]("v").nullable)
+    assert(joined.select(input).collect().contains(Row(Row(null))))
+    checkToAvroFollowsAnalyzedType(joined, input)
+  }
+
+  test("SPARK-63084: to_avro without a schema follows the optimized input type under " +
+      "spark.sql.legacy.avro.deriveSchemaFromOptimizedInput") {
+    val df = spark.range(10).select($"id")
+    // The cast only makes array elements nullable, and the optimizer removes it.
+    val input = array($"id").cast("array<bigint>")
+    val analyzedAvroType =
+      SchemaConverters.toAvroType(ArrayType(LongType, containsNull = true), nullable = false)
+    val optimizedAvroType =
+      SchemaConverters.toAvroType(ArrayType(LongType, containsNull = false), nullable = false)
+    // The configuration applies when to_avro is analyzed, so it is set only for the analysis.
+    val legacyDf =
+      withSQLConf(SQLConf.LEGACY_AVRO_DERIVE_SCHEMA_FROM_OPTIMIZED_INPUT.key -> "true") {
+        df.select(to_avro(input))
+      }
+    val defaultDf = df.select(to_avro(input))
+    checkAnswer(legacyDf, df.select(to_avro(input, optimizedAvroType.toString)))
+    checkAnswer(defaultDf, df.select(to_avro(input, analyzedAvroType.toString)))
+    // Each element of the default bytes carries a union index, so no row has the same bytes.
+    def bytes(df: DataFrame): Set[Seq[Byte]] =
+      df.collect().map(_.getAs[Array[Byte]](0).toSeq).toSet
+    assert(bytes(legacyDf).intersect(bytes(defaultDf)).isEmpty)
   }
 
   test("to_avro optional union Avro schema") {

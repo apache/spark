@@ -401,9 +401,10 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // consumer may be a filtered aggregate or a lambda that evaluates it only for some rows.
       case canonicalized: KnownVariantCanonicalized => inlineWithsThatGainNothing(canonicalized)
       // A row value comparison reads its nondeterministic fields in place, where the comparison
-      // reaches them (see `RowValueComparison`).
+      // reaches them (see `RowValueComparison`), and `object_append`, `object_delete` and
+      // `object_pick` read their input where the call is evaluated (see
+      // `RowValueReadInPlace.forInput`).
       case inPlace: RowValueReadInPlace => inlineWithsThatGainNothing(inPlace)
-
       // The `With`s under this marker stay where they are, as the marker documents.
       case inPlace: KeepWithInPlace => inlineWithsThatGainNothing(inPlace)
       // Do not handle nested With in one pass. Leave it to the next rule executor batch.

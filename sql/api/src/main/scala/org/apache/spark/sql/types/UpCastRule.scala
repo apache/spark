@@ -56,6 +56,7 @@ private[sql] object UpCastRule {
       true
 
     case (s1: StringType, s2: StringType) => StringHelper.isMoreConstrained(s1, s2)
+    case (UuidType, _) => false
     // TODO: allow upcast from int/double/decimal to char/varchar of sufficient length
     case (_: AtomicType, s: StringType) => StringHelper.isPlainString(s)
     case (_: CalendarIntervalType, s: StringType) => StringHelper.isPlainString(s)
@@ -78,6 +79,8 @@ private[sql] object UpCastRule {
         resolvableNullability(f1.nullable, f2.nullable) && canUpCast(f1.dataType, f2.dataType)
       }
 
+    case (_: SqlObjectType, _: SqlObjectType) => onlyWidensNullability(from, to)
+
     case (_: DayTimeIntervalType, _: DayTimeIntervalType) => true
     case (_: YearMonthIntervalType, _: YearMonthIntervalType) => true
 
@@ -88,6 +91,36 @@ private[sql] object UpCastRule {
     case (_: FileType, FileType(FileTypeMode.UNKNOWN)) => true
 
     case _ => false
+  }
+
+  /**
+   * Whether `from` and `to` differ only in field metadata and in nested values that are nullable
+   * in `to` but not in `from`, so that a cast does not change the value. This is the only up-cast
+   * of an OBJECT. A view needs it: its text can give an attribute that is NOT NULL where the type
+   * of the view is nullable.
+   *
+   * `DataType.equalsIgnoreCompatibleNullability` is the same check, except that it accepts two
+   * OBJECT types only if they differ in nothing but field metadata. It stays separate until
+   * UNION, IF and CASE support OBJECT types that differ in nullability (SPARK-62176).
+   */
+  def onlyWidensNullability(from: DataType, to: DataType): Boolean = {
+    def fieldsMatch(fromFields: Array[StructField], toFields: Array[StructField]): Boolean =
+      fromFields.length == toFields.length &&
+        fromFields.zip(toFields).forall { case (f1, f2) =>
+          f1.name == f2.name && resolvableNullability(f1.nullable, f2.nullable) &&
+          onlyWidensNullability(f1.dataType, f2.dataType)
+        }
+    (from, to) match {
+      case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
+        resolvableNullability(fn, tn) && onlyWidensNullability(fromType, toType)
+      case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
+        resolvableNullability(fn, tn) && onlyWidensNullability(fromKey, toKey) &&
+        onlyWidensNullability(fromValue, toValue)
+      case (StructType(fromFields), StructType(toFields)) => fieldsMatch(fromFields, toFields)
+      case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
+        fieldsMatch(fromFields, toFields)
+      case _ => from == to
+    }
   }
 
   def legalNumericPrecedence(from: DataType, to: DataType): Boolean = {

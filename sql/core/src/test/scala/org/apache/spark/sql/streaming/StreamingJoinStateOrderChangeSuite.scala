@@ -28,6 +28,7 @@ import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.tags.StreamingSQLTest
 import org.apache.spark.util.Utils
 
 /**
@@ -36,6 +37,7 @@ import org.apache.spark.util.Utils
  * that orders it by another column must fail; the other state formats read every stored row of
  * a key and evict by value, so they keep the batch answer.
  */
+@StreamingSQLTest
 class StreamingJoinStateOrderChangeSuite extends StreamTest {
   import testImplicits._
 

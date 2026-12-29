@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
 import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_STORING_ANALYZED_PLAN
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, TypedImperativeAggregate}
-import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning, ShufflePartitionIdPassThrough, SinglePartition}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -125,9 +125,21 @@ object Project {
   val hiddenOutputTag: TreeNodeTag[Seq[Attribute]] = TreeNodeTag[Seq[Attribute]]("hidden_output")
 
   def matchSchema(plan: LogicalPlan, schema: StructType, conf: SQLConf): Project = {
+    matchSchema(plan, schema, conf, allowTimePrecisionNarrowing = false)
+  }
+
+  private[sql] def matchSchema(
+      plan: LogicalPlan,
+      schema: StructType,
+      conf: SQLConf,
+      allowTimePrecisionNarrowing: Boolean): Project = {
     assert(plan.resolved)
-    val projectList =
-      reorderFields(plan.output.map(a => (a.name, a)), schema.fields.toImmutableArraySeq, Nil, conf)
+    val projectList = reorderFields(
+      plan.output.map(a => (a.name, a)),
+      schema.fields.toImmutableArraySeq,
+      Nil,
+      conf,
+      allowTimePrecisionNarrowing)
     Project(projectList, plan)
   }
 
@@ -136,7 +148,8 @@ object Project {
       columnPath: Seq[String],
       dt: DataType,
       nullable: Boolean,
-      conf: SQLConf): Expression = {
+      conf: SQLConf,
+      allowTimePrecisionNarrowing: Boolean): Expression = {
     if (col.nullable && !nullable) {
       throw QueryCompilationErrors.nullableColumnOrFieldError(columnPath)
     }
@@ -152,7 +165,8 @@ object Project {
           }.toImmutableArraySeq,
           expected.fields.toImmutableArraySeq,
           columnPath,
-          conf)
+          conf,
+          allowTimePrecisionNarrowing)
         if (col.nullable) {
           If(IsNull(col), Literal(null, dt), CreateStruct(newFields))
         } else {
@@ -165,7 +179,8 @@ object Project {
         }
         val param = NamedLambdaVariable("x", et, containsNull)
         val reconciledElement = reconcileColumnType(
-          param, columnPath :+ "element", expected.elementType, expected.containsNull, conf)
+          param, columnPath :+ "element", expected.elementType,
+          expected.containsNull, conf, allowTimePrecisionNarrowing)
         val func = LambdaFunction(reconciledElement, Seq(param))
         ArrayTransform(col, func)
 
@@ -176,14 +191,23 @@ object Project {
         val keyParam = NamedLambdaVariable("key", kt, nullable = false)
         val valueParam = NamedLambdaVariable("value", vt, valueContainsNull)
         val reconciledKey = reconcileColumnType(
-          keyParam, columnPath :+ "key", expected.keyType, false, conf)
+          keyParam, columnPath :+ "key", expected.keyType, false, conf, allowTimePrecisionNarrowing)
         val reconciledValue = reconcileColumnType(
-          valueParam, columnPath :+ "value", expected.valueType, expected.valueContainsNull, conf)
+          valueParam, columnPath :+ "value", expected.valueType,
+          expected.valueContainsNull, conf, allowTimePrecisionNarrowing)
         val keyFunc = LambdaFunction(reconciledKey, Seq(keyParam))
         val valueFunc = LambdaFunction(reconciledValue, Seq(valueParam))
         val newKeys = ArrayTransform(MapKeys(col), keyFunc)
         val newValues = ArrayTransform(MapValues(col), valueFunc)
         MapFromArrays(newKeys, newValues)
+
+      case (from: TimeType, to: TimeType)
+          if allowTimePrecisionNarrowing && from.precision > to.precision =>
+        storeAssignCast(col, from, to, conf)
+
+      case (from: SqlObjectType, to: SqlObjectType)
+          if UpCastRule.onlyWidensNullability(from, to) =>
+        storeAssignCast(col, from, addFieldMetadata(from, to), conf)
 
       case (other, target) =>
         if (other == target) {
@@ -193,6 +217,28 @@ object Project {
         } else {
           throw QueryCompilationErrors.invalidColumnOrFieldDataTypeError(columnPath, other, target)
         }
+    }
+  }
+
+  /**
+   * Returns `to` with the metadata of the fields of `from` that `to` does not overwrite, like
+   * `createNewColumn` does for a column. The two types differ only in metadata and nullability.
+   */
+  private def addFieldMetadata(from: DataType, to: DataType): DataType = {
+    def addToFields(from: Array[StructField], to: Array[StructField]): Array[StructField] =
+      from.zip(to).map { case (f, t) =>
+        val metadata =
+          new MetadataBuilder().withMetadata(f.metadata).withMetadata(t.metadata).build()
+        t.copy(dataType = addFieldMetadata(f.dataType, t.dataType), metadata = metadata)
+      }
+    (from, to) match {
+      case (SqlObjectType(f), SqlObjectType(t)) => SqlObjectType(addToFields(f, t))
+      case (StructType(f), StructType(t)) => StructType(addToFields(f, t))
+      case (ArrayType(f, _), ArrayType(t, containsNull)) =>
+        ArrayType(addFieldMetadata(f, t), containsNull)
+      case (MapType(fk, fv, _), MapType(tk, tv, valueContainsNull)) =>
+        MapType(addFieldMetadata(fk, tk), addFieldMetadata(fv, tv), valueContainsNull)
+      case _ => to
     }
   }
 
@@ -231,7 +277,8 @@ object Project {
       fields: Seq[(String, Expression)],
       expected: Seq[StructField],
       columnPath: Seq[String],
-      conf: SQLConf): Seq[NamedExpression] = {
+      conf: SQLConf,
+      allowTimePrecisionNarrowing: Boolean): Seq[NamedExpression] = {
     expected.map { f =>
       val matched = fields.filter(field => conf.resolver(field._1, f.name))
       if (matched.isEmpty) {
@@ -262,7 +309,7 @@ object Project {
 
         val newColumnPath = columnPath :+ matched.head._1
         val newColumnExpr = reconcileColumnType(
-          columnExpr, newColumnPath, f.dataType, f.nullable, conf)
+          columnExpr, newColumnPath, f.dataType, f.nullable, conf, allowTimePrecisionNarrowing)
         createNewColumn(newColumnExpr, f.name, f.metadata, originalMetadata)
       }
     }
@@ -666,7 +713,7 @@ object Union {
     } else {
       val parsed = declared.map { t =>
         parsedTypes.getOrElseUpdate(t, try {
-          Some(CatalystSqlParser.parseDataType(t))
+          Some(CharVarcharUtils.parseRawType(t))
         } catch {
           // catalogString leaves struct field names unquoted, so names with special characters
           // (for example `a.b`) cannot be parsed back.
@@ -3079,7 +3126,14 @@ object AsOfJoin extends PredicateHelper {
     val residuals =
       new scala.collection.mutable.ArrayBuffer[Expression]()
 
+    // OBJECT values are not join keys yet, also when nested in another type (SPARK-62163).
+    def hasObjectType(e: Expression): Boolean = e match {
+      case c: Cast => TypeUtils.hasObjectType(c.dataType)
+      case _ => e.resolved && TypeUtils.hasObjectType(e.dataType)
+    }
     splitConjunctivePredicates(condition).foreach {
+      case e @ EqualTo(l, r) if hasObjectType(l) || hasObjectType(r) =>
+        residuals += e
       case EqualTo(l, r)
           if l.references.subsetOf(left.outputSet) &&
             r.references.subsetOf(right.outputSet) =>
@@ -3483,7 +3537,10 @@ object AsOfJoin extends PredicateHelper {
 
     def isValidOperandType(dataType: DataType): Boolean = RowOrdering.isOrderable(dataType)
 
-    /** Whether the `>=` this join builds can compare the two operands. */
+    /**
+     * Whether the `>=` this join builds can compare the two operands. OBJECT operands need the
+     * same type here, although `>=` also compares OBJECTs whose attribute types differ.
+     */
     def areOperandsCompatible(leftType: DataType, rightType: DataType): Boolean = {
       if (!isValidOperandType(leftType) || !isValidOperandType(rightType)) {
         false
