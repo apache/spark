@@ -1857,4 +1857,24 @@ abstract class SQLViewSuite extends QueryTest {
       }
     }
   }
+
+  test("SPARK-62184: a view with an OBJECT whose source column gets another comment") {
+    withSQLConf(OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq("", "WITH SCHEMA BINDING", "WITH SCHEMA COMPENSATION").foreach { mode =>
+        withTable("t") {
+          withView("v") {
+            sql("CREATE TABLE t (c INT COMMENT 'x') USING parquet")
+            sql(s"CREATE VIEW v $mode AS SELECT object('a', c) AS o, array(object('a', c)) AS l " +
+              "FROM t")
+            Seq("COMMENT 'y'", "").foreach { comment =>
+              sql("DROP TABLE t")
+              sql(s"CREATE TABLE t (c INT $comment) USING parquet")
+              sql("INSERT INTO t VALUES (1)")
+              checkAnswer(sql("SELECT o.a, l FROM v"), Row(1, Seq(Row(1))))
+            }
+          }
+        }
+      }
+    }
+  }
 }

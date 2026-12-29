@@ -289,6 +289,9 @@ abstract class TypeCoercionHelper {
           }
         case _ => None
       }
+    // Like a STRUCT, the result has no field metadata.
+    case (_: SqlObjectType, _: SqlObjectType) if DataType.equalsIgnoreFieldMetadata(t1, t2) =>
+      Some(DataType.withoutFieldMetadata(t1))
     case _ => None
   }
 
