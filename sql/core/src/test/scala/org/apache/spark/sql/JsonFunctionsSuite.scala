@@ -1848,6 +1848,38 @@ class JsonFunctionsSuite extends SharedSparkSession {
     )
   }
 
+  test("SPARK-63421: a struct of from_json fields keeps the metadata of the fields") {
+    val schema = new StructType()
+      .add("endpoint", StringType)
+      .add(StructField("retries", IntegerType).withExistenceDefaultValue("0"))
+      .add("status", IntegerType)
+    val df = Seq("""{"endpoint": "/users", "retries": null}""", """{"endpoint": "/items"}""", null)
+      .toDF("body")
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> enabled) {
+        // A JSON format schema keeps the existence default in the field metadata.
+        val parsed = from_json($"body", schema.json, Map.empty[String, String])
+        val structs = df.select(struct(parsed("endpoint"), parsed("retries")).as("s"))
+        checkAnswer(
+          structs.select(to_json($"s")),
+          Seq(
+            Row("""{"endpoint":"/users","retries":null}"""),
+            Row("""{"endpoint":"/items","retries":0}"""),
+            Row("""{"retries":null}""")))
+        withTempPath { path =>
+          structs.write.json(path.getCanonicalPath)
+          checkAnswer(
+            spark.read.text(path.getCanonicalPath),
+            Seq(
+              Row("""{"s":{"endpoint":"/users","retries":null}}"""),
+              Row("""{"s":{"endpoint":"/items","retries":0}}"""),
+              Row("""{"s":{"retries":null}}""")))
+        }
+        assert(structs.queryExecution.optimizedPlan.schema === structs.schema)
+      }
+    }
+  }
+
   test("SPARK-33907: bad json input with json pruning optimization: GetStructField") {
     Seq("true", "false").foreach { enabled =>
       withSQLConf(SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> enabled) {

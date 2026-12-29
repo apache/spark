@@ -435,8 +435,17 @@ object OptimizeCsvJsonExprs extends Rule[LogicalPlan] {
         val nullFields = c.children.grouped(2).flatMap {
           case Seq(name, value) => Seq(name, Literal(null, value.dataType))
         }.toSeq
+        // The NULL literals carry no field metadata (e.g. an existence default), and `If` merges
+        // its branch types by field name, type and nullability only, so cast the NULL struct to
+        // the original type to keep the metadata in the result type.
+        val nullStruct = c.copy(children = nullFields)
+        val nullValue = if (nullStruct.dataType == c.dataType) {
+          nullStruct
+        } else {
+          Cast(nullStruct, c.dataType)
+        }
 
-        If(IsNull(fromJson.child), c.copy(children = nullFields), KnownNotNull(fromJson))
+        If(IsNull(fromJson.child), nullValue, KnownNotNull(fromJson))
       } else {
         c
       }
