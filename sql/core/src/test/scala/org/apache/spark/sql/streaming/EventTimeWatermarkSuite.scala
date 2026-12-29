@@ -1108,6 +1108,42 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
     assert(output === Seq((100L, 2L), (200L, 1L)))
   }
 
+  test("SPARK-63443: aggregation restarted from a checkpoint written before allowMultiple was " +
+      "read on the driver keeps reading it in tasks") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val readOnDriverKey = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER.key
+    val input = MemoryStream[Int]
+    // Two event time columns, which only the legacy mode allows.
+    val counts = input.toDF()
+      .select(timestamp_seconds($"value").as("t"))
+      .withWatermark("t", "10 seconds")
+      .select($"t", $"t".as("t2"))
+      .groupBy($"t", $"t2")
+      .agg(count("*").as("count"))
+      .select($"t".cast("long"), $"count")
+    withTempDir { checkpoint =>
+      // The default for the query and the legacy mode in the job of each batch.
+      def run(data: Seq[Int], otherQueryConfs: Seq[(String, String)]): Seq[(Long, Long)] =
+        outputOfForeachBatchInAnotherSession(
+            counts, key, queryValue = "true", sessionValue = "false",
+            otherQueryConfs = otherQueryConfs, checkpointDir = Some(checkpoint)) { query =>
+          data.foreach { t =>
+            input.addData(t)
+            query.processAllAvailable()
+          }
+        }.map(row => (row.getLong(0), row.getLong(1)))
+      // Write the checkpoint as Spark 4.4 does: the tasks take the legacy mode of their job.
+      // The watermark of 91 closes no group.
+      assert(run(Seq(100, 101), Seq(readOnDriverKey -> "false")).isEmpty)
+      // Remove the conf from the offset log, as in a checkpoint written before it existed.
+      removeConfFromOffsetLog(checkpoint, readOnDriverKey, "false")
+      // The restart keeps the legacy mode of the tasks, rather than failing with
+      // MULTIPLE_EVENT_TIME_COLUMNS. The watermark of 190 after the batch at 200 closes the
+      // groups at 100, which has a row from before the restart, and 101.
+      assert(run(Seq(100, 200), Nil).sorted === Seq((100L, 2L), (101L, 1L)))
+    }
+  }
+
   test("test no-data flag") {
     val flagKey = SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key
 

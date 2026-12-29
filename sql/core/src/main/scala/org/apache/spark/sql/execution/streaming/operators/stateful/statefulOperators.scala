@@ -629,9 +629,21 @@ trait WatermarkSupport extends SparkPlan {
   /**
    * The value of [[SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE]] for the query. It is read when the
    * plan is built on the driver, and tasks use this value: they do not read the conf, which a job
-   * that runs them need not have.
+   * that runs them need not have. A query restarted from a checkpoint that pins
+   * [[SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER]] to false reads it where it first
+   * uses it instead, usually in tasks, as checkpoints written before Spark 4.5 ran.
    */
-  val allowMultipleStatefulOperators: Boolean =
+  def allowMultipleStatefulOperators: Boolean =
+    if (allowMultipleReadOnDriver) allowMultipleOnDriver else allowMultipleWhereFirstUsed
+
+  private val allowMultipleReadOnDriver: Boolean =
+    conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER)
+
+  private val allowMultipleOnDriver: Boolean =
+    conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
+
+  // The read before Spark 4.5: a task that evaluates it first gets the conf of its job.
+  private lazy val allowMultipleWhereFirstUsed: Boolean =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
 
   /**

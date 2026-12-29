@@ -802,6 +802,102 @@ class StreamingDeduplicationSuite extends StateStoreMetricsTest
     assert(e.getMessage.contains("MULTIPLE_EVENT_TIME_COLUMNS"))
   }
 
+  /** dropDuplicates over two event time columns, `t` and its copy `t2`. */
+  private def dropDuplicatesOverTwoEventTimeColumns(input: MemoryStream[Int]): DataFrame =
+    input.toDF()
+      .select(timestamp_seconds($"value").as("t"))
+      .withWatermark("t", "10 seconds")
+      .select($"t", $"t".as("t2"))
+      .dropDuplicates("t", "t2")
+      .select($"t".cast("long"))
+
+  /**
+   * Writes a checkpoint as Spark 4.4 does for dropDuplicates over two event time columns: the
+   * default for the query, and the legacy mode in the job of each batch, whose tasks take the
+   * first event time column. Then removes the read-on-driver conf from the offset log, as in a
+   * checkpoint written before it existed.
+   */
+  private def writeCheckpointBeforeReadOnDriver(
+      input: MemoryStream[Int], checkpoint: File): Unit = {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val readOnDriverKey = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER.key
+    val output = outputOfForeachBatchInAnotherSession(
+        dropDuplicatesOverTwoEventTimeColumns(input), key, queryValue = "true",
+        sessionValue = "false", otherQueryConfs = Seq(readOnDriverKey -> "false"),
+        checkpointDir = Some(checkpoint)) { query =>
+      Seq(100, 101).foreach { t =>
+        input.addData(t)
+        query.processAllAvailable()
+      }
+    }.map(row => row.getLong(0))
+    assert(output === Seq(100L, 101L))
+    removeConfFromOffsetLog(checkpoint, readOnDriverKey, "false")
+  }
+
+  test("SPARK-63443: dropDuplicates restarted from a checkpoint written before allowMultiple " +
+      "was read on the driver keeps reading it in tasks") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val input = MemoryStream[Int]
+    withTempDir { checkpoint =>
+      writeCheckpointBeforeReadOnDriver(input, checkpoint)
+      // The restart keeps the legacy mode of the tasks, as the checkpoint ran, rather than
+      // failing with MULTIPLE_EVENT_TIME_COLUMNS. The restored state drops the second 100.
+      val output = outputOfForeachBatchInAnotherSession(
+          dropDuplicatesOverTwoEventTimeColumns(input), key, queryValue = "true",
+          sessionValue = "false", checkpointDir = Some(checkpoint)) { query =>
+        Seq(100, 200).foreach { t =>
+          input.addData(t)
+          query.processAllAvailable()
+        }
+      }.map(row => row.getLong(0))
+      assert(output === Seq(200L))
+    }
+  }
+
+  test("SPARK-63443: dropDuplicates restarted from a checkpoint written before allowMultiple " +
+      "was read on the driver takes the value of the job of each batch") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val input = MemoryStream[Int]
+    withTempDir { checkpoint =>
+      writeCheckpointBeforeReadOnDriver(input, checkpoint)
+      // The legacy mode for the query and the default in the job of each batch: the tasks take
+      // the value of their job and reject two event time columns, as earlier versions did.
+      val e = intercept[StreamingQueryException] {
+        outputOfForeachBatchInAnotherSession(
+            dropDuplicatesOverTwoEventTimeColumns(input), key, queryValue = "false",
+            sessionValue = "true", checkpointDir = Some(checkpoint)) { query =>
+          input.addData(200)
+          query.processAllAvailable()
+        }
+      }
+      assert(e.getCondition === "STREAM_FAILED")
+      assert(e.getMessage.contains("MULTIPLE_EVENT_TIME_COLUMNS"))
+    }
+  }
+
+  test("SPARK-63443: dropDuplicates restarted from a new checkpoint keeps reading allowMultiple " +
+      "on the driver") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val readOnDriverKey = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER.key
+    val input = MemoryStream[Int]
+    withTempDir { checkpoint =>
+      // The legacy mode for the query, and the default in the job of each batch.
+      def run(data: Seq[Int], otherQueryConfs: Seq[(String, String)]): Seq[Long] =
+        outputOfForeachBatchInAnotherSession(
+            dropDuplicatesOverTwoEventTimeColumns(input), key, queryValue = "false",
+            sessionValue = "true", otherQueryConfs = otherQueryConfs,
+            checkpointDir = Some(checkpoint)) { query =>
+          data.foreach { t =>
+            input.addData(t)
+            query.processAllAvailable()
+          }
+        }.map(row => row.getLong(0))
+      assert(run(Seq(100, 101), Nil) === Seq(100L, 101L))
+      // The checkpoint records the read on the driver, so the session value does not apply.
+      assert(run(Seq(100, 200), Seq(readOnDriverKey -> "false")) === Seq(200L))
+    }
+  }
+
   test("Partition key extraction - Dedupe") {
     val df = (input: Dataset[(String, Int)]) => input.dropDuplicates("_1").toDF()
 

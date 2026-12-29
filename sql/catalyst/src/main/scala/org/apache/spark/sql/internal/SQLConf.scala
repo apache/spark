@@ -5257,6 +5257,24 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER =
+    buildConf("spark.sql.streaming.statefulOperator.allowMultiple.readOnDriver")
+      .internal()
+      .doc(s"When true, a deduplication, an aggregation and the other stateful operators that " +
+        s"evict state by event time use the value of ${STATEFUL_OPERATOR_ALLOW_MULTIPLE.key} " +
+        "that the query has when its plan is built on the driver. When false, they read it " +
+        "where they first use it, which is usually in tasks: a task run by a job of another " +
+        "session, such as spark.createDataFrame(batchDF.rdd, batchDF.schema) in foreachBatch, " +
+        "then gets the value of that session. A new query records the value in its checkpoint, " +
+        "and a restart keeps the recorded value. A checkpoint written before Spark 4.5 does not " +
+        "record it and uses false, the read that such a query ran with. Setting this conf has " +
+        "no effect on a query restarted from a checkpoint; only a new checkpoint takes the " +
+        "session value.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val STATEFUL_OPERATOR_SHUFFLE_BEFORE_CARTESIAN_PRODUCT_ENABLED =
     buildConf("spark.sql.streaming.statefulOperator.shuffleBeforeCartesianProduct.enabled")
       .internal()
