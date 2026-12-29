@@ -502,7 +502,7 @@ sealed abstract class FrameLessOffsetWindowFunction
   }
 
   // An attribute of an OBJECT is nullable if it is nullable in the input or in the default.
-  override def dataType: DataType = {
+  @transient private lazy val resultType: DataType = {
     if (TypeUtils.hasObjectType(input.dataType) &&
         DataTypeUtils.equalsStructurallyAsNullable(input.dataType, default.dataType)) {
       StructType.unionLikeMerge(input.dataType, default.dataType)
@@ -510,6 +510,8 @@ sealed abstract class FrameLessOffsetWindowFunction
       input.dataType
     }
   }
+
+  override def dataType: DataType = resultType
 
   override def inputTypes: Seq[AbstractDataType] = {
     // A default that differs only in nullability, or in the case of STRUCT field names, needs no
