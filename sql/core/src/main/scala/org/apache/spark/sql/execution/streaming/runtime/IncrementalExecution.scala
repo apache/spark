@@ -38,7 +38,7 @@ import org.apache.spark.sql.execution.{CommandExecutionMode, LocalLimitExec, Que
 import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, MergingSessionsExec, ObjectHashAggregateExec, SortAggregateExec, UpdatingSessionsExec}
 import org.apache.spark.sql.execution.datasources.v2.RealTimeStreamScanExec
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
-import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, ShuffleExchangeLike}
+import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.python.streaming.{FlatMapGroupsInPandasWithStateExec, TransformWithStateInPySparkExec}
 import org.apache.spark.sql.execution.streaming.{ProjectAggregationBufferExec, StatefulStreamlineAggregateExec, StreamingErrors, StreamingQueryPlanTraverseHelper}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, OffsetSeqMetadata, OffsetSeqMetadataBase}
@@ -894,6 +894,9 @@ class IncrementalExecution(
         val onStreamingPath = results.exists(_._2)
         val newPlan = p.withNewChildren(results.map(_._1))
         newPlan match {
+          case s: ShuffleExchangeExec if onStreamingPath && s.shuffleOrigin == ORDERED_LIMIT =>
+            // Left unpipelined: it needs a blocking read, and the allowlist rejects it.
+            (s, true)
           case s: ShuffleExchangeExec if onStreamingPath && !s.pipelined =>
             // A bare case-class copy does not carry the node's tags, which is where the logical
             // link lives, so copy them over the way the tree transforms do.
