@@ -36,6 +36,7 @@ import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric}
 import org.apache.spark.sql.connector.read.{Batch, Scan, ScanBuilder}
 import org.apache.spark.sql.connector.read.streaming.{ContinuousStream, MicroBatchStream}
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, SupportsTruncate, Write, WriteBuilder}
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.streaming.{Sink, Source}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.internal.connector.{SimpleTableProvider, SupportsStreamingUpdateAsAppend}
@@ -239,6 +240,13 @@ private[kafka010] class KafkaSourceProvider extends DataSourceRegister
       throw new IllegalArgumentException(
         "Only one of the following options can be specified for Kafka source: "
           + STRATEGY_OPTION_KEYS.mkString(", ") + ". See the docs for more details.")
+    }
+
+    // A null value, e.g. `.option("subscribe", null)`, would otherwise fail below with a
+    // NullPointerException.
+    specifiedStrategies.head match {
+      case (key, null) => throw QueryExecutionErrors.nullDataSourceOption(key)
+      case _ =>
     }
 
     lowercaseParams.find(x => STRATEGY_OPTION_KEYS.contains(x._1)).get match {
