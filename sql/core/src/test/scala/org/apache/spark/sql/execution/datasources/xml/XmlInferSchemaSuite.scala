@@ -824,6 +824,28 @@ class XmlInferSchemaSuite
     }
   }
 
+  test("SPARK-63437: incremental inference widens a temporal field to string on a bare integer") {
+    // A bare integer such as 94105 infers as Long from scratch, and a date or timestamp merged
+    // with Long widens to String. Incremental inference must give the same result when the field
+    // is already temporal, rather than parsing the integer as a timestamp year, so the schema does
+    // not depend on row order.
+    val dateThenInteger = Seq(
+      """<order><id>1</id><ship_date>2024-03-01</ship_date></order>""",
+      """<order><id>2</id><ship_date>94105</ship_date></order>""")
+    Seq(dateThenInteger, dateThenInteger.reverse).foreach { xml =>
+      Seq("true", "false").foreach { incremental =>
+        withSQLConf(SQLConf.XML_SCHEMA_INFERENCE_INCREMENTAL_TYPECASTING.key -> incremental) {
+          // One partition, so the first record's inferred type feeds the second.
+          val ds = spark.createDataset(spark.sparkContext.parallelize(xml, 1))(Encoders.STRING)
+          val df = spark.read.option("rowTag", "order").xml(ds)
+          assert(df.schema("ship_date").dataType === StringType,
+            s"incremental=$incremental, rows=$xml")
+          checkAnswer(df.select("id", "ship_date"), Seq(Row(1L, "2024-03-01"), Row(2L, "94105")))
+        }
+      }
+    }
+  }
+
   test("SPARK-57810: XML infers nanosecond LTZ timestamps from sub-microsecond fractional digits") {
     withSQLConf(
       SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",

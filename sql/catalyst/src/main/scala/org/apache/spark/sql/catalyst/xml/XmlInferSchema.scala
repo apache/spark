@@ -400,19 +400,17 @@ class XmlInferSchema(private val options: XmlOptions, private val caseSensitive:
       // yields the same representative as from-scratch inference, so the merged type matches.
       case NullType | LongType | DoubleType | _: DecimalType => tryParseLong(value)
       case BooleanType => tryParseBoolean(value)
-      // For a temporal type inferred so far, re-enter the cascade at the top of the temporal
-      // sub-cascade (`tryParseTime`, which flows Time -> Date -> TimestampNTZ -> Timestamp)
-      // rather than at the narrower temporal parser. Entering at `tryParseTimestamp` for a
-      // `Timestamp` type-so-far, for example, would fail to parse a date-only value (when
-      // `timestampFormat` requires a time part) and fall through to `String`; `compatibleType`
-      // then merges `Timestamp` with `String` to `String`, whereas from-scratch inference yields
-      // `Date` which widens with `Timestamp` to `Timestamp` via `findWiderDateTimeType`. That
-      // would make the inferred type differ from the legacy path and depend on row order.
-      // Re-entering at the top yields the same representative as from-scratch inference (which
-      // reaches the temporal parsers through `tryParseDouble`), so the merged type matches.
+      // A temporal type inferred so far also re-enters the cascade at its top (`tryParseLong`),
+      // for the same reason as the numeric arm. Entering at the temporal parsers would skip the
+      // numeric ones, so a bare integer such as "94105" (Long from scratch) could parse as a
+      // timestamp year and keep the field temporal, while from-scratch inference merges a
+      // temporal type with Long to String. Entering at a narrower temporal parser instead (e.g.
+      // `tryParseTimestamp` for Timestamp) would turn a date-only value into String rather than
+      // the Date that widens with Timestamp. From the top, a value that is not a number still
+      // reaches the temporal parsers through `tryParseDouble`, so the merged type matches.
       case _: TimeType | DateType | TimestampNTZType | _: TimestampNTZNanosType |
           TimestampType | _: TimestampLTZNanosType =>
-        tryParseTime(value)
+        tryParseLong(value)
       case StringType => StringType
       case other: DataType =>
         throw SparkException.internalError(s"Unexpected data type $other")
@@ -702,16 +700,6 @@ class XmlInferSchema(private val options: XmlOptions, private val caseSensitive:
       DoubleType
     } else if (isTimeTypeEnabled && isTime(field)) {
       // TIME is tried ahead of date/timestamp, matching the ordering of the previous cascade.
-      TimeType(TimeType.DEFAULT_PRECISION)
-    } else if (options.preferDate) {
-      tryParseDate(field)
-    } else {
-      tryParseTimestampNTZ(field)
-    }
-  }
-
-  private def tryParseTime(field: String): DataType = {
-    if (isTimeTypeEnabled && isTime(field)) {
       TimeType(TimeType.DEFAULT_PRECISION)
     } else if (options.preferDate) {
       tryParseDate(field)
