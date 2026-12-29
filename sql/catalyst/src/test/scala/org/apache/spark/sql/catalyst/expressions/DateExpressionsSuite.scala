@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{getZoneId, TimeZoneUTC}
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.nanosVal
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.TimestampTypes
 import org.apache.spark.sql.types._
@@ -2462,6 +2462,40 @@ class DateExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       SecondsToTimestamp(Literal(123.456789123)),
       Instant.ofEpochSecond(123, 456789000))
     checkEvaluation(SecondsToTimestamp(Literal(16777215.0f)), Instant.ofEpochSecond(16777215))
+  }
+
+  test("TIMESTAMP_SECONDS: out-of-range FLOAT or DOUBLE input raises DATETIME_OVERFLOW") {
+    // 9223372036854.775 is the smallest DOUBLE whose product with 1e6 rounds to 2^63,
+    // -9223372036854.777 the largest one below -2^63, and 9223373062144f the smallest such FLOAT.
+    Seq(Literal(1.0e13), Literal(-1.0e13), Literal(1.0e13f), Literal(-1.0e13f),
+        Literal(1.7e18), Literal(-1.7e18),
+        Literal(9223372036854.775), Literal(-9223372036854.777), Literal(9223373062144.0f),
+        Literal(-9223373062144.0f), Literal(Double.MaxValue), Literal(-Double.MaxValue),
+        Literal(Float.MaxValue), Literal(-Float.MaxValue)
+    ).foreach { input =>
+      checkErrorInExpression[SparkArithmeticException](
+        SecondsToTimestamp(input),
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> ("create a TIMESTAMP from " +
+          s"${QueryExecutionErrors.toSQLValue(input.value, input.dataType)} seconds since " +
+          "the epoch")))
+    }
+    // In-range inputs, including the representable neighbours of the two limits (-2^63 itself
+    // is a valid result), NaN, infinity and NULL are unchanged.
+    Seq(
+      Literal(1.0e12) -> 1000000000000000000L,
+      Literal(-1.0e12f) -> -999999995904000000L,
+      Literal(9223372036854.773) -> 9223372036854773760L,
+      Literal(-9223372036854.775) -> Long.MinValue,
+      Literal(9223372013568.0f) -> 9223372013568000000L,
+      Literal(-0.0) -> 0L,
+      Literal(Double.NaN) -> null,
+      Literal(Double.PositiveInfinity) -> null,
+      Literal(Float.NegativeInfinity) -> null,
+      Literal.create(null, DoubleType) -> null
+    ).foreach { case (input, expected) =>
+      checkEvaluation(SecondsToTimestamp(input), expected)
+    }
   }
 
   test("TIMESTAMP_MILLIS") {
