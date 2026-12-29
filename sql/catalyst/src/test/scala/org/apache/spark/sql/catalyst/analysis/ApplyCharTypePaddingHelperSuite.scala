@@ -18,8 +18,9 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeReference, Cast,
-  CurrentCatalog, CurrentUser, EqualTo, EvalMode, Expression, GreaterThan, Greatest,
-  If, In, InSubquery, Length, LessThan, ListQuery, Literal, Or, ScalarSubquery, SortOrder, Upper}
+  Concat, CreateArray, CurrentCatalog, CurrentPath, CurrentTimeZone, CurrentUser, ElementAt,
+  EqualTo, EvalMode, Expression, GreaterThan, Greatest, If, In, InSubquery, Length, LessThan,
+  ListQuery, Literal, Or, ScalarSubquery, SortOrder, TryEval, Upper}
 import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, SimplifyConditionals}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Distinct,
@@ -235,11 +236,16 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
       If(GreaterThan(w5, Literal(5)), padded(c, w5), c), padded(catalog, w5))))
     assert(pad(where(EqualTo(catalog, c)), padCharCol = true) ===
       where(EqualTo(padded(catalog, w5), padded(c, w5))))
-    // An expression over a session constant is padded too.
+    // An expression over a session constant is padded too. The length of one that may fail to
+    // evaluate is NULL if it fails, as the length is computed for every row.
     val upper = Upper(catalog)
-    val upperWidth = Greatest(Seq(Literal(5), Length(upper)))
+    val upperWidth = Greatest(Seq(Literal(5), TryEval(Length(upper))))
     assert(pad(where(LessThan(c, upper)), padCharCol = true) ===
       where(LessThan(padded(c, upperWidth), padded(upper, upperWidth))))
+    val failing = ElementAt(CreateArray(Seq(catalog)), Literal(5), failOnError = true)
+    val failingWidth = Greatest(Seq(Literal(5), TryEval(Length(failing))))
+    assert(pad(where(EqualTo(c, failing)), padCharCol = true) ===
+      where(EqualTo(padded(c, failingWidth), padded(failing, failingWidth))))
     // The literals of an IN list count towards the length, except a NULL one.
     val w6 = width(6)
     val nullString = Literal(null, StringType)
@@ -249,8 +255,11 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
     // A list that also has a STRING column pads the value with the session constant only.
     assert(pad(where(In(c, Seq(s, catalog)))) === where(Or(In(c, Seq(s)),
       In(If(GreaterThan(w5, Literal(5)), padded(c, w5), c), Seq(padded(catalog, w5))))))
-    // A string column that is not a char type column is not padded.
+    // A string column that is not a char type column is not padded, and neither is a value that
+    // also reads a column.
     assertUnchanged(where(EqualTo(s, catalog)))
+    assertUnchanged(where(EqualTo(c, Concat(Seq(catalog, s)))))
+    assertUnchanged(where(In(c, Seq(Concat(Seq(catalog, s))))))
 
     // Once the session constants are replaced with literals, the padding folds to the padding
     // of the literals.
@@ -263,10 +272,11 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
         LessThan(c, _),
         v => In(c, Seq(Literal("DE"), v)),
         v => In(c, Seq(v, Literal("abcdef"), nullString)))
-      session <- Seq(catalog, CurrentUser())
+      session <- Seq(catalog, CurrentUser(), CurrentPath(), CurrentTimeZone())
     } {
       val inlined = pad(where(cond(session)), padCharCol).transformAllExpressions {
-        case _: CurrentCatalog | _: CurrentUser => Literal(value)
+        case _: CurrentCatalog | _: CurrentUser | _: CurrentPath | _: CurrentTimeZone =>
+          Literal(value)
       }
       comparePlans(
         FoldConstants.execute(inlined),

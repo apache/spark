@@ -1003,14 +1003,17 @@ trait CharVarcharTestSuite extends QueryTest {
   }
 
   test("SPARK-63428: char type comparison with the current catalog, schema and user") {
-    val Row(catalog: String, schema: String, user: String) =
-      sql("SELECT current_catalog(), current_schema(), current_user()").head()
+    val Row(catalog: String, schema: String, user: String, path: String, timeZone: String) =
+      sql("SELECT current_catalog(), current_schema(), current_user(), current_path(), " +
+        "current_timezone()").head()
     // The condition with the string literal of the value of each function in it.
     def withLiterals(cond: String): String = Seq(
       "current_catalog()" -> catalog,
       "current_database()" -> schema,
       "current_schema()" -> schema,
-      "current_user()" -> user
+      "current_user()" -> user,
+      "current_path()" -> path,
+      "current_timezone()" -> timeZone
     ).foldLeft(cond) { case (c, (function, value)) => c.replace(function, s"'$value'") }
 
     def checkTable(): Unit = {
@@ -1033,8 +1036,16 @@ trait CharVarcharTestSuite extends QueryTest {
         "cat IN ('other', current_catalog())",
         "cat IN (current_catalog(), current_schema(), current_user())",
         "cat NOT IN ('other', current_catalog())",
-        "usr IN (current_user(), 'a_value_longer_than_the_column_or_the_user_is______________')",
+        "usr IN (current_user(), '" + "a_value_longer_than_the_column_" * 3 + "')",
         "usr NOT IN (current_user(), CAST(NULL AS STRING))",
+        "tz = current_timezone()",
+        "tz IN ('other', current_timezone())",
+        "tz NOT IN ('other', current_timezone())",
+        // A value longer than the column.
+        "cat = current_path()",
+        "cat IN (current_path(), current_catalog())",
+        // A value that also reads a column is not a constant, and is compared without padding.
+        "cat = concat(current_catalog(), s)",
         // A CHAR column shorter than the value.
         "short = current_catalog()",
         "short < current_catalog()",
@@ -1059,14 +1070,24 @@ trait CharVarcharTestSuite extends QueryTest {
       checkAnswer(sql("SELECT id FROM t WHERE cat NOT IN ('x', current_catalog())"), Row(2))
       checkAnswer(sql("SELECT id FROM t WHERE db IN ('x', current_catalog(), current_schema())"),
         Row(1))
+      checkAnswer(sql("SELECT id FROM t WHERE tz = current_timezone()"), Row(1))
+
+      // A value that fails to evaluate fails only where the comparison evaluates it, as an IN list
+      // stops at the first element that matches.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        checkAnswer(
+          sql("SELECT id, CASE WHEN id = 2 THEN cat IN ('other', " +
+            "element_at(array(current_user()), 5)) END FROM t"),
+          Seq(Row(1, null), Row(2, true)))
+      }
     }
 
     withTable("t") {
       sql(s"CREATE TABLE t(id INT, cat CHAR(20), db CHAR(20), usr CHAR(64), short CHAR(3), " +
-        s"s STRING) USING $format")
+        s"tz CHAR(40), s STRING) USING $format")
       sql("INSERT INTO t SELECT 1, current_catalog(), current_database(), current_user(), " +
-        "'oth', current_catalog()")
-      sql("INSERT INTO t VALUES (2, 'other', 'other', 'other', 'zzz', 'other')")
+        "'oth', current_timezone(), current_catalog()")
+      sql("INSERT INTO t VALUES (2, 'other', 'other', 'other', 'zzz', 'other', 'other')")
       checkTable()
       // Without read-side padding the column is padded in the predicate instead of at scan.
       withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {

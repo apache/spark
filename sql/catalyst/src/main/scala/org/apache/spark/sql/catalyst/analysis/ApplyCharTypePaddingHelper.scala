@@ -24,10 +24,6 @@ import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
   BinaryComparison,
   Cast,
-  CurrentCatalog,
-  CurrentDatabase,
-  CurrentPath,
-  CurrentUser,
   Expression,
   ExprId,
   ExprUtils,
@@ -44,7 +40,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   NamedExpression,
   Or,
   OuterReference,
-  ScalarSubquery
+  ScalarSubquery,
+  TryEval
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
   CTERelationDef,
@@ -179,8 +176,10 @@ object ApplyCharTypePaddingHelper {
       plan.collectWithSubqueries { case d: CTERelationDef => d.id -> d.child }.toMap
 
     /**
-     * Whether `e` has a shape that `unapply` may recognize. It is checked before the char type of
-     * the column compared with `e` is parsed, so it must admit every form `unapply` recognizes.
+     * Whether `e` has a shape that `isConstant` may accept: a form that `unapply` may recognize, or
+     * an expression that reads a session value (see `isSessionConstant`). It is checked before the
+     * char type of the column compared with `e` is parsed, so it must admit every form that
+     * `isConstant` accepts.
      */
     def isCandidate(e: Expression): Boolean =
       e.foldable || e.isInstanceOf[ScalarSubquery] || e.containsPattern(CURRENT_LIKE)
@@ -189,18 +188,28 @@ object ApplyCharTypePaddingHelper {
     def isConstant(e: Expression): Boolean = unapply(e).isDefined || isSessionConstant(e)
 
     /**
-     * Whether `e` is a string that reads the current catalog, schema, path or user, such as
-     * `current_catalog()` or `upper(current_user())`, and is constant otherwise. The optimizer
-     * rule `ReplaceCurrentLike` replaces these reads with literals only after the padding is
-     * decided, so the length of `e` is not known here: a comparison with it is padded to a
-     * length computed when the query runs (see `padToRuntimeLength`).
+     * Whether `e` is a string that reads a session value, such as the current catalog, schema,
+     * path, user or time zone, and is constant otherwise, e.g. `current_catalog()` or
+     * `upper(current_user())`. The optimizer replaces these reads with literals (see
+     * `ReplaceCurrentLike` and `ComputeCurrentTime`) only after the padding is decided, so the
+     * length of `e` is not known here: a comparison with it is padded to a length computed when
+     * the query runs (see `padToRuntimeLength`).
      */
     def isSessionConstant(e: Expression): Boolean =
-      !e.foldable && e.dataType.isInstanceOf[StringType] && e.containsPattern(CURRENT_LIKE) &&
-        e.transformWithPruning(_.containsPattern(CURRENT_LIKE)) {
-          case c @ (_: CurrentDatabase | _: CurrentCatalog | _: CurrentPath | _: CurrentUser) =>
-            Literal(UTF8String.EMPTY_UTF8, c.dataType)
-        }.foldable
+      !e.foldable && e.deterministic && e.dataType.isInstanceOf[StringType] &&
+        e.containsPattern(CURRENT_LIKE) && withSessionValuesInlined(e).foldable
+
+    /** Whether a session constant may fail to evaluate, such as `element_at` in ANSI mode. */
+    def mayFail(sessionConstant: Expression): Boolean =
+      !ExprUtils.canEvaluateUnconditionally(withSessionValuesInlined(sessionConstant))
+
+    // `e` with each session value it reads replaced with a literal, as the optimizer replaces it.
+    // Only whether the result is foldable or can fail is checked, so the literal is NULL.
+    private def withSessionValuesInlined(e: Expression): Expression =
+      e.transformUpWithPruning(_.containsPattern(CURRENT_LIKE)) {
+        case sessionValue if sessionValue.children.isEmpty =>
+          Literal.create(null, sessionValue.dataType)
+      }
 
     def unapply(e: Expression): Option[Expression] = e match {
       case _ if e.foldable => Some(e)
@@ -721,9 +730,11 @@ object ApplyCharTypePaddingHelper {
    * to the longest of `charLength` and the lengths of the constants, and the column to its own
    * length if `padCharCol`. The length is computed when the query runs, from the session
    * constants and the lengths of the other constants. A NULL constant, or one that fails to
-   * evaluate, does not count and is left as it is. Once `ReplaceCurrentLike` replaces the session
-   * constants with literals, the length and the padded constants fold to what a comparison with
-   * those literals is padded with.
+   * evaluate, does not count. Such a constant is left as it is, but a session constant is padded,
+   * and a failing one still fails only where the comparison evaluates it: the length is computed
+   * for every row, so the length of a session constant that may fail is NULL if it fails. Once the
+   * optimizer replaces the session values with literals, the length and the padded constants fold
+   * to what a comparison with those literals is padded with.
    */
   private def padToRuntimeLength(
       expr: Expression,
@@ -737,7 +748,10 @@ object ApplyCharTypePaddingHelper {
       case (constant, false) => constantString.charLength(constant)
     }
     val targetLen = Greatest(Literal((charLength +: knownLengths.flatten).max) +:
-      constants.zip(sessionConstants).collect { case (constant, true) => Length(constant) })
+      constants.zip(sessionConstants).collect {
+        case (constant, true) if constantString.mayFail(constant) => TryEval(Length(constant))
+        case (constant, true) => Length(constant)
+      })
     val paddedExpr = if (padCharCol) {
       createStringRPad(expr, targetLen)
     } else {
