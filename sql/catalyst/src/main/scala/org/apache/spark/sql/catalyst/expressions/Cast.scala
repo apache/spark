@@ -482,8 +482,8 @@ object Cast extends QueryErrorsBase {
       to: Array[StructField],
       caseSensitive: Boolean): Option[Array[Int]] = {
     if (from.length != to.length) return None
-    // The names of an OBJECT differ, so the same names in the same order pair by position. This
-    // skips the maps for an interpreted TRY cast, which calls this for every input value.
+    // The names of an OBJECT differ, so the same names in the same order pair by position. This is
+    // the common case, and it needs no maps.
     if (from.indices.forall(i => from(i).name == to(i).name)) return Some(from.indices.toArray)
     val exactOrdinals = from.map(_.name).zipWithIndex.toMap
     // The order treats two names as equal exactly when `caseInsensitiveResolution` does. The
