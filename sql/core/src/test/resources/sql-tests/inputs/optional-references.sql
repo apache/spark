@@ -148,6 +148,7 @@ SELECT (SELECT max(v) FROM VALUES (1, 2, 3) AS t(k, v, x) GROUP BY k HAVING x? >
 FROM people;
 SELECT (SELECT max(v) FROM VALUES (1, 2, 3) AS t(k, v, x) GROUP BY k ORDER BY x? LIMIT 1) AS m
 FROM people;
+SELECT DISTINCT id FROM people GROUP BY id ORDER BY addr?;
 
 -- Lateral column aliases resolve as usual.
 SELECT id AS a, a? + 1 AS b, c? FROM people;

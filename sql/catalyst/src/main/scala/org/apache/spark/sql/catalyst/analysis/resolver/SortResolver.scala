@@ -22,7 +22,7 @@ import java.util.{HashMap, LinkedHashMap}
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
+import org.apache.spark.sql.catalyst.analysis.{ColumnResolutionHelper, UnresolvedAttribute}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
@@ -160,6 +160,10 @@ class SortResolver(
       unresolvedSort.copy(child = resolvedChild, order = resolvedOrder)
     } else {
       val partiallyResolvedSort = unresolvedSort.copy(child = resolvedChild)
+      // `ExpressionResolver.isAggregateInputOwningClause` reads this tag of the parsed Sort from
+      // the parent operator, and a case-class copy does not keep the tags.
+      val overHints = ColumnResolutionHelper.QUERY_BLOCK_ORDER_BY_OVER_HINTS
+      unresolvedSort.getTagValue(overHints).foreach(partiallyResolvedSort.setTagValue(overHints, _))
 
       val (resolvedOrderExpressions, missingExpressions) = resolveSortOrder(partiallyResolvedSort)
 

@@ -1050,6 +1050,29 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT DISTINCT id FROM people GROUP BY id ORDER BY addr?
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`addr`",
+    "proposal" : "`id`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 53,
+    "stopIndex" : 57,
+    "fragment" : "addr?"
+  } ]
+}
+
+
+-- !query
 SELECT id AS a, a? + 1 AS b, c? FROM people
 -- !query schema
 struct<a:int,b:int,c:void>

@@ -90,17 +90,18 @@ SELECT a, (SELECT b FROM testData GROUP BY b HAVING b > 1 ORDER BY a) FROM testD
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.CORRELATED_REFERENCE",
-  "sqlState" : "0A000",
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
   "messageParameters" : {
-    "sqlExprs" : "\"a ASC NULLS FIRST\""
+    "objectName" : "`a`",
+    "proposal" : "`b`"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 59,
+    "startIndex" : 68,
     "stopIndex" : 68,
-    "fragment" : "ORDER BY a"
+    "fragment" : "a"
   } ]
 }
 
