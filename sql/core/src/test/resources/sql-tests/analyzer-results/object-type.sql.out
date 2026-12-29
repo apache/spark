@@ -2823,9 +2823,10 @@ SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT NOT NULL> ADD FIELDS)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.OBJECT_ADD_FIELD_NOT_NULLABLE",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "attributeName" : "`b`",
     "sqlExpr" : "\"CAST(object(a, 1) AS OBJECT<a: INT, b: INT NOT NULL> ADD FIELDS)\"",
     "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
     "targetType" : "\"OBJECT<a: INT, b: INT NOT NULL>\""
@@ -2836,6 +2837,30 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "startIndex" : 8,
     "stopIndex" : 71,
     "fragment" : "CAST(object('a', 1) AS OBJECT<a INT, b INT NOT NULL> ADD FIELDS)"
+  } ]
+}
+
+
+-- !query
+SELECT TRY_CAST(object('l', array(object('a', 1)))
+  AS OBJECT<l ARRAY<OBJECT<a INT, b INT NOT NULL>>> ADD FIELDS)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.OBJECT_ADD_FIELD_NOT_NULLABLE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "attributeName" : "`l`.`element`.`b`",
+    "sqlExpr" : "\"TRY_CAST(object(l, array(object(a, 1))) AS OBJECT<l: ARRAY<OBJECT<a: INT, b: INT NOT NULL>>> ADD FIELDS)\"",
+    "srcType" : "\"OBJECT<l: ARRAY<OBJECT<a: INT NOT NULL>> NOT NULL>\"",
+    "targetType" : "\"OBJECT<l: ARRAY<OBJECT<a: INT, b: INT NOT NULL>>>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 114,
+    "fragment" : "TRY_CAST(object('l', array(object('a', 1)))\n  AS OBJECT<l ARRAY<OBJECT<a INT, b INT NOT NULL>>> ADD FIELDS)"
   } ]
 }
 
@@ -2913,7 +2938,7 @@ org.apache.spark.sql.catalyst.parser.ParseException
   "sqlState" : "42601",
   "messageParameters" : {
     "error" : "'<'",
-    "hint" : ""
+    "hint" : ": missing ')'"
   }
 }
 

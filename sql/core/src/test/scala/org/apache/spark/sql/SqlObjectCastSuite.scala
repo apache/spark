@@ -950,8 +950,10 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           "CAST(struct(1, 2) AS OBJECT<a INT, b INT, c INT> ADD FIELDS)",
           "CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT, c INT> ADD FIELDS)",
           "CAST(named_struct('a', 1, 'A', 2) AS OBJECT<a INT, b INT, c INT> ADD FIELDS)",
-          "CAST(object('a', 1) AS OBJECT<a INT, b INT NOT NULL> ADD FIELDS)",
-          "CAST(object('o', object('a', 1)) AS OBJECT<o OBJECT<a INT, b INT NOT NULL>> ADD FIELDS)",
+          "CAST(object('a', 1, 'b', 2) AS OBJECT<a INT, c INT NOT NULL> ADD FIELDS)",
+          "CAST(object('a', nullif(1, 2)) AS OBJECT<a INT NOT NULL, b INT> ADD FIELDS)",
+          // Without the modifier, it is not the reason that a new attribute is NOT NULL.
+          "CAST(object('a', 1) AS OBJECT<a INT, b INT NOT NULL>)",
           "CAST(object('a', array(1)) AS OBJECT<a INT, b INT> ADD FIELDS)",
           "CAST(object('s', named_struct('a', 1)) AS OBJECT<s STRUCT<a: INT, b: INT>> ADD FIELDS)",
           "CAST(parse_json('{}') AS OBJECT<a INT> ADD FIELDS)",
@@ -968,6 +970,32 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION")
       assert(e.getMessageParameters.get("functionNames") === "`try_cast`")
       sql(s"SELECT TRY_$cast").collect()
+    }
+  }
+
+  test("SPARK-62172: the error for a new attribute that is NOT NULL names it") {
+    val target = "OBJECT<a INT, b INT NOT NULL>"
+    val casts = Seq(
+      s"CAST(object('a', 1) AS $target ADD FIELDS)" -> "`b`",
+      s"CAST(named_struct('a', 1) AS $target ADD FIELDS)" -> "`b`",
+      s"CAST(object('n', object('a', 1)) AS OBJECT<n $target> ADD FIELDS)" -> "`n`.`b`",
+      s"CAST(object('l', array(object('a', 1))) AS OBJECT<l ARRAY<$target>> ADD FIELDS)" ->
+        "`l`.`element`.`b`",
+      s"CAST(object('m', map(1, object('a', 1))) AS OBJECT<m MAP<INT, $target>> ADD FIELDS)" ->
+        "`m`.`value`.`b`")
+    for {
+      (cast, attribute) <- casts
+      prefix <- Seq("", "TRY_")
+      ansi <- Seq("true", "false")
+      singlePass <- Seq("true", "false")
+    } withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> ansi,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+      val e = intercept[AnalysisException](sql(s"SELECT $prefix$cast"))
+      assert(e.getCondition === "DATATYPE_MISMATCH.OBJECT_ADD_FIELD_NOT_NULLABLE", cast)
+      assert(e.getMessageParameters.get("attributeName") === attribute, cast)
+      assert(e.getMessage.contains(s"Remove NOT NULL from $attribute."), cast)
     }
   }
 

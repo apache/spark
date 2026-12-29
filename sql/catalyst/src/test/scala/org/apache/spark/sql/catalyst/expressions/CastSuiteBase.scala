@@ -4123,8 +4123,11 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   test("SPARK-62172: a user CAST with ADD FIELDS needs a target for each source attribute") {
     def ints(names: String*): Seq[(String, DataType)] = names.map(_ -> IntegerType)
     def assertFails(from: DataType, to: DataType): Unit = {
-      val failing = userCast(null, from, to, addFields)
-      assert(failing.checkInputDataTypes().isFailure, s"$from -> $to")
+      userCast(null, from, to, addFields).checkInputDataTypes() match {
+        case mismatch: DataTypeMismatch =>
+          assert(mismatch.errorSubClass === "CAST_WITHOUT_SUGGESTION", s"$from -> $to")
+        case other => fail(s"$from -> $to: $other")
+      }
     }
     Seq(
       Seq("a", "b") -> Seq("a"),
@@ -4145,10 +4148,6 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
 
     val from = objectType(ints("a"): _*)
     val to = objectType(ints("a", "b"): _*)
-    val notNull = SqlObjectType(
-      Array(StructField("a", IntegerType), StructField("b", IntegerType, nullable = false)))
-    assertFails(from, notNull)
-    assertFails(objectType("n" -> from), objectType("n" -> notNull))
     // The type of an attribute that both have must still be castable.
     assertFails(objectType("a" -> BooleanType), objectType("a" -> DateType, "b" -> IntegerType))
     // The target is an OBJECT, and the source an OBJECT or STRUCT.
@@ -4160,6 +4159,56 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     // A STRUCT in the target does not get new fields.
     assertFails(
       objectType("n" -> from), objectType("n" -> structType(ints("a", "b"): _*)))
+  }
+
+  test("SPARK-62172: ADD FIELDS cannot add an attribute that is NOT NULL") {
+    def notNull(name: String): StructField = StructField(name, IntegerType, nullable = false)
+    def errorOf(from: DataType, to: DataType): Option[(String, Map[String, String])] =
+      userCast(null, from, to, addFields).checkInputDataTypes() match {
+        case mismatch: DataTypeMismatch =>
+          Some(mismatch.errorSubClass -> mismatch.messageParameters)
+        case _ => None
+      }
+    val to = SqlObjectType(Array(StructField("a", IntegerType), notNull("b c"), notNull("d")))
+    Seq(structType("a" -> IntegerType), objectType("a" -> IntegerType)).foreach { from =>
+      Seq[(DataType => DataType, String)](
+        (identity, "`b c`"),
+        (dt => objectType("i" -> IntegerType, "n" -> dt), "`n`.`b c`"),
+        (dt => objectType("n" -> objectType("o" -> dt)), "`n`.`o`.`b c`"),
+        (dt => objectType("l" -> ArrayType(dt)), "`l`.`element`.`b c`"),
+        (dt => objectType("m" -> MapType(dt, IntegerType)), "`m`.`key`.`b c`"),
+        (dt => objectType("m" -> MapType(IntegerType, dt)), "`m`.`value`.`b c`"),
+        (dt => objectType("s" -> structType("f" -> dt)), "`s`.`f`.`b c`")
+      ).foreach { case (nest, path) =>
+        assert(errorOf(nest(from), nest(to)) === Some("OBJECT_ADD_FIELD_NOT_NULLABLE" -> Map(
+          "srcType" -> toSQLType(nest(from)),
+          "targetType" -> toSQLType(nest(to)),
+          "attributeName" -> path)))
+      }
+    }
+
+    // The error is another one if NOT NULL is not the reason.
+    val nullable = StructField("b", IntegerType)
+    Seq(
+      // The target does not have the source attribute `x`, or the new attribute is nullable.
+      objectType("a" -> IntegerType, "x" -> IntegerType) -> to,
+      objectType("a" -> IntegerType) -> SqlObjectType(Array(notNull("a"), nullable)),
+      objectType("a" -> BooleanType) -> objectType("a" -> DateType, "b" -> IntegerType)
+    ).foreach { case (from, to) =>
+      assert(errorOf(from, to).map(_._1) === Some("CAST_WITHOUT_SUGGESTION"), s"$from -> $to")
+    }
+    // An attribute of a new attribute has no value, so it can be NOT NULL.
+    assert(errorOf(
+      objectType("a" -> IntegerType),
+      objectType("a" -> IntegerType, "n" -> SqlObjectType(Array(notNull("b"))))).isEmpty)
+    // The names decide which attribute is new.
+    val (from, both) = (objectType("A" -> IntegerType), Array(StructField("A", IntegerType)))
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      assert(errorOf(from, SqlObjectType(both :+ notNull("a"))).map(_._2("attributeName")) ===
+        Some("`a`"))
+      assert(errorOf(from, SqlObjectType(Array(StructField("a", IntegerType), notNull("b"))))
+        .map(_._1) === Some("CAST_WITHOUT_SUGGESTION"))
+    }
   }
 
   test("SPARK-62172: ADD FIELDS compares names that differ only in case like the plain CAST") {

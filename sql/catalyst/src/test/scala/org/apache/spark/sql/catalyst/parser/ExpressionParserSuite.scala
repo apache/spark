@@ -20,15 +20,19 @@ import java.sql.{Date, Timestamp}
 import java.time.{Duration, LocalDateTime, LocalTime, Period, ZoneOffset}
 import java.util.concurrent.TimeUnit
 
+import scala.jdk.CollectionConverters._
 import scala.language.implicitConversions
 
 import org.antlr.v4.runtime.{CharStreams, Token}
+import org.codehaus.janino.util.ClassFile
+import org.codehaus.janino.util.ClassFile.CodeAttribute
 
 import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, _}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AnyValue, First, Last}
+import org.apache.spark.sql.catalyst.expressions.codegen.CodeGenerator
 import org.apache.spark.sql.catalyst.plans.logical.{OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.{DateTimeTestUtils, IntervalUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
@@ -37,6 +41,7 @@ import org.apache.spark.sql.internal.SQLConf.TimestampTypes
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.{DayTimeIntervalType => DT, YearMonthIntervalType => YM}
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
+import org.apache.spark.util.Utils
 
 /**
  * Test basic expression parsing.
@@ -531,6 +536,20 @@ class ExpressionParserSuite extends AnalysisTest {
         defaultParser.parseExpression("cast(x as object<a int> add fields)"))
       assert(e.getCondition == "FEATURE_NOT_ENABLED")
     }
+  }
+
+  test("SPARK-62172: the JIT compiler accepts the method that parses primary expressions") {
+    // This reads the class file, so an agent that changes the loaded class does not matter.
+    val classFile = Utils.tryWithResource(
+      classOf[SqlBaseParser].getResourceAsStream("SqlBaseParser.class"))(new ClassFile(_))
+    // The method without an argument only calls the one with the precedence.
+    val size = classFile.methodInfos.asScala.filter(_.getName == "primaryExpression")
+      .flatMap(_.getAttributes.collect { case code: CodeAttribute => code.code.length }).max
+    val limit = CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT
+    assert(size <= limit,
+      s"The generated method SqlBaseParser.primaryExpression has $size bytes of bytecode. " +
+        s"HotSpot never compiles a method with more than $limit bytes, so all parsing is slower. " +
+        "Move alternatives of `primaryExpression` in SqlBaseParser.g4 to their own rule.")
   }
 
   test("SPARK-62155: a leading OBJECT lexes the same whenever the lexer is configured") {

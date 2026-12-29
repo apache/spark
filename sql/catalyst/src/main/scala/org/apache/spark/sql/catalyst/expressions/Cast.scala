@@ -615,6 +615,32 @@ object Cast extends QueryErrorsBase {
       case _ => (from, to)
     }
 
+  /** The path of the first attribute in `to` that ADD FIELDS adds although it is NOT NULL. */
+  private def findNotNullAddedField(
+      from: DataType,
+      to: DataType,
+      caseSensitive: Boolean): Option[Seq[String]] = {
+    def find(from: DataType, to: DataType, name: String): Option[Seq[String]] =
+      findNotNullAddedField(from, to, caseSensitive).map(name +: _)
+    (from, to) match {
+      case (StructLike(fromFields), SqlObjectType(toFields)) =>
+        attributeOrdinals(fromFields, toFields, caseSensitive, addFields = true).flatMap {
+          _.zip(toFields).flatMap {
+            case (i, t) if i < 0 => Option.when(!t.nullable)(Seq(t.name))
+            case (i, t) => find(fromFields(i).dataType, t.dataType, t.name)
+          }.headOption
+        }
+      case (StructLike(fromFields), StructType(toFields)) if fromFields.length == toFields.length =>
+        fromFields.zip(toFields).flatMap { case (f, t) =>
+          find(f.dataType, t.dataType, t.name)
+        }.headOption
+      case (ArrayType(fromType, _), ArrayType(toType, _)) => find(fromType, toType, "element")
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+        find(fromKey, toKey, "key").orElse(find(fromValue, toValue, "value"))
+      case _ => None
+    }
+  }
+
   /**
    * Whether an assignment to a declared type `to`, or a user CAST to it, accepts a value of type
    * `from`. Both convert an OBJECT to another OBJECT whose attributes have the same names, if a
@@ -1556,6 +1582,7 @@ case class Cast(
           "srcType" -> toSQLType(child.dataType),
           "targetType" -> toSQLType(dataType),
           "config" -> toSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key)))
+    case _ if notNullAddedField.isDefined => notNullAddedField.get
     case _ if suggestedObjectCast.isDefined =>
       Cast.suggestFunctions(child.dataType, dataType, suggestedObjectCast.get)
     case EvalMode.ANSI =>
@@ -1609,6 +1636,18 @@ case class Cast(
     getTagValue(Cast.OBJECT_CASE_SENSITIVE).getOrElse(false)
 
   private def addsFields: Boolean = modifier.contains(CastModifier.ADD_FIELDS)
+
+  private def notNullAddedField: Option[DataTypeMismatch] =
+    Option.when(addsFields) {
+      Cast.findNotNullAddedField(child.dataType, dataType, comparesCase)
+    }.flatten.map { path =>
+      DataTypeMismatch(
+        errorSubClass = "OBJECT_ADD_FIELD_NOT_NULLABLE",
+        messageParameters = Map(
+          "srcType" -> toSQLType(child.dataType),
+          "targetType" -> toSQLType(dataType),
+          "attributeName" -> toSQLId(path)))
+    }
 
   // A modifier needs an OBJECT as the target, and an OBJECT, a STRUCT or a NULL as the source.
   private def modifierFitsTypes: Boolean = (child.dataType, dataType) match {
