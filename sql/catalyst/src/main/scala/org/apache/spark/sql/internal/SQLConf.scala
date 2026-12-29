@@ -1779,7 +1779,7 @@ object SQLConf {
         "due to executor loss or a shuffle fetch failure, Spark falls back to ordinary shuffle " +
         "and reruns the query once. Task and user errors abort the group and fail the query " +
         "without retry. Experimental.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
