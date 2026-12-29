@@ -63,7 +63,8 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{
   CURRENT_LIKE,
   IN,
   IN_SUBQUERY,
-  INSET
+  INSET,
+  PLAN_EXPRESSION
 }
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
@@ -193,15 +194,25 @@ object ApplyCharTypePaddingHelper {
      * `upper(current_user())`. The optimizer replaces these reads with literals (see
      * `ReplaceCurrentLike` and `ComputeCurrentTime`) only after the padding is decided, so the
      * length of `e` is not known here: a comparison with it is padded to a length computed when
-     * the query runs (see `padToRuntimeLength`).
+     * the query runs (see `padToRuntimeLength`). A subquery is not one, even if its plan reads a
+     * session value.
      */
     def isSessionConstant(e: Expression): Boolean =
       !e.foldable && e.deterministic && e.dataType.isInstanceOf[StringType] &&
-        e.containsPattern(CURRENT_LIKE) && withSessionValuesInlined(e).foldable
+        e.containsPattern(CURRENT_LIKE) && !e.containsPattern(PLAN_EXPRESSION) &&
+        withSessionValuesInlined(e).foldable
 
     /** Whether a session constant may fail to evaluate, such as `element_at` in ANSI mode. */
     def mayFail(sessionConstant: Expression): Boolean =
       !ExprUtils.canEvaluateUnconditionally(withSessionValuesInlined(sessionConstant))
+
+    /**
+     * Whether `e` can be evaluated on any row without failing, as
+     * `ExprUtils.canEvaluateUnconditionally` decides, where a session constant counts as the
+     * literal that the optimizer replaces its session values with.
+     */
+    def canEvaluateUnconditionally(e: Expression): Boolean =
+      ExprUtils.canEvaluateUnconditionally(e) || (isSessionConstant(e) && !mayFail(e))
 
     // `e` with each session value it reads replaced with a literal, as the optimizer replaces it.
     // Only whether the result is foldable or can fail is checked, so the literal is NULL.
@@ -654,7 +665,7 @@ object ApplyCharTypePaddingHelper {
           val distinctPaddings = paddings.distinct
           if (distinctPaddings.length <= 1) {
             None
-          } else if (in.list.forall(ExprUtils.canEvaluateUnconditionally)) {
+          } else if (in.list.forall(constantString.canEvaluateUnconditionally)) {
             Some(valueCharType -> distinctPaddings.map { padding =>
               padding -> in.list.zip(paddings).collect { case (e, p) if p == padding => e }
             })

@@ -1046,6 +1046,9 @@ trait CharVarcharTestSuite extends QueryTest {
         "cat IN (current_path(), current_catalog())",
         // A value that also reads a column is not a constant, and is compared without padding.
         "cat = concat(current_catalog(), s)",
+        // So is a subquery that returns a column, even if it reads a session value.
+        "cat = (SELECT s FROM t WHERE id = 1 AND s = current_catalog())",
+        "cat IN ('other', (SELECT s FROM t WHERE id = 1 AND s = current_catalog()))",
         // A CHAR column shorter than the value.
         "short = current_catalog()",
         "short < current_catalog()",
@@ -1071,6 +1074,10 @@ trait CharVarcharTestSuite extends QueryTest {
       checkAnswer(sql("SELECT id FROM t WHERE db IN ('x', current_catalog(), current_schema())"),
         Row(1))
       checkAnswer(sql("SELECT id FROM t WHERE tz = current_timezone()"), Row(1))
+      checkAnswer(
+        sql("SELECT id FROM t WHERE cat = " +
+          "(SELECT s FROM t WHERE id = 1 AND s = current_catalog())"),
+        Nil)
 
       // A value that fails to evaluate fails only where the comparison evaluates it, as an IN list
       // stops at the first element that matches.
@@ -5207,10 +5214,12 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       withTable("t") {
         // Values stored without padding, with trailing blanks, longer than the CHAR length with
         // them, and longer than the CHAR length, as another writer may store them.
-        sql(s"SELECT * FROM VALUES (1, '$catalog', '$catalog'), (2, '$catalog   ', 'oth'), " +
-          s"(3, rpad('$catalog', 25, ' '), 'oth  '), (4, 'other', substr('$catalog', 1, 3)) " +
-          "AS v(id, c, short)").write.format(format).save(dir.toString)
-        sql(s"CREATE TABLE t (id INT, c CHAR(20), short CHAR(3)) USING $format LOCATION '$dir'")
+        sql(s"SELECT * FROM VALUES (1, '$catalog', '$catalog', 'zzz'), " +
+          s"(2, '$catalog   ', 'oth', 'zzz'), (3, rpad('$catalog', 25, ' '), 'oth  ', 'zzz'), " +
+          s"(4, 'other', substr('$catalog', 1, 3), 'zzz'), (5, 'other', '${catalog}X', 'zzz') " +
+          "AS v(id, c, short, s)").write.format(format).save(dir.toString)
+        sql(s"CREATE TABLE t (id INT, c CHAR(20), short CHAR(3), s STRING) USING $format " +
+          s"LOCATION '$dir'")
         Seq("true", "false").foreach { readSidePadding =>
           withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
             Seq(
@@ -5222,7 +5231,11 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
               "short = current_catalog()",
               "short > current_catalog()",
               "short IN ('oth', current_catalog())",
-              "short NOT IN ('oth', current_catalog())"
+              "short NOT IN ('oth', current_catalog())",
+              // A list that also has a STRING column pads the value to the common length of the
+              // literal and the session constant, as for the literal list.
+              "short IN (current_catalog(), s, 'a_literal_longer_than_the_value')",
+              "short NOT IN (current_catalog(), s, 'a_literal_longer_than_the_value')"
             ).foreach { cond =>
               withClue(s"$cond, read-side padding $readSidePadding") {
                 val literalCond = cond.replace("current_catalog()", s"'$catalog'")

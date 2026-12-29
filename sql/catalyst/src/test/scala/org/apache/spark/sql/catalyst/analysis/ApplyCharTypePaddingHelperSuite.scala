@@ -255,11 +255,22 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
     // A list that also has a STRING column pads the value with the session constant only.
     assert(pad(where(In(c, Seq(s, catalog)))) === where(Or(In(c, Seq(s)),
       In(If(GreaterThan(w5, Literal(5)), padded(c, w5), c), Seq(padded(catalog, w5))))))
+    // A session constant that cannot fail is grouped with the literals, as a literal is, so they
+    // are padded to their common length.
+    val w8 = width(8)
+    assert(pad(where(In(c, Seq(catalog, s, Literal("abcdefgh"))))) === where(Or(
+      In(If(GreaterThan(w8, Literal(5)), padded(c, w8), c),
+        Seq(padded(catalog, w8), padded(Literal("abcdefgh"), w8))),
+      In(c, Seq(s)))))
     // A string column that is not a char type column is not padded, and neither is a value that
     // also reads a column.
     assertUnchanged(where(EqualTo(s, catalog)))
     assertUnchanged(where(EqualTo(c, Concat(Seq(catalog, s)))))
     assertUnchanged(where(In(c, Seq(Concat(Seq(catalog, s))))))
+    // A subquery that returns a column is compared like the column, even if it reads a session
+    // value.
+    val columnSub = ScalarSubquery(Project(Seq(s), Filter(EqualTo(s, catalog), relation)))
+    assertUnchanged(where(EqualTo(c, columnSub)))
 
     // Once the session constants are replaced with literals, the padding folds to the padding
     // of the literals.
