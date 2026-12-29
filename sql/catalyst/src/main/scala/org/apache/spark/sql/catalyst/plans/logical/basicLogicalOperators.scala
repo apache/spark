@@ -487,7 +487,7 @@ object SetOperation {
 
   /**
    * Whether the columns of the two children can have these types. `sameType` does not ignore the
-   * nullability of OBJECT attributes, so other types are compared as nullable, see
+   * nullability of OBJECT attributes, so types that it rejects are also compared as nullable, see
    * [[Union.areTypesCompatible]].
    */
   def areTypesCompatible(left: DataType, right: DataType): Boolean =

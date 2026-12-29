@@ -247,8 +247,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
           // type to match the anchor type.
           // On the other hand, we cannot cast the anchor type into a wider recursion type, as at
           // this point the UnionLoopRefs inside the recursion are already resolved with the
-          // narrower anchor type. Only OBJECT attributes of the anchor can become nullable, as
-          // they are nullable in the UnionLoopRefs.
+          // narrower anchor type. Only the anchor's columns that contain an OBJECT can become
+          // nullable, in all their nested values, as they are nullable in the UnionLoopRefs.
           val columns = s.anchor.output.zip(s.recursion.output).zip(columnsToCoerce(s))
           val targetTypes = columns.map {
             case ((anchor, attr), true) =>
@@ -323,7 +323,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
 
     /**
      * Like `findWiderColumnType`, but for a UNION, which also accepts STRUCTs with different field
-     * names if nothing but nullability has to be widened. It uses the names of the first one.
+     * names if `left` contains an OBJECT and nothing but nullability has to be widened. It uses the
+     * names of the first one.
      */
     private[analysis] def findWiderUnionColumnType(
         left: DataType,
@@ -337,7 +338,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
 
     /**
      * Whether a column of a recursive CTE can have the type `widerType`. This is only the type of
-     * the anchor, except that OBJECT attributes can become nullable.
+     * the anchor, except that every nested value of a column that contains an OBJECT can become
+     * nullable.
      */
     private[analysis] def isRecursiveCteType(widerType: DataType, anchorType: DataType): Boolean =
       widerType == anchorType ||

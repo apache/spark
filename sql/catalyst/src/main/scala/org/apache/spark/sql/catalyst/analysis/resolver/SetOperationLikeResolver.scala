@@ -371,7 +371,7 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
    *   coercion with more diagnostics.
    * - Output data types differ between children. We don't care about nullability for type coercion,
    *   it will be correctly assigned later by [[SetOperationLikeResolver.mergeChildOutputs]]. The
-   *   exception are OBJECT attributes, see [[Union.needsNullabilityCast]].
+   *   exception is OBJECT attributes, see [[Union.needsNullabilityCast]].
    */
   private def needToCoerceChildOutputs(
       childOutputs: Seq[Seq[Attribute]],
@@ -439,10 +439,15 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
           areDataTypesCompatibleInTheContextOfOperator(unresolvedOperator, lhs, rhs)
         }
     }
-    val isUnchanged: Seq[Boolean] = childDataTypes.head.zipWithIndex.map { case (lhs, index) =>
-      areAllCompatible && !childDataTypes.tail.exists(types =>
-        Union.needsNullabilityCast(lhs, types(index)))
-    }
+    // The column types can be a List, so this does not access them by position.
+    val isUnchanged: Seq[Boolean] =
+      childDataTypes.tail.foldLeft(childDataTypes.head.map(_ => areAllCompatible)) {
+        case (flags, types) if areAllCompatible =>
+          flags.zip(childDataTypes.head.zip(types)).map { case (unchanged, (lhs, rhs)) =>
+            unchanged && !Union.needsNullabilityCast(lhs, rhs)
+          }
+        case (flags, _) => flags
+      }
 
     val widenedDataTypes = childDataTypes.tail.zipWithIndex.foldLeft(childDataTypes.head) {
       case (widenedTypes, (childColumnTypes, childIndex)) =>
@@ -455,10 +460,10 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
           )
         }
 
-        widenedTypes.zip(childColumnTypes).zipWithIndex.map {
-          case ((widenedColumnType, _), columnIndex) if isUnchanged(columnIndex) =>
+        widenedTypes.zip(childColumnTypes).zip(isUnchanged).zipWithIndex.map {
+          case (((widenedColumnType, _), true), _) =>
             widenedColumnType
-          case ((widenedColumnType, columnTypeForCurrentRow), columnIndex) =>
+          case (((widenedColumnType, columnTypeForCurrentRow), _), columnIndex) =>
             val commonType = unresolvedOperator match {
               case _: UnionBase =>
                 coercion.findWiderUnionColumnType(widenedColumnType, columnTypeForCurrentRow)
@@ -499,8 +504,9 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
   /**
    * Validates type compatibility for recursive CTEs. For recursive CTEs, we follow the logic
    * of the fixed point analyzer which only widens the type of the recursion, but never the anchor.
-   * This means the wider type must equal the anchor type (widenedColumnType), except for the
-   * nullability of OBJECT attributes, otherwise we throw an error.
+   * This means the wider type must equal the anchor type (widenedColumnType), except that
+   * every nested value of a column that contains an OBJECT can become nullable, otherwise we throw
+   * an error.
    */
   private def validateRecursiveCteTypeCompatibility(
       widerType: DataType,

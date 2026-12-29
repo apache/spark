@@ -100,7 +100,8 @@ case class UnionLoopRef(
 object UnionLoopRef {
   /**
    * The output of a reference to a loop with the given anchor output. A column can become NULL in
-   * the following iterations, and so can the attributes of an OBJECT.
+   * the following iterations, and so can every nested value of a column that contains an OBJECT,
+   * such as its OBJECT attributes, STRUCT fields and ARRAY elements.
    */
   def outputFor(anchorOutput: Seq[Attribute]): Seq[Attribute] = anchorOutput.map { attr =>
     val ref = attr.newInstance().withNullability(true)
