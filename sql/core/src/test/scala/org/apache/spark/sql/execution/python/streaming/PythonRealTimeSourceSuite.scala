@@ -30,12 +30,12 @@ import scala.util.control.NonFatal
 import org.json4s.jackson.JsonMethods.parse
 import org.mockito.Mockito._
 
-import org.apache.spark.{SparkException, SparkThrowable, SparkUnsupportedOperationException, TaskContext}
+import org.apache.spark.{SparkConf, SparkException, SparkThrowable, SparkUnsupportedOperationException, TaskContext}
 import org.apache.spark.api.python.{PythonFunction, PythonWorker, PythonWorkerFactory}
 import org.apache.spark.sql.{DataFrame, ForeachWriter, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs, TestPythonUDF}
 import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, ReadLimit, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
-import org.apache.spark.sql.execution.datasources.v2.{LowLatencyClock, RealTimeBatchReaderWrap, RealTimeStreamScanExec, SupportsRealTimeBatchRead}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceRDD, LowLatencyClock, LowLatencyReaderFactoryWrap, RealTimeBatchReaderWrap, RealTimeStreamScanExec, SupportsRealTimeBatchRead}
 import org.apache.spark.sql.execution.datasources.v2.python._
 import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
 import org.apache.spark.sql.execution.streaming.RealTimeTrigger
@@ -57,6 +57,25 @@ private object PythonRealTimeSinkGate {
 
 class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
   import testImplicits._
+
+  override def sparkConf: SparkConf = super.sparkConf.set("spark.task.maxFailures", "1")
+
+  private def assertUnconsumed(error: Throwable): Unit = {
+    val seen = scala.collection.mutable.HashSet.empty[Throwable]
+    def causes(t: Throwable): Seq[Throwable] = {
+      if (!seen.add(t)) Seq.empty else Seq(t) ++
+        Option(t.getCause).toSeq.flatMap(causes) ++ t.getSuppressed.toSeq.flatMap(causes)
+    }
+    val unread = causes(error).collectFirst {
+      case e: SparkException
+          if e.getCondition == "STREAMING_REAL_TIME_MODE.UNCONSUMED_SOURCE_ROWS" => e
+    }
+    assert(unread.nonEmpty, error.toString)
+    checkError(
+      exception = unread.get,
+      condition = "STREAMING_REAL_TIME_MODE.UNCONSUMED_SOURCE_ROWS",
+      parameters = Map("partitionId" -> "0"))
+  }
 
   // LowLatencyClock is global, and a suite that ran earlier in this JVM can leave a manual clock
   // that never reaches a real-time batch deadline. Run each test on a real clock and restore the
@@ -468,7 +487,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
 
   Seq(
     ("project-filter", false, true), ("project-filter", true, true),
-    ("take", true, true), ("take-none", true, true), ("pruned", true, true),
+    ("pruned", true, true),
     ("empty-inner", true, false), ("empty-inner", true, true),
     ("aggregate", true, true), ("python-udf", true, true))
     .foreach { case (operation, realTime, codegen) =>
@@ -503,8 +522,6 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
               .load()
             val frame: DataFrame = operation match {
               case "project-filter" => input.selectExpr("id + 1 AS id").filter("id % 2 = 0")
-              case "take" => input.as[Int].mapPartitions(_.take(1)).toDF("id")
-              case "take-none" => input.as[Int].mapPartitions(_.take(0)).toDF("id")
               case "python-udf" =>
                 input.select(TestPythonUDF("identity").apply(input("id")).as("id"))
               case "empty-inner" =>
@@ -527,8 +544,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             val ids = (1 to end).toVector
             operation match {
               case "project-filter" => ids.map(_ + 1).filter(_ % 2 == 0).map(_.toString)
-              case "take" => ids.filter(_ % 3 == 1).map(_.toString)
-              case "pruned" | "take-none" | "empty-inner" => Vector.empty
+              case "pruned" | "empty-inner" => Vector.empty
               case "aggregate" => ids.map(id => s"${id % 2},${(id + 1) / 2}")
               case _ => ids.map(_.toString)
             }
@@ -556,7 +572,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                 assert(seen.value.asScala.toVector.sorted == expected(end).sorted)
                 assert(query.lastProgress != null)
                 val polled = pollPath.length() > pollBytesBefore
-                val unread = operation == "pruned" || operation == "take-none" ||
+                val unread = operation == "pruned" ||
                   (operation == "empty-inner" && !polled)
                 if (operation == "empty-inner" && end == 3) assert(polled)
                 if (operation == "empty-inner" && end == 6 && !codegen) assert(!polled)
@@ -578,6 +594,132 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             }
           }
         }
+      }
+    }
+  }
+
+  test("an unread response cannot advance a committed checkpoint and its suffix replays") {
+    val pollMarker = """f.write("poll" + chr(10))"""
+    assert(sourceScript.contains(pollMarker))
+    val sourceWithOrigins = sourceScript.replace(
+      pollMarker, "f.write(str(self.start) + chr(10))")
+    assert(!sourceWithOrigins.contains(pollMarker))
+    registerSource(sourceWithOrigins)
+    withSQLConf(
+      SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "true",
+      SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+      SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
+      SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "4",
+      SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+        "false") {
+      withTempDir { directory =>
+        val checkpoint = new File(directory, "checkpoint")
+        val polls = new File(directory, "polls")
+        val failedSink = new File(directory, "failed-sink").getCanonicalPath
+        val seen = spark.sparkContext.collectionAccumulator[java.lang.Integer]
+        def start(end: Int, takeOne: Boolean): StreamingQuery = {
+          val input = spark.readStream.format(sourceName).option("end", end)
+            .option("idleAfter", "true").option("pollPath", polls.getCanonicalPath)
+            .load().as[Int]
+          val output = if (takeOne) input.mapPartitions(_.take(1)) else input
+          output.writeStream.outputMode("update").option("mode", "atLeastOnce")
+            .option("checkpointLocation", checkpoint.getCanonicalPath)
+            .foreach(new ForeachWriter[Int] {
+              override def open(partitionId: Long, epochId: Long): Boolean = true
+              override def process(row: Int): Unit = {
+                if (takeOne) {
+                  Files.writeString(Paths.get(failedSink), s"$row\n",
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND)
+                } else seen.add(row)
+              }
+              override def close(errorOrNull: Throwable): Unit = {}
+            }).trigger(RealTimeTrigger("1 second")).start()
+        }
+        def checkpointFiles: Map[String, Vector[Byte]] = {
+          Seq("offsets", "commits").flatMap { name =>
+            Option(new File(checkpoint, name).listFiles()).toSeq.flatten
+              .filter(file => file.isFile && file.getName.forall(_.isDigit))
+              .map(file => s"$name/${file.getName}" -> Files.readAllBytes(file.toPath).toVector)
+          }.toMap
+        }
+        def committedPosition: org.json4s.JValue = {
+          val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+          val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+          val committed = commits.getLatest().get._1
+          val positions = offsets.get(committed).get.offsets.flatten
+          assert(positions.length == 1)
+          parse(positions.head.json())
+        }
+        val prefix = start(3, takeOne = false)
+        try {
+          eventually(timeout(45.seconds)) {
+            assert(prefix.exception.isEmpty, prefix.exception.toString)
+            assert(seen.value.asScala.map(_.intValue()).toSet == Set(1, 2, 3))
+            assert(committedPosition == parse("""{"0":3}"""))
+          }
+        } finally prefix.stop()
+        val before = checkpointFiles
+        assert(before.nonEmpty)
+        val prefixCommits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+        val prefixBatch = prefixCommits.getLatest().get._1
+        def isCommitted(path: String): Boolean = {
+          path.startsWith("commits/") || path.stripPrefix("offsets/").toLong <= prefixBatch
+        }
+        val committedBefore = before.filter { case (path, _) => isCommitted(path) }
+        val uncommittedBefore = before -- committedBefore.keySet
+        def assertPrefixRetained(phase: String): Unit = {
+          val after = checkpointFiles
+          assert(after.filter { case (path, _) => isCommitted(path) } == committedBefore)
+          val uncommittedAfter = after.filterNot { case (path, _) => isCommitted(path) }
+          // Restart may purge a preexisting uncommitted offset tail, but may not add or change it.
+          assert(uncommittedAfter.forall { case (path, bytes) =>
+            uncommittedBefore.get(path).contains(bytes)
+          })
+          assert(committedPosition == parse("""{"0":3}"""))
+          val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+          val rawOffsets = after.keys.filter(_.startsWith("offsets/")).toVector.map { path =>
+            val batch = path.stripPrefix("offsets/").toLong
+            val positions = offsets.get(batch).get.offsets
+            assert(positions.length == 1)
+            positions.flatten.foreach { offset =>
+              val position = parse(offset.json())
+              assert(position == parse("""{"0":0}""") || position == parse("""{"0":3}"""),
+                s"Unread suffix advanced raw offset $batch to ${offset.json()}")
+            }
+            batch -> positions.map(_.map(_.json()))
+          }.sortBy(_._1)
+          info(s"$phase committed batch=$prefixBatch raw offsets=$rawOffsets " +
+            s"preexisting tail=${uncommittedBefore.keys.toVector.sorted} " +
+            s"retained tail=${uncommittedAfter.keys.toVector.sorted}")
+        }
+        assertPrefixRetained("stopped prefix")
+        seen.reset()
+        // Abandoning an admitted suffix exercises checkpoint protection.
+        val failing = start(6, takeOne = true)
+        try {
+          val error = intercept[StreamingQueryException] { failing.awaitTermination(60000) }
+          assertUnconsumed(error)
+          assert(Files.readAllLines(Paths.get(failedSink)).asScala.contains("4"))
+          val execution = failing.asInstanceOf[StreamingQueryWrapper].streamingQuery
+          val scans = execution.lastExecution.executedPlan.collect {
+            case scan: RealTimeStreamScanExec => scan
+          }
+          assert(scans.size == 1)
+          assert(scans.head.endOffsetsAccumulator.value.isEmpty)
+          assertPrefixRetained("unread failure")
+        } finally failing.stop()
+        assertPrefixRetained("after failed query stop")
+        val replay = start(6, takeOne = false)
+        try {
+          eventually(timeout(45.seconds)) {
+            assert(replay.exception.isEmpty, replay.exception.toString)
+            val rows = seen.value.asScala.map(_.intValue()).toVector
+            assert(rows.toSet == Set(4, 5, 6))
+            assert(committedPosition == parse("""{"0":6}"""))
+          }
+        } finally replay.stop()
+        assert(Files.readAllLines(polls.toPath).asScala.toVector == Vector("0", "3", "3"))
       }
     }
   }
@@ -700,6 +842,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       val previousClock = LowLatencyClock.getClock
       LowLatencyClock.setClock(new ManualClock(0L))
       try withSQLConf(
+        SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "true",
         SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
         SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "1",
         SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
@@ -707,6 +850,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           async.toString) {
         withTempDir { directory =>
           val checkpoint = new File(directory, "checkpoint").getCanonicalPath
+          // Catching iterator errors exercises sticky failure and checkpoint protection.
           val query = spark.readStream.format(sourceName).option("idleAfter", "true")
             .load().as[Int].mapPartitions { input =>
             try {
@@ -745,7 +889,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             assert(error.getMessage.contains(expected), error.getMessage)
             val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
             assert(commits.getLatest().isEmpty)
-            val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+            val offsets = new OffsetSeqLog(
+              spark, new File(checkpoint, "offsets").getCanonicalPath)
             assert(offsets.getLatest().isEmpty)
           } finally query.stop()
           registerSource()
@@ -992,6 +1137,86 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     } finally driver.stop()
   }
 
+  private def arrowResponseScript(batches: String, end: Int): String = {
+    sourceScript.replace("import time", "import time\nimport pyarrow as pa")
+      .replace("self.start = start", "self.start = start\n        time.monotonic = lambda: 0.0")
+      .replace("return iter([(self.start + i,) for i in (1, 2, 3)]), self.start + 3",
+        s"""time.monotonic = lambda: 1e9
+           |        return iter([pa.record_batch([pa.array(a, type=pa.int32())], names=['id'])
+           |            for a in $batches]), self.start + $end""".stripMargin)
+  }
+
+  Seq("current", "later", "trailer", "footer").foreach { mode =>
+    test(s"real Arrow cleanup distinguishes an unread row from a trailer - $mode") {
+      val batches = mode match {
+        case "current" => "[[1, 2, 3]]"
+        case "later" => "[[1], [2, 3]]"
+        case "trailer" | "footer" => "[[1, 2, 3], [], []]"
+      }
+      val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
+      val script = arrowResponseScript(batches, 3)
+      val response = if (mode == "footer") {
+        script.replace("self.start + 3", "float('nan')")
+      } else script
+      def run(): Vector[Int] = withRealTimeDriver(response) {
+        (_, function, pair) =>
+          val schema = StructType.fromDDL("id INT")
+          spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
+            val reader = new PythonRealTimePartitionReaderFactory(
+              function, schema, 4, 0L, function.envVars.asScala.toMap, None)
+              .createReader(PythonRealTimeInputPartition(0, input))
+              .asInstanceOf[SupportsRealTimeBatchRead]
+            val wrapper = new RealTimeBatchReaderWrap(
+              reader, LowLatencyClock.getTimeMillis() + 60000L, reports)
+            try {
+              val consumed = if (mode == "trailer" || mode == "footer") 3 else 1
+              val rows = Vector.fill(consumed) {
+                assert(wrapper.next())
+                wrapper.get().getInt(0)
+              }
+              assert(reader.hasPendingRecords)
+              rows
+            } finally wrapper.close()
+          }.collect().head
+      }
+      if (mode == "trailer") {
+        assert(run() == Vector(1, 2, 3))
+        assert(reports.value.size() == 1)
+        assert(reports.value.get(0).partitionOffset
+          .asInstanceOf[PythonStreamingSourcePartitionOffset].json ==
+          """{"partition":0,"offset":3}""")
+      } else {
+        val error = intercept[SparkException](run())
+        if (mode == "footer") {
+          assert(error.getMessage.contains("JSON"), error.getMessage)
+          assert(!error.getMessage.contains("UNCONSUMED_SOURCE_ROWS"))
+        } else assertUnconsumed(error)
+        assert(reports.value.isEmpty)
+      }
+    }
+  }
+
+  test("PartitionIterator hasNext cannot leave its prepared Python row unforwarded") {
+    val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
+    withRealTimeDriver(arrowResponseScript("[[1]]", 1)) { (_, function, pair) =>
+      val factory = new PythonRealTimePartitionReaderFactory(
+        function, StructType.fromDDL("id INT"), 1, 0L, function.envVars.asScala.toMap, None)
+      val wrapped = LowLatencyReaderFactoryWrap(
+        factory, LowLatencyClock.getTimeMillis() + 60000L, reports)
+      val input = new DataSourceRDD(
+        spark.sparkContext, Seq(Some(PythonRealTimeInputPartition(0, pair))), wrapped,
+        columnarReads = false, customMetrics = Map.empty)
+      val error = intercept[SparkException] {
+        input.mapPartitions { rows =>
+          assert(rows.hasNext)
+          Iterator.single(1)
+        }.collect()
+      }
+      assertUnconsumed(error)
+      assert(reports.value.isEmpty)
+    }
+  }
+
   test("one window admits polls beyond the Arrow batch size without JVM grants") {
     val result = withRealTimeDriver(twoPollScript) { (_, function, pair) =>
       val schema = StructType.fromDDL("id INT")
@@ -1024,10 +1249,10 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
 
   Seq("stop", "deadline").foreach { mode =>
     test(s"JVM $mode decisions apply after the window and its admitted polls finish") {
-      val result = withRealTimeDriver(twoPollScript) { (_, function, pair) =>
+      val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
+      def run(): Vector[Int] = withRealTimeDriver(twoPollScript) { (_, function, pair) =>
         val schema = StructType.fromDDL("id INT")
-        val reports = spark.sparkContext.collectionAccumulator[PartitionOffsetWithIndex]
-        val rows = spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
+        spark.sparkContext.parallelize(Seq(pair), 1).map { input =>
           val clock = new ManualClock(0L)
           val previous = LowLatencyClock.getClock
           try {
@@ -1037,7 +1262,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
               .createReader(PythonRealTimeInputPartition(0, input))
               .asInstanceOf[SupportsRealTimeBatchRead]
             if (mode == "stop") {
-              // Early finalization stops polling after the first row, then drains the window.
+              // Returning successfully after one row must fail task pre-completion on the suffix.
               val wrapper = new RealTimeBatchReaderWrap(reader, 60000L, reports)
               assert(wrapper.next())
               Vector(wrapper.get().getInt(0))
@@ -1054,12 +1279,17 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             }
           } finally LowLatencyClock.setClock(previous)
         }.collect().head
-        (rows, reports.value.asScala.toSeq)
       }
-      assert(result._1 == (if (mode == "stop") Vector(1) else Vector(1, 2, 3, 4, 5, 6)))
-      assert(result._2.size == 1)
-      assert(result._2.head.partitionOffset.asInstanceOf[PythonStreamingSourcePartitionOffset]
-        .json == """{"partition":0,"offset":6}""")
+      if (mode == "stop") {
+        assertUnconsumed(intercept[SparkException](run()))
+        assert(reports.value.isEmpty)
+      } else {
+        assert(run() == Vector(1, 2, 3, 4, 5, 6))
+        assert(reports.value.size() == 1)
+        assert(reports.value.get(0).partitionOffset
+          .asInstanceOf[PythonStreamingSourcePartitionOffset].json ==
+          """{"partition":0,"offset":6}""")
+      }
     }
   }
 
@@ -2108,6 +2338,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       }
       registerSource(nativeScript)
       withSQLConf(
+        SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "true",
         SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
         SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
         SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
@@ -2122,9 +2353,11 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
               val seen = spark.sparkContext.collectionAccumulator[java.lang.Integer]
               PythonRealTimeSinkGate.firstRow = new CountDownLatch(1)
               PythonRealTimeSinkGate.release = new CountDownLatch(1)
+              // An unprobed peer isolates missing-report protection.
               val query = spark.readStream.format(sourceName).option("end", end)
-                .option("planpath", plans.getCanonicalPath).load().as[Int].mapPartitions { input =>
-                  // Returning without probing B's input deterministically leaves it unread.
+                .option("planpath", plans.getCanonicalPath).load().as[Int]
+                .mapPartitions { input =>
+                  // The unprobed peer has no admitted response or completion report.
                   if (TaskContext.get().partitionId() == 1) Iterator.empty else input
                 }.writeStream
                 .outputMode("update").option("checkpointLocation", checkpoint.getCanonicalPath)
@@ -2149,7 +2382,8 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
                 assert(scans.size == 1)
                 assert(scans.head.inputPartitions.size == 2)
                 PythonRealTimeSinkGate.release.countDown()
-                val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+                val commits = new CommitLog(
+                  spark, new File(checkpoint, "commits").getCanonicalPath)
                 val offsets = new OffsetSeqLog(
                   spark, new File(checkpoint, "offsets").getCanonicalPath)
                 eventually(timeout(45.seconds)) {

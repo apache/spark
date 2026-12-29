@@ -215,15 +215,19 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
           sc.parallelize(Seq(partition), 1).map { p =>
             val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
             val signaledReader = new SupportsRealTimeBatchRead {
+              private var stopped = false
               override def partitionIndex: Int = reader.partitionIndex
-              override def readNext(deadlineMs: Long): Boolean = reader.readNext(deadlineMs)
+              override def readNext(deadlineMs: Long): Boolean = {
+                if (stopped) Files.writeString(new File(finalizing).toPath, "lookahead")
+                reader.readNext(deadlineMs)
+              }
               override def next(): Boolean = reader.next()
               override def get() = reader.get()
               override def hasPendingRecords: Boolean = reader.hasPendingRecords
               override def completedOffset = reader.completedOffset
               override def stopPolling(): Unit = {
                 reader.stopPolling()
-                Files.writeString(new File(finalizing).toPath, "entered")
+                stopped = true
               }
               override def close(): Unit = reader.close()
             }
@@ -241,6 +245,7 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
         }
         val file = scala.io.Source.fromFile(marker)
         val pid = try file.mkString.toLong finally file.close()
+        assert(!job.isCompleted)
         sc.cancelJobGroup(group)
         intercept[SparkException] { ThreadUtils.awaitResult(job, 30.seconds) }
         eventually(timeout(30.seconds)) {

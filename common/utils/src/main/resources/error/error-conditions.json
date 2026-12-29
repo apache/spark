@@ -9280,6 +9280,11 @@
         "message" : [
           "Streaming queries in real-time mode cannot include stateful operators (e.g. aggregate, deduplicate, transformWithState) before a union. Please restructure your query to apply the union before any stateful operations."
         ]
+      },
+      "UNCONSUMED_SOURCE_ROWS" : {
+        "message" : [
+          "Cannot complete real-time source partition <partitionId> because its consumer left a source row unread. The completed source offset will not be reported."
+        ]
       }
     },
     "sqlState" : "0A000"

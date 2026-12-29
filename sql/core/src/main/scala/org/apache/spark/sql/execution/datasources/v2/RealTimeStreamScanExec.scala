@@ -27,9 +27,10 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrd
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory, Scan}
 import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset, PartitionOffset, SupportsRealTimeMode, SupportsRealTimeRead}
 import org.apache.spark.sql.connector.read.streaming.SupportsRealTimeRead.RecordStatus
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.LeafExecNode
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
-import org.apache.spark.util.{Clock, CollectionAccumulator, SystemClock, TaskCompletionListener}
+import org.apache.spark.util.{Clock, CollectionAccumulator, SystemClock, TaskCompletionListener, Utils}
 import org.apache.spark.util.ArrayImplicits._
 
 /* The singleton object to control the time in testing */
@@ -65,61 +66,86 @@ private[sql] class RealTimeBatchReaderWrap(
     deadlineMs: Long,
     offsets: CollectionAccumulator[PartitionOffsetWithIndex]) extends PartitionReader[InternalRow] {
   private var finished = false
-  private var closeFailure: Option[Throwable] = None
+  private var preparedRow = false
+  private var firstFailure: Option[Throwable] = None
+  private var closed = false
 
   TaskContext.get().addTaskPreCompletionListener(new TaskCompletionListener {
     override def onTaskCompletion(context: TaskContext): Unit = {
-      if (!context.isInterrupted() && !context.isFailed()) {
-        closeFailure.foreach(throw _)
-        finish()
-      }
+      if (!context.isInterrupted() && !context.isFailed()) finish()
     }
   })
 
-  // Called at the end of the window in next(), from the pre-completion listener when the
-  // consumer stops early, such as mapPartitions(_.take(1)), and from a successful close(). It
-  // stops polling, then reads and discards the rest of the response already in flight, which
-  // validates that response's footer, and only then reports the completed offset. It never
-  // starts another poll. On interruption or failure it stops draining and reports no offset.
-  private def finish(): Unit = {
-    if (!finished) {
+  private def retainingFailure[T](body: => T): T = {
+    firstFailure.foreach(throw _)
+    try body catch {
+      case error: Throwable =>
+        if (firstFailure.isEmpty) firstFailure = Some(error)
+        throw error
+    }
+  }
+
+  // Successful cleanup may complete a trailer but must not discard an unread row. Rows are
+  // forwarded at get(), not at sink acknowledgement. An unread row prevents offset reporting.
+  private def finish(): Unit = retainingFailure {
+    val context = TaskContext.get()
+    def successful: Boolean = !context.isInterrupted() && !context.isFailed()
+    if (!finished && successful) {
       reader.stopPolling()
-      val context = TaskContext.get()
-      while (!context.isInterrupted() && !context.isFailed() && reader.hasPendingRecords) {
-        reader.readNext(0L)
+      if (successful && preparedRow) {
+        throw QueryExecutionErrors.realTimeSourceUnconsumedRowsError(reader.partitionIndex)
       }
-      if (!context.isInterrupted() && !context.isFailed()) {
-        reader.completedOffset.foreach { offset =>
-          offsets.add(PartitionOffsetWithIndex(reader.partitionIndex, offset))
+      while (successful && reader.hasPendingRecords) {
+        val unread = reader.readNext(0L)
+        if (successful && unread) {
+          throw QueryExecutionErrors.realTimeSourceUnconsumedRowsError(reader.partitionIndex)
         }
-        finished = true
+      }
+      if (successful) {
+        val completed = reader.completedOffset
+        if (successful) {
+          completed.foreach { offset =>
+            offsets.add(PartitionOffsetWithIndex(reader.partitionIndex, offset))
+          }
+          finished = true
+        }
       }
     }
   }
 
-  override def next(): Boolean = {
-    if (finished) return false
-    while (reader.hasPendingRecords || LowLatencyClock.getTimeMillis() < deadlineMs) {
-      if (reader.readNext(deadlineMs)) {
-        return true
-      }
+  override def next(): Boolean = retainingFailure {
+    if (preparedRow) {
+      throw QueryExecutionErrors.realTimeSourceUnconsumedRowsError(reader.partitionIndex)
     }
-    finish()
-    false
+    if (finished) {
+      false
+    } else {
+      var available = false
+      while (!available &&
+          (reader.hasPendingRecords || LowLatencyClock.getTimeMillis() < deadlineMs)) {
+        available = reader.readNext(deadlineMs)
+      }
+      if (available) preparedRow = true else finish()
+      available
+    }
   }
 
-  override def get(): InternalRow = reader.get()
+  override def get(): InternalRow = retainingFailure {
+    val row = reader.get()
+    preparedRow = false
+    row
+  }
 
-  override def close(): Unit = {
-    try {
-      val context = TaskContext.get()
-      if (!context.isInterrupted() && !context.isFailed()) finish()
-    } finally {
-      try {
-        reader.close()
-      } catch {
+  override def close(): Unit = Utils.tryWithSafeFinally {
+    firstFailure.foreach(throw _)
+    val context = TaskContext.get()
+    if (!context.isInterrupted() && !context.isFailed()) finish()
+  } {
+    if (!closed) {
+      closed = true
+      try reader.close() catch {
         case error: Throwable =>
-          if (closeFailure.isEmpty) closeFailure = Some(error)
+          if (firstFailure.isEmpty) firstFailure = Some(error)
           throw error
       }
     }

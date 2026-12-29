@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
-import org.apache.spark.{SparkFunSuite, TaskContext, TaskContextImpl}
+import org.apache.spark.{SparkException, SparkFunSuite, TaskContext, TaskContextImpl}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.streaming.PartitionOffset
 import org.apache.spark.sql.internal.SQLConf
@@ -33,6 +33,53 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
     LowLatencyClock.setClock(clock)
     try TaskContext.withTaskContext(TaskContext.empty()) { f(clock) }
     finally LowLatencyClock.setClock(previous)
+  }
+
+  private class FiniteReader(clock: ManualClock, rows: Int = 3, trailerReads: Int = 1)
+      extends SupportsRealTimeBatchRead {
+    override val partitionIndex: Int = 0
+    var calls = 0
+    var gets = 0
+    var offsetReads = 0
+    var closes = 0
+    var stopped = false
+    override def readNext(deadlineMs: Long): Boolean = {
+      calls += 1
+      clock.setTime(20)
+      assert(calls <= rows + trailerReads, "An extra poll was admitted")
+      if (deadlineMs == 0L) assert(stopped)
+      calls <= rows
+    }
+    override def hasPendingRecords: Boolean = calls > 0 && calls < rows + trailerReads
+    override def completedOffset: Option[PartitionOffset] = {
+      offsetReads += 1
+      if (calls == rows + trailerReads) Some(Position(rows)) else None
+    }
+    override def stopPolling(): Unit = { stopped = true }
+    override def next(): Boolean = fail("Unexpected row-reader call")
+    override def get(): InternalRow = {
+      gets += 1
+      InternalRow(calls)
+    }
+    override def close(): Unit = { closes += 1 }
+  }
+
+  private def assertUnread(error: Throwable): SparkException = {
+    val seen = scala.collection.mutable.HashSet.empty[Throwable]
+    def causes(t: Throwable): Seq[Throwable] = {
+      if (!seen.add(t)) Seq.empty else Seq(t) ++
+        Option(t.getCause).toSeq.flatMap(causes) ++ t.getSuppressed.toSeq.flatMap(causes)
+    }
+    val unread = causes(error).collectFirst {
+      case e: SparkException
+          if e.getCondition == "STREAMING_REAL_TIME_MODE.UNCONSUMED_SOURCE_ROWS" => e
+    }
+    assert(unread.nonEmpty, error.toString)
+    checkError(
+      exception = unread.get,
+      condition = "STREAMING_REAL_TIME_MODE.UNCONSUMED_SOURCE_ROWS",
+      parameters = Map("partitionId" -> "0"))
+    unread.get
   }
 
   test("finish an admitted response past the deadline without admitting another") {
@@ -127,66 +174,231 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
   Seq("close", "complete", "failure", "cancel", "failure-during", "cancel-during", "footer-error")
     .foreach { outcome =>
     test(s"early consumer finalization - $outcome") {
-      withClock { _ =>
-        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
-        var calls = 0
-        var closed = false
-        var stopped = false
-        val reader = new SupportsRealTimeBatchRead {
-          override val partitionIndex: Int = 0
-          override def readNext(deadlineMs: Long): Boolean = {
-            calls += 1
-            if (calls > 1) {
-              assert(stopped)
-            }
-            if (calls == 2 && outcome == "cancel-during") {
-              TaskContext.get().asInstanceOf[TaskContextImpl].markInterrupted("cancel")
-            }
-            if (calls == 2 && outcome == "failure-during") {
-              TaskContext.get().asInstanceOf[TaskContextImpl]
-                .markTaskFailed(new IllegalStateException("sink"))
-            }
-            if (calls == 4 && outcome == "footer-error") throw new IllegalStateException("footer")
-            calls <= 3
-          }
-          override def stopPolling(): Unit = { stopped = true }
-          override def hasPendingRecords: Boolean = calls > 0 && calls < 4
-          override def completedOffset: Option[PartitionOffset] =
-            if (calls == 4) Some(Position(3)) else None
-          override def next(): Boolean = fail("Unexpected row-reader call")
-          override def get(): InternalRow = InternalRow(calls)
-          override def close(): Unit = { closed = true }
-        }
+      withClock { clock =>
         val context = TaskContext.get().asInstanceOf[TaskContextImpl]
-        context.addTaskCompletionListener[Unit] { _ =>
-          if (outcome == "complete") assert(reports.value.size() == 1)
+        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+        val footer = new IllegalStateException("footer")
+        val reader = new FiniteReader(clock) {
+          override def readNext(deadlineMs: Long): Boolean = {
+            val available = super.readNext(deadlineMs)
+            if (calls == 2 && outcome == "cancel-during") context.markInterrupted("cancel")
+            if (calls == 2 && outcome == "failure-during") {
+              context.markTaskFailed(new IllegalStateException("sink"))
+            }
+            if (!available && outcome == "footer-error") throw footer
+            available
+          }
         }
-        val wrapper = new RealTimeBatchReaderWrap(reader, 20, reports)
+        val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
         assert(wrapper.next())
+        assert(wrapper.get().getInt(0) == 1)
         outcome match {
           case "failure" => context.markTaskFailed(new IllegalStateException("sink"))
           case "cancel" => context.markInterrupted("cancel")
-          case "complete" => context.markTaskCompleted(None)
+          case "footer-error" =>
+            (2 to 3).foreach { row =>
+              assert(wrapper.next())
+              assert(wrapper.get().getInt(0) == row)
+            }
           case _ =>
         }
-        if (outcome == "footer-error") {
-          intercept[IllegalStateException](wrapper.close())
-          assert(reports.value.isEmpty)
-        } else {
-          wrapper.close()
-          if (outcome.startsWith("failure") || outcome.startsWith("cancel")) {
-            assert(calls == (if (outcome.endsWith("during")) 2 else 1))
-            assert(reader.completedOffset.isEmpty)
-            assert(reports.value.isEmpty)
-          } else {
-            assert(calls == 4)
-            assert(reports.value.get(0).partitionOffset == Position(3))
+        outcome match {
+          case "complete" =>
+            val error = intercept[Exception] { context.markTaskCompleted(None) }
+            assertUnread(error)
+            assert(context.isFailed())
+            assertUnread(intercept[SparkException](wrapper.close()))
+            assert(reader.calls == 2)
+          case "close" =>
+            assertUnread(intercept[SparkException](wrapper.close()))
+            assert(reader.calls == 2)
+          case "footer-error" =>
+            assert(intercept[IllegalStateException](wrapper.close()) eq footer)
+            assert(reader.calls == 4)
+          case _ =>
             wrapper.close()
-            assert(reports.value.size() == 1)
+            assert(reader.calls == (if (outcome.endsWith("during")) 2 else 1))
+        }
+        assert(reader.stopped == (!Set("failure", "cancel").contains(outcome)))
+        assert(reader.closes == 1)
+        assert(reader.offsetReads == 0)
+        assert(reports.value.isEmpty)
+      }
+    }
+  }
+
+  for (completion <- Seq(false, true); trailerReads <- Seq(1, 3)) {
+    test(s"fully forwarded response completes its trailer - task=$completion tail=$trailerReads") {
+      withClock { clock =>
+        val reader = new FiniteReader(clock, trailerReads = trailerReads)
+        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+        val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+        (1 to 3).foreach { row =>
+          assert(wrapper.next())
+          assert(wrapper.get().getInt(0) == row)
+        }
+        assert(reader.hasPendingRecords)
+        if (completion) TaskContext.get().asInstanceOf[TaskContextImpl].markTaskCompleted(None)
+        wrapper.close()
+        wrapper.close()
+        assert(!wrapper.next())
+        assert(reader.calls == 3 + trailerReads)
+        assert(reader.gets == 3)
+        assert(reader.closes == 1)
+        assert(reader.offsetReads == 1)
+        assert(reports.value.size() == 1)
+        assert(reports.value.get(0).partitionOffset == Position(3))
+      }
+    }
+  }
+
+  Seq("close", "complete", "next").foreach { action =>
+    test(s"a prepared row cannot be forgotten - $action") {
+      withClock { clock =>
+        val reader = new FiniteReader(clock, rows = 1) {
+          override def hasPendingRecords: Boolean = false
+          override def completedOffset: Option[PartitionOffset] = {
+            offsetReads += 1
+            Some(Position(1))
           }
         }
-        assert(closed)
+        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+        val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+        assert(wrapper.next())
+        val error = intercept[Exception] {
+          action match {
+            case "close" => wrapper.close()
+            case "complete" =>
+              TaskContext.get().asInstanceOf[TaskContextImpl].markTaskCompleted(None)
+            case "next" => wrapper.next()
+          }
+        }
+        val unread = assertUnread(error)
+        assert(intercept[SparkException](wrapper.close()) eq unread)
+        assert(reader.calls == 1)
+        assert(reader.gets == 0)
+        assert(reader.offsetReads == 0)
+        assert(reader.closes == 1)
+        assert(reports.value.isEmpty)
       }
+    }
+  }
+
+  Seq("unread", "footer", "get", "read", "stop").foreach { mode =>
+    test(s"the first failure survives repeated calls and a close failure - $mode") {
+      withClock { clock =>
+        val source = new IllegalStateException(mode)
+        val cleanup = new IllegalStateException("close")
+        val reader = new FiniteReader(clock) {
+          override def readNext(deadlineMs: Long): Boolean = {
+            val available = super.readNext(deadlineMs)
+            if ((mode == "read" && calls == 2) || (mode == "footer" && !available)) throw source
+            available
+          }
+          override def get(): InternalRow = {
+            if (mode == "get") throw source
+            super.get()
+          }
+          override def stopPolling(): Unit = {
+            super.stopPolling()
+            if (mode == "stop") throw source
+          }
+          override def close(): Unit = {
+            super.close()
+            throw cleanup
+          }
+        }
+        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+        val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+        assert(wrapper.next())
+        if (mode == "get") {
+          assert(intercept[IllegalStateException](wrapper.get()) eq source)
+        } else if (mode != "stop") {
+          wrapper.get()
+          if (mode == "footer") {
+            (2 to 3).foreach { _ =>
+              assert(wrapper.next())
+              wrapper.get()
+            }
+          }
+        }
+        val first = intercept[Exception](wrapper.close())
+        if (mode == "unread") assertUnread(first) else assert(first eq source)
+        val readsBeforeRetry = reader.calls
+        Seq[() => Any](() => wrapper.next(), () => wrapper.get(), () => wrapper.close(),
+          () => wrapper.close()).foreach { retry =>
+          assert(intercept[Exception](retry()) eq first)
+        }
+        assert(first.getSuppressed.toSeq == Seq(cleanup))
+        assert(reader.calls == readsBeforeRetry)
+        assert(reader.closes == 1)
+        assert(reader.offsetReads == 0)
+        assert(reports.value.isEmpty)
+      }
+    }
+  }
+
+  Seq(false, true).foreach { interrupted =>
+    test(s"a task state change while stopping skips completion inspection - cancel=$interrupted") {
+      withClock { clock =>
+        val context = TaskContext.get().asInstanceOf[TaskContextImpl]
+        val reader = new FiniteReader(clock) {
+          override def stopPolling(): Unit = {
+            super.stopPolling()
+            if (interrupted) context.markInterrupted("cancel")
+            else context.markTaskFailed(new IllegalStateException("sink"))
+          }
+        }
+        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+        val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+        assert(wrapper.next())
+        wrapper.close()
+        assert(reader.calls == 1)
+        assert(reader.gets == 0)
+        assert(reader.offsetReads == 0)
+        assert(reports.value.isEmpty)
+      }
+    }
+  }
+
+  Seq(false, true).foreach { interrupted =>
+    test(s"a task state change during offset access prevents reporting - cancel=$interrupted") {
+      withClock { clock =>
+        val context = TaskContext.get().asInstanceOf[TaskContextImpl]
+        val reader = new FiniteReader(clock) {
+          override def completedOffset: Option[PartitionOffset] = {
+            val offset = super.completedOffset
+            if (interrupted) context.markInterrupted("cancel")
+            else context.markTaskFailed(new IllegalStateException("sink"))
+            offset
+          }
+        }
+        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+        val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+        while (wrapper.next()) wrapper.get()
+        wrapper.close()
+        assert(reader.calls == 4)
+        assert(reader.closes == 1)
+        assert(reports.value.isEmpty)
+      }
+    }
+  }
+
+  test("a close failure stays terminal after a completed response") {
+    withClock { clock =>
+      val cleanup = new IllegalStateException("close")
+      val reader = new FiniteReader(clock) {
+        override def close(): Unit = { super.close(); throw cleanup }
+      }
+      val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+      val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+      while (wrapper.next()) wrapper.get()
+      assert(reports.value.size() == 1)
+      assert(intercept[IllegalStateException](wrapper.close()) eq cleanup)
+      assert(intercept[IllegalStateException](wrapper.next()) eq cleanup)
+      assert(intercept[IllegalStateException](wrapper.close()) eq cleanup)
+      assert(reader.closes == 1)
+      assert(cleanup.getSuppressed.isEmpty)
     }
   }
 

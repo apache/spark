@@ -2231,6 +2231,13 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "operation" -> operation))
   }
 
+  def realTimeSourceUnconsumedRowsError(partitionIndex: Int): SparkException = {
+    new SparkException(
+      errorClass = "STREAMING_REAL_TIME_MODE.UNCONSUMED_SOURCE_ROWS",
+      messageParameters = Map("partitionId" -> partitionIndex.toString),
+      cause = null)
+  }
+
   def pythonStreamingDataSourceRuntimeError(
       action: String,
       message: String): SparkException = {
