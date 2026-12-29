@@ -35,6 +35,7 @@ import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution
 import org.apache.spark.sql.execution.datasources._
+import org.apache.spark.sql.execution.datasources.binaryfile.BinaryFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat => ParquetSource}
 import org.apache.spark.sql.execution.datasources.v2.{PushedDownOperators, TableSampleInfo}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
@@ -455,8 +456,16 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
     // they can be used to do pruning at the planning phase.
     val staticDataFilters = dataFilters.filterNot(isDynamicPruningFilter)
     val staticPartitionFilters = partitionFilters.filterNot(isDynamicPruningFilter)
-    val partitionDirectories = relation.location.listFiles(
-      staticPartitionFilters, staticDataFilters)
+    // binaryFile produces a row for the file itself, even when its content is empty.
+    val partitionDirectories = (relation.fileFormat, relation.location) match {
+      case (_: BinaryFileFormat, index: PartitioningAwareFileIndex) =>
+        index.listFiles(staticPartitionFilters, staticDataFilters, includeEmptyFiles = true)
+      case (_: BinaryFileFormat, index: CatalogFileIndex) =>
+        index.filterPartitions(staticPartitionFilters)
+          .listFiles(Nil, staticDataFilters, includeEmptyFiles = true)
+      case (_, index) =>
+        index.listFiles(staticPartitionFilters, staticDataFilters)
+    }
     val fileListing = GenericScanFileListing(partitionDirectories.toArray)
     setFilesNumAndSizeMetric(fileListing, static = true)
     val timeTakenMs = NANOSECONDS.toMillis(

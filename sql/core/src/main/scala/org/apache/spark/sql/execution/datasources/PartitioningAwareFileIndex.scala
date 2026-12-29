@@ -90,14 +90,21 @@ abstract class PartitioningAwareFileIndex(
 
   override def listFiles(
       partitionFilters: Seq[Expression], dataFilters: Seq[Expression]): Seq[PartitionDirectory] = {
-    def isNonEmptyFile(f: FileStatus): Boolean = {
-      isDataPath(f.getPath) && f.getLen > 0
+    listFiles(partitionFilters, dataFilters, includeEmptyFiles = false)
+  }
+
+  private[sql] def listFiles(
+      partitionFilters: Seq[Expression],
+      dataFilters: Seq[Expression],
+      includeEmptyFiles: Boolean): Seq[PartitionDirectory] = {
+    def isDataFile(f: FileStatus): Boolean = {
+      isDataPath(f.getPath) && (includeEmptyFiles || f.getLen > 0)
     }
 
     val filePruningRunner = new FilePruningRunner(dataFilters)
     val selectedPartitions = if (partitionSpec().partitionColumns.isEmpty) {
       filePruningRunner.prune(
-        PartitionDirectory(InternalRow.empty, allFiles().toArray.filter(isNonEmptyFile))) :: Nil
+        PartitionDirectory(InternalRow.empty, allFiles().toArray.filter(isDataFile))) :: Nil
     } else {
       if (recursiveFileLookup) {
         throw QueryCompilationErrors.recursiveFileLookupNotSupportedForPartitionedDataSourceError()
@@ -107,7 +114,7 @@ abstract class PartitioningAwareFileIndex(
           val files: Seq[FileStatus] = leafDirToChildrenFiles.get(path) match {
             case Some(existingDir) =>
               // Directory has children files in it, return them
-              existingDir.filter(f => matchPathPattern(f) && isNonEmptyFile(f)).toImmutableArraySeq
+              existingDir.filter(f => matchPathPattern(f) && isDataFile(f)).toImmutableArraySeq
 
             case None =>
               // Directory does not exist, or has no children files

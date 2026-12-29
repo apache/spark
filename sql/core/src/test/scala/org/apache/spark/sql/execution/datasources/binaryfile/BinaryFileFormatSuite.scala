@@ -103,6 +103,25 @@ class BinaryFileFormatSuite extends SharedSparkSession {
       StructField("content", BinaryType, true))))
   }
 
+  test("SPARK-63298: binaryFile returns one row for each empty file") {
+    withTempDir { dir =>
+      val partition = Files.createDirectory(dir.toPath.resolve("year=2014"))
+      val empty = Files.createFile(partition.resolve("empty.bin"))
+      Files.write(partition.resolve("data.bin"), Array[Byte](1))
+      Files.createFile(partition.resolve("_SUCCESS"))
+
+      val status = fs.getFileStatus(new Path(empty.toUri))
+      val files = spark.read.format("binaryFile").load(partition.toString)
+      checkAnswer(files.select("length", "content"),
+        Seq(Row(0L, Array.empty[Byte]), Row(1L, Array[Byte](1))))
+      checkAnswer(files.where("length = 0").select("path", "modificationTime"),
+        Row(status.getPath.toString, new Timestamp(status.getModificationTime)))
+
+      val partitioned = spark.read.format("binaryFile").load(dir.getPath)
+      checkAnswer(partitioned.where("year = 2014 AND length = 0").select("year"), Row(2014))
+    }
+  }
+
   def testBinaryFileDataSource(pathGlobFilter: String): Unit = {
     val dfReader = spark.read.format(BINARY_FILE)
     if (pathGlobFilter != null) {
