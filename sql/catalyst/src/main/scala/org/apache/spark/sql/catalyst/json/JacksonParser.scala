@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
-import scala.util.control.NonFatal
+import scala.util.control.{ControlThrowable, NonFatal}
 
 import com.fasterxml.jackson.core._
 import org.apache.hadoop.fs.PositionedReadable
@@ -31,7 +31,7 @@ import org.apache.hadoop.fs.PositionedReadable
 import org.apache.spark.SparkUpgradeException
 import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.{InternalRow, NoopFilters, StructFilters}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
@@ -77,6 +77,10 @@ class JacksonParser(
   // `ValueConverter`s for the root schema for all fields in the schema
   private val rootConverter = makeRootConverter(schema)
 
+  // Parses a record again, without pushed filters, when the values the filtered parse skipped
+  // are needed (see `skipUnfilteredFieldsOfFailedRows`).
+  private lazy val rootConverterWithoutFilters = makeRootConverter(schema, pushFilters = false)
+
   // Lazy: a schema that is not a struct never reaches either top-level-array path.
   private lazy val arrayElementConverter = makeConverter(schema)
 
@@ -121,12 +125,34 @@ class JacksonParser(
 
   private val enablePartialResults = SQLConf.get.jsonEnablePartialResults
 
+  // A record whose row fails a pushed filter is still read to its end, but the values of its
+  // fields that no filter refers to are skipped, not converted. A value that fails to convert
+  // makes a partial row, and Spark applies the filters again after the scan to it, whose
+  // filtered fields have the same values, so the row is dropped either way. This does not hold
+  // when a value that fails to convert fails the query: in FAILFAST mode, and under the
+  // EXCEPTION time parser policy. If the record is malformed, or a later duplicate key makes the
+  // row pass the filters, `parse` parses the record again without filters, so that it gets the
+  // skipped values and the same bad record. That reads the record twice, which a multiLine input
+  // stream does not allow.
+  private val skipUnfilteredFieldsOfFailedRows = !options.multiLine &&
+    options.parseMode != FailFastMode &&
+    SQLConf.get.legacyTimeParserPolicy != LegacyBehaviorPolicy.EXCEPTION
+
+  // Whether the root converter skipped values of the record that `parse` is parsing.
+  private var skippedValuesOfRecord = false
+
+  // Thrown when a record whose values were skipped is not simply dropped: a later duplicate key
+  // makes the row pass the pushed filters, or the record is malformed.
+  private object SkippedValuesOfFilteredRow extends ControlThrowable
+
   /**
    * Create a converter which converts the JSON documents held by the `JsonParser`
    * to a value according to a desired schema. This is a wrapper for the method
    * `makeConverter()` to handle a row wrapped with an array.
    */
-  private def makeRootConverter(dt: DataType): JsonParser => Iterable[InternalRow] = {
+  private def makeRootConverter(
+      dt: DataType,
+      pushFilters: Boolean = true): JsonParser => Iterable[InternalRow] = {
     dt match {
       case _: VariantType => (parser: JsonParser) => {
         Some(InternalRow(parseVariant(parser)))
@@ -139,7 +165,7 @@ class JacksonParser(
       case StructLike(_) if options.explodeEmbeddedArray.isDefined => (parser: JsonParser) => {
         Some(InternalRow(parseVariant(parser)))
       }
-      case StructLike(fields) => makeStructRootConverter(StructType(fields))
+      case StructLike(fields) => makeStructRootConverter(StructType(fields), pushFilters)
       case mt: MapType => makeMapRootConverter(mt)
       case at: ArrayType => makeArrayRootConverter(at)
     }
@@ -169,13 +195,13 @@ class JacksonParser(
     }
   }
 
-  private def makeStructRootConverter(st: StructType): JsonParser => Iterable[InternalRow] = {
+  private def makeStructRootConverter(
+      st: StructType,
+      pushFilters: Boolean): JsonParser => Iterable[InternalRow] = {
     val fieldConverters = st.map(_.dataType).map(makeConverter).toArray
     lazy val existenceDefaultValues = ResolveDefaultColumns.existenceDefaultValues(st)
-    val jsonFilters = if (SQLConf.get.jsonFilterPushDown) {
+    val jsonFilters = Option.when(pushFilters && SQLConf.get.jsonFilterPushDown) {
       new JsonFilters(filters, st)
-    } else {
-      new NoopFilters
     }
     (parser: JsonParser) => parseJsonToken[Iterable[InternalRow]](parser, st) {
       case START_OBJECT => convertObject(
@@ -618,29 +644,37 @@ class JacksonParser(
       schema: StructType,
       fieldConverters: Array[ValueConverter],
       existenceDefaultValues: Array[Any],
-      structFilters: StructFilters = new NoopFilters(),
+      jsonFilters: Option[JsonFilters] = None,
       isRoot: Boolean = false): Option[InternalRow] = {
     val containerDepth = parser.getParsingContext.getNestingDepth
     val row = new GenericInternalRow(schema.length)
     var badRecordException: Option[Throwable] = None
-    var skipRow = false
+    // A pushed filter failed on the values read so far. The rest of the record is still read:
+    // a later duplicate key can replace a filtered value, and a later syntax error makes the
+    // record malformed.
+    var filterFailed = false
 
-    structFilters.reset()
+    jsonFilters.foreach(_.reset())
     lazy val bitmask = ResolveDefaultColumns.existenceDefaultsBitmask(schema)
     resetExistenceDefaultsBitmask(existenceDefaultValues, bitmask)
-    while (!skipRow && nextUntil(parser, JsonToken.END_OBJECT)) {
+    while (nextUntil(parser, JsonToken.END_OBJECT)) {
       schema.getFieldIndex(parser.currentName) match {
+        case Some(index) if filterFailed && skipUnfilteredFieldsOfFailedRows &&
+            !jsonFilters.get.isReferenced(index) =>
+          // Skipping still tokenizes the value, so a syntax error in it is not missed.
+          skippedValuesOfRecord = true
+          parser.skipChildren()
         case Some(index) =>
           try {
             row.update(index, fieldConverters(index).apply(parser))
-            skipRow = structFilters.skipRow(row, index)
+            if (jsonFilters.isDefined && jsonFilters.get.skipRow(row, index)) filterFailed = true
             bitmask(index) = false
           } catch {
             case e: SparkUpgradeException => throw e
             case err: PartialValueException if enablePartialResults =>
               badRecordException = badRecordException.orElse(Some(err.cause))
               row.update(index, err.partialResult)
-              skipRow = structFilters.skipRow(row, index)
+              if (jsonFilters.isDefined && jsonFilters.get.skipRow(row, index)) filterFailed = true
               bitmask(index) = false
             case NonFatal(e) if isRoot || enablePartialResults =>
               badRecordException = badRecordException.orElse(Some(e))
@@ -653,13 +687,19 @@ class JacksonParser(
           parser.skipChildren()
       }
     }
-    if (skipRow) {
+    // A duplicate key can have changed a filtered value after the filter failed.
+    val skipRow = filterFailed && jsonFilters.get.skipRow(row)
+    if (skippedValuesOfRecord && (!skipRow || badRecordException.isDefined)) {
+      throw SkippedValuesOfFilteredRow
+    }
+    if (badRecordException.isDefined) {
+      // A malformed record is handled as without filter pushdown, whatever the filters return.
+      throw PartialResultException(row, badRecordException.get)
+    } else if (skipRow) {
       None
-    } else if (badRecordException.isEmpty) {
+    } else {
       applyExistenceDefaultValuesToRow(existenceDefaultValues, row, bitmask)
       Some(convertRow(row, schema))
-    } else {
-      throw PartialResultException(row, badRecordException.get)
     }
   }
 
@@ -908,17 +948,27 @@ class JacksonParser(
       record: T,
       createParser: (JsonFactory, T) => JsonParser,
       recordLiteral: T => UTF8String): Iterable[InternalRow] = {
-    try {
+    def parseWith(converter: JsonParser => Iterable[InternalRow]): Iterable[InternalRow] = {
       Utils.tryWithResource(createParser(factory, record)) { parser =>
         // a null first token is equivalent to testing for input.trim.isEmpty
         // but it works on any token stream and not just strings
         parser.nextToken() match {
           case null => None
-          case _ => rootConverter.apply(parser) match {
+          case _ => converter.apply(parser) match {
             case null => throw QueryExecutionErrors.rootConverterReturnNullError()
             case rows => rows.toSeq
           }
         }
+      }
+    }
+    try {
+      skippedValuesOfRecord = false
+      try {
+        parseWith(rootConverter)
+      } catch {
+        case SkippedValuesOfFilteredRow | NonFatal(_) if skippedValuesOfRecord =>
+          skippedValuesOfRecord = false
+          parseWith(rootConverterWithoutFilters)
       }
     } catch {
       case e: SparkUpgradeException => throw e
