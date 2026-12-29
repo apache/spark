@@ -35,7 +35,7 @@ import scala.reflect.classTag
 
 import com.esotericsoftware.kryo.KryoException
 import org.mockito.{ArgumentCaptor, ArgumentMatchers => mc}
-import org.mockito.Mockito.{atLeastOnce, doAnswer, mock, never, spy, times, verify, when}
+import org.mockito.Mockito.{atLeastOnce, doAnswer, doThrow, mock, never, spy, times, verify, when}
 import org.scalatest.PrivateMethodTester
 import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.concurrent.Eventually._
@@ -2348,7 +2348,6 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
 
     // An object array, so the block uses the test serializer (primitive arrays get the
     // SerializerManager's own Kryo). Too large for the 1200-byte memory store: disk only.
-    case class Record(id: Long, name: String)
     store.putSingle(blockId, new Array[Record](300), StorageLevel.MEMORY_AND_DISK)
     assert(store.diskStore.contains(blockId) && !store.memoryStore.contains(blockId))
     store
@@ -2452,6 +2451,25 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(!store.diskStore.contains(blockId))
     assertUpdateBlockInfoReportedForRemovingBlock(store, blockId,
       removedFromMemory = false, removedFromDisk = true)
+  }
+
+  test("SPARK-63419: failures in getLocalBytes should release lock") {
+    val blockId = RDDBlockId(0, 0)
+    val serializerManager = spy[SerializerManager](new SerializerManager(serializer, conf))
+    val store = makeBlockManager(1200L, serializerManager = Some(serializerManager))
+
+    store.putSingle(blockId, "abc", StorageLevel.MEMORY_ONLY)
+    assert(store.memoryStore.contains(blockId))
+
+    doThrow(new RuntimeException("Serializer error"))
+      .when(serializerManager)
+      .dataSerializeWithExplicitClassTag(mc.any(), mc.any(), mc.any())
+    intercept[RuntimeException] {
+      store.getLocalBytes(blockId)
+    }
+    assert(store.memoryStore.contains(blockId), "failures must not delete the block")
+    assert(store.getStatus(blockId).exists(_.isCached))
+    assertNoLocks(store, blockId)
   }
 
   test("check KryoException when saving blocks into memory and 'Input/output error' is occurred") {
@@ -3275,6 +3293,10 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
 }
 
 private object BlockManagerSuite {
+
+  // Defined in companion object to reduce serialization size. Otherwise, the suite object is also
+  // serialized.
+  case class Record(id: Long, name: String)
 
   // Necessary to make ScalaTest 3.x interrupt a thread on the JVM like ScalaTest 2.2.x
   implicit val defaultSignaler: Signaler = ThreadSignaler

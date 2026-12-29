@@ -1291,34 +1291,45 @@ private[spark] class BlockManager(
   private def doGetLocalBytes(blockId: BlockId, info: BlockInfo): BlockData = {
     val level = info.level
     logDebug(s"Level for block $blockId is $level")
-    // In order, try to read the serialized bytes from memory, then from disk, then fall back to
-    // serializing in-memory objects, and, finally, throw an exception if the block does not exist.
-    if (level.deserialized) {
-      // Try to avoid expensive serialization by reading a pre-serialized copy from disk:
-      if (level.useDisk && diskStore.contains(blockId)) {
-        // Note: we purposely do not try to put the block back into memory here. Since this branch
-        // handles deserialized blocks, this block may only be cached in memory as objects, not
-        // serialized bytes. Because the caller only requested bytes, it doesn't make sense to
-        // cache the block's deserialized objects since that caching may not have a payoff.
-        diskStore.getBytes(blockId)
-      } else if (level.useMemory && memoryStore.contains(blockId)) {
-        // The block was not found on disk, so serialize an in-memory copy:
-        new ByteBufferBlockData(serializerManager.dataSerializeWithExplicitClassTag(
-          blockId, memoryStore.getValues(blockId).get, info.classTag), true)
-      } else {
-        handleLocalReadFailure(blockId)
+    var notFoundFailure = false
+    try {
+      // In order, try to read the serialized bytes from memory, then from disk, then fall back to
+      // serializing in-memory objects, and, finally, throw an exception if the block does not exist
+      if (level.deserialized) {
+        // Try to avoid expensive serialization by reading a pre-serialized copy from disk:
+        if (level.useDisk && diskStore.contains(blockId)) {
+          // Note: we purposely do not try to put the block back into memory here. Since this branch
+          // handles deserialized blocks, this block may only be cached in memory as objects, not
+          // serialized bytes. Because the caller only requested bytes, it doesn't make sense to
+          // cache the block's deserialized objects since that caching may not have a payoff.
+          diskStore.getBytes(blockId)
+        } else if (level.useMemory && memoryStore.contains(blockId)) {
+          // The block was not found on disk, so serialize an in-memory copy:
+          new ByteBufferBlockData(serializerManager.dataSerializeWithExplicitClassTag(
+            blockId, memoryStore.getValues(blockId).get, info.classTag), true)
+        } else {
+          notFoundFailure = true
+          handleLocalReadFailure(blockId)
+        }
+      } else { // storage level is serialized
+        if (level.useMemory && memoryStore.contains(blockId)) {
+          new ByteBufferBlockData(memoryStore.getBytes(blockId).get, false)
+        } else if (level.useDisk && diskStore.contains(blockId)) {
+          val diskData = diskStore.getBytes(blockId)
+          maybeCacheDiskBytesInMemory(info, blockId, level, diskData)
+            .map(new ByteBufferBlockData(_, false))
+            .getOrElse(diskData)
+        } else {
+          notFoundFailure = true
+          handleLocalReadFailure(blockId)
+        }
       }
-    } else {  // storage level is serialized
-      if (level.useMemory && memoryStore.contains(blockId)) {
-        new ByteBufferBlockData(memoryStore.getBytes(blockId).get, false)
-      } else if (level.useDisk && diskStore.contains(blockId)) {
-        val diskData = diskStore.getBytes(blockId)
-        maybeCacheDiskBytesInMemory(info, blockId, level, diskData)
-          .map(new ByteBufferBlockData(_, false))
-          .getOrElse(diskData)
-      } else {
-        handleLocalReadFailure(blockId)
-      }
+    } catch {
+      case t: Throwable =>
+        if (!notFoundFailure) {
+          releaseLock(blockId)
+        }
+        throw t
     }
   }
 
