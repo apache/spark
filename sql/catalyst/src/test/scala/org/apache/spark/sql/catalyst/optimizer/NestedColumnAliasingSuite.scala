@@ -28,8 +28,8 @@ import org.apache.spark.sql.catalyst.plans.Cross
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, FileType, IntegerType, MapType,
-  StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, FileType, IntegerType,
+  MapType, SqlObjectType, StringType, StructField, StructType}
 
 class NestedColumnAliasingSuite extends SchemaPruningTest {
 
@@ -136,6 +136,111 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
       .select($"d".as("d.n"))
       .analyze
     comparePlans(nOptimized, nExpected)
+  }
+
+  test("SPARK-62158: OBJECT fields in generator nested column aliasing") {
+    val objType = SqlObjectType(Array(
+      StructField("a", IntegerType),
+      StructField("b", StringType)))
+    val docs = AttributeReference("docs", ArrayType(StructType(Seq(
+      StructField("name", StringType),
+      StructField("o", objType),
+      StructField("os", ArrayType(objType)),
+      StructField("n", IntegerType)))))()
+    val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+
+    // `d.o.a` pushes `d.o` into the generator and reads `a` above it.
+    val query = relation
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("o").getField("a"))
+      .analyze
+    val optimized = Optimize.execute(query)
+    assert(optimized.resolved)
+    val aliases = collectGeneratedAliases(optimized)
+    val expected = relation
+      .select($"docs".getField("o").as(aliases(0)))
+      .generate(Explode($"${aliases(0)}"), unrequiredChildIndex = Seq(0), outputNames = Seq("d"))
+      .select($"d".getField("a").as("d.o.a"))
+      .analyze
+    comparePlans(optimized, expected)
+
+    // `d.os[0].a` pushes `d.os` into the generator.
+    val arrQuery = relation
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("os").getItem(0).getField("a"))
+      .analyze
+    val arrOptimized = Optimize.execute(arrQuery)
+    assert(arrOptimized.resolved)
+    val arrAliases = collectGeneratedAliases(arrOptimized)
+    val arrExpected = relation
+      .select($"docs".getField("os").as(arrAliases(0)))
+      .generate(Explode($"${arrAliases(0)}"), unrequiredChildIndex = Seq(0),
+        outputNames = Seq("d"))
+      .select($"d".getItem(0).getField("a").as("d.os[0].a"))
+      .analyze
+    comparePlans(arrOptimized, arrExpected)
+
+    // A direct ARRAY<OBJECT> element is not pushed into.
+    val objs = AttributeReference("objs", ArrayType(objType))()
+    val directRel = LocalRelation(AttributeReference("id", IntegerType)(), objs)
+    val directQuery = directRel
+      .generate(Explode(objs), outputNames = Seq("e"))
+      .select($"e".getField("a"))
+      .analyze
+    val directOptimized = Optimize.execute(directQuery)
+    assert(directOptimized.resolved)
+    val directExpected = directRel
+      .select($"objs")
+      .generate(Explode($"objs"), unrequiredChildIndex = Seq(0), outputNames = Seq("e"))
+      .select($"e".getField("a"))
+      .analyze
+    comparePlans(directOptimized, directExpected)
+
+    // An outside OBJECT field read next to a pushed generator field aliases outObj.a and pushes n.
+    val outsideObj = AttributeReference("outObj", objType)()
+    val mixedRel = LocalRelation(outsideObj, docs)
+    val mixedQuery = mixedRel
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("n"), $"outObj".getField("a"))
+      .analyze
+    val mixedOptimized = Optimize.execute(mixedQuery)
+    assert(mixedOptimized.resolved)
+    val mixedAliases = collectGeneratedAliases(mixedOptimized)
+    val mixedExpected = mixedRel
+      .select(
+        $"outObj".getField("a").as(mixedAliases(0)),
+        $"docs".getField("n").as(mixedAliases(1)))
+      .generate(Explode($"${mixedAliases(1)}"), unrequiredChildIndex = Seq(1),
+        outputNames = Seq("d"))
+      .select($"d".as("d.n"), $"${mixedAliases(0)}".as("outObj.a"))
+      .analyze
+    comparePlans(mixedOptimized, mixedExpected)
+
+    // Reading a nested struct field inside an OBJECT attribute (`d.o.s.x`) pushes `d.o`.
+    val nestedStruct = StructType(Seq(
+      StructField("p", IntegerType),
+      StructField("x", IntegerType)))
+    val objWithStruct = SqlObjectType(Array(
+      StructField("s", nestedStruct),
+      StructField("extra", IntegerType)))
+    val nestedDocs = AttributeReference("docs", ArrayType(StructType(Seq(
+      StructField("o", objWithStruct),
+      StructField("n", IntegerType)))))()
+    val nestedRel = LocalRelation(AttributeReference("id", IntegerType)(), nestedDocs)
+    val nestedQuery = nestedRel
+      .generate(Explode(nestedDocs), outputNames = Seq("d"))
+      .select($"d".getField("o").getField("s").getField("x"))
+      .analyze
+    val nestedOptimized = Optimize.execute(nestedQuery)
+    assert(nestedOptimized.resolved)
+    val nestedAliases = collectGeneratedAliases(nestedOptimized)
+    val nestedExpected = nestedRel
+      .select($"docs".getField("o").as(nestedAliases(0)))
+      .generate(Explode($"${nestedAliases(0)}"), unrequiredChildIndex = Seq(0),
+        outputNames = Seq("d"))
+      .select($"d".getField("s").getField("x").as("d.o.s.x"))
+      .analyze
+    comparePlans(nestedOptimized, nestedExpected)
   }
 
   test("A FileType field read in a struct that a generator produces pushes the FILE") {
@@ -311,39 +416,117 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
     }
   }
 
-  test("A FILE read through an array lookup of an exploded struct keeps the generator input") {
+  test("A FILE read through an array lookup of an exploded struct pushes the field that " +
+    "holds the FILE") {
     val element = StructType(Seq(
       StructField("files", ArrayType(FileType.external)),
       StructField("payload", BinaryType)))
     val docs = AttributeReference("docs", ArrayType(element))()
-    val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
-    val cases = Seq[(String, Expression => Expression)](
-      ("d.files[0].uri", d => get(UnresolvedExtractValue(get(d, "files"), Literal(0)), "uri")),
+    val idx = AttributeReference("idx", IntegerType)()
+    val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs, idx)
+    val cases = Seq[(String, Expression => Seq[Expression], Boolean)](
+      // The read keeps only the pushed field above the generator, which now holds the array
+      // of FILEs, so a literal index becomes an index into that array.
+      ("d.files[0].uri",
+        d => Seq(get(UnresolvedExtractValue(get(d, "files"), Literal(0)), "uri")), false),
       ("element_at(d.files, 1).uri",
-        d => get(ElementAt(get(d, "files"), Literal(1)), "uri")))
-    cases.foreach { case (label, read) =>
-      Seq((Explode(docs), Seq("d")), (PosExplode(docs), Seq("pos", "d"))).foreach {
+        d => Seq(get(ElementAt(get(d, "files"), Literal(1)), "uri")), false),
+      ("element_at(d.files, p + 1).uri",
+        d => Seq(get(ElementAt(get(d, "files"), $"pos" + 1), "uri")), true),
+      // A literal index and an outside index in one query share the one pushed field.
+      ("d.files[0].size with element_at(d.files, idx).uri", d =>
+        Seq(get(UnresolvedExtractValue(get(d, "files"), Literal(0)), "size"),
+          get(ElementAt(get(d, "files"), idx), "uri")), false))
+    cases.foreach { case (label, reads, posOnly) =>
+      val generatorAndNames = if (posOnly) Seq((PosExplode(docs), Seq("pos", "d")))
+        else Seq((Explode(docs), Seq("d")), (PosExplode(docs), Seq("pos", "d")))
+      generatorAndNames.foreach {
         case (generator, names) =>
-          val reads = read($"d")
-          val projections = if (names.contains("pos")) Seq($"pos", reads) else Seq(reads)
+          val readExprs = reads($"d")
+          val projections = if (names.contains("pos")) $"pos" +: readExprs else readExprs
           val query = relation.generate(generator, outputNames = names)
             .select(projections: _*).analyze
           val optimized = Optimize.execute(query)
           withClue(s"$label, ${generator.prettyName}: ") {
             assert(optimized.resolved)
+            // The field that holds the FILE is pushed into the generator.
             val generators = optimized.collect { case g: Generate => g }
             assert(generators.size == 1)
-            assert(generators.head.generator.children.head.semanticEquals(docs))
+            val aliases = optimized.flatMap(_.expressions.flatMap(_.collect {
+              case a @ Alias(g: GetArrayStructFields, _) if g.field.name == "files" => a
+            }))
+            assert(aliases.size == 1, optimized)
+            assert(generators.head.generator.children.head.semanticEquals(aliases.head.toAttribute))
             assertReferencesMatchChildren(optimized)
-            // Every extractor reads a child of the type it accepts.
-            optimized.expressions.foreach(_.foreach {
-              case e: GetArrayItem => assert(e.child.dataType.isInstanceOf[ArrayType])
-              case e: ElementAt => assert(e.left.dataType.isInstanceOf[ArrayType])
-              case e: GetStructField => assert(e.child.dataType.isInstanceOf[StructType] ||
-                e.child.dataType.isInstanceOf[FileType])
-              case _ =>
-            })
+            // Every extractor reads a child of the type it accepts, on every operator: the
+            // pushed extractor sits in the Project below the Generate.
+            optimized.foreach { op =>
+              op.expressions.foreach(_.foreach {
+                case e: GetArrayItem => assert(e.child.dataType.isInstanceOf[ArrayType])
+                case e: ElementAt => assert(e.left.dataType.isInstanceOf[ArrayType])
+                case e: GetStructField => assert(e.child.dataType.isInstanceOf[StructType] ||
+                  e.child.dataType.isInstanceOf[FileType])
+                case _ =>
+              })
+            }
           }
+      }
+    }
+  }
+
+  test("A FILE read with an outside reference pushes a field into the generator") {
+    val element = StructType(Seq(
+      StructField("files", ArrayType(FileType.external)),
+      StructField("f", FileType.external),
+      StructField("payload", BinaryType)))
+    val docs = AttributeReference("docs", ArrayType(element))()
+    val idx = AttributeReference("idx", IntegerType)()
+    val fallback = AttributeReference("fallback", FileType.external)()
+    val condition = AttributeReference("condition", BooleanType)()
+    val relation = LocalRelation(docs, idx, fallback, condition)
+    val cases = Seq[(String, Expression => Expression, String)](
+      ("element_at(d.files, idx).uri", d => get(ElementAt(get(d, "files"), idx), "uri"),
+        "files"),
+      ("coalesce(d.f, fallback).uri", d => get(Coalesce(Seq(get(d, "f"), fallback)), "uri"),
+        "f"),
+      ("if(condition, d.f, fallback).uri", d => get(If(condition, get(d, "f"), fallback), "uri"),
+        "f"))
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "true",
+        SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true",
+        SQLConf.NESTED_PRUNING_ON_EXPRESSIONS.key -> "true") {
+      cases.foreach { case (label, read, field) =>
+        Seq((Explode(docs), Seq("d")), (PosExplode(docs), Seq("pos", "d"))).foreach {
+          case (generator, names) =>
+            val projections = if (names.contains("pos")) Seq($"pos", read($"d"))
+              else Seq(read($"d"))
+            val query = relation.generate(generator, outputNames = names)
+              .select(projections: _*).analyze
+            val optimized = Optimize.execute(query)
+            withClue(s"$label, ${generator.prettyName}: $optimized") {
+              assert(optimized.resolved)
+              val generators = optimized.collect { case g: Generate => g }
+              assert(generators.size == 1)
+              val aliases = optimized.flatMap(_.expressions.flatMap(_.collect {
+                case a @ Alias(g: GetArrayStructFields, _) if g.field.name == field => a
+              }))
+              assert(aliases.size == 1)
+              assert(generators.head.generator.children.head
+                .semanticEquals(aliases.head.toAttribute))
+              assertReferencesMatchChildren(optimized)
+              // Every extractor reads a child of the type it accepts, on every operator: the
+              // pushed extractor sits in the Project below the Generate.
+              optimized.foreach { op =>
+                op.expressions.foreach(_.foreach {
+                  case e: GetArrayItem => assert(e.child.dataType.isInstanceOf[ArrayType])
+                  case e: ElementAt => assert(e.left.dataType.isInstanceOf[ArrayType])
+                  case e: GetStructField => assert(e.child.dataType.isInstanceOf[StructType] ||
+                    e.child.dataType.isInstanceOf[FileType])
+                  case _ =>
+                })
+              }
+            }
+        }
       }
     }
   }

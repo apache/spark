@@ -22,8 +22,9 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery.{withoutPlaceholders, WithPlaceholders}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, LOAD_FILE_CONTENT, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -146,10 +147,14 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       findExpressionAndTrackLineageDown(key, plan).flatMap {
         case (column: Attribute, scan: DataSourceV2ScanRelation) =>
           scan.keyGroupedPartitioning.collect {
-            case Seq(t @ TransformExpression(_, Seq(child), _, _, _))
-                if child.semanticEquals(column) && t.function.isDeterministic &&
-                  t.evaluableFunction.isDefined =>
-              (t.copy(children = Seq(key)), column, scan)
+            // A transform's literal parameters, e.g. a bucket count, are children too, so match
+            // its one column argument and rebuild over `key` keeping them. Only a layout the scan
+            // reports (`KeyedPartitioning.supportsExpressions`) gets a per-partition bloom filter.
+            case Seq(t: TransformExpression)
+                if t.columnSlots.size == 1 && t.columnSlots.head.semanticEquals(column) &&
+                  t.function.isDeterministic && t.evaluableFunction.isDefined &&
+                  KeyedPartitioning.supportsExpressions(Seq(t)) =>
+              (t.rewriteColumnSlots(_ => key), column, scan)
           }
         case _ => None
       }
@@ -420,7 +425,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
 
   private def isSimpleExpression(e: Expression): Boolean = {
     !e.containsAnyPattern(PYTHON_UDF, SCALA_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY,
-      REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF)
+      REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF, LOAD_FILE_CONTENT)
   }
 
   // A broadcast hash join can build only a side that its join type allows, and a hint can rule it

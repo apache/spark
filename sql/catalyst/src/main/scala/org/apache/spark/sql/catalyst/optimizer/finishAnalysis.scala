@@ -23,7 +23,7 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.{CurrentUserContext, InternalRow}
-import org.apache.spark.sql.catalyst.analysis.{withPosition, CastSupport, GapFillResolution, ResolvedInlineTable}
+import org.apache.spark.sql.catalyst.analysis.{withPosition, CastSupport, GapFillResolution, ResolvedInlineTable, UpdateAttributeNullability}
 import org.apache.spark.sql.catalyst.analysis.ResolveInlineTables.prepareForEval
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
@@ -56,7 +56,14 @@ object ReplaceExpressions extends Rule[LogicalPlan] {
   }
 
   private[sql] def replace(e: Expression): Expression = e match {
-    case r: RuntimeReplaceable => replace(r.replacement)
+    case r: RuntimeReplaceable =>
+      val replaced = replace(r.replacement)
+      // Keeps the mark of a simple CASE operand on the expression that replaces it, so that
+      // `MemoizeSimpleCaseOperand` still finds its copies.
+      r.getTagValue(CaseWhen.SIMPLE_CASE_OPERAND).foreach { id =>
+        replaced.setTagValue(CaseWhen.SIMPLE_CASE_OPERAND, id)
+      }
+      replaced
     case _ => e.mapChildren(replace)
   }
 }
@@ -152,15 +159,64 @@ object EvalGapFillCurrentTimeValues extends Rule[LogicalPlan] {
 
 /**
  * Computes the current date and time to make sure we return the same result in a single query.
+ * This includes the analyzed input query of an overwrite by expression, see
+ * [[OverwriteByExpression.analyzedQuery]].
  */
 object ComputeCurrentTime extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = {
     val snapshot = new TimeSnapshot(Instant.now())
-    plan.transformDownWithSubqueriesAndPruning(transformCondition) {
-      case subQuery =>
-        subQuery.transformAllExpressionsWithPruning(transformCondition)(
-          expressionTransform(snapshot))
+    val transform = expressionTransform(snapshot)
+    def rewrite(p: LogicalPlan): LogicalPlan = {
+      p.transformDownWithSubqueriesAndPruning(transformCondition) {
+        case subQuery =>
+          subQuery.transformAllExpressionsWithPruning(transformCondition)(transform)
+      }
     }
+    // Whether `e`, or a subquery in it, holds an expression that the rewrite replaces.
+    def readsCurrentTime(e: Expression): Boolean = transformCondition(e) && e.exists {
+      case s: SubqueryExpression => s.plan.exists(_.expressions.exists(readsCurrentTime))
+      case other => transform.isDefinedAt(other)
+    }
+    // The V1 fallback plans the stored query of an overwrite again when it runs. If the condition
+    // reads the current time, the query is rewritten to the same instant, also for a DSv2 table.
+    // The cost: a cached DataFrame or view in the input that reads the current time no longer
+    // matches, so the V1 fallback recomputes it and writes the condition's instant. Other queries
+    // stay analyzed to match cached data.
+    val withStoredQueries = plan.transformDownWithPruning(_.containsPattern(COMMAND)) {
+      case o: OverwriteByExpression
+          if o.analyzedQuery.isDefined && o.expressions.exists(readsCurrentTime) =>
+        val query = o.analyzedQuery.get
+        val rewritten = rewrite(query)
+        if (rewritten eq query) {
+          o
+        } else {
+          // The rewrite replaces current date and time functions with literals, and TIME to
+          // TIMESTAMP casts with resolved date and time builder calls that the later planning
+          // leaves as they are. A builder call can be nullable where the cast was not, so update
+          // the nullability of the attributes that refer to it, in the query and in its
+          // subqueries. The query is then still analyzed, and is not analyzed again when it is
+          // planned.
+          val updated = updateNullability(rewritten)
+          if (query.analyzed) updated.setAnalyzed()
+          o.copy(analyzedQuery = Some(updated))
+        }
+    }
+    rewrite(withStoredQueries)
+  }
+
+  /**
+   * Updates the nullability of the attributes in `plan` and in the plans of its subqueries,
+   * innermost first, as [[UpdateAttributeNullability]] does not descend into subqueries.
+   */
+  private def updateNullability(plan: LogicalPlan): LogicalPlan = {
+    val withSubqueries = plan.transformWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+      case p => p.transformExpressionsWithPruning(_.containsPattern(PLAN_EXPRESSION)) {
+        case s: SubqueryExpression =>
+          val newPlan = updateNullability(s.plan)
+          if (newPlan eq s.plan) s else s.withNewPlan(newPlan)
+      }
+    }
+    UpdateAttributeNullability(withSubqueries)
   }
 
   /** Rewrites the current date/time functions in a single expression tree. */

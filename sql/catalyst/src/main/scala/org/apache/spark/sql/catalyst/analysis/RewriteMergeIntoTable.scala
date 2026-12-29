@@ -17,14 +17,17 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import scala.util.control.NonFatal
+
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Cast, Exists, Expression, IsNotNull, Literal, MetadataAttribute, MonotonicallyIncreasingID, OuterReference, PredicateHelper, SubqueryExpression, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, Cast, EvalOnlyWhen, Exists, Expression, ExprUtils, IsNotNull, Literal, MetadataAttribute, MonotonicallyIncreasingID, OuterReference, PredicateHelper, SubqueryExpression, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.optimizer.{ComputeCurrentTime, ConstantFolding, ReplaceExpressions, SpecialDatetimeValues}
 import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, JoinType, LeftAnti, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, ExposesMetadataColumns, Filter, HintInfo, InsertAction, InsertOnlyMerge, Join, JoinHint, LogicalPlan, MergeAction, MergeIntoTable, MergeRows, NO_BROADCAST_AND_REPLICATION, Project, ReplaceData, UpdateAction, WriteDelta}
 import org.apache.spark.sql.catalyst.plans.logical.MergeRows.{Copy, Delete, Discard, Insert, Instruction, Keep, ROW_ID, Split, Update}
-import org.apache.spark.sql.catalyst.trees.TreePattern.MERGE_INTO_TABLE
+import org.apache.spark.sql.catalyst.trees.TreePattern.{CURRENT_LIKE, MERGE_INTO_TABLE, WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
 import org.apache.spark.sql.catalyst.util.RowDeltaUtils.{COPY_OPERATION, INSERT_OPERATION, OPERATION_COLUMN, UPDATE_OPERATION}
 import org.apache.spark.sql.connector.catalog.SupportsRowLevelOperations
@@ -32,7 +35,9 @@ import org.apache.spark.sql.connector.write.{RowLevelOperationTable, SupportsDel
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.MERGE
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
-import org.apache.spark.sql.types.{BooleanType, IntegerType, NullType}
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, IntegerType, MapType, NullType, StringType, StructType}
+import org.apache.spark.util.Utils
 
 /**
  * A rule that rewrites MERGE operations using plans that operate on individual or groups of rows.
@@ -49,45 +54,6 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
     // aligned is false when schema evolution is pending (see ResolveRowLevelCommandAssignments)
     case m @ MergeIntoTable(aliasedTable, source, cond, matchedActions, notMatchedActions,
         notMatchedBySourceActions, _, _) if m.resolved && m.rewritable && m.aligned &&
-        matchedActions.isEmpty && notMatchedActions.size == 1 &&
-        notMatchedBySourceActions.isEmpty =>
-
-      EliminateSubqueryAliases(aliasedTable) match {
-        case r: DataSourceV2Relation =>
-          checkNoGeneratedColumns(r, MERGE)
-          validateMergeIntoConditions(m)
-
-          // NOT MATCHED conditions may only refer to columns in source so they can be pushed down
-          val insertAction = removeMetadataAssignments(notMatchedActions).head
-            .asInstanceOf[InsertAction]
-          val filteredSource = insertAction.condition match {
-            // Filter requires a BOOLEAN condition, and MergeRows treats a NULL one (VOID) as FALSE
-            case Some(insertCond) if insertCond.dataType == NullType =>
-              Filter(Cast(insertCond, BooleanType), source)
-            case Some(insertCond) => Filter(insertCond, source)
-            case None => source
-          }
-
-          // there is only one NOT MATCHED action, use a left anti join to remove any matching rows
-          // and switch to using a regular append instead of a row-level MERGE operation
-          // only unmatched source rows that match the condition are appended to the table
-          val joinPlan = Join(filteredSource, r, LeftAnti, Some(cond), JoinHint.NONE)
-
-          val output = insertAction.assignments.map(_.value)
-          val outputColNames = r.output.map(_.name)
-          val projectList = output.zip(outputColNames).map { case (expr, name) =>
-            Alias(expr, name)()
-          }
-          val project = Project(projectList, joinPlan)
-
-          InsertOnlyMerge(r, project, m.output)
-
-        case _ =>
-          m
-      }
-
-    case m @ MergeIntoTable(aliasedTable, source, cond, matchedActions, notMatchedActions,
-        notMatchedBySourceActions, _, _) if m.resolved && m.rewritable && m.aligned &&
         matchedActions.isEmpty && notMatchedBySourceActions.isEmpty =>
 
       EliminateSubqueryAliases(aliasedTable) match {
@@ -95,34 +61,16 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
           checkNoGeneratedColumns(r, MERGE)
           validateMergeIntoConditions(m)
 
-          // there are only NOT MATCHED actions, use a left anti join to remove any matching rows
-          // and switch to using a regular append instead of a row-level MERGE operation
-          // only unmatched source rows that match action conditions are appended to the table
-          val joinPlan = Join(source, r, LeftAnti, Some(cond), JoinHint.NONE)
-
-          val notMatchedInstructions = removeMetadataAssignments(notMatchedActions).map {
-            case InsertAction(cond, assignments) =>
-              Keep(Insert, cond.getOrElse(TrueLiteral), assignments.map(_.value))
-            case other =>
-              throw new AnalysisException(
-                errorClass = "_LEGACY_ERROR_TEMP_3053",
-                messageParameters = Map("other" -> other.toString))
+          val dataNotMatchedActions = removeMetadataAssignments(notMatchedActions)
+          val query = dataNotMatchedActions match {
+            case Seq(insertAction: InsertAction) =>
+              buildSingleInsertOnlyMergeQuery(r, source, cond, insertAction)
+            case actions =>
+              val joinPlan = Join(source, r, LeftAnti, Some(cond), JoinHint.NONE)
+              buildInsertOnlyMergeRows(r, joinPlan, actions)
           }
 
-          val outputs = notMatchedInstructions.flatMap(_.outputs)
-
-          // merge rows as there are multiple NOT MATCHED actions
-          val mergeRows = MergeRows(
-            isSourceRowPresent = TrueLiteral,
-            isTargetRowPresent = FalseLiteral,
-            matchedInstructions = Nil,
-            notMatchedInstructions = notMatchedInstructions,
-            notMatchedBySourceInstructions = Nil,
-            checkCardinality = false,
-            output = generateExpandOutput(dataAttrs(r), outputs),
-            joinPlan)
-
-          InsertOnlyMerge(r, mergeRows, m.output)
+          InsertOnlyMerge(r, query, m.output)
 
         case _ =>
           m
@@ -171,6 +119,217 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
   // inserted rows are passed to the writer without metadata, so such an assignment changes nothing
   private def isNullAssignment(assignment: Assignment): Boolean = assignment.value match {
     case Literal(null, _) | Alias(Literal(null, _), _) => true
+    case _ => false
+  }
+
+  /**
+   * Builds an append query, optionally keeping expressions with failing constants in MergeRows.
+   *
+   * Keep the source filter when a retained condition would expose failable ON or source
+   * expressions to additional rows. Failed values can still use MergeRows after that filter.
+   * Otherwise, retain failed folds in MergeRows and push eligible conjuncts below the anti join.
+   */
+  private def buildSingleInsertOnlyMergeQuery(
+      relation: DataSourceV2Relation,
+      source: LogicalPlan,
+      cond: Expression,
+      insertAction: InsertAction): LogicalPlan = {
+    val probeEnabled = canProbeSingleInsertAction(insertAction)
+    val (pushedCondition, remainingCondition) = if (probeEnabled) {
+      splitInsertCondition(insertAction.condition, source)
+    } else {
+      (insertAction.condition, None)
+    }
+    val checkedValues = insertAction.assignments.map { assignment =>
+      if (probeEnabled) {
+        tryFoldInsertOnlyMergeExpression(assignment.value, isCondition = false).map(_.expression)
+      } else {
+        Some(assignment.value)
+      }
+    }
+
+    // Keep filtering before the join so rejected rows do not fail source casts.
+    // With current user 'alice', this excludes Bob's code = 'n/a' before casting:
+    // MERGE INTO t USING (SELECT CAST(code AS BIGINT) AS id, owner FROM raw) s
+    // ON t.id = s.id
+    // WHEN NOT MATCHED
+    //   AND IF(s.owner IS NULL, 1 DIV 0 = 1, s.owner = lower(current_user())) THEN
+    //   INSERT (id) VALUES (s.id);
+    val preserveSourceFilter = remainingCondition.nonEmpty &&
+      (!ExprUtils.canEvaluateUnconditionally(cond) || source.exists { plan =>
+        plan.expressions.exists(e => !ExprUtils.canEvaluateUnconditionally(trimAliases(e)))
+      })
+    val sourceCondition = if (preserveSourceFilter) insertAction.condition else pushedCondition
+    val filteredSource = sourceCondition.map { insertCond =>
+      Filter(toBooleanCondition(insertCond), source)
+    }.getOrElse(source)
+    val joinPlan = Join(filteredSource, relation, LeftAnti, Some(cond), JoinHint.NONE)
+    val assignments = insertAction.assignments.zip(checkedValues).map {
+      case (assignment, checked) => assignment.copy(value = checked.getOrElse(assignment.value))
+    }
+
+    val retainedCondition = if (preserveSourceFilter) None else remainingCondition
+    if (retainedCondition.isEmpty && checkedValues.forall(_.isDefined)) {
+      val projectList = assignments.map(_.value).zip(relation.output).map { case (expr, attr) =>
+        Alias(expr, attr.name)()
+      }
+      Project(projectList, joinPlan)
+    } else {
+      val action = insertAction.copy(
+        condition = retainedCondition,
+        assignments = assignments)
+      buildInsertOnlyMergeRows(relation, joinPlan, Seq(action))
+    }
+  }
+
+  /**
+   * Whether probing a single INSERT preserves its analysis and UDF evaluation guards.
+   *
+   * Subquery and window values need Project during analysis. Python and external UDFs
+   * in values or conditions are lifted below MergeRows, where they would run before their guards.
+   */
+  private def canProbeSingleInsertAction(action: InsertAction): Boolean = {
+    conf.getConf(SQLConf.MERGE_SINGLE_INSERT_DEFERRED_CONSTANT_FOLDING_ENABLED) &&
+      !SubqueryExpression.hasSubquery(action) &&
+      !action.containsPattern(WINDOW_EXPRESSION) &&
+      !action.assignments.exists(a => EvalOnlyWhen.hasLiftedUDF(a.value)) &&
+      !action.condition.exists(EvalOnlyWhen.hasLiftedUDF) &&
+      !conf.optimizerExcludedRules.exists(
+        Utils.stringToSeq(_).contains(ConstantFolding.ruleName))
+  }
+
+  /**
+   * Probes each INSERT conjunct once and splits source predicates from those kept in MergeRows.
+   *
+   * Source filters also run for matched rows, so rejected conjuncts stay above the anti join.
+   * Passing conjuncts before the first rejection can filter the source. Later conjuncts can move
+   * only when splitMovable proves they can be evaluated ahead of the rejected ones without
+   * failing. Retain the others in written order.
+   */
+  private def splitInsertCondition(
+      condition: Option[Expression],
+      source: LogicalPlan): (Option[Expression], Option[Expression]) = {
+    val conjuncts = condition.toSeq.flatMap(splitConjunctivePredicates)
+    val checked = conjuncts.map { conjunct =>
+      (conjunct, tryFoldInsertOnlyMergeExpression(conjunct, isCondition = true))
+    }
+    val (leading, following) = checked.span { case (_, result) => result.isDefined }
+    // Judge movement with prepared forms while keeping analyzed expressions in the plan.
+    val prepared = following.flatMap { case (_, result) => result.map(_.prepared) }
+    val (movable, _) = splitMovable(prepared, Seq(source), afterBarrier = true)
+    val movableSet = movable.toSet
+    val (pushable, remaining) = following.partition { case (_, result) =>
+      result.exists(folded => movableSet.contains(folded.prepared))
+    }
+    val pushed = (leading ++ pushable).flatMap { case (_, result) => result.map(_.expression) }
+    val retained = remaining.map { case (original, _) => original }
+
+    // Preserve the analyzed AND grouping when all conjuncts are unchanged.
+    def rebuild(parts: Seq[Expression]): Option[Expression] = {
+      if (parts.corresponds(conjuncts)((part, original) => original.fastEquals(part))) condition
+      else parts.reduceLeftOption(And)
+    }
+
+    (rebuild(pushed), rebuild(retained))
+  }
+
+  private def buildInsertOnlyMergeRows(
+      relation: DataSourceV2Relation,
+      joinPlan: LogicalPlan,
+      actions: Seq[MergeAction]): MergeRows = {
+    val instructions = actions.map {
+      case InsertAction(cond, assignments) =>
+        Keep(Insert, toBooleanCondition(cond.getOrElse(TrueLiteral)), assignments.map(_.value))
+      case other =>
+        throw new AnalysisException(
+          errorClass = "_LEGACY_ERROR_TEMP_3053",
+          messageParameters = Map("other" -> other.toString))
+    }
+
+    // Only unmatched source rows that select an action are appended to the table.
+    MergeRows(
+      isSourceRowPresent = TrueLiteral,
+      isTargetRowPresent = FalseLiteral,
+      matchedInstructions = Nil,
+      notMatchedInstructions = instructions,
+      notMatchedBySourceInstructions = Nil,
+      checkCardinality = false,
+      output = generateExpandOutput(dataAttrs(relation), instructions.flatMap(_.outputs)),
+      joinPlan)
+  }
+
+  // NULL (VOID) conditions select no rows, but Filter and MergeRows predicates require BOOLEAN.
+  private def toBooleanCondition(condition: Expression): Expression = condition.dataType match {
+    case NullType => Cast(condition, BooleanType)
+    case _ => condition
+  }
+
+  private case class FoldedInsertExpression(expression: Expression, prepared: Expression)
+
+  /**
+   * Probes optimizer folding and reuses complete, stable literal folds.
+   *
+   * Later optimizer rewrites, including those for NULLIF and BETWEEN, may expose failing constants
+   * that this check cannot see. SpecialDatetimeValues eagerly evaluates strings cast to DATE,
+   * TIMESTAMP or TIMESTAMP_NTZ before constant folding. Constant arguments evaluated during code
+   * generation can also fail before any row selects the clause.
+   */
+  private def tryFoldInsertOnlyMergeExpression(
+      expression: Expression,
+      isCondition: Boolean): Option[FoldedInsertExpression] = {
+    try {
+      val replaced = ReplaceExpressions.replace(expression)
+      val withCurrentTime = ComputeCurrentTime.applyForExpression(replaced)
+      val rewritten = SpecialDatetimeValues.applyForExpression(withCurrentTime)
+      val failed = java.util.Collections.newSetFromMap(
+        new java.util.IdentityHashMap[Expression, java.lang.Boolean]())
+      val folded = ConstantFolding.constantFolding(rewritten, failed = failed)
+      if ((isCondition || withCurrentTime.containsPattern(CURRENT_LIKE)) && (!failed.isEmpty ||
+          folded.exists(_.containsTag(ConstantFolding.FAILED_TO_EVALUATE)))) {
+        None
+      } else {
+        // Current-like string folds in conditions stay eager to preserve scan filtering.
+        // Keep analysis-time wrappers and the optimizer's shared snapshot of query-time values.
+        prepareCurrentLikeFolds(folded, keepStringFolds = isCondition).map { prepared =>
+          val planned = folded match {
+            case literal: Literal if rewritten.fastEquals(replaced) => literal
+            case alias @ Alias(_: Literal, _) if rewritten.fastEquals(replaced) => alias
+            case _ => expression
+          }
+          FoldedInsertExpression(planned, prepared)
+        }
+      }
+    } catch {
+      case NonFatal(e) =>
+        logDebug("Keeping MergeRows for insert-only MERGE because expression preparation " +
+          "or constant folding failed.", e)
+        None
+    }
+  }
+
+  private def prepareCurrentLikeFolds(
+      expression: Expression,
+      keepStringFolds: Boolean): Option[Expression] = {
+    var hasUnsafeFold = false
+    // Stand-ins describe what becomes a literal during optimization, only for movement checks.
+    // String-only containers can be intermediate steps of a string-valued fold in a condition.
+    val prepared = expression.transformUpWithPruning(_.containsPattern(CURRENT_LIKE)) {
+      case current if current.children.isEmpty =>
+        Literal.create(null, current.dataType)
+      case e if e.foldable =>
+        if (!e.isTotal && !(keepStringFolds && isStringOnlyType(e.dataType))) {
+          hasUnsafeFold = true
+        }
+        Literal.create(null, e.dataType)
+    }
+    if (hasUnsafeFold) None else Some(prepared)
+  }
+
+  private def isStringOnlyType(dataType: DataType): Boolean = dataType match {
+    case _: StringType => true
+    case ArrayType(elementType, _) => isStringOnlyType(elementType)
+    case MapType(keyType, valueType, _) => isStringOnlyType(keyType) && isStringOnlyType(valueType)
+    case struct: StructType => struct.fields.forall(field => isStringOnlyType(field.dataType))
     case _ => false
   }
 
@@ -517,21 +676,22 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
 
   // converts a MERGE action into an instruction on top of the joined plan for group-based plans
   private def toInstruction(action: MergeAction, metadataAttrs: Seq[Attribute]): Instruction = {
+    val condition = toBooleanCondition(action.condition.getOrElse(TrueLiteral))
     action match {
-      case UpdateAction(cond, assignments, _) =>
+      case UpdateAction(_, assignments, _) =>
         val rowValues = assignments.map(_.value)
         val metadataValues = nullifyMetadataOnUpdate(metadataAttrs)
         val output = Seq(Literal(UPDATE_OPERATION)) ++ rowValues ++ metadataValues
-        Keep(Update, cond.getOrElse(TrueLiteral), output)
+        Keep(Update, condition, output)
 
-      case DeleteAction(cond) =>
-        Discard(cond.getOrElse(TrueLiteral))
+      case DeleteAction(_) =>
+        Discard(condition)
 
-      case InsertAction(cond, assignments) =>
+      case InsertAction(_, assignments) =>
         val rowValues = assignments.map(_.value)
         val metadataValues = metadataAttrs.map(attr => Literal(null, attr.dataType))
         val output = Seq(Literal(INSERT_OPERATION)) ++ rowValues ++ metadataValues
-        Keep(Insert, cond.getOrElse(TrueLiteral), output)
+        Keep(Insert, condition, output)
 
       case other =>
         throw new AnalysisException(
@@ -549,23 +709,24 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       originalRowIdValues: Seq[Alias],
       splitUpdates: Boolean): Instruction = {
 
+    val condition = toBooleanCondition(action.condition.getOrElse(TrueLiteral))
     action match {
-      case UpdateAction(cond, assignments, _) if splitUpdates =>
+      case UpdateAction(_, assignments, _) if splitUpdates =>
         val output = deltaDeleteOutput(rowAttrs, rowIdAttrs, metadataAttrs, originalRowIdValues)
         val otherOutput = deltaReinsertOutput(assignments, metadataAttrs, originalRowIdValues)
-        Split(cond.getOrElse(TrueLiteral), output, otherOutput)
+        Split(condition, output, otherOutput)
 
-      case UpdateAction(cond, assignments, _) =>
+      case UpdateAction(_, assignments, _) =>
         val output = deltaUpdateOutput(assignments, metadataAttrs, originalRowIdValues)
-        Keep(Update, cond.getOrElse(TrueLiteral), output)
+        Keep(Update, condition, output)
 
-      case DeleteAction(cond) =>
+      case DeleteAction(_) =>
         val output = deltaDeleteOutput(rowAttrs, rowIdAttrs, metadataAttrs, originalRowIdValues)
-        Keep(Delete, cond.getOrElse(TrueLiteral), output)
+        Keep(Delete, condition, output)
 
-      case InsertAction(cond, assignments) =>
+      case InsertAction(_, assignments) =>
         val output = deltaInsertOutput(assignments, metadataAttrs, originalRowIdValues)
-        Keep(Insert, cond.getOrElse(TrueLiteral), output)
+        Keep(Insert, condition, output)
 
       case other =>
         throw new AnalysisException(
@@ -582,6 +743,11 @@ object RewriteMergeIntoTable extends RewriteRowLevelCommand with PredicateHelper
       case UpdateAction(Some(cond), _, _) => checkMergeIntoCondition("UPDATE", cond)
       case InsertAction(Some(cond), _) => checkMergeIntoCondition("INSERT", cond)
       case _ => // OK
+    }
+    actions.flatMap(_.condition).foreach { cond =>
+      if (cond.dataType != BooleanType && cond.dataType != NullType) {
+        throw QueryCompilationErrors.nonBooleanMergeCondition(cond)
+      }
     }
     actions.foreach {
       case UpdateAction(_, assignments, _) => checkMergeIntoValues("UPDATE", assignments)

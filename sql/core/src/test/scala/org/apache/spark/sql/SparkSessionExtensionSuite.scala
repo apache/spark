@@ -220,6 +220,8 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
       Seq(false, true).foreach { singlePass =>
         session.conf.set(
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+        session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
         val analyzed = session.sql(query).queryExecution.analyzed
         assert(analyzed.resolved, s"singlePass=$singlePass")
         assertSingleProjectLiteral(
@@ -229,7 +231,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         assert(!analyzed.exists(_.expressions.exists(_.exists(_.isInstanceOf[Star]))),
           s"star should be expanded for the injected function, singlePass=$singlePass")
       }
-      session.conf.unset(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key)
+      session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, "false")
       // The fixed-point analyzer runs it end to end: the two columns expand to two arguments.
       val rows = session.sql(query).collect()
       assert(rows.length === 1 && rows(0) === Row(2))
@@ -251,6 +253,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         Seq(false, true).foreach { singlePass =>
           session.conf.set(
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+          session.conf.set(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+          session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
           val analyzed = session.sql(query).queryExecution.analyzed
           assert(analyzed.resolved, s"singlePass=$singlePass")
           assertSingleProjectLiteral(
@@ -324,6 +329,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         Seq(false, true).foreach { singlePass =>
           session.conf.set(
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+          session.conf.set(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+          session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
           val analyzed = session.sql(query).queryExecution.analyzed
           assert(analyzed.resolved, s"singlePass=$singlePass")
           assertSingleProjectLiteral(
@@ -365,6 +373,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         Seq(false, true).foreach { singlePass =>
           session.conf.set(
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+          session.conf.set(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+          session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
           queries.foreach { query =>
             val analyzed = session.sql(query).queryExecution.analyzed
             assert(analyzed.resolved, s"singlePass=$singlePass for $query")
@@ -404,6 +415,10 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
           Seq(false, true).foreach { singlePass =>
             session.conf.set(
               SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+            session.conf.set(
+              SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+            session.conf.set(
+              SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
             val analyzed = session.sql(query).queryExecution.analyzed
             assert(analyzed.resolved, s"singlePass=$singlePass for $query")
             assertSingleProjectLiteral(
@@ -439,6 +454,26 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
       val rows = session.sql("SELECT * FROM myTableFunc()").collect()
       assert(rows.length === 2, s"expected 2 rows, got ${rows.length}")
       assert(rows(0).getLong(0) === 0L && rows(1).getLong(0) === 1L)
+    }
+  }
+
+  test("SPARK-62157: an injected table function named object is listed") {
+    val (_, info, builder) = MyExtensions.myTableFunction
+    val extensions = create { extensions =>
+      extensions.injectTableFunction((FunctionIdentifier("object"), info, builder))
+    }
+    withSession(extensions) { session =>
+      Seq("false", "true").foreach { enabled =>
+        session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, enabled)
+        assert(session.sql("SELECT * FROM object()").collect().length == 2)
+        assert(session.sql("SHOW FUNCTIONS LIKE 'object'").collect().toSeq == Seq(Row("object")))
+        assert(session.catalog.listFunctions().collect().count(_.name == "object") == 1)
+      }
+      session.conf.set(SQLConf.OBJECT_TYPE_ENABLED.key, "false")
+      val catalog = session.sessionState.catalog
+      assert(catalog.listFunctions("default", "object") ==
+        Seq((FunctionIdentifier("object"), "SYSTEM")))
+      assert(catalog.lookupFunctionInfo(FunctionIdentifier("object")).getClassName == "noClass")
     }
   }
 
@@ -552,7 +587,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
     // only the fixed-point half applied the rule.
     withSession(Seq(_.injectHintResolutionRule(DeduplicatingRule))) { session =>
       session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, "false")
+      session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
       session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "true")
+      session.conf.set(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key, "1.0")
 
       val error = intercept[AnalysisException] {
         session.sql("SELECT id FROM VALUES (1), (2) AS t(id)").queryExecution.analyzed
@@ -570,6 +607,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
       withSession(Seq(_.injectHintResolutionRule(_ => AddLimitAlways))) { session =>
         session.conf.set(SQLConf.ANALYZER_MAX_ITERATIONS.key, maxIterations.toString)
         session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
 
         // The rule never reaches a fixed point, so both analyzers are expected to stop at
@@ -618,6 +656,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
 
       withSession(Seq(_.injectHintResolutionRule(ObserveThenRename))) { session =>
         session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
         intercept[AnalysisException] {
           session.sql("SELECT (SELECT * FROM nosuch_order_table)").queryExecution.analyzed
@@ -639,6 +678,8 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
           session.range(3).write.parquet(path + REDIRECT_SUFFIX)
           IntroducePathSubquery.path = Some(path)
           session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+          session.conf.set(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
           session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
 
           assert(session.sql("SELECT 1").head().getLong(0) === 3)
@@ -655,6 +696,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
       withSession(Seq(_.injectHintResolutionRule(MyHintRule))) { session =>
         session.conf.set(SQLConf.DISABLE_HINTS.key, "true")
         session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
 
         // The "Disable Hints" batch removes the hint before the "Hints" batch runs, so the
@@ -695,6 +737,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         // The fixed-point Analyzer applies the rules to a view body, because it resolves the body
         // by re-entering the whole Analyzer. Dual-run agrees with it: the single-pass half bails
         // out on the view (see below) and the result is taken from the fixed-point half.
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, "false")
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
+        session.conf.set(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key, "1.0")
         Seq(false, true).foreach { dualRun =>
           session.conf.set(
             SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key,
@@ -718,7 +763,9 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         }
       } finally {
         session.conf.unset(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key)
+        session.conf.unset(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key)
         session.conf.unset(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key)
+        session.conf.unset(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key)
         session.sql("DROP VIEW IF EXISTS v")
         Utils.deleteRecursively(dir)
       }
@@ -748,6 +795,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
           session.conf.set(
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key,
             tentative.toString)
+          session.conf.set(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key, "1.0")
 
           // Both analyzers hand the rule the whole CTE query, whose root is not an Aggregate, so
           // the CTE definition keeps both of its groups. Handing the rule the definition on its
@@ -776,6 +824,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
 
       withSession(Seq(_.injectHintResolutionRule(CountInvocations))) { session =>
         session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key, singlePass.toString)
+        session.conf.set(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key, "false")
         session.conf.set(SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key, "false")
 
         session.sql(
@@ -816,6 +865,7 @@ class SparkSessionExtensionSuite extends PlanTest with AdaptiveSparkPlanHelper {
         session.conf.set(
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key,
           tentative.toString)
+        session.conf.set(SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key, "1.0")
 
         // The rule is expected to have redirected every relation to the directory holding three
         // rows, so a count of one means the original path was listed instead.

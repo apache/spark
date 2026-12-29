@@ -2763,8 +2763,8 @@ class BasePythonDataSourceTestsMixin:
                     self._write_df().write.format("write_req_unknown_column").mode("append").save()
             self.check_error(
                 exception=cm.exception,
-                errorClass="_LEGACY_ERROR_TEMP_1137",
-                messageParameters={"name": "nosuch", "outputStr": "key,value"},
+                errorClass="UNRESOLVED_COLUMN.WITH_SUGGESTION",
+                messageParameters={"objectName": "`nosuch`", "proposal": "`key`, `value`"},
             )
 
     def test_data_source_type_mismatch(self):

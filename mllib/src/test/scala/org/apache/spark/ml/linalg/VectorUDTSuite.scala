@@ -39,6 +39,14 @@ class VectorUDTSuite extends SparkFunSuite {
     }
   }
 
+  test("ML VectorType resolves with both SQLDataTypes._ and sql.types._ imported") {
+    // Both wildcards are in the same scope, so if org.apache.spark.sql.types also had a member
+    // named VectorType, the reference below would be ambiguous and this would not compile.
+    import org.apache.spark.ml.linalg.SQLDataTypes._
+    import org.apache.spark.sql.types._
+    assert(StructField("features", VectorType).dataType === new VectorUDT)
+  }
+
   test("JavaTypeInference with VectorUDT") {
     val (dataType, _) = JavaTypeInference.inferDataType(classOf[LabeledPoint])
     assert(dataType.asInstanceOf[StructType].fields.map(_.dataType)

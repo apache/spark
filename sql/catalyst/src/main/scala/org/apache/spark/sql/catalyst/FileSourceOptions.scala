@@ -67,7 +67,7 @@ class FileSourceOptions(
   def hasStrictFileReads: Boolean = !ignoreCorruptFiles && !ignoreMissingFiles
 
   /**
-   * Whether the data source may read tar/zip/7z archives by streaming their entries.
+   * Whether the data source may read archive files (tar, zip, 7z) as the entries they contain.
    * Gated by [[SQLConf.ARCHIVE_FORMAT_READER_ENABLED]] and resolved at construction (on the driver,
    * where SQLConf is instantiated) so the value is stable once the options are serialized to
    * executors. Only V1 file sources honor this; DSv2 file scans cannot read archives.

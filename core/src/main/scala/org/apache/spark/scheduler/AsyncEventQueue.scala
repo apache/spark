@@ -198,7 +198,7 @@ private class AsyncEventQueue(
         log"This likely means one of the listeners is too slow and cannot keep up with " +
         log"the rate at which tasks are being started by the scheduler.")
     }
-    logTrace(s"Dropping event $event")
+    logTrace(s"Dropping event ${Utils.getFormattedClassName(event)}")
 
     val droppedEventsCount = droppedEventsCounter.get
     val droppedCountIncreased = droppedEventsCount - lastDroppedEventsCounter

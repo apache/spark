@@ -1,0 +1,2 @@
+v2
+{"operatorInfo":{"operatorId":0,"operatorName":"symmetricHashJoin"},"stateStoreInfo":[{"storeName":"default","numColsPrefixKey":0,"numPartitions":1,"stateSchemaFilePaths":["file:/checkpoint/state/0/_stateSchema/default/0_f594a6a0-bed7-4176-a7ac-f935c6fef388"]}],"operatorPropertiesJson":"{\"useVirtualColumnFamilies\":true}"}

@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.execution.QueryExecutionException
 import org.apache.spark.sql.execution.command.DDLUtils
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType}
+import org.apache.spark.sql.types.{ArrayType, DoubleType, IntegerType, MapType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, VectorDataType}
 
 /**
  * Test suite for the [[HiveExternalCatalog]].
@@ -287,6 +287,36 @@ class HiveExternalCatalogSuite extends ExternalCatalogSuite with SQLHelper {
       assert(DataTypeUtils.sameType(
         externalCatalog.getTable("db1", tableName).schema, nanosSchema))
     }
+  }
+
+  test("SPARK-62978: nested VECTOR uses Spark-specific metadata but a numeric ARRAY does not") {
+    val catalog = newBasicCatalog()
+    val samples = new StructType().add("samples", ArrayType(DoubleType))
+    val vector = VectorDataType(DoubleType, 8)
+    val nested = MapType(StringType, ArrayType(vector, containsNull = false),
+      valueContainsNull = false)
+    val schema = samples.add("points", nested, nullable = false)
+    val table = CatalogTable(
+      identifier = TableIdentifier("vectors", Some("db1")),
+      tableType = CatalogTableType.MANAGED,
+      storage = CatalogStorageFormat.empty,
+      schema = schema,
+      provider = Some("parquet"))
+
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      catalog.createTable(table, ignoreIfExists = false)
+      catalog.createTable(table.copy(
+        identifier = TableIdentifier("arrays", Some("db1")),
+        schema = samples), ignoreIfExists = false)
+      assert(externalCatalog.getRawTable("db1", "arrays").schema == samples)
+      assert(externalCatalog.getRawTable("db1", "vectors").schema ==
+        HiveExternalCatalog.EMPTY_DATA_SCHEMA)
+    }
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "false") {
+      assert(catalog.getTable("db1", "vectors").schema == schema)
+      assert(catalog.getTable("db1", "arrays").schema == samples)
+    }
+    assert(!HiveExternalCatalog.isHiveCompatibleDataType(nested))
   }
 
   test("SPARK-50137: Avoid fallback to Hive-incompatible ways on thrift exception") {

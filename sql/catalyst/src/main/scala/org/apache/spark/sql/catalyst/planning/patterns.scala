@@ -23,9 +23,11 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.JoinSelectionHelper
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.UPDATE
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -83,8 +85,14 @@ trait OperationHelper extends AliasHelper with PredicateHelper {
         val usesPythonUDF = condition.references.exists { attr =>
           aliases.get(attr).exists(_.child.exists(_.isInstanceOf[PythonUDF]))
         }
+        //   4) this filter does not use the result of a read of a file of the collected
+        //      projects, which would read the file a second time, see LoadFileContent.
+        val usesFileRead = condition.references.exists { attr =>
+          aliases.get(attr).exists(a => LoadFileContent.readsFile(a.child))
+        }
         val canPushFilterThroughProject = fields.forall(_.forall(_.deterministic)) &&
-          canCollapseExpressions(Seq(condition), aliases, alwaysInline) && !usesPythonUDF
+          canCollapseExpressions(Seq(condition), aliases, alwaysInline) && !usesPythonUDF &&
+          !usesFileRead
         if (canPushFilterThroughProject) {
           // Ideally we can't combine non-deterministic filters, but if `collectAllFilters` is true,
           // we relax this restriction and assume the caller will take care of it.
@@ -225,7 +233,13 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
           splitMovable(rest, Nil, afterBarrier = first.throwable)._2
         case _ => splitMovable(predicates, Nil)._2
       }
+      // OBJECT values are not join keys yet, also when nested in another type (SPARK-62163).
+      def hasObjectType(e: Expression): Boolean = e match {
+        case c: Cast => TypeUtils.hasObjectType(c.dataType)
+        case _ => e.resolved && TypeUtils.hasObjectType(e.dataType)
+      }
       val joinKeys = predicates.filterNot(notMovable.contains).flatMap {
+        case Equality(l, r) if hasObjectType(l) || hasObjectType(r) => None
         case EqualTo(l, r) if l.references.isEmpty || r.references.isEmpty => None
         case EqualTo(l, r) if canEvaluate(l, left) && canEvaluate(r, right) => Some((l, r))
         case EqualTo(l, r) if canEvaluate(l, right) && canEvaluate(r, left) => Some((r, l))
@@ -246,6 +260,7 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
       }
       val (predicatesOfJoinKeys, otherPredicates) = predicates.partition {
         case p if notMovable.contains(p) => false
+        case Equality(l, r) if hasObjectType(l) || hasObjectType(r) => false
         case EqualTo(l, r) if l.references.isEmpty || r.references.isEmpty => false
         case Equality(l, r) =>
           canEvaluate(l, left) && canEvaluate(r, right) ||
@@ -504,7 +519,9 @@ object ExtractSingleColumnNullAwareAntiJoin extends JoinSelectionHelper with Pre
     case Join(left, right, LeftAnti,
       Some(Or(e @ EqualTo(leftAttr: Expression, rightAttr: Expression),
         IsNull(e2 @ EqualTo(_, _)))), _)
-        if SQLConf.get.optimizeNullAwareAntiJoin &&
+        if SQLConf.get.optimizeNullAwareAntiJoin && leftAttr.resolved && rightAttr.resolved &&
+          !TypeUtils.hasObjectType(leftAttr.dataType) &&
+          !TypeUtils.hasObjectType(rightAttr.dataType) &&
           e.semanticEquals(e2) =>
       if (canEvaluate(leftAttr, left) && canEvaluate(rightAttr, right)) {
         Some(Seq(leftAttr), Seq(rightAttr))

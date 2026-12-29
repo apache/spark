@@ -16,14 +16,32 @@
  */
 package org.apache.spark.sql.avro
 
-import org.apache.avro.SchemaBuilder
+import org.apache.avro.{Schema, SchemaBuilder}
 
 import org.apache.spark.sql.avro.AvroUtils.AvroMatchedField
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, IntegerType, SqlObjectType, StringType, StructField, StructType}
 
 class AvroSchemaHelperSuite extends SharedSparkSession {
+
+  test("OBJECT physical conversion and matching use RECORD while inference and unions remain " +
+      "STRUCT") {
+    val nested = SqlObjectType(Array(StructField("leaf", IntegerType)))
+    val objectType = SqlObjectType(Array(StructField("nested", nested)))
+    val root = StructType(Seq(StructField("outer", objectType)))
+    val avro = SchemaConverters.toAvroType(objectType)
+    assert(avro.getType === Schema.Type.RECORD)
+    assert(avro.getField("nested").schema().getTypes.get(0).getType === Schema.Type.RECORD)
+    val defaults = SchemaConverters.toAvroTypeWithDefaults(root)
+    assert(defaults.getField("outer").schema().getTypes.get(1).getType === Schema.Type.RECORD)
+    val helper = new AvroUtils.AvroSchemaHelper(avro, objectType, Nil, Nil, false)
+    assert(helper.matchedFields.head.catalystField.dataType === nested)
+    val inferred = SchemaConverters.toSqlType(avro).dataType.asInstanceOf[StructType]
+    assert(inferred("nested").dataType.isInstanceOf[StructType])
+    val union = new Schema.Parser().parse("[\"string\",\"int\",\"boolean\"]")
+    assert(SchemaConverters.toSqlType(union).dataType.isInstanceOf[StructType])
+  }
 
   test("Catalyst type carried in the avro property parses normally") {
     // An INT Avro field carrying a nested Catalyst type in the spark.sql.catalyst.type property.

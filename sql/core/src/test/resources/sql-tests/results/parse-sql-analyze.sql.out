@@ -251,3 +251,39 @@ struct<parse_sql(BEGIN
  END, ANALYZE, NULL, NULL, NULL, NULL, array(named_struct(name, parse_sql_script_t, schema, id INT, name STRING))):string>
 -- !query output
 [{"start":1,"length":295,"parse_success":true,"statement_identifier":"BEGIN END","statement_code":-22,"analyze_success":false,"target_table_references":[["spark_catalog","default","parse_sql_script_t"]],"source_table_references":[["spark_catalog","default","parse_sql_script_t"]],"statements":[{"start":10,"length":23,"parse_success":true,"statement_identifier":"DECLARE VARIABLE","statement_code":-8,"analyze_success":true},{"start":60,"length":28,"parse_success":true,"statement_identifier":"DECLARE VARIABLE","statement_code":-8,"analyze_success":true},{"start":95,"length":44,"parse_success":true,"statement_identifier":"INSERT","statement_code":50,"analyze_success":true,"target_table_references":[["spark_catalog","default","parse_sql_script_t"]],"select_list":[{"name":["id"],"type":{"name":"int"}},{"name":["name"],"type":{"name":"string","collation":"UTF8_BINARY"}}]},{"start":171,"length":44,"parse_success":true,"statement_identifier":"SELECT","statement_code":21,"analyze_success":true,"source_table_references":[["spark_catalog","default","parse_sql_script_t"]],"select_list":[{"name":["id"],"type":{"name":"int"}},{"name":["name"],"type":{"name":"string","collation":"UTF8_BINARY"}}]},{"start":224,"length":16,"parse_success":true,"statement_identifier":"SET VARIABLE","statement_code":-9,"analyze_success":true},{"start":257,"length":33,"parse_success":true,"statement_identifier":"SELECT","statement_code":21,"analyze_success":false,"select_list":[{"name":["total"]},{"name":["m"]}],"error":{"errorClass":"UNRESOLVED_COLUMN.WITHOUT_SUGGESTION","messageTemplate":"A column, variable, or function parameter with name <objectName> cannot be resolved. ","sqlState":"42703","messageParameters":{"objectName":"`missing_v`"},"queryContext":[{"objectType":"","objectName":"","startIndex":20,"stopIndex":28,"fragment":"missing_v"}]}}]}]
+
+
+-- !query
+SET spark.sql.analyzer.singlePassResolver.enabled=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.analyzer.singlePassResolver.enabled	false
+
+
+-- !query
+SET spark.sql.scripting.cursorEnabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.scripting.cursorEnabled	true
+
+
+-- !query
+SELECT parse_sql(
+  'BEGIN
+     DECLARE c CURSOR FOR SELECT a + ? AS n FROM parse_sql_cursor_v;
+     CREATE TEMP VIEW parse_sql_cursor_v AS SELECT 1 AS a;
+     OPEN c USING 2;
+     CLOSE c;
+   END',
+  'ANALYZE')
+-- !query schema
+struct<parse_sql(BEGIN
+     DECLARE c CURSOR FOR SELECT a + ? AS n FROM parse_sql_cursor_v;
+     CREATE TEMP VIEW parse_sql_cursor_v AS SELECT 1 AS a;
+     OPEN c USING 2;
+     CLOSE c;
+   END, ANALYZE):string>
+-- !query output
+[{"start":1,"length":175,"parse_success":true,"statement_identifier":"BEGIN END","statement_code":-22,"analyze_success":true,"target_table_references":[["system","session","parse_sql_cursor_v"]],"source_table_references":[["system","session","parse_sql_cursor_v"]],"statements":[{"start":12,"length":62,"parse_success":true,"statement_identifier":"DECLARE CURSOR","statement_code":-38,"analyze_success":true,"select_list":[{"name":["n"]}],"parameter_markers":{"unnamed_count":1}},{"start":81,"length":52,"parse_success":true,"statement_identifier":"CREATE VIEW","statement_code":84,"analyze_success":true,"target_table_references":[["system","session","parse_sql_cursor_v"]],"select_list":[{"name":["a"],"type":{"name":"int"}}]},{"start":140,"length":14,"parse_success":true,"statement_identifier":"OPEN","statement_code":53,"analyze_success":true,"source_table_references":[["system","session","parse_sql_cursor_v"]],"select_list":[{"name":["n"],"type":{"name":"int"}}]},{"start":161,"length":7,"parse_success":true,"statement_identifier":"CLOSE CURSOR","statement_code":9,"analyze_success":true}]}]

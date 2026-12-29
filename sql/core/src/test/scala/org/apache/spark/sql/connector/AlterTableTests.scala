@@ -158,12 +158,18 @@ trait AlterTableTests extends SharedSparkSession with QueryErrorsBase {
     val t = fullTableName("table_name")
     withTable(t) {
       sql(s"CREATE TABLE $t (id int, point struct<x: double, y: double>) USING $v2Format")
-      val e1 =
-        intercept[ParseException](sql(s"ALTER TABLE $t ADD COLUMN data interval"))
-      assert(e1.getMessage.contains("Cannot use \"INTERVAL\" type in the table schema."))
-      val e2 =
-        intercept[ParseException](sql(s"ALTER TABLE $t ADD COLUMN point.z interval"))
-      assert(e2.getMessage.contains("Cannot use \"INTERVAL\" type in the table schema."))
+      checkError(
+        exception =
+          intercept[ParseException](sql(s"ALTER TABLE $t ADD COLUMN data interval")),
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`data`", "columnType" -> "\"INTERVAL\""))
+      checkError(
+        exception =
+          intercept[ParseException](sql(s"ALTER TABLE $t ADD COLUMN point.z interval")),
+        condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        sqlState = "0A000",
+        parameters = Map("columnName" -> "`point`.`z`", "columnType" -> "\"INTERVAL\""))
     }
   }
 
@@ -613,6 +619,26 @@ trait AlterTableTests extends SharedSparkSession with QueryErrorsBase {
         Column.create("point", new StructType()
           .add("x", DoubleType)
           .add("y", DoubleType))))
+    }
+  }
+
+  test("SPARK-62183: AlterTable: a new OBJECT type does not replace nullability and comments") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val t = fullTableName("table_name")
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id int, o OBJECT<a: INT NOT NULL COMMENT 'c'>, " +
+          s"l ARRAY<OBJECT<a: INT NOT NULL COMMENT 'c'>>) USING $v2Format")
+        val columns = getTableMetadata(t).columns
+        Seq("o", "l.element").foreach { name =>
+          val e = intercept[AnalysisException] {
+            sql(s"ALTER TABLE $t ALTER COLUMN $name TYPE OBJECT<a: INT>")
+          }
+          assert(e.getCondition === "NOT_SUPPORTED_CHANGE_COLUMN", name)
+          // The type that the column has already is accepted, as for other types.
+          sql(s"ALTER TABLE $t ALTER COLUMN $name TYPE OBJECT<a: INT NOT NULL COMMENT 'c'>")
+        }
+        assert(getTableMetadata(t).columns sameElements columns)
+      }
     }
   }
 

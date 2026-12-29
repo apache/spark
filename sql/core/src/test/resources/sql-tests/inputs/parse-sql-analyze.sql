@@ -64,3 +64,17 @@ SELECT parse_sql(
  'ANALYZE',
  relations => array(named_struct('name', 'parse_sql_script_t', 'schema', 'id INT, name STRING')));
 --QUERY-DELIMITER-END
+
+-- A cursor can read a view created after DECLARE. Its question mark belongs to OPEN.
+SET spark.sql.analyzer.singlePassResolver.enabled=false;
+SET spark.sql.scripting.cursorEnabled=true;
+--QUERY-DELIMITER-START
+SELECT parse_sql(
+  'BEGIN
+     DECLARE c CURSOR FOR SELECT a + ? AS n FROM parse_sql_cursor_v;
+     CREATE TEMP VIEW parse_sql_cursor_v AS SELECT 1 AS a;
+     OPEN c USING 2;
+     CLOSE c;
+   END',
+  'ANALYZE');
+--QUERY-DELIMITER-END

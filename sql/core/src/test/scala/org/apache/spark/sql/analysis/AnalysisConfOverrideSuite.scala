@@ -50,7 +50,10 @@ class AnalysisConfOverrideSuite extends SharedSparkSession {
     test(testName) {
       val key = "spark.sql.catalog.x.y"
       val value = "true"
-      withSQLConf(key -> value) {
+      // Injected resolution rules only run in the fixed-point analyzer.
+      withSQLConf(
+        key -> value,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
         f(key, value)
       }
     }
