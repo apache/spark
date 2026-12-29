@@ -480,8 +480,7 @@ object Cast extends QueryErrorsBase {
       to: Array[StructField],
       caseSensitive: Boolean): Option[Array[Int]] = {
     if (from.length != to.length) return None
-    // The names of an OBJECT differ, so the same names in the same order pair by position. This
-    // skips the maps for an interpreted TRY cast, which calls this for every input value.
+    // The names of an OBJECT differ, so the same names in the same order pair by position.
     if (from.indices.forall(i => from(i).name == to(i).name)) return Some(from.indices.toArray)
     val exactOrdinals = from.map(_.name).zipWithIndex.toMap
     // The order treats two names as equal exactly when `caseInsensitiveResolution` does. The
@@ -2316,8 +2315,7 @@ case class Cast(
     })
   }
 
-  // Read once per instance: the interpreted TRY cast builds its cast function again for every
-  // input, see `cast`.
+  // Read once per instance.
   private lazy val allowDuplicateMapKeys =
     SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
 
@@ -2456,9 +2454,11 @@ case class Cast(
     if (!isTryCast || canUseLegacyCastForTryCast || !toNullable) {
       castInternal(from, to)
     } else {
+      // Built once, at the first value. A failure to build it gives NULL, too.
+      lazy val castValue = castInternal(from, to)
       (input: Any) =>
         try {
-          castInternal(from, to)(input)
+          castValue(input)
         } catch {
           case _: Exception =>
             null
