@@ -964,6 +964,20 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
     assert(df.schema.head.dataType ===
       new StructType().add("a", LongType, nullable = true, comment))
     checkAnswer(df.selectExpr("r.a", "r.a IS NULL"), Seq(Row(null, true), Row(0L, false)))
+
+    // `right("b")` is not nullable, and only becomes so by the outer join. Without the additions,
+    // the structs would keep the Dataset id in the metadata of the columns, which `CleanupAliases`
+    // removes, and the validation of its result would fail.
+    val left = spark.range(2).toDF("id")
+    val right = spark.range(5, 7).select($"id".as("k"), $"id".as("b"))
+    val joined = left.join(right, left("id") === right("k"), "left").select(
+      lag(
+        functions.struct((left("id") + 0L).as("a")),
+        1,
+        functions.struct((right("b") + 0L).as("a")))
+        .over(Window.orderBy(left("id"))).as("r"))
+    assert(joined.schema.head.dataType === struct(nullable = true))
+    checkAnswer(joined.selectExpr("r.a", "r.a IS NULL"), Seq(Row(null, true), Row(0L, false)))
   }
 
   test("counter_diff with and without startTime") {
