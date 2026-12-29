@@ -12045,16 +12045,6 @@
       "Some existing schema fields (<nonExistentColumnNames>) are not present in the new schema. We don't support dropping columns yet."
     ]
   },
-  "_LEGACY_ERROR_TEMP_1080" : {
-    "message" : [
-      "Table <identifier> did not specify database."
-     ]
-  },
-  "_LEGACY_ERROR_TEMP_1082" : {
-    "message" : [
-      "Partition [<specString>] did not specify locationUri."
-    ]
-  },
   "_LEGACY_ERROR_TEMP_1089" : {
     "message" : [
       "Column statistics deserialization is not supported for column <name> of data type: <dataType>."
