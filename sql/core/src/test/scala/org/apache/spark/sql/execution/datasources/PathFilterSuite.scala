@@ -25,6 +25,7 @@ import scala.util.Random
 
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.util.{stringToFile, DateTimeUtils}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{StringType, StructField, StructType}
 
@@ -186,6 +187,43 @@ class PathFilterSuite extends SharedSparkSession {
       // CET = UTC + 1 hour, HST = UTC - 10 hours
       Seq("CET", "HST").foreach { tzId =>
         testModifiedDateFilterWithTimezone(tzId, filterName)
+      }
+    }
+  }
+
+  test("SPARK-63420: modifiedBefore/modifiedAfter compare the file modification time " +
+      "as an instant in non-UTC time zones") {
+    withTempDir { dir =>
+      assert(setFileTime(LocalDateTime.of(2024, 1, 15, 12, 0, 0), createSingleFile(dir)))
+      // The file was modified at 2024-01-15T12:00:00Z. Each case: (time zone, whether it is
+      // given by the timeZone option or by the session time zone, filter, threshold in that
+      // time zone, expected row count).
+      Seq(
+        ("America/Los_Angeles", true, "modifiedAfter", "2024-01-15T03:00:00", 1), // 11:00Z
+        ("America/Los_Angeles", false, "modifiedBefore", "2024-01-15T03:00:00", 0),
+        ("America/Los_Angeles", true, "modifiedAfter", "2024-01-15T11:00:00Z", 1),
+        ("Asia/Tokyo", true, "modifiedAfter", "2024-01-15T22:00:00", 0), // 13:00Z
+        ("Asia/Tokyo", false, "modifiedBefore", "2024-01-15T22:00:00", 1),
+        // The threshold equals the file modification time, so both strict filters skip it.
+        ("America/Los_Angeles", true, "modifiedAfter", "2024-01-15T04:00:00", 0), // 12:00Z
+        ("America/Los_Angeles", false, "modifiedBefore", "2024-01-15T04:00:00", 0),
+        ("Asia/Tokyo", false, "modifiedAfter", "2024-01-15T21:00:00", 0), // 12:00Z
+        ("Asia/Tokyo", true, "modifiedBefore", "2024-01-15T21:00:00", 0),
+        // Zero offset.
+        ("Europe/London", false, "modifiedAfter", "2024-01-15T11:00:00", 1),
+        ("UTC", true, "modifiedAfter", "2024-01-15T11:00:00", 1),
+        ("UTC", false, "modifiedBefore", "2024-01-15T11:00:00", 0)
+      ).foreach { case (tz, viaOption, filterName, threshold, expected) =>
+        // With the timeZone option, use a different session time zone to show that the
+        // option takes precedence.
+        val sessionTz = if (viaOption) "Pacific/Kiritimati" else tz
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> sessionTz) {
+          var reader = spark.read.format("csv").schema("a STRING").option(filterName, threshold)
+          if (viaOption) reader = reader.option("timeZone", tz)
+          withClue(s"$tz (timeZone option: $viaOption) / $filterName $threshold:") {
+            assert(reader.load(dir.getCanonicalPath).count() === expected)
+          }
+        }
       }
     }
   }

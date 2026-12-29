@@ -72,9 +72,6 @@ object PathGlobFilter extends StrategyBuilder {
 abstract class ModifiedDateFilter extends PathFilterStrategy {
 
   def timeZoneId: String
-
-  protected def localTime(micros: Long): Long =
-    DateTimeUtils.fromUTCTime(micros, timeZoneId)
 }
 
 object ModifiedDateFilter {
@@ -103,7 +100,8 @@ class ModifiedBeforeFilter(thresholdTime: Long, val timeZoneId: String)
   override def accept(fileStatus: FileStatus): Boolean =
     // We standardize on microseconds wherever possible
     // getModificationTime returns in milliseconds
-    thresholdTime - localTime(DateTimeUtils.millisToMicros(fileStatus.getModificationTime)) > 0
+    // Both are instants: `toThreshold` has already applied the time zone to the threshold.
+    thresholdTime - DateTimeUtils.millisToMicros(fileStatus.getModificationTime) > 0
 }
 
 object ModifiedBeforeFilter extends StrategyBuilder {
@@ -127,7 +125,8 @@ class ModifiedAfterFilter(thresholdTime: Long, val timeZoneId: String)
   override def accept(fileStatus: FileStatus): Boolean =
     // getModificationTime returns in milliseconds
     // We standardize on microseconds wherever possible
-    localTime(DateTimeUtils.millisToMicros(fileStatus.getModificationTime)) - thresholdTime > 0
+    // Both are instants: `toThreshold` has already applied the time zone to the threshold.
+    DateTimeUtils.millisToMicros(fileStatus.getModificationTime) - thresholdTime > 0
 }
 
 object ModifiedAfterFilter extends StrategyBuilder {
