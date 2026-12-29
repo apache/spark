@@ -169,7 +169,7 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
         Seq(
           "CAST(object('a', 1) AS OBJECT<b INT>)",
-          "CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)",
+          "CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>)",
           "CAST(object('a', 1) AS OBJECT<a INT, b INT>)",
           "CAST(object('o', object('a', 1)) AS OBJECT<o OBJECT<b INT>>)",
           "CAST(array(object('a', 1)) AS ARRAY<OBJECT<b INT>>)",
@@ -181,6 +181,119 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
         }
       }
     }
+  }
+
+  test("SPARK-62169: CAST reorders the attributes of an OBJECT by name") {
+    // Each query with its result.
+    val queries = Seq(
+      "CAST(o AS OBJECT<b INT, a STRING>)" -> Row(2, "1"),
+      // Only the order changes, so the values have other types if they are not reordered.
+      "CAST(o AS OBJECT<b STRING, a BIGINT>)" -> Row("2", 1L),
+      "CAST(o AS OBJECT<b STRING, a BIGINT>).a" -> 1L,
+      "CAST(array(o) AS ARRAY<OBJECT<B INT, A INT>>)" -> Seq(Row(2, 1)),
+      "CAST(map('k', o) AS MAP<STRING, OBJECT<b INT, a INT>>)" -> Map("k" -> Row(2, 1)),
+      "map_entries(CAST(map(o, 'v') AS MAP<OBJECT<b INT, a INT>, STRING>))" ->
+        Seq(Row(Row(2, 1), "v")),
+      "CAST(named_struct('x', o) AS STRUCT<y: OBJECT<b INT, a INT>>)" -> Row(Row(2, 1)),
+      "CAST(object('p', o, 'q', id) AS OBJECT<q INT, p OBJECT<b INT, a INT>>)" ->
+        Row(1, Row(2, 1)),
+      "CAST(object('a', id, 'b', nullif(id, 1), 'c', 'x') AS OBJECT<c STRING, a INT, b INT>)" ->
+        Row("x", 1, null),
+      "CAST(IF(id = 1, NULL, o) AS OBJECT<b INT, a INT>)" -> null,
+      // Values of the same type, where only the names tell the attributes apart.
+      "CAST(object('a', 'x', 'b', 'y') AS OBJECT<b STRING, a STRING>)" -> Row("y", "x"),
+      "CAST(object('a', id, 'b', id + 1) AS OBJECT<b BIGINT, a BIGINT>)" -> Row(2L, 1L),
+      "CAST(object('t', TIMESTAMP'2026-01-02 03:04:05', 'd', id) AS OBJECT<d INT, t STRING>)" ->
+        Row(1, "2026-01-02 03:04:05"))
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      for {
+        ansi <- Seq("true", "false")
+        (codegen, wholeStage) <- Seq("CODEGEN_ONLY" -> "true", "NO_CODEGEN" -> "false")
+      } withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> codegen,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+        queries.foreach { case (value, expected) =>
+          val query = s"SELECT $value FROM " +
+            "(SELECT id, object('a', id, 'b', string(id + 1)) AS o FROM range(1, 2))"
+          checkAnswer(sql(query), Row(expected))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62169: only names in another order make an OBJECT cast read other attributes") {
+    // The optimizer must not treat such casts as equal to the value or to each other.
+    val o = "object('a', id, 'b', id + 1)"
+    checkAnswer(
+      sql(s"SELECT o.a, CAST(o AS OBJECT<a BIGINT, b BIGINT>).a, " +
+        s"CAST(o AS OBJECT<b BIGINT, a BIGINT>).a, " +
+        s"to_json(CAST(o AS OBJECT<b BIGINT, a BIGINT>)) FROM (SELECT $o AS o FROM range(1, 2))"),
+      Row(1L, 1L, 1L, """{"b":2,"a":1}"""))
+    checkAnswer(
+      sql(s"SELECT CAST(CAST(o AS OBJECT<b BIGINT, a BIGINT>) AS OBJECT<a BIGINT, b BIGINT>) = o " +
+        s"FROM (SELECT $o AS o FROM range(2))"),
+      Seq(Row(true), Row(true)))
+    checkAnswer(
+      sql(s"SELECT o, count(*) FROM (SELECT CAST($o AS OBJECT<b BIGINT, a INT>) AS o " +
+        "FROM (SELECT id % 2 AS id FROM range(4))) GROUP BY o"),
+      Seq(Row(Row(1L, 0), 2L), Row(Row(2L, 1), 2L)))
+  }
+
+  test("SPARK-62169: a NOT NULL attribute is checked by its name") {
+    val o = "object('a', id, 'b', nullif(id, 0))"
+    checkAnswer(
+      sql(s"SELECT CAST($o AS OBJECT<b BIGINT, a BIGINT NOT NULL>) FROM range(2)"),
+      Seq(Row(Row(null, 0L)), Row(Row(1L, 1L))))
+    assertCastFails(s"SELECT CAST($o AS OBJECT<b BIGINT NOT NULL, a BIGINT>) FROM range(2)")
+  }
+
+  test("SPARK-62169: names that differ only in case") {
+    withTempView("v") {
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql("CREATE TEMPORARY VIEW v AS SELECT object('a', 1, 'A', 2, 'b', 3) AS o")
+        checkAnswer(sql("SELECT CAST(o AS OBJECT<A INT, b INT, a INT>) FROM v"), Row(Row(2, 3, 1)))
+        assertCastFails("SELECT CAST(o AS OBJECT<A INT, B INT, a INT>) FROM v")
+        sql("CREATE TEMPORARY VIEW w AS SELECT CAST(o AS OBJECT<A INT, b INT, a INT>) AS o FROM v")
+      }
+      withTempView("w") {
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+          // The result of the view is the same under the other setting.
+          checkAnswer(spark.table("w"), Row(Row(2, 3, 1)))
+          // Two attributes of the source match each of the names.
+          assertCastFails("SELECT CAST(o AS OBJECT<a INT, b INT, c INT>) FROM v")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62169: only a user CAST reorders the attributes of an OBJECT") {
+    val o = "object('a', 1, 'b', 2)"
+    val target = "OBJECT<b INT, a INT>"
+    def assertFails(query: String): Unit = {
+      withClue(query)(intercept[AnalysisException](sql(query).collect()))
+    }
+    withSessionVariable("x") {
+      assertFails(s"DECLARE x $target = $o")
+      sql(s"DECLARE x $target")
+      assertFails(s"SET VAR x = $o")
+      sql(s"SET VAR x = CAST($o AS $target)")
+      checkAnswer(sql("SELECT x"), Row(Row(2, 1)))
+      assertFails(s"SELECT x = $o")
+      checkAnswer(sql(s"SELECT x = CAST($o AS $target)"), Row(true))
+    }
+    withUserDefinedFunction("f" -> false) {
+      sql(s"CREATE FUNCTION f(o $target) RETURNS INT RETURN o.a")
+      assertFails(s"SELECT f($o)")
+      checkAnswer(sql(s"SELECT f(CAST($o AS $target))"), Row(1))
+    }
+    withTable("testcat.t") {
+      sql(s"CREATE TABLE testcat.t (o $target) USING foo")
+      assertFails(s"INSERT INTO testcat.t SELECT $o")
+      sql(s"INSERT INTO testcat.t SELECT CAST($o AS $target)")
+      checkAnswer(spark.table("testcat.t"), Row(Row(2, 1)))
+    }
+    assertFails(s"SELECT $o UNION ALL SELECT object('b', 2, 'a', 1)")
   }
 
   test("SPARK-62168: CAST between OBJECT types compares names by the case sensitivity setting") {

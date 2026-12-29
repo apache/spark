@@ -3841,7 +3841,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(sameInBothZones(IntegerType, LongType))
   }
 
-  test("SPARK-62168: a user CAST converts between OBJECT types with the same names in order") {
+  test("SPARK-62168: a user CAST converts between OBJECT types with the same names") {
     def objectType(fields: (String, DataType)*): SqlObjectType =
       SqlObjectType(fields.map { case (name, dt) => StructField(name, dt) }.toArray)
     def userCast(value: Any, from: DataType, to: DataType): Cast = {
@@ -3864,6 +3864,21 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       checkEvaluation(
         userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(to)),
         Seq(Row(1L, Row(2)), null))
+
+      // SPARK-62169: the attributes are matched by name.
+      val reordered = objectType("o" -> objectType("b" -> IntegerType), "a" -> LongType)
+      checkEvaluation(userCast(Row(1, Row("2")), from, reordered), Row(Row(2), 1L))
+      checkEvaluation(userCast(Row(1, null), from, reordered), Row(null, 1L))
+      checkEvaluation(userCast(null, from, reordered), null)
+      checkEvaluation(
+        userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(reordered)),
+        Seq(Row(Row(2), 1L), null))
+      Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION, Cast.OBJECT_COMPARISON)
+        .foreach { tag =>
+          val other = cast(Literal.create(null, from), reordered)
+          other.setTagValue(tag, ())
+          assert(other.checkInputDataTypes().isFailure, tag)
+        }
     }
 
     // Without a tag, a cast between OBJECT types may change only field metadata and make
@@ -3872,7 +3887,6 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast(Literal.create(null, from), to).checkInputDataTypes().isFailure)
     Seq(
       objectType("a" -> LongType),
-      objectType("o" -> objectType("b" -> StringType), "a" -> IntegerType),
       objectType("a" -> LongType, "o" -> objectType("c" -> StringType)),
       StructType(to.fields)).foreach { target =>
       assert(userCast(null, from, target).checkInputDataTypes().isFailure, target.sql)

@@ -2479,6 +2479,31 @@ array<object<a:string>>
 
 
 -- !query
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)
+-- !query schema
+struct<CAST(object(a, 1, b, 2) AS OBJECT<b: INT, a: INT>):object<b:int,a:int>>
+-- !query output
+{"b":2,"a":1}
+
+
+-- !query
+SELECT CAST(object('first', 'Ada', 'o', object('x', '3', 'y', CAST(NULL AS STRING)))
+  AS OBJECT<o OBJECT<Y INT, x INT>, first STRING>)
+-- !query schema
+struct<CAST(object(first, Ada, o, object(x, 3, y, CAST(NULL AS STRING))) AS OBJECT<o: OBJECT<Y: INT, x: INT>, first: STRING>):object<o:object<Y:int,x:int>,first:string>>
+-- !query output
+{"o":{"Y":null,"x":3},"first":"Ada"}
+
+
+-- !query
+SELECT CAST(CAST(NULL AS OBJECT<a INT, b INT>) AS OBJECT<b INT, a INT>)
+-- !query schema
+struct<CAST(CAST(NULL AS OBJECT<a: INT, b: INT>) AS OBJECT<b: INT, a: INT>):object<b:int,a:int>>
+-- !query output
+NULL
+
+
+-- !query
 SELECT CAST(object('a', 1) AS OBJECT<b INT>)
 -- !query schema
 struct<>
@@ -2503,7 +2528,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>)
 -- !query schema
 struct<>
 -- !query output
@@ -2512,16 +2537,16 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
-    "sqlExpr" : "\"CAST(object(a, 1, b, 2) AS OBJECT<b: INT, a: INT>)\"",
+    "sqlExpr" : "\"CAST(object(a, 1, b, 2) AS OBJECT<b: INT, c: INT>)\"",
     "srcType" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\"",
-    "targetType" : "\"OBJECT<b: INT, a: INT>\""
+    "targetType" : "\"OBJECT<b: INT, c: INT>\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
     "stopIndex" : 59,
-    "fragment" : "CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)"
+    "fragment" : "CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>)"
   } ]
 }
 
