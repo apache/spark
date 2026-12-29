@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Pivot, Project}
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.types.{DoubleType, FloatType}
 
 /**
  * Resolver class that resolves [[Pivot]] operators.
@@ -190,6 +191,10 @@ class PivotResolver(operatorResolver: Resolver, expressionResolver: ExpressionRe
    * fixed-point ones. Fall back to the fixed-point Analyzer in that case.
    */
   private def failIfNaNPivotValues(pivotValues: Seq[Expression], pivotColumn: Expression): Unit = {
+    // Only floating-point keys can be NaN. In particular, do not evaluate a VARIANT cast
+    // to UUID (possibly nested) before PivotTransformer rejects the implicit conversion.
+    if (pivotColumn.dataType != FloatType && pivotColumn.dataType != DoubleType) return
+
     val hasNaNPivotValue = pivotValues.exists { pivotValue =>
       trimAliases(pivotValue).foldable && Cast.canCast(pivotValue.dataType, pivotColumn.dataType) &&
       (Try(Cast(pivotValue, pivotColumn.dataType, Some(conf.sessionLocalTimeZone)).eval()) match {

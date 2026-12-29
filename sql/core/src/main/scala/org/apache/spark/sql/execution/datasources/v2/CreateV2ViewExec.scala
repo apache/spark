@@ -117,9 +117,16 @@ private[v2] trait V2ViewPreparation extends LeafV2CommandExec {
       query.output.map(_.name).toArray
     }
 
+    // ALTER VIEW ... WITH SCHEMA EVOLUTION reads the marker to keep the column list. Metric views
+    // are left alone.
+    val viewProperties = if (tableType.isEmpty) {
+      withColumnListMarker(userProperties, hasColumnList = userSpecifiedColumns.nonEmpty)
+    } else {
+      userProperties
+    }
     val builder = new View.Builder()
       .withSchema(aliasedSchema)
-      .withProperties(userProperties.asJava)
+      .withProperties(viewProperties.asJava)
       .withQueryText(originalText)
       .withCurrentCatalog(manager.currentCatalog.name)
       .withCurrentNamespace(manager.currentNamespace)

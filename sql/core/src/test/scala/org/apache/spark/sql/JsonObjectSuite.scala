@@ -33,17 +33,20 @@ import org.apache.spark.sql.catalyst.expressions.{
   JsonConstructorNullBehavior,
   JsonObjectExpr,
   Literal,
+  TryEval,
   UnresolvedJsonConstructor
 }
 import org.apache.spark.sql.catalyst.parser.{ParseException, SparkParserBailErrorStrategy, SqlBaseLexer, SqlBaseParser}
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join}
+import org.apache.spark.sql.classic.ExpressionUtils
 import org.apache.spark.sql.connector.ConstantStringOfAnyArity
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog}
 import org.apache.spark.sql.execution.{ProjectExec, WholeStageCodegenExec}
 import org.apache.spark.sql.functions.{call_function, expr, lit}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, CharType, GeographyType, GeometryType, IntegerType, MapType, StringType, StructType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, GeographyType, GeometryType, IntegerType,
+  MapType, SqlObjectType, StringType, StructField, StructType, VarcharType}
 
 /**
  * End-to-end tests for the SQL:2016 `JSON_OBJECT` constructor function.
@@ -653,11 +656,15 @@ world'))"""))
       case DataTypeMismatch(sub, _) => assert(sub == "CANNOT_CONVERT_TO_JSON")
       case other => fail(s"expected DataTypeMismatch for a nested spatial value, got $other")
     }
-    // The guard also descends into STRUCT fields and ARRAY elements, so a spatial type buried in
-    // either -- the other two recursive branches -- must be rejected just like the map-value case.
+    // The guard also descends into STRUCT / OBJECT fields and ARRAY elements, so a spatial type
+    // buried in any of them must be rejected just like the map-value case.
     val nestedBadTypes = Seq(
       new StructType().add("g", GeometryType(4326)),
-      ArrayType(GeographyType(4326)))
+      ArrayType(GeographyType(4326)),
+      SqlObjectType(Array(StructField("g", GeometryType(4326)))),
+      SqlObjectType(Array(StructField("g", GeographyType(4326)))),
+      SqlObjectType(
+        Array(StructField("nested", SqlObjectType(Array(StructField("g", GeometryType(4326))))))))
     nestedBadTypes.foreach { dt =>
       val expr = JsonObjectExpr(
         Seq((Literal("k"), Literal.create(null, dt))),
@@ -674,6 +681,15 @@ world'))"""))
       Seq((Literal("k"), Literal.create(null, MapType(GeometryType(4326), IntegerType)))),
       Seq(false), Seq(false), JsonConstructorNullBehavior.Null, StringType)
     assert(ok.checkInputDataTypes().isSuccess)
+  }
+
+  test("SPARK-62174: OBJECT values in JSON_OBJECT and JSON_ARRAY") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val df = spark.range(1).selectExpr("object('a', id) AS o")
+      checkAnswer(
+        df.selectExpr("json_object('k': o)", "json_array(o, array(o))"),
+        Row("""{"k":{"a":0}}""", """[{"a":0},[{"a":0}]]"""))
+    }
   }
 
   test("a raw (FORMAT JSON) value that is not a string is rejected") {
@@ -1186,14 +1202,15 @@ world'))"""))
 
   test("a caught FORMAT JSON error does not corrupt later rows in the same task") {
     // The evaluator validates every raw value before writing to its per-task generator, so a
-    // malformed row that a `try_*` wrapper swallows must leave the generator clean: later rows
-    // reusing the same evaluator must render exactly as they would on their own. `decode(..utf-8)`
-    // round-trips the bytes back to the JSON string so the per-row result is checkable.
-    // Force one task so the valid rows after `'{bad'` share its evaluator -- otherwise the rows
-    // split across tasks and `'{bad'` is the last row its evaluator sees, hiding the corruption.
-    val query =
-      "SELECT decode(try_to_binary(json_object('a' VALUE s FORMAT JSON), 'utf-8'), 'utf-8') " +
-        "FROM VALUES ('1'), ('{bad'), ('2'), ('3') AS t(s)"
+    // malformed row whose error an enclosing `TryEval` swallows must leave the generator clean:
+    // later rows reusing the same evaluator must render exactly as they would on their own.
+    // `TryEval` is applied directly because the `try_*` functions do not catch their arguments'
+    // errors. Force one task so the valid rows after `'{bad'` share its evaluator -- otherwise the
+    // rows split across tasks and `'{bad'` is the last row its evaluator sees, hiding the
+    // corruption.
+    val input = "VALUES ('1'), ('{bad'), ('2'), ('3') AS t(s)"
+    val jsonObject = ExpressionUtils.expression(expr("json_object('a' VALUE s FORMAT JSON)"))
+    val caught = ExpressionUtils.column(TryEval(jsonObject))
     val expected = Seq(Row("""{"a":1}"""), Row(null), Row("""{"a":2}"""), Row("""{"a":3}"""))
     val modes = Seq(CodegenObjectFactoryMode.NO_CODEGEN, CodegenObjectFactoryMode.CODEGEN_ONLY)
     modes.foreach { mode =>
@@ -1202,7 +1219,7 @@ world'))"""))
         SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString,
         SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key ->
           (mode == CodegenObjectFactoryMode.CODEGEN_ONLY).toString) {
-        checkAnswer(sql(query), expected)
+        checkAnswer(sql(s"SELECT * FROM $input").select(caught), expected)
       }
     }
   }

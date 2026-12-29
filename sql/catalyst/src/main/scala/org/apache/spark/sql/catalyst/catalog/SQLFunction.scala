@@ -29,7 +29,9 @@ import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction._
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, ExpressionInfo, ScalarSubquery}
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.util.StoredSqlText
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, ExplicitUTF8BinaryStringType, StructType}
 
 /**
@@ -236,6 +238,9 @@ object SQLFunction {
       val props = mapper.readValue(blob, classOf[Map[String, String]])
       fromProps(props, function.identifier, parser)
     } catch {
+      // The function uses a type, such as OBJECT, for which the parser reports that it is disabled
+      // in this session. The function is not corrupted.
+      case e: SparkException if e.getCondition == "FEATURE_NOT_ENABLED" => throw e
       case e: Exception =>
         throw new AnalysisException(
           errorClass = "CORRUPTED_CATALOG_FUNCTION",
@@ -254,6 +259,7 @@ object SQLFunction {
       val props = mapper.readValue(info.getUsage, classOf[Map[String, String]])
       fromProps(props, FunctionIdentifier(info.getName, Option(info.getDb)), parser)
     } catch {
+      case e: SparkException if e.getCondition == "FEATURE_NOT_ENABLED" => throw e
       case e: Exception =>
         throw new AnalysisException(
           errorClass = "CORRUPTED_CATALOG_FUNCTION",
@@ -279,10 +285,15 @@ object SQLFunction {
       parser: ParserInterface): SQLFunction = {
     val isTableFunc = props(IS_TABLE_FUNC).toBoolean
     val collation = props.get(COLLATION)
-    val returnType = parseReturnTypeText(props(RETURN_TYPE), isTableFunc, parser, collation)
+    val returnType = StoredSqlText.withStoredText {
+      parseReturnTypeText(props(RETURN_TYPE), isTableFunc, parser, collation)
+    }
+    val inputParam = props.get(INPUT_PARAM).map { text =>
+      StoredSqlText.withStoredText(parseRoutineParam(text, parser, collation))
+    }
     SQLFunction(
       name = identifier,
-      inputParam = props.get(INPUT_PARAM).map(parseRoutineParam(_, parser, collation)),
+      inputParam = inputParam,
       returnType = returnType.get,
       exprText = props.get(EXPRESSION),
       queryText = props.get(QUERY),
@@ -301,6 +312,17 @@ object SQLFunction {
   }
 
   /**
+   * Binding to a parameter or declared result type is an assignment, not a user-written cast.
+   * The case sensitivity of `conf` decides whether the attribute names of an OBJECT match.
+   */
+  private[sql] def bindingCast(
+      child: Expression,
+      target: DataType,
+      conf: SQLConf = SQLConf.get): Cast = {
+    Cast.tagAssignment(Cast(child, target), Cast.BY_VARIABLE_ASSIGNMENT, conf)
+  }
+
+  /**
    * Pads `arguments` with the trailing parameters' declared defaults so the result aligns
    * one-to-one with `param`'s fields, parsing each default and casting it to the parameter type.
    * A missing parameter without a default raises [[QueryCompilationErrors.wrongNumArgsError]].
@@ -313,7 +335,7 @@ object SQLFunction {
     arguments ++ param.takeRight(param.size - arguments.size).map { field =>
       field.getDefault() match {
         case Some(default) =>
-          Cast(parseDefault(default, parser), field.dataType)
+          bindingCast(parseDefault(default, parser), field.dataType)
         case None =>
           throw QueryCompilationErrors.wrongNumArgsError(
             functionName, param.size.toString, arguments.size)

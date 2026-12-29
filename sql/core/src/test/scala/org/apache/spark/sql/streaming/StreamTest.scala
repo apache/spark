@@ -17,6 +17,9 @@
 
 package org.apache.spark.sql.streaming
 
+import java.io.File
+import java.nio.file.Files
+
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.reflect.ClassTag
@@ -31,7 +34,7 @@ import org.scalatest.time.{Millis, Span}
 import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.SparkEnv
-import org.apache.spark.sql.{Dataset, Encoder, QueryTest, Row}
+import org.apache.spark.sql.{DataFrame, Dataset, Encoder, QueryTest, Row}
 import org.apache.spark.sql.catalyst.encoders.{encoderFor, ExpressionEncoder}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.physical.AllTuples
@@ -1008,6 +1011,67 @@ trait StreamTest extends SharedSparkSession with TimeLimits {
     if (!running) { actions += StartStream() }
     addCheck()
     testStream(ds)(actions.toSeq: _*)
+  }
+
+  /**
+   * Rewrites every entry of the offset log of `checkpoint`. The checksum files are deleted,
+   * as they no longer match the edited entries.
+   */
+  protected def rewriteOffsetLog(checkpoint: File)(rewrite: String => String): Unit = {
+    new File(checkpoint, "offsets").listFiles().foreach { file =>
+      if (file.getName.endsWith(".crc")) {
+        assert(file.delete())
+      } else {
+        Files.writeString(file.toPath, rewrite(Files.readString(file.toPath)))
+      }
+    }
+  }
+
+  /**
+   * Removes a conf entry `key -> value` from every offset log entry of `checkpoint`,
+   * to simulate a checkpoint written before the conf existed.
+   */
+  protected def removeConfFromOffsetLog(checkpoint: File, key: String, value: String): Unit = {
+    rewriteOffsetLog(checkpoint) { content =>
+      val updated = content.replace(s""""$key":"$value",""", "")
+        .replace(s""","$key":"$value"""", "")
+      assert(content.contains(key) && !updated.contains(key))
+      updated
+    }
+  }
+
+  /**
+   * Runs `df` with `queryValue` for `conf`, and each batch in a job of `spark` with
+   * `sessionValue`, as `spark.createDataFrame(batchDF.rdd, batchDF.schema)` in `foreachBatch`
+   * does: the tasks of the batch then get the confs of `spark`, not of the query. `run` adds the
+   * input and waits for it. Returns the rows of all batches.
+   */
+  protected def outputOfForeachBatchInAnotherSession(
+      df: DataFrame,
+      conf: String,
+      queryValue: String,
+      sessionValue: String,
+      otherQueryConfs: Seq[(String, String)] = Nil)(
+      run: StreamingQuery => Unit): Seq[Row] = {
+    val output = new java.util.concurrent.ConcurrentLinkedQueue[Row]()
+    withTempDir { checkpoint =>
+      val query = withSQLConf((conf -> queryValue) +: otherQueryConfs: _*) {
+        df.writeStream
+          .option("checkpointLocation", checkpoint.getCanonicalPath)
+          .foreachBatch { (batch: DataFrame, _: Long) =>
+            spark.createDataFrame(batch.rdd, batch.schema).collect().foreach(output.add)
+          }
+          .start()
+      }
+      try {
+        withSQLConf(conf -> sessionValue) {
+          run(query)
+        }
+      } finally {
+        query.stop()
+      }
+    }
+    output.toArray(Array.empty[Row]).toSeq
   }
 
   object AwaitTerminationTester {

@@ -749,3 +749,490 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 DROP VIEW hav_outer
 -- !query analysis
 DropTempViewCommand hav_outer, false
+
+
+-- !query
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
+-- !query analysis
+SetCommand (spark.sql.analyzer.singlePassResolver.enabledTentatively,Some(false))
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5
+-- !query analysis
+Filter (v#x >= cast(2.5 as double))
++- Aggregate [k#x], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING abs(v) >= 2.5
+-- !query analysis
+Filter (abs(v#x) >= cast(2.5 as double))
++- Aggregate [k#x], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING abs(v + '0') >= 2.5
+-- !query analysis
+Filter (abs((v#x + cast(0 as double))) >= cast(2.5 as double))
++- Aggregate [k#x], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING ifnull(v >= 2.5, false)
+-- !query analysis
+Filter cast(ifnull((v#x >= cast(2.5 as double)), false) as boolean)
++- Aggregate [k#x], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, map(1, avg(v)) AS m
+FROM VALUES (1, 2, map(1, 0)), (1, 3, map(1, 0)), (2, 4, map(1, 0)) AS t(k, v, m)
+GROUP BY k HAVING m.`1` >= 2.5
+-- !query analysis
+Filter (m#x[cast(1 as int)] >= cast(2.5 as double))
++- Aggregate [k#x], [k#x, map(1, avg(v#x)) AS m#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x, m#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING max(v) >= 3 AND v >= 2.5
+-- !query analysis
+Project [k#x, v#x]
++- Filter ((max(v)#x >= 3) AND (v#x >= cast(2.5 as double)))
+   +- Aggregate [k#x], [k#x, avg(v#x) AS v#x, max(v#x) AS max(v)#x]
+      +- SubqueryAlias t
+         +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY ROLLUP(k) HAVING v >= 2.5
+-- !query analysis
+Filter (v#x >= cast(2.5 as double))
++- Aggregate [k#x, spark_grouping_id#xL], [k#x, avg(v#x) AS v#x]
+   +- Expand [[k#x, v#x, k#x, 0], [k#x, v#x, null, 1]], [k#x, v#x, k#x, spark_grouping_id#xL]
+      +- Project [k#x, v#x, k#x AS k#x]
+         +- SubqueryAlias t
+            +- LocalRelation [k#x, v#x]
+
+
+-- !query
+CREATE TEMPORARY VIEW hav_struct AS SELECT * FROM VALUES
+  (1, 10, named_struct('a', 1, 'b', 2)),
+  (1, 30, named_struct('a', 1, 'b', 2)),
+  (2, 20, named_struct('a', 1, 'b', 2))
+  AS hav_struct(k, x, s)
+-- !query analysis
+CreateViewCommand `hav_struct`, SELECT * FROM VALUES
+  (1, 10, named_struct('a', 1, 'b', 2)),
+  (1, 30, named_struct('a', 1, 'b', 2)),
+  (2, 20, named_struct('a', 1, 'b', 2))
+  AS hav_struct(k, x, s), false, false, LocalTempView, UNSUPPORTED, true
+   +- Project [k#x, x#x, s#x]
+      +- SubqueryAlias hav_struct
+         +- LocalRelation [k#x, x#x, s#x]
+
+
+-- !query
+SELECT k, named_struct('b', min(x), 'a', max(x)) AS s FROM hav_struct
+GROUP BY ROLLUP(k) HAVING s['a'] = 30
+-- !query analysis
+Filter (s#x.a = 30)
++- Aggregate [k#x, spark_grouping_id#xL], [k#x, named_struct(b, min(x#x), a, max(x#x)) AS s#x]
+   +- Expand [[k#x, x#x, s#x, k#x, 0], [k#x, x#x, s#x, null, 1]], [k#x, x#x, s#x, k#x, spark_grouping_id#xL]
+      +- Project [k#x, x#x, s#x, k#x AS k#x]
+         +- SubqueryAlias hav_struct
+            +- View (`hav_struct`, [k#x, x#x, s#x])
+               +- Project [cast(k#x as int) AS k#x, cast(x#x as int) AS x#x, cast(s#x as struct<a:int,b:int>) AS s#x]
+                  +- Project [k#x, x#x, s#x]
+                     +- SubqueryAlias hav_struct
+                        +- LocalRelation [k#x, x#x, s#x]
+
+
+-- !query
+SELECT k, named_struct('b', min(x), 'a', max(x)) AS s FROM hav_struct
+GROUP BY GROUPING SETS ((k), ()) HAVING s['a'] = 30
+-- !query analysis
+Filter (s#x.a = 30)
++- Aggregate [k#x, spark_grouping_id#xL], [k#x, named_struct(b, min(x#x), a, max(x#x)) AS s#x]
+   +- Expand [[k#x, x#x, s#x, k#x, 0], [k#x, x#x, s#x, null, 1]], [k#x, x#x, s#x, k#x, spark_grouping_id#xL]
+      +- Project [k#x, x#x, s#x, k#x AS k#x]
+         +- SubqueryAlias hav_struct
+            +- View (`hav_struct`, [k#x, x#x, s#x])
+               +- Project [cast(k#x as int) AS k#x, cast(x#x as int) AS x#x, cast(s#x as struct<a:int,b:int>) AS s#x]
+                  +- Project [k#x, x#x, s#x]
+                     +- SubqueryAlias hav_struct
+                        +- LocalRelation [k#x, x#x, s#x]
+
+
+-- !query
+SELECT k, named_struct('b', min(x), 'a', max(x)) AS s FROM hav_struct
+GROUP BY ROLLUP(k) HAVING s['a'] = (SELECT max(c) FROM VALUES (30) AS y(c))
+-- !query analysis
+Filter (s#x.a = scalar-subquery#x [])
+:  +- Aggregate [max(c#x) AS max(c)#x]
+:     +- SubqueryAlias y
+:        +- LocalRelation [c#x]
++- Aggregate [k#x, spark_grouping_id#xL], [k#x, named_struct(b, min(x#x), a, max(x#x)) AS s#x]
+   +- Expand [[k#x, x#x, s#x, k#x, 0], [k#x, x#x, s#x, null, 1]], [k#x, x#x, s#x, k#x, spark_grouping_id#xL]
+      +- Project [k#x, x#x, s#x, k#x AS k#x]
+         +- SubqueryAlias hav_struct
+            +- View (`hav_struct`, [k#x, x#x, s#x])
+               +- Project [cast(k#x as int) AS k#x, cast(x#x as int) AS x#x, cast(s#x as struct<a:int,b:int>) AS s#x]
+                  +- Project [k#x, x#x, s#x]
+                     +- SubqueryAlias hav_struct
+                        +- LocalRelation [k#x, x#x, s#x]
+
+
+-- !query
+SELECT k, map(0, avg(v)) AS m FROM VALUES (1, 2, array(5)), (1, 3, array(5)), (2, 4, array(5)) AS t(k, v, m)
+GROUP BY ROLLUP(k) HAVING m[0] = 4
+-- !query analysis
+Filter (m#x[0] = cast(4 as double))
++- Aggregate [k#x, spark_grouping_id#xL], [k#x, map(0, avg(v#x)) AS m#x]
+   +- Expand [[k#x, v#x, m#x, k#x, 0], [k#x, v#x, m#x, null, 1]], [k#x, v#x, m#x, k#x, spark_grouping_id#xL]
+      +- Project [k#x, v#x, m#x, k#x AS k#x]
+         +- SubqueryAlias t
+            +- LocalRelation [k#x, v#x, m#x]
+
+
+-- !query
+SELECT k + 10 AS k, max(x) AS x FROM hav_struct GROUP BY ROLLUP(k) HAVING k = 1 AND x = 30
+-- !query analysis
+Project [k#x, x#x]
++- Filter ((k#x = 1) AND (x#x = 30))
+   +- Aggregate [k#x, spark_grouping_id#xL], [(k#x + 10) AS k#x, max(x#x) AS x#x, k#x]
+      +- Expand [[k#x, x#x, s#x, k#x, 0], [k#x, x#x, s#x, null, 1]], [k#x, x#x, s#x, k#x, spark_grouping_id#xL]
+         +- Project [k#x, x#x, s#x, k#x AS k#x]
+            +- SubqueryAlias hav_struct
+               +- View (`hav_struct`, [k#x, x#x, s#x])
+                  +- Project [cast(k#x as int) AS k#x, cast(x#x as int) AS x#x, cast(s#x as struct<a:int,b:int>) AS s#x]
+                     +- Project [k#x, x#x, s#x]
+                        +- SubqueryAlias hav_struct
+                           +- LocalRelation [k#x, x#x, s#x]
+
+
+-- !query
+SELECT max(x) AS x FROM hav_struct GROUP BY ROLLUP(k) HAVING k > 0 AND x = 30
+-- !query analysis
+Project [x#x]
++- Filter ((k#x > 0) AND (x#x = 30))
+   +- Aggregate [k#x, spark_grouping_id#xL], [max(x#x) AS x#x, k#x]
+      +- Expand [[k#x, x#x, s#x, k#x, 0], [k#x, x#x, s#x, null, 1]], [k#x, x#x, s#x, k#x, spark_grouping_id#xL]
+         +- Project [k#x, x#x, s#x, k#x AS k#x]
+            +- SubqueryAlias hav_struct
+               +- View (`hav_struct`, [k#x, x#x, s#x])
+                  +- Project [cast(k#x as int) AS k#x, cast(x#x as int) AS x#x, cast(s#x as struct<a:int,b:int>) AS s#x]
+                     +- Project [k#x, x#x, s#x]
+                        +- SubqueryAlias hav_struct
+                           +- LocalRelation [k#x, x#x, s#x]
+
+
+-- !query
+SELECT k, max(ts) AS d
+FROM VALUES (1, DATE'2024-01-01', TIMESTAMP'2024-01-01 10:00:00'),
+            (2, DATE'2024-01-01', TIMESTAMP'2024-01-01 08:00:00') AS t(k, d, ts)
+GROUP BY k HAVING d > '2024-01-01 09:00:00'
+-- !query analysis
+Filter (d#x > cast(2024-01-01 09:00:00 as timestamp))
++- Aggregate [k#x], [k#x, max(ts#x) AS d#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, d#x, ts#x]
+
+
+-- !query
+SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
+  SELECT k FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr) GROUP BY k HAVING count(*) >= hav_thr
+)
+-- !query analysis
+Project [hav_thr#x]
++- Filter NOT exists#x [hav_thr#x]
+   :  +- Project [k#x]
+   :     +- Filter (cast(count(1)#xL as double) >= outer(hav_thr#x))
+   :        +- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
+   :           +- SubqueryAlias t
+   :              +- LocalRelation [k#x, hav_thr#x]
+   +- SubqueryAlias o
+      +- LocalRelation [hav_thr#x]
+
+
+-- !query
+DECLARE VARIABLE hav_thr DOUBLE DEFAULT 1.5
+-- !query analysis
+CreateVariable default(cast(1.5 as double), sql='1.5'), false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.hav_thr
+
+
+-- !query
+SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k HAVING count(*) >= hav_thr
+-- !query analysis
+Filter (cast(count(1)#xL as double) >= variablereference(system.session.hav_thr=1.5D))
++- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, hav_thr#x]
+
+
+-- !query
+SET VARIABLE hav_thr = 0.5
+-- !query analysis
+SetVariable [variablereference(system.session.hav_thr=1.5D)]
++- Project [cast(hav_thr#x as double) AS hav_thr#x]
+   +- Project [0.5 AS hav_thr#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k ORDER BY count(*) * hav_thr DESC, k
+-- !query analysis
+Sort [(cast(count(1)#xL as double) * variablereference(system.session.hav_thr=0.5D)) DESC NULLS LAST, k#x ASC NULLS FIRST], true
++- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, hav_thr#x]
+
+
+-- !query
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k ORDER BY ifnull(count(*) * hav_thr, 0) DESC, k
+-- !query analysis
+Sort [ifnull((cast(count(1) as double) * variablereference(system.session.hav_thr=0.5D)), 0) DESC NULLS LAST, k#x ASC NULLS FIRST], true
++- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, hav_thr#x]
+
+
+-- !query
+SELECT k, count(*) FROM VALUES (1, 0), (2, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k HAVING count(*) > 0 ORDER BY count(*) * hav_thr DESC, k
+-- !query analysis
+Sort [(cast(count(1)#xL as double) * variablereference(system.session.hav_thr=0.5D)) DESC NULLS LAST, k#x ASC NULLS FIRST], true
++- Filter (count(1)#xL > cast(0 as bigint))
+   +- Aggregate [k#x], [k#x, count(1) AS count(1)#xL]
+      +- SubqueryAlias t
+         +- LocalRelation [k#x, hav_thr#x]
+
+
+-- !query
+DROP TEMPORARY VARIABLE hav_thr
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.hav_thr
+
+
+-- !query
+SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING v >= (SELECT max(a) FROM VALUES (0.5), (0.75) AS s(a))
+-- !query analysis
+Filter (v#x >= cast(scalar-subquery#x [] as double))
+:  +- Aggregate [max(a#x) AS max(a)#x]
+:     +- SubqueryAlias s
+:        +- LocalRelation [a#x]
++- Aggregate [k#x], [k#x, (cast(k#x as double) / cast(2 as double)) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING v IN (SELECT a FROM VALUES (0.5), (1.5) AS s(a))
+-- !query analysis
+Filter v#x IN (list#x [])
+:  +- Project [cast(a#x as double) AS a#x]
+:     +- Project [a#x]
+:        +- SubqueryAlias s
+:           +- LocalRelation [a#x]
++- Aggregate [k#x], [k#x, (cast(k#x as double) / cast(2 as double)) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5 AND v < 10
+-- !query analysis
+Filter ((v#x >= cast(2.5 as double)) AND (v#x < cast(10 as double)))
++- Aggregate [k#x], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, CAST(k AS DOUBLE) / 2 AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k HAVING v >= 0.5 AND v < (SELECT max(a) FROM VALUES (10) AS s(a))
+-- !query analysis
+Filter ((v#x >= cast(0.5 as double)) AND (v#x < cast(scalar-subquery#x [] as double)))
+:  +- Aggregate [max(a#x) AS max(a)#x]
+:     +- SubqueryAlias s
+:        +- LocalRelation [a#x]
++- Aggregate [k#x], [k#x, (cast(k#x as double) / cast(2 as double)) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"DOUBLE\"",
+    "right" : "\"BIGINT\"",
+    "sqlExpr" : "\"(v & 1)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 88,
+    "stopIndex" : 93,
+    "fragment" : "v & 1L"
+  } ]
+}
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)
+GROUP BY k, v > 0 HAVING v >= 2.5
+-- !query analysis
+Filter (v#x >= cast(2.5 as double))
++- Aggregate [k#x, (v#x > 0)], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT * FROM VALUES (2.5D) AS o(hav_thr) WHERE NOT EXISTS (
+  SELECT k FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+  GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr
+)
+-- !query analysis
+Project [hav_thr#x]
++- Filter NOT exists#x [hav_thr#x]
+   :  +- Project [k#x]
+   :     +- Filter (cast(count(1)#xL as double) >= outer(hav_thr#x))
+   :        +- Aggregate [k#x, (hav_thr#x > 0)], [k#x, count(1) AS count(1)#xL]
+   :           +- SubqueryAlias t
+   :              +- LocalRelation [k#x, hav_thr#x]
+   +- SubqueryAlias o
+      +- LocalRelation [hav_thr#x]
+
+
+-- !query
+DECLARE VARIABLE hav_thr DOUBLE DEFAULT 1.5
+-- !query analysis
+CreateVariable default(cast(1.5 as double), sql='1.5'), false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.hav_thr
+
+
+-- !query
+SELECT k, count(*) FROM VALUES (1, 0), (1, 0), (2, 0) AS t(k, hav_thr)
+GROUP BY k, hav_thr > 0 HAVING count(*) >= hav_thr
+-- !query analysis
+Filter (cast(count(1)#xL as double) >= variablereference(system.session.hav_thr=1.5D))
++- Aggregate [k#x, (hav_thr#x > 0)], [k#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, hav_thr#x]
+
+
+-- !query
+DROP TEMPORARY VARIABLE hav_thr
+-- !query analysis
+DropVariable false
++- ResolvedIdentifier org.apache.spark.sql.catalyst.analysis.FakeSystemCatalog$@xxxxxxxx, session.hav_thr
+
+
+-- !query
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true
+-- !query analysis
+SetCommand (spark.sql.legacy.keepInputColumnCoercionOnReResolution,Some(true))
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING v >= 2.5
+-- !query analysis
+Filter (cast(v#x as bigint) >= 3)
++- Aggregate [k#x], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, avg(v) AS v FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v) GROUP BY k HAVING (v & 1L) = 0
+-- !query analysis
+Filter ((cast(v#x as bigint) & 1) = cast(0 as bigint))
++- Aggregate [k#x], [k#x, avg(v#x) AS v#x]
+   +- SubqueryAlias t
+      +- LocalRelation [k#x, v#x]
+
+
+-- !query
+SELECT k, named_struct('b', min(x), 'a', max(x)) AS s FROM hav_struct
+GROUP BY ROLLUP(k) HAVING s['a'] = 30
+-- !query analysis
+Filter (s#x.a = 30)
++- Aggregate [k#x, spark_grouping_id#xL], [k#x, named_struct(b, min(x#x), a, max(x#x)) AS s#x]
+   +- Expand [[k#x, x#x, s#x, k#x, 0], [k#x, x#x, s#x, null, 1]], [k#x, x#x, s#x, k#x, spark_grouping_id#xL]
+      +- Project [k#x, x#x, s#x, k#x AS k#x]
+         +- SubqueryAlias hav_struct
+            +- View (`hav_struct`, [k#x, x#x, s#x])
+               +- Project [cast(k#x as int) AS k#x, cast(x#x as int) AS x#x, cast(s#x as struct<a:int,b:int>) AS s#x]
+                  +- Project [k#x, x#x, s#x]
+                     +- SubqueryAlias hav_struct
+                        +- LocalRelation [k#x, x#x, s#x]
+
+
+-- !query
+SELECT k, map(0, avg(v)) AS m FROM VALUES (1, 2, array(5)), (1, 3, array(5)), (2, 4, array(5)) AS t(k, v, m)
+GROUP BY ROLLUP(k) HAVING m[0] = 4
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"m\"",
+    "inputType" : "\"MAP<INT, DOUBLE>\"",
+    "paramIndex" : "first",
+    "requiredType" : "\"ARRAY\"",
+    "sqlExpr" : "\"m[0]\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 136,
+    "stopIndex" : 139,
+    "fragment" : "m[0]"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=false
+-- !query analysis
+SetCommand (spark.sql.legacy.keepInputColumnCoercionOnReResolution,Some(false))
+
+
+-- !query
+DROP VIEW hav_struct
+-- !query analysis
+DropTempViewCommand hav_struct, false
+
+
+-- !query
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively
+-- !query analysis
+ResetCommand spark.sql.analyzer.singlePassResolver.enabledTentatively

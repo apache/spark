@@ -152,13 +152,20 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
     }
 
     val readers = group.map(_.outputPartitioning.numPartitions)
-    val source = stageWidth(group.head.child).getOrElse {
+    val width = stageWidth(group.head.child).getOrElse {
       logSkip("source stage partition count cannot be determined statically")
       return plan
     }
-    PipelinedShuffleEligibility.capacityRejectionReason(plan, source +: readers).foreach { r =>
+    PipelinedShuffleEligibility.capacityRejectionReason(plan, width +: readers).foreach { r =>
       logSkip(r)
       return plan
+    }
+    plan.foreach {
+      case f: FileSourceScanExec if f.bucketedScan && f.outputOrdering.nonEmpty =>
+        // An insert can refresh the index with a second sorted file in the same bucket.
+        f.setTagValue(FileSourceScanExec.ORDERED_BUCKETS,
+          FileSourceScanExec.OrderedBuckets(f.selectedPartitions))
+      case _ =>
     }
     group.foreach(s => s.setTagValue(candidate, s.id))
     PipelinedShuffleResultExec(plan, group.iterator.map(_.id).toSet)
@@ -189,6 +196,7 @@ private[sql] object DistributedPipelinedShuffle {
   private def stageWidth(plan: SparkPlan): Option[Int] = boundary(plan) match {
     case s: ShuffleExchangeExec => Some(s.outputPartitioning.numPartitions)
     case r: RangeExec => Some(r.outputPartitioning.numPartitions)
+    // Sizing must not cache a listing or set driver metrics on the scan that may run ordinarily.
     case f: FileSourceScanExec => f.copy().staticNumPartitions
     case j: BroadcastHashJoinExec =>
       val (streamed, build) =
@@ -540,6 +548,10 @@ private[sql] case class PipelinedShuffleResultExec(regularPlan: SparkPlan, excha
       collectWithPlan(_.executeCollectIterator())
     }
   }
+
+  // Build the result RDD in the same scope that last-attempt metrics see after unwrapping.
+  override def executeTake(n: Int): Array[InternalRow] = regularPlan.executeTake(n)
+  override def executeTail(n: Int): Array[InternalRow] = regularPlan.executeTail(n)
 
   override def executeToIterator(): Iterator[InternalRow] = {
     logOrdinaryExecution("partition-at-a-time iterator consumer")

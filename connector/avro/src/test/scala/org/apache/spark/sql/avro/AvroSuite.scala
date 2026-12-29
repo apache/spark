@@ -32,6 +32,7 @@ import org.apache.avro.Schema.Type._
 import org.apache.avro.file.{DataFileReader, DataFileWriter}
 import org.apache.avro.generic.{GenericData, GenericDatumReader, GenericDatumWriter, GenericRecord}
 import org.apache.avro.generic.GenericData.{EnumSymbol, Fixed}
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SPARK_VERSION_SHORT, SparkArithmeticException, SparkConf, SparkException, SparkRuntimeException, SparkThrowable, SparkUpgradeException}
 import org.apache.spark.TestUtils.assertExceptionMsg
@@ -4171,6 +4172,23 @@ class AvroV1Suite extends AvroSuite {
       }
     }
   }
+
+  test("SPARK-63040: isSplitable does not build the Avro options for each file") {
+    withTempPath { missing =>
+      val format = new AvroFileFormat()
+      // Building `AvroOptions` opens `avroSchemaUrl`, so a missing schema file fails the check
+      // if it builds them.
+      val options = Map("avroSchemaUrl" -> missing.toURI.toString)
+      assert(format.isSplitable(spark, options, new Path("a.avro")))
+      withSQLConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "false") {
+        assert(format.isSplitable(spark, options, new Path("a.tar")))
+      }
+      withSQLConf(SQLConf.ARCHIVE_FORMAT_READER_ENABLED.key -> "true") {
+        assert(!format.isSplitable(spark, options, new Path("a.tar")))
+        assert(format.isSplitable(spark, options, new Path("a.avro")))
+      }
+    }
+  }
 }
 
 class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
@@ -4180,6 +4198,30 @@ class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
     super
       .sparkConf
       .set(SQLConf.USE_V1_SOURCE_LIST, "")
+
+  test("SPARK-62609: Avro V2 keeps null checks but skips UUID UDT comparisons") {
+    import org.apache.spark.sql.catalyst.expressions.UuidAsStringTestUDT
+    import org.apache.spark.sql.execution.datasources.InMemoryFileIndex
+    import org.apache.spark.sql.util.CaseInsensitiveStringMap
+    import org.apache.spark.sql.v2.avro.AvroScanBuilder
+
+    val schema = new StructType().add("id", new UuidAsStringTestUDT).add("n", IntegerType)
+    val index = new InMemoryFileIndex(spark, Seq.empty, Map.empty, Some(schema))
+    val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    val eq = sources.EqualTo("id", id)
+    val in = sources.In("id", Array[Any](id))
+    val nulls = sources.Or(sources.IsNull("id"), sources.IsNotNull("n"))
+    val mixed = sources.Or(eq, sources.IsNull("n"))
+    for (enabled <- Seq("false", "true")) {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> enabled,
+          SQLConf.AVRO_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+        val options = CaseInsensitiveStringMap.empty()
+        val builder = AvroScanBuilder(spark, index, schema, schema, options)
+        assert(builder.pushDataFilters(Array(eq, in, nulls, mixed)).toSeq == Seq(nulls))
+      }
+    }
+  }
 
   test("SPARK-59108: two positional reads of different columns share one widened scan") {
     // SPARK-57205 withheld SCAN_MERGING from AvroTable under this option, so the two subqueries
