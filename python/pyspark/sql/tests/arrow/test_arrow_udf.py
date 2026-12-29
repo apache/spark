@@ -43,6 +43,13 @@ from pyspark.util import PythonEvalType
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
 class ArrowUDFTestsMixin:
+    def test_map_in_arrow_without_pandas_dependency(self):
+        def identity(batches):
+            yield from batches
+
+        rows = self.spark.range(3).mapInArrow(identity, "id long", barrier=True).collect()
+        self.assertEqual(rows, [Row(id=0), Row(id=1), Row(id=2)])
+
     def test_arrow_udf_basic(self):
         udf = arrow_udf(lambda x: x, DoubleType())
         self.assertEqual(udf.returnType, DoubleType())
