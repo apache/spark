@@ -236,7 +236,6 @@ class PrepareExternalLookupJoinSuite extends PlanTest {
       // residual.
       assert(matches(residual, row("x", null)) === false)
       val error = intercept[Exception](matches(conjunction, row("x", null)))
-      // The catalyst DSL turns a String operand of `===` into an expression.
       assert(error.asInstanceOf[SparkThrowable].getCondition == "CAST_INVALID_INPUT")
       // Otherwise the residual matches the rows that the conjunction matches.
       Seq(row("2", "2"), row("-2", "-2"), row("2", "3")).foreach { input =>
