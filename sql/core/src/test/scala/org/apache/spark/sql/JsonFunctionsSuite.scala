@@ -1880,6 +1880,24 @@ class JsonFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-63421: a struct of from_json fields with a VARIANT field keeps the metadata") {
+    val schema = new StructType()
+      .add("payload", VariantType)
+      .add(StructField("retries", IntegerType).withExistenceDefaultValue("0"))
+      .add("status", IntegerType)
+    val df = Seq("""{"payload": {"a": 1}, "retries": null}""", null).toDF("body")
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> enabled) {
+        val parsed = from_json($"body", schema.json, Map.empty[String, String])
+        val structs = df.select(struct(parsed("payload"), parsed("retries")).as("s"))
+        checkAnswer(
+          structs.select(to_json($"s")),
+          Seq(Row("""{"payload":{"a":1},"retries":null}"""), Row("""{"retries":null}""")))
+        assert(structs.queryExecution.optimizedPlan.schema === structs.schema)
+      }
+    }
+  }
+
   test("SPARK-33907: bad json input with json pruning optimization: GetStructField") {
     Seq("true", "false").foreach { enabled =>
       withSQLConf(SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> enabled) {

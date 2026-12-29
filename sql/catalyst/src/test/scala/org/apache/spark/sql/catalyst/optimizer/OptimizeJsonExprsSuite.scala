@@ -877,16 +877,21 @@ class OptimizeJsonExprsSuite extends PlanTest with ExpressionEvalHelper {
     val schema = StructType(Seq(
       StructField("a", IntegerType),
       StructField("b", IntegerType).withExistenceDefaultValue("0"),
-      StructField("c", StringType)))
-    val query = testRelation2.select(namedStruct(
-      "a", GetStructField(JsonToStructs(schema, Map.empty, $"json"), 0),
-      "b", GetStructField(JsonToStructs(schema, Map.empty, $"json"), 1)).as("struct")).analyze
-    val optimized = Optimizer.execute(query)
+      StructField("c", StringType),
+      StructField("v", VariantType)))
+    Seq(Seq(0, 1), Seq(1, 3)).foreach { ordinals =>
+      val query = testRelation2.select(namedStruct(ordinals.flatMap { ordinal =>
+        Seq(Literal(schema(ordinal).name),
+          GetStructField(JsonToStructs(schema, Map.empty, $"json", Some("UTC")), ordinal))
+      }: _*).as("struct")).analyze
+      val optimized = Optimizer.execute(query)
 
-    assert(optimized.expressions.exists(_.exists(_.isInstanceOf[KnownNotNull])))
-    val expectedType = StructType(schema.take(2))
-    assert(query.schema("struct").dataType === expectedType)
-    assert(optimized.schema("struct").dataType === expectedType)
+      assert(optimized.expressions.exists(_.exists(_.isInstanceOf[KnownNotNull])))
+      assert(optimized.resolved)
+      val expectedType = StructType(ordinals.map(schema(_)))
+      assert(query.schema("struct").dataType === expectedType)
+      assert(optimized.schema("struct").dataType === expectedType)
+    }
   }
 
   private def assertEquivalent(relation: LocalRelation, e1: Expression, e2: Expression): Unit = {
