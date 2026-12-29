@@ -628,7 +628,9 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
       }
       // The single-pass analyzer resolves SET VARIABLE, but not DECLARE.
       def set(value: String): Unit =
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
           sql(s"SET VARIABLE object_var = $value")
         }
       def assertRejected(value: String): Unit = withClue(s"$value: ") {

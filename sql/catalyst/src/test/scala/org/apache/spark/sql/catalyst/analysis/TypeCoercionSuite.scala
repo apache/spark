@@ -2262,6 +2262,24 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
     }
   }
 
+  test("SPARK-62176: the types of a resolved union without an OBJECT are not compared again") {
+    var comparisons = 0
+    class TestType extends DataType {
+      override def defaultSize: Int = 1
+      override private[spark] def asNullable: DataType = this
+      override def equals(other: Any): Boolean = {
+        comparisons += 1
+        other.isInstanceOf[TestType]
+      }
+      override def hashCode(): Int = 1
+    }
+    def relation: LocalRelation = LocalRelation(AttributeReference("t", new TestType)())
+    val union = Union(relation, relation)
+    assert(union.resolved && comparisons === 1)
+    assert(TypeCoercion.WidenSetOperationTypes(union) eq union)
+    assert(comparisons === 1)
+  }
+
   test("SPARK-62176: compatible types of set operations are not made nullable to compare them") {
     case object TestType extends DataType {
       override def defaultSize: Int = 1

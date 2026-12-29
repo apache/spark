@@ -17,8 +17,10 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.SparkThrowable
+import org.apache.spark.{SparkConf, SparkException, SparkThrowable}
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverRunner
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{OutputMode, StreamTest}
@@ -27,6 +29,9 @@ import org.apache.spark.sql.types._
 /** Tests for UNION, INTERSECT and EXCEPT on OBJECT columns (SPARK-62176). */
 class SqlObjectSetOperationSuite extends StreamTest {
   import testImplicits._
+
+  override protected def sparkConf: SparkConf = super.sparkConf
+    .set("spark.sql.catalog.testcat", classOf[InMemoryCatalog].getName)
 
   // Dual run fails if both analyzers accept a query, but return different plans. In tests, the
   // default is a tentative run of the single-pass analyzer, which comes before a dual run.
@@ -186,12 +191,120 @@ class SqlObjectSetOperationSuite extends StreamTest {
       withEachAnalyzer {
         Seq(
           s"SELECT o FROM t UNION ALL $nullable",
+          s"SELECT o FROM t EXCEPT $nullable",
+          s"SELECT o FROM t INTERSECT $nullable",
           "WITH RECURSIVE r AS (SELECT o FROM t UNION ALL SELECT o FROM r WHERE o.a > 5) " +
             "SELECT o FROM r").foreach { query =>
           val field = sql(query).schema.head
           assert(field.dataType === a(LongType))
           assert(field.metadata === comment)
         }
+      }
+    }
+  }
+
+  test("SPARK-62176: declared VARCHAR types and comments are kept as for a STRUCT") {
+    val tables = Seq(
+      ("n5", "INT NOT NULL", 5), ("y7", "INT", 7), ("y10", "INT", 10), ("n10", "INT NOT NULL", 10))
+    val kinds = Seq("OBJECT", "STRUCT")
+    val names = kinds.flatMap(kind => tables.map(t => s"${kind}_${t._1}"))
+    withTempView(names: _*)(withTable(names.map("testcat." + _): _*) {
+      withObjectConf() {
+        for (kind <- kinds; (name, attribute, length) <- tables) {
+          sql(s"CREATE TABLE testcat.${kind}_$name (c STRUCT<v: VARCHAR($length), " +
+            s"o: $kind<a: $attribute, b: INT NOT NULL>> COMMENT '$name', i INT, l BIGINT)")
+          // The single-pass analyzer does not support V2 tables.
+          spark.createDataFrame(
+            java.util.List.of[Row](), spark.table(s"testcat.${kind}_$name").schema)
+            .createOrReplaceTempView(s"${kind}_$name")
+        }
+      }
+      def schema(query: String, kind: String): StructType =
+        sql(query.replaceAll("\\b([ny]\\d+)\\b", s"${kind}_$$1")).schema
+      def declared(schema: StructType): Option[String] =
+        CharVarcharUtils.getRawTypeString(schema.head.metadata)
+      def withoutComment(schema: StructType): Metadata =
+        new MetadataBuilder().withMetadata(schema.head.metadata).remove("comment").build()
+      val (u, r) = ("UNION ALL SELECT c FROM", "WITH RECURSIVE r(c, n) AS (SELECT c, 1 FROM")
+      withEachAnalyzer {
+        Seq(
+          s"SELECT c FROM n5 $u y10" -> 10,
+          s"SELECT c FROM y10 $u n5" -> 10,
+          s"SELECT c FROM n5 $u n10" -> 10,
+          s"SELECT c FROM n5 $u y10 $u y7" -> 10,
+          s"SELECT c FROM n5 UNION ALL (SELECT c FROM y7 $u n10)" -> 10,
+          // A union with a NULL or STRING column keeps the first declared type.
+          s"SELECT c FROM n5 $u y10 UNION ALL SELECT NULL" -> 5,
+          s"SELECT c FROM n5 UNION ALL SELECT NULL $u y10" -> 5,
+          s"$r n5 UNION ALL SELECT y10.c, n + 1 FROM y10 JOIN r ON n < 2) SELECT c FROM r" -> 10,
+          "SELECT c FROM n5 UNION SELECT c FROM y10" -> 10,
+          "SELECT c FROM n5 EXCEPT SELECT c FROM y10" -> 5,
+          "SELECT c FROM y10 EXCEPT ALL SELECT c FROM n5" -> 10,
+          "SELECT c FROM n5 INTERSECT SELECT c FROM y10" -> 5).foreach { case (query, length) =>
+          withClue(s"$query: ") {
+            val objectSchema = schema(query, "OBJECT")
+            assert(declared(objectSchema).exists(_.contains(s"varchar($length)")))
+            assert(objectSchema.head.getComment().isDefined)
+            // The metadata has the declared type with the word `object` or `struct`.
+            assert(objectSchema.head.metadata.json.replace("object<", "struct<") ===
+              schema(query, "STRUCT").head.metadata.json)
+          }
+        }
+        // Another column needs a wider type. A STRUCT then loses its comment.
+        Seq(s"SELECT c, i FROM n5 UNION ALL SELECT c, l FROM y10",
+          s"SELECT c, i FROM n5 UNION ALL SELECT c, l FROM y10 UNION ALL SELECT c, i FROM y7"
+        ).foreach { query =>
+          val objectSchema = schema(query, "OBJECT")
+          assert(objectSchema.head.getComment() === Some("n5"))
+          assert(withoutComment(objectSchema).json.replace("object<", "struct<") ===
+            withoutComment(schema(query, "STRUCT")).json)
+        }
+      }
+      withObjectConf() {
+        withTable("testcat.ctas") {
+          sql("CREATE TABLE testcat.ctas AS " +
+            "SELECT c FROM testcat.OBJECT_n5 UNION ALL SELECT c FROM testcat.OBJECT_y10")
+          val row = sql("DESCRIBE testcat.ctas").filter("col_name = 'c'").head()
+          assert(row.getString(1) === "struct<v:varchar(10),o:object<a:int,b:int>>")
+          assert(row.getString(2) === "n5")
+        }
+      }
+    })
+  }
+
+  test("SPARK-62176: an OBJECT column that appears twice") {
+    val ops = Seq("UNION ALL", "UNION", "INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL")
+    def query(op: String, left: String, right: String, columns: String = "*"): String =
+      s"SELECT $columns FROM (SELECT $left FROM (SELECT *, array(id) AS l, int(id) AS n FROM " +
+        s"(SELECT id, object('a', id) AS o FROM range(2))) $op " +
+        s"SELECT $right FROM (SELECT *, array(id) AS l, id AS n, o AS p FROM " +
+        "(SELECT v AS id, object('a', v) AS o FROM VALUES (1L), (NULL) AS t(v))))"
+    withEachAnalyzer {
+      ops.foreach { op =>
+        // The casts come first and give the two columns different IDs, as for INT and BIGINT.
+        Seq("o, o" -> "o, o", "o, o" -> "o, p", "o, o, l" -> "o, o, l", "o, o, id, id" ->
+          "o, o, id, id", "o, o, 1" -> "o, o, 1L", "n, n" -> "n, n").foreach {
+          case (left, right) =>
+            val name = left.take(left.indexOf(","))
+            checkFails(query(op, left, right, name), "AMBIGUOUS_REFERENCE")
+            assert(sql(query(op, left, right)).schema.length === left.split(",").length)
+        }
+        // A column that needs no cast is only one column.
+        assert(sql(query(op, "o, id, id", "o, id, id", "id")).schema.length === 1)
+        checkFails(query(op, "o, o", "object('b', 1), object('b', 1)"))
+      }
+      checkQuery(query("UNION ALL", "o, o", "o, o"), a(LongType),
+        Seq[Any](0L, 1L, 1L, null).map(v => Row(Row(v), Row(v))))
+      checkQuery(query("EXCEPT", "o, o", "o, o"), a(LongType), Seq(Row(Row(0L), Row(0L))))
+      checkQuery(query("INTERSECT", "o, o", "o, o"), a(LongType), Seq(Row(Row(1L), Row(1L))))
+    }
+    // With the legacy settings, the columns of a UNION keep one ID.
+    Seq("true", "false").foreach { coercionFirst =>
+      withObjectConf(noTentativeRun,
+        SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION.key -> coercionFirst,
+        SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "false") {
+        checkQuery(query("UNION ALL", "o, o", "o, o", "o"), a(LongType),
+          Seq[Any](0L, 1L, 1L, null).map(v => Row(Row(v))))
       }
     }
   }
@@ -314,6 +427,23 @@ class SqlObjectSetOperationSuite extends StreamTest {
              |  SELECT array(nullif(1, 1)), $recursion, 2 FROM r WHERE n < 2)
              |SELECT * FROM r""".stripMargin))
         assert(e.getCondition === "CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE")
+      }
+    }
+  }
+
+  test("SPARK-62176: a recursive CTE without an OBJECT does not change") {
+    Seq("X", "y").foreach { name =>
+      val query =
+        s"""WITH RECURSIVE r(c, n) AS (SELECT struct(1 AS x), 1L UNION ALL
+           |  SELECT struct(1 AS $name), 2 FROM r WHERE n < 2) SELECT * FROM r""".stripMargin
+      withObjectConf(noTentativeRun) {
+        val e = intercept[SparkException](sql(query))
+        assert(e.getCondition === "CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE")
+      }
+      // The single-pass analyzer always accepted this.
+      withObjectConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true") {
+        assert(sql(query).schema.head.dataType ===
+          new StructType().add("x", IntegerType, nullable = false))
       }
     }
   }

@@ -460,12 +460,24 @@ abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends Binar
     })
   }
 
+  /**
+   * Whether type coercion still has to cast a column that is twice in the output, because the
+   * nullability of OBJECT attributes differs. The casts replace one attribute by two, so parents
+   * have to wait for them, as they do if the types are not compatible.
+   */
+  private def castsDuplicateColumn: Boolean = left.outputSet.size < left.output.size && {
+    val casts = left.output.zip(right.output).collect {
+      case (l, r) if Union.needsNullabilityCast(l.dataType, r.dataType) => l.exprId
+    }
+    casts.distinct.length < casts.length
+  }
+
   override lazy val resolved: Boolean =
     childrenResolved &&
       left.output.length == right.output.length &&
       left.output.zip(right.output).forall { case (l, r) =>
         SetOperation.areTypesCompatible(l.dataType, r.dataType)
-      } && duplicateResolved
+      } && duplicateResolved && !castsDuplicateColumn
 }
 
 object SetOperation {
@@ -576,6 +588,16 @@ object Union {
   def areTypesCompatible(left: DataType, right: DataType): Boolean =
     DataTypeUtils.equalsStructurallyAsNullable(left, right)
 
+  /**
+   * Whether two columns with compatible types need casts because the nullability of OBJECT
+   * attributes differs. The operator would be resolved without them, but the optimizer moves
+   * expressions into the children of a union, and these expressions were analyzed for a column of
+   * the common type.
+   */
+  def needsNullabilityCast(left: DataType, right: DataType): Boolean =
+    !DataType.equalsStructurally(left, right, ignoreNullability = true) &&
+      areTypesCompatible(left, right)
+
   // updating nullability to make all the children consistent
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
     val mergeVarchar = mergesVarcharTypes(SQLConf.get)
@@ -610,8 +632,6 @@ object Union {
    * and the union keys that the merge reads. Without them a column that needs no other change
    * would lose its declared type only because another column of the union needs a cast, and the
    * optimizer, which later removes such a cast, would give the union a different declared type.
-   * An OBJECT column without a declared type keeps all metadata, e.g. a comment, as a STRUCT does,
-   * which gets no cast if only nullability differs.
    */
   def coercionCastMetadata(attr: Attribute, targetType: DataType): Option[Metadata] = {
     import CharVarcharUtils._
@@ -629,10 +649,6 @@ object Union {
         }
       }
       Some(builder.build())
-    } else if (!attr.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) &&
-        targetType.existsRecursively(_.isInstanceOf[SqlObjectType]) &&
-        areTypesCompatible(attr.dataType, targetType)) {
-      Some(attr.metadata)
     } else {
       None
     }
@@ -746,8 +762,9 @@ object Union {
       }
     }
     widest.filter { wider =>
+      // `equalsIgnoreNullability` does not ignore the nullability of OBJECT attributes.
       DataType.equalsIgnoreNullability(
-        CharVarcharUtils.replaceCharVarcharWithString(wider), outputType)
+        CharVarcharUtils.replaceCharVarcharWithString(wider).asNullable, outputType.asNullable)
     }
   }
 
@@ -851,6 +868,13 @@ abstract class UnionBase extends LogicalPlan {
       child.output.zip(children.head.output).forall {
         case (l, r) => Union.areTypesCompatible(l.dataType, r.dataType)
       }
+  }
+
+  /** Whether columns of compatible children need casts, see [[Union.needsNullabilityCast]]. */
+  def needsNullabilityCasts: Boolean = children.tail.exists { child =>
+    child.output.zip(children.head.output).exists {
+      case (l, r) => Union.needsNullabilityCast(l.dataType, r.dataType)
+    }
   }
 }
 
