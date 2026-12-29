@@ -464,12 +464,21 @@ abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends Binar
     childrenResolved &&
       left.output.length == right.output.length &&
       left.output.zip(right.output).forall { case (l, r) =>
-        DataTypeUtils.sameTypeAsNullable(l.dataType, r.dataType)
+        SetOperation.areTypesCompatible(l.dataType, r.dataType)
       } && duplicateResolved
 }
 
 object SetOperation {
   def unapply(p: SetOperation): Option[(LogicalPlan, LogicalPlan)] = Some((p.left, p.right))
+
+  /**
+   * Whether the columns of the two children can have these types. `sameType` does not ignore the
+   * nullability of OBJECT attributes, so other types are compared as nullable, see
+   * [[Union.areTypesCompatible]].
+   */
+  def areTypesCompatible(left: DataType, right: DataType): Boolean =
+    DataTypeUtils.sameType(left, right) ||
+      DataTypeUtils.sameType(left.asNullable, right.asNullable)
 }
 
 case class Intersect(
@@ -562,10 +571,10 @@ object Union {
   }
 
   /**
-   * Whether the columns of two children can have these types. The types are compared as nullable
-   * because `equalsStructurally` does not ignore the nullability of OBJECT attributes. The
-   * analyzer casts such columns to a common type, but the optimizer can make an attribute of only
-   * one child NOT NULL.
+   * Whether the columns of two children can have these types. `equalsStructurally` does not ignore
+   * the nullability of OBJECT attributes, so types that it rejects are also compared as nullable.
+   * The analyzer casts such columns to a common type, but the optimizer can make an attribute of
+   * only one child NOT NULL. Building the nullable types is slow, so it is not done first.
    */
   def areTypesCompatible(left: DataType, right: DataType): Boolean =
     DataType.equalsStructurally(left, right, ignoreNullability = true) ||
@@ -605,6 +614,8 @@ object Union {
    * and the union keys that the merge reads. Without them a column that needs no other change
    * would lose its declared type only because another column of the union needs a cast, and the
    * optimizer, which later removes such a cast, would give the union a different declared type.
+   * An OBJECT column without a declared type keeps all metadata, e.g. a comment, as a STRUCT does,
+   * which gets no cast if only nullability differs.
    */
   def coercionCastMetadata(attr: Attribute, targetType: DataType): Option[Metadata] = {
     import CharVarcharUtils._
@@ -622,6 +633,10 @@ object Union {
         }
       }
       Some(builder.build())
+    } else if (!attr.metadata.contains(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY) &&
+        targetType.existsRecursively(_.isInstanceOf[SqlObjectType]) &&
+        areTypesCompatible(attr.dataType, targetType)) {
+      Some(attr.metadata)
     } else {
       None
     }

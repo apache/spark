@@ -290,8 +290,10 @@ abstract class TypeCoercionHelper {
           }
         case _ => None
       }
-    // Like for a STRUCT, the names must match in order, and the result has no field metadata.
-    case (SqlObjectType(fields1), SqlObjectType(fields2)) =>
+    // Like for a STRUCT, the result has no field metadata. Names that only match by ignoring the
+    // case can belong to attributes at other positions.
+    case (SqlObjectType(fields1), SqlObjectType(fields2))
+        if Cast.haveSameNamesInOrder(fields1, fields2, SQLConf.get.caseSensitiveAnalysis) =>
       findTypeForComplex(StructType(fields1), StructType(fields2), findTypeFunc).collect {
         case StructType(fields) => SqlObjectType(fields)
       }
@@ -360,7 +362,7 @@ abstract class TypeCoercionHelper {
     }
   }
 
-  protected def hasObject(dataType: DataType): Boolean =
+  private[analysis] def hasObject(dataType: DataType): Boolean =
     dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
 
   // Fractional-seconds precision of the microsecond timestamp family. DATE has no time component
@@ -911,7 +913,13 @@ abstract class TypeCoercionHelper {
         }
       }
       (left, right) match {
-        case (SqlObjectType(l), SqlObjectType(r)) => commonFields(l, r).map(SqlObjectType(_))
+        case (SqlObjectType(l), SqlObjectType(r)) =>
+          // Names that only match by ignoring the case can belong to attributes at other positions.
+          if (Cast.haveSameNamesInOrder(l, r, SQLConf.get.caseSensitiveAnalysis)) {
+            commonFields(l, r).map(SqlObjectType(_))
+          } else {
+            None
+          }
         case (StructType(l), StructType(r)) if hasObject(left) && hasObject(right) =>
           commonFields(l, r).map(StructType(_))
         case (ArrayType(l, lNull), ArrayType(r, rNull)) if hasObject(l) && hasObject(r) =>
