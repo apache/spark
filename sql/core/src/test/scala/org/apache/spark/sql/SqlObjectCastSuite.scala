@@ -876,7 +876,8 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       // Without ANSI mode, a CAST of a STRING can return NULL, which the attributes cannot hold.
       ("OBJECT<a INT NOT NULL, b INT NOT NULL>", "object('b', '1', 'a', '2')",
         Some("cast"), None),
-      ("OBJECT<a BOOLEAN>", "named_struct('a', DATE'2020-01-01')", None, Some("cast")),
+      ("OBJECT<a BOOLEAN>", "named_struct('a', DATE'2020-01-01')",
+        Some("try_cast"), Some("cast")),
       ("OBJECT<b BINARY, a INT>", "object('a', 1, 'b', 2)", Some("try_cast"), Some("cast"))
     ).foreach { case (dataType, value, withAnsi, withoutAnsi) =>
       assert(suggestion(dataType, value, ansi = true) === withAnsi, s"$value to $dataType")
