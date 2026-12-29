@@ -501,8 +501,11 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
    * the join-condition handling would not rewrite it, as the NOT IN arm does for its correlated
    * residuals. Where that handling would, a NOT IN is left for it, which rewrites its IN
    * positively under the NOT as before SPARK-59351, and a positive IN is routed without the
-   * rejection, as is any other correlated one. The two-valued handling of the observable case
-   * under the default configuration is tracked by SPARK-59862.
+   * rejection, as is any other correlated one. The exception is a unit correlated only through a
+   * sub-query it carries, whose own list query the enabled handling does not rewrite: that
+   * handling still reaches what it carries, so it is left in place, as before SPARK-59351. The
+   * two-valued handling of the observable case under the default configuration is tracked by
+   * SPARK-59862.
    *
    * Each unit is replaced only at the position it was collected from. The same instance can be
    * carried more than once, e.g. bare and under a `Not` once filter pushdown has substituted an
@@ -542,11 +545,25 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
     def referencesBothInputs(sq: Expression): Boolean = inputs(sq).left && inputs(sq).right
     def referencesOneInput(sq: Expression): Boolean = inputs(sq).left != inputs(sq).right
 
+    // Off the sub-query-plan route, an IN or NOT IN with no correlated condition of its own that
+    // carries a correlated sub-query, whose own uncorrelated list query the join-condition
+    // handling does not rewrite, is left in place as before SPARK-59351: that handling, when
+    // enabled, still rewrites the correlated sub-query it carries, against the input it reads,
+    // and leaves the unit itself for `InSubqueryExec`, which evaluates it three-valued with both
+    // inputs of this join in scope. It is neither routed nor rejected below.
+    def isCarrierLeftForJoinCondition(sq: Expression): Boolean = !rejectsUnknownResult &&
+      conf.getConf(DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION) && (sq match {
+        case Not(_: InSubquery) | _: InSubquery =>
+          !hasCorrelatedCondition(sq) && carriesCorrelatedSubquery(negatedIn(sq)) &&
+            !joinConditionRewrites(sq)
+        case _ => false
+      })
+
     // The two rejections of the sub-query-plan route apply here for the same reasons, against the
     // inputs of this join rather than against the outer and the sub-query plan, and each raises
     // the condition whose message describes it.
     val referencingBothInputs = carried.filter { sq =>
-      referencesBothInputs(sq) && !isUncorrelatedUnit(sq)
+      referencesBothInputs(sq) && !isUncorrelatedUnit(sq) && !isCarrierLeftForJoinCondition(sq)
     }
     if (referencingBothInputs.nonEmpty) {
       throw QueryCompilationErrors.nestedSubqueryReferencingOuterAndInnerQueryError(
@@ -578,13 +595,15 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
     def isCorrelatedValuePositionNotIn(sq: Expression): Boolean =
       sq.isInstanceOf[Not] && isCorrelatedValuePositionIn(sq)
     val notRewrittenLater = carried.filter { sq =>
-      isCorrelatedValuePositionIn(sq) && !joinConditionRewrites(sq)
+      isCorrelatedValuePositionIn(sq) && !joinConditionRewrites(sq) &&
+        !isCarrierLeftForJoinCondition(sq)
     }
     if (notRewrittenLater.nonEmpty) {
       throw QueryCompilationErrors.nestedInSubqueryWithUnknownResultError(notRewrittenLater.toSeq)
     }
     def isRouted(sq: Expression): Boolean = referencesOneInput(sq) &&
-      !isCorrelatedValuePositionNotIn(sq) && (rejectsUnknownResult ||
+      !isCorrelatedValuePositionNotIn(sq) && !isCarrierLeftForJoinCondition(sq) &&
+      (rejectsUnknownResult ||
         !(isUncorrelatedInUnit(sq) && (observesUnknown(sq) || !joinConditionRewrites(sq))))
 
     var newLeft: LogicalPlan = join.left
