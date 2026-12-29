@@ -168,7 +168,7 @@ class HadoopFileStorageWriteSuite extends SparkFunSuite {
         storage.writeFile(s"hdfs://test${file.getAbsolutePath}", overwrite = false)(_.write(1))
       }
       assert(e.getMessage === "status failed")
-      // The complete file is removed, so a retry does not find DESTINATION_EXISTS.
+      // The complete file is removed, so a retry does not fail with FILE_ALREADY_EXISTS.
       assert(!file.exists())
     }
   }

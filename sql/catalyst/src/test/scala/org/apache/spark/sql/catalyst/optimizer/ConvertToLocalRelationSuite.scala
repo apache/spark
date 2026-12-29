@@ -17,18 +17,20 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import java.io.File
+
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayTransform, AttributeReference, Expression, GenericInternalRow, LambdaFunction, LessThan, Literal, NamedLambdaVariable, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayTransform, AttributeReference, Expression, GenericInternalRow, IsNotNull, LambdaFunction, LessThan, Literal, NamedLambdaVariable, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
-import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
+import org.apache.spark.sql.catalyst.expressions.fileref.{CopyFile, CreateFile, LoadFileContent, TryCopyFile}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, FileType, IntegerType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, FileType, IntegerType, StringType, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
 
@@ -129,9 +131,46 @@ class ConvertToLocalRelationSuite extends PlanTest {
     val project = Project(Seq(Alias(read, "c")()), relation)
     // The file does not exist: evaluating the expression would fail.
     comparePlans(Optimize.execute(project), project)
-    val filter = Filter(org.apache.spark.sql.catalyst.expressions.IsNotNull(read), relation)
+    val filter = Filter(IsNotNull(read), relation)
     comparePlans(Optimize.execute(filter), filter)
     assert(read.dataType === BinaryType)
+  }
+
+  test("an expression that writes a file is not evaluated on a LocalRelation") {
+    withTempDir { dir =>
+      val content = AttributeReference("c", StringType)()
+      val path = AttributeReference("p", StringType)()
+      val destination = new File(dir, "created.txt")
+      val relation = LocalRelation(Seq(content, path), InternalRow(
+        UTF8String.fromString("x"), UTF8String.fromString(destination.toURI.toString)) :: Nil)
+      val create = CreateFile(content, path, Literal.create(null, StringType),
+        Literal.create(null, StringType))
+      // Evaluating the expression while planning would write the file.
+      val project = Project(Seq(Alias(create, "f")()), relation)
+      comparePlans(Optimize.execute(project), project)
+      val filter = Filter(IsNotNull(create), relation)
+      comparePlans(Optimize.execute(filter), filter)
+      assert(!destination.exists())
+    }
+  }
+
+  test("readsFile and readsFileInExpression cover the expressions that write a file") {
+    val file = AttributeReference("f", FileType.external)()
+    val content = AttributeReference("c", StringType)()
+    val path = AttributeReference("p", StringType)()
+    val mode = Literal.create(null, StringType)
+    val writes = Seq(
+      CreateFile(content, path, mode, mode),
+      CopyFile(file, path, mode),
+      TryCopyFile(file, path, mode))
+    writes.foreach { write =>
+      assert(LoadFileContent.readsFile(write), write.prettyName)
+      assert(LoadFileContent.readsFileInExpression(write), write.prettyName)
+      val nested = Alias(IsNotNull(write), "n")()
+      assert(LoadFileContent.readsFile(nested), write.prettyName)
+      assert(LoadFileContent.readsFileInExpression(nested), write.prettyName)
+    }
+    assert(!LoadFileContent.readsFile(Add(Literal(1), Literal(2))))
   }
 }
 

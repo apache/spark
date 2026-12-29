@@ -103,6 +103,98 @@ class FileTypeWriteFunctionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("joins reject repeated writes but allow writes behind an exchange") {
+    Seq(true, false).foreach { adaptive =>
+      withSQLConf(
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4",
+          "spark.sql.crossJoin.enabled" -> "true",
+          "spark.sql.autoBroadcastJoinThreshold" -> "-1",
+          "spark.sql.adaptive.autoBroadcastJoinThreshold" -> "-1") {
+        withTempDir { dir =>
+          val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+          def writers: DataFrame = spark.range(0, 4, 1, 2).selectExpr("id",
+            s"create_file('x', concat('$dest/', id)) AS f")
+          val other = spark.range(0, 2, 1, 2).selectExpr("id AS other_id")
+          CountingFileSystem.creates.set(0)
+          Seq(true, false).foreach { left =>
+            val joined = if (left) writers.crossJoin(other) else other.crossJoin(writers)
+            failsWith("FILE_CREATING_EXPRESSION_NOT_ALLOWED.JOIN_INPUT") {
+              joined.write.parquet(new File(dir, s"rejected-$left").getAbsolutePath)
+            }
+            assert(CountingFileSystem.creates.get() === 0)
+          }
+          val safe = writers.repartition(4).crossJoin(other)
+          safe.write.parquet(new File(dir, "allowed").getAbsolutePath)
+          assert(CountingFileSystem.creates.get() === 4)
+        }
+      }
+    }
+  }
+
+  test("broadcast nested loop outer joins reject repeated streamed writes") {
+    Seq(true, false).foreach { adaptive =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString) {
+        withTempDir { dir =>
+          val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+          val writes = spark.range(0, 4, 1, 2).selectExpr("id AS write_id",
+            s"create_file('x', concat('$dest/', id)) AS f")
+          val build = spark.range(2).hint("broadcast")
+          val joined = build.join(writes, org.apache.spark.sql.functions.expr("id < write_id"),
+            "full_outer")
+          CountingFileSystem.creates.set(0)
+          failsWith("FILE_CREATING_EXPRESSION_NOT_ALLOWED.JOIN_INPUT") {
+            joined.write.parquet(new File(dir, "rejected").getAbsolutePath)
+          }
+          assert(CountingFileSystem.creates.get() === 0)
+          val inner = build.join(writes, org.apache.spark.sql.functions.expr("id < write_id"))
+          inner.write.parquet(new File(dir, "allowed").getAbsolutePath)
+          assert(CountingFileSystem.creates.get() === 4)
+        }
+      }
+    }
+  }
+
+  test("a nested shuffle protects file writes from range sampling") {
+    Seq(true, false).foreach { adaptive =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+          SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+        withTempDir { dir =>
+          val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+          val writes = spark.range(0, 10, 1, 2).selectExpr("9 - id AS id",
+            s"create_file('x', concat('$dest/', id)) AS f")
+            .repartition(4).where("f IS NOT NULL").orderBy("id")
+          CountingFileSystem.creates.set(0)
+          writes.write.parquet(new File(dir, "out").getAbsolutePath)
+          assert(CountingFileSystem.creates.get() === 10)
+        }
+      }
+    }
+  }
+
+  test("range shuffle excludes source columns used only by the file write") {
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "4") {
+      withTempDir { dir =>
+        val source = new File(dir, "source").getAbsolutePath
+        spark.range(10).selectExpr("9 - id AS id", "concat('x', id) AS payload")
+          .write.parquet(source)
+        val dest = s"$CountingScheme:${dir.getAbsolutePath}"
+        val writes = spark.read.parquet(source).selectExpr("id",
+          s"create_file(payload, concat('$dest/', id)) AS f").orderBy("id")
+        val exchange = writes.queryExecution.executedPlan.collectFirst {
+          case s: ShuffleExchangeExec if s.outputPartitioning.isInstanceOf[
+              org.apache.spark.sql.catalyst.plans.physical.RangePartitioning] => s
+        }.get
+        assert(!exchange.child.output.exists(_.name == "payload"))
+        assert(!exchange.output.exists(_.name == "payload"))
+        CountingFileSystem.creates.set(0)
+        writes.write.parquet(new File(dir, "out").getAbsolutePath)
+        assert(CountingFileSystem.creates.get() === 10)
+      }
+    }
+  }
+
   test("range partitioning rejects a write below a filter") {
     Seq(true, false).foreach { adaptive =>
       withSQLConf(

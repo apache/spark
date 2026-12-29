@@ -20,6 +20,7 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
+import org.apache.hadoop.fs.PathIsDirectoryException
 import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
@@ -160,6 +161,31 @@ class CreateFileSuite extends SparkFunSuite {
         sqlState = Some("58030"),
         parameters = Map("path" -> path))
       assert(contentOf(path) === "first")
+    }
+  }
+
+  test("a directory at the destination is a failed write, not an existing file") {
+    withTempDir { dir =>
+      val path = dir.getAbsolutePath
+      // A directory is not a file that "skip" could keep or "overwrite" could replace, so no mode
+      // answers with FILE_ALREADY_EXISTS, which suggests those modes.
+      Seq("error", "skip", "overwrite").foreach { mode =>
+        val e = intercept[SparkRuntimeException] {
+          create(str("x"), path, mode = str(mode)).eval(EmptyRow)
+        }
+        assert(e.getCondition === "CREATE_FILE_ERROR.FAILED_TO_WRITE_FILE", mode)
+        assert(e.getMessageParameters.get("path") === path)
+      }
+      checkError(
+        exception = intercept[SparkRuntimeException] {
+          create(str("x"), path).eval(EmptyRow)
+        },
+        condition = "CREATE_FILE_ERROR.FAILED_TO_WRITE_FILE",
+        sqlState = Some("58030"),
+        parameters = Map(
+          "path" -> path,
+          "cause" -> new PathIsDirectoryException("file:" + path).getMessage))
+      assert(dir.isDirectory)
     }
   }
 

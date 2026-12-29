@@ -19,8 +19,10 @@ package org.apache.spark.sql.catalyst.expressions.fileref
 import java.nio.file.AccessDeniedException
 import java.util.Locale
 
+import scala.util.control.NonFatal
+
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{FileAlreadyExistsException, Path}
+import org.apache.hadoop.fs.{FileAlreadyExistsException, Path, PathIsDirectoryException}
 import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.{SparkException, TaskContext}
@@ -52,7 +54,14 @@ object IfFileExistsMode {
   /** Replaces the existing file. Not retry safe, see [[FileCreatingExpression]]. */
   case object Overwrite extends IfFileExistsMode { val name = "overwrite" }
 
-  /** Keeps the existing file and returns a reference to it. */
+  /**
+   * Keeps the existing file, whatever its content, and returns a reference to it with its size
+   * and checksum, and no content type. The new content is not compared with it, and is not
+   * written. It writes the file when none exists. A concurrent write of the same destination may
+   * still be writing when the metadata is returned, so the size and checksum can be those of an
+   * incomplete file. See [[FileStorageInterface.writeFile]] for the file systems that do not
+   * detect an existing file or a concurrent write.
+   */
   case object Skip extends IfFileExistsMode { val name = "skip" }
 
   /**
@@ -77,13 +86,16 @@ object IfFileExistsMode {
  * So the expression is non-deterministic and not foldable, and no planner evaluates it on the
  * driver while a query is planned; see [[LoadFileContent.readsFile]]. The optimizer does not
  * push it, and it is not used in a runtime filter. Range partitioning moves suitable writes above
- * sampling and rejects the remaining writes below a range exchange before they run. Task retries,
- * micro-batch replays and repeated actions on an uncached foreachBatch input can evaluate it
- * again. The default mode can then fail because the file exists. "skip" keeps the existing file;
- * "overwrite" can replace a file that another attempt has already written.
+ * sampling and rejects the remaining writes below a range exchange before they run. Writes in the
+ * repeatedly evaluated inputs of Cartesian products and broadcast nested-loop outer joins are
+ * rejected too. Task retries, micro-batch replays and repeated actions on an uncached foreachBatch
+ * input can evaluate it again. The default mode can then fail because the file exists. "skip" keeps
+ * the existing file; "overwrite" can replace a file that another attempt has already written.
  *
  * The destination is resolved using the writing task's file system. The file system controls
- * when the write becomes visible and whether a failed write can leave a partial destination.
+ * when the write becomes visible and whether a failed write can leave a partial destination. If
+ * the file system reports an existing destination as a directory, it is a failed write rather than
+ * an existing file that "skip" or "overwrite" could keep or replace.
  */
 trait FileCreatingExpression
   extends FileStorageExpression with CodegenFallback with QueryErrorsBase {
@@ -126,7 +138,15 @@ trait FileCreatingExpression
     try {
       val destination = new Path(path)
       val qualified = destination.getFileSystem(fileSystemConf).makeQualified(destination).toString
-      val (metadata, skipped) = FileCreatingExpression.write(storage, qualified, mode, content)
+      val (metadata, skipped) = try {
+        FileCreatingExpression.write(storage, qualified, mode, content)
+      } catch {
+        // A directory is not a file that "skip" or "overwrite" could keep or replace, so it is a
+        // failed write, not the error of an existing file that suggests those modes.
+        case e if FileCreatingExpression.isAlreadyExists(e) &&
+            FileCreatingExpression.isDirectory(storage, qualified) =>
+          throw new PathIsDirectoryException(qualified)
+      }
       // Storage does not report the content type of a file that already existed.
       FileCreatingExpression.fileRow(qualified, metadata, if (skipped) None else contentType)
     } catch {
@@ -217,6 +237,17 @@ object FileCreatingExpression {
   private[fileref] def isAlreadyExists(e: Throwable): Boolean = e match {
     case _: FileAlreadyExistsException | _: java.nio.file.FileAlreadyExistsException => true
     case _ => false
+  }
+
+  /** Whether `path` is a directory. A failed lookup is not a directory. */
+  private[fileref] def isDirectory(storage: FileStorageInterface, path: String): Boolean = {
+    try {
+      storage.getFileMetadata(path)
+      false
+    } catch {
+      case _: PathIsDirectoryException => true
+      case NonFatal(_) => false
+    }
   }
 
   /** Whether `e` says that the access to a file is denied. */

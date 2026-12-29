@@ -175,8 +175,8 @@ case class AdaptiveSparkPlanExec(
       // partitioning decision, so every rule below and the execution itself read the answer the
       // exchanges above it were planned against.
       new StampUnionDecisions(unionConf),
-      // Rejects a file write below a sampled range shuffle before any job runs. It must see the
-      // exchanges of `EnsureRequirements`, and stays out of the rules that must follow it directly.
+      // Rejects file writes in inputs that range sampling or a join would evaluate again. It must
+      // see the exchanges of `EnsureRequirements`, before any job runs.
       CheckFileWritesBelowRange,
       // This rule must be run after `EnsureRequirements`.
       InsertSortForLimitAndOffset,

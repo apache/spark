@@ -3494,6 +3494,11 @@
       "<functionName> may write a file and is not allowed here."
     ],
     "subClass" : {
+      "JOIN_INPUT" : {
+        "message" : [
+          "The join can evaluate its input multiple times, so files may be written more than once."
+        ]
+      },
       "NOT_DML" : {
         "message" : [
           "It runs only in a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT. Set spark.sql.fileType.restrictWriteFunctionsToDml.enabled to false to lift this restriction."

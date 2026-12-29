@@ -22,15 +22,22 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.fileref.{CopyFileBase, CreateFile, FileCreatingExpression}
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.physical.RangePartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COPY_FILE, CREATE_FILE, LOAD_FILE_CONTENT}
 import org.apache.spark.sql.errors.{QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.adaptive.QueryStageExec
+import org.apache.spark.sql.execution.exchange.{Exchange, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.joins.{BroadcastNestedLoopJoinExec, CartesianProductExec}
 
-/** Moves a file write after range partitioning when its inputs can be evaluated before it. */
+/**
+ * Moves a file write after range partitioning when its inputs can be evaluated before it. The
+ * arguments cross the shuffle so the write runs once after sampling, rather than rejecting it.
+ */
 object LiftFileWritesAboveRange extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (!plan.containsAnyPattern(CREATE_FILE, COPY_FILE)) return plan
@@ -153,6 +160,10 @@ object LiftFileWritesAboveRange extends Rule[LogicalPlan] {
       upperProjects :+= expressions
     }
     if (!keys.forall(k => k.deterministic && k.references.subsetOf(lower.outputSet))) return None
+    // Keep only the attributes needed above the exchange or by its partitioning keys.
+    val required = AttributeSet((upperProjects.flatten ++ keys).flatMap(_.references))
+    val shuffleOutput = lower.output.filter(required.contains)
+    if (shuffleOutput.size != lower.output.size) lower = Project(shuffleOutput, lower)
     var upper = repartition(lower)
     upperProjects.zipWithIndex.foreach { case (expressions, index) =>
       val pass = if (index == upperProjects.size - 1) Nil else {
@@ -164,22 +175,49 @@ object LiftFileWritesAboveRange extends Rule[LogicalPlan] {
   }
 }
 
-/** Rejects file writes that a range exchange would run in both sampling and shuffling. */
+/**
+ * Rejects writes pipelined into a sampled range exchange, either side of a Cartesian product, or
+ * the repeatedly evaluated streamed input of a broadcast nested-loop outer join. Inputs behind an
+ * exchange or query stage are evaluated separately and are not rejected by the consumer's check.
+ */
 object CheckFileWritesBelowRange extends Rule[SparkPlan] with QueryErrorsBase {
   override def apply(plan: SparkPlan): SparkPlan = {
+    def checkInput(node: SparkPlan, joinInput: Boolean): Unit = node match {
+      // These operators materialize their input in a separate stage, which is not repeated by
+      // the range sampler or join consuming its output.
+      case _: Exchange | _: ReusedExchangeExec | _: QueryStageExec =>
+      case _ =>
+        node.expressions.foreach(_.foreach {
+          case writer: FileCreatingExpression =>
+            val name = toSQLId(writer.prettyName)
+            if (joinInput) {
+              throw QueryExecutionErrors.fileCreatingExpressionJoinInputError(name, writer.origin)
+            } else {
+              throw QueryExecutionErrors.fileCreatingExpressionRangeInputError(name, writer.origin)
+            }
+          case _ =>
+        })
+        node.children.foreach(checkInput(_, joinInput))
+    }
+
     if (plan.containsAnyPattern(CREATE_FILE, COPY_FILE)) {
       plan.foreach {
         case exchange: ShuffleExchangeExec =>
           exchange.outputPartitioning match {
             case p: RangePartitioning if p.numPartitions > 1 =>
-              exchange.child.foreach { node =>
-                node.expressions.foreach(_.foreach {
-                  case writer: FileCreatingExpression =>
-                    throw QueryExecutionErrors.fileCreatingExpressionRangeInputError(
-                      toSQLId(writer.prettyName), writer.origin)
-                  case _ =>
-                })
-              }
+              checkInput(exchange.child, joinInput = false)
+            case _ =>
+          }
+        case join: CartesianProductExec =>
+          join.children.foreach(checkInput(_, joinInput = true))
+        case join: BroadcastNestedLoopJoinExec =>
+          // These outer joins use the streamed input both to produce matched rows and to find
+          // unmatched broadcast rows. Inner joins and the other outer joins use it only once.
+          (join.joinType, join.buildSide) match {
+            case (LeftOuter, BuildLeft) | (FullOuter, BuildLeft) =>
+              checkInput(join.right, joinInput = true)
+            case (RightOuter, BuildRight) | (FullOuter, BuildRight) =>
+              checkInput(join.left, joinInput = true)
             case _ =>
           }
         case _ =>

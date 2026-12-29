@@ -52,7 +52,15 @@ trait CopyFileBase extends FileCreatingExpression {
 
   def ifFileExists: Expression
 
-  /** Whether a missing source or a denied read gives NULL instead of an error. */
+  /**
+   * Whether a source that the file system reports as missing (`LOAD_FILE_ERROR.FILE_NOT_EXISTS`)
+   * or as not readable by the caller (`LOAD_FILE_ERROR.READ_UNAUTHORIZED`) gives NULL instead of
+   * an error, and nothing is written. It does not swallow every source error: a failed read, a
+   * read over the byte limit and a value with no data are still errors, as are the destination
+   * and the mode, which are checked before the source is read. A local file system can report
+   * a denied open as not found. The read then finds the file in a status lookup and fails with
+   * `LOAD_FILE_ERROR.FAILED_TO_READ_FILE`, which is not swallowed.
+   */
   protected def swallowSourceErrors: Boolean
 
   override def children: Seq[Expression] = Seq(file, destination, ifFileExists)
@@ -184,8 +192,11 @@ case class CopyFile(
 }
 
 /**
- * TRY_COPY_FILE returns NULL when the source file does not exist or access to it is denied.
- * Other source failures, invalid modes and destination write failures remain errors.
+ * TRY_COPY_FILE returns NULL, without a write, when the file system reports the source file as
+ * missing or access to it as denied. This holds in every mode, also when the destination exists.
+ * Other source failures, a NULL destination, invalid modes and destination write failures remain
+ * errors, including a denied open that a local file system reports as not found, which fails the
+ * read.
  */
 case class TryCopyFile(
     file: Expression,
@@ -254,7 +265,7 @@ trait CopyFileExpressionBuilderBase extends ExpressionBuilder {
     Arguments:
       * file - The FILE value to copy. Its inline bytes are copied, or else the bytes of its range in the file, which are read through the Hadoop configuration of the session and are limited by spark.sql.fileType.maxBytesToRead. It reads the source even if the destination already exists.
       * destination - The path of the file to write, the entire file path and not a directory. The returned URI is qualified by the file system used to write the file.
-      * if_file_exists - (optional) What to do when a file already exists at destination, one of "error" (default), "overwrite" or "skip", case insensitive. "skip" keeps the existing file, and the FILE value refers to it with its size and checksum, and with a NULL content_type.
+      * if_file_exists - (optional) What to do when a file already exists at destination, one of "error" (default), "overwrite" or "skip", case insensitive. "skip" keeps the existing file, whatever its content and without comparing it with the new content, and the FILE value refers to it with its size and checksum, and with a NULL content_type. "skip" writes the file when none exists.
   """,
   examples = """
     Examples:
@@ -277,7 +288,7 @@ object CopyFileExpressionBuilder extends CopyFileExpressionBuilderBase {
 // scalastyle:off line.size.limit
 @ExpressionDescription(
   usage = """
-    _FUNC_(file, destination [, if_file_exists]) - Copies a FILE value like copy_file, and returns NULL when the source file does not exist or access to it is denied. Other source failures and destination write failures are still errors.
+    _FUNC_(file, destination [, if_file_exists]) - Copies a FILE value like copy_file, and returns NULL, without a write, when the file system reports the source file as missing or access to it as denied. Like copy_file, it writes only in a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT, or in a streaming query regardless of its sink. Other source failures, a NULL destination, an invalid if_file_exists mode and destination write failures are still errors, including a denied open that a local file system reports as not found, which is a failed read.
   """,
   arguments = """
     Arguments:

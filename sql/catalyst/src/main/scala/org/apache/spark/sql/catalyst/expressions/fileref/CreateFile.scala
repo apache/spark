@@ -144,7 +144,7 @@ object CreateFile {
     Arguments:
       * content - The content of the file, a STRING, which is written as UTF-8, or a BINARY. NULL gives NULL.
       * destination_path - The path of the file to write. The returned URI is qualified by the file system used to write the file.
-      * if_file_exists - (optional) What to do when a file already exists at destination_path, one of "error" (default), "overwrite" or "skip", case insensitive. "skip" keeps the existing file, and the FILE value refers to it with its size and checksum, and with a NULL content_type.
+      * if_file_exists - (optional) What to do when a file already exists at destination_path, one of "error" (default), "overwrite" or "skip", case insensitive. "skip" keeps the existing file, whatever its content and without comparing it with the new content, and the FILE value refers to it with its size and checksum, and with a NULL content_type. "skip" writes the file when none exists.
       * content_type - (optional) The content type of the file. When it is NULL, it is inferred from the content and the name of the file.
   """,
   examples = """

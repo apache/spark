@@ -59,6 +59,21 @@ class FileWriteFunctionsOutsideDmlSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("analyzed writers remain restricted after disabling the FILE type") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true",
+        SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML.key -> "true") {
+      withTempDir { dir =>
+        val path = new File(dir, "disabled.txt").getAbsolutePath
+        val query = sql(s"SELECT ${writeQuery(path)}")
+        assert(query.queryExecution.analyzed.resolved)
+        withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "false") {
+          notDml("create_file") { query.collect() }
+        }
+        assert(!new File(path).exists())
+      }
+    }
+  }
+
   test("deeply nested subqueries without a write function finish quickly") {
     val nested = (1 to 40).foldLeft("SELECT 1 AS c") { (inner, _) => s"SELECT ($inner) AS c" }
     failAfter(60.seconds) {

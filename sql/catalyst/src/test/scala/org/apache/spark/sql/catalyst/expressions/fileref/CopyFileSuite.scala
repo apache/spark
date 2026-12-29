@@ -20,7 +20,7 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
-import org.apache.hadoop.fs.FileAlreadyExistsException
+import org.apache.hadoop.fs.{FileAlreadyExistsException, PathIsDirectoryException}
 import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
@@ -191,6 +191,19 @@ class CopyFileSuite extends SparkFunSuite with SQLConfHelper {
     }
   }
 
+  test("TRY_COPY_FILE of a missing source is NULL in every mode, even if the destination exists") {
+    withTempDir { dir =>
+      val missing = new File(dir, "missing.txt")
+      val destination = new File(dir, "copy.txt")
+      Files.write(destination.toPath, "kept".getBytes(StandardCharsets.UTF_8))
+      Seq("error", "skip", "overwrite").foreach { mode =>
+        assert(run(tryCopy(destination.getAbsolutePath, str(mode)), fileRow(fileUri(missing))) ===
+          null, mode)
+        assert(contentOf(destination.getAbsolutePath) === "kept", mode)
+      }
+    }
+  }
+
   test("an existing destination fails, is kept by skip and replaced by overwrite") {
     withDigits { file =>
       withTempDir { dir =>
@@ -214,6 +227,35 @@ class CopyFileSuite extends SparkFunSuite with SQLConfHelper {
 
         run(copy(destination, str("OVERWRITE")), fileRow(fileUri(file)))
         assert(contentOf(destination) === "abc")
+      }
+    }
+  }
+
+  test("a directory at the destination is a failed copy, not an existing file") {
+    withDigits { file =>
+      withTempDir { dir =>
+        val path = dir.getAbsolutePath
+        // A directory is not a file that "skip" could keep or "overwrite" could replace, so no
+        // mode answers with FILE_ALREADY_EXISTS, which suggests those modes.
+        Seq("error", "skip", "overwrite").foreach { mode =>
+          Seq(copy(path, str(mode)), tryCopy(path, str(mode))).foreach { expr =>
+            val e = intercept[SparkRuntimeException] { run(expr, fileRow(fileUri(file))) }
+            assert(e.getCondition === "COPY_FILE_ERROR.FAILED_TO_COPY_FILE", mode)
+            assert(e.getMessageParameters.get("sourcePath") === fileUri(file))
+            assert(e.getMessageParameters.get("destinationPath") === path)
+          }
+        }
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            run(copy(path), fileRow(fileUri(file)))
+          },
+          condition = "COPY_FILE_ERROR.FAILED_TO_COPY_FILE",
+          sqlState = Some("58030"),
+          parameters = Map(
+            "sourcePath" -> fileUri(file),
+            "destinationPath" -> path,
+            "cause" -> new PathIsDirectoryException("file:" + path).getMessage))
+        assert(dir.isDirectory)
       }
     }
   }

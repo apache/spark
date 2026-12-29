@@ -894,8 +894,8 @@ object QueryExecution {
       // Must run after `EnsureRequirements`: it fixes each `UnionExec`'s partitioning decision, and
       // the answer to fix is the one the exchanges around it were planned against.
       new StampUnionDecisions(unionConf),
-      // Rejects a file write below a sampled range shuffle before any job runs. It must see the
-      // exchanges of `EnsureRequirements`, and stays out of the rules that must follow it directly.
+      // Rejects file writes in inputs that range sampling or a join would evaluate again. It must
+      // see the exchanges of `EnsureRequirements`, before any job runs.
       CheckFileWritesBelowRange,
       // After EnsureRequirements, whose exchanges it must see. Not gated on streaming, since a
       // batch plan can embed an already-planned stateful subtree.

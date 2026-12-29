@@ -21,6 +21,7 @@ import java.util.{Collections, IdentityHashMap}
 import org.apache.spark.sql.catalyst.expressions.Expression
 import org.apache.spark.sql.catalyst.expressions.fileref.FileCreatingExpression
 import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, CacheTableAsSelect, CommandResult, CreateView, DeleteFromTable, ExecuteImmediateCommand, LogicalPlan, Union, UpdateTable, V2CreateTableAsSelectPlan, V2WriteCommand, WithCTE}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{COPY_FILE, CREATE_FILE}
 import org.apache.spark.sql.errors.{QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.execution.{QueryExecution, SQLExecution}
 import org.apache.spark.sql.execution.command.{AlterViewAsCommand, CreateViewCommand, DataWritingCommand, InsertIntoDataSourceDirCommand, V1CreateTableAsSelectCommand}
@@ -53,8 +54,8 @@ object FileWriteFunctionsOutsideDml extends QueryErrorsBase {
    */
   def check(queryExecution: QueryExecution): Unit = {
     val conf = queryExecution.sparkSession.sessionState.conf
-    // The functions exist only with the FILE type on, so other queries skip the walk of the plan.
-    if (conf.isFileTypeEnabled && conf.getConf(SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML)) {
+    // An analyzed plan may still contain a writer after the FILE type setting is turned off.
+    if (conf.getConf(SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML)) {
       findWriter(queryExecution.analyzed).foreach { writer =>
         if (!admits(queryExecution)) {
           throw QueryExecutionErrors.fileCreatingExpressionNotAllowedError(
@@ -103,7 +104,7 @@ object FileWriteFunctionsOutsideDml extends QueryErrorsBase {
       // CommandResult retains its already-executed command only for display. Do not descend
       // into it, but still check new expressions in the plan that consumes the result.
       if (found.isEmpty && !node.isInstanceOf[CommandResult] && visited.add(node)) {
-        node.expressions.foreach(_.foreach {
+        node.expressions.filter(_.containsAnyPattern(CREATE_FILE, COPY_FILE)).foreach(_.foreach {
           case writer: FileCreatingExpression if found.isEmpty => found = Some(writer)
           case _ =>
         })

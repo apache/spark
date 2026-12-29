@@ -370,6 +370,13 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       origin = origin)
   }
 
+  def fileCreatingExpressionJoinInputError(functionName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "FILE_CREATING_EXPRESSION_NOT_ALLOWED.JOIN_INPUT",
+      messageParameters = Map("functionName" -> functionName),
+      origin = origin)
+  }
+
   def fileCreatingExpressionRangeInputError(functionName: String, origin: Origin): Throwable = {
     new AnalysisException(
       errorClass = "FILE_CREATING_EXPRESSION_NOT_ALLOWED.RANGE_PARTITIONED_INPUT",
