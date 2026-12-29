@@ -21,7 +21,7 @@ import unittest
 import uuid
 from unittest.mock import MagicMock
 
-from pyspark.errors import PySparkValueError
+from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.testing.connectutils import (
     PlanOnlyTestFixture,
     connect_requirement_message,
@@ -64,6 +64,7 @@ if should_test_connect:
         CharType,
         DoubleType,
         FileType,
+        FloatType,
         IntegerType,
         MapType,
         StringType,
@@ -72,6 +73,7 @@ if should_test_connect:
         TimestampLTZNanosType,
         TimestampNTZNanosType,
         VarcharType,
+        VectorDataType,
     )
 
 
@@ -1106,6 +1108,94 @@ class SparkConnectPlanTests(PlanOnlyTestFixture):
                 self.assertEqual(
                     FileType(), proto_schema_to_pyspark_data_type(proto.DataType(file=file))
                 )
+
+    def test_vector_datatype_conversion(self):
+        from pyspark.ml.linalg import VectorUDT
+
+        for element, wire_type in [
+            (FloatType(), proto.DataType(float=proto.DataType.Float())),
+            (DoubleType(), proto.DataType(double=proto.DataType.Double())),
+        ]:
+            for dimension in [1, 768, 16384]:
+                with self.subTest(element=element, dimension=dimension):
+                    vector = VectorDataType(element, dimension)
+                    message = proto.DataType(
+                        vector=proto.DataType.Vector(element_type=wire_type, dimension=dimension)
+                    )
+                    self.assertEqual(pyspark_types_to_proto_types(vector), message)
+                    self.assertEqual(proto_schema_to_pyspark_data_type(message), vector)
+
+            for nullable in [False, True]:
+                with self.subTest(element=element, containsNull=nullable):
+                    array = ArrayType(element, nullable)
+                    message = proto.DataType(
+                        array=proto.DataType.Array(element_type=wire_type, contains_null=nullable)
+                    )
+                    self.assertEqual(pyspark_types_to_proto_types(array), message)
+                    self.assertEqual(proto_schema_to_pyspark_data_type(message), array)
+
+        udt = pyspark_types_to_proto_types(VectorUDT())
+        self.assertTrue(udt.HasField("udt"))
+        self.assertEqual(proto_schema_to_pyspark_data_type(udt), VectorUDT())
+
+    def test_nested_vector_datatype_conversion(self):
+        embedding = VectorDataType(FloatType(), 768)
+        point = VectorDataType(DoubleType(), 3)
+        for nullable in [False, True]:
+            with self.subTest(nullable=nullable):
+                nested = StructType([StructField("point", point, nullable)])
+                schema = StructType(
+                    [
+                        StructField("embedding", embedding, not nullable, {"model": "v1"}),
+                        StructField("history", ArrayType(nested, not nullable), nullable),
+                        StructField("by_id", MapType(IntegerType(), point, nullable), not nullable),
+                        StructField("weights", ArrayType(FloatType(), nullable)),
+                    ]
+                )
+                message = pyspark_types_to_proto_types(schema)
+                self.assertEqual(proto_schema_to_pyspark_data_type(message), schema)
+
+        mapping = MapType(point, embedding, False)
+        message = pyspark_types_to_proto_types(mapping)
+        self.assertEqual(message.map.key_type.vector.dimension, 3)
+        self.assertEqual(proto_schema_to_pyspark_data_type(message), mapping)
+
+    def test_invalid_vector_datatype_conversion(self):
+        element = proto.DataType(float=proto.DataType.Float())
+        for dimension in [None, -1, 0, 16385]:
+            with self.subTest(dimension=dimension):
+                vector = proto.DataType.Vector(element_type=element)
+                if dimension is not None:
+                    vector.dimension = dimension
+                with self.assertRaises(PySparkValueError) as pe:
+                    proto_schema_to_pyspark_data_type(proto.DataType(vector=vector))
+                self.check_error(
+                    pe.exception,
+                    "VALUE_NOT_BETWEEN",
+                    {"arg_name": "dimension", "min": "1", "max": "16384"},
+                )
+
+        vector = proto.DataType.Vector(dimension=3)
+        with self.assertRaises(PySparkValueError) as pe:
+            proto_schema_to_pyspark_data_type(proto.DataType(vector=vector))
+        self.check_error(
+            pe.exception,
+            "ARGUMENT_REQUIRED",
+            {"arg_name": "element_type", "condition": "decoding a VECTOR type"},
+        )
+
+        vector.element_type.integer.SetInParent()
+        with self.assertRaises(PySparkTypeError) as pe:
+            proto_schema_to_pyspark_data_type(proto.DataType(vector=vector))
+        self.check_error(
+            pe.exception,
+            "NOT_EXPECTED_TYPE",
+            {
+                "arg_name": "elementType",
+                "expected_type": "FloatType or DoubleType",
+                "arg_type": "IntegerType",
+            },
+        )
 
     def test_timestamp_nanos_datatype_conversion(self):
         # SPARK-57462: the nanosecond timestamp types round-trip through the DataType proto.
