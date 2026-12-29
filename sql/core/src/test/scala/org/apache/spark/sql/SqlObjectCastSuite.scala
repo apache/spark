@@ -1161,20 +1161,27 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
   }
 
   test("SPARK-62168: stored CASTs between OBJECT types keep their case sensitivity") {
-    withView("v") {
-      withTempView("tv") {
-        withUserDefinedFunction("f" -> false) {
-          val cast = "CAST(object('A', id) AS OBJECT<a INT>)"
-          withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
-            sql(s"CREATE VIEW v AS SELECT $cast AS o FROM range(2)")
-            sql(s"CREATE TEMPORARY VIEW tv AS SELECT $cast AS o FROM range(2)")
-            sql(s"CREATE FUNCTION f(id BIGINT) RETURNS INT RETURN $cast.a")
-          }
-          withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
-            Seq("v", "tv").foreach { view =>
-              checkAnswer(spark.table(view), Seq(Row(Row(0)), Row(Row(1))))
+    // Each CAST with an attribute of the result, and the expected OBJECTs and attributes.
+    Seq(
+      ("CAST(object('A', id) AS OBJECT<a INT>)", "a", Seq(Row(0), Row(1)), Seq(0, 1)),
+      // SPARK-62169: the evaluation matches the names by ignoring the case, too.
+      ("CAST(object('a', id, 'b', id + 1) AS OBJECT<B BIGINT, A BIGINT>)", "B",
+        Seq(Row(1, 0), Row(2, 1)), Seq(1, 2))
+    ).foreach { case (cast, attribute, objects, values) =>
+      withView("v") {
+        withTempView("tv") {
+          withUserDefinedFunction("f" -> false) {
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+              sql(s"CREATE VIEW v AS SELECT $cast AS o FROM range(2)")
+              sql(s"CREATE TEMPORARY VIEW tv AS SELECT $cast AS o FROM range(2)")
+              sql(s"CREATE FUNCTION f(id BIGINT) RETURNS INT RETURN $cast.$attribute")
             }
-            checkAnswer(sql("SELECT f(id) FROM range(2)"), Seq(Row(0), Row(1)))
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+              Seq("v", "tv").foreach { view =>
+                checkAnswer(spark.table(view), objects.map(Row(_)))
+              }
+              checkAnswer(sql("SELECT f(id) FROM range(2)"), values.map(Row(_)))
+            }
           }
         }
       }
