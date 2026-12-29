@@ -191,6 +191,11 @@ case class AnalysisContext(
     // attributing it to the new function would reject or record it there. See SPARK-59970.
     shareIdentifierVariablesWithNestedSQLFunctions: Boolean = true,
     outerPlan: Option[LogicalPlan] = None,
+    // Whether the plan under analysis is the plan of a subquery expression, see `withOuterPlan`.
+    // The analysis of the query around the subquery pads its CHAR comparisons, see
+    // `ApplyCharTypePadding`. The body of a SQL function that the subquery calls is not such a
+    // plan, also when it resolves names against `outerPlan`.
+    isSubqueryPlan: Boolean = false,
     collation: Option[String] = None,
 
     /**
@@ -313,6 +318,7 @@ object AnalysisContext {
         } else {
           mutable.LinkedHashSet.empty
         },
+      isSubqueryPlan = false,
       collation = function.collation)
     set(context)
     try f finally { set(originContext) }
@@ -327,7 +333,8 @@ object AnalysisContext {
 
   def withOuterPlan[A](outerPlan: LogicalPlan)(f: => A): A = {
     val originContext = value.get()
-    val context = originContext.copy(isDefault = false, outerPlan = Some(outerPlan))
+    val context =
+      originContext.copy(isDefault = false, outerPlan = Some(outerPlan), isSubqueryPlan = true)
     set(context)
     try f finally { set(originContext) }
   }

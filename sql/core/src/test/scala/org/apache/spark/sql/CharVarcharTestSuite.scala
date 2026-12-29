@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql
 
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.util.Try
@@ -33,12 +34,18 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.expressions.Cast.toSQLId
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical.{
-  Aggregate, Filter, LogicalPlan, OneRowRelation, Project
+  Aggregate, Filter, LogicalPlan, OneRowRelation, Project, View
 }
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.SchemaRequiredDataSource
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, InMemoryPartitionTableCatalog}
+import org.apache.spark.sql.connector.catalog.{
+  CatalogV2Util, InMemoryPartitionTableCatalog, InMemoryRowLevelOperationTableCatalog
+}
+import org.apache.spark.sql.execution.command.{
+  CreateDataSourceTableAsSelectCommand,
+  InsertIntoDataSourceDirCommand
+}
 import org.apache.spark.sql.execution.datasources.{ApplyCharTypePadding, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.{
   DataSourceV2Relation, DataSourceV2ScanRelation, PushDownUtils
@@ -744,7 +751,8 @@ trait CharVarcharTestSuite extends QueryTest {
         ("c IN (c5, s)", true),
         ("c IN (s, c5)", true),
         ("c IN (s)", false)))
-      // Padding a struct that is an outer reference references it more than once.
+      // The padding of a struct refers to it once per field and in its NULL check, also when it is
+      // an outer reference.
       Seq("t.c = t2.c5", "t.c IN (t2.c5, t2.s)").foreach { cond =>
         checkAnswer(
           sql(s"SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM t AS t2 WHERE $cond)"),
@@ -4726,6 +4734,196 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
       }
     }
   }
+
+  // A file source test, because the single-pass analyzer does not resolve Data Source V2 tables.
+  test("char type comparison: legacy config for IN lists with mixed padding") {
+    withTable("n1", "n2", "st", "ar") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>, s STRUCT<f: STRING>) " +
+        s"USING $format")
+      sql(s"CREATE TABLE ar(a ARRAY<CHAR(2)>, a5 ARRAY<CHAR(5)>, s ARRAY<STRING>) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      sql("INSERT INTO st VALUES (struct('a'), struct('a'), struct('a'))")
+      sql("INSERT INTO ar VALUES (array('a'), array('a'), array('a'))")
+      val condition = "n1.c IN (n2.c5, n2.s)"
+      // An unaliased subquery is named after its outer references, which are collected before
+      // the comparisons of the subquery are padded, so the subqueries keep their names, whether
+      // the IN is split or not.
+      val unaliased = s"SELECT EXISTS (SELECT 1 FROM n2 WHERE $condition), " +
+        s"(SELECT count(*) FROM n2 WHERE $condition), (SELECT $condition FROM n2) FROM n1"
+      val n1 = spark.createDataFrame(spark.table("n1").collectAsList(), spark.table("n1").schema)
+      val unaliasedColumn = functions.expr("EXISTS (SELECT 1 FROM n2 WHERE c IN (n2.c5, n2.s))")
+      val structValue =
+        "SELECT EXISTS (SELECT 1 FROM st AS st2 WHERE st.c IN (st2.c5, st2.s)) FROM st"
+      val arrayValue =
+        "SELECT EXISTS (SELECT 1 FROM ar AS ar2 WHERE ar.a IN (ar2.a5, ar2.s)) FROM ar"
+      // Without the config, the IN is split, so the value is padded for `c5` and matches it. The
+      // config keeps the IN as it is, which matches no element.
+      Seq(
+        "false" -> Seq(
+          unaliased -> (Seq("exists(c)", "scalarsubquery(c)", "scalarsubquery(c)"),
+            Row(true, 1, true)),
+          structValue -> (Seq("exists(c)"), Row(true)),
+          arrayValue -> (Seq("exists(a)"), Row(true))),
+        "true" -> Seq(
+          unaliased -> (Seq("exists(c)", "scalarsubquery(c)", "scalarsubquery(c)"),
+            Row(false, 0, false)),
+          structValue -> (Seq("exists(c)"), Row(false)),
+          arrayValue -> (Seq("exists(a)"), Row(false)))
+      ).foreach { case (legacy, queries) =>
+        withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          queries.foreach { case (query, (names, row)) =>
+            checkAnswerInEachAnalyzer(query, row, names)
+          }
+          // An unaliased column of a DataFrame is named after its SQL too.
+          assert(n1.select(unaliasedColumn).columns.toSeq === Seq("exists(c)"))
+          val (in, notIn) = if (legacy == "true") (Nil, Seq(Row("a "))) else (Seq(Row("a ")), Nil)
+          checkAnswer(sql(s"SELECT n1.c FROM n1, n2 WHERE $condition"), in)
+          checkAnswer(sql("SELECT n1.c FROM n1, n2 WHERE n1.c NOT IN (n2.c5, n2.s)"), notIn)
+          checkAnswer(sql("SELECT n1.c FROM n1, n2 WHERE n1.c IN (n2.c5, 'x')"), in)
+        }
+      }
+    }
+  }
+
+  test("char type comparison: padding keeps the outer references of a subquery") {
+    withTable("n1", "n2", "st") {
+      sql(s"CREATE TABLE n1(c CHAR(2), d STRING) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql(s"CREATE TABLE st(c STRUCT<f: CHAR(2)>, c5 STRUCT<f: CHAR(5)>) USING $format")
+      sql("INSERT INTO n1 VALUES ('a', 'x')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      sql("INSERT INTO st VALUES (struct('a'), struct('a'))")
+      // An unaliased subquery is named after its outer references in order. They keep their order
+      // when the split IN also holds another outer column, and an outer column that the IN holds
+      // twice is named twice.
+      checkAnswerInEachAnalyzer(
+        "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s, n1.d)) FROM n1",
+        Row(true),
+        Seq("exists(c, d)"))
+      checkAnswerInEachAnalyzer(
+        "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s, n1.c)) FROM n1",
+        Row(true),
+        Seq("exists(c, c)"))
+      // The padded equality of a struct that is an outer reference is still an equality. Without
+      // the decorrelation framework, the analyzer accepts a correlated predicate below an
+      // aggregate only if it is such an equality.
+      withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "false") {
+        checkAnswerInEachAnalyzer(
+          "SELECT (SELECT count(*) FROM st AS st2 WHERE st.c = st2.c5) FROM st",
+          Row(1),
+          Seq("scalarsubquery(c)"))
+      }
+    }
+  }
+
+  test("char type comparison: a view read in a subquery pads the comparisons of its body") {
+    withTable("n1", "n2") {
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+        sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+        sql(s"CREATE TABLE n2(x INT) USING $format")
+        sql("INSERT INTO n1 VALUES ('a')")
+        sql("INSERT INTO n2 VALUES (1)")
+        withView("v") {
+          // The comparison matches only when 'a' is padded to the length of `c`. Both analyzers
+          // leave the comparisons of a subquery to the analysis of the whole query, which skips
+          // the view body, as it is marked analyzed once it is resolved. So the view body must be
+          // padded when it is resolved, also when it is read in a subquery.
+          sql("CREATE VIEW v AS SELECT c FROM n1 WHERE c = 'a'")
+          Seq(
+            "SELECT x FROM n2 WHERE EXISTS (SELECT 1 FROM v)",
+            "SELECT (SELECT count(*) FROM v) FROM n2"
+          ).foreach { query =>
+            withSQLConf(
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+                SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+                SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+              val analyzed = sql(query).queryExecution.analyzed
+              assert(analyzed.collect { case view: View => view }.isEmpty &&
+                analyzed.collectWithSubqueries { case view: View => view }.nonEmpty,
+                s"$query does not read the view in a subquery alone:\n$analyzed")
+            }
+            checkAnswerInEachAnalyzer(query, Row(1))
+          }
+        }
+      }
+    }
+  }
+
+  test("char type comparison: subqueries of the query of a V1 CTAS and of a directory insert") {
+    withTable("n1", "n2") {
+      sql(s"CREATE TABLE n1(c CHAR(2)) USING $format")
+      sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+      sql("INSERT INTO n1 VALUES ('a')")
+      sql("INSERT INTO n2 VALUES ('a', 'a')")
+      val query = "SELECT EXISTS (SELECT 1 FROM n2 WHERE n1.c IN (n2.c5, n2.s)) AS e FROM n1"
+      val ctas = s"CREATE TABLE r USING $format AS $query"
+      def insertDir(dir: File): String =
+        s"INSERT OVERWRITE DIRECTORY '${dir.toURI}' USING $format $query"
+      // These commands hold their query as an inner child, which is padded, its subqueries
+      // included, when the command runs and analyzes the query again. The split IN matches only
+      // when it is padded; the legacy config keeps it unsplit and unpadded.
+      Seq("false" -> true, "true" -> false).foreach { case (legacy, expected) =>
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+            SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+            SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> legacy) {
+          withTable("r") {
+            val analyzed = spark.sessionState.executePlan(
+              spark.sessionState.sqlParser.parsePlan(ctas)).analyzed
+            assert(analyzed.isInstanceOf[CreateDataSourceTableAsSelectCommand], analyzed)
+            sql(ctas)
+            checkAnswer(spark.table("r"), Row(expected))
+          }
+          withTempPath { dir =>
+            val analyzed = spark.sessionState.executePlan(
+              spark.sessionState.sqlParser.parsePlan(insertDir(dir))).analyzed
+            assert(analyzed.isInstanceOf[InsertIntoDataSourceDirCommand], analyzed)
+            sql(insertDir(dir))
+            checkAnswer(spark.read.format(format).load(dir.getCanonicalPath), Row(expected))
+          }
+        }
+      }
+    }
+  }
+
+  private def checkAnswerInEachAnalyzer(
+      query: String,
+      expected: Row,
+      expectedColumns: Seq[String] = Nil): Unit = {
+    Seq(
+      "single-pass" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "true",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"),
+      "tentative" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false"),
+      "dual run" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0"),
+      "fixed-point" -> Seq(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")
+    ).foreach { case (analyzer, analyzerConf) =>
+      withSQLConf(analyzerConf: _*) {
+        val df = sql(query)
+        if (expectedColumns.nonEmpty) {
+          assert(df.columns.toSeq === expectedColumns, s"$query in $analyzer")
+        }
+        // Not `checkAnswer`, whose plans the single-pass analyzer does not resolve.
+        assert(df.collect().toSeq === Seq(expected), s"$query in $analyzer")
+      }
+    }
+  }
 }
 
 @DataSourceV2Test
@@ -4736,6 +4934,24 @@ class DSV2CharVarcharTestSuite extends CharVarcharTestSuite
     super.sparkConf
       .set("spark.sql.catalog.testcat", classOf[InMemoryPartitionTableCatalog].getName)
       .set(SQLConf.DEFAULT_CATALOG.key, "testcat")
+  }
+
+  test("char type comparison: UPDATE whose correlated IN list is split") {
+    withSQLConf(
+        "spark.sql.catalog.rowlevel" -> classOf[InMemoryRowLevelOperationTableCatalog].getName,
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      withTable("rowlevel.t", "n2") {
+        sql("CREATE TABLE rowlevel.t(pk INT, c CHAR(2))")
+        sql(s"CREATE TABLE n2(c5 CHAR(5), s STRING) USING $format")
+        sql("INSERT INTO rowlevel.t VALUES (1, 'a'), (2, 'b')")
+        sql("INSERT INTO n2 VALUES ('a', 'zz')")
+        // The condition pads each reference to the target in place, also in a subquery that
+        // splits an IN, so the UPDATE reads the target once.
+        sql("UPDATE rowlevel.t SET pk = pk + 10 " +
+          "WHERE EXISTS (SELECT 1 FROM n2 WHERE t.c IN (n2.c5, n2.s))")
+        checkAnswer(spark.table("rowlevel.t"), Seq(Row(11, "a "), Row(2, "b ")))
+      }
+    }
   }
 
   test("SPARK-58794: VARCHAR widen and CHAR->VARCHAR under standardSemantics") {
