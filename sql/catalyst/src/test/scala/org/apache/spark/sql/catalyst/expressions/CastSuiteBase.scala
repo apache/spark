@@ -4030,6 +4030,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     val changed = original.withNewChildren(Seq(otherNames)).asInstanceOf[Cast]
     assert(changed.child === cast(otherNames, original.child.dataType, UTC_OPT))
     assert(changed.resolved)
+    assert(changed.withNewChildren(Seq(changed.child.clone())) === changed)
     val sameNames = attribute("a", "b")
     assert(original.withNewChildren(Seq(sameNames)).children === Seq(sameNames))
   }
