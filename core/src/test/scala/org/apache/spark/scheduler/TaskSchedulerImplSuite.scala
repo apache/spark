@@ -129,8 +129,8 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     taskScheduler
   }
 
-  def setupHelper(): TaskSchedulerImpl = {
-    taskScheduler.initialize(new FakeSchedulerBackend)
+  def setupHelper(backend: SchedulerBackend = new FakeSchedulerBackend): TaskSchedulerImpl = {
+    taskScheduler.initialize(backend)
     // Need to initialize a DAGScheduler for the taskScheduler to use for callbacks.
     dagScheduler = new DAGScheduler(sc, taskScheduler) {
       override def taskStarted(task: Task[_], taskInfo: TaskInfo): Unit = {}
@@ -3035,6 +3035,97 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     taskScheduler.executorLost("executor0", ExecutorProcessLost("test"))
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3)
   }
+
+  for (coarseGrained <- Seq(true, false)) {
+    val backendName = if (coarseGrained) "coarse-grained backend" else "non-coarse-grained backend"
+    test(s"outstandingTasksForOtherWorkInProfile accounts for exclusions on $backendName") {
+      val clock = new ManualClock()
+      val scheduler = setupSchedulerForExclusionAccounting(coarseGrained, clock)
+      val tracker = scheduler.healthTrackerOpt.get
+      val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+      scheduler.submitTasks(FakeTask.createTaskSet(1, stageId = 0, stageAttemptId = 0))
+      val offers = IndexedSeq(WorkerOffer("executor0", "host0", 1))
+      assert(scheduler.resourceOffers(offers).flatten.size === 1)
+      assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
+
+      excludeExecutorForAccounting(scheduler)
+      val expected = if (coarseGrained) 0 else 1
+      assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === expected)
+
+      clock.advance(tracker.EXCLUDE_ON_FAILURE_TIMEOUT_MILLIS + 1)
+      scheduler.synchronized {
+        tracker.applyExcludeOnFailureTimeout()
+      }
+      assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
+    }
+  }
+
+  test("outstandingTasksForOtherWorkInProfile drops zombie tasks on excluded executors") {
+    val scheduler = setupSchedulerForExclusionAccounting(coarseGrained = true)
+    val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+    scheduler.submitTasks(FakeTask.createTaskSet(2, stageId = 0, stageAttemptId = 0))
+    val launched = scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 1)))
+      .flatten
+    assert(launched.size === 1)
+    val attempt = scheduler.taskSetManagerForAttempt(0, 0).get
+    attempt.suspend()
+    assert(attempt.isZombie && attempt.runningTasks === 1)
+    assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
+
+    excludeExecutorForAccounting(scheduler)
+    assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 0)
+  }
+
+  test("outstandingTasksForOtherWorkInProfile drops completed copies on excluded executors") {
+    val scheduler = setupSchedulerForExclusionAccounting(coarseGrained = true)
+    val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
+    scheduler.submitTasks(FakeTask.createTaskSet(2, stageId = 0, stageAttemptId = 0))
+    val launched = scheduler.resourceOffers(IndexedSeq(WorkerOffer("executor0", "host0", 1)))
+      .flatten
+    assert(launched.size === 1)
+    val copy = launched.head
+    val attempt = scheduler.taskSetManagerForAttempt(0, 0).get
+    scheduler.notifyPartitionCompletion(0, attempt.tasks(copy.index).partitionId)
+    eventually(timeout(10.seconds), interval(10.milliseconds)) {
+      assert(attempt.successful(copy.index))
+    }
+    assert(!attempt.isZombie && attempt.runningTasksSet.contains(copy.taskId))
+    assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 2)
+
+    excludeExecutorForAccounting(scheduler)
+    // Only the unlaunched partition still needs a counted slot.
+    assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
+  }
+
+  private def setupSchedulerForExclusionAccounting(
+      coarseGrained: Boolean,
+      clock: ManualClock = new ManualClock()): TaskSchedulerImpl = {
+    val conf = new SparkConf()
+      .set(config.CPUS_PER_TASK, BigDecimal(1))
+      .set(config.EXCLUDE_ON_FAILURE_ENABLED, true)
+      .set(config.EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+      .set(config.EXCLUDE_ON_FAILURE_KILL_ENABLED, false)
+      .set(config.SHUFFLE_SERVICE_ENABLED, false)
+    sc = new SparkContext("local", "TaskSchedulerImplSuite", conf)
+    val tracker = new HealthTracker(sc.listenerBus, sc.conf, None, clock)
+    taskScheduler = new TaskSchedulerImpl(sc, sc.conf.get(config.TASK_MAX_FAILURES))
+    // Supply offers directly without starting a coarse-grained backend or its RPC endpoint.
+    val backend = if (coarseGrained) {
+      mock[CoarseGrainedSchedulerBackend]
+    } else {
+      new FakeSchedulerBackend
+    }
+    setupHelper(backend)
+    taskScheduler.healthTrackerOpt = Some(tracker)
+    taskScheduler
+  }
+
+  private def excludeExecutorForAccounting(scheduler: TaskSchedulerImpl): Unit =
+    scheduler.synchronized {
+      val tracker = scheduler.healthTrackerOpt.get
+      tracker.updateExcludedForFetchFailure("host0", "executor0")
+      assert(tracker.isExecutorExcluded("executor0") && scheduler.isExecutorAlive("executor0"))
+    }
 
   test("SPARK-62875: outstandingTasksForOtherWorkInProfile leaves out only the tasks it would " +
       "have counted when an executor decommissions") {
