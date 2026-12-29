@@ -2444,6 +2444,25 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-63165: do not add bloom filter that looks up a file with TO_FILE") {
+    // A runtime filter's subquery would evaluate the creation side again, and look up its files
+    // again. No file is looked up here, as only the optimized plans are checked.
+    def lookup(column: String): String =
+      s"try_to_file(concat('file:///no/such/dir/', $column)).size"
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true",
+      SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000") {
+      val queries = Seq(
+        // In a filter of the creation side.
+        s"select * from bf1 join bf2 on bf1.c1 = bf2.c2 where ${lookup("bf2.a2")} = 62",
+        // In the key of the creation side, in the join condition.
+        s"select * from bf1 join bf2 on bf1.c1 = ${lookup("bf2.c2")} where bf2.a2 = 62",
+        "select * from bf1 join bf2 on bf1.c1 = bf2.c2 where bf2.a2 = 62")
+      assert(queries.map(q => getNumBloomFilters(sql(q).queryExecution.optimizedPlan)) ==
+        Seq(0, 0, 1))
+    }
+  }
+
   test("Support Left Semi join in row level runtime filters") {
     withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "32") {
