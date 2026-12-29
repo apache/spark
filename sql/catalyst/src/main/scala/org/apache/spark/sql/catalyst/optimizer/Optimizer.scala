@@ -37,9 +37,9 @@ import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, TreeNodeTag}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
+import org.apache.spark.sql.catalyst.util.{AUTO_GENERATED_ALIAS, TypeUtils, UnsafeRowUtils}
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
@@ -3296,9 +3296,11 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     // 1. All the expressions are part of window partitioning key. The expressions can be compound.
     // 2. Deterministic.
     // 3. Not throwable, if a predicate written before it stays up (see `splitPushable`).
+    // 4. Reads no partition column whose type holds an OBJECT and whose equal values can be
+    //    stored differently (see `pushablePartitionAttrs`).
     case filter @ Filter(condition, w: Window)
       if w.partitionSpec.forall(_.isInstanceOf[AttributeReference]) =>
-      val partitionAttrs = AttributeSet(w.partitionSpec.flatMap(_.references))
+      val partitionAttrs = pushablePartitionAttrs(w)
 
       val (pushDown, stayUp) = splitPushableConjuncts(condition) { cond =>
         cond.deterministic && cond.references.subsetOf(partitionAttrs)
@@ -3363,6 +3365,21 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       pushDownPredicate(filter, u.child, keepThrowableUp = canDropRows(u)) { predicate =>
         u.withNewChildren(Seq(Filter(predicate, u.child)))
       }
+  }
+
+  /**
+   * The columns that a condition may read to be moved below `window`: the partition columns,
+   * except those whose type holds an OBJECT, also as a user-defined type's storage, and also
+   * holds a FLOAT, a DOUBLE or a string with a non-binary collation anywhere in the type. Equal
+   * values of such a column can be stored differently, e.g. with `0.0` and `-0.0`, and a condition
+   * that tells them apart would remove only a part of a partition, which changes the results of
+   * the window functions for the other rows. Columns without an OBJECT, e.g. a DOUBLE, have the
+   * same problem, but conditions on them are moved as in released versions.
+   */
+  private[optimizer] def pushablePartitionAttrs(window: Window): AttributeSet = {
+    AttributeSet(window.partitionSpec.flatMap(_.references).filter { a =>
+      UnsafeRowUtils.equalValuesStoredAlike(a.dataType) || !TypeUtils.hasObjectType(a.dataType)
+    })
   }
 
   def canPushThrough(p: UnaryNode): Boolean = p match {
@@ -3832,7 +3849,7 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
         // inner when the filter rejects nulls. A semi or anti join outputs no lookup column.
         case LeftOuter | LeftSemi | LeftAnti => (Nil, Nil)
         case other =>
-          throw SparkException.internalError(s"Unexpected external lookup join type: $other")
+          throw QueryExecutionErrors.unexpectedExternalLookupJoinTypeError(other)
       }
       val pushed = leftFilterConditions ++ rightFilterConditionsToPush ++ newJoinConditions
       if (pushed.isEmpty) {
@@ -3859,7 +3876,7 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
         // fail, as ExprUtils.canEvaluateUnconditionally decides, and otherwise on the joined rows.
         case LeftOuter | LeftAnti => Nil
         case other =>
-          throw SparkException.internalError(s"Unexpected external lookup join type: $other")
+          throw QueryExecutionErrors.unexpectedExternalLookupJoinTypeError(other)
       }
       if (leftJoinConditionsToPush.isEmpty && rightJoinConditions.isEmpty) {
         j

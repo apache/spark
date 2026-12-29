@@ -1176,14 +1176,27 @@ class SparkSqlAstBuilder extends AstBuilder {
    * them here, as CREATE VIEW does. A cursor query binds its own markers at OPEN ... USING.
    */
   private def checkParameterMarkersInProcedureBody(tree: ParseTree): Unit = {
-    def walk(node: ParseTree): Unit = node match {
-      case _: DeclareCursorStatementContext =>
-      case c @ (_: PosParameterLiteralContext | _: NamedParameterLiteralContext) =>
-        val origin = withOrigin(c.asInstanceOf[ParserRuleContext]) { CurrentOrigin.get }
-        throw QueryParsingErrors.parameterMarkerNotAllowed(
-          "the body of CREATE PROCEDURE", origin)
-      case _ =>
-        (0 until node.getChildCount).foreach(i => walk(node.getChild(i)))
+    // Walk the tree with an explicit stack, not recursion, so that a deep body, such as a long
+    // AND/OR chain, cannot overflow the call stack. Children are pushed in reverse to visit them
+    // in order, so the first marker in the text is the one reported.
+    def walk(root: ParseTree): Unit = {
+      val stack = new java.util.ArrayDeque[ParseTree]()
+      stack.push(root)
+      while (!stack.isEmpty) {
+        stack.pop() match {
+          case _: DeclareCursorStatementContext =>
+          case c @ (_: PosParameterLiteralContext | _: NamedParameterLiteralContext) =>
+            val origin = withOrigin(c.asInstanceOf[ParserRuleContext]) { CurrentOrigin.get }
+            throw QueryParsingErrors.parameterMarkerNotAllowed(
+              "the body of CREATE PROCEDURE", origin)
+          case node =>
+            var i = node.getChildCount - 1
+            while (i >= 0) {
+              stack.push(node.getChild(i))
+              i -= 1
+            }
+        }
+      }
     }
     // The setting is read once for the statement, not at every node of the body.
     if (conf.legacyParameterSubstitutionConstantsOnly) {
