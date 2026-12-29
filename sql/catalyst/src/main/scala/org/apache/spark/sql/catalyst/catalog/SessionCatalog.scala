@@ -1803,6 +1803,15 @@ class SessionCatalog(
 
   // Procedures and functions share the metastore function namespace, but never resolve as
   // the other kind of routine. IF NOT EXISTS does not hide a cross-kind name collision.
+  //
+  // The kind check and the metastore call that follows it are not one atomic step: neither
+  // ExternalCatalog nor the Hive metastore has a drop, alter or create that is conditional on
+  // the stored class name, so concurrent DDL on the same name from sessions of other
+  // applications is not serialized. This holds for every statement that checks the kind of a
+  // stored routine first (CREATE, DROP and REPLACE of functions and of procedures), as it does
+  // for the existence checks of the other metastore objects, for example DROP TABLE of a view
+  // and of a table. If another session drops a routine and creates one of the other kind under
+  // the same name between the check and the call, the call acts on the new routine.
   private def routineKindConflict(
       name: FunctionIdentifier,
       newKind: String,
@@ -1935,7 +1944,8 @@ class SessionCatalog(
 
   /**
    * Reads the stored record of the name once and drops it when it is a procedure. Returns the
-   * record that was read and dropped, so that it can be put back unchanged.
+   * record that was read and dropped, so that it can be put back unchanged. The drop is not
+   * conditional on the record that was read: see the note on the kind check above.
    */
   private def dropStoredProcedure(db: String, name: String): Option[CatalogFunction] = {
     val stored = storedFunction(db, name).filter(f => StoredProcedure.isSQLProcedure(f.className))

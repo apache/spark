@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.catalog
 
+import java.util.Locale
+
 import com.fasterxml.jackson.annotation.JsonInclude.Include
 import com.fasterxml.jackson.core.{JsonFactory, JsonFactoryBuilder}
 import com.fasterxml.jackson.core.json.JsonWriteFeature
@@ -147,7 +149,8 @@ object UserDefinedFunction {
     blob.grouped(threshold).zipWithIndex.map { case (part, i) =>
       // Add a sequence number to the part and pad it to a given length.
       // E.g. 1 will become "001" if the given length is 3.
-      val index = s"%0${INDEX_LENGTH}d".format(i)
+      // The index is ASCII whatever the default locale is, which can format digits otherwise.
+      val index = s"%0${INDEX_LENGTH}d".formatLocal(Locale.ROOT, i)
       if (index.length > INDEX_LENGTH) {
         throw UserDefinedFunctionErrors.routinePropertyTooLarge(name.funcName)
       }

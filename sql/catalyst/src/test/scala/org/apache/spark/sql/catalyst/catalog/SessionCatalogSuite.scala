@@ -2016,6 +2016,26 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
     }
   }
 
+  test("the index of a stored part is ASCII whatever the default locale is") {
+    val procedure = StoredProcedureDefinition(FunctionIdentifier("locale_proc", Some("default")),
+      None, "BEGIN " + "SELECT 1; " * 1000 + "END", None, None, Map.empty, None, 1L)
+    val saved = java.util.Locale.getDefault
+    try {
+      // This locale formats digits as Arabic-Indic digits.
+      java.util.Locale.setDefault(new java.util.Locale.Builder().setLanguage("ar")
+        .setRegion("SA").setUnicodeLocaleKeyword("nu", "arab").build())
+      assert("%d".format(7).exists(_ > 127))
+      val raw = procedure.toCatalogFunction
+      assert(raw.resources.size > 1)
+      raw.resources.foreach { r =>
+        assert(r.uri.length <= 4000 && r.uri.forall(_ < 128))
+      }
+      assert(StoredProcedure.fromCatalogFunction(raw) == procedure)
+    } finally {
+      java.util.Locale.setDefault(saved)
+    }
+  }
+
   test("a procedure record that was stored with non-ASCII characters is still read") {
     val procedure = StoredProcedureDefinition(FunctionIdentifier("legacy_proc", Some("default")),
       None, s"BEGIN SELECT '$twoBytes$surrogatePair'; END", None, None, Map.empty, None, 1L)
