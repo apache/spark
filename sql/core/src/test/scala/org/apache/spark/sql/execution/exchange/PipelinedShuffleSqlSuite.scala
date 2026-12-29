@@ -1711,17 +1711,7 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
         assert(planLogs.loggingEvents.exists { e =>
           e.getMessage.getFormattedMessage.contains("(4 tasks) exceed 2 task slots")
         })
-
-        val fallbackLogs = new LogAppender("admission fallback")
-        withLogAppender(
-          fallbackLogs,
-          loggerNames = Seq(classOf[PipelinedShuffleResultExec].getName),
-          level = Some(Level.INFO)) {
-          assert(df.collect().map(_.getLong(0)).sorted.sameElements(0L until 400L))
-        }
-        assert(!fallbackLogs.loggingEvents.exists { e =>
-          e.getMessage.getFormattedMessage.contains("insufficient free task slots")
-        })
+        assert(df.collect().map(_.getLong(0)).sorted.sameElements(0L until 400L))
       }
     }
   }

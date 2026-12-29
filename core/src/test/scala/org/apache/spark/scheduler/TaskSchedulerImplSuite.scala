@@ -3060,8 +3060,21 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     }
   }
 
-  test("pipelined capacity falls back to total capacity on the local backend") {
-    setupScheduler(2, config.CPUS_PER_TASK.key -> "1")
+  test("pipelined capacity keeps an excluded executor's slots on the local backend") {
+    val conf = new SparkConf().setMaster("local[2]").setAppName("TaskSchedulerImplSuite")
+      .set(config.CPUS_PER_TASK, BigDecimal(1))
+      .set(config.EXCLUDE_ON_FAILURE_ENABLED, true)
+      .set(config.EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+      .set(config.SHUFFLE_SERVICE_ENABLED, false)
+    sc = new SparkContext(conf)
+    val scheduler = sc.taskScheduler.asInstanceOf[TaskSchedulerImpl]
+    scheduler.synchronized {
+      val tracker = scheduler.healthTrackerOpt.get
+      tracker.updateExcludedForFetchFailure("localhost", SparkContext.DRIVER_IDENTIFIER)
+      assert(tracker.isExecutorExcluded(SparkContext.DRIVER_IDENTIFIER))
+    }
+    // The outstanding-task count charges tasks on excluded executors for this backend, so its
+    // capacity must keep their slots too.
     val profile = sc.resourceProfileManager.defaultResourceProfile
     assert(sc.maxNumConcurrentTasksForPipelinedGroup(profile) === 2)
   }
