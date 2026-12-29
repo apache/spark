@@ -254,8 +254,9 @@ class FunctionResolution(
   }
 
   /**
-   * Reports the disabled OBJECT type for a call that found no function, if it would reach the
-   * constructor with the type enabled: lookups treat that builtin as absent while it is disabled.
+   * Reports the disabled OBJECT type for a call that found no function, if it would reach a
+   * builtin that needs the type (see `FunctionRegistry.isObjectFunction`) with the type enabled:
+   * lookups treat those builtins as absent while the type is disabled.
    */
   private[analysis] def checkObjectConstructorEnabled(nameParts: Seq[String]): Unit = {
     if (v1SessionCatalog.disabledObjectBuiltin(nameParts.last) &&

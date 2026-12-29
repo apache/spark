@@ -2233,7 +2233,7 @@
       },
       "INVALID_JSON_SCHEMA" : {
         "message" : [
-          "Input schema <schema> must be a struct, an array, a map or a variant."
+          "Input schema <schema> must be a struct, an object, an array, a map or a variant."
         ]
       },
       "INVALID_JSON_TABLE_PATH" : {
@@ -2835,6 +2835,14 @@
       "Found duplicate keys <keyColumn>."
     ],
     "sqlState" : "23505"
+  },
+  "DUPLICATE_PARTITION_DIRECTORIES" : {
+    "message" : [
+      "Cannot repair table <tableName> because directories <firstPath> and <secondPath> both map to partition <partitionSpec>.",
+      "Move the files into the first directory and remove the empty second directory before retrying.",
+      "If the first directory no longer exists, retry with MSCK REPAIR TABLE ... SYNC PARTITIONS."
+    ],
+    "sqlState" : "428FT"
   },
   "DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT" : {
     "message" : [
@@ -11090,6 +11098,11 @@
       "UPDATE_COLUMN_NULLABILITY" : {
         "message" : [
           "Update column nullability for MySQL and MS SQL Server."
+        ]
+      },
+      "WINDOW_PARTITION_BY_OBJECT" : {
+        "message" : [
+          "Cannot use expressions that contain OBJECT values in the PARTITION BY clause of a window, but the type of expression <expr> is <dataType>."
         ]
       },
       "WRITE_FOR_BINARY_SOURCE" : {
