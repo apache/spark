@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference,
 import org.apache.spark.sql.catalyst.expressions.codegen.GeneratePredicate
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.GenericArrayData
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.{JoinStateManagerStoreGenerator, SupportsEvictByCondition, SupportsEvictByTimestamp, SupportsIndexedKeys, SymmetricHashJoinStateManager}
@@ -1461,13 +1462,15 @@ class SymmetricHashJoinStateManagerEventTimeInValueSuite
     }
   }
 
-  test("SPARK-62163: V4 evicts keys whose nested row sorts before the default one") {
-    // The size of a nested row is stored in little-endian order: the one of the default key is 16,
-    // and the one of the long value 256, whose first byte is 0.
+  test("SPARK-62163: V4 evicts keys that sort before the default one") {
+    // The size of a nested row or an array is stored in little-endian order: the one of the default
+    // key is 16 or 8, and the one of the long value 256, whose first byte is 0.
     Seq[(DataType, Int => Any)](
       SqlObjectType(Array(StructField("s", StringType))) ->
-        (n => UTF8String.fromString("a" * n)),
-      new StructType().add("b", BinaryType) -> (n => Array.fill[Byte](n)(1))
+        (n => new GenericInternalRow(Array[Any](UTF8String.fromString("a" * n)))),
+      new StructType().add("b", BinaryType) ->
+        (n => new GenericInternalRow(Array[Any](Array.fill[Byte](n)(1)))),
+      ArrayType(LongType) -> (n => new GenericArrayData(Array.fill[Any](n / 8)(1L)))
     ).foreach { case (keyType, value) =>
       val attributes = toAttributes(new StructType().add("key", keyType)
         .add(StructField("time", IntegerType, metadata = watermarkMetadata)))
@@ -1475,7 +1478,7 @@ class SymmetricHashJoinStateManagerEventTimeInValueSuite
         val evictByTs = manager.asInstanceOf[SupportsEvictByTimestamp]
         val toKeyRow = UnsafeProjection.create(Array[DataType](keyType))
         val toValueRow = UnsafeProjection.create(attributes.map(_.dataType).toArray)
-        val keys = Seq(240, 1).map(n => new GenericInternalRow(Array[Any](value(n))))
+        val keys = Seq(240, 1).map(value)
         val keyRows = keys.map(k => toKeyRow(new GenericInternalRow(Array[Any](k))).copy())
         def append(times: Int*): Unit = for ((key, keyRow) <- keys.zip(keyRows); t <- times) {
           manager.append(
@@ -1490,6 +1493,10 @@ class SymmetricHashJoinStateManagerEventTimeInValueSuite
         keyRows.foreach(k => assert(times(k) === Seq(19, 21), keyType))
 
         append(20)
+        // The range is empty.
+        assert(evictByTs.evictByTimestamp(20, Some(20)) === 0, keyType)
+        assert(evictByTs.evictAndReturnByTimestamp(20, Some(20)).isEmpty, keyType)
+        keyRows.foreach(k => assert(times(k) === Seq(19, 20, 21), keyType))
         assert(evictByTs.evictByTimestamp(20, Some(19)) === 2, keyType)
         keyRows.foreach(k => assert(times(k) === Seq(19, 21), keyType))
       }

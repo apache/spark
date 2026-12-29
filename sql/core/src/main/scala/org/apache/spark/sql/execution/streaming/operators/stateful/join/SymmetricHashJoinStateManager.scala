@@ -209,7 +209,7 @@ trait SupportsEvictByTimestamp { self: SymmetricHashJoinStateManager =>
    * @param endTimestamp Inclusive upper bound: evicts entries with timestamp <= endTimestamp.
    * @param startTimestamp Exclusive lower bound. When provided, the caller guarantees that
    *   entries with timestamp <= startTimestamp were evicted already and no newly admitted rows
-   *   have timestamps <= startTimestamp, so the scan starts from startTimestamp + 1. `None`
+   *   have timestamps <= startTimestamp, so such entries are neither evicted nor counted. `None`
    *   scans all timestamps up to endTimestamp.
    */
   def evictByTimestamp(endTimestamp: Long, startTimestamp: Option[Long] = None): Long
@@ -222,8 +222,8 @@ trait SupportsEvictByTimestamp { self: SymmetricHashJoinStateManager =>
    * @param endTimestamp Inclusive upper bound: evicts entries with timestamp <= endTimestamp.
    * @param startTimestamp Exclusive lower bound. When provided, the caller guarantees that
    *   entries with timestamp <= startTimestamp were evicted already and no newly admitted rows
-   *   have timestamps <= startTimestamp, so the scan starts from startTimestamp + 1. `None`
-   *   scans all timestamps up to endTimestamp.
+   *   have timestamps <= startTimestamp, so such entries are neither evicted nor returned.
+   *   `None` scans all timestamps up to endTimestamp.
    */
   def evictAndReturnByTimestamp(
       endTimestamp: Long, startTimestamp: Option[Long] = None): Iterator[KeyToValuePair]
@@ -996,9 +996,10 @@ class SymmetricHashJoinStateManagerV4(
      * We need a full-schema row (not just the timestamp) because the encoder expects all
      * key columns to be present. Default values are used for the key fields.
      *
-     * The row does not sort before every stored key with the same timestamp: the encoding of a
-     * nested row, i.e. of a STRUCT or an OBJECT, includes its size in little-endian order. So a
-     * scan that starts at this row can miss keys with this timestamp, but none with a later one.
+     * The row does not sort before every stored key with the same timestamp: larger values of a
+     * STRUCT, OBJECT or ARRAY field, or of a CHAR field of 64 or more characters, can sort before
+     * it, see [[RangeScanBoundaryUtils]]. So a scan that starts at this row can miss keys with
+     * this timestamp, but none with a later one.
      */
     private def createScanBoundaryRow(timestamp: Long): UnsafeRow = {
       createKeyRow(defaultKey, timestamp).copy()
@@ -1019,9 +1020,9 @@ class SymmetricHashJoinStateManagerV4(
     def scanEvictedKeys(
         endTimestamp: Long,
         startTimestamp: Option[Long] = None): Iterator[EvictedKeysResult] = {
-      // If startTimestamp == Long.MaxValue, everything has already been evicted;
-      // nothing can match, so return immediately.
-      if (startTimestamp.contains(Long.MaxValue)) {
+      // The range to evict, (startTimestamp, endTimestamp], is empty, e.g. when the watermark did
+      // not advance or everything was evicted already, so return immediately.
+      if (startTimestamp.exists(_ >= endTimestamp)) {
         return Iterator.empty
       }
 
