@@ -72,11 +72,12 @@ private[spark] class TaskSetManager(
   val tasks = taskSet.tasks
 
   // A pipelined-group member reads/writes a transient shuffle that cannot be re-read in isolation,
-  // so a single task failure must fail the whole group (which fails the job, triggering a rerun)
-  // rather than be retried per-task. For such a task set we cap attempts at 1 and count every
-  // failure, including reasons that are normally not counted (e.g. executor loss). This is the
-  // native equivalent of the prototype's per-batch "any failure counts" behavior, keyed on the
-  // pipelined dependency (via TaskSet.isPipelined) rather than a job property.
+  // so a single task failure must fail the whole group (failing the job so a caller that supports
+  // replay can rerun from scratch) rather than be retried per-task. For such a task set we cap
+  // attempts at 1 and count every failure, including reasons that are normally not counted (e.g.
+  // executor loss). This is the native equivalent of the prototype's per-batch "any failure
+  // counts" behavior, keyed on the pipelined dependency (via TaskSet.isPipelined) rather than a
+  // job property.
   private val effectiveMaxTaskFailures = if (taskSet.isPipelined) 1 else maxTaskFailures
 
   private val isShuffleMapTasks = tasks(0).isInstanceOf[ShuffleMapTask]
@@ -190,6 +191,34 @@ private[spark] class TaskSetManager(
       runningTasksSet.count { tid =>
         val info = taskInfos(tid)
         executors.contains(info.executorId) && !successful(info.index)
+      }
+    }
+  }
+
+  /**
+   * The number of this task set's running task attempts on executors that satisfy `isAlive` (i.e.
+   * active, non-decommissioning executors whose slots are part of cluster capacity).
+   */
+  private[scheduler] def runningTasksOnAlive(isAlive: String => Boolean): Int = {
+    if (runningTasksSet.isEmpty) {
+      0
+    } else {
+      runningTasksSet.count(tid => isAlive(taskInfos(tid).executorId))
+    }
+  }
+
+  /**
+   * The number of this task set's running task attempts on executors that satisfy `isAlive` whose
+   * partition has already been marked successful (e.g. completed by another attempt while this
+   * copy still occupies a slot on an active executor).
+   */
+  private[scheduler] def succeededTasksRunningOnAlive(isAlive: String => Boolean): Int = {
+    if (tasksSuccessful == 0 || runningTasksSet.isEmpty) {
+      0
+    } else {
+      runningTasksSet.count { tid =>
+        val info = taskInfos(tid)
+        successful(info.index) && isAlive(info.executorId)
       }
     }
   }
@@ -1168,17 +1197,28 @@ private[spark] class TaskSetManager(
     emptyTaskInfoAccumulablesAndNotifyDagScheduler(tid, tasks(index), reason, null,
       accumUpdates, metricPeaks)
 
+    val pipelinedLoss = taskSet.isPipelined && (reason match {
+      case _: ExecutorLostFailure | _: ExecutorShutdownFailure | TaskResultLost => true
+      case _ => false
+    })
+    if (isZombie && pipelinedLoss) {
+      // A peer may have aborted the set while the getter was decoding this failure or
+      // fetching an indirect result. Preserve the loss without aborting the set again.
+      sched.recordPipelinedStageExecutorLoss(taskSet.stageId)
+    }
+
     // A pipelined-group member's transient shuffle cannot be recovered per-task: the rest of the
     // group has already exchanged part of the stream with this attempt, so retrying the task in
     // the same stage attempt could deliver rows twice (a producer) or wait for a stream that is
     // gone (a consumer). So every failure of a live pipelined attempt counts, even a reason that
     // is normally not counted -- executor loss not caused by the app, a kill (e.g.
-    // SparkContext.killTaskAttempt), or a denied commit -- and the first one fails the group; the
-    // caller reruns it as a fresh job. None of these is benign: a pipelined task runs a single
-    // attempt (a pipelined job rejects speculation, and a failure aborts the set rather than
-    // retrying the task), so there is no losing duplicate to forgive. The kills the scheduler
-    // itself sends when it fails, cancels, or finishes the job do not count: killAllTaskAttempts
-    // makes the set a zombie before they are reported. Non-pipelined sets are unchanged.
+    // SparkContext.killTaskAttempt), or a denied commit -- and the first one fails the group; a
+    // caller that supports replay reruns it as a fresh job. None of these is benign: a pipelined
+    // task runs a single attempt (a pipelined job rejects speculation, and a failure aborts the
+    // set rather than retrying the task), so there is no losing duplicate to forgive. The kills
+    // the scheduler itself sends when it fails, cancels, or finishes the job do not count:
+    // killAllTaskAttempts makes the set a zombie before they are reported. Non-pipelined sets are
+    // unchanged.
     val countTowardsTaskFailures = reason.countTowardsTaskFailures || taskSet.isPipelined
     if (!isZombie && countTowardsTaskFailures) {
       assert (null != failureReason)
@@ -1188,9 +1228,14 @@ private[spark] class TaskSetManager(
       if (numFailures(index) >= effectiveMaxTaskFailures) {
         logError(log"Task ${MDC(TASK_INDEX, index)} in stage " + taskSet.logId +
           log" failed ${MDC(MAX_ATTEMPTS, effectiveMaxTaskFailures)} times; aborting job")
-        abort("Task %d in stage %s failed %d times, most recent failure: %s\nDriver stacktrace:"
-          .format(index, taskSet.id, effectiveMaxTaskFailures, failureReasonString),
-          failureException)
+        val abortMessage =
+          "Task %d in stage %s failed %d times, most recent failure: %s\nDriver stacktrace:"
+            .format(index, taskSet.id, effectiveMaxTaskFailures, failureReasonString)
+        if (pipelinedLoss) {
+          abortOnPipelinedExecutorLoss(abortMessage)
+        } else {
+          abort(abortMessage, failureException)
+        }
         return
       }
     }
@@ -1205,6 +1250,11 @@ private[spark] class TaskSetManager(
     }
 
     maybeFinishTaskSet()
+  }
+
+  private[scheduler] def abortOnPipelinedExecutorLoss(message: String): Unit = {
+    sched.recordPipelinedStageExecutorLoss(taskSet.stageId)
+    abort(message, Some(new PipelinedGroupLostException(message)))
   }
 
   def abort(message: String, exception: Option[Throwable] = None): Unit = sched.synchronized {
@@ -1331,7 +1381,9 @@ private[spark] class TaskSetManager(
     while (iter2.hasNext) {
       val tid = iter2.next()
       val info = taskInfos(tid)
-      if (info.running) {
+      // A terminal status removes the attempt from runningTasksSet before the result getter
+      // updates TaskInfo. Let it finish: pipelined tasks have no stored map output to invalidate.
+      if (info.running && (!taskSet.isPipelined || runningTasksSet.contains(tid))) {
         val exitCausedByApp: Boolean = reason match {
           case ExecutorExited(_, false, _) => false
           case ExecutorKilled | ExecutorDecommission(_, _) => false

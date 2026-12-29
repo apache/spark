@@ -254,7 +254,7 @@ private class PythonExternalLookupReader(factory: PythonExternalLookupReaderFact
     ioLock.lock()
     try {
       if (closed.get()) {
-        throw SparkException.internalError("External lookup reader used after it was closed")
+        throw QueryExecutionErrors.externalLookupReaderClosedError()
       }
       ownerThread = Thread.currentThread()
       call

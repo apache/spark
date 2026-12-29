@@ -27,6 +27,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction._
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, ExpressionInfo, ScalarSubquery}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.StoredSqlText
@@ -238,6 +239,9 @@ object SQLFunction {
       val props = mapper.readValue(blob, classOf[Map[String, String]])
       fromProps(props, function.identifier, parser)
     } catch {
+      // The function uses a type, such as OBJECT, for which the parser reports that it is disabled
+      // in this session. The function is not corrupted.
+      case e: SparkException if e.getCondition == "FEATURE_NOT_ENABLED" => throw e
       case e: Exception =>
         throw new AnalysisException(
           errorClass = "CORRUPTED_CATALOG_FUNCTION",
@@ -256,6 +260,7 @@ object SQLFunction {
       val props = mapper.readValue(info.getUsage, classOf[Map[String, String]])
       fromProps(props, FunctionIdentifier(info.getName, Option(info.getDb)), parser)
     } catch {
+      case e: SparkException if e.getCondition == "FEATURE_NOT_ENABLED" => throw e
       case e: Exception =>
         throw new AnalysisException(
           errorClass = "CORRUPTED_CATALOG_FUNCTION",
@@ -308,14 +313,34 @@ object SQLFunction {
   }
 
   /**
-   * Binding to a parameter or declared result type is an assignment, not a user-written cast.
-   * The case sensitivity of `conf` decides whether the attribute names of an OBJECT match.
+   * Binds a value to a parameter or a declared result. This is an assignment, not a user-written
+   * cast: as for a variable, only an actual NULL in a nested field that is declared as NOT NULL
+   * fails. The case sensitivity of `conf` decides whether the attribute names of an OBJECT match.
+   *
+   * A query can answer from the type of a parameter or a result without evaluating it, e.g.
+   * `coalesce(s, named_struct('a', 1)).a IS NULL` if `a` is NOT NULL, and would then not run the
+   * check. So in a call, the nested values are nullable if the cast of `child` to `target` fails
+   * its type check in the cast's own eval mode. That is the case if the type of `child` allows a
+   * NULL that `target` does not, and also for a cast that the rules of its eval mode say can
+   * return a NULL there, such as STRING to INT in a function created with ANSI mode off. Other
+   * calls keep the declared type, which the stored schema of a view or a streaming state can
+   * depend on. This leaves one case in which such a query misses a NULL: a cast that returns NULL
+   * for a value that is not NULL, although the ANSI rules accept it for a NOT NULL field, such as
+   * STRING to INTERVAL.
+   *
+   * @param name the name of the parameter, function or result column, shown in the error
+   * @param isCall whether this is for a call, not for the validation of the function by CREATE
    */
-  private[sql] def bindingCast(
+  private[sql] def bindValue(
       child: Expression,
+      name: String,
       target: DataType,
-      conf: SQLConf = SQLConf.get): Cast = {
-    Cast.tagAssignment(Cast(child, target), Cast.BY_VARIABLE_ASSIGNMENT, conf)
+      conf: SQLConf = SQLConf.get,
+      isCall: Boolean = true): Expression = {
+    val nestedNullable = if (isCall) None else Some(false)
+    AssertNestedNotNull.assign(target, Seq(name), nestedNullable) { nullableTarget =>
+      Cast.tagAssignment(Cast(child, nullableTarget), Cast.BY_VARIABLE_ASSIGNMENT, conf)
+    }
   }
 
   /**
@@ -331,7 +356,7 @@ object SQLFunction {
     arguments ++ param.takeRight(param.size - arguments.size).map { field =>
       field.getDefault() match {
         case Some(default) =>
-          bindingCast(parseDefault(default, parser), field.dataType)
+          bindValue(parseDefault(default, parser), field.name, field.dataType)
         case None =>
           throw QueryCompilationErrors.wrongNumArgsError(
             functionName, param.size.toString, arguments.size)

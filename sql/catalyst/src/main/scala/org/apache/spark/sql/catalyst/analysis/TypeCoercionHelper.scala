@@ -289,6 +289,9 @@ abstract class TypeCoercionHelper {
           }
         case _ => None
       }
+    // Like a STRUCT, the result has no field metadata.
+    case (_: SqlObjectType, _: SqlObjectType) if DataType.equalsIgnoreFieldMetadata(t1, t2) =>
+      Some(DataType.withoutFieldMetadata(t1))
     case _ => None
   }
 
@@ -837,8 +840,7 @@ abstract class TypeCoercionHelper {
      * STRUCTs that are compared. Returns the comparison with both operands cast to the common type,
      * or None to leave the comparison unchanged (the type check then rejects a name/order
      * mismatch). The inserted casts carry the [[Cast.OBJECT_COMPARISON]] tag so only this path
-     * validates them; user-facing CAST between OBJECT types (SPARK-62168) stays rejected, unless
-     * they differ only in field metadata and in values that become nullable, also nested ones.
+     * validates them.
      */
     private def objectComparisonCasts(b: BinaryOperator): Option[Expression] = b match {
       case _: BinaryComparison if hasObject(b.left.dataType) && hasObject(b.right.dataType) =>
@@ -879,7 +881,13 @@ abstract class TypeCoercionHelper {
         }
       }
       (left, right) match {
-        case (SqlObjectType(l), SqlObjectType(r)) => commonFields(l, r).map(SqlObjectType(_))
+        case (SqlObjectType(l), SqlObjectType(r)) =>
+          // Names that only match by ignoring the case can belong to attributes at other positions.
+          if (Cast.haveSameNamesInOrder(l, r, SQLConf.get.caseSensitiveAnalysis)) {
+            commonFields(l, r).map(SqlObjectType(_))
+          } else {
+            None
+          }
         case (StructType(l), StructType(r)) if hasObject(left) && hasObject(right) =>
           commonFields(l, r).map(StructType(_))
         case (ArrayType(l, lNull), ArrayType(r, rNull)) if hasObject(l) && hasObject(r) =>

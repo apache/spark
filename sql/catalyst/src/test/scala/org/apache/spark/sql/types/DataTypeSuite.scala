@@ -55,6 +55,38 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     assert(first !== differentSqlType)
   }
 
+  test("SPARK-62184: comparisons of OBJECT types ignore only field metadata") {
+    val metadata = new MetadataBuilder().putString("comment", "c").build()
+    def struct(name: String, nullable: Boolean, metadata: Metadata): DataType =
+      StructType(Array(StructField(name, IntegerType, nullable, metadata)))
+    def obj(name: String, nullable: Boolean, metadata: Metadata): DataType =
+      SqlObjectType(Array(StructField(name, IntegerType, nullable, metadata)))
+    def inObject(dt: DataType): DataType = SqlObjectType(Array(StructField("n", dt)))
+    val wrappers = Seq[DataType => DataType](
+      identity, inObject, dt => ArrayType(dt), dt => MapType(StringType, dt),
+      dt => inObject(ArrayType(dt)))
+    val comparisons = Seq[(DataType, DataType) => Boolean](
+      DataType.equalsIgnoreNullability,
+      DataType.equalsIgnoreCaseAndNullability,
+      DataType.equalsIgnoreCompatibleNullability,
+      DataType.equalsStructurally(_, _, ignoreNullability = true),
+      DataType.equalsStructurally(_, _, ignoreNullability = false))
+    val cases = wrappers.map(w => (n: String, b: Boolean, m: Metadata) => w(obj(n, b, m))) :+
+      ((n: String, b: Boolean, m: Metadata) => inObject(struct(n, b, m)))
+    for (dt <- cases; compare <- comparisons) {
+      val from = dt("a", true, Metadata.empty)
+      assert(from !== dt("a", true, metadata))
+      assert(compare(from, dt("a", true, metadata)), from)
+      // The names and the nullability must match, also those of a STRUCT in an OBJECT.
+      assert(!compare(from, dt("b", true, Metadata.empty)), from)
+      assert(!compare(from, dt("A", true, Metadata.empty)), from)
+      assert(!compare(from, dt("a", false, Metadata.empty)), from)
+    }
+    val (left, right) = (obj("a", true, metadata), obj("a", true, Metadata.empty))
+    assert(StructType.unionLikeMerge(left, right) === left)
+    assert(StructType.unionLikeMerge(right, left) === right)
+  }
+
   test("construct an ArrayType") {
     val array = ArrayType(StringType)
 
@@ -65,6 +97,40 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     val map = MapType(StringType, IntegerType)
 
     assert(MapType(StringType, IntegerType, true) === map)
+  }
+
+  test("SPARK-63364: merge OBJECT types that differ in nullability") {
+    def objectType(name: String, nullable: Boolean, innerNullable: Boolean): DataType =
+      SqlObjectType(Array(
+        StructField(name, IntegerType, nullable),
+        StructField("s", new StructType().add("i", IntegerType, innerNullable), !nullable)))
+    val left = objectType("a", nullable = true, innerNullable = false)
+    val right = objectType("a", nullable = false, innerNullable = true)
+    val merged = SqlObjectType(Array(
+      StructField("a", IntegerType), StructField("s", new StructType().add("i", IntegerType))))
+    assert(StructType.unionLikeMerge(left, right) === merged)
+    assert(StructType.unionLikeMerge(ArrayType(left, false), ArrayType(right, false)) ===
+      ArrayType(merged, false))
+    intercept[SparkException] {
+      StructType.unionLikeMerge(left, objectType("b", nullable = true, innerNullable = false))
+    }
+    // Nested types inside the attributes are merged, too.
+    Seq[(DataType, Boolean) => DataType](
+      ArrayType(_, _),
+      MapType(StringType, _, _),
+      (dt, nullable) => MapType(dt, StringType, nullable),
+      (dt, nullable) => SqlObjectType(Array(StructField("o", dt, nullable)))
+    ).foreach { nest =>
+      def nested(dt: DataType, nullable: Boolean): DataType =
+        SqlObjectType(Array(StructField("n", nest(dt, nullable), nullable = false)))
+      val (l, r) = (nested(left, nullable = false), nested(right, nullable = true))
+      assert(StructType.unionLikeMerge(l, r) === nested(merged, nullable = true))
+      assert(StructType.unionLikeMerge(r, l) === nested(merged, nullable = true))
+    }
+    // Equal types are not merged by name, which fails for names that differ only in case.
+    val equal = SqlObjectType(
+      Array(StructField("s", new StructType().add("x", IntegerType).add("X", StringType))))
+    assert(StructType.merge(equal, equal, caseSensitive = false) === equal)
   }
 
   test("construct a SqlObjectType") {

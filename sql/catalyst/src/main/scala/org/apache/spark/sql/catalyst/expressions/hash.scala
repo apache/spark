@@ -868,9 +868,7 @@ abstract class InterpretedHashFunction {
         result
 
       case struct: InternalRow =>
-        val types: Array[DataType] = dataType match {
-          case udt: UserDefinedType[_] =>
-            udt.sqlType.asInstanceOf[StructType].map(_.dataType).toArray
+        val types: Array[DataType] = UserDefinedType.sqlType(dataType) match {
           case StructLike(fields) => fields.map(_.dataType)
           // FILE is not comparable, so its values cannot be hashed.
           case ft: FileType => throw QueryExecutionErrors.unsupportedDataTypeError(ft)
@@ -1410,9 +1408,7 @@ object HiveHashFunction extends InterpretedHashFunction {
         result
 
       case struct: InternalRow =>
-        val types: Array[DataType] = dataType match {
-          case udt: UserDefinedType[_] =>
-            udt.sqlType.asInstanceOf[StructType].map(_.dataType).toArray
+        val types: Array[DataType] = UserDefinedType.sqlType(dataType) match {
           case StructLike(fields) => fields.map(_.dataType)
           // FILE is not comparable, so its values cannot be hashed.
           case ft: FileType => throw QueryExecutionErrors.unsupportedDataTypeError(ft)
