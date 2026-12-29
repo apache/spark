@@ -29,7 +29,8 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution._
-import org.apache.spark.sql.execution.adaptive.{ShuffleQueryStageExec, TableCacheQueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, ResultQueryStageExec,
+  ShuffleQueryStageExec, TableCacheQueryStageExec}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
@@ -1101,14 +1102,16 @@ case class EnsureRequirements(
    * Whether every run of `plan` computes the same rows. `SparkPlan.deterministic` checks the
    * expressions and children of each node only, so it does not see the plan a cached scan computes
    * on a cache miss, whether the scan stands alone or in a table cache stage. A cached plan that
-   * runs adaptively needs no case: `AdaptiveSparkPlanExec` reports no keyed partitioning, so the
-   * scan over it is never a side to replicate.
+   * runs adaptively is a leaf too: once final, the scan reports the partitioning of its result
+   * stage, so look into the adaptive plan and into that stage.
    */
   private def readsDeterministically(plan: SparkPlan): Boolean = plan match {
     case scan: InMemoryTableScanExec =>
       scan.expressions.forall(_.deterministic) &&
         readsDeterministically(scan.relation.cachedPlan)
     case stage: TableCacheQueryStageExec => readsDeterministically(stage.plan)
+    case adaptive: AdaptiveSparkPlanExec => readsDeterministically(adaptive.executedPlan)
+    case result: ResultQueryStageExec => readsDeterministically(result.plan)
     case _ =>
       plan.expressions.forall(_.deterministic) && plan.children.forall(readsDeterministically)
   }
