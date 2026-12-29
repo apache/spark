@@ -938,9 +938,16 @@ class CoarseGrainedSchedulerBackend(protected val scheduler: TaskSchedulerImpl, 
     countConcurrentTasks(rp, (_, _) => true)
   }
 
-  private[scheduler] def maxNumConcurrentTasksForPipelinedGroup(rp: ResourceProfile): Int =
+  override private[spark] def pipelinedCapacityExcludesFailedExecutors: Boolean = true
+
+  override private[spark] def maxNumConcurrentTasksForPipelinedGroup(
+      rp: ResourceProfile,
+      refreshExclusions: Boolean): Int =
     // The exclusion check requires the task scheduler lock as well as the backend lock.
     withLock {
+      if (refreshExclusions) {
+        scheduler.healthTrackerOpt.foreach(_.applyExcludeOnFailureTimeout())
+      }
       countConcurrentTasks(rp, (id, host) => !scheduler.isExecutorExcludedForApplication(id, host))
     }
 

@@ -1666,6 +1666,66 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
     }
   }
 
+  test("planning does not count the slots of an executor excluded on failure") {
+    val exclusionConf = Map(
+      config.EXCLUDE_ON_FAILURE_ENABLED.key -> "true",
+      config.EXCLUDE_ON_FAILURE_KILL_ENABLED.key -> "false",
+      config.MAX_TASK_ATTEMPTS_PER_EXECUTOR.key -> "1",
+      config.MAX_TASK_ATTEMPTS_PER_NODE.key -> "2",
+      config.MAX_FAILURES_PER_EXEC.key -> "1",
+      config.MAX_FAILED_EXEC_PER_NODE.key -> "2",
+      config.TASK_MAX_FAILURES.key -> "4")
+    withCluster(2, exclusionConf) { spark =>
+      withTempDir { dir =>
+        import spark.implicits._
+        val sc = spark.sparkContext
+        val profile = sc.resourceProfileManager.defaultResourceProfile
+
+        // The retry succeeds on the other executor, making the failure count toward application
+        // exclusion once the task set succeeds. The excluded executor stays registered.
+        val marker = dir.toPath.resolve("failed-executor").toString
+        sc.parallelize(0 until 2, 2).foreach { _ =>
+          val tc = TaskContext.get()
+          if (tc.partitionId() == 0 && tc.attemptNumber() == 0) {
+            Files.writeString(Path.of(marker), SparkEnv.get.executorId)
+            throw new IllegalStateException("injected task failure")
+          }
+        }
+        val excludedExecutor = Files.readString(Path.of(marker)).trim
+        sc.listenerBus.waitUntilEmpty(30000)
+        assert(sc.statusStore.executorList(true).exists { e =>
+          e.id == excludedExecutor && e.isExcluded
+        })
+        assert(sc.maxNumConcurrentTasks(profile) == 4)
+
+        // One producer and one consumer stage of width 2 need 4 slots, but only 2 accept tasks.
+        val df = spark.range(0, 400, 1, 2).toDF().repartition(2, $"id")
+        val planLogs = new LogAppender("plan-time capacity")
+        planLogs.setThreshold(Level.DEBUG)
+        withLogAppender(
+          planLogs,
+          loggerNames = Seq(classOf[DistributedPipelinedShuffle].getName),
+          level = Some(Level.DEBUG)) {
+          assert(!df.queryExecution.executedPlan.isInstanceOf[PipelinedShuffleResultExec])
+        }
+        assert(planLogs.loggingEvents.exists { e =>
+          e.getMessage.getFormattedMessage.contains("(4 tasks) exceed 2 task slots")
+        })
+
+        val fallbackLogs = new LogAppender("admission fallback")
+        withLogAppender(
+          fallbackLogs,
+          loggerNames = Seq(classOf[PipelinedShuffleResultExec].getName),
+          level = Some(Level.INFO)) {
+          assert(df.collect().map(_.getLong(0)).sorted.sameElements(0L until 400L))
+        }
+        assert(!fallbackLogs.loggingEvents.exists { e =>
+          e.getMessage.getFormattedMessage.contains("insufficient free task slots")
+        })
+      }
+    }
+  }
+
   test("file splits are computed at execution time when parallelism increases after planning") {
     withCluster(2) { spark =>
       withTempDir { dir =>

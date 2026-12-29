@@ -81,7 +81,8 @@ private[sql] object PipelinedShuffleEligibility extends Logging {
 
   def capacityRejectionReason(plan: SparkPlan, widths: Seq[Int]): Option[String] = {
     val sc = plan.session.sparkContext
-    val slots = sc.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile)
+    val slots = sc.maxNumConcurrentTasksForPipelinedGroup(
+      sc.resourceProfileManager.defaultResourceProfile)
     val demand = widths.map(_.toLong).sum
     if (!widths.forall(_ > 0)) {
       Some(s"non-positive stage width in [${widths.mkString(", ")}]")

@@ -946,6 +946,34 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
     }
   }
 
+  test("pipelined capacity for planning restores slots after a node exclusion expires") {
+    val conf = new SparkConf()
+      .set(EXCLUDE_ON_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_KILL_ENABLED, false)
+      .set(SHUFFLE_SERVICE_ENABLED, true)
+    val backend = createDecommissionBackend(conf)
+    registerDecommissionExecutor(backend, "1")
+    registerDecommissionExecutor(backend, "2")
+    registerDecommissionExecutor(backend, "3", host = "other-host")
+    val scheduler = backend.taskScheduler
+    val profile = sc.resourceProfileManager.defaultResourceProfile
+    scheduler.synchronized {
+      val tracker = scheduler.healthTrackerOpt.get
+      tracker.updateExcludedForFetchFailure("localhost", "1")
+      assert(tracker.isNodeExcluded("localhost"))
+      assert(!tracker.isExecutorExcluded("2"))
+    }
+
+    assert(sc.maxNumConcurrentTasks(profile) === 3)
+    assert(sc.maxNumConcurrentTasksForPipelinedGroup(profile) === 1)
+
+    // This backend does not revive offers automatically, so planning has to expire the exclusion.
+    scheduler.exclusionClock.advance(
+      scheduler.healthTrackerOpt.get.EXCLUDE_ON_FAILURE_TIMEOUT_MILLIS + 1)
+    assert(sc.maxNumConcurrentTasksForPipelinedGroup(profile) === 3)
+  }
+
   test("pipelined slot check: an expired exclusion is cleared at admission") {
     val conf = new SparkConf()
       .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
@@ -1535,11 +1563,12 @@ private class DecommissionTestSchedulerBackend(
   @volatile var beforeDecommission: (Seq[String], Boolean, Boolean) => Unit = (_, _, _) => ()
   @volatile var heldSchedulerLockForPipelinedCapacity = false
 
-  override private[scheduler] def maxNumConcurrentTasksForPipelinedGroup(
-      rp: ResourceProfile): Int = {
+  override private[spark] def maxNumConcurrentTasksForPipelinedGroup(
+      rp: ResourceProfile,
+      refreshExclusions: Boolean): Int = {
     // Record the state before the real capacity method takes its own locks.
     heldSchedulerLockForPipelinedCapacity = Thread.holdsLock(taskScheduler)
-    super.maxNumConcurrentTasksForPipelinedGroup(rp)
+    super.maxNumConcurrentTasksForPipelinedGroup(rp, refreshExclusions)
   }
 
   // Tests drive the real offer paths explicitly, without periodic or scheduler-triggered offers.

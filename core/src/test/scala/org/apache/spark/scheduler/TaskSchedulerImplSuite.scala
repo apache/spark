@@ -3060,6 +3060,12 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     }
   }
 
+  test("pipelined capacity falls back to total capacity on the local backend") {
+    setupScheduler(2, config.CPUS_PER_TASK.key -> "1")
+    val profile = sc.resourceProfileManager.defaultResourceProfile
+    assert(sc.maxNumConcurrentTasksForPipelinedGroup(profile) === 2)
+  }
+
   test("outstandingTasksForOtherWorkInProfile drops zombie tasks on excluded executors") {
     val scheduler = setupSchedulerForExclusionAccounting(coarseGrained = true)
     val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
@@ -3111,7 +3117,9 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     taskScheduler = new TaskSchedulerImpl(sc, sc.conf.get(config.TASK_MAX_FAILURES))
     // Supply offers directly without starting a coarse-grained backend or its RPC endpoint.
     val backend = if (coarseGrained) {
-      mock[CoarseGrainedSchedulerBackend]
+      val backend = mock[CoarseGrainedSchedulerBackend]
+      when(backend.pipelinedCapacityExcludesFailedExecutors).thenReturn(true)
+      backend
     } else {
       new FakeSchedulerBackend
     }
