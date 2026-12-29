@@ -19,7 +19,6 @@ package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{Alias, VariableReference}
-import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_ATTRIBUTE
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{containsExplicitDefaultColumn, getDefaultValueExprOrNullLit, isExplicitDefaultColumn}
@@ -83,8 +82,7 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
       val expectedQuerySchema = s.targetVariables.map {
         case v: VariableReference =>
           // The assignment to the variable checks the nested NOT NULL fields.
-          val dataType = AssertNestedNotNull.withNullableFields(v.dataType)
-          StructField(v.identifier.name, dataType, v.nullable)
+          StructField(v.identifier.name, v.dataType.asNullable, v.nullable)
             .withCurrentDefaultValue(v.varDef.defaultValueSQL)
       }
       // We match the query schema with the SET variable schema by position. If the n-th

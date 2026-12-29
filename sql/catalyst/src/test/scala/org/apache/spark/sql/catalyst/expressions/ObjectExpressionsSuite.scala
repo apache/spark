@@ -382,8 +382,7 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       .add("a", ArrayType(new StructType().add("x", IntegerType, nullable = false)))
       .add("m", MapType(StringType, ArrayType(IntegerType, containsNull = false)))
       .add("k", MapType(new StructType().add("x", IntegerType, nullable = false), IntegerType))
-    val nullableTarget = AssertNestedNotNull.withNullableFields(target)
-    assert(nullableTarget == target.asNullable)
+    val nullableTarget = target.asNullable
 
     def assertNotNull(value: Any): Expression = {
       val literal = Literal.create(value, nullableTarget)
@@ -411,6 +410,32 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     // Nothing to check
     val nullable = Literal.create(Row(1), new StructType().add("i", IntegerType))
     assert(AssertNestedNotNull.assign(nullable.dataType, Nil)(_ => nullable) eq nullable)
+  }
+
+  test("SPARK-62181: AssertNestedNotNull checks the attributes of an OBJECT") {
+    def objectType(dataType: DataType): SqlObjectType =
+      SqlObjectType(Array(StructField("x", dataType, nullable = false)))
+    // Each type has the NOT NULL attribute `x` or field `f` at a different place.
+    val integer = objectType(IntegerType)
+    val struct = new StructType().add("f", IntegerType, nullable = false)
+    Seq[(DataType, Any => Any, String)](
+      (integer, x => Row(x), "x"),
+      (objectType(integer), x => Row(Row(x)), "x\nx"),
+      (objectType(struct), x => Row(Row(x)), "x\nf"),
+      (objectType(ArrayType(integer)), x => Row(Seq(null, Row(x))), "x\nelement\nx"),
+      (ArrayType(integer), x => Seq(Row(x)), "element\nx"),
+      (MapType(integer, StringType), x => Map(Row(x) -> null), "key\nx"),
+      (new StructType().add("m", MapType(StringType, integer)), x => Row(Map("k" -> Row(x))),
+        "m\nvalue\nx")
+    ).foreach { case (target, value, path) =>
+      def assign(value: Any): Expression =
+        AssertNestedNotNull.assign(target, Seq("v"))(Literal.create(value, _))
+      Seq(null, value(1)).foreach { v =>
+        assert(assign(v).dataType == target)
+        checkEvaluation(assign(v), CatalystTypeConverters.createToCatalystConverter(target)(v))
+      }
+      checkExceptionInExpression[SparkRuntimeException](assign(value(null)), s"\nv\n$path\n")
+    }
   }
 
   test("SPARK-23591: EncodeUsingSerializer should support interpreted execution") {

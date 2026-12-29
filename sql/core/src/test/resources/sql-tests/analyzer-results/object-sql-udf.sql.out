@@ -828,52 +828,46 @@ CreateSQLFunctionCommand spark_catalog.default.obj_nn_param, o OBJECT<a INT NOT 
 SELECT obj_nn_param(object('a', 1)), obj_nn_param(NULL)
 -- !query analysis
 Project [spark_catalog.default.obj_nn_param(o#x) AS spark_catalog.default.obj_nn_param(object(a, 1))#x, spark_catalog.default.obj_nn_param(o#x) AS spark_catalog.default.obj_nn_param(NULL)#x]
-+- Project [cast(object(a, 1) as object<a:int>) AS o#x, cast(null as object<a:int>) AS o#x]
++- Project [assertnestednotnull(cast(object(a, 1) as object<a:int>)) AS o#x, assertnestednotnull(cast(null as object<a:int>)) AS o#x]
    +- OneRowRelation
 
 
 -- !query
-CREATE FUNCTION obj_nn_bad(x INT) RETURNS OBJECT<a INT NOT NULL> RETURN object('a', x)
+CREATE FUNCTION obj_nn_check(x INT) RETURNS OBJECT<a INT NOT NULL> RETURN object('a', x)
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"object(a, x)\"",
-    "srcType" : "\"OBJECT<a: INT>\"",
-    "targetType" : "\"OBJECT<a: INT NOT NULL>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 86,
-    "fragment" : "CREATE FUNCTION obj_nn_bad(x INT) RETURNS OBJECT<a INT NOT NULL> RETURN object('a', x)"
-  } ]
-}
+CreateSQLFunctionCommand spark_catalog.default.obj_nn_check, x INT, OBJECT<a INT NOT NULL>, object('a', x), false, false, false, false
 
 
 -- !query
-SELECT obj_nn_param(object('a', n)) FROM testcat.obj_t
+SELECT id, obj_nn_check(n), obj_nn_param(object('a', n)) FROM testcat.obj_t
+  WHERE id <> 2 ORDER BY id
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"object(a, outer(testcat.obj_t.n))\"",
-    "srcType" : "\"OBJECT<a: INT>\"",
-    "targetType" : "\"OBJECT<a: INT NOT NULL>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 35,
-    "fragment" : "obj_nn_param(object('a', n))"
-  } ]
-}
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x, spark_catalog.default.obj_nn_check(x#x) AS spark_catalog.default.obj_nn_check(n)#x, spark_catalog.default.obj_nn_param(o#x) AS spark_catalog.default.obj_nn_param(object(a, n))#x]
+   +- Project [id#x, n#x, nn#x, o#x, cast(n#x as int) AS x#x, assertnestednotnull(cast(object(a, n#x) as object<a:int>)) AS o#x]
+      +- Filter NOT (id#x = 2)
+         +- SubqueryAlias testcat.obj_t
+            +- RelationV2[id#x, n#x, nn#x, o#x] testcat.obj_t
+
+
+-- !query
+SELECT obj_nn_check(n) FROM testcat.obj_t WHERE id = 2
+-- !query analysis
+Project [spark_catalog.default.obj_nn_check(x#x) AS spark_catalog.default.obj_nn_check(n)#x]
++- Project [id#x, n#x, nn#x, o#x, cast(n#x as int) AS x#x]
+   +- Filter (id#x = 2)
+      +- SubqueryAlias testcat.obj_t
+         +- RelationV2[id#x, n#x, nn#x, o#x] testcat.obj_t
+
+
+-- !query
+SELECT obj_nn_param(object('a', n)) FROM testcat.obj_t WHERE id = 2
+-- !query analysis
+Project [spark_catalog.default.obj_nn_param(o#x) AS spark_catalog.default.obj_nn_param(object(a, n))#x]
++- Project [id#x, n#x, nn#x, o#x, assertnestednotnull(cast(object(a, n#x) as object<a:int>)) AS o#x]
+   +- Filter (id#x = 2)
+      +- SubqueryAlias testcat.obj_t
+         +- RelationV2[id#x, n#x, nn#x, o#x] testcat.obj_t
 
 
 -- !query
@@ -1441,6 +1435,12 @@ DropFunctionCommand spark_catalog.default.obj_nn_null, false, false
 DROP FUNCTION obj_nn_param
 -- !query analysis
 DropFunctionCommand spark_catalog.default.obj_nn_param, false, false
+
+
+-- !query
+DROP FUNCTION obj_nn_check
+-- !query analysis
+DropFunctionCommand spark_catalog.default.obj_nn_check, false, false
 
 
 -- !query

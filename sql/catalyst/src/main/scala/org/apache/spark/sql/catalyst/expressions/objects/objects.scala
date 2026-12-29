@@ -2019,8 +2019,7 @@ case class AssertNotNull(child: Expression, walkedTypePath: Seq[String] = Nil)
 /**
  * Checks that a value has no NULL in a nested field, array element or map value that `target`
  * declares as NOT NULL. It is what [[AssertNotNull]] is for the value itself, which may be NULL
- * here. The attributes of an OBJECT are not checked: whether they can be assigned depends on their
- * types only.
+ * here. The attributes of an OBJECT are nested fields, too.
  *
  * @param target a type that differs from the one of `child` only in nullability and field names
  * @param path the name of the value, shown in the error in front of the name of the field
@@ -2044,7 +2043,7 @@ case class AssertNestedNotNull(
   override lazy val dataType: DataType = {
     // The child can be replaced by one that is not resolved yet, e.g. the default of a parameter.
     if (nestedNullable.getOrElse(child.resolved && !isAssignable)) {
-      AssertNestedNotNull.withNullableFields(checkedType)
+      checkedType.asNullable
     } else {
       checkedType
     }
@@ -2103,7 +2102,14 @@ case class AssertNestedNotNull(
     case c: Cast if !c.isTryCast && Cast.neverAddsNestedNull(c.child.dataType, checkedType) =>
       val cast = castToCheckedType(c)
       // An ANSI cast can be stricter, e.g. for a VARIANT field.
-      if (cast.checkInputDataTypes().isSuccess) cast else this
+      if (!cast.checkInputDataTypes().isSuccess) {
+        this
+      } else if (dataType == checkedType) {
+        cast
+      } else {
+        // Keep the type, as OBJECT types that differ in nullability do not match in the parent.
+        c
+      }
     case _ => this
   }
 
@@ -2136,7 +2142,7 @@ object AssertNestedNotNull {
       path: Seq[String],
       nestedNullable: Option[Boolean] = Some(false))(
       convert: DataType => Expression): Expression = {
-    val nullableTarget = withNullableFields(target)
+    val nullableTarget = target.asNullable
     val converted = convert(nullableTarget)
     if (nullableTarget == target) {
       converted
@@ -2145,25 +2151,17 @@ object AssertNestedNotNull {
     }
   }
 
-  /** Makes all nested values nullable, except for those in an OBJECT or a UDT. */
-  def withNullableFields(dataType: DataType): DataType = dataType match {
-    case StructType(fields) =>
-      StructType(fields.map { f =>
-        f.copy(dataType = withNullableFields(f.dataType), nullable = true)
-      })
-    case ArrayType(elementType, _) =>
-      ArrayType(withNullableFields(elementType), containsNull = true)
-    case MapType(keyType, valueType, _) =>
-      MapType(withNullableFields(keyType), withNullableFields(valueType), valueContainsNull = true)
-    case other => other
-  }
-
   private def withNullabilityOf(from: DataType, target: DataType): DataType = {
+    def withFieldNullability(
+        fromFields: Array[StructField], targetFields: Array[StructField]): Array[StructField] =
+      fromFields.zip(targetFields).map { case (f, t) =>
+        f.copy(dataType = withNullabilityOf(f.dataType, t.dataType), nullable = t.nullable)
+      }
     (from, target) match {
       case (StructType(fromFields), StructType(targetFields)) =>
-        StructType(fromFields.zip(targetFields).map { case (f, t) =>
-          f.copy(dataType = withNullabilityOf(f.dataType, t.dataType), nullable = t.nullable)
-        })
+        StructType(withFieldNullability(fromFields, targetFields))
+      case (SqlObjectType(fromFields), SqlObjectType(targetFields)) =>
+        SqlObjectType(withFieldNullability(fromFields, targetFields))
       case (ArrayType(f, _), ArrayType(t, containsNull)) =>
         ArrayType(withNullabilityOf(f, t), containsNull)
       case (MapType(fromKey, fromValue, _), MapType(targetKey, targetValue, containsNull)) =>
@@ -2176,7 +2174,7 @@ object AssertNestedNotNull {
   /** Returns the check for a value of type `dataType` that is not NULL, if it needs one. */
   private def checker(dataType: DataType, path: Seq[String]): Option[Any => Unit] = {
     dataType match {
-      case StructType(fields) =>
+      case StructLike(fields) =>
         val checks = fields.zipWithIndex.flatMap { case (f, i) =>
           slotChecker(f.dataType, f.nullable, path :+ f.name).map(check => (i, check))
         }

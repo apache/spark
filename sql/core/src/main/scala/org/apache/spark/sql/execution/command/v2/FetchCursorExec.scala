@@ -173,7 +173,7 @@ case class FetchCursorExec(
     } else {
       val cast = Cast(
         Literal(sourceValue, source.dataType),
-        AssertNestedNotNull.withNullableFields(targetType),
+        targetType.asNullable,
         Option(session.sessionState.conf.sessionLocalTimeZone),
         ansiEnabled = true)
       // FETCH evaluates casts directly, bypassing the analyzer's assignment checks.
