@@ -315,6 +315,17 @@ select try_validate_utf8('');
 select try_validate_utf8('abc');
 select try_validate_utf8(x'80');
 
+-- utf8 string validation on binary input
+select is_valid_utf8(x''), is_valid_utf8(x'616263'), is_valid_utf8(x'61C262');
+select is_valid_utf8(cast(null as binary));
+select make_valid_utf8(x''), make_valid_utf8(x'616263'), make_valid_utf8(x'61C262');
+select make_valid_utf8(cast(null as binary));
+select validate_utf8(x''), validate_utf8(x'616263');
+select validate_utf8(x'61C262');
+select validate_utf8(cast(null as binary));
+select try_validate_utf8(x''), try_validate_utf8(x'616263'), try_validate_utf8(x'61C262');
+select try_validate_utf8(cast(null as binary));
+
 -- quote
 select quote('Spark');
 select quote("Don't");

@@ -1787,7 +1787,7 @@ Project [is_valid_utf8(abc) AS is_valid_utf8(abc)#x]
 -- !query
 select is_valid_utf8(x'80')
 -- !query analysis
-Project [is_valid_utf8(cast(0x80 as string)) AS is_valid_utf8(X'80')#x]
+Project [is_valid_utf8(0x80) AS is_valid_utf8(X'80')#x]
 +- OneRowRelation
 
 
@@ -1808,7 +1808,7 @@ Project [make_valid_utf8(abc) AS make_valid_utf8(abc)#x]
 -- !query
 select make_valid_utf8(x'80')
 -- !query analysis
-Project [make_valid_utf8(cast(0x80 as string)) AS make_valid_utf8(X'80')#x]
+Project [make_valid_utf8(0x80) AS make_valid_utf8(X'80')#x]
 +- OneRowRelation
 
 
@@ -1829,7 +1829,7 @@ Project [validate_utf8(abc) AS validate_utf8(abc)#x]
 -- !query
 select validate_utf8(x'80')
 -- !query analysis
-Project [validate_utf8(cast(0x80 as string)) AS validate_utf8(X'80')#x]
+Project [validate_utf8(0x80) AS validate_utf8(X'80')#x]
 +- OneRowRelation
 
 
@@ -1850,7 +1850,70 @@ Project [try_validate_utf8(abc) AS try_validate_utf8(abc)#x]
 -- !query
 select try_validate_utf8(x'80')
 -- !query analysis
-Project [try_validate_utf8(cast(0x80 as string)) AS try_validate_utf8(X'80')#x]
+Project [try_validate_utf8(0x80) AS try_validate_utf8(X'80')#x]
++- OneRowRelation
+
+
+-- !query
+select is_valid_utf8(x''), is_valid_utf8(x'616263'), is_valid_utf8(x'61C262')
+-- !query analysis
+Project [is_valid_utf8(0x) AS is_valid_utf8(X'')#x, is_valid_utf8(0x616263) AS is_valid_utf8(X'616263')#x, is_valid_utf8(0x61C262) AS is_valid_utf8(X'61C262')#x]
++- OneRowRelation
+
+
+-- !query
+select is_valid_utf8(cast(null as binary))
+-- !query analysis
+Project [is_valid_utf8(cast(null as binary)) AS is_valid_utf8(CAST(NULL AS BINARY))#x]
++- OneRowRelation
+
+
+-- !query
+select make_valid_utf8(x''), make_valid_utf8(x'616263'), make_valid_utf8(x'61C262')
+-- !query analysis
+Project [make_valid_utf8(0x) AS make_valid_utf8(X'')#x, make_valid_utf8(0x616263) AS make_valid_utf8(X'616263')#x, make_valid_utf8(0x61C262) AS make_valid_utf8(X'61C262')#x]
++- OneRowRelation
+
+
+-- !query
+select make_valid_utf8(cast(null as binary))
+-- !query analysis
+Project [make_valid_utf8(cast(null as binary)) AS make_valid_utf8(CAST(NULL AS BINARY))#x]
++- OneRowRelation
+
+
+-- !query
+select validate_utf8(x''), validate_utf8(x'616263')
+-- !query analysis
+Project [validate_utf8(0x) AS validate_utf8(X'')#x, validate_utf8(0x616263) AS validate_utf8(X'616263')#x]
++- OneRowRelation
+
+
+-- !query
+select validate_utf8(x'61C262')
+-- !query analysis
+Project [validate_utf8(0x61C262) AS validate_utf8(X'61C262')#x]
++- OneRowRelation
+
+
+-- !query
+select validate_utf8(cast(null as binary))
+-- !query analysis
+Project [validate_utf8(cast(null as binary)) AS validate_utf8(CAST(NULL AS BINARY))#x]
++- OneRowRelation
+
+
+-- !query
+select try_validate_utf8(x''), try_validate_utf8(x'616263'), try_validate_utf8(x'61C262')
+-- !query analysis
+Project [try_validate_utf8(0x) AS try_validate_utf8(X'')#x, try_validate_utf8(0x616263) AS try_validate_utf8(X'616263')#x, try_validate_utf8(0x61C262) AS try_validate_utf8(X'61C262')#x]
++- OneRowRelation
+
+
+-- !query
+select try_validate_utf8(cast(null as binary))
+-- !query analysis
+Project [try_validate_utf8(cast(null as binary)) AS try_validate_utf8(CAST(NULL AS BINARY))#x]
 +- OneRowRelation
 
 
