@@ -18,7 +18,8 @@
 package org.apache.spark.sql.execution.streaming.state
 
 import org.apache.spark.SparkFunSuite
-import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, Literal, UnsafeProjection}
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -81,6 +82,31 @@ class RangeScanBoundaryUtilsSuite extends SparkFunSuite {
     val str = nested.getUTF8String(0)
     assert(str.numBytes() === 3)
     (0 until 3).foreach(i => assert(str.getByte(i) === 0.toByte))
+  }
+
+  test("SPARK-62163: CharType nested inside an OBJECT is still handled") {
+    val zeros = UTF8String.fromBytes(new Array[Byte](3))
+    val low = UTF8String.fromString("\u0001ab")
+    val char = SqlObjectType(Array(StructField("c", CharType(3))))
+    val struct = SqlObjectType(Array(StructField("s", new StructType().add("c", CharType(3)))))
+    def row(value: Any): InternalRow = new GenericInternalRow(Array[Any](value))
+    Seq[(DataType, UTF8String => InternalRow)](
+      (char, c => row(c)),
+      (struct, c => row(row(c)))
+    ).foreach { case (dt, value) =>
+      val schema = new StructType().add("ts", LongType).add("o", dt)
+      def encode(c: UTF8String): Array[Byte] =
+        UnsafeProjection.create(schema).apply(new GenericInternalRow(Array[Any](0L, value(c))))
+          .getBytes
+      val boundary = RangeScanBoundaryUtils.defaultUnsafeRow(schema).getBytes
+      assert(boundary === encode(zeros))
+      assert(compareBytes(boundary, encode(low)) <= 0)
+    }
+
+    // Other attributes have the default value of their type.
+    val other = SqlObjectType(Array(StructField("i", IntegerType), StructField("v", StringType)))
+    assert(RangeScanBoundaryUtils.defaultInternalRow(new StructType().add("o", other)) ===
+      row(Literal.default(other).value))
   }
 
   test("VarcharType default (empty string) is still used and is byte-wise smallest") {
