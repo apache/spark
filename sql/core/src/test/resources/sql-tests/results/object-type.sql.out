@@ -2835,6 +2835,244 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
+SELECT o, typeof(o) FROM (
+  SELECT object('a', 1, 'b', 2L) AS o UNION ALL SELECT object('a', 3L, 'b', NULL)) ORDER BY o
+-- !query schema
+struct<o:object<a:bigint,b:bigint>,typeof(o):string>
+-- !query output
+{"a":1,"b":2}	object<a:bigint,b:bigint>
+{"a":3,"b":null}	object<a:bigint,b:bigint>
+
+
+-- !query
+SELECT object('a', 1) AS o UNION SELECT object('a', 1L) UNION SELECT object('a', NULL)
+-- !query schema
+struct<o:object<a:bigint>>
+-- !query output
+{"a":1}
+{"a":null}
+
+
+-- !query
+SELECT object('a', v) AS o FROM object_groups INTERSECT SELECT object('a', 1)
+-- !query schema
+struct<o:object<a:int>>
+-- !query output
+{"a":1}
+
+
+-- !query
+SELECT object('a', 1) AS o INTERSECT ALL SELECT object('a', v) FROM object_groups
+-- !query schema
+struct<o:object<a:int>>
+-- !query output
+{"a":1}
+
+
+-- !query
+SELECT object('a', 1) AS o EXCEPT SELECT object('a', nullif(2L, 0L))
+-- !query schema
+struct<o:object<a:bigint>>
+-- !query output
+{"a":1}
+
+
+-- !query
+SELECT object('a', v) AS o FROM object_groups EXCEPT ALL SELECT object('a', 1L)
+-- !query schema
+struct<o:object<a:bigint>>
+-- !query output
+{"a":1}
+{"a":2}
+{"a":2}
+{"a":2}
+
+
+-- !query
+SELECT array(object('a', 1)) AS l, map('k', object('a', 1)) AS m, named_struct('o', object('a', 1)) AS s
+UNION ALL
+SELECT array(object('a', 2L)), map('k', object('a', NULL)), named_struct('o', object('a', 2L))
+-- !query schema
+struct<l:array<object<a:bigint>>,m:map<string,object<a:int>>,s:struct<o:object<a:bigint>>>
+-- !query output
+[{"a":1}]	{"k":{"a":1}}	{"o":{"a":1}}
+[{"a":2}]	{"k":{"a":null}}	{"o":{"a":2}}
+
+
+-- !query
+SELECT typeof(o) FROM (SELECT object('A', 1) AS o UNION ALL SELECT object('a', 2L))
+-- !query schema
+struct<typeof(o):string>
+-- !query output
+object<A:bigint>
+object<A:bigint>
+
+
+-- !query
+WITH RECURSIVE r(o, n) AS (
+  SELECT object('a', 1), 1 UNION ALL
+  SELECT object('a', IF(o.a IS NULL, 7, NULL)), n + 1 FROM r WHERE n < 4) SELECT o FROM r
+-- !query schema
+struct<o:object<a:int>>
+-- !query output
+{"a":1}
+{"a":7}
+{"a":null}
+{"a":null}
+
+
+-- !query
+SELECT object('a', 1) UNION ALL SELECT object('b', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "INCOMPATIBLE_COLUMN_TYPE",
+  "sqlState" : "42825",
+  "messageParameters" : {
+    "columnOrdinalNumber" : "first",
+    "dataType1" : "\"OBJECT<b: INT NOT NULL>\"",
+    "dataType2" : "\"OBJECT<a: INT NOT NULL>\"",
+    "hint" : "",
+    "operator" : "UNION",
+    "tableOrdinalNumber" : "second"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 53,
+    "fragment" : "SELECT object('a', 1) UNION ALL SELECT object('b', 1)"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1, 'b', 2) INTERSECT SELECT object('b', 2, 'a', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "INCOMPATIBLE_COLUMN_TYPE",
+  "sqlState" : "42825",
+  "messageParameters" : {
+    "columnOrdinalNumber" : "first",
+    "dataType1" : "\"OBJECT<b: INT NOT NULL, a: INT NOT NULL>\"",
+    "dataType2" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\"",
+    "hint" : "",
+    "operator" : "INTERSECT",
+    "tableOrdinalNumber" : "second"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 69,
+    "fragment" : "SELECT object('a', 1, 'b', 2) INTERSECT SELECT object('b', 2, 'a', 1)"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1) EXCEPT SELECT object('a', 1, 'b', 2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "INCOMPATIBLE_COLUMN_TYPE",
+  "sqlState" : "42825",
+  "messageParameters" : {
+    "columnOrdinalNumber" : "first",
+    "dataType1" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\"",
+    "dataType2" : "\"OBJECT<a: INT NOT NULL>\"",
+    "hint" : "",
+    "operator" : "EXCEPT",
+    "tableOrdinalNumber" : "second"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 58,
+    "fragment" : "SELECT object('a', 1) EXCEPT SELECT object('a', 1, 'b', 2)"
+  } ]
+}
+
+
+-- !query
+SELECT object('a', 1) UNION ALL SELECT named_struct('a', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "INCOMPATIBLE_COLUMN_TYPE",
+  "sqlState" : "42825",
+  "messageParameters" : {
+    "columnOrdinalNumber" : "first",
+    "dataType1" : "\"STRUCT<a: INT NOT NULL>\"",
+    "dataType2" : "\"OBJECT<a: INT NOT NULL>\"",
+    "hint" : "",
+    "operator" : "UNION",
+    "tableOrdinalNumber" : "second"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 59,
+    "fragment" : "SELECT object('a', 1) UNION ALL SELECT named_struct('a', 1)"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	true
+
+
+-- !query
+SELECT object('A', 1) UNION ALL SELECT object('a', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "INCOMPATIBLE_COLUMN_TYPE",
+  "sqlState" : "42825",
+  "messageParameters" : {
+    "columnOrdinalNumber" : "first",
+    "dataType1" : "\"OBJECT<a: INT NOT NULL>\"",
+    "dataType2" : "\"OBJECT<A: INT NOT NULL>\"",
+    "hint" : "",
+    "operator" : "UNION",
+    "tableOrdinalNumber" : "second"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 1,
+    "stopIndex" : 53,
+    "fragment" : "SELECT object('A', 1) UNION ALL SELECT object('a', 1)"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	false
+
+
+-- !query
 SELECT o, v, count(*) OVER (PARTITION BY o), rank() OVER (PARTITION BY o ORDER BY v)
   FROM object_groups
 -- !query schema

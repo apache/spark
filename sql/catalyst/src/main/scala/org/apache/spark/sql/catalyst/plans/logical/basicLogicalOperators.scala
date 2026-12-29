@@ -464,7 +464,8 @@ abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends Binar
     childrenResolved &&
       left.output.length == right.output.length &&
       left.output.zip(right.output).forall { case (l, r) =>
-        DataTypeUtils.sameType(l.dataType, r.dataType)
+        // `sameType` does not ignore the nullability of OBJECT attributes.
+        DataTypeUtils.sameType(l.dataType.asNullable, r.dataType.asNullable)
       } && duplicateResolved
 }
 
@@ -560,6 +561,15 @@ object Union {
   def apply(left: LogicalPlan, right: LogicalPlan): Union = {
     Union (left :: right :: Nil)
   }
+
+  /**
+   * Whether the columns of two children can have these types. The types are compared as nullable
+   * because `equalsStructurally` does not ignore the nullability of OBJECT attributes. The
+   * analyzer casts such columns to a common type, but the optimizer can make an attribute of only
+   * one child NOT NULL.
+   */
+  def areTypesCompatible(left: DataType, right: DataType): Boolean =
+    DataType.equalsStructurally(left.asNullable, right.asNullable, ignoreNullability = true)
 
   // updating nullability to make all the children consistent
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
@@ -828,7 +838,7 @@ abstract class UnionBase extends LogicalPlan {
   def allChildrenCompatible: Boolean = childrenResolved && children.tail.forall { child =>
     child.output.length == children.head.output.length &&
       child.output.zip(children.head.output).forall {
-        case (l, r) => DataType.equalsStructurally(l.dataType, r.dataType, true)
+        case (l, r) => Union.areTypesCompatible(l.dataType, r.dataType)
       }
   }
 }

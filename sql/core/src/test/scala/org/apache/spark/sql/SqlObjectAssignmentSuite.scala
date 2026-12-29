@@ -161,7 +161,7 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
       }
 
       // These never failed, unlike an UPDATE with a WHERE, which puts the old and the new value
-      // into an IF and still fails for OBJECT types that differ in nullability (SPARK-62176).
+      // into an IF and still fails for OBJECT types that differ in nullability (SPARK-62177).
       withTable("rowcat.ns.t") {
         sql(s"CREATE TABLE rowcat.ns.t $columns")
         sql("INSERT INTO rowcat.ns.t " +

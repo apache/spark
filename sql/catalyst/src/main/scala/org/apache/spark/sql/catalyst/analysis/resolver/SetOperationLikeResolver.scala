@@ -21,7 +21,7 @@ import java.util.HashSet
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{AnsiTypeCoercion, TypeCoercion, TypeCoercionBase}
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Cast, ExprId}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, ExprId}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.DataTypeErrors.cannotMergeIncompatibleDataTypesError
@@ -55,8 +55,8 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
    *    recursive CTE. To assert that only the topmost [[Union]] is transformed into UnionLoop, the
    *    depth of the first [[Union]] node in each recursive CTE scope is tracked.
    *  - Compute widened data types for child output attributes using
-   *    [[getTypeCoercion.findWiderTypeForTwo]] or throw "INCOMPATIBLE_COLUMN_TYPE" if coercion
-   *    fails.
+   *    [[TypeCoercionBase.WidenSetOperationTypes.findWiderColumnType]] or throw
+   *    "INCOMPATIBLE_COLUMN_TYPE" if coercion fails.
    *  - Perform individual output deduplication to handle the distinct union case described in
    *    [[performIndividualOutputExpressionIdDeduplication]] scaladoc.
    *  - Deduplicate expression IDs across all the operator child outputs. See more in
@@ -370,7 +370,9 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
    * - Output length differs between children. We will throw an appropriate error later during type
    *   coercion with more diagnostics.
    * - Output data types differ between children. We don't care about nullability for type coercion,
-   *   it will be correctly assigned later by [[SetOperationLikeResolver.mergeChildOutputs]].
+   *   it will be correctly assigned later by [[SetOperationLikeResolver.mergeChildOutputs]]. The
+   *   exception are OBJECT attributes, see
+   *   [[TypeCoercionBase.WidenSetOperationTypes.needsNullabilityCast]].
    */
   private def needToCoerceChildOutputs(
       childOutputs: Seq[Seq[Attribute]],
@@ -384,6 +386,9 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
             unresolvedOperator,
             lhsAttribute.dataType,
             rhsAttribute.dataType
+          ) || getTypeCoercion.WidenSetOperationTypes.needsNullabilityCast(
+            rhsAttribute.dataType,
+            lhsAttribute.dataType
           )
       }
     }
@@ -392,7 +397,7 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
   /**
    * This method returns whether types are compatible in the context of the specified operator.
    *
-   * In fixed-point we only use [[DataType.equalsStructurally]] for [[Union]] type coercion. For
+   * In fixed-point we only use [[Union.areTypesCompatible]] for [[Union]] type coercion. For
    * [[Except]] and [[Intersect]] we use [[DataTypeUtils.sameType]]. This method ensures we perform
    * the check for whether coercion is needed in the compatible way to the fixed-point.
    */
@@ -401,8 +406,8 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
       lhs: DataType,
       rhs: DataType): Boolean = {
     unresolvedPlan match {
-      case _: UnionBase => DataType.equalsStructurally(lhs, rhs, ignoreNullability = true)
-      case _: Except | _: Intersect => DataTypeUtils.sameType(lhs, rhs)
+      case _: UnionBase => Union.areTypesCompatible(lhs, rhs)
+      case _: Except | _: Intersect => DataTypeUtils.sameType(lhs.asNullable, rhs.asNullable)
       case other =>
         throw SparkException.internalError(
           s"Set operation resolver should not be used for ${other.nodeName}"
@@ -439,8 +444,8 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
 
         widenedTypes.zip(childColumnTypes).zipWithIndex.map {
           case ((widenedColumnType, columnTypeForCurrentRow), columnIndex) =>
-            val widerType = getTypeCoercion
-              .findWiderTypeForTwo(widenedColumnType, columnTypeForCurrentRow)
+            val widerType = getTypeCoercion.WidenSetOperationTypes
+              .findWiderColumnType(widenedColumnType, columnTypeForCurrentRow)
               .getOrElse {
                 if (areDataTypesCompatibleInTheContextOfOperator(
                     unresolvedOperator, widenedColumnType, columnTypeForCurrentRow)) {
@@ -471,14 +476,14 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
   /**
    * Validates type compatibility for recursive CTEs. For recursive CTEs, we follow the logic
    * of the fixed point analyzer which only widens the type of the recursion, but never the anchor.
-   * This means the wider type must equal the anchor type (widenedColumnType), otherwise we throw
-   * an error.
+   * This means the wider type must equal the anchor type (widenedColumnType), except for the
+   * nullability of OBJECT attributes, otherwise we throw an error.
    */
   private def validateRecursiveCteTypeCompatibility(
       widerType: DataType,
       widenedColumnType: DataType,
       columnTypeForCurrentRow: DataType): DataType = {
-    if (widerType == widenedColumnType) {
+    if (getTypeCoercion.WidenSetOperationTypes.isRecursiveCteType(widerType, widenedColumnType)) {
       widerType
     } else {
       throw cannotMergeIncompatibleDataTypesError(
@@ -499,8 +504,6 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
       childOutputs: Seq[Seq[Attribute]],
       widenedTypes: Seq[DataType],
       isUnion: Boolean): (Seq[LogicalPlan], Seq[Seq[Attribute]]) = {
-    val sessionLocalTimeZone = conf.sessionLocalTimeZone
-
     children
       .zip(childOutputs)
       .map {
@@ -513,7 +516,8 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
               } else {
                 outputChanged = true
                 autoGeneratedAliasProvider.newAlias(
-                  child = Cast(attribute, widenedType, Some(sessionLocalTimeZone)),
+                  child =
+                    getTypeCoercion.WidenSetOperationTypes.castColumn(attribute, widenedType),
                   name = Some(attribute.name),
                   explicitMetadata =
                     if (isUnion) Union.coercionCastMetadata(attribute, widenedType) else None
