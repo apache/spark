@@ -1002,6 +1002,100 @@ trait CharVarcharTestSuite extends QueryTest {
     }
   }
 
+  test("SPARK-63428: char type comparison with the current catalog, schema and user") {
+    val Row(catalog: String, schema: String, user: String) =
+      sql("SELECT current_catalog(), current_schema(), current_user()").head()
+    // The condition with the string literal of the value of each function in it.
+    def withLiterals(cond: String): String = Seq(
+      "current_catalog()" -> catalog,
+      "current_database()" -> schema,
+      "current_schema()" -> schema,
+      "current_user()" -> user
+    ).foldLeft(cond) { case (c, (function, value)) => c.replace(function, s"'$value'") }
+
+    def checkTable(): Unit = {
+      // The value of a function is padded like its string literal, so each condition returns the
+      // same rows as the condition with the literal.
+      Seq(
+        "cat = current_catalog()",
+        "current_catalog() = cat",
+        "db = current_database()",
+        "db = current_schema()",
+        "usr = current_user()",
+        "current_user() = usr",
+        "cat <=> current_catalog()",
+        "cat <> current_catalog()",
+        "cat < current_catalog()",
+        "current_catalog() > cat",
+        "cat >= current_catalog()",
+        "cat = upper(current_catalog())",
+        "cat = concat(current_catalog(), '   ')",
+        "cat IN ('other', current_catalog())",
+        "cat IN (current_catalog(), current_schema(), current_user())",
+        "cat NOT IN ('other', current_catalog())",
+        "usr IN (current_user(), 'a_value_longer_than_the_column_or_the_user_is______________')",
+        "usr NOT IN (current_user(), CAST(NULL AS STRING))",
+        // A CHAR column shorter than the value.
+        "short = current_catalog()",
+        "short < current_catalog()",
+        "short IN ('oth', current_catalog())",
+        // A list that also has a STRING column pads the value with the literals only.
+        "cat IN (s, current_catalog())",
+        "cat NOT IN (s, current_catalog())"
+      ).foreach { cond =>
+        withClue(cond) {
+          checkAnswer(
+            sql(s"SELECT id FROM t WHERE $cond"),
+            sql(s"SELECT id FROM t WHERE ${withLiterals(cond)}"))
+        }
+      }
+      checkAnswer(
+        sql("SELECT id FROM t WHERE cat = current_catalog() AND db = current_schema()"),
+        Row(1))
+      checkAnswer(sql("SELECT id FROM t WHERE usr = current_user()"), Row(1))
+      checkAnswer(sql("SELECT id FROM t WHERE cat <> current_catalog()"), Row(2))
+      checkAnswer(sql("SELECT id FROM t WHERE cat IN ('other', current_catalog())"),
+        Seq(Row(1), Row(2)))
+      checkAnswer(sql("SELECT id FROM t WHERE cat NOT IN ('x', current_catalog())"), Row(2))
+      checkAnswer(sql("SELECT id FROM t WHERE db IN ('x', current_catalog(), current_schema())"),
+        Row(1))
+    }
+
+    withTable("t") {
+      sql(s"CREATE TABLE t(id INT, cat CHAR(20), db CHAR(20), usr CHAR(64), short CHAR(3), " +
+        s"s STRING) USING $format")
+      sql("INSERT INTO t SELECT 1, current_catalog(), current_database(), current_user(), " +
+        "'oth', current_catalog()")
+      sql("INSERT INTO t VALUES (2, 'other', 'other', 'other', 'zzz', 'other')")
+      checkTable()
+      // Without read-side padding the column is padded in the predicate instead of at scan.
+      withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false") {
+        checkTable()
+      }
+
+      // The single-pass resolver pads the same way: the dual run fails if the plans of the two
+      // analyzers differ. It does not support current_user() yet.
+      withSQLConf(
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+          SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+        Seq(
+          "cat = current_catalog()",
+          "current_schema() = db",
+          "cat IN ('other', current_catalog())",
+          "cat IN (s, current_catalog())"
+        ).foreach { cond =>
+          val query = s"SELECT id FROM t WHERE $cond"
+          val parsed = spark.sessionState.sqlParser.parsePlan(query)
+          val unsupportedReason = new ResolverGuard(spark.sessionState.catalogManager)
+            .apply(parsed).planUnsupportedReason
+          assert(unsupportedReason.isEmpty, s"$query: $unsupportedReason")
+          checkAnswer(sql(query), sql(s"SELECT id FROM t WHERE ${withLiterals(cond)}"))
+        }
+      }
+    }
+  }
+
   test("char type comparison: partition pruning") {
     withTable("t") {
       sql(s"CREATE TABLE t(i INT, c1 CHAR(2), c2 VARCHAR(5)) USING $format PARTITIONED BY (c1, c2)")
@@ -5081,6 +5175,44 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
           checkAnswer(
             sql("SELECT id FROM t WHERE c IN ((SELECT 'US' FROM t WHERE id = 1))"),
             sql("SELECT id FROM t WHERE c = (SELECT 'US' FROM t WHERE id = 1)"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63428: char type comparison with the current catalog over unpadded values") {
+    val catalog = sql("SELECT current_catalog()").head().getString(0)
+    withTempPath { dir =>
+      withTable("t") {
+        // Values stored without padding, with trailing blanks, longer than the CHAR length with
+        // them, and longer than the CHAR length, as another writer may store them.
+        sql(s"SELECT * FROM VALUES (1, '$catalog', '$catalog'), (2, '$catalog   ', 'oth'), " +
+          s"(3, rpad('$catalog', 25, ' '), 'oth  '), (4, 'other', substr('$catalog', 1, 3)) " +
+          "AS v(id, c, short)").write.format(format).save(dir.toString)
+        sql(s"CREATE TABLE t (id INT, c CHAR(20), short CHAR(3)) USING $format LOCATION '$dir'")
+        Seq("true", "false").foreach { readSidePadding =>
+          withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> readSidePadding) {
+            Seq(
+              "c = current_catalog()",
+              "c <> current_catalog()",
+              "c < current_catalog()",
+              "c IN ('other', current_catalog())",
+              "c NOT IN ('other', current_catalog())",
+              "short = current_catalog()",
+              "short > current_catalog()",
+              "short IN ('oth', current_catalog())",
+              "short NOT IN ('oth', current_catalog())"
+            ).foreach { cond =>
+              withClue(s"$cond, read-side padding $readSidePadding") {
+                val literalCond = cond.replace("current_catalog()", s"'$catalog'")
+                checkAnswer(
+                  sql(s"SELECT id FROM t WHERE $cond"),
+                  sql(s"SELECT id FROM t WHERE $literalCond"))
+              }
+            }
+            checkAnswer(sql("SELECT id FROM t WHERE c = current_catalog() AND id < 3"),
+              Seq(Row(1), Row(2)))
+          }
         }
       }
     }
