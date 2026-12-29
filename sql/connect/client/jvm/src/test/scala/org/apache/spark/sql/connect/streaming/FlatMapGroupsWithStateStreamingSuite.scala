@@ -80,10 +80,10 @@ class FlatMapGroupsWithStateStreamingSuite extends QueryTest with RemoteSparkSes
         q.processAllAvailable()
         eventually(timeout(30.seconds)) {
           checkDataset(
-            spark.table("my_sink").toDF().as[ClickState],
-            ClickState("c", 1),
+            spark.table("my_sink").toDF().orderBy("id").as[ClickState],
+            ClickState("a", 3),
             ClickState("b", 2),
-            ClickState("a", 3))
+            ClickState("c", 1))
         }
       } finally {
         q.stop()
@@ -127,10 +127,10 @@ class FlatMapGroupsWithStateStreamingSuite extends QueryTest with RemoteSparkSes
         q.processAllAvailable()
         eventually(timeout(30.seconds)) {
           checkDataset(
-            spark.table("my_sink").toDF().as[ClickState],
-            ClickState("c", 1),
+            spark.table("my_sink").toDF().orderBy("id").as[ClickState],
+            ClickState("a", 5),
             ClickState("b", 3),
-            ClickState("a", 5))
+            ClickState("c", 1))
         }
       } finally {
         q.stop()
@@ -171,10 +171,10 @@ class FlatMapGroupsWithStateStreamingSuite extends QueryTest with RemoteSparkSes
         q.processAllAvailable()
         eventually(timeout(30.seconds)) {
           checkDataset(
-            spark.table("my_sink").toDF().as[ClickState],
-            ClickState("c", 1),
+            spark.table("my_sink").toDF().orderBy("id").as[ClickState],
+            ClickState("a", 3),
             ClickState("b", 2),
-            ClickState("a", 3))
+            ClickState("c", 1))
         }
       } finally {
         q.stop()
@@ -219,10 +219,10 @@ class FlatMapGroupsWithStateStreamingSuite extends QueryTest with RemoteSparkSes
         q.processAllAvailable()
         eventually(timeout(30.seconds)) {
           checkDataset(
-            spark.table("my_sink").toDF().as[ClickState],
-            ClickState("c", 1),
+            spark.table("my_sink").toDF().orderBy("id").as[ClickState],
+            ClickState("a", 5),
             ClickState("b", 3),
-            ClickState("a", 5))
+            ClickState("c", 1))
         }
       } finally {
         q.stop()

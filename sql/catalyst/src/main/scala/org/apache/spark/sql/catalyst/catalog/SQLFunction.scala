@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.StoredSqlText
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, ExplicitUTF8BinaryStringType, StructType}
 
 /**
@@ -237,6 +238,9 @@ object SQLFunction {
       val props = mapper.readValue(blob, classOf[Map[String, String]])
       fromProps(props, function.identifier, parser)
     } catch {
+      // The function uses a type, such as OBJECT, for which the parser reports that it is disabled
+      // in this session. The function is not corrupted.
+      case e: SparkException if e.getCondition == "FEATURE_NOT_ENABLED" => throw e
       case e: Exception =>
         throw new AnalysisException(
           errorClass = "CORRUPTED_CATALOG_FUNCTION",
@@ -255,6 +259,7 @@ object SQLFunction {
       val props = mapper.readValue(info.getUsage, classOf[Map[String, String]])
       fromProps(props, FunctionIdentifier(info.getName, Option(info.getDb)), parser)
     } catch {
+      case e: SparkException if e.getCondition == "FEATURE_NOT_ENABLED" => throw e
       case e: Exception =>
         throw new AnalysisException(
           errorClass = "CORRUPTED_CATALOG_FUNCTION",
@@ -306,11 +311,15 @@ object SQLFunction {
     parser.parseExpression(text)
   }
 
-  /** Binding to a parameter or declared result type is an assignment, not a user-written cast. */
-  private[sql] def bindingCast(child: Expression, target: DataType): Cast = {
-    val cast = Cast(child, target)
-    cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
-    cast
+  /**
+   * Binding to a parameter or declared result type is an assignment, not a user-written cast.
+   * The case sensitivity of `conf` decides whether the attribute names of an OBJECT match.
+   */
+  private[sql] def bindingCast(
+      child: Expression,
+      target: DataType,
+      conf: SQLConf = SQLConf.get): Cast = {
+    Cast.tagAssignment(Cast(child, target), Cast.BY_VARIABLE_ASSIGNMENT, conf)
   }
 
   /**

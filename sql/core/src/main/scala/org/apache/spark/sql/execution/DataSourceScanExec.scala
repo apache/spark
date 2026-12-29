@@ -450,14 +450,14 @@ trait FileSourceScanLike extends DataSourceScanExec with SessionStateHelper {
   @transient lazy val selectedPartitions: ScanFileListing = {
     val optimizerMetadataTimeNs = relation.location.metadataOpsTimeNs.getOrElse(0L)
     val startTime = System.nanoTime()
-    // The filters may contain subquery expressions which can't be evaluated during planning.
-    // Here we filter out subquery expressions and get the static data/partition filters, so that
-    // they can be used to do pruning at the planning phase.
-    val staticDataFilters = dataFilters.filterNot(isDynamicPruningFilter)
-    val staticPartitionFilters = partitionFilters.filterNot(isDynamicPruningFilter)
-    val partitionDirectories = relation.location.listFiles(
-      staticPartitionFilters, staticDataFilters)
-    val fileListing = GenericScanFileListing(partitionDirectories.toArray)
+    val fileListing = getTagValue(FileSourceScanExec.ORDERED_BUCKETS).map(_.listing).getOrElse {
+      // Subquery expressions cannot be evaluated during planning.
+      val staticDataFilters = dataFilters.filterNot(isDynamicPruningFilter)
+      val staticPartitionFilters = partitionFilters.filterNot(isDynamicPruningFilter)
+      val partitionDirectories = relation.location.listFiles(
+        staticPartitionFilters, staticDataFilters)
+      GenericScanFileListing(partitionDirectories.toArray)
+    }
     setFilesNumAndSizeMetric(fileListing, static = true)
     val timeTakenMs = NANOSECONDS.toMillis(
       (System.nanoTime() - startTime) + optimizerMetadataTimeNs)
@@ -1251,6 +1251,11 @@ case class FileSourceScanExec(
 object FileSourceScanExec {
   /** The columnar decision of a [[FileSourceScanExec]]. See `supportsColumnar`. */
   private val SUPPORTS_COLUMNAR = TreeNodeTag[Boolean]("fileSourceScanSupportsColumnar")
+
+  // Action clones inherit the listing that justified eliding a sort, but populate their own
+  // driver metrics. Like selectedPartitions, the listing must not travel to executors.
+  private[execution] case class OrderedBuckets(@transient listing: ScanFileListing)
+  private[execution] val ORDERED_BUCKETS = TreeNodeTag[OrderedBuckets]("orderedBuckets")
 
   // FileSourceStrategy places the post-scan filter directly over the normalizing scan. Use its
   // compiled guards only when it requests its codegen inputs; execute() uses interpreted guards.

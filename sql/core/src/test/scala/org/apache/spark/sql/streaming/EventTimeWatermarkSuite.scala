@@ -336,6 +336,29 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
     )
   }
 
+  test("SPARK-62184: an OBJECT attribute keeps the watermark of its value") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val inputData = MemoryStream[Int]
+      // Append mode needs the watermark, on a column that is only the attribute.
+      val windowedAggregation = inputData.toDF()
+        .withColumn("eventTime", timestamp_seconds($"value"))
+        .withWatermark("eventTime", "10 seconds")
+        .selectExpr("object('ts', eventTime) AS o")
+        .selectExpr("o.ts AS ts")
+        .groupBy(window($"ts", "5 seconds") as Symbol("window"))
+        .agg(count("*") as Symbol("count"))
+        .select($"window".getField("start").cast("long").as[Long], $"count".as[Long])
+
+      testStream(windowedAggregation)(
+        AddData(inputData, 10, 11, 12, 13, 14, 15),
+        CheckNewAnswer(),
+        AddData(inputData, 25),   // Advance watermark to 15 seconds
+        CheckNewAnswer((10, 5)),
+        assertNumStateRows(2)
+      )
+    }
+  }
+
   test("append mode") {
     val inputData = MemoryStream[Int]
 
