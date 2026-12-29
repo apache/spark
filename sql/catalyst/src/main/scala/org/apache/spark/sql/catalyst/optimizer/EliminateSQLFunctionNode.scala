@@ -33,19 +33,22 @@ object EliminateSQLFunctionNode extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     // Include subqueries when eliminating SQL function expressions otherwise we might miss
     // expressions in subqueries which can be inlined by the rule `OptimizeOneRowRelationSubquery`.
-    plan.transformWithSubqueries {
-      case SQLFunctionNode(_, child) => child
-      case f: SQLTableFunction =>
+    plan.transformWithSubqueries { case p => eliminate(p) }
+  }
+
+  private def eliminate(plan: LogicalPlan): LogicalPlan = plan match {
+    // The traversal continues with the children of the returned plan, so handle the plan itself.
+    case SQLFunctionNode(_, child) => eliminate(child)
+    case f: SQLTableFunction =>
+      throw SparkException.internalError(
+        s"SQL table function plan should be rewritten during analysis: $f")
+    case p => p.transformExpressions {
+      case SQLScalarFunction(_, _, a: AssertNestedNotNull) => a.withFixedType
+      case f: SQLScalarFunction => f.child
+      case a: AssertNestedNotNull => a.withFixedType
+      case f: SQLFunctionExpression =>
         throw SparkException.internalError(
-          s"SQL table function plan should be rewritten during analysis: $f")
-      case p: LogicalPlan => p.transformExpressions {
-        case SQLScalarFunction(_, _, a: AssertNestedNotNull) => a.withFixedType
-        case f: SQLScalarFunction => f.child
-        case a: AssertNestedNotNull => a.withFixedType
-        case f: SQLFunctionExpression =>
-          throw SparkException.internalError(
-            s"SQL function expression should be rewritten during analysis: $f")
-      }
+          s"SQL function expression should be rewritten during analysis: $f")
     }
   }
 }

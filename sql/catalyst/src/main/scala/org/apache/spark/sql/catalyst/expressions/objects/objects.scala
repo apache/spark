@@ -2026,8 +2026,10 @@ case class AssertNotNull(child: Expression, walkedTypePath: Seq[String] = Nil)
  * @param target a type that differs from the one of `child` only in nullability and field names
  * @param path the name of the value, shown in the error in front of the name of the field
  * @param nestedNullable whether the nested values of `dataType` are nullable, for a query that can
- *                       use the type without evaluating this expression. If None, they are if the
- *                       type of the value allows a NULL that `target` does not.
+ *                       use the type without evaluating this expression. If None, they are if
+ *                       `child` is a cast that fails its type check for the nullability of
+ *                       `target` in the cast's own eval mode, and otherwise if the type of `child`
+ *                       allows a NULL that `target` does not.
  */
 case class AssertNestedNotNull(
     child: Expression,

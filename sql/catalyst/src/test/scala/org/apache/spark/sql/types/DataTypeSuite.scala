@@ -114,6 +114,19 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
     intercept[SparkException] {
       StructType.unionLikeMerge(left, objectType("b", nullable = true, innerNullable = false))
     }
+    // Nested types inside the attributes are merged, too.
+    Seq[(DataType, Boolean) => DataType](
+      ArrayType(_, _),
+      MapType(StringType, _, _),
+      (dt, nullable) => MapType(dt, StringType, nullable),
+      (dt, nullable) => SqlObjectType(Array(StructField("o", dt, nullable)))
+    ).foreach { nest =>
+      def nested(dt: DataType, nullable: Boolean): DataType =
+        SqlObjectType(Array(StructField("n", nest(dt, nullable), nullable = false)))
+      val (l, r) = (nested(left, nullable = false), nested(right, nullable = true))
+      assert(StructType.unionLikeMerge(l, r) === nested(merged, nullable = true))
+      assert(StructType.unionLikeMerge(r, l) === nested(merged, nullable = true))
+    }
     // Equal types are not merged by name, which fails for names that differ only in case.
     val equal = SqlObjectType(
       Array(StructField("s", new StructType().add("x", IntegerType).add("X", StringType))))
