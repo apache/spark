@@ -1283,6 +1283,32 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
     )
   }
 
+  test("SPARK-62184: OBJECT types that differ only in the metadata of their values match") {
+    val metadata = new MetadataBuilder().putString("comment", "c").build()
+    def objects(value: Expression): Seq[Expression] = Seq(
+      CreateSqlObject(Seq(Literal("a"), value)),
+      CreateSqlObject(Seq(Literal("o"), CreateSqlObject(Seq(Literal("a"), value)))),
+      CreateSqlObject(Seq(Literal("s"), CreateNamedStruct(Seq(Literal("a"), value)))),
+      CreateSqlObject(Seq(Literal("l"),
+        CreateArray(Seq(CreateNamedStruct(Seq(Literal("a"), value)))))))
+    val withMetadata = objects(AttributeReference("v", IntegerType, nullable = true, metadata)())
+    val without = objects(AttributeReference("v", IntegerType)())
+    // An attribute keeps the metadata of its value, as a field of a STRUCT does.
+    assert(withMetadata.head.dataType ==
+      SqlObjectType(Array(StructField("a", IntegerType, nullable = true, metadata))))
+    withMetadata.zip(without).foreach { case (l, r) =>
+      assert(l.dataType != r.dataType)
+      Seq(l -> r, r -> l).foreach { case (first, second) =>
+        val conditional = If(Literal(true), first, second)
+        assert(conditional.checkInputDataTypes().isSuccess)
+        assert(conditional.dataType == r.dataType)
+        val array = CreateArray(Seq(first, second))
+        assert(array.checkInputDataTypes().isSuccess)
+        assert(array.dataType == ArrayType(r.dataType, containsNull = false))
+      }
+    }
+  }
+
   test("SPARK-62157: OBJECT construction uses struct layout and preserves field types") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         SQLConf.CASE_SENSITIVE.key -> "false") {

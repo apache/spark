@@ -99,9 +99,9 @@ private[sql] object UpCastRule {
    * of an OBJECT. A view needs it: its text can give an attribute that is NOT NULL where the type
    * of the view is nullable.
    *
-   * `DataType.equalsIgnoreCompatibleNullability` is the same check without OBJECT. Its callers
-   * expect that two OBJECT types match only if they are equal, so it stays separate until UNION,
-   * IF and CASE support OBJECT types that differ in nullability (SPARK-62176).
+   * `DataType.equalsIgnoreCompatibleNullability` is the same check, except that it accepts two
+   * OBJECT types only if they differ in nothing but field metadata. It stays separate until
+   * UNION, IF and CASE support OBJECT types that differ in nullability (SPARK-62176).
    */
   def onlyWidensNullability(from: DataType, to: DataType): Boolean = {
     def fieldsMatch(fromFields: Array[StructField], toFields: Array[StructField]): Boolean =
