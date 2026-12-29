@@ -611,14 +611,8 @@ object ApplyCharTypePaddingHelper {
    * Matches `value IN (list)` whose elements are padded in different ways in their comparisons
    * with the value, and returns the lists of the INs to split it into, such that the elements of
    * each list are padded the same way, each with how its elements are padded, together with the
-   * char type of the value if it has one.
-   *
-   * The INs are combined with OR, which evaluates them in order, and each IN evaluates its
-   * elements in order until one matches. If every element can be evaluated on any row, the
-   * elements are grouped by how they are padded, so that e.g. all the string literals stay in one
-   * IN. Otherwise grouping could evaluate an element that can fail, or is non-deterministic,
-   * before an element written ahead of it that matches, so the list is split into its runs of
-   * consecutive elements that are padded the same way, in the order written.
+   * char type of the value if it has one. [[groupInElements]] keeps the order of evaluation, and
+   * keeps e.g. all the string literals in one IN where it can.
    */
   private class InWithMixedPadding(
       constantString: ConstantString,
@@ -639,24 +633,36 @@ object ApplyCharTypePaddingHelper {
             valueRawType.existsRecursively(_.isInstanceOf[CharType])
           val paddings =
             in.list.map(inElementPadding(valueIsChar, valueHasNestedChar, _, constantString))
-          val distinctPaddings = paddings.distinct
-          if (distinctPaddings.length <= 1) {
-            None
-          } else if (in.list.forall(ExprUtils.canEvaluateUnconditionally)) {
-            Some(valueCharType -> distinctPaddings.map { padding =>
-              padding -> in.list.zip(paddings).collect { case (e, p) if p == padding => e }
-            })
-          } else {
-            val runs = in.list.zip(paddings)
-              .foldRight(List.empty[(InElementPadding, List[Expression])]) {
-                case ((element, padding), (p, run) :: rest) if p == padding =>
-                  (p, element :: run) :: rest
-                case ((element, padding), rest) => (padding, element :: Nil) :: rest
-              }
-            Some(valueCharType -> runs)
-          }
+          groupInElements(in.list, paddings).map(valueCharType -> _)
         }
       case _ => None
+    }
+  }
+
+  /**
+   * Groups the elements of an IN list by the keys that say how each element is padded, if they
+   * are not all padded the same way. The INs of the groups are combined with OR, which evaluates
+   * them in order, and each IN evaluates its elements in order until one matches. If every element
+   * can be evaluated on any row, the elements are grouped by key. Otherwise grouping could
+   * evaluate an element that can fail, or is non-deterministic, before an element written ahead
+   * of it that matches, so the list is split into its runs of consecutive elements with the same
+   * key, in the order written.
+   */
+  private def groupInElements[K](
+      list: Seq[Expression],
+      keys: Seq[K]): Option[Seq[(K, Seq[Expression])]] = {
+    val distinctKeys = keys.distinct
+    if (distinctKeys.length <= 1) {
+      None
+    } else if (list.forall(ExprUtils.canEvaluateUnconditionally)) {
+      Some(distinctKeys.map { key =>
+        key -> list.zip(keys).collect { case (e, k) if k == key => e }
+      })
+    } else {
+      Some(list.zip(keys).foldRight(List.empty[(K, List[Expression])]) {
+        case ((element, key), (k, run) :: rest) if k == key => (k, element :: run) :: rest
+        case ((element, key), rest) => (key, element :: Nil) :: rest
+      })
     }
   }
 
@@ -689,8 +695,38 @@ object ApplyCharTypePaddingHelper {
 
     object InList {
       def unapply(e: Expression): Option[Expression] = e match {
-        case i: In if i.resolved => padIn(i)
+        case i: In if i.resolved && isNestedComparison(i.value +: i.list) =>
+          splitIn(i).orElse(padIn(i))
         case _ => None
+      }
+    }
+
+    /**
+     * Splits `value IN (list)` whose elements need different padding into an OR of INs, as
+     * [[InWithMixedPadding]] splits one whose value is a column, so that each IN pads the value
+     * for its own elements. The elements are grouped by the positions that their comparisons with
+     * the value pad: for example, in `(c, i) IN (('a', 1), (s, 2))` with a STRING column `s`, the
+     * comparison with `('a', 1)` pads `c` and the one with `(s, 2)` does not, which would otherwise
+     * leave the whole list unpadded. The legacy config of [[InWithMixedPadding]] skips the split.
+     * Returns None if the IN is not split, or if no split IN pads anything.
+     */
+    private def splitIn(i: In): Option[Expression] = {
+      if (SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST)) {
+        None
+      } else {
+        val layouts = i.list.map { element =>
+          CharVarcharUtils.nestedComparisonCharType(Seq(i.value, element))
+            .map(_.transformRecursively { case c: CharType => CharType(0, c.collation) })
+        }
+        groupInElements(i.list, layouts).flatMap { groups =>
+          val ins = groups.map { case (_, group) => i.copy(list = group) }
+          val newIns = ins.map(in => padIn(in).getOrElse(in))
+          if (newIns.zip(ins).forall { case (newIn, in) => newIn eq in }) {
+            None
+          } else {
+            Some(newIns.reduceLeft[Expression](Or(_, _)))
+          }
+        }
       }
     }
 
@@ -698,8 +734,11 @@ object ApplyCharTypePaddingHelper {
     def padIn(i: In): Option[Expression] =
       pad(i.value +: i.list).map(padded => i.copy(value = padded.head, list = padded.tail))
 
+    private def isNestedComparison(operands: Seq[Expression]): Boolean =
+      isNestedType(operands.head.dataType) && !operands.forall(isColumn) && enabled
+
     private def pad(operands: Seq[Expression]): Option[Seq[Expression]] = {
-      if (isNestedType(operands.head.dataType) && !operands.forall(isColumn) && enabled) {
+      if (isNestedComparison(operands)) {
         CharVarcharUtils.nestedComparisonCharType(operands).flatMap {
           CharVarcharUtils.addPaddingInNestedComparison(operands, _, padCharCol)
         }

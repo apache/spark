@@ -1191,6 +1191,12 @@ trait CharVarcharTestSuite extends QueryTest {
         // IN lists that mix constants with struct columns that are padded in another way.
         "s IN (named_struct('c', 'us', 'i', 1), ss)", "s IN (ss, named_struct('c', 'us', 'i', 1))",
         "s IN (named_struct('c', 'eu', 'i', 2), s5)", "NOT s NOT IN (s5, ss)",
+        // IN lists of row values that mix constants with row values of STRING or VARCHAR fields.
+        "(c, i) IN (('NY', 1), (v, 2))", "(c, i) IN ((v, 2), ('NY', 1))",
+        "(c, i) IN (('NY', 1), (vc, 2))", "NOT (c, i) NOT IN ((v, 1), ('NY', 1))",
+        // Foldable structs and arrays that are not literals or constructors.
+        "array(c) = array_repeat('NY', 1)", "(c, i) <=> IF(true, ('NY', 1), ('CA', 2))",
+        "array(c) IN (array_repeat('NY   ', 1), array('abcdef'))",
         "a = array('q', 'ab')", "NOT a <> array('q', 'ab')", "a = array('q ', 'ab   ')",
         "a <=> array('q', 'ab   ')", "NOT a <> array('q', 'ab   ')")
       // A STRING or VARCHAR at the position, also mixed with CHAR, and NULL or empty values are
@@ -1200,6 +1206,8 @@ trait CharVarcharTestSuite extends QueryTest {
         "array(c, v) = array('NY', 'NY ')" -> false, "array(vc) = array('NY ')" -> false,
         "(c, i) IN ((CAST(NULL AS STRING), 1))" -> false,
         "s IN (ss)" -> false, "s = ss" -> false,
+        "(c, i) IN ((v, 1))" -> false, "(c, i) IN ((vc, 1))" -> false,
+        "IF(false, array(c) = array_repeat(CAST(1 / 0 AS STRING), 1), true)" -> true,
         "s IN (named_struct('c', 'eu', 'i', 2), ss)" -> false,
         "s = CAST(NULL AS STRUCT<c: STRING, i: INT>)" -> null,
         "a = CAST(array() AS ARRAY<STRING>)" -> false,
@@ -1248,13 +1256,16 @@ trait CharVarcharTestSuite extends QueryTest {
 
   test("char type comparison: IN list of row values returns what its equalities return") {
     withTable("t") {
-      sql(s"CREATE TABLE t(i INT, c CHAR(5), c3 CHAR(3), v STRING) USING $format")
-      sql("INSERT INTO t VALUES (1, 'NY', 'NY', 'NY'), (2, 'CA', 'CA', 'CA '), " +
-        "(3, NULL, 'TX', 'TX')")
+      sql(s"CREATE TABLE t(i INT, c CHAR(5), c3 CHAR(3), v STRING, vc VARCHAR(5)) USING $format")
+      sql("INSERT INTO t VALUES (1, 'NY', 'NY', 'NY', 'NY'), (2, 'CA', 'CA', 'CA ', 'CA'), " +
+        "(3, NULL, 'TX', 'TX', 'TX')")
       val lists = Seq(
         Seq("('NY', 1)", "('CA', 2)"), Seq("('CA', 1)"),
         Seq("('NY   ', 1)", "(CAST(NULL AS STRING), 3)"),
-        Seq("(c3, 1)", "('CA', 2)"), Seq("(v, 1)", "(v, 2)"))
+        Seq("(c3, 1)", "('CA', 2)"), Seq("(v, 1)", "(v, 2)"),
+        // Constants mixed with row values whose fields at the CHAR position are not padded.
+        Seq("('NY', 1)", "(v, 2)"), Seq("(v, 1)", "('CA', 2)"), Seq("('NY', 1)", "(vc, 1)"),
+        Seq("(vc, 2)", "('CA', 2)"), Seq("(c3, 1)", "(v, 1)", "('CA', 2)"))
       // An IN list of row values compares them as structs, which find a NULL field unequal to
       // any other value, so the rows with a NULL field are left out here.
       val df = spark.table("t").where("c IS NOT NULL")

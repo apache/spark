@@ -13,6 +13,7 @@ select t.i from char_nested t join char_nested2 t2 on (t.c, t.i) = (t2.c, t2.i);
 select t.i from char_nested t join char_nested2 t2 on (t.c, t.i) <=> (t2.c, t2.i);
 select t.i from char_nested t join char_nested2 t2 on array(t.c) = array(t2.c);
 select i, s = named_struct('c', 'us', 'i', 1) from char_nested2 order by i;
+select (c, i) in (('NY', 1), (v, 2)), (c, i) not in ((v, 1), ('NY', 1)), array(c) = array_repeat('NY', 1) from char_nested;
 
 -- Not changed: a STRING field at the position, NULL values, and comparisons of columns only
 select (v, i) <=> ('NY', 1), array(c, v) = array('NY', 'NY '), (c, i) in ((cast(null as string), 1)), s = cast(null as struct<c: string, i: int>) from char_nested;

@@ -129,6 +129,15 @@ Sort [i#x ASC NULLS FIRST], true
 
 
 -- !query
+select (c, i) in (('NY', 1), (v, 2)), (c, i) not in ((v, 1), ('NY', 1)), array(c) = array_repeat('NY', 1) from char_nested
+-- !query analysis
+Project [(named_struct(c, c#x, i, i#x) IN (named_struct(col1, NY   , col2, 1)) OR named_struct(c, c#x, i, i#x) IN (named_struct(v, v#x, col2, 2))) AS (named_struct(c, c, i, i) IN (named_struct(col1, NY, col2, 1), named_struct(v, v, col2, 2)))#x, NOT (named_struct(c, c#x, i, i#x) IN (named_struct(v, v#x, col2, 1)) OR named_struct(c, c#x, i, i#x) IN (named_struct(col1, NY   , col2, 1))) AS (NOT (named_struct(c, c, i, i) IN (named_struct(v, v, col2, 1), named_struct(col1, NY, col2, 1))))#x, (array(c#x) = cast([NY   ] as array<string>)) AS (array(c) = array_repeat(NY, 1))#x]
++- SubqueryAlias spark_catalog.default.char_nested
+   +- Project [i#x, static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, static_invoke(CharVarcharCodegenUtils.readSidePadding(c3#x, 3)) AS c3#x, v#x, CASE WHEN isnull(s#x) THEN null ELSE named_struct(c, static_invoke(CharVarcharCodegenUtils.readSidePadding(s#x.c, 4)), i, s#x.i) END AS s#x, transform(a#x, lambdafunction(static_invoke(CharVarcharCodegenUtils.readSidePadding(lambda x#x, 3)), lambda x#x, false)) AS a#x]
+      +- Relation spark_catalog.default.char_nested[i#x,c#x,c3#x,v#x,s#x,a#x] parquet
+
+
+-- !query
 select (v, i) <=> ('NY', 1), array(c, v) = array('NY', 'NY '), (c, i) in ((cast(null as string), 1)), s = cast(null as struct<c: string, i: int>) from char_nested
 -- !query analysis
 Project [(named_struct(v, v#x, i, i#x) <=> named_struct(col1, NY, col2, 1)) AS (named_struct(v, v, i, i) <=> named_struct(col1, NY, col2, 1))#x, (array(c#x, v#x) = cast(array(NY, NY ) as array<string>)) AS (array(c, v) = array(NY, NY ))#x, named_struct(c, c#x, i, i#x) IN (named_struct(col1, cast(null as string), col2, 1)) AS (named_struct(c, c, i, i) IN (named_struct(col1, CAST(NULL AS STRING), col2, 1)))#x, (s#x = cast(null as struct<c:string,i:int>)) AS (s = NULL)#x]

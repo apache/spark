@@ -951,8 +951,25 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         })
       case (c: CreateArray, ArrayType(et, containsNull)) =>
         ArrayType(c.children.foldLeft(et)(widenWithFoldableLengths), containsNull)
+      case (e, _) if e.foldable =>
+        foldableValue(e).map(l => widenWithValue(target, l.value, l.dataType)).getOrElse(target)
       case _ => target
     }
+
+  /**
+   * The value of a foldable struct or array expression that is not a literal or a constructor,
+   * such as `array_repeat('a', 2)`, or None when it fails to evaluate: an error is left to the
+   * query's own evaluation, which may never reach it, and such a value is not padded.
+   */
+  private def foldableValue(expr: Expression): Option[Literal] = expr.dataType match {
+    case _: StructType | _: ArrayType =>
+      try {
+        Some(Literal(expr.eval(), expr.dataType))
+      } catch {
+        case NonFatal(_) => None
+      }
+    case _ => None
+  }
 
   private def widenWithValue(target: DataType, value: Any, dt: DataType): DataType =
     (target, dt) match {
@@ -1023,7 +1040,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case (e, _) if !e.foldable =>
         padCharToTargetLength(e, nestedRawType(e), target, alwaysPad, padWithoutTruncation)
           .getOrElse(e)
-      case (e, _) => e
+      case (e, _) =>
+        foldableValue(e)
+          .flatMap(l => padFoldable(l.value, l.dataType, target).map(Literal(_, l.dataType)))
+          .getOrElse(e)
     }
 
   private def padWithRPad(expr: Expression, length: Int): Expression =

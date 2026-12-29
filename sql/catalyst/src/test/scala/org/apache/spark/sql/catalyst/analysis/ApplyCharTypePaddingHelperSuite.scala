@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, Ascending,
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayRepeat, ArrayTransform, Ascending,
   AttributeReference, Cast, CreateArray, CreateNamedStruct, EqualNullSafe, EqualTo, EvalMode,
   Expression, If, In, InSubquery, LessThan, ListQuery, Literal, Not, Or, ScalarSubquery, Size,
   SortOrder}
@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Distinct,
   Filter, Limit, LocalRelation, LogicalPlan, OneRowRelation, Project, Sort, SubqueryAlias,
   WithCTE}
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{ArrayData, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{
   createStringRPad,
   CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
@@ -247,6 +247,25 @@ class ApplyCharTypePaddingHelperSuite extends PlanTest {
     withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_NESTED_COMPARISON.key -> "true") {
       assertUnchanged(where(In(row(c, i), Seq(row(Literal("US"), Literal(1))))))
     }
+
+    // An IN list that mixes constants with a row value of a STRING field is split, so that the
+    // constants are padded on their own, and the constants stay in one IN.
+    assert(pad(where(In(row(c, i), Seq(
+        row(Literal("US"), Literal(1)), row(v, Literal(2)), row(Literal("DE"), Literal(3)))))) ===
+      where(Or(
+        In(row(c, i), Seq(row(Literal("US   "), Literal(1)), row(Literal("DE   "), Literal(3)))),
+        In(row(c, i), Seq(row(v, Literal(2)))))))
+    withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST.key -> "true") {
+      assertUnchanged(where(In(row(c, i), Seq(row(Literal("US"), Literal(1)), row(v, Literal(2))))))
+    }
+
+    // A foldable array that is not a literal or a constructor is padded as its value.
+    pad(where(EqualTo(CreateArray(Seq(c)), ArrayRepeat(Literal("US"), Literal(1))))).expressions
+      match {
+        case Seq(EqualTo(CreateArray(Seq(`c`), _), Literal(value: ArrayData, _))) =>
+          assert(value.numElements() == 1 && value.getUTF8String(0).toString == "US   ")
+        case other => fail(s"Unexpected padding: $other")
+      }
   }
 
   test("an array column padded for a longer constant compares the sizes first") {

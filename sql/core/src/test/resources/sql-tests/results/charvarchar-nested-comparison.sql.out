@@ -105,6 +105,14 @@ struct<i:int,(s = named_struct(c, us, i, 1)):boolean>
 
 
 -- !query
+select (c, i) in (('NY', 1), (v, 2)), (c, i) not in ((v, 1), ('NY', 1)), array(c) = array_repeat('NY', 1) from char_nested
+-- !query schema
+struct<(named_struct(c, c, i, i) IN (named_struct(col1, NY, col2, 1), named_struct(v, v, col2, 2))):boolean,(NOT (named_struct(c, c, i, i) IN (named_struct(v, v, col2, 1), named_struct(col1, NY, col2, 1)))):boolean,(array(c) = array_repeat(NY, 1)):boolean>
+-- !query output
+true	false	true
+
+
+-- !query
 select (v, i) <=> ('NY', 1), array(c, v) = array('NY', 'NY '), (c, i) in ((cast(null as string), 1)), s = cast(null as struct<c: string, i: int>) from char_nested
 -- !query schema
 struct<(named_struct(v, v, i, i) <=> named_struct(col1, NY, col2, 1)):boolean,(array(c, v) = array(NY, NY )):boolean,(named_struct(c, c, i, i) IN (named_struct(col1, CAST(NULL AS STRING), col2, 1))):boolean,(s = NULL):boolean>
