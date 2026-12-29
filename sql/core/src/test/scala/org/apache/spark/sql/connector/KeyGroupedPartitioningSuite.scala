@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.{HASH_ROUTING, KeyedPartitioning, PartitioningCollection, REPLICATED_FOR_JOIN, ROUTING_LOST, SPLIT_FOR_JOIN}
 import org.apache.spark.sql.catalyst.util.GenericArrayData
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.catalog.{BufferedRows, Column, Identifier, InMemoryBaseTable, InMemoryCatalog, InMemoryCatalystRuntimeFilterCatalog, InMemoryTable, InMemoryTableCatalog, InMemoryWithV2FilterCatalog}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.catalog.functions._
@@ -47,7 +48,7 @@ import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning,
 import org.apache.spark.sql.execution.{ColumnarToRowExec, ExtendedMode, FormattedMode, InputAdapter,
   InSubqueryExec, LocalTableScanExec, ProjectExec, RDDScanExec, SimpleMode, SortExec, SparkPlan,
   SparkStrategy, SubqueryExec, UnionExec, WholeStageCodegenExec}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, ResultQueryStageExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, ResultQueryStageExec, ShuffleQueryStageExec, TableCacheQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, GroupPartitionsExec}
@@ -2680,6 +2681,43 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  /**
+   * Joins `purchases` (8 splits of key 1) with each cached view of `items` in both orders, with
+   * AQE off and on. Each view holds key 1 in one partition, so partial clustering picks it to
+   * repeat; the boolean says whether it may. A view that may not makes both sides group.
+   */
+  private def checkCachedJoins(views: Seq[(String, Boolean)]): Unit = {
+    Seq(false, true).foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+        views.foreach { case (view, repeats) =>
+          Seq(
+            s"SELECT p.price FROM testcat.ns.$purchases p JOIN $view i ON p.item_id = i.id",
+            s"SELECT p.price FROM $view i JOIN testcat.ns.$purchases p ON i.id = p.item_id"
+          ).foreach { query =>
+            val df = sql(query)
+            checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
+            val plan = stripAQEPlan(df.queryExecution.executedPlan)
+            assert(collect(plan) { case s: InMemoryTableScanExec => s }.nonEmpty,
+              s"aqe=$aqe, $view: the join reads the cache:\n$plan")
+            // `collect` descends into query stages, so the scan alone does not show the stage.
+            assert(aqe == collect(plan) { case s: TableCacheQueryStageExec => s }.nonEmpty,
+              s"aqe=$aqe, $view: the cache scan runs in a table cache stage under AQE only:\n$plan")
+            assert(collectShuffles(plan).isEmpty, s"aqe=$aqe, $view: the join stays SPJ:\n$plan")
+            val gpes = collectGroupPartitions(plan)
+            if (repeats) {
+              assert(gpes.flatMap(_.ungroupingOrigin).toSet ==
+                Set(SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN),
+                s"aqe=$aqe, $view: one side spreads and the cached side repeats:\n$plan")
+            } else {
+              assert(gpes.size == 2 && gpes.forall(_.ungroupingOrigin.isEmpty),
+                s"aqe=$aqe, $view: both sides group instead of spreading:\n$plan")
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-63362: partial clustering does not replicate a cached nondeterministic side") {
     // `SparkPlan.deterministic` does not look into the plan a cached scan reads. Where the cache
     // misses, every task that holds a copy of the replicated side runs that plan itself, so the
@@ -2702,31 +2740,18 @@ class KeyGroupedPartitioningSuite
           // Cached lazily: the first join's own tasks fill the cache.
           val cachedItems = sql(s"SELECT id FROM testcat.ns.$items WHERE keep_in_first_task()")
           cachedItems.cache()
+          // The deterministic control: a cached side that may repeat still does.
+          val cachedAllItems = sql(s"SELECT id FROM testcat.ns.$items")
+          cachedAllItems.cache()
           try {
             cachedItems.createOrReplaceTempView("cached_items")
-            Seq(false, true).foreach { aqe =>
-              withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
-                Seq(
-                  s"SELECT p.price FROM testcat.ns.$purchases p JOIN cached_items i " +
-                    "ON p.item_id = i.id",
-                  s"SELECT p.price FROM cached_items i JOIN testcat.ns.$purchases p " +
-                    "ON i.id = p.item_id"
-                ).foreach { query =>
-                  val df = sql(query)
-                  checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
-                  val plan = stripAQEPlan(df.queryExecution.executedPlan)
-                  assert(collect(plan) { case s: InMemoryTableScanExec => s }.nonEmpty,
-                    s"aqe=$aqe: the join reads the cache:\n$plan")
-                  assert(collectShuffles(plan).isEmpty, s"aqe=$aqe: the join stays SPJ:\n$plan")
-                  val gpes = collectGroupPartitions(plan)
-                  assert(gpes.size == 2 && gpes.forall(_.ungroupingOrigin.isEmpty),
-                    s"aqe=$aqe: both sides group instead of spreading:\n$plan")
-                }
-              }
-            }
+            cachedAllItems.createOrReplaceTempView("cached_all_items")
+            checkCachedJoins(Seq("cached_items" -> false, "cached_all_items" -> true))
           } finally {
             cachedItems.unpersist()
+            cachedAllItems.unpersist()
             spark.catalog.dropTempView("cached_items")
+            spark.catalog.dropTempView("cached_all_items")
           }
         }
       }
@@ -2753,45 +2778,35 @@ class KeyGroupedPartitioningSuite
           sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
               (1 to 8).map(i => s"(1, $i.0, cast('2020-01-01' as timestamp))").mkString(", "))
 
-          val cachedItems = withSQLConf(
+          def cacheAdaptively(query: String): Dataset[Row] = withSQLConf(
               SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
               SQLConf.ADAPTIVE_EXECUTION_FORCE_APPLY.key -> "true") {
-            val df = sql(s"SELECT id FROM testcat.ns.$items WHERE keep_in_first_task()")
+            val df = sql(query)
             df.cache()
             df.count()
             df
           }
+          val cachedItems =
+            cacheAdaptively(s"SELECT id FROM testcat.ns.$items WHERE keep_in_first_task()")
+          // The deterministic control: a cached side that may repeat still does.
+          val cachedAllItems = cacheAdaptively(s"SELECT id FROM testcat.ns.$items")
           try {
-            val cached = spark.sharedState.cacheManager.lookupCachedData(cachedItems).get
-            cached.cachedRepresentation.cachedPlan match {
-              case adaptive: AdaptiveSparkPlanExec =>
-                assert(adaptive.isFinalPlan, s"the cached plan is final:\n$adaptive")
-              case other => fail(s"the cached plan runs adaptively:\n$other")
-            }
-            cachedItems.createOrReplaceTempView("cached_items")
-            Seq(false, true).foreach { aqe =>
-              withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
-                Seq(
-                  s"SELECT p.price FROM testcat.ns.$purchases p JOIN cached_items i " +
-                    "ON p.item_id = i.id",
-                  s"SELECT p.price FROM cached_items i JOIN testcat.ns.$purchases p " +
-                    "ON i.id = p.item_id"
-                ).foreach { query =>
-                  val df = sql(query)
-                  checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
-                  val plan = stripAQEPlan(df.queryExecution.executedPlan)
-                  assert(collect(plan) { case s: InMemoryTableScanExec => s }.nonEmpty,
-                    s"aqe=$aqe: the join reads the cache:\n$plan")
-                  assert(collectShuffles(plan).isEmpty, s"aqe=$aqe: the join stays SPJ:\n$plan")
-                  val gpes = collectGroupPartitions(plan)
-                  assert(gpes.size == 2 && gpes.forall(_.ungroupingOrigin.isEmpty),
-                    s"aqe=$aqe: both sides group instead of spreading:\n$plan")
-                }
+            Seq(cachedItems, cachedAllItems).foreach { df =>
+              val cached = spark.sharedState.cacheManager.lookupCachedData(df).get
+              cached.cachedRepresentation.cachedPlan match {
+                case adaptive: AdaptiveSparkPlanExec =>
+                  assert(adaptive.isFinalPlan, s"the cached plan is final:\n$adaptive")
+                case other => fail(s"the cached plan runs adaptively:\n$other")
               }
             }
+            cachedItems.createOrReplaceTempView("cached_items")
+            cachedAllItems.createOrReplaceTempView("cached_all_items")
+            checkCachedJoins(Seq("cached_items" -> false, "cached_all_items" -> true))
           } finally {
             cachedItems.unpersist()
+            cachedAllItems.unpersist()
             spark.catalog.dropTempView("cached_items")
+            spark.catalog.dropTempView("cached_all_items")
           }
         }
       }
