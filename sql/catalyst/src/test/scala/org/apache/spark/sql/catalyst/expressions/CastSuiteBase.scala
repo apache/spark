@@ -677,6 +677,19 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62169: a cast from STRUCT to STRUCT matches the fields by position") {
+    val from = StructType.fromDDL("a INT, b STRING")
+    val to = StructType.fromDDL("b STRING, a INT")
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkEvaluation(cast(Literal.create(Row(1, "2"), from), to), Row("1", 2))
+        checkEvaluation(
+          cast(Literal.create(Seq(Row(1, "2"), null), ArrayType(from)), ArrayType(to)),
+          Seq(Row("1", 2), null))
+      }
+    }
+  }
+
   test("cast from struct") {
     checkNullCast(
       StructType(Seq(
@@ -3848,7 +3861,11 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       (objectType(TimestampNTZType), objectType(TimestampType), true),
       (objectType(IntegerType), objectType(LongType), false),
       (zoned, reordered, true),
-      (notZoned, notZonedReordered, false)).foreach { case (from, to, expected) =>
+      (notZoned, notZonedReordered, false),
+      // The fields of a STRUCT are matched by position.
+      (StructType(zoned.fields), StructType(reordered.fields), false),
+      (StructType(notZoned.fields), StructType(notZonedReordered.fields), true)
+    ).foreach { case (from, to, expected) =>
       assert(Cast.needsTimeZone(from, to) === expected, s"$from, $to")
       assert(sameInBothZones(from, to) === !expected, s"$from, $to")
     }
