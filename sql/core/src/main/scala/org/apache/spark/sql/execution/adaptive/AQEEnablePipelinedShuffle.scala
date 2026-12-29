@@ -107,7 +107,7 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
   }
 
   private def isCandidate(s: ShuffleExchangeLike, shared: Set[SparkPlan]): Boolean =
-    !isPipelined(s) && !s.isCreatedForSubplanReuse &&
+    !isPipelined(s) && !s.isCreatedForSubplanReuse && s.shuffleOrigin != ORDERED_LIMIT &&
       (shared.isEmpty || !shared.contains(s.canonicalized))
 
   /**

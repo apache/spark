@@ -1874,6 +1874,21 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
     }
   }
 
+  test("SPARK-61296: an ordered limit exchange leaves the plan regular") {
+    withCluster(2) { spark =>
+      val source = spark.range(0, 20, 1, 2).queryExecution.sparkPlan
+      val hashShuffle = ShuffleExchangeExec(HashPartitioning(source.output, 2), source)
+      val plan = ShuffleExchangeExec(SinglePartition, hashShuffle, ORDERED_LIMIT)
+
+      // The hash-only group check also rejects this plan; the origin guard is defensive.
+      val result = DistributedPipelinedShuffle().apply(plan)
+      assert(result eq plan)
+      assert(!result.isInstanceOf[PipelinedShuffleResultExec])
+      val exchanges = collect(result) { case s: ShuffleExchangeExec => s }
+      assert(exchanges.size == 2 && exchanges.forall(!_.pipelined))
+    }
+  }
+
   private def withOneSlotOccupied(spark: ClassicSparkSession)(body: => Unit): Unit = {
     withTempDir { dir =>
       val started = dir.toPath.resolve("started")
