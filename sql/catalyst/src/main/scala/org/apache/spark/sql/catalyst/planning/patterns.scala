@@ -233,10 +233,10 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
           splitMovable(rest, Nil, afterBarrier = first.throwable)._2
         case _ => splitMovable(predicates, Nil)._2
       }
-      def cannotBeKey(e: Expression): Boolean =
-        e.resolved && TypeUtils.hasUdtOfObjectType(e.dataType)
+      def cannotBeKeys(l: Expression, r: Expression): Boolean =
+        l.resolved && r.resolved && !TypeUtils.canBeJoinKeys(l.dataType, r.dataType)
       val joinKeys = predicates.filterNot(notMovable.contains).flatMap {
-        case Equality(l, r) if cannotBeKey(l) || cannotBeKey(r) => None
+        case Equality(l, r) if cannotBeKeys(l, r) => None
         case EqualTo(l, r) if l.references.isEmpty || r.references.isEmpty => None
         case EqualTo(l, r) if canEvaluate(l, left) && canEvaluate(r, right) => Some((l, r))
         case EqualTo(l, r) if canEvaluate(l, right) && canEvaluate(r, left) => Some((r, l))
@@ -257,7 +257,7 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
       }
       val (predicatesOfJoinKeys, otherPredicates) = predicates.partition {
         case p if notMovable.contains(p) => false
-        case Equality(l, r) if cannotBeKey(l) || cannotBeKey(r) => false
+        case Equality(l, r) if cannotBeKeys(l, r) => false
         case EqualTo(l, r) if l.references.isEmpty || r.references.isEmpty => false
         case Equality(l, r) =>
           canEvaluate(l, left) && canEvaluate(r, right) ||
@@ -517,8 +517,7 @@ object ExtractSingleColumnNullAwareAntiJoin extends JoinSelectionHelper with Pre
       Some(Or(e @ EqualTo(leftAttr: Expression, rightAttr: Expression),
         IsNull(e2 @ EqualTo(_, _)))), _)
         if SQLConf.get.optimizeNullAwareAntiJoin && leftAttr.resolved && rightAttr.resolved &&
-          !TypeUtils.hasUdtOfObjectType(leftAttr.dataType) &&
-          !TypeUtils.hasUdtOfObjectType(rightAttr.dataType) &&
+          TypeUtils.canBeJoinKeys(leftAttr.dataType, rightAttr.dataType) &&
           e.semanticEquals(e2) =>
       if (canEvaluate(leftAttr, left) && canEvaluate(rightAttr, right)) {
         Some(Seq(leftAttr), Seq(rightAttr))

@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
 import org.apache.spark.sql.catalyst.expressions.{Expression, RowOrdering}
 import org.apache.spark.sql.catalyst.expressions.st.STExpressionUtils.isGeoSpatialType
-import org.apache.spark.sql.catalyst.types.{PhysicalDataType, PhysicalNumericType}
+import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType, PhysicalNumericType}
 import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -50,13 +50,24 @@ object TypeUtils extends QueryErrorsBase {
   }
 
   /**
-   * Whether the type contains a user-defined type that is stored as an OBJECT. Such a value can't
-   * be a join key: neither the normalization of floating point numbers nor the rewrite of
-   * collated strings looks into a user-defined type, so equal values could have different hashes.
+   * Whether an equality between values of these types can be evaluated as the key of a join. Types
+   * that do not contain an OBJECT are not restricted here.
+   *
+   * An OBJECT can't be in a key together with a user-defined type, which can also be the one that
+   * is stored as an OBJECT: neither the normalization of floating point numbers nor the rewrite of
+   * collated strings looks into the storage of a user-defined type, so equal values could have
+   * different hashes. The types of both sides must also be the same except for nullability, as the
+   * operators that use the keys require it. A comparison accepts more, e.g. OBJECT attributes that
+   * are STRUCTs with other field names.
    */
-  def hasUdtOfObjectType(dt: DataType): Boolean = dt.existsRecursively {
-    case udt: UserDefinedType[_] => hasObjectType(udt.sqlType)
-    case _ => false
+  def canBeJoinKeys(left: DataType, right: DataType): Boolean = {
+    def hasUdt(dt: DataType): Boolean = dt.existsRecursively(_.isInstanceOf[UserDefinedType[_]])
+    if (hasObjectType(left) || hasObjectType(right)) {
+      !hasUdt(left) && !hasUdt(right) &&
+        DataTypeUtils.sameType(left.asNullable, right.asNullable)
+    } else {
+      true
+    }
   }
 
   def checkForOrderingExpr(dt: DataType, caller: String): TypeCheckResult = {

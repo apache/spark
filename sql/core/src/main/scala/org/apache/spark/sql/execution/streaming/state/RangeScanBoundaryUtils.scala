@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.streaming.state
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, Literal, UnsafeProjection, UnsafeRow}
-import org.apache.spark.sql.types.{CharType, DataType, StructType, UserDefinedType, VariantType}
+import org.apache.spark.sql.types.{CharType, DataType, StructLike, StructType, UserDefinedType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -44,6 +44,7 @@ import org.apache.spark.unsafe.types.UTF8String
  *     contain control bytes (0x00..0x1F). We override with `n` bytes of `0x00`
  *     (U+0000 is a legal 1-byte UTF-8 code point), giving the smallest possible
  *     UnsafeRow encoding (minimum byte length `n`, minimum per-byte content).
+ *     This includes a `CharType` nested in a `StructType` or a `SqlObjectType`.
  *
  * Types rejected at runtime because we cannot safely hand-encode a byte-wise
  * minimum:
@@ -86,16 +87,17 @@ private[sql] object RangeScanBoundaryUtils {
   /**
    * Produce the byte-wise smallest legitimate value for `dt`. Falls back to
    * `Literal.default` for types where it is already byte-wise smallest; overrides
-   * `CharType` with `n` zero-bytes; recurses through `StructType` and unwraps
-   * `UserDefinedType`. `ArrayType` / `MapType` defaults are empty and therefore
-   * already smallest regardless of element type, so no recursion is needed.
+   * `CharType` with `n` zero-bytes; recurses through `StructType` and
+   * `SqlObjectType`, which is stored like a struct, and unwraps `UserDefinedType`.
+   * `ArrayType` / `MapType` defaults are empty and therefore already smallest
+   * regardless of element type, so no recursion is needed.
    */
   private def recursiveDefaultValue(dt: DataType): Any = dt match {
     case c: CharType =>
       UTF8String.fromBytes(new Array[Byte](c.length))
-    case struct: StructType =>
+    case StructLike(fields) =>
       new GenericInternalRow(
-        struct.fields.map(f => recursiveDefaultValue(f.dataType)))
+        fields.map(f => recursiveDefaultValue(f.dataType)))
     case udt: UserDefinedType[_] =>
       recursiveDefaultValue(udt.sqlType)
     case _ =>

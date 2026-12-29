@@ -1439,6 +1439,29 @@ class SymmetricHashJoinStateManagerEventTimeInValueSuite
     }
   }
 
+  test("SPARK-62163: V4 evicts an OBJECT key with a CHAR attribute below the space character") {
+    val char = CharType(3)
+    Seq[DataType](
+      new StructType().add("c", char),
+      SqlObjectType(Array(StructField("c", char)))
+    ).foreach { keyType =>
+      val attributes = toAttributes(new StructType().add("key", keyType)
+        .add(StructField("time", IntegerType, metadata = watermarkMetadata)))
+      withJoinStateManager(attributes, Seq(attributes.head), stateFormatVersion = 4) { manager =>
+        val key = new GenericInternalRow(Array[Any](UTF8String.fromString("\u0001ab")))
+        val keyRow = UnsafeProjection.create(Array[DataType](keyType))
+          .apply(new GenericInternalRow(Array[Any](key))).copy()
+        val valueRow = UnsafeProjection.create(attributes.map(_.dataType).toArray)
+          .apply(new GenericInternalRow(Array[Any](key, 20))).copy()
+        manager.append(keyRow, valueRow, matched = false)
+        val evicted = manager.asInstanceOf[SupportsEvictByTimestamp]
+          .evictAndReturnByTimestamp(20, Some(19)).map(p => toValueInt(p.value)).toSeq
+        assert(evicted === Seq(20), keyType)
+        assert(manager.get(keyRow).isEmpty)
+      }
+    }
+  }
+
   // V1 excluded: V1 converter does not persist matched flags (SPARK-26154)
   versionsInTest.filter(_ >= 2).foreach { ver =>
     test(s"StreamingJoinStateManager V$ver - skipUpdatingMatchedFlag skips matched flag update") {

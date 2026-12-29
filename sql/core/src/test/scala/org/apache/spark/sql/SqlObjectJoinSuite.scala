@@ -20,11 +20,14 @@ package org.apache.spark.sql
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, CodegenObjectFactoryMode, DynamicPruningSubquery}
+import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, CodegenObjectFactoryMode, CollationKey, CreateObjectValue, CreateSqlObject, DynamicPruningSubquery, GetStructField}
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
+import org.apache.spark.sql.catalyst.util.{ArrayData, GenericArrayData}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.streaming.StreamTest
 import org.apache.spark.sql.types._
 
 private class ObjectBacked(val d: Double) extends Serializable
@@ -39,8 +42,18 @@ private class ObjectBackedUDT extends UserDefinedType[ObjectBacked] {
   override def userClass: Class[ObjectBacked] = classOf[ObjectBacked]
 }
 
+/** A user-defined type that is stored as an ARRAY of DOUBLE. */
+private class ArrayBackedUDT extends UserDefinedType[ObjectBacked] {
+  override def sqlType: DataType = ArrayType(DoubleType, false)
+  override def serialize(value: ObjectBacked): Any = new GenericArrayData(Array[Any](value.d))
+  override def deserialize(datum: Any): ObjectBacked = datum match {
+    case values: ArrayData => new ObjectBacked(values.getDouble(0))
+  }
+  override def userClass: Class[ObjectBacked] = classOf[ObjectBacked]
+}
+
 /** Tests for joins with OBJECT values as keys. */
-class SqlObjectJoinSuite extends QueryTest with SharedSparkSession with AdaptiveSparkPlanHelper {
+class SqlObjectJoinSuite extends StreamTest with AdaptiveSparkPlanHelper {
 
   private val joins: Seq[(String, Class[_ <: BaseJoinExec])] = Seq(
     "BROADCAST" -> classOf[BroadcastHashJoinExec],
@@ -157,6 +170,76 @@ class SqlObjectJoinSuite extends QueryTest with SharedSparkSession with Adaptive
     }
   }
 
+  test("SPARK-62163: a key with collated and floating point attributes is built once") {
+    def query(value: String, number: String): String =
+      s"SELECT id, object('s', '$value' COLLATE UTF8_LCASE, 'd', $number) AS o FROM range(2)"
+    withViews(query("a", "id * 0.0D"), query("A", "-(id * 0.0D)")) {
+      checkJoin("SELECT HINT count(*) FROM t l JOIN u r ON l.o = r.o", Seq(Row(4)))
+      withObjectConf() {
+        val plan = sql("SELECT * FROM t l JOIN u r ON l.o = r.o").queryExecution.optimizedPlan
+        val keys = plan.collect { case ExtractEquiJoinKeys(_, l, r, _, _, _, _, _) => l ++ r }
+        assert(keys.flatten.size === 2, plan)
+        keys.flatten.foreach { key =>
+          assert(key.collect { case c: CollationKey => c }.size === 1, key)
+          assert(!key.exists {
+            case GetStructField(_: CreateObjectValue | _: CreateSqlObject, _, _) => true
+            case _ => false
+          }, key)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62163: OBJECT values with other names of nested STRUCT fields are not keys") {
+    val query = "SELECT id FROM range(1, 4)"
+    val pairs = Seq(
+      ("object('a', named_struct('x', l.id))", "object('a', named_struct('y', r.id))"),
+      ("array(object('a', named_struct('x', l.id)))",
+        "array(object('a', named_struct('y', r.id)))"),
+      ("named_struct('p', object('a', l.id))", "named_struct('q', object('a', r.id))"))
+    withViews(query, query) {
+      withAndWithoutCodegen {
+        for ((left, right) <- pairs; hint <- joins.map(_._1); op <- Seq("=", "<=>")) {
+          val join = s"SELECT /*+ $hint(r) */ l.id, r.id FROM t l JOIN u r ON $left $op $right"
+          withClue(s"$join: ") {
+            checkAnswer(sql(join), (1 to 3).map(i => Row(i, i)))
+            // The equality is evaluated for the rows that another key finds.
+            checkAnswer(sql(s"$join AND l.id = r.id"), (1 to 3).map(i => Row(i, i)))
+          }
+        }
+        // The form of the condition that NOT IN uses. NOT IN itself rejects other field names.
+        val equal = "object('a', named_struct('x', l.id)) = object('a', named_struct('y', r.id))"
+        checkAnswer(
+          sql("SELECT l.id FROM t l LEFT ANTI JOIN (SELECT * FROM u WHERE id > 1) r " +
+            s"ON $equal OR ($equal) IS NULL"),
+          Row(1))
+      }
+    }
+  }
+
+  test("SPARK-62163: stream-stream joins") {
+    import testImplicits._
+    withObjectConf() {
+      Seq(
+        ("object('a', l.id)", "object('a', r.id)"),
+        ("object('a', named_struct('x', l.id))", "object('a', named_struct('y', r.id))")
+      ).foreach { case (left, right) =>
+        withTempView("l", "r") {
+          val leftInput = MemoryStream[Int]
+          val rightInput = MemoryStream[Int]
+          leftInput.toDF().toDF("id").createOrReplaceTempView("l")
+          rightInput.toDF().toDF("id").createOrReplaceTempView("r")
+          val df = sql(s"SELECT l.id, r.id FROM l JOIN r ON l.id = r.id AND $left = $right")
+          testStream(df)(
+            MultiAddData(leftInput, 1, 2)(rightInput, 2, 3),
+            CheckNewAnswer((2, 2)),
+            AddData(leftInput, 3),
+            CheckNewAnswer((3, 3)))
+        }
+      }
+    }
+  }
+
   test("SPARK-62163: keys without attributes, and OBJECT values nested in other types") {
     val empty = "SELECT id, IF(id = 2, NULL, object()) AS o FROM VALUES (1), (2) v(id)"
     withViews(empty, empty)(checkEqualities(Seq((1, 1)), bothNull = (2, 2)))
@@ -268,7 +351,7 @@ class SqlObjectJoinSuite extends QueryTest with SharedSparkSession with Adaptive
         Seq("object", "named_struct").foreach { constructor =>
           Seq(
             ("f.p", "d.k"),
-            // The first value is simplified to one that is NOT NULL.
+            // The second value is simplified to one that is NOT NULL.
             ("f.p", "IF(1 = 1, coalesce(d.k, 0), NULL)"),
             ("int(f.p)", "d.k")
           ).foreach { case (left, right) =>
@@ -284,18 +367,31 @@ class SqlObjectJoinSuite extends QueryTest with SharedSparkSession with Adaptive
             }
           }
         }
+        // The names of the nested fields differ, so that this is not a key.
+        checkAnswer(
+          sql("SELECT f.id FROM fact f JOIN dim d ON object('p', named_struct('x', f.p)) = " +
+            "object('p', named_struct('y', d.k)) WHERE d.v = 3"),
+          (0 until 10).map(i => Row(i * 10L + 3)))
       }
     }
   }
 
-  test("SPARK-62163: a user-defined type that is stored as an OBJECT is not a key") {
+  test("SPARK-62163: an OBJECT is not a key together with a user-defined type") {
+    // The user-defined type is stored as an OBJECT, or is an attribute of one.
+    Seq((new ObjectBackedUDT, "o"), (new ArrayBackedUDT, "object('v', o)")).foreach {
+      case (udt, value) => checkUserDefinedType(udt, value)
+    }
+  }
+
+  private def checkUserDefinedType(udt: UserDefinedType[ObjectBacked], value: String): Unit = {
     // -0.0 equals 0.0, but nothing normalizes them in a user-defined type.
-    val schema = new StructType().add("id", IntegerType).add("o", new ObjectBackedUDT)
+    val schema = new StructType().add("id", IntegerType).add("o", udt)
     withTempView("t", "u") {
       withObjectConf() {
         Seq("t" -> 0.0D, "u" -> -0.0D).foreach { case (view, zero) =>
           val rows = Seq(Row(1, new ObjectBacked(zero)), Row(2, new ObjectBacked(1.0D)))
-          spark.createDataFrame(rows.asJava, schema).createOrReplaceTempView(view)
+          spark.createDataFrame(rows.asJava, schema).selectExpr("id", s"$value AS o")
+            .createOrReplaceTempView(view)
         }
       }
       withAndWithoutCodegen {

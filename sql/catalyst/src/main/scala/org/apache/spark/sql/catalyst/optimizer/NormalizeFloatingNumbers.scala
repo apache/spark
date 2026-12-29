@@ -221,6 +221,10 @@ object NormalizeFloatingNumbers extends Rule[LogicalPlan] with PredicateHelper {
       KnownFloatingPointNormalized(
         CreateObjectValue(CreateNamedStruct(o.children.map(normalize)), o.dataType))
 
+    // For example, a join key with collation keys.
+    case o @ CreateObjectValue(CreateNamedStruct(children), _) =>
+      KnownFloatingPointNormalized(o.copy(child = CreateNamedStruct(children.map(normalize))))
+
     case CreateArray(children, useStringTypeWhenEmpty) =>
       CreateArray(children.map(normalize), useStringTypeWhenEmpty)
 

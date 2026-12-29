@@ -3126,10 +3126,10 @@ object AsOfJoin extends PredicateHelper {
     val residuals =
       new scala.collection.mutable.ArrayBuffer[Expression]()
 
-    def cannotBeKey(e: Expression): Boolean =
-      e.resolved && TypeUtils.hasUdtOfObjectType(e.dataType)
+    def cannotBeKeys(l: Expression, r: Expression): Boolean =
+      l.resolved && r.resolved && !TypeUtils.canBeJoinKeys(l.dataType, r.dataType)
     splitConjunctivePredicates(condition).foreach {
-      case e @ EqualTo(l, r) if cannotBeKey(l) || cannotBeKey(r) =>
+      case e @ EqualTo(l, r) if cannotBeKeys(l, r) =>
         residuals += e
       case EqualTo(l, r)
           if l.references.subsetOf(left.outputSet) &&
