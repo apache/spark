@@ -1989,6 +1989,12 @@ class Analyzer(
           !u.needsNullabilityCasts =>
         DeduplicateUnionChildOutput.deduplicateOutputPerChild(u)
 
+      // The casts give duplicate columns different expr ids, so add them before the parents are
+      // resolved.
+      case s: SetOperation if s.resolved && s.castsDuplicateColumn =>
+        val typeCoercion = if (conf.ansiEnabled) AnsiTypeCoercion else TypeCoercion
+        typeCoercion.WidenSetOperationTypes(s)
+
       // A special case for Generate, because the output of Generate should not be resolved by
       // ResolveReferences. Attributes in the output will be resolved by ResolveGenerate.
       case g @ Generate(generator, _, _, _, _, _) if generator.resolved => g
