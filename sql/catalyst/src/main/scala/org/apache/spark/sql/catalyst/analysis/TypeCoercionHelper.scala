@@ -362,6 +362,24 @@ abstract class TypeCoercionHelper {
     }
   }
 
+  /**
+   * The type to which `lag` and `lead` cast a default of type `default`. It is the type of the
+   * input, but nested values are also nullable if they are nullable in the default. The names of
+   * OBJECT attributes and STRUCT fields must match in order, and their types as in a store
+   * assignment, except that strings must have the same collation.
+   */
+  private def findTypeOfDefault(input: DataType, default: DataType): Option[DataType] =
+    (input, default) match {
+      case _ if input == default => Some(input)
+      case (i: StringType, d: StringType) if i.collationId != d.collationId => None
+      case (_: ArrayType, _: ArrayType) | (_: MapType, _: MapType) |
+          (_: StructType, _: StructType) | (_: SqlObjectType, _: SqlObjectType) =>
+        findTypeForComplex(input, default, findTypeOfDefault)
+      case _ =>
+        Option.when(Cast.canANSIStoreAssign(default, input) && !isNanosNarrowing(default, input))(
+          input)
+    }
+
   private[analysis] def hasObject(dataType: DataType): Boolean =
     dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
 
@@ -617,16 +635,14 @@ abstract class TypeCoercionHelper {
           case None => l
         }
 
-      // Other defaults are cast to the type of the input, but OBJECTs get a common type.
+      // Like other defaults, an OBJECT is cast to the type of the input. The implicit cast of an
+      // argument does not do this, because the attributes have to match by name.
       case w: FrameLessOffsetWindowFunction
           if hasObject(w.input.dataType) && hasObject(w.default.dataType) &&
           !haveSameType(Seq(w.input.dataType, w.default.dataType)) =>
-        findWiderTypeWithoutStringPromotionForTwo(w.input.dataType, w.default.dataType)
+        findTypeOfDefault(w.input.dataType, w.default.dataType)
           .map { dt =>
-            w.mapChildren {
-              case e if (e eq w.input) || (e eq w.default) => castIfNotSameType(e, dt)
-              case offset => offset
-            }
+            w.mapChildren(e => if (e eq w.default) castIfNotSameType(e, dt) else e)
           }
           .getOrElse(w)
 

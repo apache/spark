@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql
 
+import org.apache.spark.SparkArithmeticException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverRunner
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog}
@@ -334,12 +335,43 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
         }
         check("object('a', id)", "object('a', NULL)", a(LongType), Row(null), Row(0L))
         check("object('a', id)", "object('a', nullif(1L, 1L))", a(LongType), Row(null), Row(0L))
-        check("object('a', CAST(id AS INT))", "object('A', 7L)", a(LongType, nullable = false),
-          Row(7L), Row(0L))
+        // The default is cast to the type of the value, as for other types.
+        check("object('a', CAST(id AS INT))", "object('A', 7L)", a(IntegerType, nullable = false),
+          Row(7), Row(0))
+        check("object('a', CAST(id AS INT))", "object('a', nullif(1L, 1L))", a(IntegerType),
+          Row(null), Row(0))
+        check("object('a', id)", "object('a', 7)", a(LongType, nullable = false), Row(7L), Row(0L))
+        check("object('a', CAST(id AS STRING))", "object('a', 7)", a(StringType, nullable = false),
+          Row("7"), Row("0"))
+        check("array(object('a', CAST(id AS INT)))", "array(object('a', 7L), object('a', NULL))",
+          ArrayType(a(IntegerType), containsNull = false), Seq(Row(7), Row(null)), Seq(Row(0)))
         check("object('a', id)", "NULL", a(LongType, nullable = false), null, Row(0L))
-        checkFails(
-          "SELECT lag(object('a', id), 1, object('b', id)) OVER (ORDER BY id) FROM range(2)",
-          "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+        def query(value: String, default: String): String =
+          s"SELECT lag(object('a', $value), 1, $default) OVER (ORDER BY id) FROM range(2)"
+        val tooLarge = query("CAST(id AS INT)", "object('a', 3000000000L)")
+        if (ansi == "true") {
+          val e = intercept[SparkArithmeticException](sql(tooLarge).collect())
+          assert(e.getCondition === "CAST_OVERFLOW")
+        } else {
+          checkQuery(tooLarge, a(IntegerType, nullable = false), Row(-1294967296), Row(0))
+        }
+        Seq(
+          "id" -> "object('b', id)",
+          "id" -> "object('a', id, 'b', id)",
+          "id" -> "object('a', 'x')",
+          "id" -> "named_struct('a', id)",
+          "named_struct('x', id)" -> "object('a', named_struct('y', id))"
+        ).foreach { case (value, default) =>
+          checkFails(query(value, default), "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+        }
+        checkFails(query("'x' COLLATE UTF8_LCASE", "object('a', 'x' COLLATE UNICODE)"),
+          "COLLATION_MISMATCH.EXPLICIT")
+        withTempView("strings") {
+          sql("CREATE TEMPORARY VIEW strings AS SELECT 'x' COLLATE UTF8_LCASE AS l, " +
+            "'x' COLLATE UNICODE AS u")
+          checkFails("SELECT lag(object('a', l), 1, object('a', u)) OVER (ORDER BY l) FROM strings",
+            "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+        }
       }
     }
   }

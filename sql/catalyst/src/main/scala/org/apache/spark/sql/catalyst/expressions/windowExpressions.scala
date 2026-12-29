@@ -21,13 +21,14 @@ import java.util.Locale
 
 import org.apache.spark.SparkException
 import org.apache.spark.api.python.PythonEvalType
-import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, TypeCoercion, UnresolvedException}
+import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, UnresolvedException}
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, DeclarativeAggregate, NoOp, PandasAggregate}
 import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, LeafLike, TernaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, UNRESOLVED_WINDOW_EXPRESSION, WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.types._
@@ -501,11 +502,13 @@ sealed abstract class FrameLessOffsetWindowFunction
   }
 
   // An attribute of an OBJECT is nullable if it is nullable in the input or in the default.
-  override def dataType: DataType = if (TypeUtils.hasObjectType(input.dataType)) {
-    TypeCoercion.findCommonTypeDifferentOnlyInNullFlags(input.dataType, default.dataType)
-      .getOrElse(input.dataType)
-  } else {
-    input.dataType
+  override def dataType: DataType = {
+    if (TypeUtils.hasObjectType(input.dataType) &&
+        DataTypeUtils.equalsStructurallyAsNullable(input.dataType, default.dataType)) {
+      StructType.unionLikeMerge(input.dataType, default.dataType)
+    } else {
+      input.dataType
+    }
   }
 
   override def inputTypes: Seq[AbstractDataType] =

@@ -3193,7 +3193,7 @@ true
 -- !query
 SELECT lag(object('a', v), 1, object('a', 0L)) OVER (ORDER BY v) FROM object_groups
 -- !query schema
-struct<lag(object(a, v), 1, object(a, 0)) OVER (ORDER BY v ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING):object<a:bigint>>
+struct<lag(object(a, v), 1, object(a, 0)) OVER (ORDER BY v ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING):object<a:int>>
 -- !query output
 {"a":0}
 {"a":1}

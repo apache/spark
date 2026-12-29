@@ -2969,8 +2969,8 @@ SELECT lag(object('a', v), 1, object('a', 0L)) OVER (ORDER BY v) FROM object_gro
 -- !query analysis
 Project [lag(object(a, v), 1, object(a, 0)) OVER (ORDER BY v ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)#x]
 +- Project [_w0#x, v#x, lag(object(a, v), 1, object(a, 0)) OVER (ORDER BY v ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)#x, lag(object(a, v), 1, object(a, 0)) OVER (ORDER BY v ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)#x]
-   +- Window [lag(_w0#x, -1, object(a, 0)) windowspecdefinition(v#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, -1, -1)) AS lag(object(a, v), 1, object(a, 0)) OVER (ORDER BY v ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)#x], [v#x ASC NULLS FIRST]
-      +- Project [cast(object(a, v#x) as object<a:bigint>) AS _w0#x, v#x]
+   +- Window [lag(_w0#x, -1, cast(object(a, 0) as object<a:int>)) windowspecdefinition(v#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, -1, -1)) AS lag(object(a, v), 1, object(a, 0)) OVER (ORDER BY v ASC NULLS FIRST ROWS BETWEEN -1 FOLLOWING AND -1 FOLLOWING)#x], [v#x ASC NULLS FIRST]
+      +- Project [object(a, v#x) AS _w0#x, v#x]
          +- SubqueryAlias object_groups
             +- View (`object_groups`, [v#x, o#x])
                +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
