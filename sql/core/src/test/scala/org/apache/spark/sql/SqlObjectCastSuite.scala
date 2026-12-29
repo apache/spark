@@ -542,6 +542,7 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     Seq(true, false).foreach { singlePass =>
       // `checkAnswer` does not work with the single-pass analyzer, so it only analyzes the query.
       def analyze(caseSensitive: Boolean): DataFrame = withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
           SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
           SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString) {
         sql(s"SELECT $cast AS o FROM range(1)")
