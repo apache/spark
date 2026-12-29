@@ -3932,6 +3932,18 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
         // Both target attributes match `a`.
         assert(userCast(null, objectWithNames("a", "B"), objectWithNames("A", "a"))
           .checkInputDataTypes().isFailure)
+        // An assignment does not reorder attributes, and the exact matches of `a` and `A` are in
+        // another order.
+        Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION).foreach { tag =>
+          def isAccepted(from: DataType, to: DataType): Boolean = {
+            val assignment = cast(Literal.create(null, from), to)
+            assignment.setTagValue(tag, ())
+            Cast.recordCaseSensitivity(assignment, SQLConf.get)
+            assignment.checkInputDataTypes().isSuccess
+          }
+          assert(!isAccepted(objectWithNames("a", "A"), objectWithNames("A", "a")), tag)
+          assert(isAccepted(objectWithNames("a", "B"), objectWithNames("A", "b")), tag)
+        }
       }
       withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
         checkEvaluation(

@@ -304,7 +304,7 @@ class SortMergeAsOfJoinSuite extends QueryTest
     }
   }
 
-  test("SPARK-62160: OBJECT equality is a residual AS-OF predicate") {
+  test("SPARK-62163: only a null-intolerant OBJECT equality is an AS-OF join key") {
     withSQLConf(
         SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
@@ -317,16 +317,20 @@ class SortMergeAsOfJoinSuite extends QueryTest
         withAsOfJoinCodegenOffAndOn { codegen =>
           val df = sql(s"""
             |SELECT l.ts, r.ts FROM
-            |  (SELECT id + 2 AS ts, object('f', -(id * 0D)) AS o FROM range(1)) l
+            |  (SELECT id + 2 AS ts,
+            |    object('f', -(id * 0D), 's', concat('a', id) COLLATE UTF8_LCASE) AS o
+            |   FROM range(1)) l
             |LEFT ASOF JOIN
-            |  (SELECT id + 1 AS ts, object('f', IF(id = 0, 0D, 1D)) AS o FROM range(2)) r
+            |  (SELECT id + 1 AS ts,
+            |    object('f', IF(id = 0, 0D, 1D), 's', concat('A', id) COLLATE UTF8_LCASE) AS o
+            |   FROM range(2)) r
             |MATCH_CONDITION (l.ts >= r.ts) ON l.o $op r.o
             |""".stripMargin)
           checkAnswer(df, Row(2L, 1L))
           val join = assertAsOfJoinCodegen(df, codegen)
-          assert(join.leftKeys.isEmpty && join.rightKeys.isEmpty)
-          assert(join.condition.nonEmpty)
-          assert(join.metrics("numAsOfCursorTasks").value == 0)
+          val isKey = op == "="
+          assert(join.leftKeys.nonEmpty == isKey && join.rightKeys.nonEmpty == isKey)
+          assert(join.condition.isEmpty == isKey)
         }
       }
     }
