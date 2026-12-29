@@ -482,9 +482,12 @@ object Cast extends QueryErrorsBase {
       to: Array[StructField],
       caseSensitive: Boolean): Option[Array[Int]] = {
     if (from.length != to.length) return None
+    // The names of an OBJECT differ, so the same names in the same order pair by position. This
+    // skips the maps for an interpreted TRY cast, which calls this for every input value.
+    if (from.indices.forall(i => from(i).name == to(i).name)) return Some(from.indices.toArray)
     val exactOrdinals = from.map(_.name).zipWithIndex.toMap
-    // The order treats the same names as equal as `caseInsensitiveResolution`. The position is -1
-    // if several names are equal.
+    // The order treats two names as equal exactly when `caseInsensitiveResolution` does. The
+    // position is -1 if several source names are equal.
     lazy val ordinalsIgnoringCase = {
       val ordinals = new JTreeMap[String, Int](String.CASE_INSENSITIVE_ORDER)
       from.indices.foreach(i => ordinals.merge(from(i).name, i, (_, _) => -1))
