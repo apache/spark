@@ -269,14 +269,10 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
       SubqueryExpression.hasInOrCorrelatedExistsSubquery(cond)) &&
       conf.getConf(DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION) =>
 
-      // The residual and in-place policies for IN sub-queries rely on this gating and on what is
-      // collected below, see joinConditionRewrites.
-      val optimizeUncorrelatedInSubqueries =
-        conf.getConf(OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION)
+      // What is collected here is decided by joinConditionCollects, which the residual and
+      // in-place policies for IN sub-queries also rely on, see joinConditionRewrites.
       val relevantSubqueries = j.condition.get.collect {
-        case i: InSubquery if i.query.isCorrelated => i
-        case i: InSubquery if !i.query.isCorrelated && optimizeUncorrelatedInSubqueries => i
-        case e: Exists if e.isCorrelated => e
+        case e if joinConditionCollects(e) => e
       }
       if (relevantSubqueries.isEmpty) {
         j
@@ -483,16 +479,18 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
    * is observable is rejected. A sub-query referencing both inputs or neither and carrying no
    * correlation is left where it is, as it is at the first level.
    *
-   * The unknown-result rejection applies only when `rejectsUnknownResult` is set, which is the
-   * case for the existence joins built on the sub-query-plan route. For those the EXISTS, NOT
+   * With `rejectsUnknownResult` set, every unit whose unknown result is observable is rejected.
+   * It is set for the existence joins built on the sub-query-plan route. For those the EXISTS, NOT
    * EXISTS and IN arms build, the same shapes failed with an internal error before SPARK-59351.
-   * The NOT IN arm also sets it when its anti join is not or only possibly reached, see
-   * [[JoinConditionReach]]; before SPARK-59351 that arm appended its hoisted conditions unchanged,
-   * so those shapes lost their correlation in an in-subquery filter when nothing reached the anti
-   * join, and the join-condition handling answered them when an enclosing query inlined the plan.
+   * The NOT IN arm also sets it when its anti join is not reached, and, for correlated units, when
+   * it is only possibly reached, see [[JoinConditionReach]]; before SPARK-59351 that arm appended
+   * its hoisted conditions unchanged, so those shapes lost their correlation in an in-subquery
+   * filter when nothing reached the anti join, and the join-condition handling answered them
+   * when an enclosing query inlined the plan.
    *
-   * It is not set for the existence joins the NOT IN arm builds when the join-condition handling
-   * certainly reaches its anti join, nor on the routes that predate SPARK-59351. There an
+   * It is not set for the existence joins the NOT IN arm builds for uncorrelated units when its
+   * anti join is only possibly reached, nor for any when the join-condition handling certainly
+   * reaches it, nor on the routes that predate SPARK-59351. There an
    * uncorrelated IN or NOT IN is left in place where it was before SPARK-59351: when its unknown
    * result is observable, and when the join-condition handling would not rewrite it, see
    * [[joinConditionRewrites]]. `InSubqueryExec` then evaluates it three-valued in the
@@ -569,9 +567,10 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
       throw QueryCompilationErrors.nestedSubqueryReferencingOuterAndInnerQueryError(
         referencingBothInputs.toSeq)
     }
-    // Only the sub-query-plan route rejects. An existence join built on another route answered
-    // such a sub-query before this routing existed, three-valued where it was left in place, and
-    // that is left to SPARK-59862: see `rejectsUnknownResult`.
+    // With `rejectsUnknownResult` set, every unit whose unknown result is observable is rejected.
+    // Without it an uncorrelated one is not: an existence join built on another route answered
+    // it before this routing existed, three-valued where it was left in place, and that is left
+    // to SPARK-59862. A correlated one may still be rejected below.
     if (rejectsUnknownResult) {
       val unknownResult = carried.filter(sq => referencesOneInput(sq) && observesUnknown(sq))
       if (unknownResult.nonEmpty) {
@@ -975,14 +974,18 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
    * as `reach` states. Of the units the sub-query plan owns, it keeps:
    *  - an uncorrelated one, when nothing reaches the anti join, when its unknown result is
    *    observable, or when the handling would not rewrite it, see [[joinConditionRewrites]]. A
-   *    truth-only one the handling would rewrite is rewritten here instead, null-aware for a NOT
-   *    IN, since the handling would rewrite the IN under the NOT positively;
+   *    truth-only NOT IN the handling would rewrite is rewritten here instead, null-aware, since
+   *    the handling would rewrite its IN positively under the NOT. A truth-only positive IN is
+   *    rewritten here only when the handling certainly reaches the anti join, which would build
+   *    the same existence join; when it only possibly does, it is kept, as before SPARK-59351;
    *  - a correlated one whose unknown result is observable, when the handling certainly reaches
    *    the anti join, which leaves it for the handling as before SPARK-59351. Otherwise it is
    *    rejected: left in place without that handling, it would lose its hoisted condition.
    * When the handling certainly reaches the anti join, the sub-queries carried by the existence
    * joins built here are routed without the unknown-result rejection, as on the routes that
-   * predate SPARK-59351, see [[rewriteCarriedExistentialExprs]].
+   * predate SPARK-59351, see [[rewriteCarriedExistentialExprs]]. When it only possibly does, so
+   * are those carried by the existence joins built for uncorrelated units, whose carried
+   * sub-queries are uncorrelated as well.
    */
   private case class AntiJoinResiduals(reach: JoinConditionReach) extends ThreeValuedResiduals
 
@@ -1087,7 +1090,11 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
         units.toSeq.filter { sq =>
           ownedBySubPlan(sq) && (sq match {
             case Not(_: InSubquery) | _: InSubquery if isUncorrelatedUnit(sq) =>
-              reach == NotReached || observesUnknown(sq) || !joinConditionRewrites(sq)
+              // A positive IN kept where the join-condition handling may reach it is rewritten
+              // there two-valued, which is exact while only truth is observed, so only a NOT IN,
+              // whose IN that handling would rewrite positively under the NOT, is not kept.
+              reach == NotReached || observesUnknown(sq) || !joinConditionRewrites(sq) ||
+                (reach == PossiblyReached && sq.isInstanceOf[InSubquery])
             case Not(_: InSubquery) | _: InSubquery =>
               reach == CertainlyReached && observesUnknown(sq)
             case _ => false
@@ -1108,8 +1115,23 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
     def canRewrite(sq: Expression): Boolean =
       ownedBySubPlan(sq) && !residual.exists(_.fastEquals(sq))
     val rejectsCarriedUnknownResult = residuals != AntiJoinResiduals(CertainlyReached)
+    // Where the anti join is only possibly reached, the existence joins for uncorrelated units are
+    // built first, without the carried unknown-result rejection. What such a unit carries is
+    // uncorrelated as well, so a value-position IN in it is left in that join's condition, where
+    // `InSubqueryExec` evaluates it three-valued if the plan is never inlined, and the
+    // join-condition handling answers it as before SPARK-59351 if it is. Correlated units keep
+    // the rejection, since left in place they would lose their hoisted condition.
+    val (uncorrelatedDone, uncorrelatedPlan) =
+      if (residuals == AntiJoinResiduals(PossiblyReached)) {
+        val (cond, plan, _) = rewriteExistentialExprWithAttrs(conditions, subPlan,
+          sq => canRewrite(sq) && isUncorrelatedUnit(sq), rejectsUnknownResult = false)
+        (cond.toSeq, plan)
+      } else {
+        (conditions, subPlan)
+      }
     val (newCond, newSubPlan, _) = rewriteExistentialExprWithAttrs(
-      conditions, subPlan, canRewrite, rejectsUnknownResult = rejectsCarriedUnknownResult)
+      uncorrelatedDone, uncorrelatedPlan, canRewrite,
+      rejectsUnknownResult = rejectsCarriedUnknownResult)
     (newCond, newSubPlan)
   }
 
@@ -1313,15 +1335,24 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
    * after BooleanSimplification has removed the condition that read them, so it covers units
    * [[isUncorrelatedUnit]] calls uncorrelated. The arm rewrites an IN two-valued, and positively
    * under a NOT, so where it does not, an uncorrelated IN or NOT IN can be left in place for
-   * `InSubqueryExec`. This must stay aligned with what that arm collects.
+   * `InSubqueryExec`. What that arm collects is decided by [[joinConditionCollects]] for both.
    */
   private def joinConditionRewrites(sq: Expression): Boolean =
-    conf.getConf(DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION) && (negatedIn(sq) match {
-      case InSubquery(_, query) =>
-        query.isCorrelated || conf.getConf(OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION)
-      case e: Exists => e.isCorrelated
-      case _ => false
-    })
+    conf.getConf(DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION) &&
+      joinConditionCollects(negatedIn(sq))
+
+  /**
+   * Whether the `case j: Join` arm of this rule collects `e` from a join condition it reaches,
+   * and so rewrites it: an IN whose list query is correlated, an uncorrelated one only with
+   * `spark.sql.optimizer.optimizeUncorrelatedInSubqueriesInJoinCondition.enabled` set, and a
+   * correlated EXISTS. That arm and [[joinConditionRewrites]] both decide it here.
+   */
+  private def joinConditionCollects(e: Expression): Boolean = e match {
+    case i: InSubquery =>
+      i.query.isCorrelated || conf.getConf(OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION)
+    case e: Exists => e.isCorrelated
+    case _ => false
+  }
 }
 
  /**

@@ -3962,30 +3962,31 @@ class SubquerySuite extends SharedSparkSession
   private def checkAnswerAndPlan(
       query: String,
       expected: Seq[Row],
-      existenceJoinOnSubqueryPlan: Boolean = true): Unit = {
-    val df = sql(query)
-    val plan = df.queryExecution.optimizedPlan
-    val invalidNodes = plan.collect { case p if p.missingInput.nonEmpty => p }
-    assert(invalidNodes.isEmpty,
-      s"""Plan nodes reference non-reachable attributes:
-         |${invalidNodes.mkString("\n")}
-         |$plan""".stripMargin)
-    if (existenceJoinOnSubqueryPlan) {
-      val semiOrAnti = plan.collectFirst {
-        case j: Join if j.joinType == LeftSemi || j.joinType == LeftAnti => j
+      existenceJoinOnSubqueryPlan: Boolean = true): Unit =
+    withSQLConf(SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true") {
+      val df = sql(query)
+      val plan = df.queryExecution.optimizedPlan
+      val invalidNodes = plan.collect { case p if p.missingInput.nonEmpty => p }
+      assert(invalidNodes.isEmpty,
+        s"""Plan nodes reference non-reachable attributes:
+           |${invalidNodes.mkString("\n")}
+           |$plan""".stripMargin)
+      if (existenceJoinOnSubqueryPlan) {
+        val semiOrAnti = plan.collectFirst {
+          case j: Join if j.joinType == LeftSemi || j.joinType == LeftAnti => j
+        }
+        assert(semiOrAnti.nonEmpty, s"expected a semi or anti join in\n$plan")
+        val existenceJoins = plan.collect {
+          case j: Join if j.joinType.isInstanceOf[ExistenceJoin] => j
+        }
+        assert(existenceJoins.nonEmpty, s"expected an existence join in\n$plan")
+        // The existence join must be under the right side of the semi/anti join, which is the
+        // subquery plan, and not under its left side, which is the outer plan.
+        assert(existenceJoins.forall(j => semiOrAnti.get.right.exists(_.fastEquals(j))),
+          s"the existence join must sit on the subquery side in\n$plan")
       }
-      assert(semiOrAnti.nonEmpty, s"expected a semi or anti join in\n$plan")
-      val existenceJoins = plan.collect {
-        case j: Join if j.joinType.isInstanceOf[ExistenceJoin] => j
-      }
-      assert(existenceJoins.nonEmpty, s"expected an existence join in\n$plan")
-      // The existence join must be under the right side of the semi/anti join, which is the
-      // subquery plan, and not under its left side, which is the outer plan.
-      assert(existenceJoins.forall(j => semiOrAnti.get.right.exists(_.fastEquals(j))),
-        s"the existence join must sit on the subquery side in\n$plan")
+      checkAnswer(df, expected)
     }
-    checkAnswer(df, expected)
-  }
 
   /**
    * Checks the answer of `query`, and that its uncorrelated nested IN or NOT IN sub-queries are
@@ -4551,7 +4552,8 @@ class SubquerySuite extends SharedSparkSession
     }
   }
 
-  test("SPARK-59351: carried unknown-result rejection is limited to the subquery-plan route") {
+  test("SPARK-59351: an uncorrelated carried IN with an observable unknown is rejected only on " +
+    "the subquery-plan route") {
     // On the routes that predate SPARK-59351 the carried IN below was answered, and it is not
     // rejected. It is left in the existence-join condition, so with the join-condition rewrite
     // disabled InSubqueryExec gives the three-valued answer, as before SPARK-59351: the NULL in t3
@@ -4580,7 +4582,12 @@ class SubquerySuite extends SharedSparkSession
             checkAnswerInPlace(query, Row(1) :: Nil, existenceJoins = 1)
           }
         }
-        sql(query).collect()
+        withSQLConf(
+            SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true",
+            SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true",
+            SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "true") {
+          sql(query).collect()
+        }
       }
     }
   }
@@ -4709,7 +4716,12 @@ class SubquerySuite extends SharedSparkSession
             |WHERE a NOT IN (SELECT c1 FROM t2
             |  WHERE c1 > a OR (c1 IN (SELECT col1 FROM t3n)) <=> false)
             |AND EXISTS (SELECT 1 FROM t2 WHERE c1 >= a)""".stripMargin
-        sql(wrappedValuePosition).collect()
+        withSQLConf(
+            SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true",
+            SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true",
+            SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "true") {
+          sql(wrappedValuePosition).collect()
+        }
         Seq(
           SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key,
           SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key).foreach { key =>
@@ -4795,16 +4807,70 @@ class SubquerySuite extends SharedSparkSession
         // Certainly reached, the existence join built for a truth-only correlated nested IN routes
         // what it carries as on the routes that predate SPARK-59351, without the unknown-result
         // rejection: the value-position IN it carries is answered rather than rejected.
-        sql(
-          """SELECT * FROM t1
-            |WHERE a NOT IN (SELECT c1 FROM t2 WHERE c1 > a OR c1 IN (
-            |  SELECT col1 FROM t4 WHERE k = c1 OR ((col1 IN (SELECT y FROM t5n)) <=> false)))
-            |AND EXISTS (SELECT 1 FROM t2 WHERE c1 >= a)""".stripMargin).collect()
+        withSQLConf(
+            SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true",
+            SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true") {
+          sql(
+            """SELECT * FROM t1
+              |WHERE a NOT IN (SELECT c1 FROM t2 WHERE c1 > a OR c1 IN (
+              |  SELECT col1 FROM t4 WHERE k = c1 OR ((col1 IN (SELECT y FROM t5n)) <=> false)))
+              |AND EXISTS (SELECT 1 FROM t2 WHERE c1 >= a)""".stripMargin).collect()
+        }
 
-        // Not or only possibly reached, the same carried value-position IN is rejected: nothing
-        // rewrites it later where the NOT IN is the last subquery conjunct, and inside an enclosing
-        // subquery the rule cannot tell whether that subquery will be inlined. Routed into a
-        // two-valued existence join instead, it would return rows where SQL is unknown.
+        // Only possibly reached, an uncorrelated nested IN or NOT IN that carries a value-position
+        // IN is not rejected: what it carries is uncorrelated too, so the existence join built
+        // for a NOT IN leaves it in place, and a truth-only positive IN is itself kept. The plan of
+        // an uncorrelated scalar subquery is never inlined, so InSubqueryExec evaluates them
+        // three-valued: c1 IN (SELECT col1 FROM t3n) is unknown for every c1, unknown IN (FALSE)
+        // and unknown NOT IN (FALSE) are unknown, so the NOT IN list is c1 > a and every row of t1
+        // is counted. Inside an enclosing IN subquery, which inlines the plan, the join-condition
+        // rewrite answers them as before SPARK-59351 (SPARK-59862), so only that they are
+        // answered is asserted there.
+        withTempView("tbf") {
+          Seq(Option(false)).toDF("b").persist().createOrReplaceTempView("tbf")
+          withSQLConf(
+            SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true",
+            SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true",
+            SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "true") {
+            Seq("IN", "NOT IN").foreach { op =>
+              val carrier = "a NOT IN (SELECT c1 FROM t2 WHERE c1 > a OR " +
+                s"(c1 IN (SELECT col1 FROM t3n)) $op (SELECT b FROM tbf))"
+              checkAnswer(sql(s"SELECT (SELECT count(*) FROM t1 WHERE $carrier)"), Row(3))
+              sql(s"SELECT * FROM t0 WHERE x IN (SELECT a FROM t1 WHERE $carrier)").collect()
+            }
+          }
+        }
+
+        // Only possibly reached, a truth-only uncorrelated nested positive IN is kept, as before
+        // SPARK-59351: the join-condition rewrite would rewrite it two-valued, which is exact
+        // where only truth is observed. In a plan that is never inlined, such as an uncorrelated
+        // scalar subquery, InSubqueryExec then probes it and no existence join is built.
+        withTempView("t3") {
+          Seq(3).toDF("col1").persist().createOrReplaceTempView("t3")
+          withSQLConf(
+              SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true",
+              SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true",
+              SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "true",
+              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+            val df = sql("""SELECT (SELECT count(*) FROM t1
+              |  WHERE a NOT IN (SELECT c1 FROM t2 WHERE c1 > a OR c1 IN (SELECT col1 FROM t3)))"""
+              .stripMargin)
+            checkAnswer(df, Row(3))
+            val nodes = df.queryExecution.executedPlan.collectWithSubqueries { case p => p }
+            assert(!nodes.exists {
+              case j: BaseJoinExec => j.joinType.isInstanceOf[ExistenceJoin]
+              case _ => false
+            }, s"expected no existence join in\n${df.queryExecution.executedPlan}")
+            assert(nodes.exists(_.expressions.exists(_.exists(_.isInstanceOf[InSubqueryExec]))),
+              s"expected an InSubqueryExec in\n${df.queryExecution.executedPlan}")
+          }
+        }
+
+        // Not or only possibly reached, the value-position IN of the certainly-reached case above
+        // is rejected, since the nested IN carrying it is correlated: nothing rewrites it later
+        // where the NOT IN is the last subquery conjunct, and inside an enclosing subquery the
+        // rule cannot tell whether that subquery will be inlined. Routed into a two-valued
+        // existence join instead, it would return rows where SQL is unknown.
         val carriedUnderNotIn =
           """a NOT IN (SELECT c1 FROM t2 WHERE c1 > a OR c1 IN (
             |  SELECT col1 FROM t4 WHERE k = c1 OR ((col1 IN (SELECT y FROM t5n)) <=> false)))"""
@@ -5044,14 +5110,28 @@ class SubquerySuite extends SharedSparkSession
         assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
           "NESTED_IN_SUBQUERY_WITH_UNKNOWN_RESULT")
       }
+
+      // A positive IN of that kind, observed beyond being TRUE, is not routed either: routed, it
+      // would become a two-valued existence join, so `exists <=> false` would be TRUE and every
+      // row would be returned. Left in place, InSubqueryExec evaluates FALSE IN (TRUE, NULL) as
+      // unknown, so `<=> false` is FALSE and only a = c1 holds.
+      withSQLConf(pinned ++ Seq(
+          SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> "true",
+          SQLConf.OPTIMIZE_UNCORRELATED_IN_SUBQUERIES_IN_JOIN_CONDITION.key -> "false"): _*) {
+        checkAnswer(
+          sql("""SELECT a FROM t1 WHERE a > 100 OR EXISTS (SELECT 1 FROM t2 WHERE a = c1 OR
+                |  (((c1 IN (SELECT col1 FROM t4 WHERE k = c1)) IN (SELECT b FROM tb))
+                |    <=> false))""".stripMargin),
+          Row(1) :: Nil)
+      }
     }
 
     // The same holds for such a unit that reads both inputs of its existence join: a + (...)
     // reads t1 and the correlated IN it carries reads t2. With the rewrite of uncorrelated IN
     // subqueries in join conditions disabled it is left in place as before SPARK-59351, and the
-    // join-condition rewrite rewrites the IN it carries: the CASE is 1 for c1 = 1 only, so the IN
-    // over t3 holds for a + 1 = 3 or a + 0 = 3 with c1 = 8 or 9, and EXISTS holds for a = 1 and
-    // a = 3. Otherwise it is rejected as reading both queries, as before this exemption.
+    // join-condition rewrite rewrites the IN it carries: the IN over t4 is FALSE for every c1, so
+    // the CASE is 0, and EXISTS holds for a = 1 by a = c1 and for a = 3 since t3 holds a + 0 = 3.
+    // Otherwise it is rejected as reading both queries, as before this exemption.
     withTempView("t1", "t2", "t4", "t3") {
       Seq(1, 2, 3).toDF("a").persist().createOrReplaceTempView("t1")
       Seq(1, 8, 9).toDF("c1").persist().createOrReplaceTempView("t2")
