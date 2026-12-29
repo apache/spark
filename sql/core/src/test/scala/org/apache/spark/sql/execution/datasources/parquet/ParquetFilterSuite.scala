@@ -1623,9 +1623,14 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
         spark.sql(s"SELECT * FROM VALUES (2, $validCity), " +
             s"(4, CAST($invalidCityBytes AS STRING)) AS t(city_id, city)")
           .coalesce(1).write.parquet(path)
-        withAllParquetReaders {
-          queries.foreach { case (condition, expected) =>
-            checkAnswer(spark.read.parquet(path).where(condition).select("city_id"), expected)
+        withSQLConf(
+            SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "true",
+            SQLConf.PARQUET_FILTER_PUSHDOWN_STRING_PREDICATE_ENABLED.key -> "true",
+            SQLConf.PARQUET_FILTER_PUSHDOWN_INFILTERTHRESHOLD.key -> "10") {
+          withAllParquetReaders {
+            queries.foreach { case (condition, expected) =>
+              checkAnswer(spark.read.parquet(path).where(condition).select("city_id"), expected)
+            }
           }
         }
       }
