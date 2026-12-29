@@ -18,13 +18,14 @@
 package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, ArrayTransform, CaseWhen, Coalesce, CreateArray, CreateMap, CreateNamedStruct, CreateObjectValue, CreateSqlObject, Equality, EqualTo, ExpectsInputTypes, Expression, GetStructField, If, IsNull, KnownFloatingPointNormalized, LambdaFunction, Literal, NamedExpression, NamedLambdaVariable, NoThrow, Or, PredicateHelper, PythonUDAF, TransformValues, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, ArrayTransform, CaseWhen, Cast, Coalesce, CreateArray, CreateMap, CreateNamedStruct, CreateObjectValue, CreateSqlObject, Equality, EqualTo, ExpectsInputTypes, Expression, GetStructField, If, IsNull, KnownFloatingPointNormalized, LambdaFunction, Literal, NamedExpression, NamedLambdaVariable, NoThrow, Or, PredicateHelper, PythonUDAF, TransformValues, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, Window}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern._
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.types._
 import org.apache.spark.util.ArrayImplicits._
 
@@ -220,6 +221,18 @@ object NormalizeFloatingNumbers extends Rule[LogicalPlan] with PredicateHelper {
       // nullability of its nested fields. OBJECT types have to match exactly, so keep the type.
       KnownFloatingPointNormalized(
         CreateObjectValue(CreateNamedStruct(o.children.map(normalize)), o.dataType))
+
+    // For example, a join key with collation keys.
+    case o @ CreateObjectValue(CreateNamedStruct(children), _) =>
+      KnownFloatingPointNormalized(o.copy(child = CreateNamedStruct(children.map(normalize))))
+
+    // The null-safe key of a value with an OBJECT (see `ExtractEquiJoinKeys`). Normalizing a
+    // nullable STRUCT makes its fields nullable, which other casts, e.g. to the common type of two
+    // compared values, may not accept.
+    case c: Cast if TypeUtils.hasObjectType(c.dataType) &&
+        UpCastRule.onlyWidensNullability(c.child.dataType, c.dataType) &&
+        UpCastRule.onlyWidensNullability(normalize(c.child).dataType, c.dataType) =>
+      c.withNewChildren(Seq(normalize(c.child)))
 
     case CreateArray(children, useStringTypeWhenEmpty) =>
       CreateArray(children.map(normalize), useStringTypeWhenEmpty)

@@ -285,9 +285,6 @@ SELECT object('a', 1) < named_struct('a', 2);
 SELECT o FROM (SELECT object('m', map('k', 1)) AS o) ORDER BY o;
 SELECT object('v', parse_json('1')) < object('v', parse_json('2'));
 
--- ASSERT ERROR: an OBJECT is not a partition key yet.
-SELECT rank() OVER (PARTITION BY o ORDER BY o) FROM (SELECT object('a', 1) AS o);
-
 -- A CAST can make attributes nullable.
 SELECT CAST(object('a', 1) AS OBJECT<a INT>) AS o;
 SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT>>) AS l;
@@ -344,8 +341,14 @@ SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
 SELECT o FROM object_groups GROUP BY o.a;
 -- ASSERT ERROR: a VARIANT attribute cannot be grouped.
 SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o;
--- ASSERT ERROR: an OBJECT cannot be a key of PARTITION BY yet (SPARK-62164).
-SELECT count(*) OVER (PARTITION BY o) FROM object_groups;
+
+-- PARTITION BY has the same groups as GROUP BY.
+SELECT o, v, count(*) OVER (PARTITION BY o), rank() OVER (PARTITION BY o ORDER BY v)
+  FROM object_groups;
+SELECT o, v FROM object_groups
+  QUALIFY row_number() OVER (PARTITION BY o ORDER BY v) = 1;
+-- ASSERT ERROR: an attribute that has no ordering cannot be in a partition key.
+SELECT count(*) OVER (PARTITION BY o) FROM (SELECT object('m', map('k', 1)) AS o);
 DROP VIEW object_groups;
 
 -- NULLIF and USING with OBJECT equality.
