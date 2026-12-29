@@ -2018,8 +2018,8 @@ case class AssertNotNull(child: Expression, walkedTypePath: Seq[String] = Nil)
 
 /**
  * Checks that a value has no NULL in a nested field, array element or map value that `target`
- * declares as NOT NULL. It is what [[AssertNotNull]] is for the value itself, which may be NULL
- * here. The attributes of an OBJECT are nested fields, too.
+ * declares as NOT NULL, but the type of `child` does not. It is what [[AssertNotNull]] is for the
+ * value itself, which may be NULL here. The attributes of an OBJECT are nested fields, too.
  *
  * @param target a type that differs from the one of `child` only in nullability and field names
  * @param path the name of the value, shown in the error in front of the name of the field
@@ -2086,7 +2086,7 @@ case class AssertNestedNotNull(
   override def flatArguments: Iterator[Any] = Iterator(child)
 
   @transient private lazy val checkValue: Any => Unit =
-    AssertNestedNotNull.checker(target, path).getOrElse(_ => ())
+    AssertNestedNotNull.checker(child.dataType, target, path).getOrElse(_ => ())
 
   /** Throws an error if `value`, which is not NULL, has a NULL that `target` does not allow. */
   def check(value: Any): Unit = checkValue(value)
@@ -2171,23 +2171,30 @@ object AssertNestedNotNull {
     }
   }
 
-  /** Returns the check for a value of type `dataType` that is not NULL, if it needs one. */
-  private def checker(dataType: DataType, path: Seq[String]): Option[Any => Unit] = {
-    dataType match {
-      case StructLike(fields) =>
-        val checks = fields.zipWithIndex.flatMap { case (f, i) =>
-          slotChecker(f.dataType, f.nullable, path :+ f.name).map(check => (i, check))
+  /** Returns the check for a value of type `from` that is not NULL, if `target` needs one. */
+  private def checker(
+      from: DataType,
+      target: DataType,
+      path: Seq[String]): Option[Any => Unit] = {
+    (from, target) match {
+      case (StructLike(fromFields), StructLike(targetFields)) =>
+        val checks = fromFields.zip(targetFields).zipWithIndex.flatMap { case ((f, t), i) =>
+          slotChecker(f.dataType, f.nullable, t.dataType, t.nullable, path :+ t.name)
+            .map(check => (i, check))
         }
         Option.when(checks.nonEmpty) { value =>
           checks.foreach { case (i, check) => check(value.asInstanceOf[InternalRow], i) }
         }
-      case ArrayType(elementType, containsNull) =>
-        arrayChecker(elementType, containsNull, path :+ "element").map { check =>
+      case (f: ArrayType, t: ArrayType) =>
+        arrayChecker(f, t, path :+ "element").map { check =>
           value => check(value.asInstanceOf[ArrayData])
         }
-      case MapType(keyType, valueType, valueContainsNull) =>
-        val checkKeys = arrayChecker(keyType, containsNull = true, path :+ "key")
-        val checkValues = arrayChecker(valueType, valueContainsNull, path :+ "value")
+      case (f: MapType, t: MapType) =>
+        val checkKeys = arrayChecker(ArrayType(f.keyType), ArrayType(t.keyType), path :+ "key")
+        val checkValues = arrayChecker(
+          ArrayType(f.valueType, f.valueContainsNull),
+          ArrayType(t.valueType, t.valueContainsNull),
+          path :+ "value")
         Option.when(checkKeys.isDefined || checkValues.isDefined) { value =>
           val map = value.asInstanceOf[MapData]
           checkKeys.foreach(_(map.keyArray()))
@@ -2198,24 +2205,29 @@ object AssertNestedNotNull {
   }
 
   private def arrayChecker(
-      elementType: DataType,
-      containsNull: Boolean,
+      from: ArrayType,
+      target: ArrayType,
       path: Seq[String]): Option[ArrayData => Unit] = {
-    slotChecker(elementType, containsNull, path).map { check =>
+    slotChecker(
+      from.elementType, from.containsNull, target.elementType, target.containsNull, path
+    ).map { check =>
       array => (0 until array.numElements()).foreach(check(array, _))
     }
   }
 
   /** Returns the check for a field of a struct or an element of an array, if it needs one. */
   private def slotChecker(
-      dataType: DataType,
-      nullable: Boolean,
+      from: DataType,
+      fromNullable: Boolean,
+      target: DataType,
+      targetNullable: Boolean,
       path: Seq[String]): Option[(SpecializedGetters, Int) => Unit] = {
-    val nested = checker(dataType, path)
-    Option.when(!nullable || nested.isDefined) { (container, i) =>
+    val nested = checker(from, target, path)
+    val rejectsNull = fromNullable && !targetNullable
+    Option.when(rejectsNull || nested.isDefined) { (container, i) =>
       if (!container.isNullAt(i)) {
-        nested.foreach(_(container.get(i, dataType)))
-      } else if (!nullable) {
+        nested.foreach(_(container.get(i, from)))
+      } else if (rejectsNull) {
         throw QueryExecutionErrors.notNullAssertViolation(path.mkString("\n", "\n", "\n"))
       }
     }

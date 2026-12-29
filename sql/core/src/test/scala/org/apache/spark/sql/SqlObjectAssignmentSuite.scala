@@ -20,6 +20,7 @@ package org.apache.spark.sql
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.encoders.{ExamplePoint, ExamplePointUDT}
 import org.apache.spark.sql.catalyst.expressions.{ArrayTransform, CodegenObjectFactoryMode, CreateObjectValue, Expression, UnwrapUDT}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.plans.logical.V2WriteCommand
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, DefaultValue, Identifier, InMemoryCatalog, InMemoryRowLevelOperationTableCatalog, TableCatalog, TableInfo}
 import org.apache.spark.sql.functions.udf
@@ -1149,13 +1150,22 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
           }
           // A table that Spark does not rewrite.
           withTable("testcat.r") {
-            sql("CREATE TABLE testcat.r (id INT, o OBJECT<a BIGINT NOT NULL>)")
-            // The analyzer accepts a value that can be NULL.
+            sql("CREATE TABLE testcat.r " +
+              "(id INT, o OBJECT<a BIGINT NOT NULL>, s STRUCT<o: OBJECT<a BIGINT NOT NULL>>)")
+            // The analyzer accepts a value that can be NULL, and adds the check for the source
+            // that runs the statement.
             Seq(
-              "UPDATE testcat.r SET o = object('a', nullif(id, 1))",
+              "UPDATE testcat.r SET o = object('a', nullif(id, 1))" -> Seq("o"),
+              "UPDATE testcat.r SET s.o = object('a', nullif(id, 1))" -> Seq("s", "o"),
               "MERGE INTO testcat.r t USING (SELECT 1 AS id) s ON t.id = s.id " +
-                "WHEN MATCHED THEN UPDATE SET o = object('a', nullif(s.id, 1))"
-            ).foreach { statement =>
+                "WHEN MATCHED THEN UPDATE SET o = object('a', nullif(s.id, 1))" -> Seq("o")
+            ).foreach { case (statement, path) =>
+              val parsed = spark.sessionState.sqlParser.parsePlan(statement)
+              val checks = spark.sessionState.executePlan(parsed).analyzed
+                .flatMap(_.expressions).flatMap(_.collect { case a: AssertNestedNotNull => a })
+              assert(checks.map(_.path) === Seq(path), statement)
+              assert(checks.head.target ===
+                SqlObjectType(Array(StructField("a", LongType, nullable = false))))
               val e = intercept[SparkUnsupportedOperationException](sql(statement))
               assert(e.getCondition === "UNSUPPORTED_FEATURE.TABLE_OPERATION")
             }
@@ -1342,6 +1352,116 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62181: a LEGACY INSERT of a VARIANT checks the NOT NULL attributes of an OBJECT") {
+    val notNull = "OBJECT<a INT NOT NULL>"
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> "LEGACY") {
+      def insert(dataType: String, json: String): Row = {
+        RecordingInsertSource.rows = Nil
+        withTable("v1_t") {
+          sql(s"CREATE TABLE v1_t (v $dataType) USING ${classOf[RecordingInsertSource].getName}")
+          sql(s"INSERT INTO v1_t SELECT parse_json('$json')")
+        }
+        RecordingInsertSource.rows.head
+      }
+      Seq(true, false).foreach { allowed =>
+        withClue(s"allowed=$allowed: ") {
+          withSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key ->
+              allowed.toString) {
+            Seq[(String, String, Any, Seq[String])](
+              (notNull, "{\"a\":%s}", Row(1), Seq("a")),
+              (s"ARRAY<$notNull>", "[{\"a\":%s}]", Seq(Row(1)), Seq("element", "a")),
+              (s"MAP<STRING, $notNull>", "{\"k\":{\"a\":%s}}", Map("k" -> Row(1)),
+                Seq("value", "a")),
+              (s"STRUCT<o: $notNull>", "{\"o\":{\"a\":%s}}", Row(Row(1)), Seq("o", "a"))
+            ).foreach { case (dataType, json, expected, path) =>
+              withClue(s"$dataType: ") {
+                assert(insert(dataType, json.format("1")) === Row(expected))
+                assertNullRejected("v" +: path: _*)(insert(dataType, json.format("null")))
+              }
+            }
+            // The fields of a STRUCT keep their behavior, with and without an OBJECT next to them.
+            val plain = "STRUCT<p: INT NOT NULL>"
+            val mixed = s"STRUCT<p: INT NOT NULL, o: $notNull>"
+            if (allowed) {
+              assert(insert(mixed, "{\"p\":1,\"o\":{\"a\":2}}") === Row(Row(1, Row(2))))
+              assertNullRejected("v", "o", "a")(insert(mixed, "{\"p\":1,\"o\":{}}"))
+              assert(insert(mixed, "{\"o\":{\"a\":2}}").getStruct(0).get(0) ===
+                insert(plain, "{}").getStruct(0).get(0))
+            } else {
+              Seq(plain, mixed).foreach { dataType =>
+                assertCondition("DATATYPE_MISMATCH.CAST_VARIANT_TO_NON_NULLABLE_TARGET") {
+                  insert(dataType, "{\"p\":1,\"o\":{\"a\":2}}")
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62181: other writes check the NOT NULL attributes of an OBJECT") {
+    withObjectAssignmentConf() {
+      val (valid, invalid) = ("object('a', nullif(1, 2))", "object('a', nullif(1, 1))")
+      withTable("testcat.t", "rowcat.e") {
+        // A constraint and a generated column read the attribute.
+        sql("CREATE TABLE testcat.t (id INT, o OBJECT<a BIGINT NOT NULL>, " +
+          "g BIGINT GENERATED ALWAYS AS (o.a + 1), CONSTRAINT c CHECK (o.a < 10))")
+        sql(s"INSERT INTO testcat.t (id, o) VALUES (1, $valid)")
+        assertNullRejected("o", "a")(sql(s"INSERT INTO testcat.t (id, o) VALUES (1, $invalid)"))
+        val e = intercept[SparkRuntimeException] {
+          sql("INSERT INTO testcat.t (id, o) VALUES (1, object('a', 10))")
+        }
+        assert(e.getCondition === "CHECK_CONSTRAINT_VIOLATION")
+        checkAnswer(spark.table("testcat.t"), Row(1, Row(1L), 2L))
+
+        sql("CREATE TABLE rowcat.e (id INT, o OBJECT<a BIGINT NOT NULL>) " +
+          "TBLPROPERTIES ('auto-schema-evolution' = 'true')")
+        def df(o: String): DataFrame = sql(s"SELECT 1 AS id, $o AS o")
+        Seq[String => Unit](
+          df(_).writeTo("rowcat.e").append(),
+          df(_).write.insertInto("rowcat.e"),
+          o => sql(s"INSERT WITH SCHEMA EVOLUTION INTO rowcat.e SELECT 1 AS id, $o AS o, 2 AS x"),
+          o => sql(
+            s"""MERGE WITH SCHEMA EVOLUTION INTO rowcat.e t
+               |USING (SELECT 1 AS id, $o AS o, 2 AS x, 3 AS y) s ON t.id = s.id
+               |WHEN MATCHED THEN UPDATE SET *
+               |WHEN NOT MATCHED THEN INSERT *
+               |""".stripMargin)
+        ).foreach { write =>
+          sql("DELETE FROM rowcat.e")
+          write(valid)
+          assertNullRejected("o", "a")(write(invalid))
+          checkAnswer(sql("SELECT id, o FROM rowcat.e"), Row(1, Row(1L)))
+        }
+        assert(spark.table("rowcat.e").columns === Array("id", "o", "x", "y"))
+      }
+    }
+  }
+
+  test("SPARK-62181: NOT NULL attributes of type CHAR and VARCHAR") {
+    withObjectAssignmentConf() {
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+        withTable("testcat.c") {
+          val dataType = "OBJECT<c CHAR(3) NOT NULL, v VARCHAR(3) NOT NULL>"
+          sql(s"CREATE TABLE testcat.c (o $dataType)")
+          sql(s"DECLARE OR REPLACE VARIABLE o $dataType")
+          Seq("INSERT INTO testcat.c SELECT ", "SET VARIABLE o = ").foreach { assign =>
+            sql(assign + "object('c', nullif('a', 'b'), 'v', 'b')")
+            assertNullRejected("o", "c")(sql(assign + "object('c', nullif('a', 'a'), 'v', 'b')"))
+            assertNullRejected("o", "v")(sql(assign + "object('c', 'a', 'v', nullif('b', 'b'))"))
+            val e = intercept[SparkRuntimeException](sql(assign + "object('c', 'a', 'v', 'abcd')"))
+            assert(e.getCondition === "EXCEED_LIMIT_LENGTH")
+          }
+          checkAnswer(spark.table("testcat.c"), Row(Row("a  ", "b")))
+          checkAnswer(sql("SELECT o"), Row(Row("a  ", "b")))
+          sql("DROP TEMPORARY VARIABLE o")
+        }
+      }
+    }
+  }
+
   test("SPARK-62181: a declared type stays as written, an inferred type is nullable") {
     def variableType: DataType = sql("SELECT object_var").schema.head.dataType
     def field(name: String, dataType: DataType, nullable: Boolean = false): StructField =
@@ -1415,6 +1535,35 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         Row(Row(3L, null), Seq(Row(0L), null), 7, 104))
       assertNullRejected("o", "a") {
         sql("BEGIN DECLARE o OBJECT<a INT NOT NULL>; SET o = object('a', nullif(1, 1)); END")
+      }
+    }
+  }
+
+  test("SPARK-62181: FOR variables keep the values of all types in an OBJECT") {
+    withObjectAssignmentConf() {
+      val point = new ExamplePoint(1.0, 2.0)
+      val udtType = SqlObjectType(Array(
+        StructField("p", new ExamplePointUDT), StructField("l", ArrayType(new ExamplePointUDT))))
+      withTempView("source") {
+        spark.createDataFrame(
+          java.util.Arrays.asList(Row(Row(point, Seq(point, null)))),
+          new StructType().add("o", udtType)).createOrReplaceTempView("source")
+        checkAnswer(
+          sql("BEGIN FOR SELECT o FROM source DO SELECT o; END FOR; END"),
+          Row(Row(point, Seq(point, null))))
+      }
+      val query = "SELECT object('d', DATE'2020-01-02', 't', TIMESTAMP'2020-01-02 03:04:05', " +
+        "'n', 1.50BD, 'b', X'0102', 'l', array(object('x', 1), NULL), " +
+        "'m', map('k', object('x', NULL)), 's', named_struct('i', INTERVAL '1' DAY)) AS o"
+      Seq("true", "false").foreach { java8Api =>
+        withSQLConf(SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api) {
+          // Compare as STRING, which does not depend on the Java classes.
+          val expected = sql(s"SELECT CAST(o AS STRING) FROM ($query)").collect().toSeq
+          checkAnswer(
+            sql(s"BEGIN DECLARE r STRING; FOR $query DO SET r = CAST(o AS STRING); END FOR; " +
+              "SELECT r; END"),
+            expected)
+        }
       }
     }
   }

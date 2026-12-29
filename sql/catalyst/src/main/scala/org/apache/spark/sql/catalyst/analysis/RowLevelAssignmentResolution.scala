@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, MetadataAttribute}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, Expression, GetStructField, MetadataAttribute}
 import org.apache.spark.sql.catalyst.expressions.objects.{AssertNestedNotNull, AssertNotNull}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, InsertAction, MergeAction, UpdateAction}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -52,7 +52,7 @@ private[sql] object RowLevelAssignmentResolution {
       val keyType = assignment.key.dataType
       if (keyType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
         // Only an actual NULL in a NOT NULL attribute fails.
-        AssertNestedNotNull.assign(keyType, Nil)(castTo)
+        AssertNestedNotNull.assign(keyType, columnPath(assignment.key))(castTo)
       } else {
         castTo(keyType)
       }
@@ -72,6 +72,12 @@ private[sql] object RowLevelAssignmentResolution {
       case a: AttributeReference => CharVarcharUtils.cleanAttrMetadata(a)
     }
     Assignment(cleanedKey, finalValue)
+  }
+
+  private def columnPath(key: Expression): Seq[String] = key match {
+    case a: Attribute => Seq(a.name)
+    case g: GetStructField => columnPath(g.child) :+ g.extractFieldName
+    case _ => Nil
   }
 
   def alignActions(

@@ -25,6 +25,7 @@ import scala.annotation.tailrec
 import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.analysis.{NameParameterizedQuery, UnresolvedAttribute, UnresolvedIdentifier}
 import org.apache.spark.sql.catalyst.expressions.{Alias, CreateArray, CreateMap, CreateNamedStruct, EqualTo, Expression, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, LogicalPlan, OneRowRelation, Project, SetVariable}
@@ -1233,7 +1234,9 @@ class ForStatementExec(
     val dataType = queryColumnNameToDataType(colName)
     if (dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
       // The Row of an OBJECT looks like the one of a STRUCT, so the type is needed.
-      Literal.create(value, CreateVariable.inferredType(dataType))
+      Literal(
+        CatalystTypeConverters.createToCatalystConverter(dataType)(value),
+        CreateVariable.inferredType(dataType))
     } else {
       createExpressionFromValue(value)
     }

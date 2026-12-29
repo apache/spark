@@ -1046,17 +1046,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
   /**
    * The type to compare a value with: only an actual NULL in a NOT NULL attribute of an OBJECT
-   * fails, see `castNullChecked`. The fields of a STRUCT are resolved and checked one by one.
+   * fails, see `castNullChecked`. What is outside of an OBJECT keeps its nullability.
    */
-  private def withNullableAttributes(dataType: DataType): DataType = dataType match {
-    case o: SqlObjectType => o.asNullable
-    case other => other
-  }
+  private def withNullableAttributes(dataType: DataType): DataType =
+    dataType.transformRecursively { case o: SqlObjectType => o.asNullable }
 
   /**
-   * Casts a value to the type of its column. An OBJECT is cast as one value, so this also checks
-   * it for a NULL in a NOT NULL attribute, under every store assignment policy, unless the types
-   * rule out such a NULL.
+   * Casts a value to the type of its column. An OBJECT is cast as one value, and so is a VARIANT
+   * to a type that contains an OBJECT. So this also checks for a NULL in a NOT NULL attribute,
+   * under every store assignment policy, unless the types rule out such a NULL.
    */
   private def castNullChecked(
       expr: Expression,
@@ -1064,11 +1062,12 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       conf: SQLConf,
       colPath: Seq[String]): Expression = {
     val direct = cast(expr, expectedType, conf, colPath.quoted)
-    expectedType match {
-      case _: SqlObjectType
-          if !direct.resolved || !Cast.neverAddsNestedNull(expr.dataType, expectedType) =>
-        AssertNestedNotNull.assign(expectedType, colPath)(cast(expr, _, conf, colPath.quoted))
-      case _ => direct
+    val nullableType = withNullableAttributes(expectedType)
+    if (nullableType == expectedType ||
+        (direct.resolved && Cast.neverAddsNestedNull(expr.dataType, expectedType))) {
+      direct
+    } else {
+      AssertNestedNotNull(cast(expr, nullableType, conf, colPath.quoted), expectedType, colPath)
     }
   }
 
