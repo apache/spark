@@ -92,8 +92,18 @@ private[spark] class PythonWorkerFactory(
     workerModule: String,
     daemonModule: String,
     envVars: Map[String, String],
-    val useDaemonEnabled: Boolean)
+    val useDaemonEnabled: Boolean,
+    isRealTimeSourceWorker: Boolean)
   extends Logging { self =>
+
+  def this(
+      pythonExec: String,
+      workerModule: String,
+      daemonModule: String,
+      envVars: Map[String, String],
+      useDaemonEnabled: Boolean) =
+    this(pythonExec, workerModule, daemonModule, envVars, useDaemonEnabled,
+      isRealTimeSourceWorker = false)
 
   def this(
       pythonExec: String,
@@ -154,6 +164,10 @@ private[spark] class PythonWorkerFactory(
 
   @GuardedBy("self")
   private val simpleWorkers = new mutable.WeakHashMap[PythonWorker, Process]()
+
+  // The private RTM launch mode owns its redirects even when worker logging is disabled.
+  @GuardedBy("self")
+  private val simpleWorkerRedirects = new mutable.HashMap[Process, Vector[Thread]]()
 
   /**
    * SPARK-62000: The Python path of the Python files that the application was started with, for
@@ -323,6 +337,9 @@ private[spark] class PythonWorkerFactory(
         pb.directory(f)
       }
       val workerEnv = pb.environment()
+      if (isRealTimeSourceWorker) {
+        workerEnv.remove("PYSPARK_SPARK_SESSION_UUID")
+      }
       workerEnv.putAll(envVars.asJava)
       workerEnv.put("PYTHONPATH", pythonPath)
       if (globalPythonPath.nonEmpty) {
@@ -344,7 +361,18 @@ private[spark] class PythonWorkerFactory(
       val workerProcess = pb.start()
 
       // Redirect worker stdout and stderr
-      redirectStreamsToStderr(workerProcess.getInputStream, workerProcess.getErrorStream)
+      if (isRealTimeSourceWorker) {
+        self.synchronized { simpleWorkerRedirects.put(workerProcess, Vector.empty) }
+      }
+      redirectStreamsToStderr(workerProcess.getInputStream, workerProcess.getErrorStream,
+        thread => {
+          if (isRealTimeSourceWorker) {
+            self.synchronized {
+              simpleWorkerRedirects.update(workerProcess,
+                simpleWorkerRedirects(workerProcess) :+ thread)
+            }
+          }
+        })
 
       // Wait for it to connect to our socket, and validate the auth secret.
       try {
@@ -501,15 +529,47 @@ private[spark] class PythonWorkerFactory(
   /**
    * Redirect the given streams to our stderr in separate threads.
    */
-  private def redirectStreamsToStderr(stdout: InputStream, stderr: InputStream): Unit = {
+  private def redirectStreamsToStderr(
+      stdout: InputStream,
+      stderr: InputStream,
+      started: Thread => Unit = _ => ()): Unit = {
     try {
-      new RedirectThread(workerLogCapture.map(_.wrapInputStream(stdout)).getOrElse(stdout),
-        System.err, "stdout reader for " + pythonExec).start()
-      new RedirectThread(stderr, System.err, "stderr reader for " + pythonExec).start()
+      val stdoutReader = new RedirectThread(
+        workerLogCapture.map(_.wrapInputStream(stdout)).getOrElse(stdout),
+        System.err, "stdout reader for " + pythonExec)
+      stdoutReader.start()
+      started(stdoutReader)
+      val stderrReader = new RedirectThread(stderr, System.err, "stderr reader for " + pythonExec)
+      stderrReader.start()
+      started(stderrReader)
     } catch {
       case e: Exception =>
         logError("Exception in redirecting streams", e)
     }
+  }
+
+  /**
+   * Waits for this RTM simple worker's output before normal process destruction. The deadline
+   * also covers the caller's socket handshake. Never hold the factory lock while joining.
+   */
+  private[spark] def awaitSimpleWorkerOutput(
+      worker: PythonWorker,
+      deadlineNs: Long,
+      keepWaiting: () => Boolean): Boolean = {
+    if (!isRealTimeSourceWorker) return true
+    val redirects = self.synchronized {
+      simpleWorkers.get(worker).flatMap(simpleWorkerRedirects.get).getOrElse(Vector.empty)
+    }
+    redirects.foreach { thread =>
+      var remainingNs = deadlineNs - System.nanoTime()
+      while (thread.isAlive && remainingNs > 0 && keepWaiting()) {
+        // A flag-only task kill does not interrupt this JVM thread.
+        TimeUnit.NANOSECONDS.timedJoin(thread,
+          math.min(remainingNs, TimeUnit.MILLISECONDS.toNanos(50)))
+        remainingNs = deadlineNs - System.nanoTime()
+      }
+    }
+    redirects.size == 2 && redirects.forall(!_.isAlive)
   }
 
   /**
@@ -558,7 +618,11 @@ private[spark] class PythonWorkerFactory(
         daemonPort = 0
         daemonSockPath = null
       } else {
-        simpleWorkers.values.foreach(_.destroy())
+        try {
+          (simpleWorkers.values.toSeq ++ simpleWorkerRedirects.keys).distinct.foreach(_.destroy())
+        } finally {
+          simpleWorkerRedirects.clear()
+        }
       }
     }
   }
@@ -582,7 +646,9 @@ private[spark] class PythonWorkerFactory(
           }
         }
       } else {
-        simpleWorkers.get(worker).foreach(_.destroy())
+        simpleWorkers.get(worker).foreach { process =>
+          try process.destroy() finally simpleWorkerRedirects.remove(process)
+        }
       }
     }
     worker.stop()

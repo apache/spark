@@ -17,9 +17,13 @@
 
 package org.apache.spark.api.python
 
-import java.io.File
+import java.io.{ByteArrayOutputStream, DataInputStream, DataOutputStream, File, PrintStream}
 import java.net.SocketTimeoutException
+import java.nio.channels.Channels
+import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, NoSuchFileException}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.mutable
 // scalastyle:off executioncontextglobal
@@ -27,6 +31,7 @@ import scala.concurrent.ExecutionContext.Implicits.global
 // scalastyle:on executioncontextglobal
 import scala.concurrent.Future
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SharedSparkContext
 import org.apache.spark.SparkException
@@ -35,6 +40,290 @@ import org.apache.spark.util.{ThreadUtils, Utils}
 
 // Tests for PythonWorkerFactory.
 class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
+
+  Seq("stdout", "stderr").foreach { selected =>
+    test(s"RTM output wait includes delayed $selected without holding the factory lock") {
+      withOutputGate(selected, 6) { (factory, worker, release, _) =>
+        // An exited process is not evidence that the redirect has delivered its tail.
+        assert(!factory.awaitSimpleWorkerOutput(worker, System.nanoTime() - 1, () => true))
+        val result = new AtomicReference[Either[Throwable, Boolean]]()
+        val waiting = new Thread(() => {
+          try {
+            result.set(Right(factory.awaitSimpleWorkerOutput(worker,
+              System.nanoTime() + TimeUnit.SECONDS.toNanos(5), () => true)))
+          } catch {
+            case error: Throwable => result.set(Left(error))
+          }
+        })
+        waiting.start()
+        try {
+          ThreadUtils.awaitResult(Future {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (waiting.getState != Thread.State.TIMED_WAITING &&
+                waiting.isAlive && System.nanoTime() < deadline) {
+              Thread.sleep(1)
+            }
+            assert(waiting.getState == Thread.State.TIMED_WAITING)
+            // Completion must release the factory monitor before joining the redirect.
+            factory.synchronized { assert(result.get() == null) }
+          }, 5.seconds)
+          release.countDown()
+          waiting.join(10000L)
+          assert(!waiting.isAlive)
+          assert(result.get() == Right(true))
+        } finally {
+          release.countDown()
+          waiting.join(10000L)
+        }
+      }
+    }
+  }
+
+  test("RTM output wait expiry permits forced cleanup of a delayed stderr reader") {
+    withOutputGate("stderr", 6) { (factory, worker, release, _) =>
+      val start = System.nanoTime()
+      assert(!factory.awaitSimpleWorkerOutput(worker,
+        start + TimeUnit.MILLISECONDS.toNanos(100), () => true))
+      val elapsed = System.nanoTime() - start
+      assert(elapsed >= TimeUnit.MILLISECONDS.toNanos(75))
+      assert(elapsed < TimeUnit.SECONDS.toNanos(3))
+      assert(release.getCount == 1)
+      // Forced cleanup can still take the factory lock after the output wait's deadline passes.
+      ThreadUtils.awaitResult(Future { factory.stopWorker(worker) }, 5.seconds)
+      release.countDown()
+    }
+  }
+
+  Seq(4, 5).foreach { arity =>
+    test(s"RTM output wait leaves legacy constructor $arity non-opted-in") {
+      withOutputGate("stderr", arity) { (factory, worker, release, _) =>
+        assert(factory.awaitSimpleWorkerOutput(worker, System.nanoTime() - 1, () => true))
+        release.countDown()
+      }
+    }
+  }
+
+  test("RTM output wait observes a flag-only cancellation with a held redirect") {
+    withOutputGate("stdout", 6) { (factory, worker, release, _) =>
+      assert(!factory.awaitSimpleWorkerOutput(worker,
+        System.nanoTime() + TimeUnit.SECONDS.toNanos(10), () => false))
+      val active = new AtomicBoolean(true)
+      val entered = new CountDownLatch(1)
+      val activeChecks = new AtomicInteger()
+      val result = new AtomicReference[Either[Throwable, Boolean]]()
+      val caller = new Thread(() => {
+        try {
+          result.set(Right(factory.awaitSimpleWorkerOutput(worker,
+            System.nanoTime() + TimeUnit.SECONDS.toNanos(10), () => {
+              val observedActive = active.get()
+              if (observedActive && activeChecks.incrementAndGet() == 2) {
+                assert(release.getCount == 1)
+                entered.countDown()
+              }
+              observedActive
+            })))
+        } catch {
+          case error: Throwable => result.set(Left(error))
+        }
+      })
+      caller.start()
+      try {
+        assert(entered.await(5, TimeUnit.SECONDS))
+        active.set(false)
+        caller.join(2000L)
+        assert(!caller.isAlive)
+        assert(result.get() == Right(false))
+        assert(!caller.isInterrupted)
+        assert(release.getCount == 1)
+      } finally {
+        active.set(false)
+        release.countDown()
+        caller.join(10000L)
+      }
+    }
+  }
+
+  private class OutputRecords {
+    private val received = mutable.Map.empty[String, ByteArrayOutputStream]
+    private val forwarded = mutable.Map.empty[String, ByteArrayOutputStream]
+    val delivered = new CountDownLatch(2)
+
+    private def append(
+        buffers: mutable.Map[String, ByteArrayOutputStream],
+        stream: String,
+        bytes: Array[Byte],
+        offset: Int,
+        length: Int): Boolean = {
+      val buffer = buffers.getOrElseUpdate(stream, new ByteArrayOutputStream())
+      val before = completeLines(buffer).count(_ == s"rtm-output-$stream")
+      buffer.write(bytes, offset, length)
+      before == 0 && completeLines(buffer).contains(s"rtm-output-$stream")
+    }
+
+    private def completeLines(buffer: ByteArrayOutputStream): Seq[String] = {
+      val text = buffer.toString(StandardCharsets.UTF_8)
+      text.take(text.lastIndexOf('\n') + 1).linesIterator.toVector
+    }
+
+    def receive(stream: String, bytes: Array[Byte], offset: Int, length: Int): Boolean =
+      synchronized { append(received, stream, bytes, offset, length) }
+
+    def forward(stream: String, bytes: Array[Byte], offset: Int, length: Int): Unit =
+      synchronized {
+        if (append(forwarded, stream, bytes, offset, length)) delivered.countDown()
+      }
+
+    def records(stream: String): Seq[String] = synchronized {
+      forwarded.get(stream).map(completeLines).getOrElse(Seq.empty)
+    }
+  }
+
+  test("RTM output wait oracle accepts split records independently for each pipe") {
+    val stdout = "rtm-output-stdout\n".getBytes(StandardCharsets.UTF_8)
+    val stderr = "rtm-output-stderr\n".getBytes(StandardCharsets.UTF_8)
+    for (split <- 1 until stdout.length) {
+      val records = new OutputRecords
+      assert(!records.receive("stdout", stdout, 0, split))
+      records.forward("stdout", stdout, 0, split)
+      assert(records.receive("stderr", stderr, 0, stderr.length))
+      records.forward("stderr", stderr, 0, stderr.length)
+      assert(records.receive("stdout", stdout, split, stdout.length - split))
+      records.forward("stdout", stdout, split, stdout.length - split)
+      assert(records.delivered.getCount == 0)
+      assert(records.records("stdout") == Seq("rtm-output-stdout"))
+      assert(records.records("stderr") == Seq("rtm-output-stderr"))
+    }
+  }
+
+  private def withOwnedFactoryMonitor(factory: PythonWorkerFactory)(body: => Unit): Unit = {
+    var monitors = List.empty[Thread]
+    def joinMonitors(remaining: List[Thread]): Unit = remaining match {
+      case monitor :: rest =>
+        Utils.tryWithSafeFinally {
+          monitor.join(5000L)
+          assert(!monitor.isAlive, "Owned factory monitor did not terminate")
+          logInfo(s"RTM fixture terminated monitor identity=${System.identityHashCode(monitor)}")
+        } {
+          joinMonitors(rest)
+        }
+      case Nil =>
+    }
+    Utils.tryWithSafeFinally {
+      // The inner monitor retains its factory. Match that object, never a shared thread name.
+      Thread.getAllStackTraces.keySet().asScala.foreach { thread =>
+        val isMonitor =
+          thread.getClass.getName == classOf[PythonWorkerFactory].getName + "$MonitorThread"
+        if (isMonitor && thread.getClass.getDeclaredFields.exists { field =>
+            if (field.getType == classOf[PythonWorkerFactory]) {
+              field.setAccessible(true)
+              field.get(thread) eq factory
+            } else false
+          }) {
+          monitors = thread :: monitors
+        }
+      }
+      assert(monitors.size == 1, "Expected exactly one monitor owned by this factory")
+      body
+    } {
+      Utils.tryWithSafeFinally(factory.stop()) {
+        monitors.foreach(_.interrupt())
+        joinMonitors(monitors)
+      }
+    }
+  }
+
+  private def withOutputGate(selected: String, arity: Int)(
+      check: (PythonWorkerFactory, PythonWorker, CountDownLatch,
+        OutputRecords) => Unit): Unit = {
+    withTempDir { directory =>
+      Files.writeString(new File(directory, "rtm_output_probe.py").toPath,
+        """import sys
+          |from pyspark.serializers import read_int, write_int
+          |from pyspark.worker_util import get_sock_file_to_executor
+          |with get_sock_file_to_executor(timeout=None) as stream:
+          |    read_int(stream)
+          |    print("rtm-output-stdout", flush=True)
+          |    print("rtm-output-stderr", file=sys.stderr, flush=True)
+          |    write_int(1, stream)
+          |    stream.flush()
+          |""".stripMargin)
+      val entered = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      val records = new OutputRecords
+      val previous = System.err
+      // Redirect chunks can split a line, and stdout/stderr must retain separate oracles.
+      val gate = new PrintStream(previous, true, StandardCharsets.UTF_8) {
+        override def write(bytes: Array[Byte], offset: Int, length: Int): Unit = {
+          val name = Thread.currentThread().getName
+          val stream = Seq("stdout", "stderr").find(p => name.startsWith(p + " reader for "))
+          stream.foreach { pipe =>
+            if (records.receive(pipe, bytes, offset, length) && pipe == selected) {
+              entered.countDown()
+              assert(release.await(10, TimeUnit.SECONDS))
+            }
+          }
+          previous.write(bytes, offset, length)
+          stream.foreach(records.forward(_, bytes, offset, length))
+        }
+      }
+      val environment = Map("PYTHONPATH" -> directory.getCanonicalPath,
+        "SPARK_PYTHON_RUNTIME" -> "PYTHON_WORKER")
+      val python = sys.env.getOrElse("PYSPARK_PYTHON", "python3")
+      val factory = arity match {
+        case 4 => new PythonWorkerFactory(python, "rtm_output_probe", environment, false)
+        case 5 => new PythonWorkerFactory(python, "rtm_output_probe", "pyspark.daemon",
+          environment, false)
+        case 6 => new PythonWorkerFactory(python, "rtm_output_probe", "pyspark.daemon",
+          environment, false, isRealTimeSourceWorker = true)
+        case other => throw new IllegalArgumentException(s"Unexpected constructor $other")
+      }
+      System.setErr(gate)
+      try {
+        withOwnedFactoryMonitor(factory) {
+          val (worker, _) = factory.createSimpleWorker(blockingMode = true)
+          val reply = new AtomicReference[Either[Throwable, Int]]()
+          val responseThread = new Thread(() => {
+            try {
+              val response = new DataInputStream(Channels.newInputStream(worker.channel))
+              reply.set(Right(response.readInt()))
+            } catch {
+              case error: Throwable => reply.set(Left(error))
+            }
+          })
+          try {
+            val request = new DataOutputStream(Channels.newOutputStream(worker.channel))
+            request.writeInt(1)
+            request.flush()
+            responseThread.start()
+            responseThread.join(10000L)
+            assert(!responseThread.isAlive, "Probe did not acknowledge within ten seconds")
+            reply.get() match {
+              case Right(value) => assert(value == 1)
+              case Left(error) => throw error
+            }
+            assert(entered.await(10, TimeUnit.SECONDS))
+            check(factory, worker, release, records)
+            release.countDown()
+            assert(records.delivered.await(10, TimeUnit.SECONDS))
+            assert(records.records("stdout") == Seq("rtm-output-stdout"))
+            assert(records.records("stderr") == Seq("rtm-output-stderr"))
+          } finally {
+            release.countDown()
+            // Close the channel ourselves so a stalled read is unblocked even if stop throws.
+            try worker.stop() finally {
+              try factory.stopWorker(worker) finally {
+                responseThread.join(10000L)
+                assert(!responseThread.isAlive)
+              }
+            }
+          }
+        }
+      } finally {
+        release.countDown()
+        System.setErr(previous)
+      }
+    }
+  }
 
   test("SPARK-62000: No copies are made for an application without Python modules") {
     assert(sc.env.globalPythonModulesDirectory.isEmpty)

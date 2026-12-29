@@ -21,7 +21,7 @@ package org.apache.spark.sql.execution.python.streaming
 import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, DataOutputStream, EOFException, InputStream}
 import java.nio.channels.Channels
 import java.util.HashMap
-import java.util.concurrent.TimeoutException
+import java.util.concurrent.{TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import scala.jdk.CollectionConverters._
@@ -55,7 +55,8 @@ class PythonRealTimeSourceRunner(
     partitionIndex: Int,
     jobArtifactUUID: Option[String],
     workerEnvVars: Map[String, String],
-    batchDelayNs: Long) extends Logging {
+    batchDelayNs: Long,
+    sessionUUID: Option[String] = None) extends Logging {
 
   import PythonStreamingSourceRunner._
 
@@ -120,7 +121,8 @@ class PythonRealTimeSourceRunner(
   }
 
   private[streaming] def createWorkerFactory(): PythonWorkerFactory =
-    new PythonWorkerFactory(pythonExec, workerModule, envVars.asScala.toMap, false)
+    new PythonWorkerFactory(pythonExec, workerModule, PythonWorkerFactory.defaultDaemonModule,
+      envVars.asScala.toMap, false, isRealTimeSourceWorker = true)
 
   def init(): Unit = {
     envVars.put("SPARK_LOCAL_DIRS",
@@ -157,6 +159,10 @@ class PythonRealTimeSourceRunner(
       envVars.put("SPARK_TRACEBACK_WITH_LOCALS", "1")
     }
 
+    sessionUUID match {
+      case Some(uuid) => envVars.put("PYSPARK_SPARK_SESSION_UUID", uuid)
+      case None => envVars.remove("PYSPARK_SPARK_SESSION_UUID")
+    }
     envVars.put(WORKER_ROLE_ENV_VAR, "executor")
     val factory = createWorkerFactory()
     workerFactory = Some(factory)
@@ -281,6 +287,7 @@ class PythonRealTimeSourceRunner(
   }
 
   private def stopGracefully(factory: PythonWorkerFactory): Unit = {
+    val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WORKER_STOP_TIMEOUT_MS)
     val stopError = new AtomicReference[Throwable]()
     val stopThread = new Thread("python-real-time-partition-stop") {
       setDaemon(true)
@@ -302,11 +309,20 @@ class PythonRealTimeSourceRunner(
       }
     }
     stopThread.start()
-    PythonRealTimeStopUtils.awaitThread(
+    PythonRealTimeStopUtils.awaitThreadUntil(
       stopThread,
-      WORKER_STOP_TIMEOUT_MS,
+      deadlineNs,
       () => stopWorker(factory))
     Option(stopError.get()).foreach(error => throw error)
+    def keepWaiting(): Boolean = !context.isFailed() && !context.isInterrupted()
+    if (keepWaiting()) {
+      val outputComplete = PythonRealTimeStopUtils.awaitOutput(
+        () => worker.forall(factory.awaitSimpleWorkerOutput(_, deadlineNs, () => keepWaiting())),
+        () => stopWorker(factory))
+      if (!outputComplete && keepWaiting()) {
+        logWarning("Python real-time reader output delivery is incomplete or unconfirmed")
+      }
+    }
   }
 
   private def closeArrowResources(): Unit = {
@@ -321,6 +337,18 @@ class PythonRealTimeSourceRunner(
 
   def stop(): Unit = {
     if (!stopped.compareAndSet(false, true)) return
+    var stopFailure: Throwable = null
+    def cleanupWorker(action: => Unit, message: String): Unit = {
+      try action catch {
+        case error: Throwable =>
+          if (stopFailure != null) {
+            if (error ne stopFailure) stopFailure.addSuppressed(error)
+          } else if (!NonFatal(error)) {
+            throw error
+          }
+          if (NonFatal(error)) logWarning(message, error)
+      }
+    }
     try {
       if (
         initialized &&
@@ -332,28 +360,25 @@ class PythonRealTimeSourceRunner(
         workerFactory.foreach(stopGracefully)
       }
     } catch {
-      case NonFatal(exception) =>
-        logWarning("Error stopping the Python real-time reader", exception)
-        throw exception
+      case error: Throwable =>
+        stopFailure = error
+        if (NonFatal(error)) logWarning("Error stopping the Python real-time reader", error)
+        throw error
     } finally {
       try {
         workerFactory.foreach { factory =>
           try {
-            stopWorker(factory)
-          } catch {
-            case NonFatal(exception) =>
-              logWarning("Error stopping the Python real-time reader worker", exception)
+            cleanupWorker(stopWorker(factory), "Error stopping the Python real-time reader worker")
           } finally {
-            try {
-              factory.stop()
-            } catch {
-              case NonFatal(exception) =>
-                logWarning("Error stopping the Python real-time reader worker factory", exception)
-            }
+            cleanupWorker(factory.stop(),
+              "Error stopping the Python real-time reader worker factory")
           }
         }
       } finally {
-        closeArrowResources()
+        try closeArrowResources() catch {
+          case error: Throwable if stopFailure != null =>
+            if (error ne stopFailure) stopFailure.addSuppressed(error)
+        }
       }
     }
   }
@@ -445,12 +470,27 @@ private[streaming] object PythonRealTimePollCompletion {
 }
 
 private[streaming] object PythonRealTimeStopUtils {
-  def awaitThread(
+  def awaitOutput(waitForOutput: () => Boolean, stopWorker: () => Unit): Boolean = {
+    try waitForOutput() catch {
+      case interrupted: InterruptedException =>
+        try stopWorker() catch {
+          case stopError: Throwable =>
+            if (stopError ne interrupted) interrupted.addSuppressed(stopError)
+        }
+        Thread.currentThread().interrupt()
+        throw interrupted
+    }
+  }
+
+  def awaitThreadUntil(
       stopThread: Thread,
-      timeoutMs: Long,
+      deadlineNs: Long,
       stopWorker: () => Unit): Unit = {
     try {
-      stopThread.join(timeoutMs)
+      val remainingNs = deadlineNs - System.nanoTime()
+      if (stopThread.isAlive && remainingNs > 0) {
+        TimeUnit.NANOSECONDS.timedJoin(stopThread, remainingNs)
+      }
     } catch {
       case interrupted: InterruptedException =>
         if (stopThread.isAlive) {

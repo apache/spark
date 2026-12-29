@@ -31,7 +31,7 @@ import java.net.InetSocketAddress
 import java.nio.channels.{Channel, Channels, ServerSocketChannel, SocketChannel}
 import java.util.{ArrayList, HashMap}
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
@@ -41,9 +41,11 @@ import scala.jdk.CollectionConverters._
 import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
-import org.mockito.Mockito.{mock, verify, when}
+import org.mockito.ArgumentMatchers.{any, anyLong, eq => eqTo}
+import org.mockito.Mockito.{doAnswer, mock, verify, when}
+import org.mockito.invocation.InvocationOnMock
 
-import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite, TaskContext}
+import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite, TaskContext, TaskContextImpl}
 import org.apache.spark.api.python.{PythonWorker, PythonWorkerFactory, PythonWorkerUtils, SimplePythonFunction, SpecialLengths}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.arrow.ArrowWriter
@@ -216,12 +218,291 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
     }
   }
 
+  test("RTM runner output wait expiry returns normally and performs its own cleanup") {
+    val stopObservedNs = new AtomicLong()
+    val stopObserved = new CountDownLatch(1)
+    withOutputWaitRunner(
+      stopObservedNs = stopObservedNs,
+      stopObserved = stopObserved) { (deadlineNs, _) =>
+      assert(stopObserved.getCount == 0)
+      val observedNs = stopObservedNs.get()
+      assert(deadlineNs - observedNs <= TimeUnit.SECONDS.toNanos(10))
+      val remainingNs = deadlineNs - System.nanoTime()
+      assert(remainingNs > 0 && remainingNs <= TimeUnit.SECONDS.toNanos(10))
+      TimeUnit.NANOSECONDS.sleep(remainingNs)
+      false
+    } { (runner, _, events) =>
+      runner.init()
+      val start = System.nanoTime()
+      runner.stop()
+      val elapsed = System.nanoTime() - start
+      assert(elapsed >= TimeUnit.SECONDS.toNanos(9))
+      assert(elapsed < TimeUnit.SECONDS.toNanos(20))
+      assert(events.asScala.toSeq == Seq("output wait", "stop worker", "stop factory"))
+    }
+  }
+
+  test("RTM runner invalid acknowledgement skips the output wait and forces cleanup") {
+    withOutputWaitRunner(terminalStatus = 99)((_, _) => fail("Unexpected output wait")) {
+      (runner, _, events) =>
+        runner.init()
+        checkProtocolError("stop", "Expected status -4, got 99")(runner.stop())
+        assert(events.asScala.toSeq == Seq("stop worker", "stop factory"))
+    }
+  }
+
+  Seq("failed", "cancelled").foreach { state =>
+    test(s"RTM runner skips the additional output wait for an already $state task") {
+      withOutputWaitRunner()((_, _) => fail("Unsuccessful task must not wait for output")) {
+        (runner, context, events) =>
+          runner.init()
+          if (state == "failed") context.markTaskFailed(new IOException("task already failed"))
+          else context.markInterrupted("already cancelled")
+          runner.stop()
+          assert(events.asScala.toSeq == Seq("stop worker", "stop factory"))
+      }
+    }
+  }
+
+  test("RTM runner output wait responds to a flag-only kill without caller interruption") {
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    withOutputWaitRunner() { (_, keepWaiting) =>
+      entered.countDown()
+      while (keepWaiting() && release.getCount != 0) release.await(10, TimeUnit.MILLISECONDS)
+      false
+    } { (runner, context, events) =>
+      runner.init()
+      val failure = new AtomicReference[Throwable]()
+      val caller = new Thread(() => {
+        try runner.stop() catch { case error: Throwable => failure.set(error) }
+      })
+      caller.start()
+      try {
+        assert(entered.await(5, TimeUnit.SECONDS))
+        context.markInterrupted("flag-only test kill")
+        caller.join(2000L)
+        assert(!caller.isAlive)
+        assert(!caller.isInterrupted)
+        assert(failure.get() == null)
+        assert(release.getCount == 1)
+        assert(events.asScala.toSeq == Seq("output wait", "stop worker", "stop factory"))
+      } finally {
+        release.countDown()
+        caller.join(10000L)
+      }
+    }
+  }
+
+  test("RTM runner output wait interruption preserves primary, flag and cleanup failures") {
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val killFailure = new IOException("forced worker cleanup failed")
+    val factoryFailure = new IOException("factory finally failed")
+    withOutputWaitRunner(
+      cleanupFailure = Some(killFailure), factoryFailure = Some(factoryFailure)) {
+      (_, _) =>
+        entered.countDown()
+        release.await()
+        true
+    } { (runner, _, events) =>
+      runner.init()
+      val observed = new AtomicReference[Throwable]()
+      val flag = new AtomicReference[Boolean]()
+      val caller = new Thread(() => {
+        try runner.stop() catch {
+          case error: Throwable =>
+            observed.set(error)
+            flag.set(Thread.currentThread().isInterrupted)
+        }
+      })
+      caller.start()
+      try {
+        assert(entered.await(5, TimeUnit.SECONDS))
+        caller.interrupt()
+        caller.join(10000L)
+        assert(!caller.isAlive)
+        assert(observed.get().isInstanceOf[InterruptedException])
+        assert(observed.get().getSuppressed.toSeq == Seq(killFailure, factoryFailure))
+        assert(flag.get())
+        assert(events.asScala.toSeq == Seq("output wait", "stop worker", "stop factory"))
+      } finally {
+        release.countDown()
+        caller.join(10000L)
+      }
+    }
+  }
+
+  private def withOutputWaitRunner(
+      terminalStatus: Int = SpecialLengths.END_OF_STREAM,
+      cleanupFailure: Option[Throwable] = None,
+      factoryFailure: Option[Throwable] = None,
+      stopObservedNs: AtomicLong = new AtomicLong(),
+      stopObserved: CountDownLatch = new CountDownLatch(1))(
+      waitForOutput: (Long, () => Boolean) => Boolean)(
+      check: (PythonRealTimeSourceRunner, TaskContextImpl,
+        ConcurrentLinkedQueue[String]) => Unit): Unit = {
+    sc = new SparkContext(new SparkConf().setMaster("local[1]")
+      .setAppName("RTM output wait stop control").set("spark.ui.enabled", "false"))
+    val previousContext = TaskContext.get()
+    val previousThreads = Thread.getAllStackTraces.keySet().asScala.toSet
+    val channels = ArrayBuffer.empty[Channel]
+    val context = TaskContext.empty()
+    val events = new ConcurrentLinkedQueue[String]()
+    var runner: PythonRealTimeSourceRunner = null
+    var factory: PythonWorkerFactory = null
+    var worker: PythonWorker = null
+    var peerThread: Thread = null
+    val peerFailure = new AtomicReference[Throwable]()
+    var failure: Throwable = null
+    def cleanup(action: => Unit): Unit = {
+      try action catch {
+        case error: Throwable =>
+          if (failure == null) failure = error else if (failure ne error) {
+            failure.addSuppressed(error)
+          }
+      }
+    }
+    try {
+      val server = ServerSocketChannel.open()
+      channels += server
+      server.bind(new InetSocketAddress("127.0.0.1", 0))
+      val channel = SocketChannel.open(server.getLocalAddress)
+      channels += channel
+      val peer = server.accept()
+      channels += peer
+      peer.socket().setSoTimeout(5000)
+      worker = PythonWorker(channel)
+      // The runner and its socket bytes are real. A mocked factory controls worker launch
+      // and the output wait.
+      factory = mock(classOf[PythonWorkerFactory])
+      when(factory.createSimpleWorker(blockingMode = true)).thenReturn((worker, None))
+      when(factory.awaitSimpleWorkerOutput(eqTo(worker), anyLong(), any[() => Boolean]()))
+        .thenAnswer { invocation: InvocationOnMock =>
+          events.add("output wait")
+          waitForOutput(invocation.getArgument[Long](1), invocation.getArgument[() => Boolean](2))
+        }
+      doAnswer { _: InvocationOnMock =>
+        events.add("stop worker")
+        worker.stop()
+        cleanupFailure.foreach(error => throw error)
+        null
+      }.when(factory).stopWorker(worker)
+      doAnswer { _: InvocationOnMock =>
+        events.add("stop factory")
+        factoryFailure.foreach(error => throw error)
+        null
+      }.when(factory).stop()
+      val function = SimplePythonFunction(Seq.empty, new HashMap[String, String],
+        new ArrayList[String], "unused", "3.12", new ArrayList,
+        new CollectionAccumulator[Array[Byte]])
+      TaskContext.setTaskContext(context)
+      runner = new PythonRealTimeSourceRunner(
+        function, schema, 100, Array.emptyByteArray, 0, None, Map.empty, 0L) {
+        override private[streaming] def createWorkerFactory(): PythonWorkerFactory = factory
+      }
+      peerThread = new Thread(() => {
+        try {
+          // Socket input honors SO_TIMEOUT; the channel input stream has no read timeout.
+          val input = new DataInputStream(peer.socket().getInputStream)
+          val output = new DataOutputStream(Channels.newOutputStream(peer))
+          // Consume the real initialization frames before acknowledging either request.
+          PythonWorkerUtils.readUTF(input) // Python version
+          PythonWorkerUtils.readUTF(input) // Task context
+          PythonWorkerUtils.readUTF(input) // Spark files directory
+          assert(input.readInt() == 0) // No includes
+          assert(!input.readBoolean()) // No broadcast decryption server
+          assert(input.readInt() == 0) // No broadcasts
+          assert(PythonWorkerUtils.readBytes(input).isEmpty) // Empty scripted function
+          assert(PythonWorkerUtils.readUTF(input) == schema.json)
+          assert(input.readInt() == 100)
+          assert(input.readLong() == 0L)
+          output.writeInt(0)
+          output.flush()
+          assert(input.readInt() ==
+            PythonStreamingSourceRunner.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID)
+          assert(PythonWorkerUtils.readBytes(input).isEmpty)
+          output.writeInt(0)
+          output.flush()
+          assert(input.readInt() == PythonStreamingSourceRunner.STOP_FUNC_ID)
+          assert(input.readInt() == SpecialLengths.END_OF_STREAM)
+          // This timestamp is taken after STOP arrives and before its ACK can be observed.
+          stopObservedNs.set(System.nanoTime())
+          stopObserved.countDown()
+          output.writeInt(0) // Accumulator update count
+          output.writeInt(terminalStatus)
+          output.flush()
+        } catch {
+          case _: EOFException if context.isInterrupted() => ()
+          case error: Throwable => peerFailure.set(error)
+        } finally {
+          // End the runner's read even if the peer rejected an initialization frame.
+          try peer.shutdownOutput() catch { case _: IOException => () }
+        }
+      }, "RTM output wait scripted peer")
+      peerThread.start()
+      check(runner, context, events)
+    } catch {
+      case error: Throwable => failure = error
+    } finally {
+      if (runner != null) cleanup(runner.stop())
+      if (worker != null) cleanup(worker.stop())
+      // Give the peer a bounded chance to observe remote EOF before closing its own endpoint.
+      if (peerThread != null) cleanup(peerThread.join(5000L))
+      cleanup(context.markTaskCompleted(None))
+      cleanup {
+        if (previousContext == null) TaskContext.unset()
+        else TaskContext.setTaskContext(previousContext)
+      }
+      channels.reverseIterator.foreach(channel => cleanup(channel.close()))
+      if (peerThread != null) cleanup {
+        peerThread.join(10000L)
+        assert(!peerThread.isAlive)
+        Option(peerFailure.get()).foreach(error => throw error)
+      }
+      val monitors = Thread.getAllStackTraces.keySet().asScala.filter { thread =>
+        !previousThreads.contains(thread) &&
+          thread.getName == "Python real-time source worker monitor for partition 0"
+      }
+      monitors.foreach { thread => cleanup {
+        thread.join(5000L)
+        assert(!thread.isAlive)
+      } }
+      if (worker != null && factory != null) {
+        cleanup(verify(factory).stopWorker(worker))
+        cleanup(verify(factory).stop())
+        cleanup(assert(!worker.channel.isOpen))
+      }
+    }
+    if (failure != null) throw failure
+  }
+
+  test("RTM stop uses an expired shared deadline without an unbounded join") {
+    val release = new CountDownLatch(1)
+    val waiter = new Thread(() => {
+      try release.await() catch { case _: InterruptedException => () }
+    })
+    waiter.start()
+    try {
+      var forced = false
+      intercept[java.util.concurrent.TimeoutException] {
+        PythonRealTimeStopUtils.awaitThreadUntil(waiter, System.nanoTime() - 1,
+          () => forced = true)
+      }
+      assert(forced)
+    } finally {
+      release.countDown()
+      waiter.join(10000L)
+    }
+  }
+
   test("completed stop wait leaves the worker running until caller cleanup") {
     val stopThread = new Thread(() => ())
     stopThread.start()
     stopThread.join(10000L)
     assert(!stopThread.isAlive)
-    PythonRealTimeStopUtils.awaitThread(stopThread, 10000L, () => fail("Unexpected worker stop"))
+    PythonRealTimeStopUtils.awaitThreadUntil(stopThread,
+      System.nanoTime() + TimeUnit.SECONDS.toNanos(10), () => fail("Unexpected worker stop"))
   }
 
   Seq(false, true).foreach { interrupted =>
@@ -239,10 +520,11 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
         assert(started.await(10, TimeUnit.SECONDS))
         if (interrupted) Thread.currentThread().interrupt()
         val error = intercept[Exception] {
-          PythonRealTimeStopUtils.awaitThread(stopThread, 10L, () => {
-            events.add("stop worker")
-            throw stopFailure
-          })
+          PythonRealTimeStopUtils.awaitThreadUntil(stopThread,
+            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(10), () => {
+              events.add("stop worker")
+              throw stopFailure
+            })
         }
         if (interrupted) {
           assert(error.isInstanceOf[InterruptedException])

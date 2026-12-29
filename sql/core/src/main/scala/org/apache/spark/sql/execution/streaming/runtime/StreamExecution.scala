@@ -226,6 +226,9 @@ abstract class StreamExecution(
    */
   val queryExecutionThread: QueryExecutionThread =
     new QueryExecutionThread(s"stream execution thread for $prettyIdString") {
+      override private[sql] def originatingSession: Option[SparkSession] =
+        Some(StreamExecution.this.sparkSession)
+
       override def run(): Unit = {
         // To fix call site like "run at <unknown>:0", we bridge the call site from the caller
         // thread to this micro batch thread
@@ -925,4 +928,6 @@ object StreamExecution {
  * A special thread to run the stream query. Some codes require to run in the QueryExecutionThread
  * and will use `classOf[QueryExecutionThread]` to check.
  */
-abstract class QueryExecutionThread(name: String) extends UninterruptibleThread(name)
+abstract class QueryExecutionThread(name: String) extends UninterruptibleThread(name) {
+  private[sql] def originatingSession: Option[SparkSession] = None
+}
