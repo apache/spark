@@ -68,6 +68,17 @@ class ArrowParityTests(ArrowTestsMixin, ReusedConnectTestCase, PandasOnSparkTest
     def test_createDataFrame_pandas_respect_session_timezone(self):
         self.check_createDataFrame_pandas_respect_session_timezone(True)
 
+    def test_createDataFrame_pandas_no_schema_respect_session_timezone(self):
+        self.check_createDataFrame_pandas_no_schema_respect_session_timezone(True)
+
+    @unittest.skip("Spark Connect always uses Arrow in createDataFrame.")
+    def test_createDataFrame_pandas_fallback_respect_session_timezone(self):
+        super().test_createDataFrame_pandas_fallback_respect_session_timezone()
+
+    @unittest.skip("Spark Connect always uses Arrow in createDataFrame.")
+    def test_createDataFrame_pandas_no_arrow_session_timezones(self):
+        super().test_createDataFrame_pandas_no_arrow_session_timezones()
+
     def test_toPandas_respect_session_timezone(self):
         self.check_toPandas_respect_session_timezone(True)
 
