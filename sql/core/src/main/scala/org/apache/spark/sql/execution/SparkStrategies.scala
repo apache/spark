@@ -603,8 +603,12 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
         case ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, otherCondition, _,
               left, right, _) if left.isStreaming && right.isStreaming =>
           val stateVersion = conf.getConf(SQLConf.STREAMING_JOIN_STATE_FORMAT_VERSION)
-          new StreamingSymmetricHashJoinExec(leftKeys, rightKeys, joinType, otherCondition,
-            stateVersion, planLater(left), planLater(right)) :: Nil
+          // `RewriteCollationJoin` only rewrites columns. The state store rejects other keys with
+          // collated strings, as it compares its keys by their bytes.
+          val (stateLeftKeys, stateRightKeys) =
+            joins.HashJoin.normalizeJoinKeys(leftKeys, rightKeys)
+          new StreamingSymmetricHashJoinExec(stateLeftKeys, stateRightKeys, joinType,
+            otherCondition, stateVersion, planLater(left), planLater(right)) :: Nil
 
         case Join(left, right, _, _, _) if left.isStreaming && right.isStreaming =>
           throw QueryCompilationErrors.streamJoinStreamWithoutEqualityPredicateUnsupportedError(
