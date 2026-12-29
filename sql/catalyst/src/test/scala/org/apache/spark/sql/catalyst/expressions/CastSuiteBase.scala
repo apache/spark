@@ -3831,14 +3831,26 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     def objectType(dataType: DataType): SqlObjectType =
       SqlObjectType(Array(StructField("v", dataType)))
     def sameInBothZones(from: DataType, to: DataType): Boolean = {
-      val child = AttributeReference("o", objectType(from))()
-      Cast(child, objectType(to), Some("UTC"))
-        .semanticEquals(Cast(child, objectType(to), Some("America/Los_Angeles")))
+      val child = AttributeReference("o", from)()
+      Cast(child, to, Some("UTC")).semanticEquals(Cast(child, to, Some("America/Los_Angeles")))
     }
-    assert(Cast.needsTimeZone(objectType(TimestampNTZType), objectType(TimestampType)))
-    assert(!sameInBothZones(TimestampNTZType, TimestampType))
-    assert(!Cast.needsTimeZone(objectType(IntegerType), objectType(LongType)))
-    assert(sameInBothZones(IntegerType, LongType))
+    // SPARK-62169: the attributes are matched by name. By position, the result would be different.
+    val zoned = SqlObjectType(Array(
+      StructField("t", TimestampType), StructField("d", LongType)))
+    val reordered = SqlObjectType(Array(
+      StructField("d", IntegerType), StructField("t", StringType)))
+    val notZoned = SqlObjectType(Array(
+      StructField("t", TimestampType), StructField("s", StringType)))
+    val notZonedReordered = SqlObjectType(Array(
+      StructField("s", StringType), StructField("t", TimestampType)))
+    Seq(
+      (objectType(TimestampNTZType), objectType(TimestampType), true),
+      (objectType(IntegerType), objectType(LongType), false),
+      (zoned, reordered, true),
+      (notZoned, notZonedReordered, false)).foreach { case (from, to, expected) =>
+      assert(Cast.needsTimeZone(from, to) === expected, s"$from, $to")
+      assert(sameInBothZones(from, to) === !expected, s"$from, $to")
+    }
   }
 
   protected def objectType(fields: (String, DataType)*): SqlObjectType =
@@ -3883,11 +3895,16 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
 
     // An exact match wins over one that ignores the case, which must not be ambiguous.
     def objectWithNames(names: String*): DataType = objectType(names.map(_ -> IntegerType): _*)
-    checkEvaluation(
-      userCast(Row(1, 2, 3), objectWithNames("a", "A", "b"), objectWithNames("B", "A", "a")),
-      Row(3, 2, 1))
-    assert(userCast(null, objectWithNames("aB", "Ab", "c"), objectWithNames("ab", "Ab", "c"))
-      .checkInputDataTypes().isFailure)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkEvaluation(
+        userCast(Row(1, 2, 3), objectWithNames("a", "A", "b"), objectWithNames("B", "A", "a")),
+        Row(3, 2, 1))
+      assert(userCast(null, objectWithNames("aB", "Ab", "c"), objectWithNames("ab", "Ab", "c"))
+        .checkInputDataTypes().isFailure)
+      // Both target attributes match `a`.
+      assert(userCast(null, objectWithNames("a", "B"), objectWithNames("A", "a"))
+        .checkInputDataTypes().isFailure)
+    }
 
     // Without a tag, a cast between OBJECT types may change only field metadata and make
     // attributes or their nested values nullable, so it does not convert INT to BIGINT or

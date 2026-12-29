@@ -87,7 +87,9 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
         query("OBJECT<o OBJECT<a INT>>", v => s"object('o', object('a', $v))") -> Row(Row(0)),
         query("STRUCT<o: OBJECT<a INT>>", v => s"named_struct('o', object('a', $v))") ->
           Row(Row(0)),
-        query("ARRAY<OBJECT<a INT>>", v => s"array(object('a', $v))") -> Seq(Row(0)))
+        query("ARRAY<OBJECT<a INT>>", v => s"array(object('a', $v))") -> Seq(Row(0)),
+        // SPARK-62169: matched by position, these casts could not make keys equal.
+        query("OBJECT<b DOUBLE, a INT>", v => s"object('a', $v, 'b', 1)") -> Row(1.0, 0))
       queries.foreach { case (query, key) =>
         withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
           val e = intercept[SparkRuntimeException](sql(query).collect())
