@@ -18,8 +18,10 @@ package org.apache.spark.sql.connect.service
 
 import java.io.ByteArrayOutputStream
 import java.util.UUID
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
+
+import scala.jdk.CollectionConverters._
 
 import com.github.luben.zstd.{Zstd, ZstdOutputStreamNoFinalizer}
 import com.google.protobuf.ByteString
@@ -28,9 +30,11 @@ import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.{SparkContext, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.connect.proto
-import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart}
 import org.apache.spark.sql.connect.SparkConnectServerTest
 import org.apache.spark.sql.connect.config.Connect
+import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart
+import org.apache.spark.util.Utils.REDACTION_REPLACEMENT_TEXT
 
 class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
 
@@ -579,6 +583,54 @@ class SparkConnectServiceE2ESuite extends SparkConnectServerTest {
         }
         assert(ex.getMessage.contains("CONNECT_INVALID_PLAN.PLAN_SIZE_LARGER_THAN_MAX"))
       }
+    }
+  }
+
+  test(
+    "SPARK-63099: The statement text and the call site should redact the value of a " +
+      "SET command whose key matches spark.redaction.regex") {
+    val texts = new ConcurrentLinkedQueue[String]()
+    val listener = new SparkListener {
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case e: SparkListenerConnectOperationStarted => texts.add(e.statementText)
+        case e: SparkListenerSQLExecutionStart => texts.add(e.details)
+        case _ =>
+      }
+    }
+    // The text of the request escapes the single quotes of the value.
+    val query = "SET spark.my.password='hunter2value'"
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      // The Scala client sends the query in `SqlCommand.sql`.
+      withSession(_.sql(query))
+      // The Python client sends the query in `SqlCommand.input`.
+      withClient(sessionId = UUID.randomUUID.toString) { client =>
+        val sqlCommand = proto.SqlCommand
+          .newBuilder()
+          .setInput(proto.Relation.newBuilder().setSql(proto.SQL.newBuilder().setQuery(query)))
+        val plan = proto.Plan
+          .newBuilder()
+          .setCommand(proto.Command.newBuilder().setSqlCommand(sqlCommand))
+          .build()
+        client.execute(plan).foreach(_ => ())
+        // The Swift client sends the query in `Plan.root`.
+        client.execute(buildPlan(query)).foreach(_ => ())
+        val showString = proto.ShowString.newBuilder().setInput(buildPlan(query).getRoot)
+        val showPlan = proto.Plan
+          .newBuilder()
+          .setRoot(proto.Relation.newBuilder().setShowString(showString))
+          .build()
+        client.execute(showPlan).foreach(_ => ())
+      }
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+      assert(!texts.asScala.exists(_.contains("hunter2value")))
+      val setTexts = texts.asScala.toSeq.filter(_.contains("SET spark.my.password"))
+      assert(setTexts.size === 10)
+      setTexts.foreach { text =>
+        assert(text.contains(s"SET spark.my.password=$REDACTION_REPLACEMENT_TEXT"))
+      }
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
     }
   }
 }

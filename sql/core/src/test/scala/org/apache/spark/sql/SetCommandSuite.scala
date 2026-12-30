@@ -18,9 +18,11 @@
 package org.apache.spark.sql
 
 import org.apache.spark.sql.catalyst.parser.ParseException
+import org.apache.spark.sql.execution.command.SetCommand
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{SharedSparkSession, TestSQLContext}
 import org.apache.spark.util.ResetSystemProperties
+import org.apache.spark.util.Utils.REDACTION_REPLACEMENT_TEXT
 
 class SetCommandSuite extends SharedSparkSession with ResetSystemProperties  {
   test("SET commands semantics using sql()") {
@@ -142,5 +144,45 @@ class SetCommandSuite extends SharedSparkSession with ResetSystemProperties  {
         condition = "INVALID_SET_SYNTAX"
       )
     }
+  }
+
+  test("SPARK-63099: Redact the value in the text of a SET command") {
+    Seq(
+      "SET spark.my.password=" -> "hunter2value",
+      // The value is also a part of the key.
+      "SET spark.my.password=" -> "password",
+      // The parsed value differs from the text.
+      "SET spark.my.password=" -> "`hunter2``value`",
+      "SET `spark.my.password` = " -> "hunter2value==",
+      "-- comment\nset spark.my.password=" -> "hunter2value",
+      "-- comment\rSET spark.my.password=" -> "hunter2value",
+      "-- comment\\\ncontinued\nSET spark.my.password=" -> "hunter2value",
+      "/* a /* nested */ comment */ SET spark.my.password=" -> "hunter2value",
+      s"-- ${"long " * 10000}\n/* ${"long " * 10000} */ SET spark.my.password=" -> "hunter2value",
+      "-- comment\n" * 10000 + "SET spark.my.password=" -> "hunter2value",
+      // The lexer also skips Unicode whitespace.
+      Character.toString(0xA0) + "SET spark.my.password=" -> "hunter2value"
+    ).foreach { case (prefix, value) =>
+      val expected = prefix.substring(0, prefix.indexOf('=') + 1) + REDACTION_REPLACEMENT_TEXT
+      assert(SetCommand.redactValue(spark, prefix + value) === expected)
+    }
+
+    Seq(
+      "SET spark.my.key=hunter2value",
+      "SET spark.my.password=",
+      "SET spark.my.password",
+      "SELECT 'spark.my.password=hunter2value'",
+      "-- SET\nSELECT 'spark.my.password=hunter2value'",
+      "-- comment\n" * 10000 + "SELECT 'spark.my.password=hunter2value'"
+    ).foreach { sqlText =>
+      assert(SetCommand.redactValue(spark, sqlText) === sqlText)
+    }
+
+    // The text is parsed with the conf of the given session.
+    val session = spark.newSession()
+    session.conf.set(SQLConf.ANSI_ENABLED.key, "true")
+    session.conf.set(SQLConf.DOUBLE_QUOTED_IDENTIFIERS.key, "true")
+    assert(SetCommand.redactValue(session, """SET "spark.my.password"=hunter2value""") ===
+      s"""SET "spark.my.password"=$REDACTION_REPLACEMENT_TEXT""")
   }
 }
