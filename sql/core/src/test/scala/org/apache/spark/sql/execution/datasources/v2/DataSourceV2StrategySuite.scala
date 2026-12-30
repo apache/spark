@@ -37,6 +37,7 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, JoinHint, Limit, LogicalPlan, Offset, OneRowRelation, Project, Sort}
 import org.apache.spark.sql.catalyst.util.{CharVarcharCodegenUtils, CharVarcharUtils, V2ExpressionBuilder}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.functions.YearsFunction
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, Extract => V2Extract, FieldReference, GeneralScalarExpression, LiteralValue, SortOrder => V2SortOrder, VariantGet => V2VariantGet}
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate}
@@ -3240,6 +3241,41 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
     // no subquery result, so no row can match
     assert(DataSourceV2Strategy.translateRuntimeFilterV2(
       runtimeFilter($"cint".int, Array.empty[Any])).contains(new AlwaysFalse()))
+  }
+
+  test("SPARK-62922: NULL comparison over a data source function becomes ALWAYS_FALSE") {
+    val years = ApplyFunctionExpression(YearsFunction, Seq($"cts".timestamp))
+    val nullInt = Literal(null, IntegerType)
+    Seq(
+      GreaterThan(years, nullInt),
+      GreaterThan(Add(years, nullInt), Literal(5)),
+      EqualTo(Cast(Add(years, nullInt), StringType), Literal("113"))).foreach { filter =>
+      assert(DataSourceV2Strategy.translateScalarSubqueryFilterV2(filter)
+        .contains(new AlwaysFalse()), filter)
+    }
+  }
+
+  test("SPARK-62922: NULL comparisons keep the rows of the original filter") {
+    val nullInt = Literal(null, IntegerType)
+    val nullCmp = EqualTo($"cint".int, nullInt)
+    val three = EqualTo($"cint".int, Literal(3))
+    def rewrite(e: Expression): Option[Predicate] =
+      DataSourceV2Strategy.translateScalarSubqueryFilterV2(e)
+    def translate(e: Expression): Option[Predicate] =
+      DataSourceV2Strategy.translateFilterV2(e)
+    // a NULL under a NULL-tolerant expression does not make the predicate NULL
+    Seq(
+      EqualNullSafe($"cint".int, nullInt),
+      IsNull(nullCmp),
+      GreaterThan(Coalesce(Seq($"cint".int, nullInt)), Literal(5)),
+      In($"cint".int, Seq(nullInt, Literal(3)))).foreach { e =>
+      assert(rewrite(e) == translate(e), e)
+    }
+    // the constants are folded out of AND, OR and NOT
+    assert(rewrite(Or(And(nullCmp, three), three)) == translate(three))
+    assert(rewrite(Not(And(nullCmp, three))) == translate(Not(three)))
+    assert(rewrite(Not(Or(nullCmp, three))).contains(new AlwaysFalse()))
+    assert(rewrite(Not(Not(nullCmp))).contains(new AlwaysFalse()))
   }
 
   test("SPARK-59301: translate runtime IN filter on a cast column") {

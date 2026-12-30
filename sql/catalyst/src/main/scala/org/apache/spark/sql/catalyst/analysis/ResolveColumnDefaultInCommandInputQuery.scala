@@ -81,7 +81,8 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
         s.sourceQuery.containsPattern(UNRESOLVED_ATTRIBUTE) =>
       val expectedQuerySchema = s.targetVariables.map {
         case v: VariableReference =>
-          StructField(v.identifier.name, v.dataType, v.nullable)
+          // The assignment to the variable checks the nested NOT NULL fields.
+          StructField(v.identifier.name, v.dataType.asNullable, v.nullable)
             .withCurrentDefaultValue(v.varDef.defaultValueSQL)
       }
       // We match the query schema with the SET variable schema by position. If the n-th

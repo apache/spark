@@ -676,6 +676,19 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62169: a cast from STRUCT to STRUCT matches the fields by position") {
+    val from = StructType.fromDDL("a INT, b STRING")
+    val to = StructType.fromDDL("b STRING, a INT")
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkEvaluation(cast(Literal.create(Row(1, "2"), from), to), Row("1", 2))
+        checkEvaluation(
+          cast(Literal.create(Seq(Row(1, "2"), null), ArrayType(from)), ArrayType(to)),
+          Seq(Row("1", 2), null))
+      }
+    }
+  }
+
   test("cast from struct") {
     checkNullCast(
       StructType(Seq(
@@ -3831,14 +3844,125 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     def objectType(dataType: DataType): SqlObjectType =
       SqlObjectType(Array(StructField("v", dataType)))
     def sameInBothZones(from: DataType, to: DataType): Boolean = {
-      val child = AttributeReference("o", objectType(from))()
-      Cast(child, objectType(to), Some("UTC"))
-        .semanticEquals(Cast(child, objectType(to), Some("America/Los_Angeles")))
+      val child = AttributeReference("o", from)()
+      Cast(child, to, Some("UTC")).semanticEquals(Cast(child, to, Some("America/Los_Angeles")))
     }
-    assert(Cast.needsTimeZone(objectType(TimestampNTZType), objectType(TimestampType)))
-    assert(!sameInBothZones(TimestampNTZType, TimestampType))
-    assert(!Cast.needsTimeZone(objectType(IntegerType), objectType(LongType)))
-    assert(sameInBothZones(IntegerType, LongType))
+    // SPARK-62169: the attributes are matched by name. By position, the result would be different.
+    val zoned = SqlObjectType(Array(
+      StructField("t", TimestampType), StructField("d", LongType)))
+    val reordered = SqlObjectType(Array(
+      StructField("d", IntegerType), StructField("t", StringType)))
+    val notZoned = SqlObjectType(Array(
+      StructField("t", TimestampType), StructField("s", StringType)))
+    val notZonedReordered = SqlObjectType(Array(
+      StructField("s", StringType), StructField("t", TimestampType)))
+    Seq(
+      (objectType(TimestampNTZType), objectType(TimestampType), true),
+      (objectType(IntegerType), objectType(LongType), false),
+      (zoned, reordered, true),
+      (notZoned, notZonedReordered, false),
+      // The fields of a STRUCT are matched by position.
+      (StructType(zoned.fields), StructType(reordered.fields), false),
+      (StructType(notZoned.fields), StructType(notZonedReordered.fields), true)
+    ).foreach { case (from, to, expected) =>
+      assert(Cast.needsTimeZone(from, to) === expected, s"$from, $to")
+      assert(sameInBothZones(from, to) === !expected, s"$from, $to")
+    }
+  }
+
+  test("SPARK-62168: a user CAST converts between OBJECT types with the same names") {
+    def objectType(fields: (String, DataType)*): SqlObjectType =
+      SqlObjectType(fields.map { case (name, dt) => StructField(name, dt) }.toArray)
+    def userCast(value: Any, from: DataType, to: DataType): Cast = {
+      val userCast = cast(Literal.create(value, from), to)
+      userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+      assert(!userCast.resolved)
+      Cast.recordCaseSensitivity(userCast, SQLConf.get)
+      userCast
+    }
+
+    val from = objectType("a" -> IntegerType, "o" -> objectType("b" -> StringType))
+    val to = objectType("a" -> LongType, "o" -> objectType("b" -> IntegerType))
+    if (evalMode == EvalMode.TRY) {
+      // TRY_CAST between OBJECT types is not supported yet (SPARK-62171).
+      assert(userCast(null, from, to).checkInputDataTypes().isFailure)
+    } else {
+      checkEvaluation(userCast(Row(1, Row("2")), from, to), Row(1L, Row(2)))
+      checkEvaluation(userCast(Row(null, null), from, to), Row(null, null))
+      checkEvaluation(userCast(null, from, to), null)
+      checkEvaluation(
+        userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(to)),
+        Seq(Row(1L, Row(2)), null))
+
+      // SPARK-62169: the attributes are matched by name.
+      val reordered = objectType("o" -> objectType("b" -> IntegerType), "a" -> LongType)
+      checkEvaluation(userCast(Row(1, Row("2")), from, reordered), Row(Row(2), 1L))
+      checkEvaluation(userCast(Row(1, null), from, reordered), Row(null, 1L))
+      checkEvaluation(userCast(null, from, reordered), null)
+      checkEvaluation(
+        userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(reordered)),
+        Seq(Row(Row(2), 1L), null))
+      Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION, Cast.OBJECT_COMPARISON)
+        .foreach { tag =>
+          val other = cast(Literal.create(null, from), reordered)
+          other.setTagValue(tag, ())
+          assert(other.checkInputDataTypes().isFailure, tag)
+        }
+
+      // An exact match wins over one that ignores the case, which must not be ambiguous.
+      def objectWithNames(names: String*): DataType = objectType(names.map(_ -> IntegerType): _*)
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        checkEvaluation(
+          userCast(Row(1, 2, 3), objectWithNames("a", "A", "b"), objectWithNames("B", "A", "a")),
+          Row(3, 2, 1))
+        assert(userCast(null, objectWithNames("aB", "Ab", "c"), objectWithNames("ab", "Ab", "c"))
+          .checkInputDataTypes().isFailure)
+        // The first pair is E with an acute accent, and the second one a dotless i and an I, whose
+        // lower-case names differ.
+        // scalastyle:off nonascii
+        checkEvaluation(
+          userCast(Row(1, 2), objectWithNames("\u00c9", "\u0131"), objectWithNames("I", "\u00e9")),
+          Row(2, 1))
+        // scalastyle:on nonascii
+        // Both target attributes match `a`.
+        assert(userCast(null, objectWithNames("a", "B"), objectWithNames("A", "a"))
+          .checkInputDataTypes().isFailure)
+        // An assignment does not reorder attributes, and the exact matches of `a` and `A` are in
+        // another order.
+        Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION).foreach { tag =>
+          def isAccepted(from: DataType, to: DataType): Boolean = {
+            val assignment = cast(Literal.create(null, from), to)
+            assignment.setTagValue(tag, ())
+            Cast.recordCaseSensitivity(assignment, SQLConf.get)
+            assignment.checkInputDataTypes().isSuccess
+          }
+          assert(!isAccepted(objectWithNames("a", "A"), objectWithNames("A", "a")), tag)
+          assert(isAccepted(objectWithNames("a", "B"), objectWithNames("A", "b")), tag)
+        }
+      }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        checkEvaluation(
+          userCast(Row(1, 2), objectWithNames("a", "A"), objectWithNames("A", "a")), Row(2, 1))
+        // scalastyle:off nonascii
+        Seq("a" -> "A", "\u00c9" -> "\u00e9", "\u0131" -> "I").foreach { case (from, to) =>
+          // scalastyle:on nonascii
+          assert(userCast(null, objectWithNames(from, "b"), objectWithNames("b", to))
+            .checkInputDataTypes().isFailure, from)
+        }
+      }
+    }
+
+    // Without a tag, a cast between OBJECT types may change only field metadata and make
+    // attributes or their nested values nullable, so it does not convert INT to BIGINT or
+    // STRING to INT here.
+    assert(cast(Literal.create(null, from), to).checkInputDataTypes().isFailure)
+    Seq(
+      objectType("a" -> LongType),
+      objectType("a" -> LongType, "o" -> objectType("c" -> StringType)),
+      StructType(to.fields)).foreach { target =>
+      assert(userCast(null, from, target).checkInputDataTypes().isFailure, target.sql)
+      assert(userCast(null, target, from).checkInputDataTypes().isFailure, target.sql)
+    }
   }
 
   test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {

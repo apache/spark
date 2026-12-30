@@ -20,12 +20,33 @@ package org.apache.spark.sql.streaming
 import scala.concurrent.duration._
 
 import org.apache.spark.SparkIllegalArgumentException
+import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+import org.apache.spark.sql.execution.datasources.v2.RealTimeStreamScanExec
+import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.streaming.runtime.{MemoryStreamScanBuilder, RealTimeModeAllowlist}
 import org.apache.spark.sql.execution.streaming.sources.LowLatencyMemoryStream
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 
 class StreamRealTimeModeAllowlistSuite extends StreamRealTimeModeE2ESuiteBase {
   import testImplicits._
+
+  test("ordered limit shuffle is not allowed on a realtime path") {
+    val source = LowLatencyMemoryStream[Int](2)
+    val scan = RealTimeStreamScanExec(source.toDF().queryExecution.analyzed.output,
+      new MemoryStreamScanBuilder(source), source, source.initialOffset(), 1000L)
+    val ordered = ShuffleExchangeExec(SinglePartition, scan, ORDERED_LIMIT)
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        RealTimeModeAllowlist.checkAllowedPhysicalOperator(ordered, throwException = true)
+      },
+      condition = "STREAMING_REAL_TIME_MODE.OPERATOR_OR_SINK_NOT_IN_ALLOWLIST",
+      parameters = Map(
+        "errorType" -> "operator",
+        "message" -> "org.apache.spark.sql.execution.exchange.ShuffleExchangeExec is"))
+    RealTimeModeAllowlist.checkAllowedPhysicalOperator(
+      ShuffleExchangeExec(SinglePartition, scan), throwException = true)
+  }
 
   test("rtm source allowlist") {
     val query = spark.readStream

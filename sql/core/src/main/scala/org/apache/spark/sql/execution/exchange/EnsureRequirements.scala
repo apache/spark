@@ -325,9 +325,9 @@ case class EnsureRequirements(
         }
 
         child match {
-          // A CTE-reuse shuffle is immutable: don't rewrite its partitioning in place,
-          // wrap it in a new shuffle so the shared exchange stays canonically equal.
-          case s: ShuffleExchangeExec if !s.isCreatedForSubplanReuse =>
+          // CTE-reuse and ordered-limit shuffles must retain their existing partitioning.
+          case s: ShuffleExchangeExec
+              if !s.isCreatedForSubplanReuse && s.shuffleOrigin != ORDERED_LIMIT =>
             s.copy(outputPartitioning = newPartitioning)
           case gpe: GroupPartitionsExec =>
             // Strip every grouping this rule inserted (they can stack on a re-run): a
@@ -359,8 +359,8 @@ case class EnsureRequirements(
   private def pickCoPartitionTarget(
       children: Seq[SparkPlan],
       specs: Seq[Option[ShuffleSpec]]): Option[CoPartitionTarget] = {
-    // A member of a child serves as the layout when it can create a partitioning, and either Spark
-    // can evaluate that partitioning or no child has to be shuffled onto it: every other
+    // A member of a child serves as the layout when it can create a partitioning, and either it
+    // can receive a child shuffled onto it or no child has to be shuffled onto it: every other
     // co-partitioned child pairs with it as it stands, which evaluates nothing. One that cannot
     // serve does not keep its child from being re-shuffled, so it counts towards neither the
     // parallelism guard nor the ranking below.
@@ -393,7 +393,9 @@ case class EnsureRequirements(
     // keep the shared exchange canonically equal, so keeping its layout is as free as keeping that
     // of a child with no exchange, which is how the AQE plan ranks the same CTE reference.
     def hasReshufflableExchange(child: SparkPlan): Boolean = child match {
-      case s: ShuffleExchangeLike => !s.isCreatedForSubplanReuse
+      // An ordered-limit shuffle must keep its single partition.
+      case s: ShuffleExchangeLike =>
+        !s.isCreatedForSubplanReuse && s.shuffleOrigin != ORDERED_LIMIT
       case _ => false
     }
     // Whether we should consider `spark.sql.shuffle.partitions` and ensure enough parallelism

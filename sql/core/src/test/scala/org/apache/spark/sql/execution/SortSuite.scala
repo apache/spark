@@ -170,9 +170,15 @@ class SortSuite extends SharedSparkSession {
     }
   }
 
+  // An OBJECT with ties in its first attributes.
+  private def sortedObjectType: DataType = SqlObjectType(Array(
+    StructField("a", BooleanType),
+    StructField("n", SqlObjectType(Array(StructField("b", ByteType)))),
+    StructField("s", StringType)))
+
   // Test sorting on different data types
   for (
-    dataType <- DataTypeTestUtils.atomicTypes ++ Set(NullType);
+    dataType <- DataTypeTestUtils.atomicTypes ++ Set(NullType, sortedObjectType);
     nullable <- Seq(true, false);
     sortOrder <-
       Seq($"a".asc :: Nil, $"a".asc_nullsLast :: Nil, $"a".desc :: Nil,

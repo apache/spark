@@ -3120,6 +3120,27 @@ class ParseSqlAnalyzeSuite extends ParseSqlAnalyzeSuiteBase {
     }
   }
 
+  test("SPARK-63364: ANALYZE reports the nested nullability of inferred variable types") {
+    Seq(true, false).foreach { keepNotNull =>
+      withSQLConf(
+          SQLConf.PARSE_SQL_ENABLED.key -> "true",
+          SQLConf.LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE.key ->
+            keepNotNull.toString) {
+        val script = evalStatement(
+          """BEGIN
+            |  DECLARE v = array(1);
+            |  FOR r AS SELECT named_struct('x', 1) AS s DO
+            |    SELECT v, r.s AS s;
+            |  END FOR;
+            |END""".stripMargin)
+        assert(script \ "analyze_success" === JBool(true), script)
+        val columns = (nested(script).last \ "select_list").children
+        assert(columns(0) \ "type" \ "element_nullable" === JBool(!keepNotNull))
+        assert((columns(1) \ "type" \ "fields")(0) \ "nullable" === JBool(!keepNotNull))
+      }
+    }
+  }
+
   test("ANALYZE script analyzes handler bodies and simple CASE branches in scope") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val script = evalStatement(

@@ -228,8 +228,11 @@ case class AnalysisContext(
     outerPlan: Option[LogicalPlan] = None,
     // Whether the plan under analysis is the plan of a subquery expression, see `withOuterPlan`.
     // The analysis of the query around the subquery resolves its optional references (`x?`), see
-    // `ResolveOptionalReferences`. The body of a SQL function that the subquery calls is not such
-    // a plan, also when it resolves names against `outerPlan`.
+    // `ResolveOptionalReferences`, and pads its string comparisons, see `ApplyCharTypePadding`.
+    // The single-pass analyzer also sets it while it rewrites the plan of a subquery expression,
+    // see `withSubqueryPlan`, so that both analyzers leave those comparisons to the pass over the
+    // whole query. The body of a SQL function that the subquery calls is not such a plan, also
+    // when it resolves names against `outerPlan`.
     isSubqueryPlan: Boolean = false,
     collation: Option[String] = None,
     // Whether the plan under analysis defines a view, i.e. stores the text of a query that is
@@ -425,6 +428,17 @@ object AnalysisContext {
     val context =
       originContext.copy(isDefault = false, outerPlan = Some(outerPlan), isSubqueryPlan = true)
     set(context)
+    try f finally { set(originContext) }
+  }
+
+  /**
+   * Runs `f` with `isSubqueryPlan` set and every other field kept. Unlike `withOuterPlan`, it does
+   * not change `outerPlan`: the single-pass analyzer uses it to run its post-resolution rules on
+   * the resolved plan of a subquery expression, see `PlanRewriter`.
+   */
+  def withSubqueryPlan[A](f: => A): A = {
+    val originContext = value.get()
+    set(originContext.copy(isSubqueryPlan = true))
     try f finally { set(originContext) }
   }
 
@@ -1057,8 +1071,10 @@ class Analyzer(
       // resolved column of the null-supplying side of an outer join, so we need to run
       // `UpdateAttributeNullability` to update nullability of the attributes. After updating
       // attribute nullability, `ScalaUDF`s reading them may need null handling as well, so we
-      // should run these two rules repeatedly.
+      // should run these two rules repeatedly. The same goes for references to a CTE
+      // and outer references.
       HandleNullInputsForUDF,
+      UpdateReferenceNullability,
       UpdateAttributeNullability),
     Batch("UDF", Once,
       ResolveEncodersInUDF),
@@ -2616,9 +2632,9 @@ class Analyzer(
             // It's a builtin or temp function - no need for catalog lookup or caching
             f
           } else {
-            // `system.builtin.object` cannot be a persistent function, and the lookup below would
-            // reject the `system` catalog, so report the disabled type first.
-            if (nameParts.size == 3) functionResolution.checkObjectConstructorEnabled(nameParts)
+            // A system builtin cannot be persistent, and the lookup below would reject the
+            // `system` catalog, so report the disabled type first.
+            if (nameParts.size == 3) functionResolution.checkTypeBuiltinEnabled(nameParts)
 
             // Might be a persistent function - compute full name and check cache first
             val CatalogAndIdentifier(catalog, ident) =
@@ -2650,7 +2666,7 @@ class Analyzer(
                   throw QueryCompilationErrors.notAScalarFunctionError(nameParts.mkString("."), f)
 
                 case FunctionType.NotFound =>
-                  functionResolution.checkObjectConstructorEnabled(nameParts)
+                  functionResolution.checkTypeBuiltinEnabled(nameParts)
                   val searchPath =
                     functionResolution.sqlResolutionPathEntriesForAnalysis.map(_.quoted)
                   throw QueryCompilationErrors.unresolvedRoutineError(
