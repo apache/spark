@@ -1995,8 +1995,8 @@ public class UTF8StringSuite {
     assertEquals(0xFFFD, invalidStr.charAt(0));
     assertEquals('a', invalidStr.charAt(1));
 
-    // Slices at multi-byte UTF-8 boundaries must be decoded independently. Decoding the whole
-    // array first would produce a valid character instead of replacement characters here.
+    // Slices that start or end inside a multi-byte UTF-8 sequence must be decoded independently.
+    // Decoding the whole array first would produce a valid character, not replacement characters.
     UTF8String midStart =
         fromBytes(new byte[] {(byte) 0xE4, (byte) 0xB8, (byte) 0xAD, 'z'}, 1, 2);
     String midStartStr = midStart.toString();
