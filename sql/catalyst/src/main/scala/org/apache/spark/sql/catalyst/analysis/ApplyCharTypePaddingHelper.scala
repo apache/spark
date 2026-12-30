@@ -57,7 +57,14 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, I
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, DataType, StringHelper, StringType, VarcharType}
+import org.apache.spark.sql.types.{
+  CharType,
+  DataType,
+  Metadata,
+  StringHelper,
+  StringType,
+  VarcharType
+}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -70,6 +77,31 @@ object ApplyCharTypePaddingHelper {
     def unapply(e: Expression): Option[Attribute] = e match {
       case a: Attribute => Some(a)
       case OuterReference(a: Attribute) => Some(a)
+      case _ => None
+    }
+  }
+
+  /**
+   * A scalar subquery of one CHAR column, with the metadata of that column. Only a CHAR column
+   * itself: padding a struct or an array would read the subquery once for each of its fields.
+   */
+  object CharScalarSubquery {
+    def unapply(e: Expression): Option[Metadata] = e match {
+      case s: ScalarSubquery if s.resolved && s.plan.output.length == 1 &&
+          isCharType(s.plan.output.head.metadata) =>
+        Some(s.plan.output.head.metadata)
+      case _ => None
+    }
+  }
+
+  private def isCharType(metadata: Metadata): Boolean =
+    CharVarcharUtils.getRawType(metadata).exists(_.isInstanceOf[CharType])
+
+  /** An operand of a comparison with a raw type: a column or a scalar subquery of one. */
+  object CharOperand {
+    def unapply(e: Expression): Option[Metadata] = e match {
+      case AttrOrOuterRef(attr) => Some(attr.metadata)
+      case CharScalarSubquery(metadata) => Some(metadata)
       case _ => None
     }
   }
@@ -269,6 +301,43 @@ object ApplyCharTypePaddingHelper {
       constantString: ConstantString): Expression = {
     val inWithMixedPadding = new InWithMixedPadding(constantString)
     expression match {
+      // A scalar subquery of a CHAR column compared with a string literal, a column, or another
+      // scalar subquery is padded like a CHAR column, but values longer than the CHAR length are
+      // not truncated. These cases come first: the cases for a comparison with a constant below
+      // match a column compared with any scalar subquery, and leave it as it is when the
+      // subquery does not return a constant.
+      // A comparison of types that don't match is left to CheckAnalysis.
+      // As in ConstantFolding, a constant that fails to evaluate, such as one in a branch that is
+      // never evaluated, is left to the evaluation of the query.
+      // LEGACY_NO_CHAR_PADDING_IN_SUBQUERY_COMPARISONS turns off these cases, and the padding of
+      // the values of an IN subquery that are not columns.
+      case b @ BinaryComparison(e @ CharScalarSubquery(metadata), lit)
+          if padSubqueryComparisons && b.resolved && lit.foldable =>
+        rawCharType(e, metadata)
+          .flatMap(padAttrLitCmp(e, _, padCharCol, lit, constantString, truncate = false))
+          .map(b.withNewChildren)
+          .getOrElse(b)
+
+      case b @ BinaryComparison(lit, e @ CharScalarSubquery(metadata))
+          if padSubqueryComparisons && b.resolved && lit.foldable =>
+        rawCharType(e, metadata)
+          .flatMap(padAttrLitCmp(e, _, padCharCol, lit, constantString, truncate = false))
+          .map(newChildren => b.withNewChildren(newChildren.reverse))
+          .getOrElse(b)
+
+      case b @ BinaryComparison(e1 @ CharOperand(m1), e2 @ CharOperand(m2))
+          if padSubqueryComparisons && b.resolved &&
+            (e1.isInstanceOf[ScalarSubquery] || e2.isInstanceOf[ScalarSubquery]) =>
+        b.withNewChildren(CharVarcharUtils.addPaddingInStringComparison(
+          Seq(e1, e2), Seq(m1, m2).map(CharVarcharUtils.getRawType), padCharCol, truncate = false))
+
+      case i @ In(CharScalarSubquery(metadata), list)
+          if padSubqueryComparisons && i.resolved && list.forall(_.foldable) =>
+        CharVarcharUtils.getRawType(metadata).collect {
+          case c: CharType =>
+            padInList(i, c, list.map(literalCharLength), padCharCol, truncate = false)
+        }.getOrElse(i)
+
       // String literal is treated as char type when it's compared to a char type column.
       // We should pad the shorter one to the longer length.
       // The char type of the column is checked before the constant is extracted, so that a
@@ -376,13 +445,96 @@ object ApplyCharTypePaddingHelper {
         padInWithColumns(i, padCharCol)
 
       // A subquery that returns a constant string is padded as an IN list of that literal, and
-      // one that returns columns as an IN list of those columns.
+      // one that returns columns as an IN list of those columns. Then the other values, string
+      // literals and scalar subqueries of a CHAR column, are padded with the column at their
+      // position, unless LEGACY_NO_CHAR_PADDING_IN_SUBQUERY_COMPARISONS is set.
       case i @ InSubquery(_, query: ListQuery) if i.resolved =>
-        padInSubqueryWithConstant(i, query, padCharCol, constantString)
-          .getOrElse(padInSubqueryWithColumns(i, query, padCharCol))
+        padInSubqueryWithConstant(i, query, padCharCol, constantString).getOrElse {
+          padInSubqueryWithColumns(i, query, padCharCol) match {
+            case padded: InSubquery if padSubqueryComparisons =>
+              padInSubqueryWithOtherValues(padded, padCharCol, constantString)
+            case padded => padded
+          }
+        }
 
       case other => other
     }
+  }
+
+  private def padSubqueryComparisons: Boolean =
+    !SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_SUBQUERY_COMPARISONS)
+
+  /**
+   * Pads each value of an IN subquery that is a scalar subquery of a CHAR column or a string
+   * literal, and the CHAR column of the subquery it is compared with, as a comparison with a
+   * column pads them, but without truncating values longer than their CHAR length, as read-side
+   * padding keeps them. [[padInSubqueryWithColumns]] pads the values that are columns. The
+   * columns are padded in a Project over the subquery, without the raw type, so that they are
+   * padded only once.
+   */
+  private def padInSubqueryWithOtherValues(
+      i: InSubquery,
+      padCharCol: Boolean,
+      constantString: ConstantString): InSubquery = {
+    val padded = i.values.zip(i.query.childOutputs).map {
+      case (value @ CharScalarSubquery(metadata), col) =>
+        val Seq(newValue, newCol) = CharVarcharUtils.addPaddingInStringComparison(
+          Seq(value, col),
+          Seq(CharVarcharUtils.getRawType(metadata), CharVarcharUtils.getRawType(col.metadata)),
+          padCharCol,
+          truncate = false)
+        (newValue, Some(newCol).filterNot(_ eq col))
+      case (lit, col) if lit.dataType.isInstanceOf[StringType] && lit.foldable =>
+        charTypeOf(col)
+          .flatMap(padAttrLitCmp(col, _, padCharCol, lit, constantString, truncate = false))
+          .map { case Seq(newCol, newLit) => (newLit, Some(newCol).filterNot(_ eq col)) }
+          .getOrElse((lit, None))
+      case (value, _) => (value, None)
+    }
+    if (padded.forall(_._2.isEmpty)) {
+      i.copy(values = padded.map(_._1))
+    } else {
+      val plan = i.query.plan
+      // The plan can have more columns than values after de-correlation.
+      val projectList = plan.output.zipWithIndex.map { case (col, idx) =>
+        padded.lift(idx).flatMap(_._2).map { newCol =>
+          Alias(newCol, col.name)(
+            qualifier = col.qualifier,
+            explicitMetadata = Some(CharVarcharUtils.cleanMetadata(col.metadata)))
+        }.getOrElse(col)
+      }
+      i.copy(values = padded.map(_._1), query = i.query.withNewPlan(Project(projectList, plan)))
+    }
+  }
+
+  /**
+   * Pads a CHAR value compared with a list of constants, and the constants, to the longest of
+   * their lengths. `literalCharLengths` has the length of every list element, in the order of the
+   * list, as `literalCharLength` returns it: NULL elements, and elements that fail to evaluate,
+   * have no length. They can never match, so they are left untouched instead of being padded.
+   * With `truncate = false`, the value is padded like read-side padding, which keeps longer
+   * values.
+   */
+  private def padInList(
+      i: In,
+      c: CharType,
+      literalCharLengths: Seq[Option[Int]],
+      padCharCol: Boolean,
+      truncate: Boolean = true): In = {
+    val targetLen = (c.length +: literalCharLengths.flatten).max
+    val newValue = if (truncate) {
+      addPadding(i.value, c.length, targetLen, alwaysPad = padCharCol)
+    } else if (targetLen > c.length || padCharCol) {
+      CharVarcharUtils.createReadSidePadding(i.value, CharType(targetLen, c.collation))
+    } else {
+      i.value
+    }
+    i.copy(
+      value = newValue,
+      list = i.list.zip(literalCharLengths).map {
+        case (lit, Some(charLength)) => addPadding(lit, charLength, targetLen, alwaysPad = false)
+        case (lit, None) => lit
+      })
   }
 
   /**
@@ -395,30 +547,10 @@ object ApplyCharTypePaddingHelper {
       padCharCol: Boolean,
       constantString: ConstantString,
       parsedCharType: Option[CharType] = None): Expression = i.value match {
-    case e @ AttrOrOuterRef(attr) =>
-      parsedCharType
-        .orElse(CharVarcharUtils.getRawType(attr.metadata))
-        .flatMap {
-          case c: CharType =>
-            // Compute the length of every list element in place, so that each length stays
-            // aligned with the element it came from. NULL elements, and elements that fail to
-            // evaluate, have no length: they can never match, so they are left untouched
-            // instead of being padded.
-            val literalCharLengths = i.list.map(constantString.charLength)
-            val targetLen = (c.length +: literalCharLengths.flatten).max
-            Some(
-              i.copy(
-                value = addPadding(e, c.length, targetLen, alwaysPad = padCharCol),
-                list = i.list.zip(literalCharLengths).map {
-                  case (lit, Some(charLength)) =>
-                    addPadding(lit, charLength, targetLen, alwaysPad = false)
-                  case (lit, None) => lit
-                }
-              )
-            )
-          case _ => None
-        }
-        .getOrElse(i)
+    case AttrOrOuterRef(attr) =>
+      parsedCharType.orElse(CharVarcharUtils.getRawType(attr.metadata)).collect {
+        case c: CharType => padInList(i, c, i.list.map(constantString.charLength), padCharCol)
+      }.getOrElse(i)
     case _ => i
   }
 
@@ -503,10 +635,7 @@ object ApplyCharTypePaddingHelper {
    * struct and array columns, their CHAR values are padded to the common length. A column of the
    * subquery is padded in a projection over its plan, which keeps the name and the position of
    * every column. The other values and columns are left as they are.
-   *
-   * TODO: A literal value compared with a CHAR column of the subquery is not padded, as a literal
-   * value with an IN list of CHAR columns is not. A CHAR column compared with a scalar subquery
-   * that returns a CHAR column, such as `c = (SELECT c8 FROM t LIMIT 1)`, is not padded either.
+   * [[padInSubqueryWithOtherValues]] pads the values that are string literals or scalar subqueries.
    */
   private def padInSubqueryWithColumns(
       i: InSubquery,
@@ -573,9 +702,9 @@ object ApplyCharTypePaddingHelper {
             })
           }
           .getOrElse(NotPadded)
-      // TODO: Pad outer references used as list elements the way their equalities with the value
-      // pad them. They are compared unpadded for now. A literal value with a list of CHAR
-      // columns is not padded either.
+      // TODO: Pad outer references and scalar subqueries used as list elements the way their
+      // equalities with the value pad them. They are compared unpadded for now. A literal value
+      // with a list of CHAR columns is not padded either.
       case _ => NotPadded
     }
 
@@ -641,9 +770,12 @@ object ApplyCharTypePaddingHelper {
   }
 
   /** The char type of a string column, parsed from its metadata. */
-  private def charTypeOf(attr: Attribute): Option[CharType] =
-    if (attr.dataType.isInstanceOf[StringType]) {
-      CharVarcharUtils.getRawType(attr.metadata).collect { case c: CharType => c }
+  private def charTypeOf(attr: Attribute): Option[CharType] = rawCharType(attr, attr.metadata)
+
+  /** The char type of a string expression whose raw type `metadata` holds. */
+  private def rawCharType(e: Expression, metadata: Metadata): Option[CharType] =
+    if (e.dataType.isInstanceOf[StringType]) {
+      CharVarcharUtils.getRawType(metadata).collect { case c: CharType => c }
     } else {
       None
     }
@@ -653,19 +785,22 @@ object ApplyCharTypePaddingHelper {
       c: CharType,
       padCharCol: Boolean,
       lit: Expression,
-      constantString: ConstantString): Option[Seq[Expression]] = {
+      constantString: ConstantString,
+      truncate: Boolean = true): Option[Seq[Expression]] = {
+    // The literal is never longer than the length it is padded to.
+    def padExpr(length: Int): Expression = if (truncate) {
+      createStringRPad(expr, Literal(length))
+    } else {
+      CharVarcharUtils.createReadSidePadding(expr, CharType(length, c.collation))
+    }
     constantString.unapply(lit).flatMap(literalCharLength).flatMap { stringLitLen =>
       if (c.length < stringLitLen) {
-        Some(Seq(createStringRPad(expr, Literal(stringLitLen)), lit))
+        Some(Seq(padExpr(stringLitLen), lit))
       } else if (c.length > stringLitLen) {
-        val paddedExpr = if (padCharCol) {
-          createStringRPad(expr, Literal(c.length))
-        } else {
-          expr
-        }
+        val paddedExpr = if (padCharCol) padExpr(c.length) else expr
         Some(Seq(paddedExpr, createStringRPad(lit, Literal(c.length))))
       } else if (padCharCol) {
-        Some(Seq(createStringRPad(expr, Literal(c.length)), lit))
+        Some(Seq(padExpr(c.length), lit))
       } else {
         None
       }
