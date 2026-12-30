@@ -1865,6 +1865,13 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "mode" -> mode.name))
   }
 
+  def nestedCallError(origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_FEATURE.NESTED_CALL",
+      messageParameters = Map.empty,
+      origin = origin)
+  }
+
   def nonFoldableArgumentError(
       funcName: String,
       paramName: String,
@@ -5237,6 +5244,34 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = s"EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.$errorSubClass",
       messageParameters = messageParameters)
+  }
+
+  /**
+   * An argument of the `EXTERNAL_LOOKUP` hint that is neither a relation name nor a string option.
+   * The grammar accepts any expression there, so this is an invalid value rather than a syntax
+   * error, as for INVALID_REBALANCE_BY_SIZE_HINT_PARAMETER.
+   */
+  def externalLookupHintParameterError(parameter: String): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_EXTERNAL_LOOKUP_HINT_PARAMETER",
+      messageParameters = Map("parameter" -> parameter))
+  }
+
+  /**
+   * An invalid value of a supported option of the `EXTERNAL_LOOKUP` hint. The subclass names the
+   * kind of value that the option takes.
+   */
+  def invalidExternalLookupOptionValueError(option: String, errorSubClass: String): Throwable = {
+    new AnalysisException(
+      errorClass = s"INVALID_EXTERNAL_LOOKUP_HINT_OPTION_VALUE.$errorSubClass",
+      messageParameters = Map("option" -> toDSOption(option)))
+  }
+
+  /** The relations that the `EXTERNAL_LOOKUP` hint names but cannot mark in the query. */
+  def externalLookupHintRelationNotFoundError(relations: String): Throwable = {
+    new AnalysisException(
+      errorClass = "EXTERNAL_LOOKUP_HINT_RELATION_NOT_FOUND",
+      messageParameters = Map("relations" -> relations))
   }
 
   def invalidDataSourceExternalLookupError(
