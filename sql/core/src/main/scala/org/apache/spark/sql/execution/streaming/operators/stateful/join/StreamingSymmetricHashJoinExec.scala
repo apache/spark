@@ -321,12 +321,18 @@ case class StreamingSymmetricHashJoinExec(
   val nullRight = new GenericInternalRow(right.output.map(_.withNullability(true)).length)
 
   // A filter added on restart can make a column non-nullable even though state still holds
-  // nulls. Bind both the state value projections and the post-join predicate to the widened
-  // attributes, including the right side of a left semi join which is absent from output.
-  private val leftStateAttributes =
-    WidenStatefulOpNullability.widenOutputForStatefulOp(left.output)
-  private val rightStateAttributes =
-    WidenStatefulOpNullability.widenOutputForStatefulOp(right.output)
+  // nulls. Bind state values and the two-sided predicate (also for left semi joins) using the
+  // execution setting pinned in the offset log, independently of the reported output schema.
+  // TODO(SPARK-63373): Checkpoints with widening pinned off, including queries started before
+  // 4.3.0, still use the current child nullability when reading stored rows.
+  private val (leftStateAttributes, rightStateAttributes) = {
+    if (WidenStatefulOpNullability.isEnabled) {
+      (left.output.map(WidenStatefulOpNullability.deepWidenAttribute),
+        right.output.map(WidenStatefulOpNullability.deepWidenAttribute))
+    } else {
+      (left.output, right.output)
+    }
+  }
 
   override def requiredChildDistribution: Seq[Distribution] =
     StatefulOpClusteredDistribution(leftKeys, getStateInfo.numPartitions) ::

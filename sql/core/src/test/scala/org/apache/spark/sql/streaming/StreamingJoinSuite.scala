@@ -310,6 +310,24 @@ abstract class StreamingJoinSuite
     (inputStream, select)
   }
 
+  protected class JoinRestartInput(dir: File, keyType: String = "INT") {
+    private val leftDir = new File(dir, "left")
+    private val rightDir = new File(dir, "right")
+    assert(leftDir.mkdir() && rightDir.mkdir())
+    val left: DataFrame = spark.readStream.schema(s"lk $keyType, lv INT").csv(leftDir.toString)
+    val right: DataFrame = spark.readStream.schema(s"rk $keyType, rv INT").csv(rightDir.toString)
+
+    def start(widen: Boolean = true): StartStream = StartStream(
+      checkpointLocation = new File(dir, "checkpoint").getCanonicalPath,
+      additionalConfs = Map(SQLConf.STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key -> widen.toString))
+
+    def addBatch(leftRows: String, rightRows: String): Unit = {
+      val file = UUID.randomUUID().toString
+      stringToFile(new File(leftDir, file), leftRows)
+      stringToFile(new File(rightDir, file), rightRows)
+    }
+  }
+
   protected def assertStateStoreRows(
       opId: Long,
       joinSide: String,
@@ -335,37 +353,47 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
 
   import testImplicits._
 
-  test("SPARK-63373: a filter on restart preserves nulls in stream-stream join state") {
-    withSQLConf(SQLConf.STATEFUL_OPERATOR_ALWAYS_NULLABLE_OUTPUT.key -> "true") {
+  for (widen <- Seq(true, false)) {
+    test(s"SPARK-63373: filter on restart with join state nullability widening pinned $widen") {
       withTempDir { dir =>
-        val left = new File(dir, "left")
-        val right = new File(dir, "right")
-        assert(left.mkdir() && right.mkdir())
-        val start = StartStream(checkpointLocation = new File(dir, "checkpoint").getCanonicalPath)
-        def joined(filterRight: Boolean): DataFrame = {
-          val l = spark.readStream.schema("lk INT, lv INT").json(left.getCanonicalPath)
-          val r = spark.readStream.schema("rk INT, rv INT").json(right.getCanonicalPath)
-          val input = if (filterRight) r.filter($"rv".isNotNull) else r
-          l.join(input, expr("lk = rk AND (lv > rv OR lv = 2)")).select("lv", "rv")
+        val input = new JoinRestartInput(dir)
+        def joined(right: DataFrame): DataFrame = input.left
+          .join(right, expr("lk = rk AND (lv > rv OR lv = 2)")).select("lv", "rv")
+
+        input.addBatch("7,1", "7,\n7,0")
+        testStream(joined(input.right))(
+          input.start(widen), ProcessAllAvailable(), CheckNewAnswer(Row(1, 0)), StopStream)
+
+        input.addBatch("7,3\n7,2", "8,1")
+        val expected = if (widen) {
+          Seq(Row(3, 0), Row(2, 0), Row(2, null))
+        } else {
+          // The legacy binding reads the stored null as a second zero.
+          Seq(Row(3, 0), Row(3, 0), Row(2, 0), Row(2, 0))
         }
-
-        stringToFile(new File(left, "1.json"), """{"lk":7,"lv":1}""")
-        stringToFile(new File(right, "1.json"),
-          """{"rk":7,"rv":null}
-            |{"rk":7,"rv":0}""".stripMargin)
-        testStream(joined(filterRight = false))(
-          start, ProcessAllAvailable(), CheckNewAnswer(Row(1, 0)), StopStream)
-
-        // Keep both inputs active so the right plan retains its new non-null constraint.
-        // Only lv = 2 matches the stored null, while both rows match the stored zero.
-        stringToFile(new File(left, "2.json"),
-          """{"lk":7,"lv":3}
-            |{"lk":7,"lv":2}""".stripMargin)
-        stringToFile(new File(right, "2.json"), """{"rk":8,"rv":1}""")
-        testStream(joined(filterRight = true))(
-          start, ProcessAllAvailable(), CheckNewAnswer(Row(3, 0), Row(2, 0), Row(2, null)),
-          StopStream)
+        // Request the opposite value on restart to verify that the batch 0 setting wins.
+        testStream(joined(input.right.filter($"rv".isNotNull)))(
+          input.start(!widen), ProcessAllAvailable(), CheckNewAnswerRows(expected), StopStream)
       }
+    }
+  }
+
+  test("SPARK-63373: a stored left null survives a match and a subsequent state read") {
+    withTempDir { dir =>
+      val input = new JoinRestartInput(dir)
+      def joined(left: DataFrame): DataFrame = left
+        .join(input.right, expr("lk = rk AND (rv > lv OR rv = 2)")).select("lv", "rv")
+
+      input.addBatch("7,\n7,0", "7,1")
+      testStream(joined(input.left))(
+        input.start(), ProcessAllAvailable(), CheckNewAnswer(Row(0, 1)), StopStream)
+
+      input.addBatch("8,1", "7,3\n7,2")
+      testStream(joined(input.left.filter($"lv".isNotNull)))(
+        input.start(), ProcessAllAvailable(), CheckNewAnswer(Row(0, 3), Row(0, 2), Row(null, 2)),
+        // Formats 2 and 3 rewrite the previously unmatched null row to set its matched flag.
+        StreamProgressLockedActions(Seq(Execute { _ => input.addBatch("9,1", "7,2") })),
+        ProcessAllAvailable(), CheckNewAnswer(Row(null, 2), Row(0, 2)), StopStream)
     }
   }
 
@@ -1940,6 +1968,28 @@ abstract class StreamingOuterJoinBase extends StreamingJoinSuite {
   import testImplicits._
   import org.apache.spark.sql.functions._
 
+  test("SPARK-63373: left outer join emits a stored null as unmatched on eviction") {
+    withTempDir { dir =>
+      val input = new JoinRestartInput(dir, keyType = "TIMESTAMP")
+      val left = input.left.withWatermark("lk", "5 seconds")
+      val right = input.right.withWatermark("rk", "5 seconds")
+      def joined(l: DataFrame): DataFrame = l.join(right,
+        expr("lk = rk AND (rv > lv OR rv = 2)"), "left_outer")
+        .select(unix_seconds($"lk"), $"lv", $"rv")
+
+      val t7 = "1970-01-01T00:00:07Z"
+      val t30 = "1970-01-01T00:00:30Z"
+      input.addBatch(s"$t7,", s"$t7,1")
+      testStream(joined(left))(input.start(), ProcessAllAvailable(), CheckNewAnswer(), StopStream)
+
+      // The right row at 7 cannot match the stored null. Advancing the watermark evicts it.
+      input.addBatch(s"$t30,0", s"$t7,3\n$t30,2")
+      testStream(joined(left.filter($"lv".isNotNull)))(
+        input.start(), ProcessAllAvailable(), CheckNewAnswer(Row(30L, 0, 2), Row(7L, null, null)),
+        StopStream)
+    }
+  }
+
   private object RestartMode extends Enumeration {
     val WithoutRestart, WithRestart = Value
   }
@@ -3430,6 +3480,26 @@ abstract class StreamingFullOuterJoinSuite extends StreamingFullOuterJoinBase
 abstract class StreamingLeftSemiJoinBase extends StreamingJoinSuite {
 
   import testImplicits._
+
+  test("SPARK-63373: left semi join checks both inputs when the right state holds a null") {
+    withTempDir { dir =>
+      val input = new JoinRestartInput(dir, keyType = "TIMESTAMP")
+      val left = input.left.withWatermark("lk", "5 seconds")
+      val right = input.right.withWatermark("rk", "5 seconds")
+      def joined(r: DataFrame): DataFrame = left.join(r,
+        expr("lk = rk AND (lv > rv OR unix_seconds(lk) > rv OR lv = 2)"), "left_semi")
+        .select("lv")
+
+      val t7 = "1970-01-01T00:00:07Z"
+      val t8 = "1970-01-01T00:00:08Z"
+      input.addBatch(s"$t8,1", s"$t7,")
+      testStream(joined(right))(input.start(), ProcessAllAvailable(), CheckNewAnswer(), StopStream)
+
+      input.addBatch(s"$t7,-1\n$t7,2", s"$t8,9")
+      testStream(joined(right.filter($"rv".isNotNull)))(
+        input.start(), ProcessAllAvailable(), CheckNewAnswer(2), StopStream)
+    }
+  }
 
   test("SPARK-63077: left semi join in foreachBatch that runs a batch in a job of another " +
       "session keeps the readWindowEnd value of the query") {
