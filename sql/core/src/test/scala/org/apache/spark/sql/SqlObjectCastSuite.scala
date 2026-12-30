@@ -19,6 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.{SparkConf, SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.optimizer.{PropagateEmptyRelation, PushProjectionThroughUnion}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRowLevelOperationTableCatalog}
@@ -1571,6 +1572,28 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
          |""".stripMargin)
     checkAnswer(nestedQuery("true"), Seq(Row(Row(Row(Row(0, 1)))), Row(Row(Row(Row(10, 20))))))
     checkAnswer(nestedQuery("false"), Row(Row(Row(Row(10, 20)))))
+    // The STRUCT is in an OBJECT whose names are only reordered. By name, it is paired with the
+    // INT.
+    val rules = Seq(PushProjectionThroughUnion, PropagateEmptyRelation).map(_.ruleName)
+    for {
+      excludedRules <- Seq("", rules.head, rules.mkString(","))
+      (source, target, result) <- Seq[(String, String, Row => Any)](
+        ("s", "OBJECT<x BIGINT, y BIGINT>", identity),
+        ("array(s)", "ARRAY<OBJECT<x BIGINT, y BIGINT>>", Seq(_)),
+        ("map('k', s)", "MAP<STRING, OBJECT<x BIGINT, y BIGINT>>", r => Map("k" -> r)))
+    } withClue(s"excludedRules=$excludedRules, target=$target: ") {
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRules) {
+        def objectQuery(filter: String): DataFrame = sql(
+          s"""SELECT CAST(object('a', $source, 'b', 1) AS OBJECT<b $target, a INT> RENAME FIELDS)
+             |FROM (
+             |  SELECT named_struct('x', id, 'y', id + 1) AS s FROM range(1) WHERE $filter
+             |  UNION ALL SELECT named_struct('y', id + 10, 'x', id + 20) FROM range(1))
+             |""".stripMargin)
+        val second = Row(Row(result(Row(10, 20)), 1))
+        checkAnswer(objectQuery("true"), Seq(Row(Row(result(Row(0, 1)), 1)), second))
+        checkAnswer(objectQuery("false"), second)
+      }
+    }
   }
 
   test("SPARK-62173: RENAME FIELDS to an OBJECT whose generated code is split") {

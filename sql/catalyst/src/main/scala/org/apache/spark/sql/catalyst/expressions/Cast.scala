@@ -778,10 +778,11 @@ object Cast extends QueryErrorsBase {
   /**
    * Returns `newChild`, which replaces the child of `cast`, with the STRUCT field names of the old
    * child if the cast matches these names, as only a user CAST of a STRUCT to an OBJECT does, also
-   * a nested one. The branches of a UNION can have STRUCTs with other field names, as only the
-   * names of the first branch count. The optimizer replaces a column of the UNION by the one of a
-   * branch, and the cast must not see its names. This includes STRUCTs inside of an OBJECT, which
-   * can be built above the UNION.
+   * a nested one. With RENAME FIELDS, the STRUCTs that count are those which the cast pairs by
+   * position with an OBJECT, as it checks that a nested one is not reordered. The branches of a
+   * UNION can have STRUCTs with other field names, as only the names of the first branch count. The
+   * optimizer replaces a column of the UNION by the one of a branch, and the cast must not see its
+   * names. This includes STRUCTs inside of an OBJECT, which can be built above the UNION.
    *
    * The names are kept by a cast to the type of the new child with other STRUCT field names, so it
    * returns its input. It has the tags of a user CAST, as a cast without a tag only converts
@@ -797,7 +798,7 @@ object Cast extends QueryErrorsBase {
         // This comes first, as a canonicalized plan must not compute the rest.
         !haveSameShape(cast.child, newChild) &&
         cast.child.resolved && newChild.resolved &&
-        readsFieldNames(cast.child.dataType, cast.dataType) &&
+        readsFieldNames(cast.child.dataType, cast.dataType, cast.renamesFields) &&
         // The types differ in STRUCT field names, and in nothing else but nullability and metadata.
         dataType != newChild.dataType &&
         DataType.equalsIgnoreFieldMetadata(dataType.asNullable, cast.child.dataType.asNullable) &&
@@ -834,15 +835,24 @@ object Cast extends QueryErrorsBase {
     case _ => left == right
   }
 
-  /** Whether a valid cast of `from` to `to` matches the field names of a STRUCT in `from`. */
-  private def readsFieldNames(from: DataType, to: DataType): Boolean = (from, to) match {
-    case (_: StructType, _: SqlObjectType) => true
-    case CastFields(fields) =>
-      fields.exists { case (f, t) => readsFieldNames(f.dataType, t.dataType) }
-    case (ArrayType(fromType, _), ArrayType(toType, _)) => readsFieldNames(fromType, toType)
-    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
-      readsFieldNames(fromKey, toKey) || readsFieldNames(fromValue, toValue)
-    case _ => false
+  /**
+   * Whether a valid cast of `from` to `to` matches the field names of a STRUCT in `from` with those
+   * of an OBJECT. RENAME FIELDS, for which `byPosition` is true, pairs the attributes of every
+   * OBJECT by position, and reads the names of a nested STRUCT to reject a reordered one.
+   */
+  private def readsFieldNames(from: DataType, to: DataType, byPosition: Boolean): Boolean = {
+    def reads(from: DataType, to: DataType): Boolean = (from, to) match {
+      case (_: StructType, _: SqlObjectType) => true
+      case (StructLike(fromFields), StructLike(toFields)) if byPosition =>
+        fromFields.zip(toFields).exists { case (f, t) => reads(f.dataType, t.dataType) }
+      case CastFields(fields) =>
+        fields.exists { case (f, t) => reads(f.dataType, t.dataType) }
+      case (ArrayType(fromType, _), ArrayType(toType, _)) => reads(fromType, toType)
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+        reads(fromKey, toKey) || reads(fromValue, toValue)
+      case _ => false
+    }
+    reads(from, to)
   }
 
   /**
@@ -1416,6 +1426,10 @@ object Cast extends QueryErrorsBase {
    * to INTERVAL returns NULL for a string that is not an interval, and a cast of DOUBLE to DECIMAL
    * returns NULL for NaN. The cast can still be invalid, in ANSI mode or because the attribute
    * names of an OBJECT, which this does not compare, do not match.
+   *
+   * The attributes of an OBJECT are paired by name if they can be. RENAME FIELDS pairs them by
+   * position, so to decide this for an existing cast, use the method of the cast, which passes the
+   * type of its child as the cast pairs the attributes.
    */
   private[catalyst] def neverAddsNestedNull(from: DataType, to: DataType): Boolean = {
     val (fromType, toType) = objectsToStructs(from, to)
@@ -1829,6 +1843,13 @@ case class Cast(
   // are matched must use this type.
   private def childType: DataType =
     if (renamesFields) Cast.renameFields(child.dataType, dataType) else child.dataType
+
+  /**
+   * Whether this cast, with the type `to` instead, never returns a NULL in a nested NOT NULL field.
+   * `to` must have the same attributes as the type of this cast. See `Cast.neverAddsNestedNull`.
+   */
+  private[catalyst] def neverAddsNestedNull(to: DataType): Boolean =
+    Cast.neverAddsNestedNull(childType, to)
 
   private def renameDegreeMismatch: Option[DataTypeMismatch] =
     Option.when(renamesFields) {

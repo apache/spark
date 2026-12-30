@@ -1350,6 +1350,68 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62173: a CAST with RENAME FIELDS that returns NULL for a NOT NULL attribute") {
+    withObjectAssignmentConf() {
+      withUserDefinedFunction("f" -> true) {
+        withTable("rowcat.t") {
+          // The names are only reordered. By name, no conversion returns NULL, but the cast
+          // converts `a` to `b`.
+          def value(a: String, objectType: String): String =
+            s"CAST(object('a', IF(id = 0, $a, 0D), 'b', 1) AS OBJECT<$objectType> RENAME FIELDS)"
+          val nan = value("double('NaN')", "b DECIMAL(10, 0), a DOUBLE")
+          val two = value("2D", "b DECIMAL(10, 0), a DOUBLE")
+          val objectType = "OBJECT<b DECIMAL(10, 0) NOT NULL, a DOUBLE NOT NULL>"
+          sql(s"CREATE TEMPORARY FUNCTION f(o $objectType) RETURNS STRING RETURN CAST(o AS STRING)")
+          sql(s"DECLARE OR REPLACE VARIABLE v $objectType")
+          sql(s"CREATE TABLE rowcat.t (o $objectType)")
+          Seq("true", "false").foreach { ansi =>
+            withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+              withClue(s"ansi=$ansi: ") {
+                assertNullRejected("o", "b")(sql(s"SELECT f($nan) FROM range(1)").collect())
+                checkAnswer(sql(s"SELECT f($two) FROM range(1)"), Row("{2, 1.0}"))
+                assertNullRejected("v", "b")(sql(s"SET VARIABLE v = (SELECT $nan FROM range(1))"))
+                sql(s"SET VARIABLE v = (SELECT $two FROM range(1))")
+                checkAnswer(sql("SELECT v.b, v.a"), Row(BigDecimal(2), 1.0))
+                assertNullRejected("o", "b")(
+                  sql(s"INSERT INTO rowcat.t SELECT $nan FROM range(1)"))
+                checkAnswer(sql("SELECT * FROM rowcat.t"), Nil)
+                sql(s"INSERT INTO rowcat.t SELECT $two FROM range(1)")
+                checkAnswer(sql("SELECT o.b, o.a FROM rowcat.t"), Row(BigDecimal(2), 1.0))
+                sql("DELETE FROM rowcat.t")
+              }
+            }
+          }
+          // The other way round: only by name, a conversion returns NULL.
+          sql("CREATE OR REPLACE TEMPORARY FUNCTION f(" +
+            "o OBJECT<b DOUBLE NOT NULL, a DECIMAL(10, 0) NOT NULL>) RETURNS STRING " +
+            "RETURN CAST(o AS STRING)")
+          val renamed = value("double('NaN')", "b DOUBLE, a DECIMAL(10, 0)")
+          checkAnswer(sql(s"SELECT f($renamed) FROM range(1)"), Row("{NaN, 1}"))
+        }
+      }
+      sql("DROP TEMPORARY VARIABLE v")
+    }
+  }
+
+  test("SPARK-62173: INSERT of a CAST with RENAME FIELDS over a UNION of STRUCTs") {
+    withObjectAssignmentConf() {
+      withTable("rowcat.t") {
+        sql("CREATE TABLE rowcat.t (" +
+          "o OBJECT<b OBJECT<x BIGINT NOT NULL, y BIGINT NOT NULL> NOT NULL, a INT NOT NULL>)")
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          sql(
+            """INSERT INTO rowcat.t SELECT CAST(object('a', s, 'b', 1)
+              |  AS OBJECT<b OBJECT<x BIGINT, y BIGINT>, a INT> RENAME FIELDS)
+              |FROM (SELECT named_struct('x', id, 'y', id + 1) AS s FROM range(1)
+              |  UNION ALL SELECT named_struct('y', id + 10, 'x', id + 20) FROM range(1))
+              |""".stripMargin)
+        }
+        checkAnswer(
+          sql("SELECT o FROM rowcat.t"), Seq(Row(Row(Row(0, 1), 1)), Row(Row(Row(10, 20), 1))))
+      }
+    }
+  }
+
   test("SPARK-62181: an INSERT into a v1 table rejects a NULL in a NOT NULL attribute") {
     Seq("ANSI", "STRICT", "LEGACY").foreach { policy =>
       withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
