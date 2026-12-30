@@ -466,7 +466,7 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
     case FloatType | DoubleType | CalendarIntervalType | VariantType => false
     case _: MapType | _: GeometryType | _: GeographyType | _: FileType => false
     case s: StringType => s.supportsBinaryEquality
-    case s: StructType => s.fields.forall(f => isSupportedPartitionKeyType(f.dataType))
+    case StructLike(fields) => fields.forall(f => isSupportedPartitionKeyType(f.dataType))
     case a: ArrayType => isSupportedPartitionKeyType(a.elementType)
     case u: UserDefinedType[_] => isSupportedPartitionKeyType(u.sqlType)
     case _ => true

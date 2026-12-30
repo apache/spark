@@ -18,11 +18,11 @@ package org.apache.spark.sql.errors
 
 import org.apache.spark.{QueryContext, SparkArithmeticException, SparkException, SparkIllegalArgumentException, SparkNumberFormatException, SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.trees.Origin
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.util.QuotingUtils
 import org.apache.spark.sql.catalyst.util.QuotingUtils.toSQLSchema
 import org.apache.spark.sql.internal.SqlApiConf
-import org.apache.spark.sql.types.{DataType, Decimal, StringType}
+import org.apache.spark.sql.types.{DataType, Decimal, StringType, VectorDataType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -217,12 +217,11 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
     val valueString =
       if (value.scale < -MAX_PLAIN_STRING_TRAILING_ZEROS) value.toString else value.toPlainString
     new SparkArithmeticException(
-      errorClass = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+      errorClass = "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT",
       messageParameters = Map(
         "value" -> valueString,
         "precision" -> decimalPrecision.toString,
-        "scale" -> decimalScale.toString,
-        "config" -> toSQLConf("spark.sql.ansi.enabled")),
+        "scale" -> decimalScale.toString),
       context = getQueryContext(context),
       summary = getSummary(context))
   }
@@ -325,6 +324,43 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
       cause = null)
   }
 
+  def vectorTypeNotEnabledError(): SparkException = {
+    new SparkException(
+      errorClass = "FEATURE_NOT_ENABLED",
+      messageParameters = Map(
+        "featureName" -> "VECTOR data type",
+        "configKey" -> "spark.sql.vectorType.enabled",
+        "configValue" -> "true"),
+      cause = null)
+  }
+
+  def invalidVectorDimensionError(dimension: String): SparkIllegalArgumentException = {
+    val context = CurrentOrigin.get.getQueryContext
+    new SparkIllegalArgumentException(
+      errorClass = "INVALID_VECTOR_TYPE.DIMENSION",
+      messageParameters =
+        Map("dimension" -> dimension, "maxDimension" -> VectorDataType.MAX_DIMENSION.toString),
+      context = context,
+      summary = context.headOption.fold("")(_.summary),
+      cause = null)
+  }
+
+  def missingVectorCoordinateTypeError(): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "INVALID_VECTOR_TYPE.COORDINATE_TYPE_MISSING",
+      messageParameters = Map.empty[String, String])
+  }
+
+  def unsupportedVectorCoordinateTypeError(
+      coordinateType: DataType): SparkIllegalArgumentException = {
+    new SparkIllegalArgumentException(
+      errorClass = "INVALID_VECTOR_TYPE.COORDINATE_TYPE",
+      messageParameters = Map(
+        "coordinateType" -> toSQLType(coordinateType),
+        "supportedTypes" ->
+          VectorDataType.SUPPORTED_ELEMENT_TYPES.map(t => toSQLType(t)).mkString(", ")))
+  }
+
   // Raised when a GEOMETRY/GEOGRAPHY SRID literal is a well-formed digit sequence outside the range
   // of a 32-bit integer. Reuses `ST_INVALID_SRID_VALUE` so an overflowing SRID surfaces the same
   // error as an in-range but unsupported SRID, instead of a raw `NumberFormatException`.
@@ -356,4 +392,38 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
         "configValue" -> "true"),
       cause = null)
   }
+
+  def checkObjectTypeEnabled(): Unit = {
+    if (!SqlApiConf.get.objectTypeEnabled) {
+      throw objectTypeNotEnabledError()
+    }
+  }
+
+  def objectTypeNotEnabledError(): Throwable = {
+    new SparkException(
+      errorClass = "FEATURE_NOT_ENABLED",
+      messageParameters = Map(
+        "featureName" -> "OBJECT type",
+        "configKey" -> "spark.sql.objectType.enabled",
+        "configValue" -> "true"),
+      cause = null)
+  }
+
+  def objectDuplicateAttributeError(attributeName: String, objectType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "OBJECT_DUPLICATE_ATTRIBUTE",
+      messageParameters = Map(
+        "attributeName" -> toSQLId(Seq(attributeName)),
+        "objectType" -> toSQLType(objectType)),
+      origin = CurrentOrigin.get)
+  }
+
+  def objectEmptyAttributeNameError(position: Int, objectType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "OBJECT_EMPTY_ATTRIBUTE_NAME",
+      messageParameters =
+        Map("attributePosition" -> position.toString, "objectType" -> toSQLType(objectType)),
+      origin = CurrentOrigin.get)
+  }
+
 }

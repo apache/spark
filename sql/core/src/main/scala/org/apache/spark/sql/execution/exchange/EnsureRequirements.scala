@@ -325,9 +325,9 @@ case class EnsureRequirements(
         }
 
         child match {
-          // A CTE-reuse shuffle is immutable: don't rewrite its partitioning in place,
-          // wrap it in a new shuffle so the shared exchange stays canonically equal.
-          case s: ShuffleExchangeExec if !s.isCreatedForSubplanReuse =>
+          // CTE-reuse and ordered-limit shuffles must retain their existing partitioning.
+          case s: ShuffleExchangeExec
+              if !s.isCreatedForSubplanReuse && s.shuffleOrigin != ORDERED_LIMIT =>
             s.copy(outputPartitioning = newPartitioning)
           case gpe: GroupPartitionsExec =>
             // Strip every grouping this rule inserted (they can stack on a re-run): a
@@ -393,7 +393,9 @@ case class EnsureRequirements(
     // keep the shared exchange canonically equal, so keeping its layout is as free as keeping that
     // of a child with no exchange, which is how the AQE plan ranks the same CTE reference.
     def hasReshufflableExchange(child: SparkPlan): Boolean = child match {
-      case s: ShuffleExchangeLike => !s.isCreatedForSubplanReuse
+      // An ordered-limit shuffle must keep its single partition.
+      case s: ShuffleExchangeLike =>
+        !s.isCreatedForSubplanReuse && s.shuffleOrigin != ORDERED_LIMIT
       case _ => false
     }
     // Whether we should consider `spark.sql.shuffle.partitions` and ensure enough parallelism
@@ -1159,13 +1161,9 @@ case class EnsureRequirements(
         //
         // `positions` index the layout `g` reports, while `g.child` holds the raw partition
         // expressions, so they are composed rather than replaced. The two index spaces differ
-        // whenever `g` already projects, which happens on two paths. `resolveChild` projects a
-        // co-partitioned child onto its cluster keys before the pairing declines, and the two
-        // derivations disagree about which positions those are. `projectablePositions` keeps only
-        // the covering positions that are functions of the cluster keys: an expression whose
-        // reference is a cluster key, the expression itself, or a transform argument, where
-        // `KeyedShuffleSpec.keyPositions` reads only references. And a re-run reads the positions
-        // off a report an earlier pass already projected.
+        // whenever `g` already projects. `resolveChild` may group on `projectablePositions`
+        // before the shuffle step narrows that report to `templatePositions`. A re-run can
+        // also read a report an earlier pass already projected.
         val composed = g.joinKeyPositions.fold(positions)(old => positions.map(old))
         val newGroupPartitions = GroupPartitionsExec(
           g.child, Some(composed), sortedMergeOrdering = g.sortedMergeOrdering)

@@ -39,7 +39,9 @@ import org.apache.spark.sql.execution.joins.SortMergeAsOfJoinExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
+import org.apache.spark.tags.SlowSQLTest
 
+@SlowSQLTest
 class SortMergeAsOfJoinSuite extends QueryTest
   with SharedSparkSession
   with AdaptiveSparkPlanHelper {
@@ -299,6 +301,38 @@ class SortMergeAsOfJoinSuite extends QueryTest
       val join = collectFirst(plan) { case j: SortMergeAsOfJoinExec => j }.get
       assert(!isGenerated(plan, join), plan)
       assert(memory.forall(_ == 0L), s"$memory, $plan")
+    }
+  }
+
+  test("SPARK-62163: only a null-intolerant OBJECT equality is an AS-OF join key") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.SQL_ASOF_JOIN_ENABLED.key -> "true",
+        SQLConf.SORT_MERGE_AS_OF_JOIN_ENABLED.key -> "true",
+        SQLConf.SORT_MERGE_AS_OF_JOIN_CURSOR_SCAN_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.ANSI_ENABLED.key -> "true") {
+      Seq("=", "<=>").foreach { op =>
+        withAsOfJoinCodegenOffAndOn { codegen =>
+          val df = sql(s"""
+            |SELECT l.ts, r.ts FROM
+            |  (SELECT id + 2 AS ts,
+            |    object('f', -(id * 0D), 's', concat('a', id) COLLATE UTF8_LCASE) AS o
+            |   FROM range(1)) l
+            |LEFT ASOF JOIN
+            |  (SELECT id + 1 AS ts,
+            |    object('f', IF(id = 0, 0D, 1D), 's', concat('A', id) COLLATE UTF8_LCASE) AS o
+            |   FROM range(2)) r
+            |MATCH_CONDITION (l.ts >= r.ts) ON l.o $op r.o
+            |""".stripMargin)
+          checkAnswer(df, Row(2L, 1L))
+          val join = assertAsOfJoinCodegen(df, codegen)
+          val isKey = op == "="
+          assert(join.leftKeys.nonEmpty == isKey && join.rightKeys.nonEmpty == isKey)
+          assert(join.condition.isEmpty == isKey)
+        }
+      }
     }
   }
 

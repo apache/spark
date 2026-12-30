@@ -71,6 +71,22 @@ trait AlterTableAddPartitionSuiteBase extends command.AlterTableAddPartitionSuit
     }
   }
 
+  test("SPARK-62953: refresh cache when a later batch of partition adding fails") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (id int, part int) $defaultUsing PARTITIONED BY (part)")
+      sql(s"INSERT INTO $t PARTITION (part=0) SELECT 0")
+      cacheRelation(t)
+      val part1Loc = copyPartition(t, "part=0", "part=1")
+      withSQLConf(SQLConf.ADD_PARTITION_BATCH_SIZE.key -> "1") {
+        intercept[PartitionsAlreadyExistException] {
+          sql(s"ALTER TABLE $t ADD PARTITION (part=1) LOCATION '$part1Loc' PARTITION (part=0)")
+        }
+      }
+      checkPartitions(t, Map("part" -> "0"), Map("part" -> "1"))
+      checkCachedRelation(t, Seq(Row(0, 0), Row(0, 1)))
+    }
+  }
+
   test("SPARK-34084: auto update table stats") {
     withNamespaceAndTable("ns", "tbl") { t =>
       withSQLConf(SQLConf.AUTO_SIZE_UPDATE_ENABLED.key -> "false") {

@@ -19,6 +19,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from contextlib import contextmanager
 
 from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.sql.types import (
@@ -654,6 +655,43 @@ class FileTypeArrowTypeTests(PySparkErrorTestUtils, unittest.TestCase):
                 self.assertEqual(s["x"].tolist(), [ref, None])
             else:
                 self.assertEqual(s.tolist(), [{"x": ref}, None])
+
+    def test_cached_input_converters_keyed_on_struct_type(self):
+        import pyarrow as pa
+
+        from pyspark.sql.conversion import RowFileRefConversion
+        from pyspark.sql.pandas.types import to_arrow_type
+
+        file_type = to_arrow_type(FileType())
+        data_type = pa.struct([("id", pa.int64()), ("f", file_type)])
+        ref = {"uri": "s3://b/a", "offset": None, "size": None}
+        ref.update({"content_type": None, "checksum": None, "inline": None})
+        column = pa.array([{"id": 1, "f": ref}, {"id": 2, "f": None}], type=data_type)
+        sink = pa.BufferOutputStream()
+        schema = pa.schema([("data", data_type)])
+        with pa.ipc.new_stream(sink, schema) as writer:
+            for _ in range(3):
+                writer.write_batch(pa.record_batch([column], schema=schema))
+        batches = list(pa.ipc.open_stream(sink.getvalue()))
+
+        converters_for = RowFileRefConversion.cached_input_converters()
+        first = converters_for(batches[0].column(0).type)
+        self.assertIsNotNone(first)
+        for batch in batches[1:]:
+            self.assertIs(converters_for(batch.column(0).type), first)
+        # Keyed on a struct type, they convert as the converters built from the column types.
+        by_schema = RowFileRefConversion.input_converters(pa.schema(list(data_type)).types)
+        for value in column.to_pylist():
+            values = [value["id"], value["f"]]
+            self.assertEqual(
+                RowFileRefConversion.convert_row(first, values),
+                RowFileRefConversion.convert_row(by_schema, values),
+            )
+        self.assertEqual(RowFileRefConversion.convert_row(first, [1, ref])[1], FileRef("s3://b/a"))
+        # A different struct type builds new converters.
+        other = converters_for(pa.struct([("id", pa.int64())]))
+        self.assertIsNone(other)
+        self.assertIsNot(converters_for(batches[0].column(0).type), other)
 
 
 class FileTypeValueTestsMixin:
@@ -1470,6 +1508,574 @@ class FileTypeValueTestsMixin:
 
             with self.assertRaisesRegex(Exception, "Rows cannot be of type FileRef"):
                 BareFileRefUDTF().collect()
+
+    # FILE values in Python stateful processors.
+
+    @contextmanager
+    def _tws_file_conf(self):
+        # transformWithState needs RocksDB state.
+        with self.sql_conf(
+            {
+                **FILE_CONF,
+                "spark.sql.streaming.stateStore.providerClass": (
+                    "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider"
+                ),
+            }
+        ):
+            yield
+
+    def _tws_file_frame(self, directory):
+        """Write one row per id with a FILE at the top level, in a struct, in an array and as a
+        map value, all naming ``s3://bucket/<id>.bin``. Return the schema to read it with and
+        the uri of each id. The FILE fields are written as a plain struct and read as FILE.
+
+        Ids 3 and 4 have no uri: id 3 has null columns, and id 4 has a FILE at the top level but
+        null FILE values in its struct, array and map."""
+        fields = StructType(
+            [
+                StructField("uri", StringType()),
+                StructField("offset", LongType()),
+                StructField("size", LongType()),
+                StructField("content_type", StringType()),
+                StructField("checksum", StringType()),
+                StructField("inline", BinaryType()),
+            ]
+        )
+
+        def schema(file_type):
+            return StructType(
+                [
+                    StructField("id", IntegerType()),
+                    StructField("f", file_type),
+                    StructField("s", StructType([StructField("g", file_type)])),
+                    StructField("a", ArrayType(file_type)),
+                    StructField("m", MapType(StringType(), file_type)),
+                ]
+            )
+
+        uris = {i: "s3://bucket/%d.bin" % i for i in (1, 2)}
+        rows = []
+        for i, uri in uris.items():
+            value = (uri, None, i, "text/plain", None, None)
+            rows.append((i, value, (value,), [value], {"k": value}))
+        rows.append((3, None, None, None, None))
+        file_4 = ("s3://bucket/4.bin", None, 4, None, None, None)
+        rows.append((4, file_4, (None,), [None], {"k": None}))
+        self.spark.createDataFrame(rows, schema(fields)).write.parquet(directory)
+        return schema(FileType.external()), uris
+
+    @staticmethod
+    def _tws_kinds(value):
+        """The shape of a value a Row processor got, with each FILE shown as its type."""
+        kinds = FileTypeValueTestsMixin._tws_kinds
+        if isinstance(value, FileRef):
+            return "FileRef"
+        if isinstance(value, dict):
+            return "{%s}" % ",".join("%s:%s" % (k, kinds(v)) for k, v in value.items())
+        if isinstance(value, tuple):
+            return "(%s)" % ",".join(kinds(v) for v in value)
+        if isinstance(value, list):
+            return "[%s]" % ",".join(kinds(v) for v in value)
+        return repr(value)
+
+    @staticmethod
+    def _tws_file_uris(value):
+        """The uris of the FILE values in a value, in order, whatever its containers are."""
+        if isinstance(value, FileRef):
+            return [value.uri]
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, (tuple, list)):
+            return [uri for v in value for uri in FileTypeValueTestsMixin._tws_file_uris(v)]
+        return []
+
+    # What a Row processor gets for the f, s, a and m columns of each id of _tws_file_frame.
+    _TWS_RECEIVED = {
+        1: "FileRef|{g:FileRef}|[FileRef]|[('k',FileRef)]",
+        2: "FileRef|{g:FileRef}|[FileRef]|[('k',FileRef)]",
+        3: "None|None|None|None",
+        4: "FileRef|{g:None}|[None]|[('k',None)]",
+    }
+
+    def _tws_state_schema(self):
+        return StructType(
+            [
+                StructField("f", FileType.external()),
+                StructField("s", StructType([StructField("g", FileType.external())])),
+                StructField("a", ArrayType(FileType.external())),
+                StructField("m", MapType(StringType(), FileType.external())),
+            ]
+        )
+
+    def _tws_pass_through_output(self):
+        return StructType(
+            [
+                StructField("id", IntegerType()),
+                StructField("received", StringType()),
+                StructField("stored", StringType()),
+                StructField("f", FileType.external()),
+                StructField("s", StructType([StructField("g", FileType.external())])),
+                StructField("a", ArrayType(FileType.external())),
+            ]
+        )
+
+    def _run_tws(self, processor, output, name, initial_state=False):
+        """Run the Row ``processor`` over _tws_file_frame and return the rows it output, ordered
+        by id, and the uri of each id."""
+        with tempfile.TemporaryDirectory() as directory, self._tws_file_conf():
+            source = os.path.join(directory, "source")
+            schema, uris = self._tws_file_frame(source)
+            kwargs = {}
+            if initial_state:
+                kwargs["initialState"] = (
+                    self.spark.read.schema(schema).parquet(source).groupBy("id")
+                )
+            query = (
+                self.spark.readStream.schema(schema)
+                .parquet(source)
+                .groupBy("id")
+                .transformWithState(processor, output, "Update", "None", **kwargs)
+                .writeStream.format("memory")
+                .queryName(name)
+                .option("checkpointLocation", os.path.join(directory, "checkpoint"))
+                .start()
+            )
+            try:
+                query.processAllAvailable()
+                return self.spark.table(name).orderBy("id").collect(), uris
+            finally:
+                query.stop()
+                self.spark.catalog.dropTempView(name)
+
+    def _check_tws_keep_files(self, processor, name, initial_state=False):
+        """Run ``processor`` over _tws_file_frame, and check what it received, kept in state and
+        returned as output."""
+        rows, expected = self._run_tws(
+            processor, self._tws_pass_through_output(), name, initial_state
+        )
+        expected[4] = "s3://bucket/4.bin"
+        uris = {1: [expected[1]] * 4, 2: [expected[2]] * 4, 3: [], 4: [expected[4]]}
+        self.assertEqual(
+            [(row.id, row.received, row.stored) for row in rows],
+            [(i, self._TWS_RECEIVED[i], ",".join(uris[i])) for i in (1, 2, 3, 4)],
+        )
+        # The FILE values the processor returned as it got them.
+        self.assertEqual(
+            [self._tws_file_uris([row.f, row.s, row.a]) for row in rows],
+            [uris[1][:3], uris[2][:3], [], uris[4]],
+        )
+        self.assertEqual([row.s for row in rows][2:], [None, Row(g=None)])
+        self.assertEqual([row.a for row in rows][2:], [None, [None]])
+
+    @unittest.skipIf(
+        not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
+    def test_transform_with_state_keeps_input_file_values_in_value_state(self):
+        # A Row processor gets each input FILE as a FileRef, wherever it is nested, can keep it in
+        # a value state and read it back, and can return it.
+        from pyspark.sql.streaming import StatefulProcessor
+
+        state_schema = self._tws_state_schema()
+        kinds, file_uris = self._tws_kinds, self._tws_file_uris
+
+        class KeepFiles(StatefulProcessor):
+            def init(self, handle):
+                self.files = handle.getValueState("files", state_schema)
+
+            def handleInputRows(self, key, rows, timerValues):
+                for row in rows:
+                    received = "|".join(kinds(v) for v in (row.f, row.s, row.a, row.m))
+                    # A Row processor gets a map as a list of pairs, whatever its value type.
+                    m = None if row.m is None else dict(row.m)
+                    self.files.update((row.f, row.s, row.a, m))
+                    stored = ",".join(file_uris(self.files.get()))
+                    yield Row(
+                        id=key[0], received=received, stored=stored, f=row.f, s=row.s, a=row.a
+                    )
+
+            def close(self):
+                pass
+
+        self._check_tws_keep_files(KeepFiles(), "file_tws_value_state")
+
+    @unittest.skipIf(
+        not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
+    def test_transform_with_state_keeps_input_file_values_in_list_state(self):
+        # FILE values in a list state, appended one by one and put as a list.
+        from pyspark.sql.streaming import StatefulProcessor
+
+        state_schema = self._tws_state_schema()
+        kinds, file_uris = self._tws_kinds, self._tws_file_uris
+
+        class KeepFileList(StatefulProcessor):
+            def init(self, handle):
+                self.files = handle.getListState("files", state_schema)
+
+            def handleInputRows(self, key, rows, timerValues):
+                for row in rows:
+                    received = "|".join(kinds(v) for v in (row.f, row.s, row.a, row.m))
+                    value = (row.f, row.s, row.a, None if row.m is None else dict(row.m))
+                    self.files.appendValue(value)
+                    self.files.appendList([value])
+                    first, second = list(self.files.get())
+                    self.files.put([first])
+                    (kept,) = list(self.files.get())
+                    assert file_uris(second) == file_uris(kept), (second, kept)
+                    stored = ",".join(file_uris(kept))
+                    yield Row(
+                        id=key[0], received=received, stored=stored, f=row.f, s=row.s, a=row.a
+                    )
+
+            def close(self):
+                pass
+
+        self._check_tws_keep_files(KeepFileList(), "file_tws_list_state")
+
+    @unittest.skipIf(
+        not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
+    def test_transform_with_state_keeps_input_file_values_in_map_state(self):
+        # FILE values as the values of a map state, read back by key and by iteration.
+        from pyspark.sql.streaming import StatefulProcessor
+
+        state_schema = self._tws_state_schema()
+        key_schema = StructType([StructField("name", StringType())])
+        kinds, file_uris = self._tws_kinds, self._tws_file_uris
+
+        class KeepFileMap(StatefulProcessor):
+            def init(self, handle):
+                self.files = handle.getMapState("files", key_schema, state_schema)
+
+            def handleInputRows(self, key, rows, timerValues):
+                for row in rows:
+                    received = "|".join(kinds(v) for v in (row.f, row.s, row.a, row.m))
+                    value = (row.f, row.s, row.a, None if row.m is None else dict(row.m))
+                    self.files.updateValue(("x",), value)
+                    by_key = self.files.getValue(("x",))
+                    (entry,) = list(self.files.iterator())
+                    assert file_uris(entry[1]) == file_uris(by_key), (entry, by_key)
+                    (only_value,) = list(self.files.values())
+                    assert file_uris(only_value) == file_uris(by_key), (only_value, by_key)
+                    stored = ",".join(file_uris(by_key))
+                    yield Row(
+                        id=key[0], received=received, stored=stored, f=row.f, s=row.s, a=row.a
+                    )
+
+            def close(self):
+                pass
+
+        self._check_tws_keep_files(KeepFileMap(), "file_tws_map_state")
+
+    @unittest.skipIf(
+        not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
+    def test_transform_with_state_initial_state_file_values_are_file_refs(self):
+        # With an initial state, the Row processor gets the FILE values of both the initial state
+        # and the input as FileRefs, and can return them.
+        from pyspark.sql.streaming import StatefulProcessor
+
+        state_schema = StructType([StructField("f", FileType.external())])
+
+        class KeepInitialFile(StatefulProcessor):
+            def init(self, handle):
+                self.file = handle.getValueState("file", state_schema)
+
+            def handleInitialState(self, key, initialState, timerValues):
+                self.file.update((initialState.f,))
+
+            def handleInputRows(self, key, rows, timerValues):
+                for row in rows:
+                    (initial,) = self.file.get()
+                    g = None if row.s is None else row.s["g"]
+                    kinds = ",".join(type(v).__name__ for v in (initial, row.f, g))
+                    yield Row(id=key[0], kinds=kinds, f=initial)
+
+            def close(self):
+                pass
+
+        output = StructType(
+            [
+                StructField("id", IntegerType()),
+                StructField("kinds", StringType()),
+                StructField("f", FileType.external()),
+            ]
+        )
+        rows, expected = self._run_tws(
+            KeepInitialFile(), output, "file_tws_initial_state", initial_state=True
+        )
+        expected[4] = "s3://bucket/4.bin"
+        self.assertEqual(
+            [(row.id, row.kinds, None if row.f is None else row.f.uri) for row in rows],
+            [
+                (1, "FileRef,FileRef,FileRef", expected[1]),
+                (2, "FileRef,FileRef,FileRef", expected[2]),
+                (3, "NoneType,NoneType,NoneType", None),
+                (4, "FileRef,FileRef,NoneType", expected[4]),
+            ],
+        )
+
+    @unittest.skipIf(
+        not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
+    def test_transform_with_state_rejects_file_map_state_key(self):
+        # A FILE has no ordering, so it cannot be the key of a map state, as it cannot be a
+        # grouping key, at the top of a key field or nested in it.
+        from pyspark.sql.streaming import StatefulProcessor
+
+        file = FileType.external()
+        key_schemas = {
+            "top level": StructType([StructField("k", file)]),
+            "struct": StructType([StructField("k", StructType([StructField("f", file)]))]),
+            "array": StructType([StructField("k", ArrayType(file))]),
+            "map value": StructType([StructField("k", MapType(StringType(), file))]),
+        }
+        value_schema = StructType([StructField("v", IntegerType())])
+
+        def file_keyed_map(key_schema):
+            class FileKeyedMap(StatefulProcessor):
+                def init(self, handle):
+                    self.files = handle.getMapState("files", key_schema, value_schema)
+
+                def handleInputRows(self, key, rows, timerValues):
+                    for row in rows:
+                        self.files.updateValue((row.f,), (1,))
+                        yield Row(id=key[0], kinds="", f=None)
+
+                def close(self):
+                    pass
+
+            return FileKeyedMap()
+
+        output = StructType(
+            [
+                StructField("id", IntegerType()),
+                StructField("kinds", StringType()),
+                StructField("f", FileType.external()),
+            ]
+        )
+        for kind, key_schema in key_schemas.items():
+            with self.subTest(key=kind):
+                with self.assertRaises(Exception) as ctx:
+                    self._run_tws(file_keyed_map(key_schema), output, "file_tws_map_key")
+                self.assertIn("GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE", str(ctx.exception))
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
+    def test_stateful_processors_reject_file_grouping_key(self):
+        # A FILE has no defined equality, so a Python stateful processor cannot group by it, also
+        # when it is nested in a struct.
+        from pyspark.sql.streaming import StatefulProcessor
+        from pyspark.sql.streaming.state import GroupStateTimeout
+
+        class Echo(StatefulProcessor):
+            def init(self, handle):
+                pass
+
+            def handleInputRows(self, key, rows, timerValues):
+                yield from rows
+
+            def close(self):
+                pass
+
+        output = StructType([StructField("id", IntegerType())])
+        state = StructType([StructField("n", IntegerType())])
+        with tempfile.TemporaryDirectory() as directory, self._tws_file_conf():
+            source = os.path.join(directory, "source")
+            schema, _ = self._tws_file_frame(source)
+            stream = self.spark.readStream.schema(schema).parquet(source)
+            # Classic PySpark analyzes each DataFrame as it is built, Spark Connect when its
+            # schema is asked for, so both happen inside assertRaises.
+            builders = {
+                "transformWithState": lambda g: g.transformWithState(
+                    Echo(), output, "Update", "None"
+                ),
+                "transformWithStateInPandas": lambda g: g.transformWithStateInPandas(
+                    Echo(), output, "Update", "None"
+                ),
+                "applyInPandasWithState": lambda g: g.applyInPandasWithState(
+                    lambda k, pdfs, st: iter([]),
+                    output,
+                    state,
+                    "Update",
+                    GroupStateTimeout.NoTimeout,
+                ),
+            }
+            for key in ("f", "s"):
+                for name, build in builders.items():
+                    with self.assertRaises(Exception, msg=(key, name)) as ctx:
+                        build(stream.groupBy(key)).schema
+                    self.assertIn(
+                        "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE", str(ctx.exception), (key, name)
+                    )
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow or os.environ.get("PYTHON_GIL", "?") == "0",
+        pandas_requirement_message or pyarrow_requirement_message or "Not supported in no-GIL mode",
+    )
+    def test_transform_with_state_in_pandas_keeps_file_values_in_state(self):
+        # A pandas processor keeps the FILE values of its input in a value state and reads them
+        # back as FileRefs.
+        import pandas as pd
+
+        from pyspark.sql.streaming import StatefulProcessor
+
+        state_schema = self._tws_state_schema()
+        file_uris = self._tws_file_uris
+
+        class KeepFiles(StatefulProcessor):
+            def init(self, handle):
+                self.files = handle.getValueState("files", state_schema)
+
+            def handleInputRows(self, key, rows, timerValues):
+                for pdf in rows:
+                    for f, s, a, m in zip(pdf["f"], pdf["s"], pdf["a"], pdf["m"]):
+                        # pandas gives an array as a NumPy array, which list(a) turns into a list
+                        # for the state, and a map as a dict, which dict(m) only copies.
+                        a = None if a is None else list(a)
+                        m = None if m is None else dict(m)
+                        self.files.update((f, s, a, m))
+                        stored = self.files.get()
+                        kinds = ",".join(
+                            type(v).__name__
+                            for v in (stored[0], None if stored[1] is None else stored[1]["g"])
+                        )
+                        yield pd.DataFrame(
+                            {
+                                "id": [key[0]],
+                                "kinds": [kinds],
+                                "stored": [",".join(file_uris(stored))],
+                            }
+                        )
+
+            def close(self):
+                pass
+
+        output = StructType(
+            [
+                StructField("id", IntegerType()),
+                StructField("kinds", StringType()),
+                StructField("stored", StringType()),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as directory, self._tws_file_conf():
+            source = os.path.join(directory, "source")
+            schema, expected = self._tws_file_frame(source)
+            query = (
+                self.spark.readStream.schema(schema)
+                .parquet(source)
+                .groupBy("id")
+                .transformWithStateInPandas(KeepFiles(), output, "Update", "None")
+                .writeStream.format("memory")
+                .queryName("file_twsp_state")
+                .option("checkpointLocation", os.path.join(directory, "checkpoint"))
+                .start()
+            )
+            try:
+                query.processAllAvailable()
+                rows = self.spark.table("file_twsp_state").orderBy("id").collect()
+            finally:
+                query.stop()
+                self.spark.catalog.dropTempView("file_twsp_state")
+        self.assertEqual(
+            [(row.id, row.kinds, row.stored) for row in rows],
+            [
+                (1, "FileRef,FileRef", ",".join([expected[1]] * 4)),
+                (2, "FileRef,FileRef", ",".join([expected[2]] * 4)),
+                (3, "NoneType,NoneType", ""),
+                (4, "FileRef,NoneType", "s3://bucket/4.bin"),
+            ],
+        )
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow,
+        pandas_requirement_message or pyarrow_requirement_message,
+    )
+    def test_apply_in_pandas_with_state_keeps_file_values_in_state(self):
+        # applyInPandasWithState keeps a FILE in its state across micro-batches and reads it
+        # back as a FileRef.
+        import pandas as pd
+
+        from pyspark.sql.streaming.state import GroupStateTimeout
+
+        def func(key, pdfs, state):
+            previous = state.get[0] if state.exists else None
+            last = previous
+            for pdf in pdfs:
+                for f in pdf["f"]:
+                    last = f
+            state.update((last,))
+            (stored,) = state.get
+            yield pd.DataFrame(
+                {
+                    "id": [key[0]],
+                    "previous": [type(previous).__name__],
+                    "stored": [type(stored).__name__],
+                    "uri": [None if stored is None else stored.uri],
+                }
+            )
+
+        state_schema = StructType([StructField("f", FileType.external())])
+        output = StructType(
+            [
+                StructField("id", IntegerType()),
+                StructField("previous", StringType()),
+                StructField("stored", StringType()),
+                StructField("uri", StringType()),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as directory, self._tws_file_conf():
+            source = os.path.join(directory, "source")
+            schema, expected = self._tws_file_frame(source)
+            # A second file of the same ids, so that each key reads the state it kept.
+            self._tws_file_frame(os.path.join(directory, "source2"))
+            os.replace(
+                os.path.join(directory, "source2"),
+                os.path.join(source, "second"),
+            )
+            query = (
+                self.spark.readStream.schema(schema)
+                .option("maxFilesPerTrigger", 1)
+                .option("recursiveFileLookup", "true")
+                .parquet(source)
+                .groupBy("id")
+                .applyInPandasWithState(
+                    func, output, state_schema, "Update", GroupStateTimeout.NoTimeout
+                )
+                .writeStream.format("memory")
+                .outputMode("update")
+                .queryName("file_aipws_state")
+                .option("checkpointLocation", os.path.join(directory, "checkpoint"))
+                .start()
+            )
+            try:
+                query.processAllAvailable()
+                rows = self.spark.table("file_aipws_state").collect()
+            finally:
+                query.stop()
+                self.spark.catalog.dropTempView("file_aipws_state")
+        # Every key that kept a FILE reads it back from the state as a FileRef in the later
+        # micro-batch (`previous`), and keeps a FileRef again (`stored`).
+        later = {
+            row.id: (row.previous, row.stored, row.uri)
+            for row in rows
+            if row.previous != "NoneType"
+        }
+        self.assertEqual(
+            later,
+            {
+                1: ("FileRef", "FileRef", expected[1]),
+                2: ("FileRef", "FileRef", expected[2]),
+                4: ("FileRef", "FileRef", "s3://bucket/4.bin"),
+            },
+        )
 
 
 class FileTypeTests(FileTypeValueTestsMixin, ReusedSQLTestCase):

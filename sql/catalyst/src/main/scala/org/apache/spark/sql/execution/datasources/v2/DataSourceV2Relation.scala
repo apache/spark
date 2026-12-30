@@ -40,7 +40,7 @@ import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperatio
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsRuntimeCatalystFiltering, V2StatisticsUtils}
-import org.apache.spark.sql.types.{DataType, MetadataBuilder, StructType, VarcharType}
+import org.apache.spark.sql.types.{DataType, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -351,12 +351,15 @@ object ExternalLookupRelations {
  *                               rows in the scan across different partitions
  * @param ordering if set, the ordering provided by the scan
  * @param pushedFilters Catalyst expressions for filters that were fully pushed to the data source
- *                      and do not appear as post-scan filters. These reference the relation's
- *                      (pre-pruning) output, so they may reference columns pruned out of `output`
- *                      (e.g. an unselected partition column the source enforces internally). This
- *                      complete set is what lets `PlanMerger` soundly compare and re-enforce a
- *                      scan's filters when fusing two scans via a Spark-side scan merge
- *                      (`TableCapability.SCAN_MERGING`).
+ *                      and are neither post-scan filters nor conjuncts of one. These reference
+ *                      the relation's (pre-pruning) output, so they may reference columns pruned
+ *                      out of `output` (e.g. an unselected partition column the source enforces
+ *                      internally). This complete set is what lets `PlanMerger` soundly compare
+ *                      and re-enforce a scan's filters when fusing two scans via a Spark-side scan
+ *                      merge (`TableCapability.SCAN_MERGING`). It is empty, and the scan is not
+ *                      mergeable, when the source returned a post-scan filter that is neither a
+ *                      filter that it was passed nor a conjunction of such filters: Spark cannot
+ *                      tell which filters such a scan enforces.
  * @param inferredFilters Source-guaranteed Catalyst expressions inferred from pushed query
  *                        filters. Spark may add matching logical Filters for statistics adjustment.
  *                        Scans that opt into `useInferredFilterEstimation` keep them as metadata
@@ -867,36 +870,82 @@ object DataSourceV2Relation {
     DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec, None)(policy)
   }
 
-  /** Resolve a fresh read of a cached table, as opposed to a reference to an analyzed read. */
-  private[sql] def newInstanceForRead(r: DataSourceV2Relation): DataSourceV2Relation = {
+  /**
+   * Like [[create]], but takes the column types from `columnTypes`, a load of the same table
+   * under the CHAR/VARCHAR typing of this read, while the relation reads `table`. A table may type
+   * its columns by the session that loaded it (e.g. JDBC), so a read under other CHAR/VARCHAR
+   * typing than the one `table` was loaded under types its columns as a fresh read does.
+   */
+  private[sql] def createTypedAs(
+      table: Table,
+      columnTypes: Table,
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap,
+      timeTravelSpec: Option[TimeTravelSpec]): DataSourceV2Relation = {
     val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
-    if (policy.inScan || r.readPolicy.inScan) {
+    val output = outputAttributes(table, policy, Some(columnTypes))
+    DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec, None)(policy)
+  }
+
+  /**
+   * Resolve a fresh read of a cached table, as opposed to a reference to an analyzed read.
+   * `columnTypes`, when given, is a load of the same table under the configs of this read, whose
+   * column types the read takes when it does not keep the cached output, as [[createTypedAs]]
+   * does.
+   */
+  private[sql] def newInstanceForRead(
+      r: DataSourceV2Relation,
+      columnTypes: Option[Table] = None): DataSourceV2Relation = {
+    val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
+    if (policy.inScan || r.readPolicy.inScan ||
+        policy.firstClassTypes != r.readPolicy.firstClassTypes) {
       // Scan-owned reads may restore bounds and collation from metadata. Start from the table
-      // when entering or leaving that representation.
-      val output = outputAttributes(r.table, policy)
+      // when entering or leaving that representation, and when the cached relation types
+      // CHAR/VARCHAR otherwise than this read, with the column types of a fresh read.
+      val output = outputAttributes(r.table, policy, columnTypes)
       DataSourceV2Relation(r.table, output, r.catalog, r.identifier, r.options, r.timeTravelSpec,
         None)(policy)
     } else {
-      // Keep the cached input, but use the current settings for the projection above it.
-      val read = policy.copy(tableFirstClassTypes = r.readPolicy.tableFirstClassTypes)
-      if (read == r.readPolicy) r.newInstance() else {
+      // Keep the cached input, which types CHAR/VARCHAR as this read does. The read projection
+      // above it takes its read mode and nested NOT NULL handling from the current settings.
+      if (policy == r.readPolicy) r.newInstance() else {
         DataSourceV2Relation(r.table, r.output.map(_.newInstance()), r.catalog, r.identifier,
-          r.options, r.timeTravelSpec, None)(read)
+          r.options, r.timeTravelSpec, None)(policy)
       }
     }
   }
 
   private def outputAttributes(
       table: Table,
-      policy: CharVarcharReadPolicy): Seq[AttributeReference] = {
+      policy: CharVarcharReadPolicy,
+      columnTypes: Option[Table] = None): Seq[AttributeReference] = {
     import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+    val columns = table.columns.asSchema
+    // The columns of `table`, with the type of each CHAR/VARCHAR column taken from the same column
+    // of `columnTypes`. The two are loads of one table state, so they differ at most in the
+    // CHAR/VARCHAR typing of the session that loaded them, which under
+    // spark.sql.legacy.charVarcharAsString may report a CHAR/VARCHAR column as plain STRING.
+    val typedColumns = columnTypes.filterNot(_ eq table).fold(columns) { typedTable =>
+      def isCharVarchar(f: StructField): Boolean =
+        CharVarcharUtils.hasCharVarchar(f.dataType) ||
+          CharVarcharUtils.getRawTypeString(f.metadata).isDefined
+      val typed = typedTable.columns.asSchema.filter(isCharVarchar).map(f => f.name -> f).toMap
+      StructType(columns.map { field =>
+        typed.get(field.name) match {
+          case Some(t) if isCharVarchar(field) || field.dataType.isInstanceOf[StringType] =>
+            field.copy(dataType = t.dataType, metadata = t.metadata)
+          case _ => field
+        }
+      })
+    }
     // Annotate CHAR/VARCHAR columns whether represented as first-class types or STRING.
     // Strip internal metadata that may have leaked onto the table columns, so it does
     // not surface on the relation's output. Column IDs (FIELD_ID_METADATA_KEY) are an exception:
     // although the key is listed in INTERNAL_METADATA_KEYS so that other paths drop it, the
     // column-ID feature deliberately surfaces field IDs on the relation's output, so we keep them.
     val schema = removeInternalMetadata(
-      CharVarcharUtils.charVarcharSchema(table.columns.asSchema, policy.tableFirstClassTypes,
+      CharVarcharUtils.charVarcharSchema(typedColumns, policy.firstClassTypes,
         restoreDeclaredTypes = policy.inScan),
       keepFieldIds = true)
     toAttributes(schema)

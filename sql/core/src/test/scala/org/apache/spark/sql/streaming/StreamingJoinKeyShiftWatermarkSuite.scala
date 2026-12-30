@@ -17,14 +17,12 @@
 
 package org.apache.spark.sql.streaming
 
-import java.io.File
-import java.nio.file.Files
-
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.tags.StreamingSQLTest
 
 /**
  * A stream-stream join evicted by a watermarked join key that is an input's event time plus a
@@ -32,6 +30,7 @@ import org.apache.spark.sql.internal.SQLConf
  * event time down to the watermark minus the shift. Its output watermark must not be above them,
  * or a later stateful operator drops the joined rows as late.
  */
+@StreamingSQLTest
 class StreamingJoinKeyShiftWatermarkSuite extends StreamTest {
   import testImplicits._
 
@@ -70,21 +69,6 @@ class StreamingJoinKeyShiftWatermarkSuite extends StreamTest {
       assert(join.produceOutputWatermark(watermarkMs).contains(expected))
       true
     }
-
-  // Removes the conf from the offset log, as in a checkpoint written before it existed.
-  private def removeConfFromOffsetLog(checkpoint: File): Unit = {
-    new File(checkpoint, "offsets").listFiles().foreach { file =>
-      if (file.getName.endsWith(".crc")) {
-        assert(file.delete())
-      } else {
-        val content = Files.readString(file.toPath)
-        val updated = content.replace(s""""$legacyConf":"false",""", "")
-          .replace(s""","$legacyConf":"false"""", "")
-        assert(content.contains(legacyConf) && !updated.contains(legacyConf))
-        Files.writeString(file.toPath, updated)
-      }
-    }
-  }
 
   // Adds each micro-batch of (left rows, right rows) and checks that only the last one emits,
   // `expected`. A micro-batch drops late rows by the watermark of the one before it.
@@ -159,7 +143,7 @@ class StreamingJoinKeyShiftWatermarkSuite extends StreamTest {
         // restored checkpoint keeps that, so that a window it emitted is not emitted again.
         testStream(counts, OutputMode.Append)(runRepro(leftInput, rightInput,
           checkpoint.getCanonicalPath,
-          atRestart = Seq(Execute(_ => removeConfFromOffsetLog(checkpoint))),
+          atRestart = Seq(Execute(_ => removeConfFromOffsetLog(checkpoint, legacyConf, "false"))),
           expectedOutputWatermark = 50000L, expected = Nil): _*)
       }
     }

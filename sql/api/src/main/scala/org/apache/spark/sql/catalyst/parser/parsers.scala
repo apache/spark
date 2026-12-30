@@ -616,6 +616,7 @@ object AbstractParser extends Logging {
     parser.legacy_identifier_clause_only = conf.legacyIdentifierClauseOnly
     parser.single_character_pipe_operator_enabled = conf.singleCharacterPipeOperatorEnabled
     parser.file_type_enabled = conf.isFileTypeEnabled
+    parser.vector_type_enabled = conf.isVectorTypeEnabled
     tokenStream.getTokenSource match {
       case lexer: SqlBaseLexer => configureLexer(lexer, conf)
       case _ =>
@@ -629,6 +630,7 @@ object AbstractParser extends Logging {
   def configureLexer(lexer: SqlBaseLexer, conf: SqlApiConf): Unit = {
     lexer.optional_references_enabled = conf.optionalReferencesEnabled
     lexer.double_quoted_identifiers = conf.doubleQuotedIdentifiers
+    lexer.object_type_enabled = conf.objectTypeEnabled
   }
 
   /**
