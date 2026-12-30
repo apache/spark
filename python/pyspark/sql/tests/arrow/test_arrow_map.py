@@ -20,8 +20,15 @@ import time
 import unittest
 
 from pyspark.sql import Row
+from pyspark.sql import functions as sf
+from pyspark.sql.types import ArrayType, StructField, StructType
 from pyspark.sql.utils import PythonException
-from pyspark.testing.sqlutils import ReusedSQLTestCase
+from pyspark.testing.objects import ExampleObjectUDT
+from pyspark.testing.sqlutils import (
+    ReusedSQLTestCase,
+    test_compiled,
+    test_not_compiled_message,
+)
 from pyspark.testing.utils import (
     assertDataFrameEqual,
     have_pandas,
@@ -323,6 +330,54 @@ class MapInArrowTestsMixin:
 
             df = self.spark.range(1)
             df.mapInArrow(func, "a int").collect()
+
+    @unittest.skipIf(not test_compiled, test_not_compiled_message)
+    def test_return_object_input_as_struct(self):
+        # The Arrow type of the input marks the OBJECT values in which the UDT is stored.
+        schema = StructType(
+            [
+                StructField("o", ExampleObjectUDT()),
+                StructField("arr", ArrayType(ExampleObjectUDT())),
+            ]
+        )
+        value = '{"o": {"x": 1, "d": 2.0}, "arr": [{"x": 3, "d": null}, null]}'
+        struct = "struct<x: int, d: double>"
+        with self.sql_conf(
+            {
+                "spark.sql.objectType.enabled": True,
+                "spark.sql.execution.arrow.pyspark.validateSchema.enabled": True,
+            }
+        ):
+            df = self.spark.range(1).select(sf.from_json(sf.lit(value), schema).alias("s"))
+            result = df.select("s.*").mapInArrow(lambda it: it, f"o {struct}, arr array<{struct}>")
+            self.assertEqual(
+                result.collect(), [Row(o=Row(x=1, d=2.0), arr=[Row(x=3, d=None), None])]
+            )
+
+    def test_return_object_with_schema_validation(self):
+        def rebuild(iterator):
+            # The new batch does not have the field metadata that marks an OBJECT.
+            for batch in iterator:
+                yield pa.RecordBatch.from_arrays(batch.columns, batch.schema.names)
+
+        with self.sql_conf(
+            {
+                "spark.sql.objectType.enabled": True,
+                "spark.sql.execution.arrow.pyspark.validateSchema.enabled": True,
+            }
+        ):
+            for value in ["id", "nullif(id, 1)"]:
+                df = self.spark.range(1).selectExpr(
+                    f"object('a', {value}) AS o", f"object('a', {value}) AS s"
+                )
+                schema = "o object<a: long>, s struct<a: long>"
+                for func in [lambda it: it, rebuild]:
+                    with self.subTest(value=value, func=func.__name__):
+                        self.assertEqual(
+                            df.mapInArrow(func, schema).collect(), [Row(o=Row(a=0), s=Row(a=0))]
+                        )
+                with self.assertRaisesRegex(Exception, "ARROW_TYPE_MISMATCH"):
+                    df.mapInArrow(lambda it: it, "o object<b: long>, s struct<a: long>").collect()
 
     @unittest.skipIf(is_remote_only(), "Requires JVM access")
     def test_map_in_arrow_with_logging(self):
