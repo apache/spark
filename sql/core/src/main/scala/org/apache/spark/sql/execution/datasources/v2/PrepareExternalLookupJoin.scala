@@ -19,8 +19,8 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import scala.annotation.tailrec
 import scala.collection.mutable
-import scala.util.Try
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap,
   AttributeSet, Coalesce, EqualNullSafe, EqualTo, Expression, ExprUtils,
   ExternalUserDefinedFunction, KnownNotNull, Literal, NamedExpression, PredicateHelper, PythonUDF}
@@ -94,7 +94,11 @@ object PrepareExternalLookupJoin extends Rule[LogicalPlan] with PredicateHelper
           val value = if (attr.nullable) {
             nullValue
           } else {
-            Try(Literal.default(attr.dataType)).getOrElse(KnownNotNull(nullValue))
+            try Literal.default(attr.dataType) catch {
+              // Literal.default fails with an internal error for a type without a default value.
+              case e: SparkException if e.getCondition == "INTERNAL_ERROR" =>
+                KnownNotNull(nullValue)
+            }
           }
           Alias(value, attr.name)(attr.exprId, explicitMetadata = Some(attr.metadata))
         }

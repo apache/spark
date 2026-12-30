@@ -5221,6 +5221,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
 
   test("both analyzers run the external lookup join check") {
     // The single-pass analyzer runs its own list of checks, so the check must be in both lists.
+    // It does not yet resolve a DataSourceV2Relation or a streaming relation (see
+    // ExplicitlyUnsupportedResolverFeature.OPERATORS), so no lookup join reaches it yet, and this
+    // checks the lists.
     val analyzer = spark.sessionState.analyzer
     assert(analyzer.extendedCheckRules.contains(CheckExternalLookupJoin))
     assert(analyzer.singlePassExtendedResolutionChecks.contains(CheckExternalLookupJoin))
