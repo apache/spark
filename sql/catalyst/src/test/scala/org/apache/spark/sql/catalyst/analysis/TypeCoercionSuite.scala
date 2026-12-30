@@ -52,6 +52,8 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
 
   protected def dateTimeOperationsRule: TypeCoercionRule
 
+  protected def typeCoercion: TypeCoercionBase
+
   protected def shouldCast(from: DataType, to: AbstractDataType, expected: DataType): Unit = {
     // Check default value
     val castDefault = implicitCast(default(from), to)
@@ -757,6 +759,211 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
       assert(mismatch.checkInputDataTypes().isFailure)
     }
   }
+
+  test("SPARK-62177: OBJECT values get a common type") {
+    def obj(name: String, dataType: DataType, nullable: Boolean = false): SqlObjectType =
+      SqlObjectType(Array(StructField(name, dataType, nullable)))
+    def lit(dataType: DataType): Expression = Literal.create(null, dataType)
+
+    val functions = typeCoercion.FunctionArgumentConversion
+    // Each expression with the common type of its two arguments.
+    val expressions =
+      Seq[(TypeCoercionRule, (Expression, Expression) => Expression, Expression => DataType)](
+        (functions, (l, r) => Coalesce(Seq(l, r)), _.dataType),
+        (functions, (l, r) => CreateArray(Seq(l, r)),
+          _.dataType.asInstanceOf[ArrayType].elementType),
+        (functions, (l, r) => CreateMap(Seq(Literal(1), l, Literal(2), r)),
+          _.dataType.asInstanceOf[MapType].valueType),
+        (functions, (l, r) => Concat(Seq(CreateArray(Seq(l)), CreateArray(Seq(r)))),
+          _.dataType.asInstanceOf[ArrayType].elementType),
+        (functions, (l, r) => Greatest(Seq(l, r)), _.dataType),
+        (functions, (l, r) => Least(Seq(l, r)), _.dataType),
+        (typeCoercion.CaseWhenCoercion,
+          (l, r) => CaseWhen(Seq(Literal(true) -> l), Some(r)), _.dataType),
+        (typeCoercion.IfCoercion, (l, r) => If(Literal(true), l, r), _.dataType))
+
+    def coerce(rule: TypeCoercionRule, e: Expression): Expression = {
+      val relation = LocalRelation(AttributeReference("a", IntegerType)())
+      rule(Project(Seq(Alias(e, "a")()), relation)).expressions.head.children.head
+    }
+
+    def checkCommonType(left: DataType, right: DataType, expected: DataType): Unit = {
+      expressions.foreach { case (rule, build, commonType) =>
+        val coerced = coerce(rule, build(lit(left), lit(right)))
+        withClue(s"$coerced: ") {
+          assert(commonType(coerced) === expected)
+          assert(coerced.children.forall(_.resolved))
+          // Nothing is cast if only the nullability differs.
+          assert(coerced.exists(_.isInstanceOf[Cast]) ===
+            !DataTypeUtils.sameTypeAsNullable(left, right))
+          assert(coerce(rule, coerced) == coerced)
+        }
+      }
+    }
+
+    def checkNoCommonType(left: DataType, right: DataType): Unit = {
+      expressions.foreach { case (rule, build, _) =>
+        val e = build(lit(left), lit(right))
+        assert(coerce(rule, e) == e)
+        assert(e.checkInputDataTypes().isFailure)
+      }
+    }
+
+    val int = obj("a", IntegerType)
+    val nullableInt = obj("a", IntegerType, nullable = true)
+    val nullableLong = obj("a", LongType, nullable = true)
+    val wrappers = Seq[DataType => DataType](
+      identity,
+      obj("n", _),
+      ArrayType(_, containsNull = false),
+      MapType(StringType, _, valueContainsNull = false),
+      MapType(_, StringType, valueContainsNull = false),
+      dt => StructType(Array(StructField("n", dt, nullable = false))),
+      dt => obj("n", ArrayType(StructType(Array(StructField("n", dt, nullable = false))))))
+    wrappers.foreach { wrap =>
+      checkCommonType(wrap(int), wrap(nullableInt), wrap(nullableInt))
+      checkCommonType(wrap(nullableInt), wrap(int), wrap(nullableInt))
+      checkCommonType(wrap(int), wrap(nullableLong), wrap(nullableLong))
+      checkCommonType(wrap(nullableLong), wrap(int), wrap(nullableLong))
+      checkCommonType(wrap(int), wrap(obj("a", LongType)), wrap(obj("a", LongType)))
+      checkNoCommonType(wrap(int), wrap(obj("b", IntegerType)))
+      checkNoCommonType(wrap(int), wrap(obj("a", DateType)))
+      checkNoCommonType(wrap(int), wrap(StructType(int.fields)))
+    }
+
+    val ab = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", IntegerType)))
+    checkNoCommonType(ab, SqlObjectType(ab.fields.reverse))
+    checkNoCommonType(ab, int)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkCommonType(obj("A", IntegerType), obj("a", LongType), obj("A", LongType))
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkNoCommonType(obj("A", IntegerType), obj("a", LongType))
+    }
+    // The names match by position if the case is ignored, but they are in another order.
+    val upperLower =
+      SqlObjectType(Array(StructField("A", IntegerType), StructField("a", IntegerType)))
+    val lowerUpper = SqlObjectType(upperLower.fields.reverse)
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        wrappers.foreach(wrap => checkNoCommonType(wrap(upperLower), wrap(lowerUpper)))
+        Seq[Expression](
+          In(lit(upperLower), Seq(lit(lowerUpper))),
+          EqualTo(lit(upperLower), lit(lowerUpper)),
+          LessThan(lit(ArrayType(upperLower)), lit(ArrayType(lowerUpper))),
+          ArrayContains(lit(ArrayType(upperLower)), lit(lowerUpper)),
+          GetMapValue(lit(MapType(upperLower, IntegerType)), lit(lowerUpper)),
+          Lag(lit(upperLower), Literal(1), lit(lowerUpper), ignoreNulls = false)
+        ).foreach { e =>
+          Seq(typeCoercion.InConversion, functions, implicitTypeCastsRule).foreach { rule =>
+            assert(coerce(rule, e) == e)
+          }
+          assert(e.checkInputDataTypes().isFailure, e)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62177: type checks ignore the nullability of OBJECT attributes") {
+    def obj(dataType: DataType, nullable: Boolean): SqlObjectType =
+      SqlObjectType(Array(StructField("a", dataType, nullable)))
+    def lit(dataType: DataType): Expression = Literal.create(null, dataType)
+    def array(dataType: DataType): Expression = lit(ArrayType(dataType, containsNull = false))
+    def map(keyType: DataType): Expression = lit(MapType(keyType, IntegerType))
+    def lambda(dataType: DataType): Expression = LambdaFunction(lit(dataType), Nil)
+
+    val expressions = Seq[(DataType, DataType) => Expression](
+      (l, r) => ArraysOverlap(array(l), array(r)),
+      (l, r) => MapContainsKey(map(l), lit(r)),
+      (l, r) => ArrayContains(array(l), lit(r)),
+      (l, r) => ArrayBinarySearch(array(l), lit(r)),
+      (l, r) => ArrayAppend(array(l), lit(r)),
+      (l, r) => ArrayPosition(array(l), lit(r)),
+      (l, r) => ElementAt(map(l), lit(r)),
+      (l, r) => ArrayRemove(array(l), lit(r)),
+      (l, r) => ArrayInsert(array(l), Literal(1), lit(r), legacyNegativeIndex = false),
+      (l, r) => MapZipWith(map(l), map(r), lambda(IntegerType)),
+      (l, r) => ArrayAggregate(array(IntegerType), lit(l), lambda(r), LambdaFunction.identity),
+      (l, r) => GetMapValue(map(l), lit(r)),
+      (l, r) => Lag(lit(l), Literal(1), lit(r), ignoreNulls = false),
+      (l, r) => In(lit(l), Seq(lit(r))),
+      (l, r) => InSubquery(
+        Seq(lit(l)), ListQuery(LocalRelation(AttributeReference("o", r)()), numCols = 1)))
+    val (notNull, nullable) = (obj(IntegerType, false), obj(IntegerType, true))
+    val rejected = expressions.flatMap(e => Seq(e(notNull, nullable), e(nullable, notNull)))
+      .filter(_.checkInputDataTypes().isFailure)
+    assert(rejected.isEmpty)
+    val accepted = expressions.map(_(notNull, obj(LongType, false)))
+      .filter(_.checkInputDataTypes().isSuccess)
+    assert(accepted.isEmpty)
+  }
+
+  test("SPARK-62177: the key in a map lookup and the map get a common OBJECT type") {
+    def obj(dataType: DataType, nullable: Boolean = false): SqlObjectType =
+      SqlObjectType(Array(StructField("a", dataType, nullable)))
+    def lit(dataType: DataType): Expression = Literal.create(null, dataType)
+    def map(keyType: DataType): MapType = MapType(keyType, IntegerType)
+    val (int, long) = (obj(IntegerType), obj(LongType))
+    ruleTest(implicitTypeCastsRule,
+      GetMapValue(lit(map(int)), lit(long)), GetMapValue(Cast(lit(map(int)), map(long)), lit(long)))
+    ruleTest(implicitTypeCastsRule,
+      GetMapValue(lit(map(long)), lit(int)), GetMapValue(lit(map(long)), Cast(lit(int), long)))
+    // A difference only in nullability needs no cast.
+    val nullable = obj(IntegerType, nullable = true)
+    Seq(int -> nullable, nullable -> int).foreach { case (mapKey, key) =>
+      val lookup = GetMapValue(lit(map(mapKey)), lit(key))
+      ruleTest(implicitTypeCastsRule, lookup, lookup)
+      assert(lookup.checkInputDataTypes().isSuccess)
+    }
+    // As for the array functions, the common type of INT and FLOAT is FLOAT in ANSI mode, too.
+    val float = obj(FloatType)
+    ruleTest(implicitTypeCastsRule, GetMapValue(lit(map(int)), lit(float)),
+      GetMapValue(Cast(lit(map(int)), map(float)), lit(float)))
+    ruleTest(implicitTypeCastsRule, GetMapValue(lit(map(float)), lit(int)),
+      GetMapValue(lit(map(float)), Cast(lit(int), float)))
+  }
+
+  test("SPARK-62177: IN and array functions with OBJECT values") {
+    def obj(dataType: DataType, nullable: Boolean = false): SqlObjectType =
+      SqlObjectType(Array(StructField("a", dataType, nullable)))
+    def lit(dataType: DataType): Expression = Literal.create(null, dataType)
+    def array(dataType: DataType): Expression = lit(ArrayType(dataType, containsNull = false))
+    val (int, long) = (obj(IntegerType), obj(LongType))
+    val float = obj(FloatType)
+    val nullableInt = obj(IntegerType, nullable = true)
+
+    val in = typeCoercion.InConversion
+    ruleTest(in, In(lit(int), Seq(lit(long))), In(Cast(lit(int), long), Seq(lit(long))))
+    ruleTest(in, In(lit(int), Seq(lit(nullableInt))), In(lit(int), Seq(lit(nullableInt))))
+    assert(In(lit(int), Seq(lit(nullableInt))).checkInputDataTypes().isSuccess)
+    assert(In(lit(int), Seq(lit(long))).checkInputDataTypes().isFailure)
+
+    Seq[(Expression, Expression) => Expression](
+      ArrayContains(_, _), ArrayPosition(_, _), ArrayRemove(_, _), ArrayAppend(_, _),
+      ArrayPrepend(_, _), ArrayInsert(_, Literal(1), _, legacyNegativeIndex = false)
+    ).foreach { f =>
+      ruleTest(implicitTypeCastsRule,
+        f(array(int), lit(long)), f(Cast(array(int), ArrayType(long, false)), lit(long)))
+      ruleTest(implicitTypeCastsRule,
+        f(array(long), lit(int)), f(array(long), Cast(lit(int), long)))
+      // These functions widen an integral type and FLOAT to FLOAT, also in ANSI mode.
+      Seq(ByteType, ShortType, IntegerType, LongType).map(obj(_)).foreach { integral =>
+        ruleTest(implicitTypeCastsRule, f(array(integral), lit(float)),
+          f(Cast(array(integral), ArrayType(float, false)), lit(float)))
+        ruleTest(implicitTypeCastsRule,
+          f(array(float), lit(integral)), f(array(float), Cast(lit(integral), float)))
+      }
+      // A difference only in nullability needs no cast, which would copy the array for each row.
+      Seq(int -> nullableInt, nullableInt -> int).foreach { case (element, value) =>
+        val differs = f(array(element), lit(value))
+        ruleTest(implicitTypeCastsRule, differs, differs)
+        assert(differs.checkInputDataTypes().isSuccess)
+      }
+      val mismatch = f(array(int), lit(StructType(int.fields)))
+      ruleTest(implicitTypeCastsRule, mismatch, mismatch)
+      assert(mismatch.checkInputDataTypes().isFailure)
+    }
+  }
 }
 
 class TypeCoercionSuite extends TypeCoercionSuiteBase {
@@ -796,6 +1003,8 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
     TypeCoercion.ImplicitTypeCasts
 
   override def dateTimeOperationsRule: TypeCoercionRule = TypeCoercion.DateTimeOperations
+
+  override protected def typeCoercion: TypeCoercionBase = TypeCoercion
 
   private def checkWidenType(
       widenFunc: (DataType, DataType) => Option[DataType],
@@ -2023,9 +2232,6 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
     assert(widened.resolved)
     assert(widened.expressions.isEmpty && widened.children.last == withInt.children.last)
     assert(widened.children.head.output.head.dataType === withComment)
-
-    // Other expressions do not convert between OBJECT types.
-    assert(TypeCoercion.findWiderTypeForTwo(int, nullableInt).isEmpty)
   }
 
   test("SPARK-62176: WidenSetOperationTypes for STRUCTs with different names around an OBJECT") {

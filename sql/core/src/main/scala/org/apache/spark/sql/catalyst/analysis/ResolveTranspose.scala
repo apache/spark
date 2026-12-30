@@ -150,7 +150,7 @@ class ResolveTranspose(sparkSession: SparkSession) extends Rule[LogicalPlan] {
       val nonIndexTypes = nonIndexColumns.map(_.dataType)
       val commonType = leastCommonType(nonIndexTypes)
       val nonIndexColumnsAsLCT = nonIndexColumns.map { attr =>
-        Alias(Cast(attr, commonType), attr.name)()
+        Alias(Cast.toCommonType(attr, commonType), attr.name)()
       }
 
       // Exclude nulls and sort index column values, and collect the casted frame

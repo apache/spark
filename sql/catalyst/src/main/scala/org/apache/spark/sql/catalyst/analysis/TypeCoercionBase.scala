@@ -54,7 +54,7 @@ import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
 import org.apache.spark.sql.errors.DataTypeErrors.cannotMergeIncompatibleDataTypesError
-import org.apache.spark.sql.types.{DataType, Metadata, NullType, SqlObjectType, StructType}
+import org.apache.spark.sql.types.{DataType, Metadata, NullType, StructType}
 
 abstract class TypeCoercionBase extends TypeCoercionHelper {
 
@@ -293,41 +293,15 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       }
     }
 
-    private[analysis] def hasObject(dataType: DataType): Boolean =
-      dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
-
     /**
-     * The common type of two columns of a set operation. Two OBJECTs, also nested ones, have one
-     * if their attributes have the same names in the same order, and it is found like the one of
-     * two STRUCTs: attribute by attribute, and nullable if either side is. `findWiderTypeForTwo`
-     * does not convert OBJECTs, as other expressions do not support that yet (SPARK-62177).
-     */
-    private[analysis] def findWiderColumnType(left: DataType, right: DataType): Option[DataType] = {
-      (left, right) match {
-        case (SqlObjectType(l), SqlObjectType(r)) =>
-          // Names that only match by ignoring the case can belong to attributes at other positions.
-          if (Cast.haveSameNamesInOrder(l, r, conf.caseSensitiveAnalysis)) {
-            findTypeForComplex(StructType(l), StructType(r), findWiderColumnType).collect {
-              case StructType(fields) => SqlObjectType(fields)
-            }
-          } else {
-            None
-          }
-        case _ =>
-          findWiderTypeForTwo(left, right)
-            .orElse(findTypeForComplex(left, right, findWiderColumnType))
-      }
-    }
-
-    /**
-     * Like `findWiderColumnType`, but for a UNION, which also accepts STRUCTs with different field
+     * Like `findWiderTypeForTwo`, but for a UNION, which also accepts STRUCTs with different field
      * names if `left` contains an OBJECT and nothing but nullability has to be widened. It uses the
      * names of the first one.
      */
     private[analysis] def findWiderUnionColumnType(
         left: DataType,
         right: DataType): Option[DataType] = {
-      findWiderColumnType(left, right).orElse {
+      findWiderTypeForTwo(left, right).orElse {
         Option.when(hasObject(left) && Union.areTypesCompatible(left, right)) {
           StructType.unionLikeMerge(left, right)
         }
@@ -342,15 +316,6 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
     private[analysis] def isRecursiveCteType(widerType: DataType, anchorType: DataType): Boolean =
       widerType == anchorType ||
         (hasObject(anchorType) && Union.areTypesCompatible(widerType, anchorType))
-
-    /** Casts a column to the common type. */
-    private[analysis] def castColumn(column: Attribute, dataType: DataType): Cast = {
-      val cast = Cast(column, dataType, Some(conf.sessionLocalTimeZone))
-      if (hasObject(dataType)) {
-        cast.setTagValue(Cast.OBJECT_COMPARISON, ())
-      }
-      cast
-    }
 
     /**
      * The metadata to keep on the cast of a column. A cast of a column with an OBJECT that changes
@@ -405,11 +370,9 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
 
       // For the attrIndex-th attribute, find the widest type
       val types = children.map(_.output(attrIndex).dataType)
-      val widenTypeOpt = if (types.exists(hasObject)) {
+      val widenTypeOpt = if (isUnion && types.exists(hasObject)) {
         types.foldLeft[Option[DataType]](Some(NullType)) { (widened, dataType) =>
-          widened.flatMap { w =>
-            if (isUnion) findWiderUnionColumnType(w, dataType) else findWiderColumnType(w, dataType)
-          }
+          widened.flatMap(findWiderUnionColumnType(_, dataType))
         }
       } else {
         findWiderCommonType(types)
@@ -436,7 +399,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
             if hasObject(dt) && DataType.equalsIgnoreFieldMetadata(e.dataType, dt) => e
         case (e, Some(dt)) if e.dataType != dt =>
           changed = true
-          Alias(castColumn(e, dt), e.name)(explicitMetadata = castMetadata(e, dt, isUnion))
+          Alias(Cast.toCommonType(e, dt, Some(conf.sessionLocalTimeZone)), e.name)(
+            explicitMetadata = castMetadata(e, dt, isUnion))
         case (e, _) => e
       }
       if (changed) {
