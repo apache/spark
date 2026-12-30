@@ -18,12 +18,13 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, MetadataAttribute}
-import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Cast, Expression, GetStructField, MetadataAttribute}
+import org.apache.spark.sql.catalyst.expressions.objects.{AssertNestedNotNull, AssertNotNull}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, DeleteAction, InsertAction, MergeAction, UpdateAction}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig.AnsiStoreAssignmentCastCheck
+import org.apache.spark.sql.types.{DataType, SqlObjectType}
 
 /** Assignment validation and value conversion for UPDATE and MERGE actions. */
 private[sql] object RowLevelAssignmentResolution {
@@ -44,8 +45,17 @@ private[sql] object RowLevelAssignmentResolution {
       assignment.value
     }
     val casted = if (assignment.key.dataType != nullHandled.dataType) {
-      val cast = Cast(nullHandled, assignment.key.dataType, ansiEnabled = true)
-      Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, SQLConf.get)
+      def castTo(dataType: DataType): Cast = {
+        val cast = Cast(nullHandled, dataType, ansiEnabled = true)
+        Cast.tagAssignment(cast, Cast.BY_TABLE_INSERTION, SQLConf.get)
+      }
+      val keyType = assignment.key.dataType
+      if (keyType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+        // Only an actual NULL in a NOT NULL attribute fails.
+        AssertNestedNotNull.assign(keyType, columnPath(assignment.key))(castTo)
+      } else {
+        castTo(keyType)
+      }
     } else {
       nullHandled
     }
@@ -62,6 +72,12 @@ private[sql] object RowLevelAssignmentResolution {
       case a: AttributeReference => CharVarcharUtils.cleanAttrMetadata(a)
     }
     Assignment(cleanedKey, finalValue)
+  }
+
+  private def columnPath(key: Expression): Seq[String] = key match {
+    case a: Attribute => Seq(a.name)
+    case g: GetStructField => columnPath(g.child) :+ g.extractFieldName
+    case _ => Nil
   }
 
   def alignActions(

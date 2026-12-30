@@ -4429,31 +4429,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-CREATE TEMPORARY FUNCTION object_return_nullable()
-  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT))
--- !query schema
-struct<>
--- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"object(a, CAST(NULL AS INT))\"",
-    "srcType" : "\"OBJECT<a: INT>\"",
-    "targetType" : "\"OBJECT<a: INT NOT NULL>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 121,
-    "fragment" : "CREATE TEMPORARY FUNCTION object_return_nullable()\n  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT))"
-  } ]
-}
-
-
--- !query
 CREATE TEMPORARY FUNCTION object_return_struct()
   RETURNS OBJECT<a INT> RETURN named_struct('a', 1)
 -- !query schema
@@ -4503,6 +4478,38 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "fragment" : "CREATE TEMPORARY FUNCTION struct_return_object()\n  RETURNS STRUCT<a: INT> RETURN object('a', 1)"
   } ]
 }
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_nullable()
+  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT object_return_nullable()
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nobject_return_nullable\na\n"
+  }
+}
+
+
+-- !query
+DROP TEMPORARY FUNCTION object_return_nullable
+-- !query schema
+struct<>
+-- !query output
+
 
 
 -- !query
