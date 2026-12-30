@@ -19,6 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.{SparkConf, SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRowLevelOperationTableCatalog}
 import org.apache.spark.sql.functions.col
@@ -283,7 +284,9 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
   }
 
   /** Checks that only a user CAST converts the value `o` to `target`, with the given result. */
-  private def checkNeedsUserCast(o: String, target: String, result: Row): Unit = {
+  private def checkNeedsUserCast(
+      o: String, target: String, result: Row, modifier: String = ""): Unit = {
+    val cast = s"CAST($o AS $target$modifier)"
     def assertFails(query: String): Unit = {
       withClue(query)(intercept[AnalysisException](sql(query).collect()))
     }
@@ -291,15 +294,15 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       assertFails(s"DECLARE x $target = $o")
       sql(s"DECLARE x $target")
       assertFails(s"SET VAR x = $o")
-      sql(s"SET VAR x = CAST($o AS $target)")
+      sql(s"SET VAR x = $cast")
       checkAnswer(sql("SELECT x"), Row(result))
       assertFails(s"SELECT x = $o")
-      checkAnswer(sql(s"SELECT x = CAST($o AS $target)"), Row(true))
+      checkAnswer(sql(s"SELECT x = $cast"), Row(true))
     }
     withUserDefinedFunction("f" -> false) {
       sql(s"CREATE FUNCTION f(o $target) RETURNS $target RETURN o")
       assertFails(s"SELECT f($o)")
-      checkAnswer(sql(s"SELECT f(CAST($o AS $target))"), Row(result))
+      checkAnswer(sql(s"SELECT f($cast)"), Row(result))
     }
     def fetch(value: String): String =
       s"""BEGIN
@@ -311,18 +314,18 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
          |END""".stripMargin
     withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
       assertFails(fetch(o))
-      checkAnswer(sql(fetch(s"CAST($o AS $target)")), Row(result))
+      checkAnswer(sql(fetch(s"$cast")), Row(result))
     }
     withTable("testcat.t") {
       sql(s"CREATE TABLE testcat.t (o $target) USING foo")
       assertFails(s"INSERT INTO testcat.t SELECT $o")
-      sql(s"INSERT INTO testcat.t SELECT CAST($o AS $target)")
+      sql(s"INSERT INTO testcat.t SELECT $cast")
       checkAnswer(spark.table("testcat.t"), Row(result))
     }
     Seq("UNION ALL", "INTERSECT", "EXCEPT").foreach { setOperation =>
-      assertFails(s"SELECT $o $setOperation SELECT CAST($o AS $target)")
+      assertFails(s"SELECT $o $setOperation SELECT $cast")
     }
-    assertFails(s"SELECT coalesce($o, CAST($o AS $target))")
+    assertFails(s"SELECT coalesce($o, $cast)")
     withSQLConf(
         "spark.sql.catalog.rowcat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
       withTable("rowcat.t") {
@@ -335,7 +338,7 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           sql("DELETE FROM rowcat.t")
           sql("INSERT INTO rowcat.t VALUES (1, NULL)")
           assertFails(statement(o))
-          sql(statement(s"CAST($o AS $target)"))
+          sql(statement(s"$cast"))
           checkAnswer(sql("SELECT o FROM rowcat.t"), Row(result))
         }
       }
@@ -1011,6 +1014,260 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     ).foreach { case (dataType, value, withAnsi, withoutAnsi) =>
       assert(suggestion(dataType, value, ansi = true) === withAnsi, s"$value to $dataType")
       assert(suggestion(dataType, value, ansi = false) === withoutAnsi, s"$value to $dataType")
+    }
+  }
+
+  test("SPARK-62172: ADD FIELDS adds attributes that are NULL to an OBJECT") {
+    // Each value with its result, for a STRUCT and an OBJECT `v`.
+    val values = Seq(
+      "CAST(v AS OBJECT<x INT, b INT, y STRING, a BIGINT> ADD FIELDS)" -> Row(null, 2, null, 1L),
+      "TRY_CAST(v AS OBJECT<x INT, b INT, y STRING, a BIGINT> ADD FIELDS)" ->
+        Row(null, 2, null, 1L),
+      "CAST(v AS OBJECT<B INT, A INT> ADD FIELDS)" -> Row(2, 1),
+      "CAST(v AS OBJECT<a INT, b INT, x INT> ADD FIELDS).b" -> 2,
+      "CAST(v AS OBJECT<a INT, b INT, x INT> ADD FIELDS).x" -> null,
+      "CAST(IF(id = 1, NULL, v) AS OBJECT<a INT, b INT, x INT> ADD FIELDS)" -> null,
+      "CAST(NULL AS OBJECT<a INT> ADD FIELDS)" -> null,
+      "CAST(object() AS OBJECT<a INT, b STRUCT<c: INT>> ADD FIELDS)" -> Row(null, null),
+      // The new attributes themselves have no values that could violate NOT NULL.
+      "CAST(v AS OBJECT<o OBJECT<c INT NOT NULL>, a INT NOT NULL, b STRING> ADD FIELDS)" ->
+        Row(null, 1, "2"),
+      // Every OBJECT in the target can get new attributes.
+      "CAST(object('v', v) AS OBJECT<v OBJECT<x INT, b INT, a INT>, y INT> ADD FIELDS)" ->
+        Row(Row(null, 2, 1), null),
+      "CAST(object('l', array(v, NULL)) AS OBJECT<l ARRAY<OBJECT<b INT, x INT, a INT>>> " +
+        "ADD FIELDS)" -> Row(Seq(Row(2, null, 1), null)),
+      "CAST(object('m', map('k', v)) AS OBJECT<m MAP<STRING, OBJECT<b INT, x INT, a INT>>> " +
+        "ADD FIELDS)" -> Row(Map("k" -> Row(2, null, 1))),
+      "map_entries(CAST(object('m', map(v, 1)) " +
+        "AS OBJECT<m MAP<OBJECT<b INT, x INT, a INT>, INT>> ADD FIELDS).m)" ->
+        Seq(Row(Row(2, null, 1), 1)),
+      "CAST(object('s', named_struct('f', v)) " +
+        "AS OBJECT<s STRUCT<g: OBJECT<b INT, x INT, a INT>>> ADD FIELDS)" ->
+        Row(Row(Row(2, null, 1))),
+      "CAST(CAST(v AS OBJECT<a INT, b INT, x INT> ADD FIELDS) " +
+        "AS OBJECT<x INT, y INT, a INT, b INT> ADD FIELDS)" -> Row(null, null, 1, 2))
+    Seq("named_struct", "object").foreach { value =>
+      checkInAllModes(
+        values, s"(SELECT id, $value('a', CAST(id AS INT), 'b', string(id + 1)) AS v " +
+          "FROM range(1, 2))")
+    }
+    checkInAllModes(
+      Seq(
+        "TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<c INT, b INT, a INT> ADD FIELDS)" ->
+          Row(null, 2, null),
+        "TRY_CAST(object('a', id + 1000) AS OBJECT<b INT, a TINYINT NOT NULL> ADD FIELDS)" -> null),
+      "range(1)")
+    // The TRY_CAST can only be NULL if the conversion of `a` can fail.
+    Seq("BIGINT" -> false, "TINYINT" -> true).foreach { case (dt, nullable) =>
+      val df = sql(s"SELECT TRY_CAST(object('a', id) AS OBJECT<b INT, a $dt NOT NULL> " +
+        "ADD FIELDS) FROM range(1)")
+      assert(df.schema.head.nullable === nullable, dt)
+    }
+  }
+
+  test("SPARK-62172: ADD FIELDS keeps every attribute and needs nullable new ones") {
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi, SQLConf.CASE_SENSITIVE.key -> "false") {
+        Seq(
+          "CAST(object('a', 1, 'b', 2) AS OBJECT<a INT> ADD FIELDS)",
+          "CAST(object('a', 1, 'b', 2) AS OBJECT<a INT, c INT> ADD FIELDS)",
+          "CAST(object('a', 1, 'b', 2) AS OBJECT<a INT, c INT, d INT> ADD FIELDS)",
+          "CAST(named_struct('a', 1, 'b', 2) AS OBJECT<a INT, c INT, d INT> ADD FIELDS)",
+          "CAST(struct(1, 2) AS OBJECT<a INT, b INT, c INT> ADD FIELDS)",
+          "CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT, c INT> ADD FIELDS)",
+          "CAST(named_struct('a', 1, 'A', 2) AS OBJECT<a INT, b INT, c INT> ADD FIELDS)",
+          "CAST(object('a', 1, 'b', 2) AS OBJECT<a INT, c INT NOT NULL> ADD FIELDS)",
+          "CAST(object('a', nullif(1, 2)) AS OBJECT<a INT NOT NULL, b INT> ADD FIELDS)",
+          // Without the modifier, the cast fails because the source has no attribute `b`,
+          // not because `b` is NOT NULL.
+          "CAST(object('a', 1) AS OBJECT<a INT, b INT NOT NULL>)",
+          "CAST(object('a', array(1)) AS OBJECT<a INT, b INT> ADD FIELDS)",
+          "CAST(object('s', named_struct('a', 1)) AS OBJECT<s STRUCT<a: INT, b: INT>> ADD FIELDS)",
+          "CAST(parse_json('{}') AS OBJECT<a INT> ADD FIELDS)",
+          "CAST(1 AS OBJECT<a INT> ADD FIELDS)").foreach { cast =>
+          assertCastFails(s"SELECT $cast")
+          assertCastFails(s"SELECT TRY_$cast")
+        }
+      }
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // As without the modifier, the error suggests a TRY_CAST if that works.
+      val cast = "CAST(object('a', 1) AS OBJECT<a BINARY, b INT> ADD FIELDS)"
+      val e = intercept[AnalysisException](sql(s"SELECT $cast"))
+      assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION")
+      assert(e.getMessageParameters.get("functionNames") === "`try_cast`")
+      sql(s"SELECT TRY_$cast").collect()
+    }
+  }
+
+  test("SPARK-62172: the error for a new attribute that is NOT NULL names it") {
+    val target = "OBJECT<a INT, b INT NOT NULL>"
+    val casts = Seq(
+      s"CAST(object('a', 1) AS $target ADD FIELDS)" -> "`b`",
+      s"CAST(named_struct('a', 1) AS $target ADD FIELDS)" -> "`b`",
+      s"CAST(object('n', object('a', 1)) AS OBJECT<n $target> ADD FIELDS)" -> "`n`.`b`",
+      s"CAST(object('l', array(object('a', 1))) AS OBJECT<l ARRAY<$target>> ADD FIELDS)" ->
+        "`l`.`element`.`b`",
+      s"CAST(object('m', map(1, object('a', 1))) AS OBJECT<m MAP<INT, $target>> ADD FIELDS)" ->
+        "`m`.`value`.`b`")
+    for {
+      (cast, attribute) <- casts
+      prefix <- Seq("", "TRY_")
+      ansi <- Seq("true", "false")
+      singlePass <- Seq("true", "false")
+    } withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> ansi,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+      val e = intercept[AnalysisException](sql(s"SELECT $prefix$cast"))
+      assert(e.getCondition === "DATATYPE_MISMATCH.OBJECT_ADD_FIELD_NOT_NULLABLE", cast)
+      assert(e.getMessageParameters.get("attributeName") === attribute, cast)
+      assert(e.getMessage.contains(s"Remove NOT NULL from $attribute."), cast)
+    }
+  }
+
+  test("SPARK-62172: only a user CAST with ADD FIELDS adds attributes") {
+    checkNeedsUserCast(
+      "object('a', 1)", "OBJECT<b INT, a INT>", Row(null, 1), modifier = " ADD FIELDS")
+    checkNeedsUserCast(
+      "named_struct('a', 1)", "OBJECT<b INT, a INT>", Row(null, 1), modifier = " ADD FIELDS")
+  }
+
+  test("SPARK-62172: a CAST with ADD FIELDS is not equal to other casts") {
+    val o = "object('a', id % 2)"
+    val adding = s"CAST($o AS OBJECT<b INT, a BIGINT> ADD FIELDS)"
+    checkAnswer(
+      sql(s"SELECT $adding, count(*) FROM range(4) GROUP BY $adding"),
+      Seq(Row(Row(null, 0L), 2L), Row(Row(null, 1L), 2L)))
+    checkAnswer(sql(s"SELECT count(DISTINCT $adding), sum(DISTINCT id) FROM range(4)"), Row(2, 6))
+    val e = intercept[AnalysisException](sql(
+      s"""SELECT CAST($o AS OBJECT<a INT>), count(*) FROM range(4)
+         |GROUP BY CAST($o AS OBJECT<a INT> ADD FIELDS)""".stripMargin))
+    assert(e.getCondition === "MISSING_AGGREGATION")
+    val name = "CAST(object(a, id) AS OBJECT<b: INT, a: INT> ADD FIELDS)"
+    assert(sql("SELECT CAST(object('a', id) AS OBJECT<b INT, a INT> ADD FIELDS) FROM range(1)")
+      .columns === Array(name))
+  }
+
+  test("SPARK-62172: ADD FIELDS reads a UNION of STRUCTs with other field names") {
+    def query(filter: String): DataFrame = sql(
+      s"""SELECT CAST(s AS OBJECT<b BIGINT, x INT, a BIGINT> ADD FIELDS) FROM (
+         |  SELECT named_struct('a', id, 'b', id + 1) AS s FROM range(1) WHERE $filter
+         |  UNION ALL SELECT named_struct('b', id + 10, 'x', id + 20) FROM range(1))
+         |""".stripMargin)
+    checkAnswer(query("true"), Seq(Row(Row(1, null, 0)), Row(Row(20, null, 10))))
+    checkAnswer(query("false"), Row(Row(20, null, 10)))
+  }
+
+  test("SPARK-62172: ADD FIELDS to an OBJECT whose generated code is split") {
+    val names = (0 until 150).map(i => s"c$i")
+    // Every third attribute is new.
+    val value = names.zipWithIndex.collect { case (n, i) if i % 3 != 0 => s"'$n', id + $i" }
+      .mkString("object(", ", ", ")")
+    val target = names.reverse.map(n => s"$n STRING").mkString("OBJECT<", ", ", ">")
+    def expected(id: Int): Row = Row(Row.fromSeq(
+      names.indices.reverse.map(i => if (i % 3 == 0) null else (id + i).toString)))
+    Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+      withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+          SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1000",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString) {
+        checkAnswer(
+          sql(s"SELECT CAST($value AS $target ADD FIELDS) FROM range(2)"),
+          Seq(expected(0), expected(1)))
+      }
+    }
+  }
+
+  test("SPARK-62172: ADD FIELDS keeps its case sensitivity in both analyzers and in stored code") {
+    val casts = for (value <- Seq("object", "named_struct"); prefix <- Seq("", "TRY_")) yield {
+      s"${prefix}CAST($value('A', id) AS OBJECT<b INT, a INT> ADD FIELDS)"
+    }
+    casts.foreach { cast =>
+      Seq(true, false).foreach { singlePass =>
+        // `checkAnswer` does not work with the single-pass analyzer, so it only analyzes the query.
+        def analyze(caseSensitive: Boolean): DataFrame = withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+            SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString) {
+          sql(s"SELECT $cast AS o FROM range(1)")
+        }
+        checkAnswer(analyze(caseSensitive = false), Row(Row(null, 0)))
+        val e = intercept[AnalysisException](analyze(caseSensitive = true))
+        assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+      }
+      withView("v") {
+        withTempView("tv") {
+          withUserDefinedFunction("f" -> false) {
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+              sql(s"CREATE VIEW v AS SELECT $cast AS o FROM range(1)")
+              sql(s"CREATE TEMPORARY VIEW tv AS SELECT $cast AS o FROM range(1)")
+              sql(s"CREATE FUNCTION f(id BIGINT) RETURNS OBJECT<b INT, a INT> RETURN $cast")
+            }
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+              Seq("v", "tv").foreach(view => checkAnswer(spark.table(view), Row(Row(null, 0))))
+              checkAnswer(sql("SELECT f(id) FROM range(1)"), Row(Row(null, 0)))
+            }
+          }
+        }
+      }
+    }
+    // `a` is a new attribute next to `A`, also if the view is read under the other setting.
+    withTempView("tv") {
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql("CREATE TEMPORARY VIEW tv AS " +
+          "SELECT CAST(object('A', id) AS OBJECT<a INT, A INT> ADD FIELDS) AS o FROM range(1)")
+      }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        checkAnswer(spark.table("tv"), Row(Row(null, 0)))
+      }
+    }
+  }
+
+  test("SPARK-62172: constraints, generated columns and defaults with ADD FIELDS") {
+    withTable("testcat.t") {
+      sql(
+        """CREATE TABLE testcat.t (
+          |  o OBJECT<a INT>,
+          |  g OBJECT<b INT, a INT>
+          |    GENERATED ALWAYS AS (CAST(o AS OBJECT<b INT, a INT> ADD FIELDS)),
+          |  d OBJECT<b INT, a INT>
+          |    DEFAULT TRY_CAST(named_struct('a', '4') AS OBJECT<b INT, a INT> ADD FIELDS),
+          |  CONSTRAINT c CHECK (
+          |    to_json(CAST(o AS OBJECT<b INT, a INT> ADD FIELDS)) = '{"a":1}'))
+          |""".stripMargin)
+      sql("INSERT INTO testcat.t (o) VALUES (object('a', 1))")
+      checkAnswer(spark.table("testcat.t"), Row(Row(1), Row(null, 1), Row(null, 4)))
+      val e = intercept[SparkRuntimeException](
+        sql("INSERT INTO testcat.t (o) SELECT object('a', 2)").collect())
+      assert(e.getCondition === "CHECK_CONSTRAINT_VIOLATION")
+    }
+  }
+
+  test("SPARK-62172: collations in a CAST with ADD FIELDS") {
+    withView("v") {
+      // The default collation rebuilds the CAST with another type.
+      sql(
+        """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS SELECT
+          |  CAST(named_struct('a', 1, 'b', 'x') AS OBJECT<c STRING, b STRING, a INT> ADD FIELDS)
+          |  AS o""".stripMargin)
+      checkAnswer(
+        sql("SELECT o.b = 'X', o.c, typeof(o) FROM v"),
+        Row(true, null,
+          "object<c:string collate UTF8_LCASE,b:string collate UTF8_LCASE,a:int>"))
+    }
+  }
+
+  test("SPARK-62172: ADD FIELDS needs an OBJECT type, which must be enabled") {
+    Seq("STRUCT<a: INT, b: INT>", "ARRAY<OBJECT<a INT, b INT>>", "STRING").foreach { target =>
+      val e = intercept[ParseException](sql(s"SELECT CAST(object('a', 1) AS $target ADD FIELDS)"))
+      assert(e.getCondition === "INVALID_SQL_SYNTAX.CAST_MODIFIER_WITHOUT_OBJECT")
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val e = intercept[SparkException](
+        sql("SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT> ADD FIELDS)"))
+      assert(e.getCondition === "FEATURE_NOT_ENABLED")
     }
   }
 
