@@ -515,8 +515,7 @@ case class InSubquery(values: Seq[Expression], query: ListQuery)
           "rightColumns" -> query.childOutputs.map(toSQLExpr(_)).mkString(", ")
         )
       )
-    } else if (!DataType.equalsStructurally(
-      query.dataType, value.dataType, ignoreNullability = true)) {
+    } else if (!Union.areTypesCompatible(query.dataType, value.dataType)) {
 
       val mismatchedColumns = values.zip(query.childOutputs).flatMap {
         case (l, r) if l.dataType != r.dataType =>
@@ -594,8 +593,7 @@ case class In(value: Expression, list: Seq[Expression]) extends Predicate with N
   }
 
   override def checkInputDataTypes(): TypeCheckResult = {
-    val mismatchOpt = list.find(l => !DataType.equalsStructurally(l.dataType, value.dataType,
-      ignoreNullability = true))
+    val mismatchOpt = list.find(l => !Union.areTypesCompatible(l.dataType, value.dataType))
     if (mismatchOpt.isDefined) {
       DataTypeMismatch(
         errorSubClass = "DATA_DIFF_TYPES",

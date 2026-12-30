@@ -1158,15 +1158,17 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62168: type coercion outside set operations does not convert between OBJECT types") {
+  test("SPARK-62168: type coercion only converts between OBJECT types with the same names") {
     val objectType: DataType => SqlObjectType = dt => SqlObjectType(Array(StructField("a", dt)))
     val df = sql("SELECT object('a', nullif(id, 0)) AS o FROM range(2)")
     assert(df.schema.head.dataType === objectType(LongType))
-    Seq(
-      "SELECT coalesce(object('a', 1), object('a', 1L))",
-      "SELECT array(object('a', 1), object('a', 1L))").foreach { query =>
-      val e = intercept[AnalysisException](sql(query).collect())
-      assert(e.getCondition === "DATATYPE_MISMATCH.DATA_DIFF_TYPES", query)
+    Seq("coalesce", "array").foreach { f =>
+      sql(s"SELECT $f(object('a', 1), object('a', 1L))").collect()
+      Seq("object('b', 1L)", "object('a', 1, 'b', 1)", "named_struct('a', 1)").foreach { other =>
+        val query = s"SELECT $f(object('a', 1), $other)"
+        val e = intercept[AnalysisException](sql(query).collect())
+        assert(e.getCondition === "DATATYPE_MISMATCH.DATA_DIFF_TYPES", query)
+      }
     }
   }
 

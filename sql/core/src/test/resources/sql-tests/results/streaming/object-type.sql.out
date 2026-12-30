@@ -495,6 +495,59 @@ struct<>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_common_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_common_sink (a BIGINT, shape STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_common_flow AS
+INSERT INTO streaming_sql_golden_object_common_sink BY NAME
+SELECT o.a AS a, typeof(o) AS shape FROM (
+  SELECT IF(v > 1, object('a', nullif(v * 10L, 20L)), coalesce(object('a', 1), object('a', v))) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_common_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT a, shape FROM streaming_sql_golden_object_common_sink ORDER BY a
+-- !query schema
+struct<a:bigint,shape:string>
+-- !query output
+NULL	object<a:bigint>
+1	object<a:bigint>
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_common_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE streaming_sql_golden_object_eq_sink
 -- !query schema
 struct<>

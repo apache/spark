@@ -506,23 +506,10 @@ Project [arrays_overlap(array(object(c, c#x)), array(object(c, s#x))) AS arrays_
 -- !query
 SELECT array(object('c', c), object('c', 'x')) FROM object_char
 -- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "dataType" : "(\"OBJECT<c: STRING COMMENT 'padded'>\" or \"OBJECT<c: STRING NOT NULL>\")",
-    "functionName" : "`array`",
-    "sqlExpr" : "\"array(object(c, c), object(c, x))\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 46,
-    "fragment" : "array(object('c', c), object('c', 'x'))"
-  } ]
-}
+Project [array(object(c, c#x), object(c, x)) AS array(object(c, c), object(c, x))#x]
++- SubqueryAlias spark_catalog.default.object_char
+   +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+      +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
 
 
 -- !query
