@@ -36,6 +36,7 @@ import org.apache.spark.SparkBuildInfo.{spark_version => SPARK_VERSION}
 import org.apache.spark.connect.proto
 import org.apache.spark.internal.config.ConfigBuilder
 import org.apache.spark.sql.{functions, AnalysisException, Observation, Row, SaveMode}
+import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.analysis.{NamespaceAlreadyExistsException, NoSuchNamespaceException, TableAlreadyExistsException, TempTableAlreadyExistsException}
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.StringEncoder
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema
@@ -1975,6 +1976,70 @@ class ClientE2ETestSuite
     assert(observation.get.size === 1)
     assert(observation.get.contains("struct"))
     assert(observation.get("struct") === expectedValue)
+  }
+
+  test("SPARK-63466: OBJECT values and types") {
+    val obj = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", StringType)))
+    val schema = new StructType().add("o", obj).add("arr", ArrayType(obj))
+    val rows = Seq(Row(Row(1, "x"), Seq(Row(2, "y"), null)), Row(null, null))
+    withSQLConf("spark.sql.objectType.enabled" -> "true") {
+      val fromSql = spark.sql(
+        "SELECT o, array(o, NULL) AS arr FROM VALUES " +
+          "(CAST(object('a', 1, 'b', 'x') AS OBJECT<a INT, b STRING>)) AS t(o)")
+      assert(fromSql.schema.map(_.dataType) === schema.map(_.dataType))
+      checkAnswer(fromSql, Row(Row(1, "x"), Seq(Row(1, "x"), null)))
+
+      Seq(rows, Seq.empty).foreach { data =>
+        val df = spark.createDataFrame(data.asJava, schema)
+        assert(df.schema === schema)
+        checkAnswer(df, data)
+        withSQLConf(SqlApiConf.LOCAL_RELATION_CACHE_THRESHOLD_KEY -> "1") {
+          val cached = spark.createDataFrame(data.asJava, schema)
+          assert(cached.schema === schema)
+          checkAnswer(cached, data)
+        }
+      }
+
+      val df = spark.createDataFrame(rows.asJava, schema)
+      // The attributes are paired by name.
+      val reordered = SqlObjectType(obj.fields.reverse)
+      val casted = df.select(col("o").cast(reordered).as("o"))
+      assert(casted.schema === new StructType().add("o", reordered))
+      checkAnswer(casted, Seq(Row(Row("x", 1)), Row(null)))
+
+      val incremented = udf(
+        new UDF1[Row, Row] {
+          override def call(r: Row): Row =
+            if (r == null) null else Row(r.getInt(0) + 1, r.getString(1))
+        },
+        obj)
+      val fromUdf = df.select(incremented(col("o")).as("o"))
+      assert(fromUdf.schema === new StructType().add("o", obj))
+      checkAnswer(fromUdf, Seq(Row(Row(2, "x")), Row(null)))
+
+      val observation = Observation("object")
+      df.observe(observation, max(col("o")).as("o"), max(lit(null).cast(obj)).as("n")).collect()
+      assert(observation.get === Map("o" -> Row(1, "x"), "n" -> null))
+    }
+
+    withSQLConf("spark.sql.objectType.enabled" -> "false") {
+      Seq(
+        () => spark.createDataFrame(rows.asJava, schema),
+        () => spark.sql("SELECT CAST(NULL AS OBJECT<a INT>)")).foreach { df =>
+        val e = intercept[SparkException](df().collect())
+        assert(e.getCondition === "FEATURE_NOT_ENABLED")
+      }
+    }
+  }
+
+  test("SPARK-63466: a SQL script returns OBJECT values") {
+    withSQLConf("spark.sql.objectType.enabled" -> "true") {
+      val df = spark.sql("BEGIN SELECT object('a', 1) AS o; END")
+      assert(
+        df.schema("o").dataType ===
+          SqlObjectType(Array(StructField("a", IntegerType, nullable = false))))
+      checkAnswer(df, Row(Row(1)))
+    }
   }
 
   test("SPARK-53490: array type in observed metrics") {
