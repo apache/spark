@@ -19,10 +19,11 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import scala.annotation.tailrec
 import scala.collection.mutable
+import scala.util.Try
 
 import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap,
   AttributeSet, Coalesce, EqualNullSafe, EqualTo, Expression, ExprUtils,
-  ExternalUserDefinedFunction, Literal, NamedExpression, PredicateHelper, PythonUDF}
+  ExternalUserDefinedFunction, KnownNotNull, Literal, NamedExpression, PredicateHelper, PythonUDF}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceUpdateFieldsExpression
 import org.apache.spark.sql.catalyst.planning.ScanOperation
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
@@ -72,7 +73,8 @@ object PrepareExternalLookupJoin extends Rule[LogicalPlan] with PredicateHelper
 
   private def emptyJoinResult(join: ExternalLookupJoin): LogicalPlan = {
     val nullLookupColumns = join.right.output.map { attr =>
-      Alias(Literal(null, attr.dataType), attr.name)(attr.exprId)
+      Alias(Literal(null, attr.dataType), attr.name)(
+        attr.exprId, explicitMetadata = Some(attr.metadata))
     }
     val unmatched = Project(join.left.output ++ nullLookupColumns, join.left)
     join.joinType match {
@@ -82,7 +84,21 @@ object PrepareExternalLookupJoin extends Rule[LogicalPlan] with PredicateHelper
       // so that its sources, watermarks and stateful operators still run in every micro-batch.
       // PruneFilters decides whether a streaming subplan may be pruned.
       case LeftSemi => Filter(Literal.FalseLiteral, join.left)
-      case _ => Filter(Literal.FalseLiteral, unmatched)
+      // An inner join keeps the nullability of the lookup columns, so a NOT NULL one is a default
+      // value. A type without one, such as GEOMETRY or VECTOR, gets a null known not to be null,
+      // which ConstantFolding may make nullable again. The filter is below the projection, so no
+      // row reaches either value.
+      case _ =>
+        val lookupColumns = join.right.output.map { attr =>
+          val nullValue = Literal(null, attr.dataType)
+          val value = if (attr.nullable) {
+            nullValue
+          } else {
+            Try(Literal.default(attr.dataType)).getOrElse(KnownNotNull(nullValue))
+          }
+          Alias(value, attr.name)(attr.exprId, explicitMetadata = Some(attr.metadata))
+        }
+        Project(join.left.output ++ lookupColumns, Filter(Literal.FalseLiteral, join.left))
     }
   }
 
