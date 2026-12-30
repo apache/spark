@@ -663,10 +663,10 @@ object DateTimeUtils extends SparkDateTimeUtils {
    *   - MICROSECOND/MILLISECOND/SECOND: no zone information needed (zone offsets have
    *     at most second precision, see `java.time.ZoneOffset`); reduces to pure UTC
    *     `floorMod`.
-   *   - MINUTE/HOUR/DAY: `floorMod` against the corresponding `unitMicros`. The unit
-   *     must evenly divide `MICROS_PER_DAY`, which holds for all three; otherwise
-   *     wall-clock unit boundaries would not align to multiples of `unitMicros` in
-   *     the shifted-local frame.
+   *   - MINUTE/HOUR and DAY in fixed-offset zones: `floorMod` against the corresponding
+   *     unit in the shifted-local frame.
+   *   - DAY in other zones: use the first valid offset at local midnight, or
+   *     [[daysToMicros]] if midnight falls in a gap.
    *   - WEEK/MONTH/QUARTER/YEAR: convert local micros to local epoch-day, run
    *     [[truncDate]] in the local-day frame, multiply back to local micros.
    */
@@ -692,6 +692,16 @@ object DateTimeUtils extends SparkDateTimeUtils {
           Math.subtractExact(local, Math.floorMod(local, MICROS_PER_MINUTE))
         case TRUNC_TO_HOUR =>
           Math.subtractExact(local, Math.floorMod(local, MICROS_PER_HOUR))
+        case TRUNC_TO_DAY if !rules.isFixedOffset =>
+          // SPARK-63368: the input's offset can also be valid at the second midnight
+          // of an overlap. All timestamps on the same date must use the first one.
+          val days = Math.floorDiv(local, MICROS_PER_DAY).toInt
+          val offsets = rules.getValidOffsets(daysToLocalDate(days).atStartOfDay())
+          if (offsets.isEmpty) {
+            return daysToMicros(days, zoneId)
+          }
+          val midnight = Math.multiplyExact(days.toLong, MICROS_PER_DAY)
+          return Math.subtractExact(midnight, offsets.get(0).getTotalSeconds * MICROS_PER_SECOND)
         case TRUNC_TO_DAY =>
           Math.subtractExact(local, Math.floorMod(local, MICROS_PER_DAY))
         case _ => // Date-level truncation: WEEK / MONTH / QUARTER / YEAR.
@@ -728,7 +738,7 @@ object DateTimeUtils extends SparkDateTimeUtils {
         Math.subtractExact(micros, Math.floorMod(micros, MICROS_PER_SECOND))
       case TRUNC_TO_MINUTE => truncToUnit(micros, zoneId, ChronoUnit.MINUTES)
       case TRUNC_TO_HOUR => truncToUnit(micros, zoneId, ChronoUnit.HOURS)
-      case TRUNC_TO_DAY => truncToUnit(micros, zoneId, ChronoUnit.DAYS)
+      case TRUNC_TO_DAY => daysToMicros(microsToDays(micros, zoneId), zoneId)
       case _ => daysToMicros(truncDate(microsToDays(micros, zoneId), level), zoneId)
     }
   }
