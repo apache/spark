@@ -581,6 +581,53 @@ class ConstantFoldingSuite extends PlanTest {
     }
   }
 
+  test("SPARK-62181: Remove AssertNestedNotNull of an OBJECT, but keep its type") {
+    def objectType(dataType: DataType): SqlObjectType =
+      SqlObjectType(Array(StructField("a", dataType, nullable = false)))
+    val target = objectType(LongType)
+    def optimize(check: AssertNestedNotNull): Expression =
+      NullPropagation(testRelation.select(check.as("c"))).expressions.head.children.head
+    def castTo(target: SqlObjectType, value: Expression): Cast = {
+      val source = StructToObject(CreateNamedStruct(Seq(Literal("a"), value)), Seq(Metadata.empty))
+      val cast = Cast(source, target.asNullable, Some("UTC"), ansiEnabled = true)
+      cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+      cast
+    }
+    val notNullInt = Coalesce(Seq($"a".int, Literal(1)))
+    val cast = castTo(target, notNullInt)
+    val literal = Literal.create(Row(1L), target.asNullable)
+    // The type is nullable if the analyzer could not rule out a NULL.
+    Seq(false -> target, true -> target.asNullable).foreach { case (nestedNullable, dataType) =>
+      def check(child: Expression): AssertNestedNotNull =
+        AssertNestedNotNull(child, target, nestedNullable = Some(nestedNullable))
+      assert(check(cast).dataType == dataType)
+      assert(optimize(check(cast)) == cast.copy(dataType = dataType))
+      assert(optimize(check(literal)) == Literal(literal.value, dataType))
+    }
+    // These can fail, which must only happen at run time.
+    Seq(
+      AssertNestedNotNull(Literal.create(Row(null), target.asNullable), target),
+      AssertNestedNotNull(castTo(target, testRelation.output.head), target),
+      AssertNestedNotNull(
+        castTo(objectType(DecimalType(5, 2)), Cast(notNullInt, DoubleType)),
+        objectType(DecimalType(5, 2)))
+    ).foreach(check => assert(optimize(check) == check))
+
+    // A user CAST matches the attributes by name. Only by position, no conversion returns NULL.
+    val source = StructToObject(
+      CreateNamedStruct(Seq(Literal("a"), Cast(notNullInt, DoubleType), Literal("b"), notNullInt)),
+      Seq(Metadata.empty, Metadata.empty))
+    Seq((DecimalType(10, 0), DoubleType, false), (DoubleType, DecimalType(10, 0), true)).foreach {
+      case (a, b, redundant) =>
+        val reordered = SqlObjectType(Array(
+          StructField("b", b, nullable = false), StructField("a", a, nullable = false)))
+        val userCast = Cast(source, reordered.asNullable, Some("UTC"), ansiEnabled = true)
+        userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+        val check = AssertNestedNotNull(userCast, reordered)
+        assert(optimize(check) == (if (redundant) userCast.copy(dataType = reordered) else check))
+    }
+  }
+
   test("SPARK-44527: Replace ScalarSubquery with null if its maxRows is 0") {
     val emptyRelation = LocalRelation($"a".int)
     val oneRowRelation = LocalRelation.fromExternalRows(Seq($"a".int), Seq(Row(1)))

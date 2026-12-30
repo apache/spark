@@ -1327,10 +1327,13 @@ object Cast extends QueryErrorsBase {
    * Whether a cast to `to`, which can have nested NOT NULL fields, never returns a NULL in such a
    * field in LEGACY and ANSI mode. `canAnsiCast` is not enough: also in ANSI mode, a cast of STRING
    * to INTERVAL returns NULL for a string that is not an interval, and a cast of DOUBLE to DECIMAL
-   * returns NULL for NaN. The cast can still be invalid in ANSI mode.
+   * returns NULL for NaN. The cast can still be invalid, in ANSI mode or because the attribute
+   * names of an OBJECT, which this does not compare, do not match.
    */
   private[catalyst] def neverAddsNestedNull(from: DataType, to: DataType): Boolean = {
-    canCast(from, to) && !(from.existsRecursively(_ == VariantType) &&
+    val (fromType, toType) = objectsToStructs(from, to)
+    canCast(fromType, toType) &&
+      !(from.existsRecursively(_ == VariantType) &&
       SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET))
   }
 

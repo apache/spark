@@ -956,9 +956,11 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     // The suggestion for an assignment depends on the CAST that is valid in the current mode.
     def suggestion(dataType: String, value: String, ansi: Boolean): Option[String] =
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+        // An assignment checks NOT NULL for each value, so the error has the type without it.
+        val nullableType = dataType.replace(" NOT NULL", "")
         def isValid(cast: String): Boolean =
           try {
-            sql(s"SELECT $cast($value AS $dataType)").collect()
+            sql(s"SELECT $cast($value AS $nullableType)").collect()
             true
           } catch {
             case _: AnalysisException => false
@@ -968,6 +970,7 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           withSessionVariable("x") {
             sql(s"DECLARE x $dataType")
             assertSuggests(function, s"SET VAR x = $value")
+            function.foreach(f => sql(s"SET VAR x = $f($value AS $nullableType)"))
           }
         }
         withClue(s"ANSI $ansi, result of a SQL function: ") {
@@ -987,9 +990,8 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       }
     Seq(
       ("OBJECT<b INT, a INT>", "object('a', 1, 'b', 2)", Some("cast"), Some("cast")),
-      // Without ANSI mode, a CAST of a STRING can return NULL, which the attributes cannot hold.
       ("OBJECT<a INT NOT NULL, b INT NOT NULL>", "object('b', '1', 'a', '2')",
-        Some("cast"), None),
+        Some("cast"), Some("cast")),
       ("OBJECT<a BOOLEAN>", "named_struct('a', DATE'2020-01-01')",
         Some("try_cast"), Some("cast")),
       ("OBJECT<b BINARY, a INT>", "object('a', 1, 'b', 2)", Some("try_cast"), Some("cast"))
