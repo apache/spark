@@ -91,7 +91,8 @@ message DataType {
     // A fixed-dimension SQL vector, distinct from an array or an MLlib VectorUDT.
     Vector vector = 33;
 
-    // A structured type like a struct, whose attribute names are part of the type.
+    // Like a struct, but the attributes are identified by name. The names must not be empty and
+    // must be unique.
     Object object = 34;
   }
 
