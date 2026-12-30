@@ -358,15 +358,16 @@ class TryCastSuite extends CastWithAnsiOnSuite {
       (field(IntegerType), field(ByteType), Row(1000), Some(Row(null))),
       (field(IntegerType), field(BinaryType), Row(1), Some(Row(Array[Byte](0, 0, 0, 1)))),
       (field(DateType), field(TimestampType), far, Some(Row(null))),
-      // A conversion that can return NULL does not fill a NOT NULL field.
+      // A nullable field, or a conversion that can return NULL, does not fill a NOT NULL field.
       (field(StringType, false), field(IntegerType, false), Row("1"), None),
       (field(IntegerType), field(LongType, false), Row(1), None),
-      // One that can only fail makes the enclosing value NULL.
+      // A conversion that can only fail makes the enclosing value NULL.
       (field(IntegerType, false), field(ByteType, false), Row(1), Some(Row(1.toByte))),
       (field(IntegerType, false), field(ByteType, false), Row(1000), Some(null)),
       (field(DateType, false), field(TimestampType, false), far, Some(null)),
       (field(MapType(LongType, IntegerType), false), field(MapType(DoubleType, IntegerType), false),
         Row(Map(1L -> 1)), Some(Row(Map(1.0 -> 1)))),
+      // No cast converts BOOLEAN to DATE, so the cast is rejected for both kinds.
       (field(BooleanType), field(DateType), Row(true), None))
     casts.foreach { case (fromField, toField, value, expected) =>
       val results = for (source <- kinds; target <- kinds) yield {
@@ -397,6 +398,29 @@ class TryCastSuite extends CastWithAnsiOnSuite {
         assert(results.distinct.length === 1, s"$fromField -> $toField: $results")
         if (expected.get == null) assert(results.head)
       }
+    }
+  }
+
+  test("SPARK-62171: TRY_CAST to an OBJECT can be NULL if an attribute by name can fail") {
+    def notNull(fields: (String, DataType)*): Array[StructField] =
+      fields.map { case (name, dt) => StructField(name, dt, nullable = false) }.toArray
+    val from = notNull("a" -> ByteType, "b" -> IntegerType)
+    Seq(StructType(from), SqlObjectType(from)).foreach { source =>
+      // By position, no attribute could overflow.
+      val overflows = SqlObjectType(notNull("b" -> ByteType, "a" -> IntegerType))
+      Seq(Row(1.toByte, 1000) -> null, Row(1.toByte, 2) -> Row(2.toByte, 1)).foreach {
+        case (value, expected) =>
+          val tryCast = userCast(value, source, overflows)
+          assert(tryCast.checkInputDataTypes().isSuccess)
+          assert(tryCast.nullable)
+          checkEvaluation(tryCast, expected)
+      }
+      // By position, the second attribute could overflow.
+      val upCast = userCast(
+        Row(1.toByte, 1000), source, SqlObjectType(notNull("b" -> IntegerType, "a" -> ByteType)))
+      assert(upCast.checkInputDataTypes().isSuccess)
+      assert(!upCast.nullable)
+      checkEvaluation(upCast, Row(1000, 1.toByte))
     }
   }
 
