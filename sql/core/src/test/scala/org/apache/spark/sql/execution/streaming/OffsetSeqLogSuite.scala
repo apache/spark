@@ -214,6 +214,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key).contains("false"))
   }
 
+  test("SPARK-63326: old checkpoints keep pushing stateful joins to a static side") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-63326: new checkpoints keep stateful joins off a static side") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE.key).contains("false"))
+  }
+
   test("SPARK-63113: old checkpoints remove equal stateful children of a streaming union") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get

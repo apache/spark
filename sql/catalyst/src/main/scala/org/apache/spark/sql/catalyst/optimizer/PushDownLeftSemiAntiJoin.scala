@@ -266,15 +266,34 @@ object PushLeftSemiLeftAntiThroughJoin extends Rule[LogicalPlan] with PredicateH
       val (childJoinType, childLeft, childRight, childCondition, childHint) =
         (left.joinType, left.left, left.right, left.condition, left.hint)
       val action = pushTo(left, right, joinCond)
+      // A stream-stream left semi join keeps state and outputs each left row once, at its first
+      // match. Moving it onto a side that is not streaming turns it into a stateless
+      // stream-static join: it re-emits the same left row in every micro-batch in which the
+      // right input has a matching key, and the child join above it then outputs that row again.
+      // Keep such a join where it is. The streaming checks reject a left anti join whose right
+      // input is streaming, so for a left anti join this condition covers only plans those
+      // checks reject.
+      // The rule follows the setting `spark.sql.optimizer.canPushStatefulJoinToStaticSide`, which
+      // the streaming query decides once, when a new query starts, and records in its offset log:
+      // a query restarted from a checkpoint written before the setting existed reads it as true
+      // and so still moves the join, keeping the plan its state was written for. A new query
+      // records true, and keeps the earlier plan too, when the plan that keeps the join above
+      // cannot run, because a stream-stream join without an equality can't be planned (see
+      // `StaticSidePushdownStartupCheck`). The plan of a micro-batch, which can differ, for
+      // example when a cache entry replaces a static subtree, plays no part here.
+      val isStatefulJoin = j.isStateful &&
+        !conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_TO_STATIC_SIDE)
 
       action match {
         case PushdownDirection.TO_LEFT_BRANCH
-          if (childJoinType == LeftOuter || childJoinType.isInstanceOf[InnerLike]) =>
+          if (childJoinType == LeftOuter || childJoinType.isInstanceOf[InnerLike]) &&
+            (!isStatefulJoin || childLeft.isStreaming) =>
           // push down leftsemi/anti join to the left table
           val newLeft = Join(childLeft, right, joinType, joinCond, parentHint)
           Join(newLeft, childRight, childJoinType, childCondition, childHint)
         case PushdownDirection.TO_RIGHT_BRANCH
-          if (childJoinType == RightOuter || childJoinType.isInstanceOf[InnerLike]) =>
+          if (childJoinType == RightOuter || childJoinType.isInstanceOf[InnerLike]) &&
+            (!isStatefulJoin || childRight.isStreaming) =>
           // push down leftsemi/anti join to the right table
           val newRight = Join(childRight, right, joinType, joinCond, parentHint)
           Join(childLeft, newRight, childJoinType, childCondition, childHint)
