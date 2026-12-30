@@ -3040,11 +3040,16 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     assert(taskScheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 3)
   }
 
-  for (coarseGrained <- Seq(true, false)) {
-    val backendName = if (coarseGrained) "coarse-grained backend" else "non-coarse-grained backend"
+  // The flag, not the backend type, decides whether a task on an excluded executor is charged.
+  for ((coarseGrained, excludesFailed) <- Seq((true, true), (false, false), (false, true))) {
+    val backendName = (coarseGrained, excludesFailed) match {
+      case (true, _) => "coarse-grained backend"
+      case (false, false) => "non-coarse-grained backend"
+      case (false, true) => "non-coarse-grained backend that leaves out excluded slots"
+    }
     test(s"outstandingTasksForOtherWorkInProfile accounts for exclusions on $backendName") {
       val clock = new ManualClock()
-      val scheduler = setupSchedulerForExclusionAccounting(coarseGrained, clock)
+      val scheduler = setupSchedulerForExclusionAccounting(coarseGrained, clock, excludesFailed)
       val tracker = scheduler.healthTrackerOpt.get
       val defaultRp = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID
       scheduler.submitTasks(FakeTask.createTaskSet(1, stageId = 0, stageAttemptId = 0))
@@ -3053,7 +3058,7 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
       assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === 1)
 
       excludeExecutorForAccounting(scheduler)
-      val expected = if (coarseGrained) 0 else 1
+      val expected = if (excludesFailed) 0 else 1
       assert(scheduler.outstandingTasksForOtherWorkInProfile(defaultRp, Set.empty) === expected)
 
       clock.advance(tracker.EXCLUDE_ON_FAILURE_TIMEOUT_MILLIS + 1)
@@ -3122,7 +3127,8 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
 
   private def setupSchedulerForExclusionAccounting(
       coarseGrained: Boolean,
-      clock: ManualClock = new ManualClock()): TaskSchedulerImpl = {
+      clock: ManualClock = new ManualClock(),
+      excludesFailedExecutors: Boolean = true): TaskSchedulerImpl = {
     val conf = new SparkConf()
       .set(config.CPUS_PER_TASK, BigDecimal(1))
       .set(config.EXCLUDE_ON_FAILURE_ENABLED, true)
@@ -3135,10 +3141,13 @@ class TaskSchedulerImplSuite extends SparkFunSuite with LocalSparkContext
     // Supply offers directly without starting a coarse-grained backend or its RPC endpoint.
     val backend = if (coarseGrained) {
       val backend = mock[CoarseGrainedSchedulerBackend]
-      when(backend.pipelinedCapacityExcludesFailedExecutors).thenReturn(true)
+      when(backend.pipelinedCapacityExcludesFailedExecutors).thenReturn(excludesFailedExecutors)
       backend
     } else {
-      new FakeSchedulerBackend
+      new FakeSchedulerBackend {
+        override private[spark] def pipelinedCapacityExcludesFailedExecutors: Boolean =
+          excludesFailedExecutors
+      }
     }
     setupHelper(backend)
     taskScheduler.healthTrackerOpt = Some(tracker)
