@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Call, Command, Cr
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, CURRENT_LIKE, WITH_EXPRESSION}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{StringType, TimestampNTZType, TimestampType}
 import org.apache.spark.util.Utils
 
 /**
@@ -227,7 +228,14 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
    * [[isSafeToDuplicate]], or with `perRow`, whether a copy of `e` at every reference evaluates to
    * the same value for the same input row: columns of the input are read as well, and nothing else
    * differs. `aes_encrypt` over a column, a UDF over a column and a clock read still do not
-   * qualify.
+   * qualify. Neither does a cast from a string to a timestamp, which reads the current date for
+   * a string that holds only a time.
+   *
+   * With `spark.sql.streaming.join.inlineCommonExpr` on, the answer for a stream-stream join
+   * condition decides which definitions are inlined, and so the schema of the join state that a
+   * checkpoint stores. A change to what this accepts, or to the class that an expression is
+   * replaced with, can change the plan of an existing checkpoint and fail its restart, so such a
+   * change must keep existing checkpoints in mind.
    */
   private def isPure(
       e: Expression,
@@ -256,6 +264,11 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       case c: Cast
           if Cast.isTimeToTimestampNTZ(c.child.dataType, c.dataType) ||
             Cast.isTimeToTimestampLTZ(c.child.dataType, c.dataType) => false
+      // A string that holds only a time gets the current date, which two copies can read on either
+      // side of midnight, and a column is not known to hold a date. Only per row, as a literal
+      // string is folded once before this rule runs.
+      case c: Cast if perRow && c.child.dataType.isInstanceOf[StringType] &&
+          (c.dataType == TimestampType || c.dataType == TimestampNTZType) => false
       case _ => e.deterministic && e.children.forall(isLiteralTree)
     }
     // `current_time()` is a non-leaf whose only leaf is a literal, so the tree walk accepts it;
@@ -270,7 +283,9 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
   private def inlinePurePerRowWiths(e: Expression): Expression = {
     val pureIds = safeToDuplicateIds(e, perRow = true)
     e.transformUpWithPruning(_.containsPattern(WITH_EXPRESSION)) {
-      case w: With => inlineDefs(w)(d => pureIds.contains(d.id))
+      // A canonicalized id is not unique, so it cannot name one definition in `pureIds`. The
+      // generic rewrite rejects it.
+      case w: With => inlineDefs(w)(d => !d.id.canonicalized && pureIds.contains(d.id))
       case inPlace: KeepWithInPlace => dropEmptyMarker(inPlace)
     }
   }

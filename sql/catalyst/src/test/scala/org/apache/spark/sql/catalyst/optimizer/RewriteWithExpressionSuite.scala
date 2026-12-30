@@ -1124,6 +1124,10 @@ class RewriteWithExpressionSuite extends PlanTest {
       "aes_encrypt over a column" -> (a => _ => aesOver(a)),
       "a Scala UDF" -> (a => _ => ScalaUDF((i: Int) => i, IntegerType, a :: Nil, Nil)),
       "a clock read" -> (a => _ => a + UnixSeconds(CurrentTimestamp())),
+      "a string -> TIMESTAMP cast" -> (a => _ =>
+        UnixSeconds(Cast(Cast(a, StringType), TimestampType, Some("UTC")))),
+      "a string -> TIMESTAMP_NTZ cast" -> (a => _ =>
+        UnixSeconds(Cast(Cast(a, StringType), TimestampNTZType, Some("UTC")))),
       "a TIME -> TIMESTAMP cast" -> (_ => t =>
         UnixSeconds(Cast(t, TimestampType, Some("UTC")))))
     impure.foreach { case (name, definition) =>
