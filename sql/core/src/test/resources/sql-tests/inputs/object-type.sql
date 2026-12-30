@@ -285,9 +285,6 @@ SELECT object('a', 1) < named_struct('a', 2);
 SELECT o FROM (SELECT object('m', map('k', 1)) AS o) ORDER BY o;
 SELECT object('v', parse_json('1')) < object('v', parse_json('2'));
 
--- ASSERT ERROR: an OBJECT is not a partition key yet.
-SELECT rank() OVER (PARTITION BY o ORDER BY o) FROM (SELECT object('a', 1) AS o);
-
 -- A CAST can make attributes nullable.
 SELECT CAST(object('a', 1) AS OBJECT<a INT>) AS o;
 SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT>>) AS l;
@@ -296,9 +293,14 @@ SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>);
 SELECT object('a', '1', 'O', object('b', 2.5)) :: OBJECT<A INT, o OBJECT<b STRING>>;
 SELECT typeof(CAST(array(object('a', 1)) AS ARRAY<OBJECT<a STRING>>));
--- ASSERT ERROR: other names, another order or number of attributes, or no cast of an attribute.
-SELECT CAST(object('a', 1) AS OBJECT<b INT>);
+-- Explicit CAST between OBJECT types with the same attribute names in another order.
 SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>);
+SELECT CAST(object('first', 'Ada', 'o', object('x', '3', 'y', CAST(NULL AS STRING)))
+  AS OBJECT<o OBJECT<Y INT, x INT>, first STRING>);
+SELECT CAST(CAST(NULL AS OBJECT<a INT, b INT>) AS OBJECT<b INT, a INT>);
+-- ASSERT ERROR: other names or number of attributes, or no cast of an attribute.
+SELECT CAST(object('a', 1) AS OBJECT<b INT>);
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
 SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT>);
 SELECT CAST(object('a', true) AS OBJECT<a DATE>);
 -- ASSERT ERROR: TRY_CAST between OBJECT types, and CAST between OBJECT and STRUCT.
@@ -344,8 +346,14 @@ SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
 SELECT o FROM object_groups GROUP BY o.a;
 -- ASSERT ERROR: a VARIANT attribute cannot be grouped.
 SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o;
--- ASSERT ERROR: an OBJECT cannot be a key of PARTITION BY yet (SPARK-62164).
-SELECT count(*) OVER (PARTITION BY o) FROM object_groups;
+
+-- PARTITION BY has the same groups as GROUP BY.
+SELECT o, v, count(*) OVER (PARTITION BY o), rank() OVER (PARTITION BY o ORDER BY v)
+  FROM object_groups;
+SELECT o, v FROM object_groups
+  QUALIFY row_number() OVER (PARTITION BY o ORDER BY v) = 1;
+-- ASSERT ERROR: an attribute that has no ordering cannot be in a partition key.
+SELECT count(*) OVER (PARTITION BY o) FROM (SELECT object('m', map('k', 1)) AS o);
 DROP VIEW object_groups;
 
 -- NULLIF and USING with OBJECT equality.
@@ -523,8 +531,8 @@ CREATE TEMPORARY FUNCTION object_return_widen()
 SELECT object_return_widen();
 DROP TEMPORARY FUNCTION object_return_widen;
 
--- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, nullable, and STRUCT/OBJECT
--- return assignments are rejected.
+-- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, and STRUCT/OBJECT return
+-- assignments are rejected.
 CREATE TEMPORARY FUNCTION object_return_reordered()
   RETURNS OBJECT<a INT, b STRING> RETURN object('b', 1, 'a', 'x');
 CREATE TEMPORARY FUNCTION object_return_renamed()
@@ -533,12 +541,17 @@ CREATE TEMPORARY FUNCTION object_return_degree()
   RETURNS OBJECT<a INT, b STRING> RETURN object('a', 1);
 CREATE TEMPORARY FUNCTION object_return_incompatible()
   RETURNS OBJECT<a INT> RETURN object('a', array(1));
-CREATE TEMPORARY FUNCTION object_return_nullable()
-  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
 CREATE TEMPORARY FUNCTION object_return_struct()
   RETURNS OBJECT<a INT> RETURN named_struct('a', 1);
 CREATE TEMPORARY FUNCTION struct_return_object()
   RETURNS STRUCT<a: INT> RETURN object('a', 1);
+
+-- A body that can return a NULL in a NOT NULL attribute is accepted.
+CREATE TEMPORARY FUNCTION object_return_nullable()
+  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
+-- ASSERT ERROR: a call fails for an actual NULL in a NOT NULL attribute.
+SELECT object_return_nullable();
+DROP TEMPORARY FUNCTION object_return_nullable;
 
 -- Function arguments and parameter defaults are assigned by the same rule.
 CREATE TEMPORARY FUNCTION object_param(

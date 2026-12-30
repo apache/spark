@@ -286,25 +286,22 @@ class SqlObjectOrderingSuite
     }
   }
 
-  test("SPARK-62161: joins that compare OBJECT values do not use them as keys") {
+  test("SPARK-62161: a join on the order of OBJECT values has no keys") {
     withObjects("object('a', 1)", "object('a', 2)", "NULL") {
       withAndWithoutCodegen {
-        Seq("a.o < b.o" -> Seq(Row(0, 1)),
-            "array(a.o) = array(b.o)" -> Seq(Row(0, 0), Row(1, 1), Row(2, 2)),
-            "struct(a.o) <=> struct(b.o)" -> Seq(Row(0, 0), Row(1, 1), Row(2, 2)))
-            .foreach { case (condition, expected) =>
-          val df = sql(s"SELECT a.id, b.id FROM t a JOIN t b ON $condition")
-          checkAnswer(df, expected)
-          val joins = collect(df.queryExecution.executedPlan) { case j: BaseJoinExec => j }
-          assert(joins.nonEmpty && joins.forall(_.leftKeys.isEmpty), df.queryExecution)
-        }
+        val df = sql("SELECT a.id, b.id FROM t a JOIN t b ON a.o < b.o")
+        checkAnswer(df, Row(0, 1))
+        val joins = collect(df.queryExecution.executedPlan) { case j: BaseJoinExec => j }
+        assert(joins.nonEmpty && joins.forall(_.leftKeys.isEmpty), df.queryExecution)
       }
     }
   }
 
   test("SPARK-62161: both analyzers order OBJECT values alike") {
     Seq("false", "true").foreach { singlePass =>
-      withObjectConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+      withObjectConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
         // `checkAnswer` needs a deserializer, which the single-pass analyzer does not support.
         assert(sql("""SELECT object('a', 1, 'b', 2) < object('a', 1L, 'B', 3),
             |  object('a', 1) >= object('a', 2),

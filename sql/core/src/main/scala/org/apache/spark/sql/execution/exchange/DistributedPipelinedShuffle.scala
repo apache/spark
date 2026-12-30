@@ -101,6 +101,13 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
       logSkip(r)
       return plan
     }
+    if (existsWithSubqueries(plan) {
+        case s: ShuffleExchangeExec => s.shuffleOrigin == ORDERED_LIMIT
+        case _ => false
+      }) {
+      logSkip("plan contains an ordered-limit shuffle")
+      return plan
+    }
 
     val candidatePlan = plan match {
       case a: AdaptiveSparkPlanExec => a.initialPlan

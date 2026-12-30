@@ -242,6 +242,9 @@ class FileContentReaderSuite extends SparkFunSuite {
       override def getFileContent(
           path: String, maxBytes: Long, request: FileByteRequest): Array[Byte] =
         fail("The storage must not be called.")
+
+      override def getFileMetadata(path: String): FileMetadata =
+        fail("The storage must not be called.")
     }
     checkLoadError("LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE", Map("offset" -> "-4", "size" -> "1")) {
       FileContentReader.read(fileRow(uri, -4L, 1L), failing, maxBound)

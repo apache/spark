@@ -2468,6 +2468,689 @@ struct<>
 
 
 -- !query
+SET VARIABLE title = 'NULL in nested values -- type of the variable is inferred'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 = named_struct('a', 1, 'b', named_struct('c', 1))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', named_struct('c', CAST(NULL AS INT)))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1.a, var1.a IS NULL, coalesce(var1.a, -1), var1.b.c, var1.b.c IS NULL
+-- !query schema
+struct<a:int,(variablereference(system.session.var1=[1,0,1800000010,1,0]).a IS NULL):boolean,coalesce(variablereference(system.session.var1=[1,0,1800000010,1,0]).a, -1):int,c:int,(variablereference(system.session.var1=[1,0,1800000010,1,0]).b.c IS NULL):boolean>
+-- !query output
+NULL	true	-1	NULL	true
+
+
+-- !query
+SET VARIABLE var1 = DEFAULT
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1
+-- !query schema
+struct<var1:struct<a:int,b:struct<c:int>>>
+-- !query output
+{"a":1,"b":{"c":1}}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 = named_struct('a', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT named_struct(\'a\', CAST(NULL AS INT))' INTO var1
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1.a IS NULL
+-- !query schema
+struct<(variablereference(system.session.var1=[1,0]).a IS NULL):boolean>
+-- !query output
+true
+
+
+-- !query
+SET VARIABLE title = 'NULL in nested values -- type of the variable is declared'
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL, b: INT> = named_struct('a', 1, 'b', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = named_struct('a', 2, 'b', CAST(NULL AS INT))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1
+-- !query schema
+struct<var1:struct<a:int,b:int>>
+-- !query output
+{"a":2,"b":null}
+
+
+-- !query
+SET VARIABLE var1 = named_struct('x', 3, 'y', 3)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1
+-- !query schema
+struct<var1:struct<a:int,b:int>>
+-- !query output
+{"a":3,"b":3}
+
+
+-- !query
+SET VARIABLE var1 = NULL
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1
+-- !query schema
+struct<var1:struct<a:int,b:int>>
+-- !query output
+NULL
+
+
+-- !query
+SET VARIABLE var1 = (SELECT named_struct('a', a, 'b', 1) FROM VALUES (1), (NULL) AS t(a) WHERE a = 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1
+-- !query schema
+struct<var1:struct<a:int,b:int>>
+-- !query output
+{"a":1,"b":1}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL, b: INT> = named_struct('a', nullif(4, 5), 'b', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1
+-- !query schema
+struct<var1:struct<a:int,b:int>>
+-- !query output
+{"a":4,"b":1}
+
+
+-- !query
+SET VARIABLE var1 = named_struct('a', 6, 'b', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = DEFAULT
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1
+-- !query schema
+struct<var1:struct<a:int,b:int>>
+-- !query output
+{"a":4,"b":1}
+
+
+-- !query
+SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+SET VARIABLE var1 = named_struct('a', CAST(NULL AS STRING), 'b', 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+SET VARIABLE var1 = (SELECT named_struct('a', a, 'b', 1) FROM VALUES (1), (NULL) AS t(a) WHERE a IS NULL)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+EXECUTE IMMEDIATE 'SELECT named_struct(\'a\', CAST(NULL AS INT), \'b\', 1)' INTO var1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', CAST(NULL AS INT))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\na\n"
+  }
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 ARRAY<STRUCT<a: INT NOT NULL>>
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = array(named_struct('a', CAST(NULL AS INT)))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\nelement\na\n"
+  }
+}
+
+
+-- !query
+SET VARIABLE var1 = array(named_struct('a', 1), NULL)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 MAP<STRUCT<a: INT NOT NULL>, INT>
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = map(named_struct('a', nullif(1, 2)), 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = map(named_struct('a', nullif(1, 1)), 1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\nkey\na\n"
+  }
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE (var1) =
+  (SELECT try_cast(named_struct('a', id + 3000000000) AS STRUCT<a: INT>) FROM range(1))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+SELECT var1.a, var1 IS NULL
+-- !query schema
+struct<a:int,(variablereference(system.session.var1=NAMED_STRUCT('a', 1)) IS NULL):boolean>
+-- !query output
+1	false
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<v: VARIANT NOT NULL, i: BIGINT NOT NULL>
+  = named_struct('v', CAST(1 AS VARIANT), 'i', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT CAST(var1.v AS INT), var1.i
+-- !query schema
+struct<CAST(variablereference(system.session.var1=NAMED_STRUCT('v', PARSE_JSON('1'), 'i', 1L)).v AS INT):int,i:bigint>
+-- !query output
+1	1
+
+
+-- !query
+SET VARIABLE var1 = named_struct('v', CAST(2 AS VARIANT), 'i', 2)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var2 = 1
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE (var2, var1) = (SELECT 2, named_struct('a', CAST(NULL AS INT)))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+SELECT var1, var2
+-- !query schema
+struct<var1:struct<a:int>,var2:int>
+-- !query output
+{"a":1}	1
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var2 = named_struct('a', 2)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TEMPORARY FUNCTION not_null_a(s STRUCT<a: INT NOT NULL>) RETURNS INT RETURN s.a
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TEMPORARY FUNCTION not_null_t(s STRUCT<a: INT NOT NULL>) RETURNS TABLE(a INT) RETURN SELECT s.a
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = var2
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var1, not_null_a(var2)
+-- !query schema
+struct<var1:struct<a:int>,not_null_a(variablereference(system.session.var2=NAMED_STRUCT('a', 2))):int>
+-- !query output
+{"a":2}	2
+
+
+-- !query
+SELECT * FROM not_null_t(var2)
+-- !query schema
+struct<a:int>
+-- !query output
+2
+
+
+-- !query
+CREATE TEMPORARY FUNCTION returns_not_null() RETURNS STRUCT<a: INT NOT NULL> RETURN var2
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TEMPORARY FUNCTION returns_not_null_t() RETURNS TABLE(s STRUCT<a: INT NOT NULL>) RETURN SELECT var2
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT returns_not_null()
+-- !query schema
+struct<returns_not_null():struct<a:int>>
+-- !query output
+{"a":2}
+
+
+-- !query
+SELECT * FROM returns_not_null_t()
+-- !query schema
+struct<s:struct<a:int>>
+-- !query output
+{"a":2}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT var3
+-- !query schema
+struct<var3:struct<a:int>>
+-- !query output
+{"a":2}
+
+
+-- !query
+SET VARIABLE var2 = named_struct('a', CAST(NULL AS INT))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VARIABLE var1 = var2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nvar1\na\n"
+  }
+}
+
+
+-- !query
+SELECT not_null_a(var2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\ns\na\n"
+  }
+}
+
+
+-- !query
+SELECT * FROM not_null_t(var2)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\ns\na\n"
+  }
+}
+
+
+-- !query
+SELECT returns_not_null()
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\nreturns_not_null\na\n"
+  }
+}
+
+
+-- !query
+SELECT * FROM returns_not_null_t()
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\ns\na\n"
+  }
+}
+
+
+-- !query
+DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
+  "messageParameters" : {
+    "walkedTypePath" : "\na\n"
+  }
+}
+
+
+-- !query
+SELECT var1, var3
+-- !query schema
+struct<var1:struct<a:int>,var3:struct<a:int>>
+-- !query output
+{"a":2}	{"a":2}
+
+
+-- !query
+DROP TEMPORARY FUNCTION returns_not_null
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY FUNCTION returns_not_null_t
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY FUNCTION not_null_a
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY FUNCTION not_null_t
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE var3
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE var1
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TEMPORARY VARIABLE var2
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SET VARIABLE title = 'SET command'
 -- !query schema
 struct<>

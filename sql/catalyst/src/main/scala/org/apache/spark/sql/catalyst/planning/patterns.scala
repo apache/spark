@@ -233,13 +233,10 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
           splitMovable(rest, Nil, afterBarrier = first.throwable)._2
         case _ => splitMovable(predicates, Nil)._2
       }
-      // OBJECT values are not join keys yet, also when nested in another type (SPARK-62163).
-      def hasObjectType(e: Expression): Boolean = e match {
-        case c: Cast => TypeUtils.hasObjectType(c.dataType)
-        case _ => e.resolved && TypeUtils.hasObjectType(e.dataType)
-      }
+      def cannotBeKeys(l: Expression, r: Expression): Boolean =
+        l.resolved && r.resolved && !TypeUtils.canBeJoinKeys(l.dataType, r.dataType)
       val joinKeys = predicates.filterNot(notMovable.contains).flatMap {
-        case Equality(l, r) if hasObjectType(l) || hasObjectType(r) => None
+        case Equality(l, r) if cannotBeKeys(l, r) => None
         case EqualTo(l, r) if l.references.isEmpty || r.references.isEmpty => None
         case EqualTo(l, r) if canEvaluate(l, left) && canEvaluate(r, right) => Some((l, r))
         case EqualTo(l, r) if canEvaluate(l, right) && canEvaluate(r, left) => Some((r, l))
@@ -247,20 +244,18 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
         // be joined together. `nullSafeKeysWithNullDefault` recognizes this shape, so keep the two
         // in sync.
         case EqualNullSafe(l, r) if canEvaluate(l, left) && canEvaluate(r, right) =>
-          Seq((Coalesce(Seq(l, Literal.default(l.dataType))),
-            Coalesce(Seq(r, Literal.default(r.dataType)))),
+          Seq((withDefault(l), withDefault(r)),
             (IsNull(l), IsNull(r))
           )  // (coalesce(l, default) = coalesce(r, default)) and (isnull(l) = isnull(r))
         case EqualNullSafe(l, r) if canEvaluate(l, right) && canEvaluate(r, left) =>
-          Seq((Coalesce(Seq(r, Literal.default(r.dataType))),
-            Coalesce(Seq(l, Literal.default(l.dataType)))),
+          Seq((withDefault(r), withDefault(l)),
             (IsNull(r), IsNull(l))
           )  // Same as above with left/right reversed.
         case _ => None
       }
       val (predicatesOfJoinKeys, otherPredicates) = predicates.partition {
         case p if notMovable.contains(p) => false
-        case Equality(l, r) if hasObjectType(l) || hasObjectType(r) => false
+        case Equality(l, r) if cannotBeKeys(l, r) => false
         case EqualTo(l, r) if l.references.isEmpty || r.references.isEmpty => false
         case Equality(l, r) =>
           canEvaluate(l, left) && canEvaluate(r, right) ||
@@ -276,6 +271,16 @@ object ExtractEquiJoinKeys extends Logging with PredicateHelper {
       } else {
         None
       }
+  }
+
+  /**
+   * Returns `coalesce(e, default)`. The arguments must have the same type, which for an OBJECT
+   * includes the nullability of its attributes. A filter below the join can still make an attribute
+   * NOT NULL in the physical plan, so this fixes the type of `e` to the nullable one.
+   */
+  private def withDefault(e: Expression): Expression = {
+    val value = if (TypeUtils.hasObjectType(e.dataType)) Cast(e, e.dataType.asNullable) else e
+    Coalesce(Seq(value, Literal.default(value.dataType)))
   }
 
   /**
@@ -520,8 +525,7 @@ object ExtractSingleColumnNullAwareAntiJoin extends JoinSelectionHelper with Pre
       Some(Or(e @ EqualTo(leftAttr: Expression, rightAttr: Expression),
         IsNull(e2 @ EqualTo(_, _)))), _)
         if SQLConf.get.optimizeNullAwareAntiJoin && leftAttr.resolved && rightAttr.resolved &&
-          !TypeUtils.hasObjectType(leftAttr.dataType) &&
-          !TypeUtils.hasObjectType(rightAttr.dataType) &&
+          TypeUtils.canBeJoinKeys(leftAttr.dataType, rightAttr.dataType) &&
           e.semanticEquals(e2) =>
       if (canEvaluate(leftAttr, left) && canEvaluate(rightAttr, right)) {
         Some(Seq(leftAttr), Seq(rightAttr))

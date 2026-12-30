@@ -2127,27 +2127,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT rank() OVER (PARTITION BY o ORDER BY o) FROM (SELECT object('a', 1) AS o)
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
-  "sqlState" : "0A000",
-  "messageParameters" : {
-    "dataType" : "\"OBJECT<a: INT NOT NULL>\"",
-    "expr" : "\"o\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 34,
-    "stopIndex" : 34,
-    "fragment" : "o"
-  } ]
-}
-
-
--- !query
 SELECT CAST(object('a', 1) AS OBJECT<a INT>) AS o
 -- !query analysis
 Project [cast(object(a, 1) as object<a:int>) AS o#x]
@@ -2190,6 +2169,28 @@ Project [typeof(cast(array(object(a, 1)) as array<object<a:string>>)) AS typeof(
 
 
 -- !query
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)
+-- !query analysis
+Project [cast(object(a, 1, b, 2) as object<b:int,a:int>) AS CAST(object(a, 1, b, 2) AS OBJECT<b: INT, a: INT>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST(object('first', 'Ada', 'o', object('x', '3', 'y', CAST(NULL AS STRING)))
+  AS OBJECT<o OBJECT<Y INT, x INT>, first STRING>)
+-- !query analysis
+Project [cast(object(first, Ada, o, object(x, 3, y, cast(null as string))) as object<o:object<Y:int,x:int>,first:string>) AS CAST(object(first, Ada, o, object(x, 3, y, CAST(NULL AS STRING))) AS OBJECT<o: OBJECT<Y: INT, x: INT>, first: STRING>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST(CAST(NULL AS OBJECT<a INT, b INT>) AS OBJECT<b INT, a INT>)
+-- !query analysis
+Project [cast(cast(null as object<a:int,b:int>) as object<b:int,a:int>) AS CAST(CAST(NULL AS OBJECT<a: INT, b: INT>) AS OBJECT<b: INT, a: INT>)#x]
++- OneRowRelation
+
+
+-- !query
 SELECT CAST(object('a', 1) AS OBJECT<b INT>)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
@@ -2212,23 +2213,23 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
   "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
-    "sqlExpr" : "\"CAST(object(a, 1, b, 2) AS OBJECT<b: INT, a: INT>)\"",
+    "sqlExpr" : "\"CAST(object(a, 1, b, 2) AS OBJECT<b: INT, c: INT>)\"",
     "srcType" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\"",
-    "targetType" : "\"OBJECT<b: INT, a: INT>\""
+    "targetType" : "\"OBJECT<b: INT, c: INT>\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
     "stopIndex" : 59,
-    "fragment" : "CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>)"
+    "fragment" : "CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>)"
   } ]
 }
 
@@ -2594,15 +2595,51 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-SELECT count(*) OVER (PARTITION BY o) FROM object_groups
+SELECT o, v, count(*) OVER (PARTITION BY o), rank() OVER (PARTITION BY o ORDER BY v)
+  FROM object_groups
+-- !query analysis
+Project [o#x, v#x, count(1) OVER (PARTITION BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#xL, RANK() OVER (PARTITION BY o ORDER BY v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x]
++- Project [o#x, v#x, count(1) OVER (PARTITION BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#xL, RANK() OVER (PARTITION BY o ORDER BY v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x, count(1) OVER (PARTITION BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#xL, RANK() OVER (PARTITION BY o ORDER BY v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x]
+   +- Window [rank(v#x) windowspecdefinition(o#x, v#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS RANK() OVER (PARTITION BY o ORDER BY v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x], [o#x], [v#x ASC NULLS FIRST]
+      +- Window [count(1) windowspecdefinition(o#x, specifiedwindowframe(RowFrame, unboundedpreceding$(), unboundedfollowing$())) AS count(1) OVER (PARTITION BY o ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)#xL], [o#x]
+         +- Project [o#x, v#x]
+            +- SubqueryAlias object_groups
+               +- View (`object_groups`, [v#x, o#x])
+                  +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+                     +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+                        +- SubqueryAlias t
+                           +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT o, v FROM object_groups
+  QUALIFY row_number() OVER (PARTITION BY o ORDER BY v) = 1
+-- !query analysis
+Project [o#x, v#x]
++- Filter (row_number() OVER (PARTITION BY object_groups.o ORDER BY object_groups.v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x = 1)
+   +- Project [o#x, v#x, row_number() OVER (PARTITION BY object_groups.o ORDER BY object_groups.v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x]
+      +- Project [o#x, v#x, row_number() OVER (PARTITION BY object_groups.o ORDER BY object_groups.v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x, row_number() OVER (PARTITION BY object_groups.o ORDER BY object_groups.v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x]
+         +- Window [row_number() windowspecdefinition(o#x, v#x ASC NULLS FIRST, specifiedwindowframe(RowFrame, unboundedpreceding$(), currentrow$())) AS row_number() OVER (PARTITION BY object_groups.o ORDER BY object_groups.v ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)#x], [o#x], [v#x ASC NULLS FIRST]
+            +- Project [o#x, v#x]
+               +- Project [o#x, v#x]
+                  +- SubqueryAlias object_groups
+                     +- View (`object_groups`, [v#x, o#x])
+                        +- Project [cast(v#x as int) AS v#x, cast(o#x as object<a:int,s:string>) AS o#x]
+                           +- Project [v#x, object(a, v#x, s, s#x) AS o#x]
+                              +- SubqueryAlias t
+                                 +- LocalRelation [v#x, s#x]
+
+
+-- !query
+SELECT count(*) OVER (PARTITION BY o) FROM (SELECT object('m', map('k', 1)) AS o)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "UNSUPPORTED_FEATURE.WINDOW_PARTITION_BY_OBJECT",
-  "sqlState" : "0A000",
+  "errorClass" : "EXPRESSION_TYPE_IS_NOT_ORDERABLE",
+  "sqlState" : "42822",
   "messageParameters" : {
-    "dataType" : "\"OBJECT<a: INT NOT NULL, s: STRING>\"",
-    "expr" : "\"o\""
+    "expr" : "\"o\"",
+    "exprType" : "\"OBJECT<m: MAP<STRING, INT> NOT NULL>\""
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -3637,29 +3674,6 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 
 
 -- !query
-CREATE TEMPORARY FUNCTION object_return_nullable()
-  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT))
--- !query analysis
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "sqlExpr" : "\"object(a, CAST(NULL AS INT))\"",
-    "srcType" : "\"OBJECT<a: INT>\"",
-    "targetType" : "\"OBJECT<a: INT NOT NULL>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 121,
-    "fragment" : "CREATE TEMPORARY FUNCTION object_return_nullable()\n  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT))"
-  } ]
-}
-
-
--- !query
 CREATE TEMPORARY FUNCTION object_return_struct()
   RETURNS OBJECT<a INT> RETURN named_struct('a', 1)
 -- !query analysis
@@ -3703,6 +3717,27 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "fragment" : "CREATE TEMPORARY FUNCTION struct_return_object()\n  RETURNS STRUCT<a: INT> RETURN object('a', 1)"
   } ]
 }
+
+
+-- !query
+CREATE TEMPORARY FUNCTION object_return_nullable()
+  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT))
+-- !query analysis
+CreateSQLFunctionCommand object_return_nullable, OBJECT<a INT NOT NULL>, object('a', CAST(NULL AS INT)), false, true, false, false
+
+
+-- !query
+SELECT object_return_nullable()
+-- !query analysis
+Project [object_return_nullable() AS object_return_nullable()#x]
++- Project
+   +- OneRowRelation
+
+
+-- !query
+DROP TEMPORARY FUNCTION object_return_nullable
+-- !query analysis
+DropFunctionCommand object_return_nullable, false, true
 
 
 -- !query

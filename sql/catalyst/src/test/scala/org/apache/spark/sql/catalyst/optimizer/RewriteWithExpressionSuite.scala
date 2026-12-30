@@ -529,14 +529,15 @@ class RewriteWithExpressionSuite extends PlanTest {
     val plusOne = ScalaUDF((i: Int) => i + 1, IntegerType, Seq(Literal(1)), udfName = Some("f"))
     val declare = CreateVariable(
       Seq(ident), DefaultValueExpression(With(plusOne) { case Seq(ref) => ref * ref }, "v"),
-      replace = true)
+      replace = true, isTypeInferred = true)
     comparePlans(Optimizer.execute(declare), declare)
   }
 
   test("SPARK-59954: a With in a DECLARE VARIABLE default leaves the variable names alone") {
     val ident = ResolvedIdentifier(FakeSystemCatalog, Identifier.of(Array("session"), "v"))
     def declare(default: Expression): CreateVariable =
-      CreateVariable(Seq(ident), DefaultValueExpression(default, "v"), replace = true)
+      CreateVariable(
+        Seq(ident), DefaultValueExpression(default, "v"), replace = true, isTypeInferred = true)
 
     // The children are the variable names, not rows, so there is no `Project` to pre-evaluate a
     // definition in. One worth memoizing stays in the default for `CreateVariableExec` to evaluate.
@@ -1072,6 +1073,29 @@ class RewriteWithExpressionSuite extends PlanTest {
     assert(RewriteWithExpression(plan) === plan)
   }
 
+  test("a With in a KeepWithInPlace stays where it is, also when rebuilt or optimized again") {
+    val a = testRelation.output.head
+    // Read twice and not cheap, so the definition gains from being shared.
+    val definition = rand(0) + a
+    val w = With(definition) { case Seq(ref) => ref * ref }
+    val plan = testRelation.select(KeepWithInPlace(w).as("col"))
+    // Without the marker, the definition would be hoisted into a projection below.
+    assert(RewriteWithExpression(testRelation.select(w.as("col"))).children.head
+      .isInstanceOf[Project])
+    assert(RewriteWithExpression(plan) === plan)
+    assert(RewriteWithExpression(RewriteWithExpression(plan)) === plan)
+    // A rule that rebuilds the With keeps the marker, which is a node of the tree.
+    val rebuilt = plan.transformAllExpressions { case w: With => w.copy(child = w.child) }
+    assert(RewriteWithExpression(rebuilt) === rebuilt)
+  }
+
+  test("a KeepWithInPlace is dropped once no With is left in it") {
+    val Seq(a, b) = testRelation.output
+    val w = With(a + b) { case Seq(ref) => ref + 1 }
+    val plan = testRelation.select(KeepWithInPlace(w).as("col"))
+    comparePlans(RewriteWithExpression(plan), testRelation.select(((a + b) + 1).as("col")))
+  }
+
   test("SPARK-62678: a row value ordering reads its leading field in place after a rebuild") {
     val a = testRelation.output.head
     // `(rand(0), a) < (0.5D, 2)` reads its nondeterministic leading field through a `With`.
@@ -1089,9 +1113,7 @@ class RewriteWithExpressionSuite extends PlanTest {
       }
     }
     val rebuilt = rebuild(replacement)
-    assert(rebuilt.collect {
-      case w: With => w.getTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE)
-    }.forall(_.isEmpty), rebuilt)
+    assert(!rebuilt.exists(_.isInstanceOf[KeepWithInPlace]), rebuilt)
     // A projection below the filter would read the field for every row, also where the comparison
     // does not reach it, so the `With` stays in the condition.
     val plan = testRelation.where(rebuilt)
