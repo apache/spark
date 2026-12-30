@@ -302,9 +302,15 @@ object CollationTypeCoercion extends SQLConfHelper {
     if (leftFields.length != rightFields.length) {
       return None
     }
+    // Collation coercion only resolves string types. Keep non-string field types as they are and
+    // leave their type coercion to the rules that handle the containing expression.
+    val nonStringFieldBaseCase: PartialFunction[(DataType, DataType), DataType] = {
+      case (left, right) if !hasStringType(left) && !hasStringType(right) => left
+    }
+    val fieldBaseCase = baseCase.orElse(nonStringFieldBaseCase)
     val newFields = leftFields.zip(rightFields).map {
       case (leftField, rightField) =>
-        val newType = mergeStructurally(leftField.dataType, rightField.dataType)(baseCase)
+        val newType = mergeStructurally(leftField.dataType, rightField.dataType)(fieldBaseCase)
         if (newType.isEmpty) {
           return None
         }

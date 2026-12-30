@@ -951,6 +951,132 @@ class CollationTypePrecedenceSuite extends SharedSparkSession {
     }
   }
 
+  test("coercing struct fields with differing non-string types") {
+    val left = "named_struct('s', 'a' collate utf8_lcase, 'n', 1)"
+    val right = "named_struct('s', 'A', 'n', cast(1 as bigint))"
+    val resultType = StructType(Seq(
+      StructField("s", StringType("UTF8_LCASE")),
+      StructField("n", LongType)))
+
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        assertQuerySchema(sql(s"SELECT coalesce($left, $right)"), resultType)
+        assertQuerySchema(sql(s"SELECT if(true, $left, $right)"), resultType)
+        assertQuerySchema(
+          sql(s"SELECT CASE WHEN true THEN $left ELSE $right END"), resultType)
+        assertQuerySchema(sql(s"SELECT array($left, $right)"), ArrayType(resultType))
+
+        checkAnswer(sql(s"SELECT coalesce($left, $right)"), Row(Row("a", 1L)))
+        checkAnswer(sql(s"SELECT if(true, $left, $right)"), Row(Row("a", 1L)))
+        checkAnswer(
+          sql(s"SELECT CASE WHEN true THEN $left ELSE $right END"), Row(Row("a", 1L)))
+        checkAnswer(
+          sql(s"SELECT array($left, $right)"),
+          Row(Seq(Row("a", 1L), Row("A", 1L))))
+        checkAnswer(sql(s"SELECT $left = $right"), Row(true))
+        checkAnswer(sql(s"SELECT $left IN ($right)"), Row(true))
+
+        val lagQuery = """
+          |SELECT lag(v, 1, named_struct('s', 'C' collate utf8_lcase, 'n', cast(2 as bigint)))
+          |  OVER (ORDER BY k)
+          |FROM VALUES
+          |  (1, named_struct('s', 'a', 'n', 1)),
+          |  (2, named_struct('s', 'b', 'n', 2)) AS t(k, v)
+          |""".stripMargin
+        val leadQuery = """
+          |SELECT lead(v, 1, named_struct('s', 'C' collate utf8_lcase, 'n', cast(2 as bigint)))
+          |  OVER (ORDER BY k)
+          |FROM VALUES
+          |  (1, named_struct('s', 'a', 'n', 1)),
+          |  (2, named_struct('s', 'b', 'n', 2)) AS t(k, v)
+          |""".stripMargin
+        if (ansi == "true") {
+          val lag = sql(lagQuery)
+          val lead = sql(leadQuery)
+          val windowType = StructType(Seq(
+            StructField("s", StringType("UTF8_LCASE")),
+            StructField("n", IntegerType)))
+          assertQuerySchema(lag, windowType)
+          assertQuerySchema(lead, windowType)
+          checkAnswer(lag, Seq(Row(Row("C", 2)), Row(Row("a", 1))))
+          checkAnswer(lead, Seq(Row(Row("b", 2)), Row(Row("C", 2))))
+        } else {
+          // Without ANSI, implicit casts do not convert a STRUCT default to the input type, with
+          // or without collations, so the BIGINT field fails the type check.
+          assertThrowsError(sql(lagQuery), "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+          assertThrowsError(sql(leadQuery), "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+        }
+      }
+    }
+  }
+
+  test("coercing nested array and map fields in structs") {
+    val expectedElement = StructType(Seq(
+      StructField("s", StringType("UTF8_LCASE")),
+      StructField("n", LongType)))
+    val expectedArray = StructType(Seq(
+      StructField("values", ArrayType(expectedElement))))
+    val expectedMap = StructType(Seq(
+      StructField("values", MapType(StringType, expectedElement))))
+
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        assertQuerySchema(sql("""
+          |SELECT coalesce(
+          |  named_struct('values', array(named_struct('s', 'a' collate utf8_lcase, 'n', 1))),
+          |  named_struct('values', array(named_struct('s', 'A', 'n', cast(1 as bigint)))))
+          |""".stripMargin), expectedArray)
+        assertQuerySchema(sql("""
+          |SELECT coalesce(
+          |  named_struct('values', map('k', named_struct('s', 'a' collate utf8_lcase, 'n', 1))),
+          |  named_struct('values', map('k', named_struct('s', 'A', 'n', cast(1 as bigint)))))
+          |""".stripMargin), expectedMap)
+      }
+    }
+  }
+
+  test("coercing structs containing OBJECT fields") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        val query = sql("""
+          |SELECT coalesce(
+          |  named_struct(
+          |    'obj', object('n', 1, 's', 'x' collate utf8_lcase),
+          |    's', 'a' collate utf8_lcase, 'n', 1),
+          |  named_struct(
+          |    'obj', object('n', 2, 's', c),
+          |    's', 'A', 'n', cast(2 as bigint)))
+          |FROM (SELECT 'y' collate utf8_lcase AS c)
+          |""".stripMargin)
+        val resultType = query.schema.fields.head.dataType.asInstanceOf[StructType]
+        assert(resultType.fields(1).dataType === StringType("UTF8_LCASE"))
+        assert(resultType.fields(2).dataType === LongType)
+        assert(resultType.fields.head.dataType.isInstanceOf[SqlObjectType])
+      }
+    }
+  }
+
+  test("coercing CHAR and VARCHAR fields with differing non-string types") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true",
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        val query = sql("""
+          |SELECT coalesce(
+          |  named_struct('s', cast('a' as char(2)) collate utf8_lcase, 'n', 1),
+          |  named_struct('s', cast('A' as varchar(4)), 'n', cast(1 as bigint)))
+          |""".stripMargin)
+        val resultType = query.schema.fields.head.dataType.asInstanceOf[StructType]
+        val stringType = resultType.fields.head.dataType.asInstanceOf[StringType]
+        assert(stringType.collationName === "UTF8_LCASE")
+        assert(resultType.fields(1).dataType === LongType)
+      }
+    }
+  }
+
   private def withSessionVariable(name: String, value: String, collation: Option[String] = None)(
       body: => Unit): Unit = {
     sql(s"DECLARE $name = '$value'" + collation.map(c => s" COLLATE $c").getOrElse(""))
