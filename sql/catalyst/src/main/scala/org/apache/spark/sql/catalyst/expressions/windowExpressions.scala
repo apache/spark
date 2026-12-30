@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, D
 import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, LeafLike, TernaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, UNRESOLVED_WINDOW_EXPRESSION, WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DayTimeIntervalType.DAY
@@ -507,7 +508,7 @@ sealed abstract class FrameLessOffsetWindowFunction
   // keeps a NULL check. With the type of `input` for offset 0, the type would rely on the window
   // frames never returning `default` for that offset.
   @transient private lazy val resultType: DataType = {
-    if (DataType.equalsStructurally(input.dataType, default.dataType, ignoreNullability = true)) {
+    if (DataTypeUtils.equalsStructurallyAsNullable(input.dataType, default.dataType)) {
       StructType.unionLikeMerge(input.dataType, default.dataType)
     } else {
       input.dataType
@@ -516,8 +517,14 @@ sealed abstract class FrameLessOffsetWindowFunction
 
   override def dataType: DataType = resultType
 
-  override def inputTypes: Seq[AbstractDataType] =
-    Seq(AnyDataType, IntegerType, TypeCollection(input.dataType, NullType))
+  override def inputTypes: Seq[AbstractDataType] = {
+    // A default that differs only in nullability or field metadata, or, when analysis is
+    // case-insensitive, in the case of STRUCT field names outside an OBJECT, needs no cast.
+    val defaultType =
+      if (DataTypeUtils.sameTypeAsNullable(input.dataType, default.dataType)) default.dataType
+      else dataType
+    Seq(AnyDataType, IntegerType, TypeCollection(defaultType, NullType))
+  }
 
   override def toString: String = s"$prettyName($input, $offset, $default)"
 }

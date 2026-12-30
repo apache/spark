@@ -440,12 +440,24 @@ object Cast extends QueryErrorsBase {
 
   /**
    * A tag to identify an internal OBJECT comparison coercion (SPARK-62160, SPARK-62161): a cast
-   * the analyzer adds, for the operands of a comparison and the columns of a set operation
-   * (SPARK-62176), between OBJECTs with matching attribute names, in order, or between ARRAYs,
-   * MAPs and STRUCTs that contain such OBJECTs. Unlike [[BY_TABLE_INSERTION]] it validates through
-   * `canCastForObjectComparison`.
+   * the analyzer adds, for the operands of a comparison, the columns of a set operation
+   * (SPARK-62176) and other values that need a common type (SPARK-62177), between OBJECTs with
+   * matching attribute names, in order, or between ARRAYs, MAPs and STRUCTs that contain such
+   * OBJECTs. Unlike [[BY_TABLE_INSERTION]] it validates through `canCastForObjectComparison`.
    */
   val OBJECT_COMPARISON = TreeNodeTag[Unit]("object_comparison")
+
+  /** A cast that type coercion adds to give `child` the common type `dataType`. */
+  private[sql] def toCommonType(
+      child: Expression,
+      dataType: DataType,
+      timeZoneId: Option[String] = None): Cast = {
+    val cast = Cast(child, dataType, timeZoneId)
+    if (dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      cast.setTagValue(OBJECT_COMPARISON, ())
+    }
+    cast
+  }
 
   /**
    * Validation for the internal OBJECT comparison coercion (SPARK-62160). Accepts only a cast
