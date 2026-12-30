@@ -755,22 +755,74 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Returns `newChild`, which replaces the child of `cast`, with the STRUCT field names of the old
-   * child if a resolved cast to an OBJECT type can match these names. The branches of a UNION can
-   * have STRUCTs with other field names, as only the names of the first branch count. The optimizer
-   * replaces a column of the UNION by the one of a branch, and the cast must not see its names.
+   * child if the cast matches these names, as only a user CAST of a STRUCT to an OBJECT does, also
+   * a nested one. The branches of a UNION can have STRUCTs with other field names, as only the
+   * names of the first branch count. The optimizer replaces a column of the UNION by the one of a
+   * branch, and the cast must not see its names. The names are kept by a cast by position, which
+   * keeps the nullability of the new child, so it is always valid and returns its input.
    */
   private def keepFieldNames(cast: Cast, newChild: Expression): Expression = {
     def differOnlyInNames(from: DataType, to: DataType): Boolean =
       !DataType.equalsStructurallyByName(from, to, _ == _) &&
-        DataType.equalsStructurally(from, to, ignoreNullability = true)
+        // This does not ignore the nullability of OBJECT attributes.
+        DataType.equalsStructurally(from.asNullable, to.asNullable, ignoreNullability = true)
     if (cast.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]) &&
+        // This comes first, as a canonicalized plan must not compute the rest.
+        !haveSameShape(cast.child, newChild) &&
         cast.child.resolved && newChild.resolved &&
+        readsFieldNames(cast.child.dataType, cast.dataType) &&
         differOnlyInNames(newChild.dataType, cast.child.dataType) && cast.resolved) {
-      Cast(newChild, cast.child.dataType, cast.timeZoneId, cast.evalMode)
+      val dataType = withFieldNames(newChild.dataType, cast.child.dataType)
+      Cast(newChild, dataType, cast.timeZoneId, cast.evalMode)
     } else {
       newChild
     }
   }
+
+  /**
+   * Whether two expressions have the same operators and types, so that they differ at most in the
+   * IDs of attributes, as a canonicalized expression does. This must not compute `resolved` or a
+   * type that depends on it: the type check depends on the session and can throw, and a lookup in
+   * the cache canonicalizes the cached plans of all sessions.
+   */
+  private def haveSameShape(left: Expression, right: Expression): Boolean =
+    (left, right) match {
+      case (l: Literal, r: Literal) => l == r
+      case (l: AttributeReference, r: AttributeReference) => l.dataType == r.dataType
+      case (l: BoundReference, r: BoundReference) => l.dataType == r.dataType
+      case (l: NamedLambdaVariable, r: NamedLambdaVariable) => l.dataType == r.dataType
+      case (OuterReference(l), OuterReference(r)) => haveSameShape(l, r)
+      case (l: Cast, r: Cast) => l.dataType == r.dataType && haveSameShape(l.child, r.child)
+      case _ =>
+        left.getClass == right.getClass && left.children.length == right.children.length &&
+          left.children.zip(right.children).forall { case (l, r) => haveSameShape(l, r) }
+    }
+
+  /** Whether a valid cast of `from` to `to` matches the field names of a STRUCT in `from`. */
+  private def readsFieldNames(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (_: StructType, _: SqlObjectType) => true
+    case CastFields(fields) =>
+      fields.exists { case (f, t) => readsFieldNames(f.dataType, t.dataType) }
+    case (ArrayType(fromType, _), ArrayType(toType, _)) => readsFieldNames(fromType, toType)
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+      readsFieldNames(fromKey, toKey) || readsFieldNames(fromValue, toValue)
+    case _ => false
+  }
+
+  /** Returns `dataType` with the STRUCT field names of `names`, which has the same structure. */
+  private def withFieldNames(dataType: DataType, names: DataType): DataType =
+    (dataType, names) match {
+      case (StructType(fields), StructType(namedFields)) =>
+        StructType(fields.zip(namedFields).map { case (f, n) =>
+          f.copy(name = n.name, dataType = withFieldNames(f.dataType, n.dataType))
+        })
+      case (ArrayType(element, containsNull), ArrayType(namedElement, _)) =>
+        ArrayType(withFieldNames(element, namedElement), containsNull)
+      case (MapType(key, value, containsNull), MapType(namedKey, namedValue, _)) =>
+        MapType(withFieldNames(key, namedKey), withFieldNames(value, namedValue), containsNull)
+      // The names in an OBJECT are the same.
+      case _ => dataType
+    }
 
   /**
    * A tag to decide if a CAST is specified by user.
@@ -1871,7 +1923,14 @@ case class Cast(
     }
 
   override lazy val canonicalized: Expression = {
-    val basic = withNewChildren(Seq(child.canonicalized)).asInstanceOf[Cast]
+    // Not `withNewChildren`, which can check the names of the child, see `Cast.keepFieldNames`.
+    val basic = if (child.canonicalized.fastEquals(child)) {
+      this
+    } else {
+      val copied = copy(child = child.canonicalized)
+      copied.copyTagsFrom(this)
+      copied
+    }
     val result = if (timeZoneId.isDefined && !needsTimeZone) {
       // The tags must stay, as a cast between OBJECT types is only valid with them, and
       // canonicalized plans need resolved casts.
