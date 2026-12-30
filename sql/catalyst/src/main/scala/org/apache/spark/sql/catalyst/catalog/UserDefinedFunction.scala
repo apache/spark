@@ -17,7 +17,11 @@
 
 package org.apache.spark.sql.catalyst.catalog
 
+import java.util.Locale
+
 import com.fasterxml.jackson.annotation.JsonInclude.Include
+import com.fasterxml.jackson.core.{JsonFactory, JsonFactoryBuilder}
+import com.fasterxml.jackson.core.json.JsonWriteFeature
 import com.fasterxml.jackson.databind.{DeserializationFeature, ObjectMapper}
 import com.fasterxml.jackson.module.scala.{ClassTagExtensions, DefaultScalaModule}
 
@@ -118,7 +122,10 @@ object UserDefinedFunction {
     collation.map(replaceDefaultStringCharAndVarcharTypes(returnType, _)).getOrElse(returnType)
   }
 
-  private val _mapper: ObjectMapper = getObjectMapper
+  private val _mapper: ObjectMapper = getObjectMapper(escapeNonAscii = false)
+
+  // Writes every non-ASCII character as a JSON unicode escape, so the output is plain ASCII.
+  private val _asciiMapper: ObjectMapper = getObjectMapper(escapeNonAscii = true)
 
   /**
    * A shared [[ObjectMapper]] for serializations.
@@ -127,16 +134,23 @@ object UserDefinedFunction {
 
   /**
    * Convert the given properties to a list of function resources.
+   *
+   * With `escapeNonAscii`, the serialized properties are plain ASCII, so a part of at most
+   * 4,000 characters is also at most 4,000 bytes in a metastore column that counts bytes or is
+   * not Unicode (MySQL latin1, Oracle VARCHAR2), and no part splits a surrogate pair.
+   * Reading a record does not depend on this: both forms parse with [[mapper]].
    */
   def propertiesToFunctionResources(
       props: Map[String, String],
-      name: FunctionIdentifier): Seq[FunctionResource] = {
-    val blob = mapper.writeValueAsString(props)
+      name: FunctionIdentifier,
+      escapeNonAscii: Boolean = false): Seq[FunctionResource] = {
+    val blob = (if (escapeNonAscii) _asciiMapper else mapper).writeValueAsString(props)
     val threshold = HIVE_FUNCTION_RESOURCE_URI_LENGTH_THRESHOLD - INDEX_LENGTH
     blob.grouped(threshold).zipWithIndex.map { case (part, i) =>
       // Add a sequence number to the part and pad it to a given length.
       // E.g. 1 will become "001" if the given length is 3.
-      val index = s"%0${INDEX_LENGTH}d".format(i)
+      // The index is ASCII whatever the default locale is, which can format digits otherwise.
+      val index = s"%0${INDEX_LENGTH}d".formatLocal(Locale.ROOT, i)
       if (index.length > INDEX_LENGTH) {
         throw UserDefinedFunctionErrors.routinePropertyTooLarge(name.funcName)
       }
@@ -147,8 +161,11 @@ object UserDefinedFunction {
   /**
    * Get a object mapper to serialize and deserialize function properties.
    */
-  private def getObjectMapper: ObjectMapper = {
-    val mapper = new ObjectMapper with ClassTagExtensions
+  private def getObjectMapper(escapeNonAscii: Boolean): ObjectMapper = {
+    val factoryBuilder = new JsonFactoryBuilder()
+    if (escapeNonAscii) factoryBuilder.enable(JsonWriteFeature.ESCAPE_NON_ASCII)
+    val factory: JsonFactory = factoryBuilder.build()
+    val mapper = new ObjectMapper(factory) with ClassTagExtensions
     mapper.setDefaultPropertyInclusion(Include.NON_ABSENT)
     mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
     mapper.registerModule(DefaultScalaModule)
