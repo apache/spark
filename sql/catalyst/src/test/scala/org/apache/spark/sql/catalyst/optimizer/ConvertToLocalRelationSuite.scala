@@ -23,12 +23,12 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, ArrayTransform, AttributeReference, Expression, GenericInternalRow, LambdaFunction, LessThan, Literal, NamedLambdaVariable, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
-import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
+import org.apache.spark.sql.catalyst.expressions.fileref.{LoadFileContent, ToFile, TryToFile}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalLimit, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, FileType, IntegerType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, FileType, IntegerType, StringType, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
 
@@ -132,6 +132,19 @@ class ConvertToLocalRelationSuite extends PlanTest {
     val filter = Filter(org.apache.spark.sql.catalyst.expressions.IsNotNull(read), relation)
     comparePlans(Optimize.execute(filter), filter)
     assert(read.dataType === BinaryType)
+  }
+
+  test("SPARK-63165: TO_FILE is not evaluated on a LocalRelation") {
+    val path = AttributeReference("p", StringType)()
+    val relation =
+      LocalRelation(Seq(path), InternalRow(UTF8String.fromString("/no/such/file")) :: Nil)
+    Seq(ToFile(path), TryToFile(path)).foreach { toFile =>
+      // The file does not exist: evaluating TO_FILE would fail.
+      val project = Project(Seq(Alias(toFile, "f")()), relation)
+      comparePlans(Optimize.execute(project), project)
+      val filter = Filter(org.apache.spark.sql.catalyst.expressions.IsNotNull(toFile), relation)
+      comparePlans(Optimize.execute(filter), filter)
+    }
   }
 }
 
