@@ -325,7 +325,8 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
 
   test("SPARK-62177: array and map functions with an integral attribute and a FLOAT one") {
     withEachAnalyzer {
-      val floats = ArrayType(a(FloatType, nullable = false), containsNull = false)
+      // The type of the result is nullable, as an insert after the end of the array adds NULLs.
+      val floats = ArrayType(a(FloatType))
       Seq("TINYINT", "SMALLINT", "INT", "BIGINT").foreach { dt =>
         val i = s"object('a', CAST(1 AS $dt))"
         def f(value: String): String = s"object('a', CAST($value AS FLOAT))"
@@ -381,9 +382,15 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
         check("named_struct('s', object('a', nullif(id, 0L)))",
           "named_struct('S', object('a', 5L))",
           new StructType().add("s", a(LongType), nullable = false), Row(Row(5L)), Row(Row(null)))
-        // A default that is a STRUCT with other field names is cast, also if only it can be NULL.
-        check("named_struct('s', id)", "named_struct('t', nullif(1L, 1L))",
-          new StructType().add("s", LongType), Row(null), Row(0L))
+        // In ANSI mode, a STRUCT with other field names is cast, also if only the default has a
+        // nullable field.
+        val (struct, default) = ("named_struct('s', id)", "named_struct('t', nullif(1L, 1L))")
+        if (ansi == "true") {
+          check(struct, default, new StructType().add("s", LongType), Row(null), Row(0L))
+        } else {
+          checkFails(s"SELECT lag($struct, 1, $default) OVER (ORDER BY id) FROM range(2)",
+            "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+        }
         def query(value: String, default: String): String =
           s"SELECT lag(object('a', $value), 1, $default) OVER (ORDER BY id) FROM range(2)"
         val tooLarge = query("CAST(id AS INT)", "object('a', 3000000000L)")
@@ -682,10 +689,10 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
   }
 
   test("SPARK-62177: a user-defined function with a FLOAT attribute takes an integral one") {
-    class FloatFunction(dataType: DataType) extends ScalarFunction[Float] {
-      override def inputTypes(): Array[DataType] = Array(a(dataType))
+    class FloatFunction(dataType: DataType, override val name: String)
+      extends ScalarFunction[Float] {
+      override def inputTypes(): Array[DataType] = Array(dataType)
       override def resultType(): DataType = FloatType
-      override def name(): String = s"f_${dataType.typeName}"
       override def produceResult(input: InternalRow): Float = input.getStruct(0, 1).getFloat(0)
     }
     Seq("true", "false").foreach { ansi =>
@@ -695,8 +702,8 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
         val catalog = spark.sessionState.catalogManager.catalog("testcat")
           .asInstanceOf[InMemoryCatalog]
         Seq(FloatType, IntegerType).foreach { dataType =>
-          val function = new FloatFunction(dataType)
-          catalog.createFunction(Identifier.of(Array("ns"), function.name()), unbound(function))
+          val function = new FloatFunction(a(dataType), s"f_${dataType.typeName}")
+          catalog.createFunction(Identifier.of(Array("ns"), function.name), unbound(function))
         }
         checkQuery("SELECT testcat.ns.f_float(object('a', CAST(id AS INT))) FROM range(5, 6)",
           FloatType, 5.0f)
