@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.time.LocalDate
+
 import scala.reflect.ClassTag
 
 import org.apache.spark.{SparkFunSuite, SparkThrowable}
@@ -340,6 +342,97 @@ class TryCastSuite extends CastWithAnsiOnSuite {
       .add("a", BooleanType, nullable = true)
       .add("b", BooleanType, nullable = false))
     assert(!c4.resolved)
+  }
+
+  test("SPARK-62171: TRY_CAST from and to an OBJECT works like for a STRUCT") {
+    val kinds = Seq[Array[StructField] => DataType](StructType(_), SqlObjectType(_))
+    def field(dt: DataType, nullable: Boolean = true): Array[StructField] =
+      Array(StructField("a", dt, nullable))
+    val far = Row(LocalDate.ofEpochDay(Int.MaxValue))
+    // The type of the source and target field, the value, and the result, if the cast is valid.
+    val casts = Seq[(Array[StructField], Array[StructField], Row, Option[Any])](
+      (field(StringType), field(IntegerType), Row("x"), Some(Row(null))),
+      (field(StringType), field(IntegerType), Row("1"), Some(Row(1))),
+      (field(IntegerType), field(LongType), Row(1), Some(Row(1L))),
+      (field(IntegerType, false), field(LongType, false), Row(1), Some(Row(1L))),
+      (field(IntegerType), field(ByteType), Row(1000), Some(Row(null))),
+      (field(IntegerType), field(BinaryType), Row(1), Some(Row(Array[Byte](0, 0, 0, 1)))),
+      (field(DateType), field(TimestampType), far, Some(Row(null))),
+      // A nullable field, or a conversion that can return NULL, does not fill a NOT NULL field.
+      (field(StringType, false), field(IntegerType, false), Row("1"), None),
+      (field(IntegerType), field(LongType, false), Row(1), None),
+      // A conversion that can only fail makes the enclosing value NULL.
+      (field(IntegerType, false), field(ByteType, false), Row(1), Some(Row(1.toByte))),
+      (field(IntegerType, false), field(ByteType, false), Row(1000), Some(null)),
+      (field(DateType, false), field(TimestampType, false), far, Some(null)),
+      (field(MapType(LongType, IntegerType), false), field(MapType(DoubleType, IntegerType), false),
+        Row(Map(1L -> 1)), Some(Row(Map(1.0 -> 1)))),
+      // No cast converts BOOLEAN to DATE, so the cast is rejected for both kinds.
+      (field(BooleanType), field(DateType), Row(true), None))
+    casts.foreach { case (fromField, toField, value, expected) =>
+      val results = for (source <- kinds; target <- kinds) yield {
+        val (from, to) = (source(fromField), target(toField))
+        withClue(s"$from -> $to: ") {
+          def withTimeZone(c: Cast): Cast = {
+            val result = c.withTimeZone("UTC").asInstanceOf[Cast]
+            result.copyTagsFrom(c)
+            result
+          }
+          val tryCast = withTimeZone(userCast(value, from, to))
+          assert(tryCast.resolved === expected.isDefined)
+          expected.foreach { result =>
+            checkEvaluation(tryCast, result)
+            // The failure stays in the nearest enclosing value that can be NULL.
+            checkEvaluation(
+              withTimeZone(userCast(Seq(value), ArrayType(from), ArrayType(to))), Seq(result))
+            checkEvaluation(
+              withTimeZone(userCast(Row(value), source(Array(StructField("n", from))),
+                target(Array(StructField("n", to))))),
+              Row(result))
+          }
+          tryCast.nullable
+        }
+      }
+      if (expected.isDefined) {
+        // The first cast is the one between two STRUCTs.
+        assert(results.distinct.length === 1, s"$fromField -> $toField: $results")
+        if (expected.get == null) assert(results.head)
+      }
+    }
+  }
+
+  test("SPARK-62171: TRY_CAST to an OBJECT can be NULL if an attribute by name can fail") {
+    def notNull(fields: (String, DataType)*): Array[StructField] =
+      fields.map { case (name, dt) => StructField(name, dt, nullable = false) }.toArray
+    val from = notNull("a" -> ByteType, "b" -> IntegerType)
+    Seq(StructType(from), SqlObjectType(from)).foreach { source =>
+      // By position, no attribute could overflow.
+      val overflows = SqlObjectType(notNull("b" -> ByteType, "a" -> IntegerType))
+      Seq(Row(1.toByte, 1000) -> null, Row(1.toByte, 2) -> Row(2.toByte, 1)).foreach {
+        case (value, expected) =>
+          val tryCast = userCast(value, source, overflows)
+          assert(tryCast.checkInputDataTypes().isSuccess)
+          assert(tryCast.nullable)
+          checkEvaluation(tryCast, expected)
+      }
+      // By position, the second attribute could overflow.
+      val upCast = userCast(
+        Row(1.toByte, 1000), source, SqlObjectType(notNull("b" -> IntegerType, "a" -> ByteType)))
+      assert(upCast.checkInputDataTypes().isSuccess)
+      assert(!upCast.nullable)
+      checkEvaluation(upCast, Row(1000, 1.toByte))
+    }
+  }
+
+  test("SPARK-62171: TRY_CAST to an OBJECT gives NULL for the attribute with the failing name") {
+    val from = Seq("a" -> StringType, "b" -> StringType, "c" -> LongType)
+    val to = objectType("c" -> StringType, "b" -> IntegerType, "a" -> IntegerType)
+    Seq(structType(from: _*), objectType(from: _*)).foreach { source =>
+      checkEvaluation(userCast(Row("x", "2", 3L), source, to), Row("3", 2, null))
+      checkEvaluation(userCast(Row("1", "x", 3L), source, to), Row("3", null, 1))
+      checkEvaluation(userCast(Row("x", "x", null), source, to), Row(null, null, null))
+      checkEvaluation(userCast(null, source, to), null)
+    }
   }
 }
 
