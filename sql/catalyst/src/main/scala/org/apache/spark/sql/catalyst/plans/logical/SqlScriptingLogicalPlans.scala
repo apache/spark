@@ -82,9 +82,10 @@ case class CompoundBody(
 
   override def children: Seq[LogicalPlan] = collection
 
+  // The exception handlers and conditions are not children, so they are kept as they are.
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[LogicalPlan]): LogicalPlan = {
-    CompoundBody(newChildren.map(_.asInstanceOf[CompoundPlanStatement]), label, isScope)
+    copy(collection = newChildren.map(_.asInstanceOf[CompoundPlanStatement]))
   }
 }
 
@@ -121,8 +122,9 @@ case class IfElseStatement(
       conditions.length + 1 == conditionalBodies.length)
 
     if (conditions.length < conditionalBodies.length) {
-      conditionalBodies = conditionalBodies.dropRight(1)
+      // The ELSE body is the last child.
       elseBody = Some(conditionalBodies.last)
+      conditionalBodies = conditionalBodies.dropRight(1)
     }
     IfElseStatement(conditions, conditionalBodies, elseBody)
   }
@@ -261,8 +263,9 @@ case class SearchedCaseStatement(
       conditions.length + 1 == conditionalBodies.length)
 
     if (conditions.length < conditionalBodies.length) {
-      conditionalBodies = conditionalBodies.dropRight(1)
+      // The ELSE body is the last child.
       elseBody = Some(conditionalBodies.last)
+      conditionalBodies = conditionalBodies.dropRight(1)
     }
     SearchedCaseStatement(conditions, conditionalBodies, elseBody)
   }
