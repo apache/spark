@@ -499,6 +499,61 @@ abstract class TimeFunctionsSuiteBase extends SharedSparkSession {
     )
   }
 
+  test("time_trunc and time_diff do not implicitly cast timestamps to TIME") {
+    val ntz = "TIMESTAMP_NTZ'2026-12-23 10:15:00'"
+    val ltz = "TIMESTAMP'2026-12-23 10:15:00'"
+    val time = "TIME'10:00:00'"
+    val ntzSql = "TIMESTAMP_NTZ '2026-12-23 10:15:00'"
+    val ltzSql = "TIMESTAMP '2026-12-23 10:15:00'"
+    val timeSql = "TIME '10:00:00'"
+    Seq(
+      (s"time_trunc('HOUR', $ntz)", s"time_trunc(HOUR, $ntzSql)",
+        "second", ntzSql, "\"TIMESTAMP_NTZ\""),
+      (s"time_trunc('HOUR', $ltz)", s"time_trunc(HOUR, $ltzSql)",
+        "second", ltzSql, "\"TIMESTAMP\""),
+      (s"time_diff('SECOND', $time, $ntz)", s"time_diff(SECOND, $timeSql, $ntzSql)",
+        "third", ntzSql, "\"TIMESTAMP_NTZ\""),
+      (s"time_diff('SECOND', $ltz, $time)", s"time_diff(SECOND, $ltzSql, $timeSql)",
+        "second", ltzSql, "\"TIMESTAMP\"")
+    ).foreach { case (call, sqlExpr, paramIndex, inputSql, inputType) =>
+      checkError(
+        exception = intercept[AnalysisException](sql(s"SELECT $call")),
+        condition = "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+        parameters = Map(
+          "sqlExpr" -> s""""$sqlExpr"""",
+          "paramIndex" -> paramIndex,
+          "requiredType" -> "\"TIME\"",
+          "inputSql" -> s""""$inputSql"""",
+          "inputType" -> inputType),
+        context = ExpectedContext(fragment = call, start = 7, stop = 7 + call.length - 1))
+    }
+
+    // An explicit CAST still drops the date.
+    Seq(s"CAST($ntz AS TIME)", s"CAST($ltz AS TIME)", "TIME'10:15:00'").foreach { input =>
+      checkAnswer(sql(s"SELECT time_trunc('HOUR', $input)"), Row(LocalTime.of(10, 0, 0)))
+    }
+  }
+
+  test("typed Scala UDFs with a TIME parameter reject timestamp inputs") {
+    val hourOf = udf((t: LocalTime) => t.getHour)
+    Seq(
+      "TIMESTAMP_NTZ'2026-12-23 10:15:00'" -> "\"TIMESTAMP_NTZ\"",
+      "TIMESTAMP'2026-12-23 10:15:00'" -> "\"TIMESTAMP\""
+    ).foreach { case (literal, sourceType) =>
+      val df = sql(s"SELECT $literal AS ts")
+      checkError(
+        exception = intercept[AnalysisException](df.select(hourOf(col("ts")))),
+        condition = "CANNOT_UP_CAST_DATATYPE",
+        parameters = Map(
+          "expression" -> "input",
+          "sourceType" -> sourceType,
+          "targetType" -> "\"TIME(6)\"",
+          "details" -> ("The type path of the target object is:\n" +
+            "- root class: \"java.time.LocalTime\"\nYou can either add an explicit cast to the " +
+            "input data or choose a higher precision type of the field in the target object")))
+    }
+  }
+
   test("SPARK-52883: to_time function without format") {
     // Input data for the function.
     val schema = StructType(Seq(
