@@ -243,6 +243,12 @@ case class EnsureRequirements(
         childrenIndexes.filter(i => sameFunctions(best, specs(i)) &&
           !hasMemberBuiltFromReducedScan(children(i), specs(i)))
       }
+      // A nested one-side shuffle keeps its own layout. Join key positions that narrow it
+      // would regroup the scan beside it and leave the shuffle behind.
+      def canReuse(idx: Int, member: ShuffleSpec): Boolean =
+        matchedIndexes.contains(idx) &&
+          !positionsRegroupBesideShuffle(children(idx), specs(idx), member)
+
       lazy val bestMemberOpt = bestSpecOpt.flatMap { best =>
         val matchedMembers = matchedIndexes.map(i => flattenSpec(specs(i)))
         // No member serving every matched child means there is no layout to align them on, so they
@@ -250,6 +256,12 @@ case class EnsureRequirements(
         // two the member that reported the match serves both, and no operator has three today.
         flattenSpec(best)
           .filter(m => matchedMembers.forall(_.exists(m.isCompatibleWith)))
+          // An empty layout can pair as it stands, but cannot receive shuffled rows.
+          .filter {
+            case k: KeyGroupedShuffleSpec if k.numPartitions == 0 =>
+              childrenIndexes.forall(i => canReuse(i, k))
+            case _ => true
+          }
           .maxByOption(_.numPartitions)
       }
 
@@ -257,11 +269,7 @@ case class EnsureRequirements(
         case ((child, _), idx) if isKeyGroupCompatible || !childrenIndexes.contains(idx) =>
           child
         case ((child, dist), idx) =>
-          // A nested one-side shuffle keeps its own layout. Join key positions that narrow it
-          // would regroup the scan beside it and leave the shuffle behind, so this child is
-          // shuffled onto the best spec instead.
-          if (bestMemberOpt.isDefined && matchedIndexes.contains(idx) &&
-              !positionsRegroupBesideShuffle(child, specs(idx), bestMemberOpt.get)) {
+          if (bestMemberOpt.exists(canReuse(idx, _))) {
             // The positions come from this child's own matching member, since they index into its
             // own partition expressions -- the chosen best member only says which member of it the
             // two sides agreed on.
