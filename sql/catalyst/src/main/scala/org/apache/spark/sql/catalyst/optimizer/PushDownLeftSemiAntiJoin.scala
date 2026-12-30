@@ -62,9 +62,14 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
       }
 
     // LeftSemi/LeftAnti over Aggregate, only push down if join can be planned as broadcast join.
+    // A stream-stream join stays above a streaming Aggregate: whether it can be broadcast depends
+    // on the size of the right input in each micro-batch, such as the empty relation of a source
+    // without data, so pushing it down would change the stateful operators between micro-batches.
     case join @ Join(agg: Aggregate, rightOp, LeftSemiOrAnti(_), joinCond, _)
         if agg.aggregateExpressions.forall(_.deterministic) && agg.groupingExpressions.nonEmpty &&
           !agg.aggregateExpressions.exists(ScalarSubquery.hasCorrelatedScalarSubquery) &&
+          (!join.isStateful ||
+            conf.getConf(SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE)) &&
           canPushThroughCondition(agg.children, joinCond, rightOp) &&
           canPlanAsBroadcastHashJoin(join, conf) =>
       val aliasMap = getAliasMap(agg)
@@ -81,7 +86,8 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // LeftSemi/LeftAnti over Window
     case join @ Join(w: Window, rightOp, LeftSemiOrAnti(_), _, _)
         if w.partitionSpec.forall(_.isInstanceOf[AttributeReference]) =>
-      val partitionAttrs = AttributeSet(w.partitionSpec.flatMap(_.references)) ++ rightOp.outputSet
+      val partitionAttrs =
+        PushPredicateThroughNonJoin.pushablePartitionAttrs(w) ++ rightOp.outputSet
       pushDownJoin(join, _.references.subsetOf(partitionAttrs), _.reduce(And))
 
     // LeftSemi/LeftAnti over Union. A stream-stream join stays above a streaming Union: pushing

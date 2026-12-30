@@ -1812,6 +1812,14 @@ abstract class CSVSuite
     checkAnswer(df, Row("a", null, "a"))
   }
 
+  test("SPARK-62960: a repeated field name with a corrupt record column in a CSV dataset") {
+    val df = spark.read
+      .schema("kwh INT, kwh INT, status STRING, _corrupt_record STRING")
+      .option("columnNameOfCorruptRecord", "_corrupt_record")
+      .csv(Seq("10,20,ok", "12,x,bad").toDS())
+    checkAnswer(df, Seq(Row(10, 20, "ok", null), Row(12, null, "bad", "12,x,bad")))
+  }
+
   test("SPARK-38523: referring to the corrupt record column") {
     val schema = new StructType()
       .add("a", IntegerType)

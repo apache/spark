@@ -41,6 +41,7 @@ import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.{ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.collection.OpenHashMap
+import org.apache.spark.util.collection.streamlib.stream.cardinality.HyperLogLogPlus
 
 class KryoSerializerSuite extends SparkFunSuite with SharedSparkContext {
   conf.set(SERIALIZER, "org.apache.spark.serializer.KryoSerializer")
@@ -545,6 +546,17 @@ class KryoSerializerSuite extends SparkFunSuite with SharedSparkContext {
     val ser = new KryoSerializer(conf).newInstance()
     val actual: RoaringBitmap = ser.deserialize(ser.serialize(expected))
     assert(actual === expected)
+  }
+
+  test("SPARK-44234: HyperLogLogPlus ser/dser with Kryo needs no registration") {
+    val ser = new KryoSerializer(conf.clone.set(KRYO_REGISTRATION_REQUIRED, true)).newInstance()
+    // 100 values keep the estimator sparse; 10000 values switch it to the normal mode.
+    Seq(100, 10000).foreach { n =>
+      val expected = new HyperLogLogPlus(10, 20)
+      (0 until n).foreach(i => expected.offer(i))
+      val actual: HyperLogLogPlus = ser.deserialize(ser.serialize(expected))
+      assert(actual.cardinality() === expected.cardinality())
+    }
   }
 
   test("SPARK-37071: OpenHashMap serialize with reference tracking turned off") {

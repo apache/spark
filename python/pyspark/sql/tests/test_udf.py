@@ -43,6 +43,9 @@ from pyspark.sql.types import (
     CharType,
     DayTimeIntervalType,
     DoubleType,
+    FileRef,
+    FileType,
+    FileTypeMode,
     IntegerType,
     LongType,
     MapType,
@@ -1846,7 +1849,136 @@ class BaseUDFTestsMixin:
             check_logs()
 
 
-class UDFTests(BaseUDFTestsMixin, ReusedSQLTestCase):
+class FileRefUDFTestsMixin:
+    """FILE-typed (``FileRef``) coverage for scalar Python UDFs.
+
+    Mixed into the classic pickle path (``UDFTests``), the Arrow-optimized path and the Spark
+    Connect parity tests, so the same FILE contracts are exercised over each serializer. The
+    ``FileRef`` values are built in memory and the UDFs only read, echo or produce their fields.
+    """
+
+    def _file_ref_df(self, mode=FileTypeMode.EXTERNAL):
+        schema = StructType([StructField("file", FileType(mode), True)])
+        return self.spark.createDataFrame(
+            [
+                (FileRef("s3://bucket/a.pdf", 0, 11, "application/pdf", "ETAG:etagA"),),
+                (FileRef("s3://bucket/b.png", 0, 222, "image/png", None),),
+                (None,),
+            ],
+            schema=schema,
+        )
+
+    def test_udf_with_file_ref_consume(self):
+        """UDF reads fields from a FileRef and returns a derived string."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+            df = self._file_ref_df()
+            fmt = udf(
+                lambda f: None if f is None else f"{f.uri}|{f.size}|{f.content_type}|{f.checksum}",
+                StringType(),
+            )
+            rows = df.select(fmt(col("file")).alias("v")).collect()
+            self.assertEqual(
+                [r.v for r in rows],
+                [
+                    "s3://bucket/a.pdf|11|application/pdf|ETAG:etagA",
+                    "s3://bucket/b.png|222|image/png|None",
+                    None,
+                ],
+            )
+
+    def test_udf_with_file_ref_pass_through(self):
+        """UDF returns its FileRef argument unchanged: round trip of all fields.
+
+        A FILE EXTERNAL argument is accepted by a routine that declares a plain FILE.
+        """
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+            df = self._file_ref_df()
+            passthrough = udf(lambda f: f, FileType())
+            out = df.select(passthrough(col("file")).alias("out"))
+            self.assertEqual(out.schema["out"].dataType, FileType())
+            rows = out.collect()
+            self.assertEqual(
+                rows[0].out, FileRef("s3://bucket/a.pdf", 0, 11, "application/pdf", "ETAG:etagA")
+            )
+            self.assertEqual(rows[1].out, FileRef("s3://bucket/b.png", 0, 222, "image/png", None))
+            self.assertIsNone(rows[2].out)
+
+    def test_udf_with_file_ref_produce_from_constructor(self):
+        """UDF builds a FileRef from scratch and returns it."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+            make = udf(
+                lambda i: FileRef(f"s3://bucket/f{i}.bin", 0, i + 1, "application/octet-stream"),
+                FileType(),
+            )
+            rows = self.spark.range(3).select(make(col("id")).alias("out")).collect()
+            self.assertEqual(
+                [r.out for r in rows],
+                [
+                    FileRef(f"s3://bucket/f{i}.bin", 0, i + 1, "application/octet-stream")
+                    for i in range(3)
+                ],
+            )
+
+    def test_udf_with_file_ref_nested(self):
+        """FILE values nested in struct, array and map, as UDF arguments and results."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+            ref = FileRef("s3://bucket/a.pdf", 0, 11, "application/pdf", "ETAG:etagA")
+            ret = StructType(
+                [
+                    StructField("s", StructType([StructField("f", FileType())])),
+                    StructField("a", ArrayType(FileType())),
+                    StructField("m", MapType(StringType(), FileType())),
+                ]
+            )
+            make = udf(lambda i: ({"f": ref}, [ref, None], {"k": ref}), ret)
+            row = self.spark.range(1).select(make(col("id")).alias("out")).collect()[0]
+            self.assertEqual(row.out.s.f, ref)
+            self.assertEqual(row.out.a, [ref, None])
+            self.assertEqual(row.out.m, {"k": ref})
+
+            df = self.spark.range(1).select(make(col("id")).alias("x"))
+            uris = udf(lambda s, a, m: [s.f.uri, a[0].uri, m["k"].uri], ArrayType(StringType()))
+            self.assertEqual(
+                df.select(uris(col("x.s"), col("x.a"), col("x.m")).alias("u")).collect()[0].u,
+                ["s3://bucket/a.pdf"] * 3,
+            )
+
+    def test_udf_with_file_ref_invalid_result(self):
+        """A result that is not a FileRef fails the query."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+            bad = udf(lambda i: "not-a-file-ref", FileType())
+            with self.assertRaises(PythonException):
+                self.spark.range(1).select(bad(col("id"))).collect()
+
+    def test_udf_rejects_file_external_return_type(self):
+        """A scalar UDF whose return type has a FILE EXTERNAL is rejected."""
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+            return_types = [
+                FileType.external(),
+                StructType([StructField("file", FileType.external(), True)]),
+                ArrayType(FileType.external()),
+                MapType(StringType(), FileType.external()),
+                "file external",
+                "struct<f: file external>",
+            ]
+            for ret in return_types:
+                with self.assertRaises(AnalysisException, msg=str(ret)) as cm:
+                    self.spark.range(1).select(udf(lambda i: None, ret)(col("id"))).collect()
+                self.assertEqual(
+                    cm.exception.getCondition(),
+                    "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
+                    str(ret),
+                )
+
+    def test_udf_with_file_ref_in_closure(self):
+        with self.sql_conf({"spark.sql.fileType.enabled": "true"}):
+            ref = FileRef("s3://bucket/closure.bin", None, 5)
+            captured = udf(lambda i: ref, FileType())
+            rows = self.spark.range(2).select(captured(col("id")).alias("out")).collect()
+            self.assertEqual([r.out for r in rows], [ref, ref])
+
+
+class UDFTests(BaseUDFTestsMixin, FileRefUDFTestsMixin, ReusedSQLTestCase):
     @classmethod
     def setUpClass(cls):
         super(BaseUDFTestsMixin, cls).setUpClass()

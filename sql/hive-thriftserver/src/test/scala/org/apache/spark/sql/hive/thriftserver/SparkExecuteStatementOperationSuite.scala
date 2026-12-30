@@ -35,7 +35,7 @@ import org.apache.spark.sql.classic.{DataFrame, SparkSession}
 import org.apache.spark.sql.hive.thriftserver.ui.HiveThriftServer2EventManager
 import org.apache.spark.sql.internal.StaticSQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{GeographyType, GeometryType, IntegerType, NullType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType}
+import org.apache.spark.sql.types.{GeographyType, GeometryType, IntegerType, NullType, SqlObjectType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, UuidType}
 
 class SparkExecuteStatementOperationSuite extends SharedSparkSession {
 
@@ -77,6 +77,21 @@ class SparkExecuteStatementOperationSuite extends SharedSparkSession {
     assert(geomType === TTypeId.STRING_TYPE)
     val geogType = columns.getColumns.get(1).getTypeDesc.getTypes.get(0).getPrimitiveEntry.getType
     assert(geogType === TTypeId.STRING_TYPE)
+  }
+
+  test("SPARK-62609: UUID columns are mapped to STRING_TYPE in ThriftServer") {
+    assert(SparkExecuteStatementOperation.toTTypeId(UuidType) === TTypeId.STRING_TYPE)
+  }
+
+  test("SPARK-63310: OBJECT columns are mapped to STRUCT_TYPE in ThriftServer") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType), StructField("b", StringType)))
+    assert(SparkExecuteStatementOperation.toTTypeId(objectType) === TTypeId.STRUCT_TYPE)
+    val columns = SparkExecuteStatementOperation.toTTableSchema(
+      StructType(Seq(StructField("o", objectType))))
+    assert(columns.getColumnsSize == 1)
+    assert(columns.getColumns.get(0).getTypeDesc.getTypes.get(0).getPrimitiveEntry.getType
+      === TTypeId.STRUCT_TYPE)
   }
 
   test("SPARK-57463 nanosecond-precision timestamp types are mapped to STRING_TYPE " +

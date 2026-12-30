@@ -28,7 +28,7 @@ import scala.concurrent.duration._
 import org.apache.logging.log4j.Level
 import org.scalatest.PrivateMethodTester
 
-import org.apache.spark.SparkException
+import org.apache.spark.{MapOutputStatistics, SparkException}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerJobStart}
 import org.apache.spark.shuffle.sort.SortShuffleManager
@@ -47,7 +47,7 @@ import org.apache.spark.sql.execution.columnar.{InMemoryTableScanExec, InMemoryT
 import org.apache.spark.sql.execution.command.DataWritingCommandExec
 import org.apache.spark.sql.execution.datasources.noop.NoopDataSource
 import org.apache.spark.sql.execution.datasources.v2.V2TableWriteExec
-import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, EnsureRequirements, Exchange, REPARTITION_BY_COL, REPARTITION_BY_NUM, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, ShuffleOrigin, ValidateRequirements}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeExec, ENSURE_REQUIREMENTS, EnsureRequirements, Exchange, ORDERED_LIMIT, REPARTITION_BY_COL, REPARTITION_BY_NUM, ReusedExchangeExec, ShuffleExchangeExec, ShuffleExchangeLike, ShuffleOrigin, ValidateRequirements}
 import org.apache.spark.sql.execution.joins.{BaseJoinExec, BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, BroadcastRangeJoinExec, HashedRelationBroadcastMode, IntervalIndexKind, PointIndexKind, RangeRelationBroadcastMode, ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.execution.metric.SQLShuffleReadMetricsReporter
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryWrapper}
@@ -1622,6 +1622,97 @@ class AdaptiveQueryExecSuite
     }
   }
 
+  test("SPARK-62957: Exchange reuse across table cache query stages") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("cached") {
+        sql("CACHE TABLE cached AS SELECT id % 3 AS k, id % 2 AS v FROM range(0, 6, 1, 2)")
+        val (_, plan) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k")
+        assert(findReusedExchange(plan).size == 1, plan)
+        assert(collect(plan) { case s: TableCacheQueryStageExec => s }.size == 1)
+
+        // Scans of different columns of the same type must not share a shuffle.
+        val (_, differentScans) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, r.v FROM cached l JOIN cached r ON l.k = r.v")
+        assert(findReusedExchange(differentScans).isEmpty, differentScans)
+
+        // Scans of the same columns with different predicates must not share a shuffle.
+        val (_, differentFilters) = runAdaptiveAndVerifyResult(
+          "SELECT l.k, l.v, r.k, r.v FROM cached l JOIN cached r ON l.k = r.k " +
+            "WHERE l.v = 0 AND r.v = 1")
+        assert(findReusedExchange(differentFilters).isEmpty, differentFilters)
+      }
+    }
+  }
+
+  private def checkCacheBuildJobs(query: String, tables: String*): SparkPlan = {
+    val cacheBuilders = tables.map { table =>
+      spark.sharedState.cacheManager.lookupCachedData(spark.table(table))
+        .get.cachedRepresentation.cacheBuilder
+    }
+    cacheBuilders.foreach(b => assert(!b.isCachedColumnBuffersLoaded))
+    val cacheBuildJobs = cacheBuilders.map { builder =>
+      builder.cachedColumnBuffers.id -> new AtomicInteger()
+    }.toMap
+    assert(cacheBuildJobs.size == tables.size)
+
+    val listener = new SparkListener {
+      override def onJobStart(jobStart: SparkListenerJobStart): Unit = {
+        // Only count jobs whose result stage targets the cache RDD itself.
+        for {
+          stage <- jobStart.stageInfos if stage.shuffleDepId.isEmpty
+          rdd <- stage.rddInfos.headOption
+          count <- cacheBuildJobs.get(rdd.id)
+        } count.incrementAndGet()
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+    try {
+      val (_, plan) = runAdaptiveAndVerifyResult(query)
+      cacheBuildJobs.foreach { case (id, count) =>
+        assert(count.get() == 1, s"Expected one cache build job for RDD $id")
+      }
+      cacheBuilders.foreach(b => assert(b.isCachedColumnBuffersLoaded))
+      plan
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+  }
+
+  test("SPARK-63168: Share the cache build across lazy table cache query stages") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      def checkQuery(query: String, expectReuse: Boolean): Unit = withTempView("cached") {
+        sql("CACHE LAZY TABLE cached AS SELECT id % 3 AS k, id % 2 AS v FROM range(0, 6, 1, 2)")
+        val plan = checkCacheBuildJobs(query, "cached")
+        val cacheStages = collect(plan) { case s: TableCacheQueryStageExec => s }
+        assert(cacheStages.size == (if (expectReuse) 1 else 2), plan)
+        assert(findReusedExchange(plan).size == (if (expectReuse) 1 else 0), plan)
+      }
+
+      // SPARK-62957: Only identical scans can also share the exchange.
+      checkQuery("SELECT l.k, r.k FROM cached l JOIN cached r ON l.k = r.k", expectReuse = true)
+      checkQuery("SELECT l.k, r.v FROM cached l JOIN cached r ON l.k = r.v", expectReuse = false)
+    }
+  }
+
+  test("SPARK-63168: Build distinct lazy table caches in separate jobs") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      withTempView("t1", "t2") {
+        sql("CACHE LAZY TABLE t1 AS SELECT id % 3 AS k FROM range(0, 6, 1, 2)")
+        sql("CACHE LAZY TABLE t2 AS SELECT id % 2 AS k FROM range(0, 4, 1, 2)")
+        checkCacheBuildJobs("SELECT t1.k, t2.k FROM t1 JOIN t2 ON t1.k = t2.k", "t1", "t2")
+      }
+    }
+  }
+
   test("Exchange reuse with subqueries") {
     withSQLConf(
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
@@ -1968,6 +2059,21 @@ class AdaptiveQueryExecSuite
         }
       }
     }
+  }
+
+  test("SPARK-61296: skew join handling does not split an ordered limit shuffle") {
+    // The synthetic statistics mark the query stages as materialized: `ShuffleStage` only matches
+    // a stage with map statistics, and the stages here are never run.
+    val child = spark.range(0, 80, 1, 8).queryExecution.executedPlan
+    def stage(shuffleOrigin: ShuffleOrigin): ShuffleQueryStageExec = {
+      val exchange = ShuffleExchangeExec(SinglePartition, child, shuffleOrigin)
+      val queryStage = ShuffleQueryStageExec(0, exchange, exchange.canonicalized)
+      queryStage.resultOption.set(Some(new MapOutputStatistics(0, Array(1L))))
+      queryStage
+    }
+    val shuffleStage = OptimizeSkewedJoin(EnsureRequirements()).ShuffleStage.unapply _
+    assert(shuffleStage(stage(ENSURE_REQUIREMENTS)).isDefined)
+    assert(shuffleStage(stage(ORDERED_LIMIT)).isEmpty)
   }
 
   test("SPARK-60458: keep the layout a union passes through") {

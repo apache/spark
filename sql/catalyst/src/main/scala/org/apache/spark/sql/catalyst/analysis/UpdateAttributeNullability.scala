@@ -60,8 +60,10 @@ object UpdateAttributeNullability extends Rule[LogicalPlan] {
         case attr: Attribute if nullabilities.contains(attr.exprId) =>
           val newAttr = attr.withNullability(nullabilities(attr.exprId))
           val dataType = dataTypes(attr.exprId)
+          // `equalsIgnoreNullability` does not ignore the nullability of OBJECT attributes.
           if (attr.dataType != dataType &&
-              DataTypeUtils.equalsIgnoreNullability(attr.dataType, dataType)) {
+              (DataTypeUtils.equalsIgnoreNullability(attr.dataType, dataType) ||
+                attr.dataType.asNullable == dataType.asNullable)) {
             newAttr.withDataType(StructType.unionLikeMerge(attr.dataType, dataType))
           } else {
             newAttr

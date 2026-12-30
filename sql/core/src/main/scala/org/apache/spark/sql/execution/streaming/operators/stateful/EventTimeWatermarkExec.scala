@@ -103,9 +103,11 @@ case class EventTimeWatermarkExec(
 
   sparkContext.register(eventTimeStats)
 
+  // Read when the plan is built, as in WatermarkSupport.
+  private val readWindowEnd: Boolean = conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
+
   override protected def doExecute(): RDD[InternalRow] = {
-    val eventTimeMicros = EventTimeWatermarkExec.eventTimeValue(
-      eventTime, conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END))
+    val eventTimeMicros = EventTimeWatermarkExec.eventTimeValue(eventTime, readWindowEnd)
     child.execute().mapPartitions { iter =>
       val getEventTime = UnsafeProjection.create(eventTimeMicros :: Nil, child.output)
       iter.map { row =>
@@ -136,7 +138,7 @@ object EventTimeWatermarkExec {
    * [[WatermarkSupport.windowEndOrdinal]] and [[WatermarkSupport.windowEndField]].
    */
   def eventTimeValue(eventTime: Attribute, readWindowEnd: Boolean): Expression =
-    if (readWindowEnd) WatermarkSupport.eventTimeValue(eventTime) else eventTime
+    if (readWindowEnd) WatermarkSupport.eventTimeValue(eventTime, readWindowEnd) else eventTime
 }
 
 /**
@@ -155,12 +157,14 @@ case class UpdateEventTimeColumnExec(
     eventTimeWatermarkForLateEvents: Option[Long],
     child: SparkPlan) extends UnaryExecNode {
 
+  // Read when the plan is built, as in WatermarkSupport.
+  private val readWindowEnd: Boolean = conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END)
+
   override protected def doExecute(): RDD[InternalRow] = {
-    val eventTimeMicros = EventTimeWatermarkExec.eventTimeValue(
-      eventTime, conf.getConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END))
+    val eventTimeMicros = EventTimeWatermarkExec.eventTimeValue(eventTime, readWindowEnd)
     child.execute().mapPartitions[InternalRow] { dataIterator =>
       val watermarkExpression = WatermarkSupport.watermarkExpression(
-        Some(eventTime), eventTimeWatermarkForLateEvents)
+        Some(eventTime), eventTimeWatermarkForLateEvents, readWindowEnd)
 
       if (watermarkExpression.isEmpty) {
         // watermark should always be defined in this node.

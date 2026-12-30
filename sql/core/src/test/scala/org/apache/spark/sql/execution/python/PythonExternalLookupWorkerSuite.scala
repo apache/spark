@@ -31,7 +31,8 @@ import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 import scala.util.Try
 
-import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkRuntimeException, TaskContext}
+import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkRuntimeException, SparkThrowable,
+  TaskContext}
 import org.apache.spark.api.python.{BasePythonRunner, PythonException, SimplePythonFunction}
 import org.apache.spark.internal.config.Python.{PYTHON_AUTH_SOCKET_TIMEOUT, PYTHON_TASK_KILL_TIMEOUT, PYTHON_WORKER_REUSE}
 import org.apache.spark.resource.ResourceProfile
@@ -625,12 +626,13 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
           val failure = caught(cursor.next())
           val closeMillis = ThreadUtils.awaitResult(closing, 60.seconds)
           val afterClose = caught(reader.lookupBatch(parameterRows(Seq(1L))))
-          (pid, closeMillis, failure, afterClose.getMessage)
+          (pid, closeMillis, failure, afterClose)
         }
         assert(closeMillis < 5000, s"the close took $closeMillis ms")
         // The blocked read failed once the worker was destroyed.
         assert(failure.isInstanceOf[java.io.IOException], failure)
-        assert(afterClose.contains("used after it was closed"))
+        assert(afterClose.asInstanceOf[SparkThrowable].getCondition ===
+          "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED", afterClose)
         // The worker was destroyed: Python ran neither the generator's finally nor close().
         assert(events(markerDir).isEmpty)
         assert(eventuallyDead(pid))

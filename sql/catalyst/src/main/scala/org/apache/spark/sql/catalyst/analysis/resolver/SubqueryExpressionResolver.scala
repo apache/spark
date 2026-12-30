@@ -102,10 +102,13 @@ class SubqueryExpressionResolver(expressionResolver: ExpressionResolver, resolve
     val coercedInSubquery = coerceExpressionTypes(
       expression = resolvedInSubquery,
       expressionTreeTraversal = traversals.current
-    ).asInstanceOf[InSubquery]
+    )
 
-    operatorResolutionContextStack.current.subqueryExpressionsToValidate
-      .add(coercedInSubquery.query)
+    // Type coercion can rewrite the IN subquery inside another expression, e.g. to compare
+    // decimals exactly.
+    coercedInSubquery.collectFirst { case inSubquery: InSubquery => inSubquery.query }.foreach {
+      query => operatorResolutionContextStack.current.subqueryExpressionsToValidate.add(query)
+    }
 
     coercedInSubquery
   }

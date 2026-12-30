@@ -212,6 +212,8 @@ Apache Software Foundation License 2.0
 
 common/network-common/src/main/java/org/apache/spark/network/util/LimitedInputStream.java
 core/src/main/java/org/apache/spark/util/collection/TimSort.java
+core/src/main/java/org/apache/spark/util/collection/streamlib/*
+core/src/test/java/org/apache/spark/util/collection/streamlib/*
 core/src/main/resources/org/apache/spark/ui/static/bootstrap*
 core/src/main/resources/org/apache/spark/ui/static/vis*
 connector/spark-ganglia-lgpl/src/main/java/com/codahale/metrics/ganglia/GangliaReporter.java

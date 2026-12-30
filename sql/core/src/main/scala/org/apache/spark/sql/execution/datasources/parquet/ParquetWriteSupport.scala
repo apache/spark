@@ -178,23 +178,23 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
 
   override def write(row: InternalRow): Unit = {
     consumeMessage {
-      writeFields(row, shreddedSchema, rootFieldWriters, rootPath)
+      writeFields(row, shreddedSchema.fields, rootFieldWriters, rootPath)
     }
   }
 
   private def writeFields(
       row: InternalRow,
-      schema: StructType,
+      fields: Array[StructField],
       fieldWriters: Array[ValueWriter],
       path: Seq[String]): Unit = {
     var i = 0
     while (i < row.numFields) {
       if (!row.isNullAt(i)) {
-        consumeField(schema(i).name, i) {
+        consumeField(fields(i).name, i) {
           fieldWriters(i).apply(row, i)
         }
-      } else if ((path ne null) && !schema(i).nullable) {
-        throw notNullAssertViolation(path :+ schema(i).name)
+      } else if ((path ne null) && !fields(i).nullable) {
+        throw notNullAssertViolation(path :+ fields(i).name)
       }
       i += 1
     }
@@ -360,16 +360,16 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
           val variant = new Variant(v.getValue, v.getMetadata)
           val shreddedValues = SparkShreddingUtils.castShredded(variant, variantShreddingSchema)
           consumeGroup {
-            writeFields(shreddedValues, s, fieldWriters, null)
+            writeFields(shreddedValues, s.fields, fieldWriters, null)
           }
 
-      case t: StructType =>
+      case StructLike(fields) =>
         val fieldWriters =
-          t.map(f => makeWriter(f.dataType, inShredded, path :+ f.name)).toArray[ValueWriter]
-        val structPath = if (inShredded || t.forall(_.nullable)) null else path
+          fields.map(f => makeWriter(f.dataType, inShredded, path :+ f.name)).toArray[ValueWriter]
+        val structPath = if (inShredded || fields.forall(_.nullable)) null else path
         (row: SpecializedGetters, ordinal: Int) =>
           consumeGroup {
-            writeFields(row.getStruct(ordinal, t.length), t, fieldWriters, structPath)
+            writeFields(row.getStruct(ordinal, fields.length), fields, fieldWriters, structPath)
           }
 
       case t: ArrayType => makeArrayWriter(t, inShredded, path)
