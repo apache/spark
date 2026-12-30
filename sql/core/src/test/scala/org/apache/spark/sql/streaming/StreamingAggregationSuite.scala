@@ -26,7 +26,7 @@ import org.scalatest.Assertions
 
 import org.apache.spark.{SparkEnv, SparkException, SparkUnsupportedOperationException}
 import org.apache.spark.rdd.BlockRDD
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.{AnalysisException, Column, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, SinglePartition}
@@ -1432,6 +1432,52 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
       AddData(inputData, (1, Some(sketchOf(8, 3)))),
       CheckAnswer((1, 3L, 8), (2, 10L, 1000))
     )
+  }
+
+  test("SPARK-61368: a streaming kll_merge_agg without k keeps the k rule of its checkpoint") {
+    import org.apache.spark.sql.execution.streaming.checkpointing
+    val key = SQLConf.LEGACY_KLL_MERGE_AGG_FIRST_INPUT_K.key
+    // Offset log format 1 writes OffsetSeq entries, which the test edits.
+    def confs(firstInputK: Boolean): Map[String, String] =
+      Map(key -> firstInputK.toString, SQLConf.STREAMING_OFFSET_LOG_FORMAT_VERSION.key -> "1")
+    def sketchOf(k: Int, n: Int): Array[Byte] =
+      spark.sql(s"SELECT kll_sketch_agg_bigint(id, $k) FROM range($n)").head().getAs[Array[Byte]](0)
+    def kOf(sketch: String): Column =
+      expr(s"CAST(regexp_extract(kll_sketch_to_string_bigint($sketch), 'K +: ([0-9]+)', 1) AS INT)")
+    // In one partition, the first-input rule merges these to k=1000, and the other rule to k=8.
+    val batchSketches = Seq(sketchOf(1000, 10), sketchOf(8, 3)).toDF("s").coalesce(1)
+    // (rule before the restart, checkpoint from before the rule, k after the restart). The query
+    // restarts with the other rule in the session, and keeps the rule of its checkpoint.
+    for ((firstInputK, oldCheckpoint, k) <- Seq((true, true, 1000), (false, false, 8))) {
+      val input = MemoryStream[(Int, Option[Array[Byte]])]
+      def query(firstInputK: Boolean): DataFrame = withSQLConf(key -> firstInputK.toString) {
+        input.toDF().toDF("g", "s").groupBy("g").agg(expr("kll_merge_agg_bigint(s)").as("m"))
+          .select($"g", expr("kll_sketch_get_n_bigint(m)"), kOf("m"),
+            // A subquery reads batch data, and takes the rule of the stream too.
+            batchSketches.select(kOf("kll_merge_agg_bigint(s)")).scalar())
+      }
+      withTempDir { dir =>
+        val checkpoint = dir.getCanonicalPath
+        testStream(query(firstInputK), Complete)(
+          StartStream(checkpointLocation = checkpoint, additionalConfs = confs(firstInputK)),
+          AddData(input, (1, Some(sketchOf(1000, 10)))),
+          CheckAnswer((1, 10L, 1000, if (firstInputK) 1000 else 8)),
+          StopStream)
+        if (oldCheckpoint) {
+          // A release before the rule does not write the conf to the offset log.
+          val log = new checkpointing.OffsetSeqLog(spark, checkpoint + "/offsets")
+          val (batchId, latest) = log.getLatest().get
+          val offsets = latest.asInstanceOf[checkpointing.OffsetSeq]
+          log.purgeAfter(batchId - 1)
+          assert(log.add(batchId, offsets.copy(
+            metadataOpt = offsets.metadataOpt.map(m => m.copy(conf = m.conf - key)))))
+        }
+        testStream(query(!firstInputK), Complete)(
+          StartStream(checkpointLocation = checkpoint, additionalConfs = confs(!firstInputK)),
+          AddData(input, (1, Some(sketchOf(8, 3)))),
+          CheckAnswer((1, 13L, k, k)))
+      }
+    }
   }
 
   // The micro-batch aggregation operator (stateStoreSave) and the streamline operator share the
