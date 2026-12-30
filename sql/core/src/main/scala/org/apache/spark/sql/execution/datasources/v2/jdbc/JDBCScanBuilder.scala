@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.datasources.v2.jdbc
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.internal.LogKeys.{JOIN_CONDITION, JOIN_TYPE, SCHEMA}
+import org.apache.spark.internal.LogKeys.{JOIN_CONDITION, JOIN_TYPE, SCHEMA, SQL_TEXT}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.V2ExpressionUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -29,7 +29,7 @@ import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.join.JoinType
 import org.apache.spark.sql.connector.read.{SampleMethod, ScanBuilder, SupportsPushDownAggregates, SupportsPushDownJoin, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters}
 import org.apache.spark.sql.execution.datasources.PartitioningUtils
-import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JDBCOptions, JDBCPartition, JDBCRDD, JDBCRelation}
+import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JDBCOptions, JDBCPartition, JDBCRDD, JDBCRelation, JdbcUtils}
 import org.apache.spark.sql.execution.datasources.v2.TableSampleInfo
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.jdbc.{JdbcDialects, JdbcSQLQueryBuilder, JoinPushdownAliasGenerator}
@@ -81,10 +81,17 @@ case class JDBCScanBuilder(
     }
   }
 
+  // Compiles under the legacy cast conf value the scan's tasks use.
+  // TODO: the hour, minute or second of a TIMESTAMP is zone-dependent too, but is still pushed.
+  private def compile(expr: Expression): Option[String] =
+    JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
+      JdbcUtils.withTimestampPushdown(jdbcOptions)(dialect.compileExpression(expr))
+    }
+
   override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
     if (jdbcOptions.pushDownPredicate) {
       val (unsupportedCharPad, rest) = predicates.partition(containsUnsupportedCharPad)
-      val (pushed, unSupported) = rest.partition(dialect.compileExpression(_).isDefined)
+      val (pushed, unSupported) = rest.partition(compile(_).isDefined)
       this.pushedPredicate = pushed
       unSupported ++ unsupportedCharPad
     } else {
@@ -117,10 +124,10 @@ case class JDBCScanBuilder(
       return false
     }
 
-    val compiledAggs = aggregation.aggregateExpressions.flatMap(dialect.compileExpression)
+    val compiledAggs = aggregation.aggregateExpressions.flatMap(compile)
     if (compiledAggs.length != aggregation.aggregateExpressions.length) return false
 
-    val compiledGroupBys = aggregation.groupByExpressions.flatMap(dialect.compileExpression)
+    val compiledGroupBys = aggregation.groupByExpressions.flatMap(compile)
     if (compiledGroupBys.length != aggregation.groupByExpressions.length) return false
 
     // The column names here are already quoted and can be used to build sql string directly.
@@ -231,7 +238,7 @@ case class JDBCScanBuilder(
       return false
     }
 
-    val compiledCondition = dialect.compileExpression(condition)
+    val compiledCondition = compile(condition)
     if (!compiledCondition.isDefined) {
       logError(log"Failed to push down join to JDBC due to unsupported join condition " +
         log"${MDC(JOIN_CONDITION, condition)}")
@@ -255,9 +262,10 @@ case class JDBCScanBuilder(
 
     // Get left side and right side of join sql query builders and recursively build them when
     // crafting join sql query.
-    val leftSideJdbcSQLBuilder = getJoinPushdownJdbcSQLBuilder(leftSideRequiredColumnsWithAliases)
-    val otherSideJdbcSQLBuilder = otherJdbcScanBuilder
-      .getJoinPushdownJdbcSQLBuilder(rightSideRequiredColumnsWithAliases)
+    val leftSideJdbcSQLBuilder = JdbcUtils.withTimestampPushdown(jdbcOptions)(
+      getJoinPushdownJdbcSQLBuilder(leftSideRequiredColumnsWithAliases))
+    val otherSideJdbcSQLBuilder = JdbcUtils.withTimestampPushdown(otherJdbcScanBuilder.jdbcOptions)(
+      otherJdbcScanBuilder.getJoinPushdownJdbcSQLBuilder(rightSideRequiredColumnsWithAliases))
 
     val joinQuery = dialect
       .getJdbcSQLQueryBuilder(jdbcOptions)
@@ -274,8 +282,26 @@ case class JDBCScanBuilder(
 
     val newJdbcOptionsMap = jdbcOptions.parameters.originalMap +
       (JDBCOptions.JDBC_QUERY_STRING -> joinQuery) - JDBCOptions.JDBC_TABLE_NAME
+    val newJdbcOptions = new JDBCOptions(newJdbcOptionsMap)
 
-    jdbcOptions = new JDBCOptions(newJdbcOptionsMap)
+    if (session.sessionState.conf.dataSourceV2JoinPushdownValidation) {
+      if (!dialect.canValidateJoin(newJdbcOptions)) return false
+      dialect.getJoinValidationQuery(newJdbcOptions.tableOrQuery) match {
+        case Some(query) =>
+          val validationQuery = newJdbcOptions.prepareQuery + query
+          try {
+            JDBCRDD.getQueryOutputSchema(validationQuery, newJdbcOptions, dialect)
+          } catch {
+            case NonFatal(e) =>
+              logWarning(log"Validation of the pushed-down join failed; running it in Spark. " +
+                log"Validation query: ${MDC(SQL_TEXT, validationQuery)}", e)
+              return false
+          }
+        case None =>
+      }
+    }
+
+    jdbcOptions = newJdbcOptions
     finalSchema = requiredSchema
     logInfo(log"Updated JDBC schema due to join pushdown. " +
       log"New schema: ${MDC(SCHEMA, finalSchema.toDDL)}")
@@ -296,10 +322,12 @@ case class JDBCScanBuilder(
     val quotedAliases = columnsWithAliases
       .map(col => Option(col.alias()).map(dialect.quoteIdentifier))
 
-    val builder = dialect
-      .getJdbcSQLQueryBuilder(jdbcOptions)
-      .withPredicates(pushedPredicate, JDBCPartition(whereClause = null, idx = 1))
-      .withAliasedColumns(quotedColumns, quotedAliases)
+    val builder = JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
+      dialect
+        .getJdbcSQLQueryBuilder(jdbcOptions)
+        .withPredicates(pushedPredicate, JDBCPartition(whereClause = null, idx = 1))
+        .withAliasedColumns(quotedColumns, quotedAliases)
+    }
 
     tableSampleClause.foreach(builder.withTableSampleClause)
     builder
@@ -345,7 +373,7 @@ case class JDBCScanBuilder(
     if (jdbcOptions.pushDownLimit) {
       if (orders.exists(containsUnsupportedCharPad)) return false
       if (!dialect.supportsTopN(orders, pushedAggregation)) return false
-      val compiledOrders = orders.flatMap(dialect.compileExpression(_))
+      val compiledOrders = orders.flatMap(compile)
       if (orders.length != compiledOrders.length) return false
       pushedLimit = limit
       sortOrders = compiledOrders

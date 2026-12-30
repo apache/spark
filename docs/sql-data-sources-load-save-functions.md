@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Generic Load/Save Functions
-displayTitle: Generic Load/Save Functions
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -41,10 +40,6 @@ In the simplest form, the default data source (`parquet` unless otherwise config
 {% include_example generic_load_save_functions java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
 </div>
 
-<div data-lang="r"  markdown="1">
-{% include_example generic_load_save_functions r/RSparkSQLExample.R %}
-</div>
-
 </div>
 
 ### Manually Specifying Options
@@ -76,10 +71,6 @@ To load a JSON file you can use:
 {% include_example manual_load_options java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
 </div>
 
-<div data-lang="r"  markdown="1">
-{% include_example manual_load_options r/RSparkSQLExample.R %}
-</div>
-
 </div>
 
 To load a CSV file you can use:
@@ -96,10 +87,6 @@ To load a CSV file you can use:
 
 <div data-lang="java"  markdown="1">
 {% include_example manual_load_options_csv java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
-</div>
-
-<div data-lang="r"  markdown="1">
-{% include_example manual_load_options_csv r/RSparkSQLExample.R %}
 </div>
 
 </div>
@@ -125,10 +112,6 @@ ORC data source:
 
 <div data-lang="java"  markdown="1">
 {% include_example manual_save_options_orc java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
-</div>
-
-<div data-lang="r"  markdown="1">
-{% include_example manual_save_options_orc r/RSparkSQLExample.R %}
 </div>
 
 <div data-lang="SQL"  markdown="1">
@@ -162,10 +145,6 @@ Parquet data source:
 
 <div data-lang="java"  markdown="1">
 {% include_example manual_save_options_parquet java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
-</div>
-
-<div data-lang="r"  markdown="1">
-{% include_example manual_save_options_parquet r/RSparkSQLExample.R %}
 </div>
 
 <div data-lang="SQL"  markdown="1">
@@ -203,10 +182,6 @@ file directly with SQL.
 
 <div data-lang="java"  markdown="1">
 {% include_example direct_sql java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
-</div>
-
-<div data-lang="r"  markdown="1">
-{% include_example direct_sql r/RSparkSQLExample.R %}
 </div>
 
 <div data-lang="SQL"  markdown="1">
@@ -347,6 +322,25 @@ AS SELECT * FROM parquet.`examples/src/main/resources/users.parquet`;
 </div>
 
 </div>
+
+With `spark.sql.uuidType.enabled=true`, Spark file tables can use `UUID` directory partitions.
+Spark writes lowercase, hyphenated directory values such as
+`p=00112233-4455-6677-8899-aabbccddeeff`. A declared UUID partition or a static
+`PARTITION (p='...')` clause also accepts compact or uppercase UUID text.
+A malformed static UUID value fails the statement even when
+`spark.sql.storeAssignmentPolicy` is `LEGACY`.
+Reading a path without a schema infers a string for the canonical directory name.
+Among file formats, only Parquet and JSON support UUID data columns. Hive SerDe tables do not support
+UUID partitions.
+
+Dynamic overwrite by path replaces matching directory names. If an external writer used
+compact or uppercase names, writing the same UUID to a path creates a separate canonical
+directory. For those directories, register a partitioned table and run `MSCK REPAIR TABLE`
+before overwriting through the table. Repair retains the physical locations and rejects
+multiple directories for the same UUID partition. If repair reports
+`DUPLICATE_PARTITION_DIRECTORIES`, move the files into the first named directory and remove
+the empty second directory before retrying. If the first directory no longer exists, use
+`MSCK REPAIR TABLE table_name SYNC PARTITIONS` to replace the stale catalog location.
 
 It is possible to use both partitioning and bucketing for a single table:
 

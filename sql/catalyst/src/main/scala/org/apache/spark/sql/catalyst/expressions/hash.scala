@@ -33,7 +33,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{ArrayData, CollationFactory, MapData}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils
@@ -708,13 +708,18 @@ abstract class HashExpression[E] extends Expression {
     case CalendarIntervalType => genHashCalendarInterval(input, result)
     case _: DayTimeIntervalType => genHashLong(input, result)
     case _: YearMonthIntervalType => genHashInt(input, result)
-    case BinaryType => genHashBytes(input, result)
+    case BinaryType | UuidType => genHashBytes(input, result)
     case st: StringType => genHashString(ctx, st, input, result)
     case ArrayType(et, containsNull) => genHashForArray(ctx, input, result, et, containsNull)
     case MapType(kt, vt, valueContainsNull) =>
       genHashForMap(ctx, input, result, kt, vt, valueContainsNull)
-    case StructType(fields) => genHashForStruct(ctx, input, result, fields)
+    case StructLike(fields) => genHashForStruct(ctx, input, result, fields)
     case udt: UserDefinedType[_] => computeHashWithTailRec(input, udt.sqlType, result, ctx)
+    case ft: FileType =>
+      // FILE is not comparable, so its values cannot be hashed. Only a non-null value reaches
+      // here; a null FILE value keeps the seed, as for any other type.
+      val fileType = ctx.addReferenceObj("fileType", ft, classOf[DataType].getName)
+      s"if (true) throw QueryExecutionErrors.unsupportedDataTypeError($fileType);"
   }
 
   protected def computeHash(
@@ -863,10 +868,10 @@ abstract class InterpretedHashFunction {
         result
 
       case struct: InternalRow =>
-        val types: Array[DataType] = dataType match {
-          case udt: UserDefinedType[_] =>
-            udt.sqlType.asInstanceOf[StructType].map(_.dataType).toArray
-          case StructType(fields) => fields.map(_.dataType)
+        val types: Array[DataType] = UserDefinedType.sqlType(dataType) match {
+          case StructLike(fields) => fields.map(_.dataType)
+          // FILE is not comparable, so its values cannot be hashed.
+          case ft: FileType => throw QueryExecutionErrors.unsupportedDataTypeError(ft)
         }
         var result = seed
         var i = 0
@@ -1403,10 +1408,10 @@ object HiveHashFunction extends InterpretedHashFunction {
         result
 
       case struct: InternalRow =>
-        val types: Array[DataType] = dataType match {
-          case udt: UserDefinedType[_] =>
-            udt.sqlType.asInstanceOf[StructType].map(_.dataType).toArray
-          case StructType(fields) => fields.map(_.dataType)
+        val types: Array[DataType] = UserDefinedType.sqlType(dataType) match {
+          case StructLike(fields) => fields.map(_.dataType)
+          // FILE is not comparable, so its values cannot be hashed.
+          case ft: FileType => throw QueryExecutionErrors.unsupportedDataTypeError(ft)
         }
 
         var result = 0

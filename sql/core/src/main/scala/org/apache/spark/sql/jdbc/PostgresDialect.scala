@@ -55,6 +55,11 @@ private case class PostgresDialect()
   override def isSupportedFunction(funcName: String): Boolean =
     supportedFunctions.contains(funcName)
 
+  // Postgres rounds when casting to an integral type (float8 half to even, numeric half away from
+  // zero).
+  override def truncateFractionalValue(expr: String, from: NumericType): Option[String] =
+    Some(s"TRUNC($expr)")
+
   override def isObjectNotFoundException(e: SQLException): Boolean = {
     e.getSQLState == "42P01" ||
       e.getSQLState == "3F000" ||
@@ -390,6 +395,10 @@ private case class PostgresDialect()
   override def supportsOffset: Boolean = true
 
   override def supportsJoin: Boolean = true
+
+  // Postgres may miss collation conflicts during planning if tables lack statistics.
+  override def getJoinValidationQuery(query: String): Option[String] =
+    Some(s"SELECT * FROM $query LIMIT 0")
 
   override def compileTableSample(sample: TableSampleInfo): Option[String] = {
     if (sample.withReplacement) return None

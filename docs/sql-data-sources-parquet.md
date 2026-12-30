@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Parquet Files
-displayTitle: Parquet Files
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -44,12 +43,6 @@ Using the data from the above example:
 
 <div data-lang="java"  markdown="1">
 {% include_example basic_parquet_example java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
-</div>
-
-<div data-lang="r"  markdown="1">
-
-{% include_example basic_parquet_example r/RSparkSQLExample.R %}
-
 </div>
 
 <div data-lang="SQL"  markdown="1">
@@ -162,12 +155,6 @@ turned it off by default starting from 1.5.0. You may enable it by
 {% include_example schema_merging java/org/apache/spark/examples/sql/JavaSQLDataSourceExample.java %}
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% include_example schema_merging r/RSparkSQLExample.R %}
-
-</div>
-
 </div>
 
 ### Hive metastore Parquet table conversion
@@ -234,14 +221,6 @@ spark.catalog().refreshTable("my_table");
 
 </div>
 
-<div data-lang="r"  markdown="1">
-
-{% highlight r %}
-refreshTable("my_table")
-{% endhighlight %}
-
-</div>
-
 <div data-lang="SQL"  markdown="1">
 
 {% highlight sql %}
@@ -251,6 +230,23 @@ REFRESH TABLE my_table;
 </div>
 
 </div>
+
+### UUID columns
+
+With `spark.sql.uuidType.enabled=true`, Spark reads and writes UUID data columns using
+Parquet's `FIXED_LEN_BYTE_ARRAY(16)` with the `UUID` logical annotation. The 16 bytes are
+stored most significant byte first. The same mapping applies to nested UUID values.
+
+With the preview off (the default), schema inference for raw Parquet files returns `BINARY`
+for these columns, even for files written by Spark. A catalog column declared as `UUID`
+still requires the preview. To read the raw bytes in either mode, request `BINARY` explicitly.
+Spark does not treat unannotated 16-byte values as UUIDs.
+
+With the preview enabled, partition columns declared as `UUID` use canonical lowercase text
+in directory names, for example `id=00112233-4455-6677-8899-aabbccddeeff`.
+Partition values are absent from the Parquet files. Supply a table or reader schema to recover
+a UUID column. Reading the path alone infers a string. Consider the number of distinct values
+before partitioning by UUID, since each value creates a separate directory.
 
 ### Nanosecond Timestamps
 

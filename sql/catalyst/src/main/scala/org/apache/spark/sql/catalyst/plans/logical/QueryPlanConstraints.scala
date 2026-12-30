@@ -20,7 +20,9 @@ package org.apache.spark.sql.catalyst.plans.logical
 import scala.annotation.tailrec
 
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.trees.TreePattern.INFERRED_FILTER
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils.isBinaryStable
+import org.apache.spark.sql.internal.connector.InferredFilter
 
 
 trait QueryPlanConstraints extends ConstraintHelper { self: LogicalPlan =>
@@ -80,7 +82,7 @@ trait ConstraintHelper {
       case _ => // No inference
     }
 
-    inferredConstraints -- constraints
+    inferredConstraints -- constraints -- constraints.map(unwrapInferredFilters)
   }
 
   /**
@@ -123,24 +125,33 @@ trait ConstraintHelper {
     bindings.foreach { case (attr, lit) =>
       inferred ++= replaceConstraints(targets, attr, lit)
     }
-    inferred -- constraints
+    inferred -- constraints -- constraints.map(unwrapInferredFilters)
   }
+
+  private def unwrapInferredFilters(expression: Expression): Expression =
+    expression.transformWithPruning(_.containsPattern(INFERRED_FILTER)) {
+      case InferredFilter(child, _) => child
+    }
 
   private def replaceConstraints(
       constraints: ExpressionSet,
       source: Expression,
       destination: Expression): ExpressionSet = {
+    def unwrapChanged(before: Expression, after: Expression): Expression = {
+      // A substituted constraint must be evaluated on the inputs where it is inferred.
+      if (after.fastEquals(before)) after else unwrapInferredFilters(after)
+    }
     if (isBinaryStable(source.dataType)) {
-      constraints.map(_ transform {
+      constraints.map(c => unwrapChanged(c, c transform {
         case e: Expression if e.semanticEquals(source) => destination
-      })
+      }))
     } else {
-      constraints.map(_ transform {
+      constraints.map(c => unwrapChanged(c, c transform {
         case b: BinaryComparison if sameCollationOperand(b, source) =>
           b.withNewChildren(b.children.map { c =>
             if (c.semanticEquals(source)) destination else c
           })
-      })
+      }))
     }
   }
 
@@ -168,13 +179,23 @@ trait ConstraintHelper {
   }
 
   /**
-   * Infer the Attribute-specific IsNotNull constraints from the null intolerant child expressions
-   * of constraints.
+   * Infer IsNotNull constraints for attributes and nested values from null intolerant expressions,
+   * from the requirements shared by disjunction branches, and from the requirements of either
+   * conjunct of a conjunction.
    */
   private def inferIsNotNullConstraints(constraint: Expression): Seq[Expression] =
     constraint match {
-      // When the root is IsNotNull, we can push IsNotNull through the child null intolerant
-      // expressions
+      case Or(left, right) =>
+        // A true disjunction has a true branch, so only the branches' common requirements
+        // necessarily hold. ExpressionSet intersects them using canonicalized expressions.
+        val leftConstraints = ExpressionSet(inferIsNotNullConstraints(left))
+        val rightConstraints = ExpressionSet(inferIsNotNullConstraints(right))
+        leftConstraints.intersect(rightConstraints).toSeq
+      case And(left, right) =>
+        // A true conjunction has two true conjuncts, so every requirement of either holds.
+        (ExpressionSet(inferIsNotNullConstraints(left)) ++
+          inferIsNotNullConstraints(right)).toSeq
+      // The child is known to be non-null, so collect the requirements that follow from that.
       case IsNotNull(expr) => scanNullIntolerantAttribute(expr).map(IsNotNull(_))
       // Constraints always return true for all the inputs. That means, null will never be returned.
       // Thus, we can infer `IsNotNull(constraint)`, and also push IsNotNull through the child
@@ -192,12 +213,24 @@ trait ConstraintHelper {
 
 
   /**
-   * Recursively explores the expressions which are null intolerant and returns all
-   * attributes/ExtractValues in these expressions for scalar/nested types respectively.
+   * Returns the attributes/ExtractValues that are non-null whenever `expr` is non-null. Null
+   * intolerant expressions require non-null children, while a non-null `Or` or `And` has at least
+   * one non-null branch, so only requirements shared by both branches are guaranteed.
    */
   private def scanNullIntolerantAttribute(expr: Expression): Seq[Expression] = expr match {
     case e: ExtractValue if isExtractOnly(e) => Seq(e)
     case a: Attribute => Seq(a)
+    case Or(left, right) =>
+      // A non-null OR is not necessarily true, so do not infer branch constraints as if they were
+      // true. In particular, IsNotNull(a) is non-null even when a is null.
+      val leftAttrs = ExpressionSet(scanNullIntolerantAttribute(left))
+      val rightAttrs = ExpressionSet(scanNullIntolerantAttribute(right))
+      leftAttrs.intersect(rightAttrs).toSeq
+    case And(left, right) =>
+      // A non-null AND is not necessarily true either: null AND false is false.
+      val leftAttrs = ExpressionSet(scanNullIntolerantAttribute(left))
+      val rightAttrs = ExpressionSet(scanNullIntolerantAttribute(right))
+      leftAttrs.intersect(rightAttrs).toSeq
     case e if e.nullIntolerant => expr.children.flatMap(scanNullIntolerantAttribute)
     case _ => Seq.empty[Attribute]
   }

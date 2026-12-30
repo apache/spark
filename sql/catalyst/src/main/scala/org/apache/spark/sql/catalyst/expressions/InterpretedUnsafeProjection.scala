@@ -312,7 +312,7 @@ object InterpretedUnsafeProjection {
   private def getElementSizeDefault(dataType: DataType): Int = dataType match {
     case NullType | _: StringType | BinaryType | CalendarIntervalType | VariantType |
          _: AnyTimestampNanoType |
-         _: DecimalType | _: StructType | _: ArrayType | _: MapType => 8
+         _: DecimalType | StructLike(_) | _: ArrayType | _: MapType => 8
     case udt: UserDefinedType[_] =>
       getElementSize(udt.sqlType)
     case _ => dataType.defaultSize

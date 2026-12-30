@@ -69,6 +69,18 @@ trait ShuffleExchangeLike extends Exchange {
    */
   def shuffleOrigin: ShuffleOrigin
 
+  /**
+   * Whether this shuffle was inserted to guarantee CTE (subplan) reuse.
+   *
+   * When true, shuffle-planning rules must treat this exchange as immutable so that all
+   * references to the same CTE stay canonically equal and dedup into a single
+   * `ReusedExchangeExec`. In particular `EnsureRequirements` must not rewrite its
+   * partitioning in place; a consumer needing a different partitioning wraps it in a new
+   * shuffle instead. A shuffle qualifies when it carries the `LOCAL_SHUFFLE_FOR_CTE`
+   * origin, which is only produced for CTE reuse.
+   */
+  def isCreatedForSubplanReuse: Boolean = shuffleOrigin.isInstanceOf[LOCAL_SHUFFLE_FOR_CTE]
+
   @transient
   private lazy val promise = Promise[MapOutputStatistics]()
 
@@ -159,6 +171,13 @@ sealed trait ShuffleOrigin
 // Spark is free to optimize it as long as the requirements are still ensured.
 case object ENSURE_REQUIREMENTS extends ShuffleOrigin
 
+// A single-partition LIMIT/OFFSET shuffle of input in total partition-by-partition order. When
+// spark.sql.execution.collectLimit.orderedGather.enabled is true and the blocking shuffle manager
+// is a SortShuffleManager, its map outputs are read in map index order; otherwise they are read
+// in arrival order (see ShuffledRowRDD.gather). The planner does not produce it yet;
+// GlobalLimitExec is a follow-up.
+case object ORDERED_LIMIT extends ShuffleOrigin
+
 // Indicates that the shuffle operator was added by the user-specified repartition operator. Spark
 // can still optimize it via changing shuffle partition number, as data partitioning won't change.
 case object REPARTITION_BY_COL extends ShuffleOrigin
@@ -184,6 +203,12 @@ case object REBALANCE_PARTITIONS_BY_COL extends ShuffleOrigin
 // change it.
 case object REQUIRED_BY_STATEFUL_OPERATOR extends ShuffleOrigin
 
+// Indicates that the shuffle operator facilitates CTE reuse. The `cteId` is the plan-reuse id of
+// the shared body, which every reference of one sealed definition carries. Sealed definitions
+// whose deterministic bodies are canonically equal share it, and so does a sealed definition whose
+// body only selects another sealed definition. It is not the CTERelationDef id that plans print.
+case class LOCAL_SHUFFLE_FOR_CTE(cteId: Long) extends ShuffleOrigin
+
 /**
  * Performs a shuffle that will result in the desired partitioning.
  */
@@ -194,6 +219,12 @@ case class ShuffleExchangeExec(
     advisoryPartitionSize: Option[Long] = None,
     pipelined: Boolean = false)
   extends ShuffleExchangeLike {
+
+  require(shuffleOrigin != ORDERED_LIMIT || outputPartitioning == SinglePartition,
+    "The ordered limit requires a single-partition shuffle")
+  if (shuffleOrigin == ORDERED_LIMIT && pipelined) {
+    throw SparkException.internalError("An ordered limit shuffle cannot be pipelined")
+  }
 
   private lazy val writeMetrics =
     SQLShuffleWriteMetricsReporter.createShuffleWriteMetrics(sparkContext)
@@ -206,6 +237,14 @@ case class ShuffleExchangeExec(
 
   override def nodeName: String = "Exchange"
 
+  // Batch and streaming RTM rules mark existing exchanges. A case-class copy drops TreeNode tags,
+  // including the link to the logical plan, so preserve them when enabling pipelined shuffle.
+  private[sql] def withPipelinedShuffle: ShuffleExchangeExec = {
+    val marked = copy(pipelined = true)
+    marked.copyTagsFrom(this)
+    marked
+  }
+
   // The default arg string is positional, so printing `pipelined` unconditionally would add a bare
   // `false` to every shuffle in every plan. Show it only when set, and name it when shown.
   override def stringArgs: Iterator[Any] = {
@@ -213,7 +252,9 @@ case class ShuffleExchangeExec(
     // the child on its own. Exchange's `[plan_id=...]` suffix is re-appended here.
     val argsWithoutPipelined = productIterator.toSeq.dropRight(1).iterator
     val pipelinedArg = if (pipelined) Iterator("isPipelined=true") else Iterator.empty
-    argsWithoutPipelined ++ pipelinedArg ++ Iterator(s"[plan_id=$id]")
+    val candidate = getTagValue(DistributedPipelinedShuffle.candidate)
+      .iterator.map(_ => "batchPipelinedCandidate=true")
+    argsWithoutPipelined ++ pipelinedArg ++ candidate ++ Iterator(s"[plan_id=$id]")
   }
 
   private lazy val serializer: Serializer =
@@ -236,7 +277,24 @@ case class ShuffleExchangeExec(
   override def numPartitions: Int = shuffleDependency.partitioner.numPartitions
 
   override def getShuffleRDD(partitionSpecs: Array[ShufflePartitionSpec]): RDD[InternalRow] = {
-    new ShuffledRowRDD(shuffleDependency, readMetrics, partitionSpecs)
+    if (shuffleOrigin == ORDERED_LIMIT) {
+      require(partitionSpecs.toSeq match {
+        case Seq(CoalescedPartitionSpec(0, 1, _)) => true
+        case _ => false
+      }, "The ordered limit requires a single full reducer partition")
+      orderedShuffleRDD()
+    } else {
+      new ShuffledRowRDD(shuffleDependency, readMetrics, partitionSpecs)
+    }
+  }
+
+  /** Builds the ordered read or the ordinary arrival-order fallback. */
+  private def orderedShuffleRDD(): ShuffledRowRDD = {
+    ShuffledRowRDD.gather(
+      shuffleDependency,
+      readMetrics,
+      conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT),
+      ordered = conf.getConf(SQLConf.COLLECT_LIMIT_ORDERED_GATHER_ENABLED))
   }
 
   override def runtimeStatistics: Statistics = {
@@ -246,6 +304,10 @@ case class ShuffleExchangeExec(
   }
 
   override def shuffleId: Int = shuffleDependency.shuffleId
+
+  // Cleanup after a failed prefix must not construct dependencies or start broadcast jobs.
+  @transient @volatile private var allocatedShuffleId: Option[Int] = None
+  private[execution] def initializedShuffleId: Option[Int] = allocatedShuffleId
 
   /**
    * A [[ShuffleDependency]] that will partition rows of its child based on
@@ -265,6 +327,11 @@ case class ShuffleExchangeExec(
         serializer,
         writeMetrics,
         pipelined)
+      if (shuffleOrigin == ORDERED_LIMIT) {
+        // Ordered per-map readers never read merged outputs; disable merging before map submission.
+        dep.setShuffleMergeAllowed(false)
+      }
+      allocatedShuffleId = Some(dep.shuffleId)
       metrics("numPartitions").set(dep.partitioner.numPartitions)
       val executionId = sparkContext.getLocalProperty(SQLExecution.EXECUTION_ID_KEY)
       SQLMetrics.postDriverMetricUpdates(
@@ -276,7 +343,11 @@ case class ShuffleExchangeExec(
   protected override def doExecute(): RDD[InternalRow] = {
     // The ShuffleRowRDD will be cached in SparkPlan.executeRDD and reused if this plan is used by
     // multiple plans.
-    new ShuffledRowRDD(shuffleDependency, readMetrics)
+    if (shuffleOrigin == ORDERED_LIMIT) {
+      orderedShuffleRDD()
+    } else {
+      new ShuffledRowRDD(shuffleDependency, readMetrics)
+    }
   }
 
   override protected def withNewChildInternal(newChild: SparkPlan): ShuffleExchangeExec =

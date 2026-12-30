@@ -51,6 +51,20 @@ import org.apache.spark.unsafe.types.UTF8String
 
 @DataSourceV2Test
 class PrepareExternalLookupJoinSuite extends PlanTest {
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    SQLConf.get.setConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED, true)
+  }
+
+  override def afterAll(): Unit = {
+    try {
+      SQLConf.get.unsetConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED)
+    } finally {
+      super.afterAll()
+    }
+  }
+
   private val stream =
     LocalRelation(Seq($"streamId".int, $"streamLabel".string), isStreaming = true)
   private val QUOTED_TABLE_NAME = "`PlanningExternalLookupTable`"
@@ -222,7 +236,6 @@ class PrepareExternalLookupJoinSuite extends PlanTest {
       // residual.
       assert(matches(residual, row("x", null)) === false)
       val error = intercept[Exception](matches(conjunction, row("x", null)))
-      // The catalyst DSL turns a String operand of `===` into an expression.
       assert(error.asInstanceOf[SparkThrowable].getCondition == "CAST_INVALID_INPUT")
       // Otherwise the residual matches the rows that the conjunction matches.
       Seq(row("2", "2"), row("-2", "-2"), row("2", "3")).foreach { input =>

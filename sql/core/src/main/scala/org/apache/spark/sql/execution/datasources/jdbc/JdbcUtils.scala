@@ -18,7 +18,7 @@
 package org.apache.spark.sql.execution.datasources.jdbc
 
 import java.sql.{Connection, JDBCType, PreparedStatement, ResultSet, ResultSetMetaData, SQLException}
-import java.time.{Instant, LocalDate}
+import java.time.{Instant, LocalDate, ZoneId}
 import java.util
 
 import scala.annotation.tailrec
@@ -1320,5 +1320,50 @@ object JdbcUtils extends Logging with SQLConfHelper {
     } finally {
       conn.close()
     }
+  }
+
+  private val scopedLegacyIntegralCastPushdown = new ThreadLocal[Option[Boolean]] {
+    override def initialValue: Option[Boolean] = None
+  }
+
+  // Whether pushed casts compile to the SQL Spark 4.4 sent. Inside
+  // `withLegacyIntegralCastPushdown`, the value passed there instead of the conf.
+  private[sql] def legacyIntegralCastPushdown: Boolean =
+    scopedLegacyIntegralCastPushdown.get.getOrElse(conf.legacyJdbcRoundIntegralCastPushdown)
+
+  // Tasks compile pushed predicates under the value pushdown used, so none drops out of the
+  // WHERE clause.
+  private[sql] def withLegacyIntegralCastPushdown[T](value: Boolean)(f: => T): T = {
+    val old = scopedLegacyIntegralCastPushdown.get
+    scopedLegacyIntegralCastPushdown.set(Some(value))
+    try f finally scopedLegacyIntegralCastPushdown.set(old)
+  }
+
+  private case class TimestampPushdown(legacySessionZoneLiteral: Boolean, wallClockCasts: Boolean)
+
+  private val scopedTimestampPushdown = new ThreadLocal[Option[TimestampPushdown]] {
+    override def initialValue: Option[TimestampPushdown] = None
+  }
+
+  // Whether pushed TIMESTAMP literals use the legacy session-zone text. Inside
+  // `withTimestampPushdown`, it comes from the options passed there instead of the conf.
+  private[sql] def legacySessionZoneTimestampLiteral: Boolean =
+    scopedTimestampPushdown.get.map(_.legacySessionZoneLiteral)
+      .getOrElse(conf.legacyJdbcSessionZoneTimestampLiteral)
+
+  // Whether casts between TIMESTAMP and STRING, DATE or TIMESTAMP_NTZ values are pushed: Spark
+  // evaluates them in the session time zone, but the database's cast uses no time zone.
+  private[sql] def wallClockToTimestampCastPushdown: Boolean =
+    scopedTimestampPushdown.get.map(_.wallClockCasts).getOrElse(
+      legacySessionZoneTimestampLiteral ||
+        getZoneId(conf.sessionLocalTimeZone).getRules == ZoneId.systemDefault().getRules)
+
+  // Tasks compile pushed predicates under the values pushdown used, so none drops out of the
+  // WHERE clause.
+  private[sql] def withTimestampPushdown[T](options: JDBCOptions)(f: => T): T = {
+    val old = scopedTimestampPushdown.get
+    scopedTimestampPushdown.set(Some(TimestampPushdown(
+      options.legacySessionZoneTimestampLiteral, options.wallClockToTimestampCastPushdown)))
+    try f finally scopedTimestampPushdown.set(old)
   }
 }

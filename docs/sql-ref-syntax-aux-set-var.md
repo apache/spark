@@ -1,7 +1,6 @@
 ---
 layout: global
 title: SET VAR
-displayTitle: SET VAR
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -22,6 +21,9 @@ license: |
 ### Description
 
 The `SET VAR` command sets a temporary variable which has been previously declared in the current session.
+
+The statement fails if an assigned value is `NULL` in a nested field that is declared as `NOT NULL`
+in the type of the variable.
 
 To set a config variable or a hive variable use [SET](sql-ref-syntax-aux-conf-mgmt-set.html).
 
@@ -53,7 +55,7 @@ SET { VAR | VARIABLE }
 
   A [query](sql-ref-syntax-qry-select.html) that returns at most one row and as many columns as
   the number of specified variables. Each column must be implicitly castable to the data type of the
-  corresponding variable.
+  corresponding variable, ignoring `NOT NULL` on nested fields.
   If the query returns no row `NULL` values are assigned.
 
 ### Examples

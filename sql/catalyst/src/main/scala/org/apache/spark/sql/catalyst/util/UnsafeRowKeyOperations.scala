@@ -81,7 +81,7 @@ object UnsafeRowKeyOperations {
       dataType match {
         case st: StringType => !st.supportsBinaryEquality
         case ArrayType(elementType, _) => supportsDataType(elementType)
-        case StructType(fields) => fields.forall(field => supportsDataType(field.dataType))
+        case StructLike(fields) => fields.forall(field => supportsDataType(field.dataType))
         case _ => false
       }
     }
@@ -320,7 +320,7 @@ object UnsafeRowKeyOperations {
       dataType match {
         case stringType: StringType => new CollatedStringOperations(stringType, hashScratch)
         case ArrayType(elementType, _) => new ArrayOperations(elementType, hashScratch)
-        case structType: StructType => new StructOperations(structType, hashScratch)
+        case StructLike(fields) => new StructOperations(StructType(fields), hashScratch)
         case _ =>
           throw SparkException.internalError(s"Unsupported grouping key type: $dataType")
       }

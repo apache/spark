@@ -59,6 +59,8 @@ private[spark] class ParquetCheckpointer(spark: SparkSession, dir: Path)
   private val root = fs.makeQualified(dir)
   private var nextId = 0
 
+  override protected def pushCutsLineage: Boolean = true
+
   override protected def store(
       df: DataFrame,
       name: String,
@@ -143,23 +145,42 @@ private[spark] class ParquetCheckpointer(spark: SparkSession, dir: Path)
 private[spark] object ParquetCheckpointer {
 
   /**
-   * Creates a checkpointer in a new directory `<base>/<algorithm>-<uuid>`. The base is
-   * `spark.graph.workDir` or, if it is not set, the checkpoint directory of the `SparkContext`.
+   * Creates a checkpointer in a new directory `<base>/<algorithm>-<uuid>`. The base is the first
+   * that is set of: `workDir`, `spark.graph.workDir` and the checkpoint directory of the
+   * `SparkContext`.
    *
    * @param spark
    *   the session of the processed graph
    * @param algorithm
    *   the algorithm name, used in the directory name
+   * @param workDir
+   *   the working directory set for this run of the algorithm, if any
    * @return
    *   a new checkpointer
    * @throws org.apache.spark.SparkException
-   *   `CHECKPOINT_DIRECTORY_NOT_SET` if neither directory is set
+   *   `CHECKPOINT_DIRECTORY_NOT_SET` if no directory is set
    */
-  def apply(spark: SparkSession, algorithm: String): ParquetCheckpointer = {
-    val baseDir = GraphConf
-      .workDir(spark)
-      .orElse(spark.sparkContext.getCheckpointDir)
+  def apply(
+      spark: SparkSession,
+      algorithm: String,
+      workDir: Option[String] = None): ParquetCheckpointer = {
+    val baseDir = this
+      .workDir(spark, workDir)
       .getOrElse(throw SparkCoreErrors.checkpointDirectoryHasNotBeenSetInSparkContextError())
     new ParquetCheckpointer(spark, new Path(baseDir, s"$algorithm-${UUID.randomUUID()}"))
   }
+
+  /**
+   * The base directory of `apply`: the first that is set of `workDir`, `spark.graph.workDir` and
+   * the checkpoint directory of the `SparkContext`.
+   *
+   * @param spark
+   *   the session of the processed graph
+   * @param workDir
+   *   the working directory set for this run of the algorithm, if any
+   * @return
+   *   the directory, or `None` if none is set
+   */
+  def workDir(spark: SparkSession, workDir: Option[String]): Option[String] =
+    workDir.orElse(GraphConf.workDir(spark)).orElse(spark.sparkContext.getCheckpointDir)
 }

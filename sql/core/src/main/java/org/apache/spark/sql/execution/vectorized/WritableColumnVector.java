@@ -22,10 +22,13 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
+import scala.Option;
+
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
+import org.apache.spark.sql.catalyst.types.ops.TypeOps$;
 import org.apache.spark.sql.execution.RowToColumnConverter;
 import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.types.*;
@@ -584,7 +587,7 @@ public abstract class WritableColumnVector extends ColumnVector {
    * In all these cases, the return value is the rowId for the first appended element.
    */
   public final int appendNull() {
-    assert (!(dataType() instanceof StructType)); // Use appendStruct()
+    assert (!isStruct); // Use appendStruct()
     reserve(elementsAppended + 1);
     putNull(elementsAppended);
     return elementsAppended++;
@@ -597,7 +600,7 @@ public abstract class WritableColumnVector extends ColumnVector {
   }
 
   public final int appendNulls(int count) {
-    assert (!(dataType() instanceof StructType));
+    assert (!isStruct);
     reserve(elementsAppended + count);
     int result = elementsAppended;
     putNulls(elementsAppended, count);
@@ -606,7 +609,7 @@ public abstract class WritableColumnVector extends ColumnVector {
   }
 
   public final int appendNotNulls(int count) {
-    assert (!(dataType() instanceof StructType));
+    assert (!isStruct);
     reserve(elementsAppended + count);
     int result = elementsAppended;
     putNotNulls(elementsAppended, count);
@@ -801,7 +804,7 @@ public abstract class WritableColumnVector extends ColumnVector {
       putNull(elementsAppended);
       elementsAppended++;
       for (WritableColumnVector c: childColumns) {
-        if (c.type instanceof StructType || c.type instanceof VariantType
+        if (c.isStruct || c.type instanceof VariantType
             || c.type instanceof CalendarIntervalType
             || c.type instanceof AnyTimestampNanoType) {
           c.appendStruct(true);
@@ -937,6 +940,13 @@ public abstract class WritableColumnVector extends ColumnVector {
   protected double hugeVectorReserveRatio;
 
   /**
+   * True if this column stores its values as a struct, with one child column per field: a
+   * StructType, a SqlObjectType, or a framework type whose row representation is a struct, such
+   * as FileType. Set once at construction, so that appending values does not look the type up.
+   */
+  private final boolean isStruct;
+
+  /**
    * Number of nulls in this column. This is an optimization for the reader, to skip NULL checks.
    */
   protected int numNulls;
@@ -992,6 +1002,7 @@ public abstract class WritableColumnVector extends ColumnVector {
 
   protected boolean isArray() {
     return type instanceof ArrayType || type instanceof BinaryType || type instanceof StringType ||
+      TypeOps$.MODULE$.rowRepresentationOrSelf(type) instanceof BinaryType ||
       type instanceof GeometryType || type instanceof GeographyType ||
       DecimalType.isByteArrayDecimalType(type);
   }
@@ -1014,6 +1025,9 @@ public abstract class WritableColumnVector extends ColumnVector {
     this.defaultCapacity = capacity;
     this.hugeVectorThreshold = SQLConf.get().vectorizedHugeVectorThreshold();
     this.hugeVectorReserveRatio = SQLConf.get().vectorizedHugeVectorReserveRatio();
+    DataType representation = TypeOps$.MODULE$.rowRepresentationOrSelf(type);
+    Option<StructField[]> structFields = StructLike.unapply(representation);
+    this.isStruct = structFields.isDefined();
 
     if (isArray()) {
       DataType childType;
@@ -1026,10 +1040,11 @@ public abstract class WritableColumnVector extends ColumnVector {
       }
       this.childColumns = new WritableColumnVector[1];
       this.childColumns[0] = reserveNewInternalColumn(childCapacity, childType);
-    } else if (type instanceof StructType st) {
-      this.childColumns = new WritableColumnVector[st.fields().length];
+    } else if (isStruct) {
+      StructField[] fields = structFields.get();
+      this.childColumns = new WritableColumnVector[fields.length];
       for (int i = 0; i < childColumns.length; ++i) {
-        this.childColumns[i] = reserveNewInternalColumn(capacity, st.fields()[i].dataType());
+        this.childColumns[i] = reserveNewInternalColumn(capacity, fields[i].dataType());
       }
     } else if (type instanceof MapType mapType) {
       this.childColumns = new WritableColumnVector[2];

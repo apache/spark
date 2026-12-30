@@ -99,7 +99,9 @@ class OrderingSuite extends SparkFunSuite with ExpressionEvalHelper {
         .add("f1", FloatType, nullable = true)
         .add("f2", ArrayType(BooleanType, containsNull = true), nullable = true)
     val arrayOfStructType = ArrayType(structType)
-    val complexTypes = ArrayType(IntegerType) :: structType :: arrayOfStructType :: Nil
+    val objectType = SqlObjectType(structType.fields :+ StructField("f3", structType))
+    val complexTypes = ArrayType(IntegerType) :: structType :: arrayOfStructType ::
+      objectType :: ArrayType(objectType) :: Nil
     (DataTypeTestUtils.atomicTypes ++ complexTypes ++ Set(NullType)).foreach { dataType =>
       test(s"GenerateOrdering with $dataType") {
         val rowOrdering = InterpretedOrdering.forSchema(Seq(dataType, dataType))
@@ -142,7 +144,9 @@ class OrderingSuite extends SparkFunSuite with ExpressionEvalHelper {
         .add("f1", FloatType, nullable = true)
         .add("f2", ArrayType(BooleanType, containsNull = true), nullable = true)
     val arrayOfStructType = ArrayType(structType)
-    val complexTypes = ArrayType(IntegerType) :: structType :: arrayOfStructType :: Nil
+    val objectType = SqlObjectType(structType.fields :+ StructField("f3", structType))
+    val complexTypes = ArrayType(IntegerType) :: structType :: arrayOfStructType ::
+      objectType :: ArrayType(objectType) :: Nil
     (DataTypeTestUtils.atomicTypes ++ complexTypes).foreach { dataType =>
       test(s"GenerateOrdering with non-nullable keys: $dataType") {
         val sortOrders =
@@ -272,6 +276,18 @@ class OrderingSuite extends SparkFunSuite with ExpressionEvalHelper {
     val schema = new StructType().add("field", FloatType, nullable = true)
     GenerateOrdering.genComparisons(ctx, schema)
     assert(ctx.INPUT_ROW == null)
+  }
+
+  test("SPARK-62697: generated ordering isolates stateful expressions on each side") {
+    // The CSV parser reuses its output row. Compare the whole struct to expose aliasing.
+    val key = CsvToStructs(new StructType().add("k", IntegerType), Map.empty,
+      BoundReference(0, StringType, nullable = false), Some("UTC"))
+    val ordering = GenerateOrdering.generate(Seq(key.asc))
+    val a = create_row("1")
+    val b = create_row("2")
+    assert(ordering.compare(a, b) < 0)
+    assert(ordering.compare(b, a) > 0)
+    assert(ordering.compare(a, a) == 0)
   }
 
   test("SPARK-53275: ordering by stateful expressions in interpreted mode") {

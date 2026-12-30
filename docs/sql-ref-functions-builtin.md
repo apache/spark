@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Built-in Functions
-displayTitle: Built-in Functions
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

@@ -16,10 +16,12 @@
  */
 package org.apache.spark.sql.execution.datasources.v2
 
+import java.util.Locale
+
 import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.datasources.{FilePartition, PartitionedFile}
+import org.apache.spark.sql.execution.datasources.{FilePartition, PartitionedFile, SupportsArchiveFormat}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 abstract class FilePartitionReaderFactory extends PartitionReaderFactory {
@@ -29,13 +31,25 @@ abstract class FilePartitionReaderFactory extends PartitionReaderFactory {
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     assert(partition.isInstanceOf[FilePartition])
     val files = partition.asInstanceOf[FilePartition].files
+    checkNoArchive(files)
     new FilePartitionReader[InternalRow](files.iterator, buildReader, options)
   }
 
   override def createColumnarReader(partition: InputPartition): PartitionReader[ColumnarBatch] = {
     assert(partition.isInstanceOf[FilePartition])
     val files = partition.asInstanceOf[FilePartition].files
+    checkNoArchive(files)
     new FilePartitionReader[ColumnarBatch](files.iterator, buildColumnarReader, options)
+  }
+
+  private def checkNoArchive(files: Array[PartitionedFile]): Unit = {
+    if (options.archiveFormatEnabled) {
+      files.iterator.map(_.toPath).find(SupportsArchiveFormat.isArchivePath).foreach { path =>
+        throw QueryExecutionErrors.archiveWithDataSourceV2UnsupportedError(
+          getClass.getSimpleName.stripSuffix("PartitionReaderFactory").toLowerCase(Locale.ROOT),
+          path.toString)
+      }
+    }
   }
 
   def buildReader(partitionedFile: PartitionedFile): PartitionReader[InternalRow]

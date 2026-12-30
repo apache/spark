@@ -1,7 +1,6 @@
 ---
 layout: global
 title: FETCH statement
-displayTitle: FETCH statement
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -45,6 +44,8 @@ FETCH [ [ NEXT ] FROM ] cursor_name INTO variable_name [, ...]
   - If exactly one variable is specified and it is a `STRUCT` type, and the cursor returns multiple columns, the column values are assigned to the struct's fields by position.
 
   Column data types must be compatible with the target variables (or struct fields) according to store assignment rules.
+
+  `FETCH` fails if a value is `NULL` in a nested field that is declared as `NOT NULL` in the type of the variable.
 
 ## Examples
 

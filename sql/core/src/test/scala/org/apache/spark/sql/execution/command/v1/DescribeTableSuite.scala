@@ -82,6 +82,27 @@ trait DescribeTableSuiteBase extends command.DescribeTableSuiteBase
     }
   }
 
+  test("describe a nested column of a view") {
+    withTempView("temp_view") {
+      withView("perm_view") {
+        sql("CREATE TEMPORARY VIEW temp_view AS SELECT named_struct('x', 1, 'y.z', 2) AS col")
+        sql("CREATE VIEW perm_view AS SELECT named_struct('x', 1) AS col")
+        Seq(
+          "temp_view col.x" -> "`col`.`x`",
+          "temp_view col.`y.z`" -> "`col`.`y.z`",
+          "perm_view col.x" -> "`col`.`x`").foreach { case (viewAndColumn, columnName) =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql(s"DESCRIBE TABLE $viewAndColumn")
+            },
+            condition = "UNSUPPORTED_FEATURE.DESC_TABLE_NESTED_COLUMN",
+            sqlState = "0A000",
+            parameters = Map("columnName" -> columnName))
+        }
+      }
+    }
+  }
+
   test("describe a non-existent table") {
     val tbl = "undefined"
     val statements = Seq(
@@ -659,6 +680,33 @@ trait DescribeTableSuiteBase extends command.DescribeTableSuiteBase
       checkError(
         exception = error,
         condition = "UNSUPPORTED_FEATURE.DESC_TABLE_COLUMN_JSON")
+    }
+  }
+
+  test("SPARK-62159: DESCRIBE AS JSON shows the fields of an OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTempView("v") {
+        spark.sql("CREATE TEMP VIEW v AS SELECT object('a', 1, 'n', object('b', 2)) AS o")
+        val json = spark.sql("DESCRIBE EXTENDED v AS JSON").head().getString(0)
+        val expected = parse(
+          """{"name": "object", "fields": [
+            |  {"name": "a", "type": {"name": "int"}, "nullable": false},
+            |  {"name": "n", "type": {"name": "object", "fields": [
+            |    {"name": "b", "type": {"name": "int"}, "nullable": false}]}, "nullable": false}
+            |]}""".stripMargin)
+        assert((parse(json) \ "columns")(0) \ "type" === expected)
+      }
+    }
+  }
+
+  test("SPARK-62159: DESCRIBE a view with quoted OBJECT attributes and a CHAR attribute") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+      withView("v") {
+        spark.sql("CREATE VIEW v AS SELECT CAST(NULL AS OBJECT<`a b`: CHAR(3)>) AS o")
+        checkAnswer(spark.sql("DESCRIBE v"), Row("o", "object<a b:char(3)>", null))
+      }
     }
   }
 

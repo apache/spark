@@ -72,15 +72,6 @@ usersDF.select("name", "favorite_color").write().format("avro").save("namesAndFa
 {% endhighlight %}
 </div>
 
-<div data-lang="r" markdown="1">
-{% highlight r %}
-
-df <- read.df("examples/src/main/resources/users.avro", "avro")
-write.df(select(df, "name", "favorite_color"), "namesAndFavColors.avro", "avro")
-
-{% endhighlight %}
-</div>
-
 </div>
 
 ## to_avro() and from_avro()
@@ -189,39 +180,6 @@ StreamingQuery query = output
   .option("topic", "topic2")
   .start();
 
-{% endhighlight %}
-</div>
-
-<div data-lang="r" markdown="1">
-{% highlight r %}
-
-# `from_avro` requires Avro schema in JSON string format.
-jsonFormatSchema <- paste0(readLines("examples/src/main/resources/user.avsc"), collapse=" ")
-
-df <- read.stream(
-  "kafka",
-  kafka.bootstrap.servers = "host1:port1,host2:port2",
-  subscribe = "topic1"
-)
-
-# 1. Decode the Avro data into a struct;
-# 2. Filter by column `favorite_color`;
-# 3. Encode the column `name` in Avro format.
-
-output <- select(
-  filter(
-    select(df, alias(from_avro("value", jsonFormatSchema), "user")),
-    column("user.favorite_color") == "red"
-  ),
-  alias(to_avro("user.name"), "value")
-)
-
-write.stream(
-  output,
-  "kafka",
-  kafka.bootstrap.servers = "host1:port1,host2:port2",
-  topic = "topic2"
-)
 {% endhighlight %}
 </div>
 
@@ -335,7 +293,7 @@ Data source options of Avro can be set via:
   <tr>
     <td><code>positionalFieldMatching</code></td>
     <td>false</td>
-    <td>This can be used in tandem with the `avroSchema` option to adjust the behavior for matching the fields in the provided Avro schema with those in the SQL schema. By default, the matching will be performed using field names, ignoring their positions. If this option is set to "true", the matching will be based on the position of the fields.</td>
+    <td>This can be used in tandem with the <code>avroSchema</code> option to adjust the behavior for matching the fields in the provided Avro schema with those in the SQL schema. By default, the matching will be performed using field names, ignoring their positions. If this option is set to "true", the matching will be based on the position of the fields.</td>
     <td>read and write</td>
     <td>3.2.0</td>
   </tr>
@@ -349,7 +307,7 @@ Data source options of Avro can be set via:
   <tr>
     <td><code>stableIdentifierPrefixForUnionType</code></td>
     <td>member_</td>
-    <td>When `enableStableIdentifiersForUnionType` is enabled, the option allows you to configure the prefix for fields of Avro Union type.</td>
+    <td>When <code>enableStableIdentifiersForUnionType</code> is enabled, the option allows you to configure the prefix for fields of Avro Union type.</td>
     <td>read</td>
     <td>4.0.0</td>
   </tr>

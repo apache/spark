@@ -1,7 +1,6 @@
 ---
 layout: global
 title: CREATE FUNCTION (External)
-displayTitle: CREATE FUNCTION (External)
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with

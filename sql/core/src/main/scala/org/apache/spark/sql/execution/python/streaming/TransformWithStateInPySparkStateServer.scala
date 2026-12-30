@@ -197,7 +197,11 @@ class TransformWithStateInPySparkStateServer(
       try {
         val version = inputStream.readInt()
         if (version != -1) {
-          assert(version == 0)
+          if (version != 0) {
+            throw new IllegalArgumentException(
+              s"Received unexpected version $version from the client; " +
+                s"only version 0 is supported")
+          }
           val message = parseProtoMessage()
           handleRequest(message)
           outputStream.flush()

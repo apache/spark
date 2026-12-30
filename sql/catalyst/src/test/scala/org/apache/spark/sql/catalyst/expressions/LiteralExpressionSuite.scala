@@ -26,7 +26,7 @@ import scala.collection.mutable
 import scala.reflect.runtime.universe.TypeTag
 
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow, ScalaReflection}
 import org.apache.spark.sql.catalyst.encoders.ExamplePointUDT
 import org.apache.spark.sql.catalyst.util.ArrayData
@@ -96,6 +96,13 @@ class LiteralExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(Literal.default(ArrayType(StringType)), Array())
     checkEvaluation(Literal.default(MapType(IntegerType, StringType)), Map())
     checkEvaluation(Literal.default(StructType(StructField("a", StringType) :: Nil)), Row(""))
+    // SPARK-62163: every attribute of an OBJECT has the default value of its type.
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("n", SqlObjectType(Array(StructField("s", StringType))))))
+    assert(Literal.default(objectType).dataType === objectType)
+    checkEvaluation(Literal.default(objectType), Row(0, Row("")))
+    checkEvaluation(Literal.default(SqlObjectType(Array.empty[StructField])), Row())
     // ExamplePointUDT.sqlType is ArrayType(DoubleType, false).
     checkEvaluation(Literal.default(new ExamplePointUDT), Array())
 
@@ -436,6 +443,22 @@ class LiteralExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(Literal.create('0'), "0")
     checkEvaluation(Literal('\u0000'), "\u0000")
     checkEvaluation(Literal.create('\n'), "\n")
+  }
+
+  test("array literals reject elements of unsupported classes") {
+    Seq(Array(new Object()), Array(Array(new java.util.Date()))).foreach { array =>
+      val elementClass = array.head match {
+        case nested: Array[_] => nested.getClass.getComponentType
+        case element => element.getClass
+      }
+      checkError(
+        exception = intercept[AnalysisException] {
+          Literal(array)
+        },
+        condition = "UNSUPPORTED_FEATURE.LITERAL_ARRAY_ELEMENT_TYPE",
+        sqlState = "0A000",
+        parameters = Map("elementClass" -> elementClass.toString))
+    }
   }
 
   test("SPARK-33390: Make Literal support char array") {

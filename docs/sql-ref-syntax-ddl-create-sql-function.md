@@ -1,7 +1,6 @@
 ---
 layout: global
 title: CREATE FUNCTION (SQL)
-displayTitle: CREATE FUNCTION (SQL)
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -102,7 +101,7 @@ characteristic
   - **DEFAULT default_expression**
 
     An optional default to be used when a function invocation does not assign an argument to the parameter.
-    `default_expression` must be castable to `data_type`.
+    `default_expression` must be castable to `data_type`, ignoring `NOT NULL` on nested fields. A call that uses the default and reads the parameter fails with `NOT_NULL_ASSERT_VIOLATION` if the value of the default is `NULL` in a nested field that is declared as `NOT NULL` in `data_type`.
     The expression must not reference another parameter or contain a subquery.
 
     When you specify a default for one parameter, all following parameters must also have a default.

@@ -28,8 +28,8 @@ import scala.reflect.{classTag, ClassTag}
 
 import com.google.common.base.Ticker
 
-import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable,
-  SparkUnsupportedOperationException, TaskContext}
+import org.apache.spark.{SparkConf, SparkException, SparkNoSuchElementException,
+  SparkRuntimeException, SparkThrowable, SparkUnsupportedOperationException, TaskContext}
 import org.apache.spark.rdd.DeterministicLevel
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Encoders, Row, SaveMode,
   SQLContext}
@@ -65,6 +65,7 @@ import org.apache.spark.sql.connector.read.{Batch, ExternalLookup, ExternalLooku
   PartitionReader, PartitionReaderFactory, Scan, ScanBuilder, SupportsExternalLookup,
   SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
 import org.apache.spark.sql.execution.{CoalesceExec, LocalTableScanExec}
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{FileFormat, SaveIntoDataSourceCommand}
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExternalLookupRelation,
@@ -100,6 +101,10 @@ import org.apache.spark.unsafe.types.UTF8String
 class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
 
   import testImplicits._
+
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key, "true")
 
   private val EXTERNAL_LOOKUP_CATALOG_NAME = "external_lookup_cat"
   // The supportedJoinTypes parameter of a JOIN_TYPE error.
@@ -825,12 +830,12 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       (misconfigured("nullReader"), "NULL_RESULT",
         table ++ Map("method" -> "ExternalLookupReaderFactory.createReader()")),
       (misconfigured("invalidOrdinal"), "INVALID_INPUT_ORDINAL",
-        table ++ Map("ordinal" -> "5", "numParameterRows" -> "1")),
+        table ++ Map("ordinal" -> "5")),
       // The ordinals just outside the request's parameter rows.
       (misconfigured("negativeOrdinal"), "INVALID_INPUT_ORDINAL",
-        table ++ Map("ordinal" -> "-1", "numParameterRows" -> "1")),
+        table ++ Map("ordinal" -> "-1")),
       (misconfigured("ordinalAtCount"), "INVALID_INPUT_ORDINAL",
-        table ++ Map("ordinal" -> "1", "numParameterRows" -> "1")),
+        table ++ Map("ordinal" -> "1")),
       (misconfigured("nullRow"), "NULL_RESULT",
         table ++ Map("method" -> "ExternalLookupResultCursor.get()")),
       // A value that breaks its column's type, which Spark relied on while it optimized.
@@ -1776,6 +1781,103 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       val lookupJoin = runStream(swipes.join(lookupOnly, swipes("employee") === lookupOnly("id")))
       assert(lookupJoin.plan.exists(_.isInstanceOf[PreparedExternalLookupJoin]))
       QueryTest.sameRows(expected, lookupJoin.rows).foreach(fail(_))
+    }
+  }
+
+  test("with external lookup joins disabled, Spark plans every join as an ordinary join") {
+    withSQLConf(
+        s"spark.sql.catalog.$EXTERNAL_LOOKUP_CATALOG_NAME" ->
+          classOf[ExternalLookupTestCatalog].getName) {
+      val dualFormat = classOf[DualCapabilityExternalLookupDataSource].getName
+      val lookupOnlyFormat = classOf[SimpleExternalLookupDataSource].getName
+      val swipes = streamOf(Seq((1, "lobby"), (3, "garage")).toDF("employee", "door"))
+      val expected = Seq(Row(1, "lobby", 1, "engineering"), Row(1, "lobby", 1, "research"))
+      def join(directory: DataFrame): DataFrame =
+        swipes.join(directory, swipes("employee") === directory("id"))
+      // DataFrames analyzed while external lookup joins are enabled, with a hint marker and a
+      // lookup-only relation in their plans.
+      val hintedWhileEnabled = spark.read.format(dualFormat).load().hint("external_lookup")
+      val lookupOnlyWhileEnabled = spark.read.format(lookupOnlyFormat).load()
+      assert(lookupOnlyWhileEnabled.queryExecution.analyzed.isInstanceOf[ExternalLookupRelation])
+
+      withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+        withTempView("badge_swipes") {
+          swipes.createOrReplaceTempView("badge_swipes")
+          // The hint is ignored, so a table that also supports batch reads keeps an ordinary
+          // join, and the connector serves no lookup.
+          Seq(
+            join(spark.read.format(dualFormat).load().hint("external_lookup")),
+            join(hintedWhileEnabled),
+            join(spark.table(s"$EXTERNAL_LOOKUP_CATALOG_NAME.ns.dual").hint("external_lookup")),
+            sql(
+              s"""
+                |SELECT /*+ EXTERNAL_LOOKUP(d) */ *
+                |FROM badge_swipes s JOIN $EXTERNAL_LOOKUP_CATALOG_NAME.ns.dual d
+                |ON s.employee = d.id
+                |""".stripMargin)).foreach { joined =>
+            SimpleExternalLookupDataSource.resetCounters()
+            val run = runStream(joined)
+            assert(run.plan.exists(_.isInstanceOf[PreparedExternalLookupJoin]) === false)
+            QueryTest.sameRows(expected, run.rows).foreach(fail(_))
+            assert(SimpleExternalLookupDataSource.requestCount.get() === 0)
+          }
+        }
+
+        // A table that supports only lookups fails as a table without batch reads when the join
+        // is built, whether the table is read from a catalog or by a DataFrame that was analyzed
+        // while external lookup joins were enabled.
+        Seq(
+          () => join(spark.table(s"$EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup")),
+          () => join(lookupOnlyWhileEnabled)).foreach { joined =>
+          checkError(
+            exception = intercept[AnalysisException](joined()),
+            condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+            parameters = Map(
+              "tableName" -> "`SimpleExternalLookupTable`",
+              "operation" -> "batch scan"))
+        }
+        assert(SimpleExternalLookupDataSource.requestCount.get() === 0)
+        // A data source that supports only lookups has no batch read to fall back to.
+        checkError(
+          exception = intercept[AnalysisException] {
+            spark.read.format(lookupOnlyFormat).load()
+          },
+          condition = "DATA_SOURCE_BATCH_SCAN_NOT_SUPPORTED",
+          parameters = Map("description" -> lookupOnlyFormat),
+          sqlState = "0A000")
+      }
+    }
+  }
+
+  test("with external lookup joins disabled, cached data replaces a hinted lookup side") {
+    withSQLConf(
+        s"spark.sql.catalog.$EXTERNAL_LOOKUP_CATALOG_NAME" ->
+          classOf[ExternalLookupTestCatalog].getName) {
+      val dualTable = s"$EXTERNAL_LOOKUP_CATALOG_NAME.ns.dual"
+      val swipes = streamOf(Seq((1, "lobby"), (3, "garage")).toDF("employee", "door"))
+      val dual = spark.table(dualTable).cache()
+      try {
+        assert(dual.count() === 3)
+        // Changes the directory after the cache has read it.
+        SimpleExternalLookupDataSource.departmentsById.set(
+          Map(1 -> Seq("legal"), 2 -> Seq("sales")))
+        // Analyzed while external lookup joins are enabled, so its plan keeps the hint marker.
+        val hinted = spark.table(dualTable).hint("external_lookup")
+        withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+          val joined = swipes.join(hinted, swipes("employee") === hinted("id"))
+            .select(swipes("employee"), hinted("department"))
+          assert(joined.queryExecution.analyzed.exists(_.isInstanceOf[ExternalLookupHint]))
+          // The cache replaces the lookup side, as for an ordinary join.
+          assert(spark.sharedState.cacheManager.useCachedData(joined.queryExecution.analyzed)
+            .exists(_.isInstanceOf[InMemoryRelation]))
+          val run = runStream(joined)
+          assert(run.plan.exists(_.isInstanceOf[PreparedExternalLookupJoin]) === false)
+          QueryTest.sameRows(Seq(Row(1, "engineering"), Row(1, "research")), run.rows)
+            .foreach(fail(_))
+        }
+      } finally {
+        dual.unpersist(blocking = true)
+      }
     }
   }
 
@@ -2773,6 +2875,33 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     val left = streamOf(Seq(1).toDF("id"))
     // The connector returns "ab" for a CHAR(5) column; read-side padding makes it "ab   ".
     checkStream(left.join(lookup, left("id") === lookup("id")), Seq(Row(1, 1, "ab   ")))
+  }
+
+  test("a hinted external lookup on a batch-readable table filters and returns padded CHAR") {
+    withSQLConf(
+        SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> "true",
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false") {
+      // Both readers return the stored, unpadded department names.
+      val table = new RenamedExternalLookupTable(DualCapabilityExternalLookupTable, "departments") {
+        override def schema(): StructType = StructType.fromDDL("id INT, department CHAR(12)")
+      }
+      val departments = Dataset.ofRows(spark, DataSourceV2Relation.create(table, None, None))
+      assert(departments.queryExecution.analyzed.asInstanceOf[DataSourceV2Relation]
+        .charVarcharReadMode.isDefined)
+      val filtered = departments.where($"department" === "research")
+      val expected = Seq(Row(1, "research    "))
+      checkAnswer(filtered, expected)
+
+      val lookup = filtered.hint("external_lookup")
+      val stream = streamOf(Seq(1, 2).toDF("employee"))
+      checkStream(stream.join(lookup, stream("employee") === lookup("id"))
+        .select(lookup("id"), lookup("department")), expected)
+      // The store can look up the id, but comparing its raw department with a padded literal
+      // would miss the matching row.
+      assert(SimpleExternalLookupDataSource.lookupCandidateDescriptions.get() === Seq("id = ?"))
+    }
   }
 
   test("external lookup join supports left semi and left anti joins") {
@@ -4371,6 +4500,37 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("external lookup reports a read past its output and mismatched null-safe flags") {
+    val lookup = spark.read.format(classOf[SimpleExternalLookupDataSource].getName).load()
+    val left = streamOf(Seq(1).toDF("id"))
+    val join = runStream(left.join(lookup, left("id") === lookup("id"))).lookupJoin
+    val input = CoalesceExec(1,
+      LocalTableScanExec(join.child.output, Seq(InternalRow(1), InternalRow(3)), None))
+    val rdd = join.copy(child = input).execute()
+    val context = TaskContext.empty()
+    TaskContext.setTaskContext(context)
+    try {
+      val rows = rdd.iterator(rdd.partitions.head, context)
+      while (rows.hasNext) rows.next()
+      // As Iterator.next() requires, the error is a NoSuchElementException.
+      checkError(
+        exception = intercept[SparkNoSuchElementException](rows.next()),
+        condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.OUTPUT_EXHAUSTED",
+        sqlState = "XX000",
+        parameters = Map.empty[String, String])
+    } finally {
+      try context.markTaskCompleted(None) finally TaskContext.unset()
+    }
+    // Every lookup parameter needs exactly one null-safe flag.
+    val extraNullSemantics =
+      join.copy(lookupKeyComparisons = join.lookupKeyComparisons :+ join.lookupKeyComparisons.head)
+    checkError(
+      exception = intercept[SparkException](extraNullSemantics.execute()),
+      condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.NULL_SEMANTICS_MISMATCH",
+      sqlState = "XX000",
+      parameters = Map("numParameters" -> "1", "numNullSemantics" -> "2"))
+  }
+
   private def semanticKeyLookup(keyType: String): DataFrame = {
     spark.read
       .format(classOf[SemanticKeyExternalLookupDataSource].getName)
@@ -4786,8 +4946,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         assert(lastReaderEvents === (if (readers == 0) Nil else Seq("metrics", "close")))
         checkError(
           exception = failure.get().asInstanceOf[SparkException],
-          condition = "INTERNAL_ERROR",
-          parameters = Map("message" -> "External lookup reader used after it was closed"))
+          condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+          sqlState = "XX000",
+          parameters = Map.empty[String, String])
       } finally {
         TaskContext.unset()
       }
@@ -4875,8 +5036,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         }
         checkError(
           exception = failure.asInstanceOf[SparkException],
-          condition = "INTERNAL_ERROR",
-          parameters = Map("message" -> "External lookup reader used after it was closed"))
+          condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+          sqlState = "XX000",
+          parameters = Map.empty[String, String])
         // When the call returns, the consumer sees the close and leaves the cursor and the
         // reader's metrics to it: each is closed once, and no call follows.
         assert(
@@ -5160,8 +5322,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       }
       checkError(
         exception = failure.get().asInstanceOf[SparkException],
-        condition = "INTERNAL_ERROR",
-        parameters = Map("message" -> "External lookup reader used after it was closed"))
+        condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+        sqlState = "XX000",
+        parameters = Map.empty[String, String])
       // The request publishes its cursor after the close took the empty slot, so Spark leaves it
       // to the reader's close, as the task-end rule of ExternalLookupReader allows.
       assert(SimpleExternalLookupDataSource.closeEvents.asScala.toSeq === Seq("reader"))
@@ -5587,6 +5750,10 @@ class ExternalLookupTestCatalog extends TableCatalog {
 class ExternalLookupJoinBatchTimeSuite extends StreamTest {
   import testImplicits._
 
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key, "true")
+
   private val day = TimeUnit.DAYS.toMillis(1)
 
   override def beforeEach(): Unit = {
@@ -5685,6 +5852,10 @@ class ExternalLookupJoinBatchTimeSuite extends StreamTest {
 @DataSourceV2Test
 class ExternalLookupJoinRealTimeModeSuite extends StreamRealTimeModeE2ESuiteBase {
   import testImplicits._
+
+  // The tests enable external lookup joins themselves, so they do not depend on its default.
+  override protected def sparkConf: SparkConf =
+    super.sparkConf.set(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key, "true")
 
   override def beforeEach(): Unit = {
     super.beforeEach()
@@ -5788,6 +5959,35 @@ class ExternalLookupJoinRealTimeModeSuite extends StreamRealTimeModeE2ESuiteBase
       }
     } finally {
       query.stop()
+    }
+  }
+
+  test("with external lookup joins disabled, real-time mode plans a hinted join as an ordinary " +
+      "join") {
+    val input = LowLatencyMemoryStream[Long](2)
+    val left = input.toDF().toDF("id")
+    // Analyzed while external lookup joins are enabled, so its plan keeps the hint marker. With
+    // them enabled, the query stops when it starts, as above.
+    val lookup = spark.read.format(classOf[DualCapabilityExternalLookupDataSource].getName)
+      .load().hint("external_lookup")
+    val joined = left.join(lookup, left("id") === lookup("id")).select(col("department"))
+    assert(joined.queryExecution.analyzed.exists(_.isInstanceOf[ExternalLookupHint]))
+    withSQLConf(SQLConf.JOIN_EXTERNAL_LOOKUP_ENABLED.key -> "false") {
+      val query = runStreamingQuery("external_lookup_rtm_disabled", joined)
+      try {
+        // The hint is ignored, so the join is a sort-merge join, which real-time mode does not
+        // run, as for the same join without the hint.
+        eventually(timeout(60.seconds)) {
+          assert(query.exception.isDefined)
+        }
+        val error = query.exception.get.getCause
+        assert(error.asInstanceOf[SparkThrowable].getCondition ===
+          "STREAMING_REAL_TIME_MODE.OPERATOR_OR_SINK_NOT_IN_ALLOWLIST")
+        assert(error.getMessage.contains("SortMergeJoinExec"), error.getMessage)
+        assert(SimpleExternalLookupDataSource.requestCount.get() === 0)
+      } finally {
+        query.stop()
+      }
     }
   }
 

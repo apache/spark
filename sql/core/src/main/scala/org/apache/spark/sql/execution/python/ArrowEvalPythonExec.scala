@@ -24,10 +24,11 @@ import org.apache.spark.api.python.{ChainedPythonFunctions, PythonEvalType}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.python.EvalPythonExec.ArgumentMetadata
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StructType, UserDefinedType}
 import org.apache.spark.sql.types.DataType.equalsIgnoreCompatibleCollation
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -71,8 +72,9 @@ private[spark] class BatchIterator[T](iter: Iterator[T], batchSize: Int)
  *   <li> SQL_SCALAR_ARROW_ITER_UDF for Scalar Iterator Arrow UDF
  *   <li> SQL_SCALAR_PANDAS_UDF for Scalar Pandas UDF
  *   <li> SQL_SCALAR_PANDAS_ITER_UDF for Scalar Iterator Pandas UDF
- *   <li> SQL_ARROW_ELEMENTWISE_UDF for a row-at-a-time UDF lifted out of a higher-order function's
- *        lambda (see ExtractPythonUDFFromLambda)
+ *   <li> SQL_ARROW_ELEMENTWISE_UDF for an Arrow Optimized Python UDF lifted out of a
+ *        higher-order function's lambda (see ExtractPythonUDFFromLambda)
+ *   <li> SQL_BATCHED_ELEMENTWISE_UDF for a pickled Python UDF lifted out of such a lambda
  *   <li> SQL_SCALAR_PANDAS_ELEMENTWISE_UDF for a Scalar Pandas UDF lifted out of such a lambda
  *   <li> SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF for a Scalar Iterator Pandas UDF lifted out of one
  *   <li> SQL_SCALAR_ARROW_ELEMENTWISE_UDF for a Scalar Arrow UDF lifted out of such a lambda
@@ -92,8 +94,18 @@ case class ArrowEvalPythonExec(
     throw SparkException.internalError(s"Unexpected eval type $evalType")
   }
 
-  private def pythonRunnerConfMap: Map[String, String] =
-    ArrowPythonRunner.getPythonRunnerConfMap(conf)
+  private def pythonRunnerConfMap: Map[String, String] = {
+    // Both evaluator factories must check the exact setting sent to the worker. It may have
+    // changed since analysis, including between actions on the same DataFrame.
+    val runnerConf = ArrowPythonRunner.getPythonRunnerConfMap(conf)
+    if (evalType == PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF &&
+        runnerConf.get(SQLConf.PYTHON_UDF_LEGACY_PANDAS_CONVERSION_ENABLED.key).contains("true")) {
+      PythonUDF.arrowUDFWithUuidInput(udfs).foreach { udf =>
+        throw QueryCompilationErrors.pythonUDFInLambdaError(udf, udf.origin)
+      }
+    }
+    runnerConf
+  }
 
   private[this] val jobArtifactUUID = JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
   private[this] val sessionUUID = {
@@ -123,8 +135,12 @@ case class ArrowEvalPythonExec(
   // prepared it for, even if the configuration changes before the plan is executed.
   // When a per-row evaluation condition is present (see `EvalOnlyWhen`), the row
   // path is used so that the condition can skip rows, so columnar input is off.
+  // The columnar writer sends an entire reader batch, even when re-encoding its values.
+  // Widened CHAR values can exceed the configured byte limit; use the bounded row writer.
+  private lazy val readsNormalizedBatches = FileSourceScanExec.mayForwardNormalizedBatch(child)
   override def supportsColumnar: Boolean =
-    columnarInputEnabled && child.supportsColumnar && evalCondition.isEmpty
+    columnarInputEnabled && evalCondition.isEmpty && child.supportsColumnar &&
+      !readsNormalizedBatches
 
   override def supportsRowBased: Boolean = !supportsColumnar || requiredChildOutput.nonEmpty
 
@@ -201,6 +217,7 @@ case class ArrowEvalPythonExec(
     Array(
       PythonEvalType.SQL_ARROW_BATCHED_UDF,
       PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF,
+      PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF,
       PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF,

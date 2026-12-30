@@ -113,9 +113,11 @@ Mathematical Functions
     expm1
     factorial
     floor
+    gcd
     greatest
     hex
     hypot
+    lcm
     least
     ln
     log
@@ -705,6 +707,10 @@ Misc Functions
     typeof
     user
     uuid
+    uuidv4
+    uuidv7
+    uuid_extract_version
+    uuid_extract_timestamp
     version
 
 Datasketch Functions

@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeSet, GenericRowWithSc
 import org.apache.spark.sql.catalyst.trees.LeafLike
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * A physical operator that executes run() and saves the result to prevent multiple executions.
@@ -40,7 +41,14 @@ abstract class V2CommandExec extends SparkPlan {
    * The value of this field can be used as the contents of the corresponding RDD generated from
    * the physical plan of this command.
    */
-  private lazy val result: Seq[InternalRow] = run()
+  private lazy val result: Seq[InternalRow] = {
+    val rows = run()
+    if (output.isEmpty && conf.getConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT)) {
+      Seq.empty
+    } else {
+      rows
+    }
+  }
 
   /**
    * The `execute()` method of all the physical command classes should reference `result`

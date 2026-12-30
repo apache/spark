@@ -66,6 +66,7 @@ class TableLookupCacheSuite extends AnalysisTest with Matchers {
       override def name: String = CatalogManager.SESSION_CATALOG_NAME
     }
     val catalogManager = mock(classOf[CatalogManager])
+    when(catalogManager.transaction).thenReturn(None)
     when(catalogManager.catalog(any())).thenAnswer((invocation: InvocationOnMock) => {
       invocation.getArgument[String](0) match {
         case CatalogManager.SESSION_CATALOG_NAME => v2Catalog
@@ -133,6 +134,7 @@ class TableLookupCacheSuite extends AnalysisTest with Matchers {
       AnalysisContext.withAnalysisContext(viewDesc) {
         assert(AnalysisContext.get.relationCache eq outer.relationCache)
         assert(AnalysisContext.get.tableCache eq outer.tableCache)
+        assert(AnalysisContext.get.v2ViewCache eq outer.v2ViewCache)
         assert(AnalysisContext.get.changelogCache eq outer.changelogCache)
       }
     }

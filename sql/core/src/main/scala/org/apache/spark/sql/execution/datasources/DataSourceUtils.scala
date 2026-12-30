@@ -24,10 +24,11 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
+import org.apache.parquet.io.ParquetDecodingException
 import org.json4s.{Formats, NoTypeHints}
 import org.json4s.jackson.Serialization
 
-import org.apache.spark.{SparkException, SparkUpgradeException}
+import org.apache.spark.{SparkException, SparkThrowable, SparkUpgradeException}
 import org.apache.spark.sql.{sources, SPARK_LEGACY_DATETIME_METADATA_KEY, SPARK_LEGACY_INT96_METADATA_KEY, SPARK_TIMEZONE_METADATA_KEY, SPARK_VERSION_METADATA_KEY}
 import org.apache.spark.sql.catalyst.FileSourceOptions
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogUtils}
@@ -36,8 +37,10 @@ import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, RebaseDateTime, T
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
-import org.apache.spark.sql.execution.datasources.json.JsonFileFormat
-import org.apache.spark.sql.execution.datasources.parquet.ParquetOptions
+import org.apache.spark.sql.execution.datasources.json.{JsonFileFormat, JsonUtils}
+import org.apache.spark.sql.execution.datasources.parquet.{ParquetFileFormat, ParquetOptions}
+import org.apache.spark.sql.execution.datasources.v2.json.JsonDataSourceV2
+import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetDataSourceV2
 import org.apache.spark.sql.execution.datasources.xml.XmlFileFormat
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.sources.BaseRelation
@@ -132,6 +135,9 @@ object DataSourceUtils extends PredicateHelper {
    */
   def verifySchema(format: FileFormat, schema: StructType, readOnly: Boolean = false): Unit = {
     TypeUtils.failUnsupportedDataType(schema, SQLConf.get)
+    if (!readOnly) {
+      checkUuidWrite(format.toString, schema, SQLConf.get, Some(format.getClass))
+    }
     schema.foreach { field =>
       val supported = if (readOnly) {
         format.supportReadDataType(field.dataType)
@@ -141,6 +147,39 @@ object DataSourceUtils extends PredicateHelper {
       if (!supported) {
         throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format.toString, field)
       }
+    }
+  }
+
+  // Formats accepting arbitrary AtomicTypes must not silently write all-null UUID columns.
+  private[sql] def checkNoUuidWrite(format: String, schema: StructType): Unit = {
+    schema.foreach { field =>
+      if (TypeUtils.containsUuid(field.dataType)) {
+        throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format, field)
+      }
+    }
+  }
+
+  // Use the resolved provider when available. The V2 file write API only has a format name.
+  private[sql] def checkUuidWrite(
+      format: String,
+      schema: StructType,
+      conf: SQLConf,
+      provider: Option[Class[_]] = None): Unit = {
+    def matches(name: String, v1: Class[_], v2: Class[_]): Boolean =
+      provider.fold(format.equalsIgnoreCase(name))(c => v1.isAssignableFrom(c) || v2 == c)
+
+    if (!conf.isUuidTypeEnabled) {
+      checkNoUuidWrite(format, schema)
+    } else if (matches("json", classOf[JsonFileFormat], classOf[JsonDataSourceV2])) {
+      if (TypeUtils.containsUuid(schema)) {
+        schema.foreach { field =>
+          if (!JsonUtils.supportsDataType(field.dataType)) {
+            throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError(format, field)
+          }
+        }
+      }
+    } else if (!matches("parquet", classOf[ParquetFileFormat], classOf[ParquetDataSourceV2])) {
+      checkNoUuidWrite(format, schema)
     }
   }
 
@@ -269,8 +308,34 @@ object DataSourceUtils extends PredicateHelper {
     QueryExecutionErrors.sparkUpgradeInWritingDatesError(format, config)
   }
 
-  def shouldIgnoreCorruptFileException(e: Throwable): Boolean = e match {
-    case _: RuntimeException | _: IOException | _: InternalError => true
+  /**
+   * Whether `ignoreCorruptFiles` may skip the rest of a file whose read raised `e`.
+   *
+   * @param skipUpgradeErrors whether a `SparkUpgradeException` also counts as file corruption,
+   *                          from `FileSourceOptions.ignoreCorruptFilesSkipsUpgradeErrors`.
+   */
+  def shouldIgnoreCorruptFileException(e: Throwable, skipUpgradeErrors: Boolean): Boolean =
+    e match {
+      // An upgrade error (e.g. an ancient datetime under an EXCEPTION rebase mode, or a datetime
+      // only the legacy parser accepts under the EXCEPTION time parser policy) is not file
+      // corruption, so by default it is raised rather than skipped along with the rest of the file.
+      case _: SparkUpgradeException => skipUpgradeErrors
+      case p: ParquetDecodingException if p.getCause.isInstanceOf[SparkUpgradeException] =>
+        skipUpgradeErrors
+      // A value that the reader decodes but cannot return is not file corruption: a variant value
+      // that a cast pushed into the scan cannot cast to its target type (INVALID_VARIANT_CAST), or
+      // a map whose keys are equal under its key type, such as a variant object whose field names
+      // are equal under the key collation of the target map (DUPLICATED_MAP_KEY).
+      case _ if isRejectedValue(e) => false
+      case p: ParquetDecodingException if isRejectedValue(p.getCause) => false
+      case _: RuntimeException | _: IOException | _: InternalError => true
+      case _ => false
+    }
+
+  private val rejectedValueConditions = Set("INVALID_VARIANT_CAST", "DUPLICATED_MAP_KEY")
+
+  private def isRejectedValue(e: Throwable): Boolean = e match {
+    case s: SparkThrowable => rejectedValueConditions.contains(s.getCondition)
     case _ => false
   }
 

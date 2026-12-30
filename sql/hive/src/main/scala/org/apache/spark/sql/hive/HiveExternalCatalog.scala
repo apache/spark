@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, QuotingUtils}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, QuotingUtils, TypeUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.DDLUtils
 import org.apache.spark.sql.execution.datasources.{PartitioningUtils, SourceOptions}
@@ -1580,8 +1580,12 @@ object HiveExternalCatalog {
     case _: TimestampNTZType => false
     case _: AnyTimestampNanoType => false
     case _: TimeType => false
+    case _: VectorDataType => false
     case _: VariantType => false
     case _: GeometryType | _: GeographyType => false
+    case _: FileType => false
+    case _: UuidType => false
+    case _: SqlObjectType => false
     case s: StructType =>
       s.forall { f =>
         // Because HMS thrift API passes StructType's catalog string in a whole, we can not
@@ -1595,6 +1599,8 @@ object HiveExternalCatalog {
     case m: MapType =>
       isHiveCompatibleDataType(m.keyType) && isHiveCompatibleDataType(m.valueType)
     case st: StringType => st.isUTF8BinaryCollation
+    // TODO: SPARK-63214: This accepts every UDT, even if its storage type is incompatible
+    // with Hive, such as a VECTOR or an array of VECTORs. Hive sees the storage type.
     case _ => true
   }
 
@@ -1614,13 +1620,17 @@ object HiveExternalCatalog {
   }
 
   /**
-   * Hive has no TIMESTAMP_NTZ type. So, this throws an error if the given Hive serde table has a
-   * TIMESTAMP_NTZ data column, including the nested types.
+   * Reject TIMESTAMP_NTZ, FILE and UUID in Hive SerDe data columns before calling the
+   * metastore. For UUID, also check the storage type that Hive sees for a UDT.
    */
   private[hive] def verifyHiveSerdeDataColumnTypes(table: CatalogTable): Unit = {
     table.schema
       .filterNot(f => table.partitionColumnNames.contains(f.name))
-      .find(_.dataType.existsRecursively(_.isInstanceOf[TimestampNTZType]))
+      .find(_.dataType.existsRecursively {
+        case _: TimestampNTZType | _: FileType | _: UuidType => true
+        case udt: UserDefinedType[_] => TypeUtils.containsUuid(udt.sqlType)
+        case _ => false
+      })
       .foreach { f =>
         throw QueryCompilationErrors.dataTypeUnsupportedByDataSourceError("Hive", f)
       }

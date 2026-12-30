@@ -240,6 +240,32 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * Adds a number of days to a date represented as days since 1970-01-01.
+   * @return a date value, expressed in days since 1970-01-01.
+   */
+  def dateAddDays(days: Int, numDays: Int, context: QueryContext): Int = {
+    try {
+      Math.addExact(days, numDays)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.dateAddDaysOverflowError(days, numDays, context)
+    }
+  }
+
+  /**
+   * Subtracts a number of days from a date represented as days since 1970-01-01.
+   * @return a date value, expressed in days since 1970-01-01.
+   */
+  def dateSubtractDays(days: Int, numDays: Int, context: QueryContext): Int = {
+    try {
+      Math.subtractExact(days, numDays)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.dateSubtractDaysOverflowError(days, numDays, context)
+    }
+  }
+
+  /**
    * Adds an year-month interval to a date represented as days since 1970-01-01.
    * @return a date value, expressed in days since 1970-01-01.
    */
@@ -973,6 +999,39 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * Returns the number of days from `startDay` to `endDay`, both expressed as days since
+   * 1970-01-01.
+   *
+   * @throws SparkArithmeticException with the error condition `DATETIME_OVERFLOW` if the number
+   *         of days does not fit in an `Int`.
+   */
+  def daysBetween(endDay: Int, startDay: Int, context: QueryContext): Int = {
+    try {
+      Math.subtractExact(endDay, startDay)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.subtractDatesOverflowError(endDay, startDay, context)
+    }
+  }
+
+  /**
+   * Subtracts two dates expressed as days since 1970-01-01, and returns the difference in
+   * microseconds, as a day-time interval stores it.
+   *
+   * @throws SparkArithmeticException with the error condition `DATETIME_OVERFLOW` if the
+   *         difference does not fit in a `Long` number of microseconds.
+   */
+  def subtractDatesToMicros(endDay: Int, startDay: Int, context: QueryContext): Long = {
+    try {
+      // The difference of two Ints always fits in a Long.
+      Math.multiplyExact(endDay.toLong - startDay, MICROS_PER_DAY)
+    } catch {
+      case _: ArithmeticException =>
+        throw QueryExecutionErrors.subtractDatesOverflowError(endDay, startDay, context)
+    }
+  }
+
+  /**
    * Subtracts two time values expressed as nanoseconds since 00:00:00, and returns
    * the difference in microseconds.
    *
@@ -1348,6 +1407,18 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * As [[makeTimestampNTZ]], but returns null where the timestamp overflows, for
+   * `try_make_timestamp_ntz`.
+   */
+  def makeTimestampNTZOrNull(days: Int, nanos: Long): java.lang.Long = {
+    try {
+      makeTimestampNTZ(days, nanos)
+    } catch {
+      case NonFatal(_) => null
+    }
+  }
+
+  /**
    * Makes a nanosecond-precision timestamp without time zone from a date and a local time,
    * flooring the combined value to the target `precision` in [7, 9] (see
    * [[localDateTimeToTimestampNanos]]).
@@ -1456,6 +1527,23 @@ object DateTimeUtils extends SparkDateTimeUtils {
   }
 
   /**
+   * As [[timeAddInterval]], but returns null where the result is out of the valid time range,
+   * for `try_add` and `try_subtract`.
+   */
+  def timeAddIntervalOrNull(
+      time: Long,
+      timePrecision: Int,
+      interval: Long,
+      intervalEndField: Byte,
+      targetPrecision: Int): java.lang.Long = {
+    try {
+      timeAddInterval(time, timePrecision, interval, intervalEndField, targetPrecision)
+    } catch {
+      case NonFatal(_) => null
+    }
+  }
+
+  /**
    * Start boundary of DayTimeInterval bucket index `k`, on the fixed grid anchored at
    * `originMicros`. Sub-day buckets use pure UTC arithmetic; multi-day buckets add the calendar-day
    * part in `zoneId`.
@@ -1494,30 +1582,95 @@ object DateTimeUtils extends SparkDateTimeUtils {
    */
   def timeBucketFromTimestampDTInterval(
       bucketMicros: Long, tsMicros: Long, originMicros: Long, zoneId: ZoneId): (Long, Long) = {
+    if (bucketMicros / MICROS_PER_DAY != 0) {
+      return searchDayBucket(bucketMicros, tsMicros, originMicros, zoneId, IndexAndStart)
+    }
+    // Sub-day: pure UTC arithmetic, the linear estimate is exact.
+    val diff = MathUtils.subtractExact(tsMicros, originMicros)
+    val k = MathUtils.floorDiv(diff, bucketMicros)
+    (k, timeBucketFromIndexDTInterval(bucketMicros, k, originMicros, zoneId))
+  }
+
+  /**
+   * The bucket of a day or more containing `tsMicros`, as `(index, startBoundary, nextBoundary)`,
+   * where `nextBoundary` is the start of bucket `index + 1`. The search computes it, so a caller
+   * that walks to the next bucket need not compute it again. It is the search of
+   * [[timeBucketFromTimestampDTInterval]] for a bucket of a day or more, so it finds the same
+   * bucket and throws the same exceptions.
+   *
+   * @param bucketMicros bucket size in microseconds, at least one day.
+   * @param tsMicros     timestamp to bucket, in microseconds since the epoch (UTC).
+   * @param originMicros grid alignment anchor, in microseconds since the epoch (UTC).
+   * @param zoneId       zone in which calendar-day arithmetic is performed.
+   */
+  def timeBucketAndNextFromTimestampDTInterval(
+      bucketMicros: Long,
+      tsMicros: Long,
+      originMicros: Long,
+      zoneId: ZoneId): (Long, Long, Long) = {
+    if (bucketMicros < MICROS_PER_DAY) {
+      throw SparkException.internalError(
+        s"A bucket of $bucketMicros microseconds is under a day.")
+    }
+    searchDayBucket(bucketMicros, tsMicros, originMicros, zoneId, IndexStartAndNext)
+  }
+
+  /**
+   * Makes the result of [[searchDayBucket]] from the index of the bucket, its start and the start
+   * of the next bucket. Callers pass a shared instance whose apply takes longs, so the search
+   * creates no builder, boxes nothing to call it and builds no tuple besides the one it returns.
+   */
+  private trait DayBucketResult[R] {
+    def apply(index: Long, start: Long, next: Long): R
+  }
+
+  private object IndexAndStart extends DayBucketResult[(Long, Long)] {
+    override def apply(index: Long, start: Long, next: Long): (Long, Long) = (index, start)
+  }
+
+  private object IndexStartAndNext extends DayBucketResult[(Long, Long, Long)] {
+    override def apply(index: Long, start: Long, next: Long): (Long, Long, Long) =
+      (index, start, next)
+  }
+
+  /**
+   * The search for the bucket of a day or more containing `tsMicros`, shared by
+   * [[timeBucketFromTimestampDTInterval]] and [[timeBucketAndNextFromTimestampDTInterval]].
+   * It returns `result` applied to the index of the bucket, its start and the start of the next
+   * bucket.
+   */
+  private def searchDayBucket[R](
+      bucketMicros: Long,
+      tsMicros: Long,
+      originMicros: Long,
+      zoneId: ZoneId,
+      result: DayBucketResult[R]): R = {
     val diff = MathUtils.subtractExact(tsMicros, originMicros)
     val k = MathUtils.floorDiv(diff, bucketMicros)
 
     def boundary(kk: Long): Long =
       timeBucketFromIndexDTInterval(bucketMicros, kk, originMicros, zoneId)
 
-    if (bucketMicros / MICROS_PER_DAY != 0) {
-      // Multi-day: calendar-day arithmetic makes boundaries drift off the linear grid as offset
-      // shifts accumulate between origin and ts. A DST shift (e.g. Pacific/Los_Angeles) is 1h, so
-      // the estimate is off by at most one; a date-line shift (e.g. Pacific/Apia 2011) can reach a
-      // full bucket, so it can be off by more than one. Step the index until the bucket contains
-      // ts: the first loop walks down while the start is past ts, the second walks up while the
-      // next start is not, landing on boundary(k) <= ts < boundary(k + 1).
-      var adjusted = k
-      while (boundary(adjusted) > tsMicros) {
-        adjusted = MathUtils.subtractExact(adjusted, 1L)
-      }
-      while (boundary(MathUtils.addExact(adjusted, 1L)) <= tsMicros) {
-        adjusted = MathUtils.addExact(adjusted, 1L)
-      }
-      return (adjusted, boundary(adjusted))
+    // Calendar-day arithmetic makes boundaries drift off the linear grid as offset shifts
+    // accumulate between origin and ts. A DST shift (e.g. America/Los_Angeles) is 1h, so the
+    // estimate is off by at most one; a date-line shift (e.g. Pacific/Apia 2011) can reach a full
+    // bucket, so it can be off by more than one. Step the index until the bucket contains ts: the
+    // first loop walks down while the start is past ts, the second walks up while the next start
+    // is not, landing on boundary(adjusted) <= ts < boundary(adjusted + 1). The start of the last
+    // step is kept, so it is not computed again.
+    var adjusted = k
+    var start = boundary(adjusted)
+    while (start > tsMicros) {
+      adjusted = MathUtils.subtractExact(adjusted, 1L)
+      start = boundary(adjusted)
     }
-    // Sub-day: pure UTC arithmetic, the linear estimate is exact.
-    (k, boundary(k))
+    var next = boundary(MathUtils.addExact(adjusted, 1L))
+    while (next <= tsMicros) {
+      adjusted = MathUtils.addExact(adjusted, 1L)
+      start = next
+      next = boundary(MathUtils.addExact(adjusted, 1L))
+    }
+    result(adjusted, start, next)
   }
 
   /**

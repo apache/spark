@@ -75,6 +75,9 @@ case class ChangelogTable(
 
   override def name: String = changelog.name
 
+  // Forward the ID of the underlying table, so that a refresh detects a recreated table.
+  override def id: String = changelog.id
+
   override def columns: Array[Column] = changelog.columns
 
   override def metadataColumns(): Array[MetadataColumn] = changelog.metadataColumns

@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.util
 
+import java.time.ZoneOffset
+
 import scala.collection.mutable.ArrayBuffer
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
@@ -33,13 +35,16 @@ import org.apache.spark.sql.catalyst.expressions.{Literal => ExprLiteral}
 import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, Optimizer}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
+import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, PLAN_EXPRESSION, WITH_EXPRESSION}
 import org.apache.spark.sql.connector.catalog.{CatalogManager, Column, DefaultCatalogManager, DefaultValue, FunctionCatalog, Identifier, TableCatalog, TableCatalogCapability}
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.types.variant.Variant
+import org.apache.spark.types.variant.VariantUtil.Type
+import org.apache.spark.unsafe.types.{TimestampNanosVal, VariantVal}
 import org.apache.spark.util.Utils
 
 /**
@@ -216,16 +221,19 @@ object ResolveDefaultColumns extends QueryErrorsBase
       field: StructField,
       statementType: String,
       metadataKey: String = CURRENT_DEFAULT_COLUMN_METADATA_KEY): Expression = {
-    field.metadata.getExpression[Expression](metadataKey) match {
-      case (sql, Some(expr)) =>
-        analyze(field.name, field.dataType, expr, sql, statementType)
-      case (sql, _) =>
-        analyze(field.name, field.dataType, sql, statementType)
+    withDefaultColumnConf(field, metadataKey) {
+      field.metadata.getExpression[Expression](metadataKey) match {
+        case (sql, Some(expr)) =>
+          analyze(field.name, field.dataType, expr, sql, statementType)
+        case (sql, _) =>
+          analyze(field.name, field.dataType, sql, statementType)
+      }
     }
   }
 
   /**
-   * Parses and analyzes the DEFAULT column SQL string, returning an error upon failure.
+   * Parses and analyzes the DEFAULT column SQL string, returning an error upon failure. The string
+   * is stored text, read as it is, whether a DEFAULT clause or a catalog or connector supplied it.
    *
    * @return Result of the analysis and constant-folding operation.
    */
@@ -237,7 +245,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
     // Parse the expression.
     lazy val parser = new CatalystSqlParser()
     val parsed: Expression = try {
-      parser.parseExpression(defaultSQL)
+      StoredSqlText.withStoredText(parser.parseExpression(defaultSQL))
     } catch {
       case ex: ParseException =>
         throw QueryCompilationErrors.defaultValuesUnresolvedExprError(
@@ -302,7 +310,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
       analyzer.checkAnalysis(analyzed)
       // Eagerly execute finish-analysis and constant-folding rules before checking whether the
       // expression is foldable and resolved.
-      ConstantFolding(DefaultColumnOptimizer.FinishAnalysis(analyzed))
+      finishAnalysisAndFold(analyzed)
     } catch {
       case ex: AnalysisException =>
         throw QueryCompilationErrors.defaultValuesUnresolvedExprError(
@@ -338,7 +346,8 @@ object ResolveDefaultColumns extends QueryErrorsBase
     val defaultSQL = field.metadata.getString(EXISTS_DEFAULT_COLUMN_METADATA_KEY)
 
     // Parse the expression.
-    val resolvedExpr = Try(Literal.fromSQL(defaultSQL)) match {
+    val resolvedExpr = Try(
+      StoredSqlText.withStoredText(Literal.fromSQL(defaultSQL))) match {
       case Success(literal) =>
         val expr = literal match {
           // EXISTS_DEFAULT will have a cast from analyze() due to coerceDefaultValue
@@ -395,7 +404,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
   /**
    * If the provided default value is a literal of a wider type than the target column,
    * but the literal value fits within the narrower type, just coerce it for convenience.
-   * Exclude boolean/array/struct/map types from consideration for this type coercion to
+   * Exclude boolean/UUID/array/struct/object/map types from consideration for this type coercion to
    * avoid surprising behavior like interpreting "false" as integer zero.
    */
   private def defaultValueFromWiderTypeLiteral(
@@ -404,7 +413,7 @@ object ResolveDefaultColumns extends QueryErrorsBase
       colName: String): Option[Expression] = {
     expr match {
       case e if e.foldable && !Seq(targetType, e.dataType).exists(_ match {
-        case _: BooleanType | _: ArrayType | _: StructType | _: MapType => true
+        case _: BooleanType | UuidType | _: ArrayType | StructLike(_) | _: MapType => true
         case _ => false
       }) =>
         val casted = Cast(e, targetType, Some(conf.sessionLocalTimeZone), evalMode = EvalMode.TRY)
@@ -439,7 +448,9 @@ object ResolveDefaultColumns extends QueryErrorsBase
       case equivalent if equivalent.dataType == supplanted =>
         equivalent
       case _ if Cast.canAssignDefaultValue(analyzed.dataType, supplanted) =>
-        Cast(analyzed, supplanted, Some(conf.sessionLocalTimeZone))
+        val cast = Cast(analyzed, supplanted, Some(conf.sessionLocalTimeZone))
+        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        cast
       case other =>
         defaultValueFromWiderTypeLiteral(other, supplanted, colName).getOrElse(
           throw QueryCompilationErrors.defaultValuesDataTypeError(
@@ -481,12 +492,123 @@ object ResolveDefaultColumns extends QueryErrorsBase
 
   def getExistenceDefaultValue(field: StructField): Any = {
     if (field.hasExistenceDefaultValue) {
-      val expr = analyzeExistenceDefaultValue(field)
       // The expression should be a literal value by this point, possibly wrapped in a cast
       // function. This is enforced by the execution of commands that assign default values.
-      expr.eval()
+      withDefaultColumnConf(field, EXISTS_DEFAULT_COLUMN_METADATA_KEY) {
+        analyzeExistenceDefaultValue(field).eval()
+      }
     } else {
       null
+    }
+  }
+
+  // Both file readers and catalog column conversion decode persisted VARIANT values. A native
+  // UUID tag in that data must survive a disabled preview. Never enable it for a declared UUID
+  // column or for the current default used by a new INSERT.
+  private def withDefaultColumnConf[T](field: StructField, metadataKey: String)(f: => T): T = {
+    if (metadataKey == EXISTS_DEFAULT_COLUMN_METADATA_KEY && !conf.isUuidTypeEnabled &&
+        field.dataType.existsRecursively(_ == VariantType) &&
+        !TypeUtils.containsUuid(field.dataType) &&
+        field.metadata.getString(metadataKey).contains("CAST(UUID '")) {
+      val decodingConf = StoredExpressionText.fixedConf(conf)
+      decodingConf.setConf(SQLConf.UUID_TYPE_ENABLED, true)
+      SQLConf.withExistingConf(decodingConf)(f)
+    } else {
+      f
+    }
+  }
+
+  /**
+   * Returns the SQL text to store as the EXISTS_DEFAULT metadata of a column whose constant-folded
+   * default value is `value`. The text must denote the same value in every session that reads
+   * the column. `Literal.sql` renders a TIMESTAMP value, which is an instant, as its wall clock
+   * in the session time zone without an offset. A session in another time zone reads it as another
+   * instant, and a wall clock that the end of daylight saving time repeats denotes two instants.
+   * So a TIMESTAMP or TIMESTAMP_LTZ(p) value, also in an array, a struct, an object or a map,
+   * is rendered in UTC with the offset `Z`, which
+   * the parser keeps regardless of the session time zone and `spark.sql.timestampType`.
+   *
+   * JSON renders native VARIANT UUIDs as strings. Instead, store each UUID as
+   * `CAST(UUID '<uuid>' AS VARIANT)` and its enclosing arrays and objects as
+   * `CAST(ARRAY(...) AS VARIANT)` and `VARIANT_FROM_ARRAYS(keys, values)`. Other elements use
+   * `PARSE_JSON` of their JSON text. When `spark.sql.uuidType.enabled` is off and the column
+   * type declares no UUID, [[getExistenceDefaultValue]] and catalog conversion enable the
+   * preview only while decoding this stored default. Other values use `Literal.sql`.
+   */
+  def existenceDefaultSQL(value: Expression): String = value match {
+    case l: ExprLiteral if l.value == null || !needsDefaultSQL(l.dataType) => l.sql
+    case ExprLiteral(v, dataType) => existenceDefaultSQL(v, dataType)
+    case other => other.sql
+  }
+
+  private def existenceDefaultSQL(value: Any, dataType: DataType): String = {
+    (value, dataType) match {
+      case _ if value == null || !needsDefaultSQL(dataType) =>
+        ExprLiteral(value, dataType).sql
+      case (v: VariantVal, VariantType) =>
+        val variant = new Variant(v.getValue, v.getMetadata)
+        variantUuidSQL(variant).getOrElse(ExprLiteral(v).sql)
+      case (micros: Long, TimestampType) =>
+        s"TIMESTAMP '${TimestampFormatter.getFractionFormatter(ZoneOffset.UTC).format(micros)}Z'"
+      case (nanos: TimestampNanosVal, t: TimestampLTZNanosType) =>
+        val formatted =
+          TimestampFormatter.getFractionFormatter(ZoneOffset.UTC).formatNanos(nanos, t.precision)
+        s"TIMESTAMP_LTZ '${ExprLiteral.padToNanosPrecision(formatted, t.precision)}Z'"
+      // Mirror Literal.sql's supported internal containers, but recurse through this
+      // renderer so nested timestamps and VARIANT UUIDs also retain their meaning.
+      case (array: GenericArrayData, ArrayType(elementType, _)) =>
+        array.array.map(existenceDefaultSQL(_, elementType)).mkString("ARRAY(", ", ", ")")
+      case (row: GenericInternalRow, structType: StructType) =>
+        row.values.zip(structType.fields).map { case (v, field) =>
+          s"'${field.name}', ${existenceDefaultSQL(v, field.dataType)}"
+        }.mkString("NAMED_STRUCT(", ", ", ")")
+      case (row: GenericInternalRow, objectType: SqlObjectType) =>
+        row.values.zip(objectType.fields).map { case (v, field) =>
+          s"${ExprLiteral(field.name).sql}, ${existenceDefaultSQL(v, field.dataType)}"
+        }.mkString("OBJECT(", ", ", ")")
+      case (map: ArrayBasedMapData, MapType(keyType, valueType, _)) =>
+        (map.keyArray, map.valueArray) match {
+          case (keys: GenericArrayData, values: GenericArrayData) =>
+            keys.array.zip(values.array).map { case (k, v) =>
+              s"${existenceDefaultSQL(k, keyType)}, ${existenceDefaultSQL(v, valueType)}"
+            }.mkString("MAP(", ", ", ")")
+          case _ => ExprLiteral(value, dataType).sql
+        }
+      case _ => ExprLiteral(value, dataType).sql
+    }
+  }
+
+  private def needsDefaultSQL(dataType: DataType): Boolean = dataType.existsRecursively {
+    case TimestampType | _: TimestampLTZNanosType | VariantType => true
+    case _ => false
+  }
+
+  // A JSON round trip would change the type of a native UUID. Only rebuild containers on
+  // paths to UUIDs, leaving ordinary VARIANT defaults in their existing PARSE_JSON form.
+  private def variantUuidSQL(v: Variant): Option[String] = {
+    def elements(values: IndexedSeq[Variant]): Option[String] = {
+      val children = values.map(variantUuidSQL)
+      if (children.forall(_.isEmpty)) return None
+      Some(children.zip(values).map { case (sql, child) =>
+        sql.getOrElse {
+          val json = child.toJson(DateTimeUtils.getZoneId(conf.sessionLocalTimeZone))
+          s"PARSE_JSON(${ExprLiteral(json).sql})"
+        }
+      }.mkString("ARRAY(", ", ", ")"))
+    }
+
+    v.getType match {
+      case Type.UUID => Some(s"CAST(UUID '${v.getUuid}' AS VARIANT)")
+      case Type.ARRAY =>
+        elements(Vector.tabulate(v.arraySize())(v.getElementAtIndex))
+          .map(array => s"CAST($array AS VARIANT)")
+      case Type.OBJECT =>
+        val fields = Vector.tabulate(v.objectSize())(v.getFieldAtIndex)
+        elements(fields.map(_.value)).map { array =>
+          val keys = fields.map(f => ExprLiteral(f.key).sql).mkString("ARRAY(", ", ", ")")
+          s"VARIANT_FROM_ARRAYS($keys, $array)"
+        }
+      case _ => None
     }
   }
 
@@ -609,6 +731,48 @@ object ResolveDefaultColumns extends QueryErrorsBase
    * This is an Optimizer for convert default column expressions to foldable literals.
    */
   object DefaultColumnOptimizer extends Optimizer(DefaultColumnAnalyzer.catalogManager)
+
+  /**
+   * Runs the finish-analysis rules on the plan of a default value and constant-folds it. A `With`,
+   * which NULLIF and BETWEEN build, is not foldable, so it is folded first by `foldWiths`.
+   */
+  // TODO(SPARK-62491): A runtime error from folding escapes without the column name, here and in
+  // V2 DDL, which folds a default in the optimizer. Wrap it in INVALID_DEFAULT_VALUE.
+  private[sql] def finishAnalysisAndFold(plan: LogicalPlan): LogicalPlan =
+    ConstantFolding(DefaultColumnOptimizer.FinishAnalysis(plan).mapExpressions(foldWiths))
+
+  /**
+   * `e` with each `With` folded as far as its definitions allow. Each foldable definition is
+   * evaluated, and replaced by its value if that succeeds, so no definition is copied. When every
+   * definition has a value, the values are substituted at the references, and a child that is then
+   * foldable is evaluated to a literal. Whatever does not fold, or fails to evaluate, is left to
+   * `ConstantFolding`, which evaluates a failing child's foldable parts again.
+   */
+  private def foldWiths(e: Expression): Expression = e match {
+    // `ConstantFolding` evaluates a foldable expression whole, and `typeof` reads only the type of
+    // its argument, so a `With` under a foldable expression is left to it.
+    case _ if !e.containsPattern(WITH_EXPRESSION) || e.foldable => e
+    case w: With => foldWith(w.mapChildren(foldWiths).asInstanceOf[With])
+    case _ => e.mapChildren(foldWiths)
+  }
+
+  private def foldWith(w: With): Expression = {
+    val defs = w.defs.map {
+      case d if d.child.foldable && !d.child.isInstanceOf[ExprLiteral] =>
+        Try(ConstantFolding.evalToLiteral(d.child)).map(v => d.withNewChildren(Seq(v)))
+          .getOrElse(d)
+      case d => d
+    }
+    val values = defs.collect { case CommonExpressionDef(v: ExprLiteral, id) => id -> v }.toMap
+    val folded = if (values.size < defs.length) None else {
+      val child = w.child.transformWithPruning(_.containsPattern(COMMON_EXPR_REF)) {
+        case ref: CommonExpressionRef if values.contains(ref.id) => values(ref.id)
+      }
+      if (child.foldable) Try(ConstantFolding.evalToLiteral(child)).toOption else None
+    }
+    // `withNewChildren` rebuilds the references of a definition whose nullability changed.
+    folded.getOrElse(w.withNewChildren(w.child +: defs))
+  }
 
   /**
    * This is a FunctionCatalog for performing analysis using built-in functions only. It is a helper

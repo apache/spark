@@ -17,6 +17,8 @@
 package org.apache.spark.sql.execution.datasources.xml.util
 
 import java.io.FileNotFoundException
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 
 import org.apache.hadoop.fs.Path
 
@@ -38,6 +40,22 @@ class XSDToSchemaSuite extends SharedSparkSession {
             field("key"),
             field("value"))), nullable = false))
     assert(expectedSchema === parsedSchema)
+  }
+
+  test("SPARK-62703: decode an XSD file with its XML encoding declaration") {
+    // scalastyle:off nonascii
+    val name = "café"
+    // scalastyle:on nonascii
+    val xsd =
+      s"""<?xml version="1.0" encoding="ISO-8859-1"?>
+         |<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+         |  <xs:element name="$name" type="xs:string"/>
+         |</xs:schema>""".stripMargin
+    withTempPath { file =>
+      Files.write(file.toPath, xsd.getBytes(StandardCharsets.ISO_8859_1))
+      val schema = XSDToSchema.read(new Path(file.toURI))
+      assert(schema.fieldNames.toSeq === Seq(name))
+    }
   }
 
   test("Relative path parsing") {

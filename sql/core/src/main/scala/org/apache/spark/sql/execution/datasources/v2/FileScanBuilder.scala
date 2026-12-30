@@ -19,7 +19,8 @@ package org.apache.spark.sql.execution.datasources.v2
 import scala.collection.mutable
 
 import org.apache.spark.sql.{sources, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Expression, PythonUDF, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Expression, ExpressionSet, PythonUDF, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.read.{ScanBuilder, SupportsPushDownRequiredColumns}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, DataSourceUtils, PartitioningAwareFileIndex, PartitioningUtils}
@@ -75,7 +76,9 @@ abstract class FileScanBuilder(
       DataSourceUtils.getPartitionFiltersAndDataFilters(partitionSchema, deterministicFilters)
     val (partitionFiltersToPush, postScanPartitionFilters) = partitionFilters.partition { f =>
       // Python UDFs might exist because this rule is applied before ``ExtractPythonUDFs``.
-      !SubqueryExpression.hasSubquery(f) && !f.exists(_.isInstanceOf[PythonUDF])
+      !SubqueryExpression.hasSubquery(f) && !f.exists(_.isInstanceOf[PythonUDF]) &&
+        // The tasks read files, not the driver that lists the partitions.
+        !LoadFileContent.readsFile(f)
     }
     this.partitionFilters = partitionFiltersToPush
     this.dataFilters = dataFilters
@@ -94,7 +97,10 @@ abstract class FileScanBuilder(
       }
     }
     pushedDataFilters = pushDataFilters(translatedFilters.toArray)
-    dataFilters ++ postScanPartitionFilters ++ nonDeterminsticFilters
+    // A partition filter derived from a data filter is implied by that data filter, which is
+    // returned too, so return only the partition filters that were passed in.
+    val passed = ExpressionSet(filters)
+    dataFilters ++ postScanPartitionFilters.filter(passed.contains) ++ nonDeterminsticFilters
   }
 
   override def pushedFilters: Array[Predicate] = pushedDataFilters.map(_.toV2)

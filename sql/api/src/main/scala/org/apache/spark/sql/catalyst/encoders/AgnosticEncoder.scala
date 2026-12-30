@@ -161,6 +161,15 @@ object AgnosticEncoders {
 
   case class RowEncoder(override val fields: Seq[EncoderField]) extends BaseRowEncoder
 
+  /**
+   * Encoder for the values of an OBJECT. The external value is a Row whose `schema` is a
+   * `StructType` with the same fields, while `dataType` is the [[SqlObjectType]].
+   */
+  case class ObjectRowEncoder(override val fields: Seq[EncoderField], objectType: SqlObjectType)
+      extends BaseRowEncoder {
+    override def dataType: DataType = objectType
+  }
+
   object UnboundRowEncoder extends BaseRowEncoder {
     override val schema: StructType = new StructType()
     override val fields: Seq[EncoderField] = Seq.empty
@@ -242,12 +251,15 @@ object AgnosticEncoders {
   case class CharEncoder(dt: CharType) extends LeafEncoder[String](dt)
   case class VarcharEncoder(dt: VarcharType) extends LeafEncoder[String](dt)
   case object BinaryEncoder extends LeafEncoder[Array[Byte]](BinaryType)
+  case object UuidEncoder extends LeafEncoder[java.util.UUID](UuidType)
   case object ScalaBigIntEncoder extends LeafEncoder[BigInt](DecimalType.BigIntDecimal)
   case object JavaBigIntEncoder extends LeafEncoder[JBigInt](DecimalType.BigIntDecimal)
   case object CalendarIntervalEncoder extends LeafEncoder[CalendarInterval](CalendarIntervalType)
   case object DayTimeIntervalEncoder extends LeafEncoder[Duration](DayTimeIntervalType())
   case object YearMonthIntervalEncoder extends LeafEncoder[Period](YearMonthIntervalType())
   case object VariantEncoder extends LeafEncoder[VariantVal](VariantType)
+  case class FileRefEncoder(mode: FileTypeMode = FileTypeMode.UNKNOWN)
+      extends LeafEncoder[FileRef](FileType(mode))
   case class GeographyEncoder(dt: GeographyType) extends LeafEncoder[Geography](dt)
   case class GeometryEncoder(dt: GeometryType) extends LeafEncoder[Geometry](dt)
   case class DateEncoder(override val lenientSerialization: Boolean)
