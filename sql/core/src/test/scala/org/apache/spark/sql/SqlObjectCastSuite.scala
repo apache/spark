@@ -525,7 +525,7 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62168: type coercion does not convert between OBJECT types") {
+  test("SPARK-62168: type coercion outside set operations does not convert between OBJECT types") {
     val objectType: DataType => SqlObjectType = dt => SqlObjectType(Array(StructField("a", dt)))
     val df = sql("SELECT object('a', nullif(id, 0)) AS o FROM range(2)")
     assert(df.schema.head.dataType === objectType(LongType))

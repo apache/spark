@@ -446,7 +446,20 @@ case class Filter(condition: Expression, child: LogicalPlan)
     copy(child = newChild)
 }
 
-abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends BinaryNode {
+/** An operator whose children have the same number of columns, with a common type for each. */
+trait SetOperationLike extends LogicalPlan {
+  /**
+   * Whether a column of the first child contains an OBJECT. The analyzer visits these operators
+   * many times, so it tests this flag before it compares the types of all columns for the casts
+   * that only OBJECTs need. It needs to be evaluated after `childrenResolved`.
+   */
+  lazy val hasObjectColumn: Boolean = children.headOption.exists { child =>
+    child.output.exists(_.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+  }
+}
+
+abstract class SetOperation(left: LogicalPlan, right: LogicalPlan)
+  extends BinaryNode with SetOperationLike {
 
   def duplicateResolved: Boolean = left.outputSet.intersect(right.outputSet).isEmpty
 
@@ -466,7 +479,8 @@ abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends Binar
    * analyzer adds it before it resolves the parents. This is not part of `resolved`: a rule that
    * runs after type coercion can change the nullability of an attribute on one side only.
    */
-  def castsDuplicateColumn: Boolean = left.outputSet.size < left.output.size && {
+  def castsDuplicateColumn: Boolean = hasObjectColumn &&
+      left.outputSet.size < left.output.size && {
     val ids = left.output.map(_.exprId)
     val duplicates = ids.diff(ids.distinct).toSet
     left.output.zip(right.output).exists { case (l, r) =>
@@ -809,7 +823,7 @@ object Union {
  * the recursive CTE. One notable difference between two is that Union may have more than two
  * children while UnionLoop strictly has two (anchor and recursion).
  */
-abstract class UnionBase extends LogicalPlan {
+abstract class UnionBase extends SetOperationLike {
   override def output: Seq[Attribute] = {
     if (conf.getConf(SQLConf.LAZY_SET_OPERATOR_OUTPUT)) {
       lazyOutput
@@ -989,6 +1003,17 @@ case class Union(
   private def duplicatesResolvedPerBranch: Boolean =
     children.forall(child => child.outputSet.size == child.output.size)
 
+  /**
+   * Whether a child must not have the same attribute more than once in its output. With
+   * `unionIsResolvedWhenDuplicatesPerChildResolved` off, this is only so for a union with an
+   * OBJECT: it can need casts although the types are compatible, and a parent that is resolved
+   * before them would read one column for all duplicates. It does not depend on whether there are
+   * casts, as the optimizer can change the nullability of OBJECT attributes. It needs to be
+   * evaluated after `childrenResolved`.
+   */
+  def requiresDistinctColumns: Boolean =
+    conf.unionIsResolvedWhenDuplicatesPerChildResolved || hasObjectColumn
+
   def duplicatesResolvedBetweenBranches: Boolean = {
     children.map(_.outputSet.size).sum ==
       AttributeSet.fromAttributeSets(children.map(_.outputSet)).size
@@ -999,7 +1024,7 @@ case class Union(
     !(byName || allowMissingCol) &&
     childrenResolved &&
     allChildrenCompatible &&
-    (!conf.unionIsResolvedWhenDuplicatesPerChildResolved || duplicatesResolvedPerBranch)
+    (!requiresDistinctColumns || duplicatesResolvedPerBranch)
   }
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[LogicalPlan]): Union =

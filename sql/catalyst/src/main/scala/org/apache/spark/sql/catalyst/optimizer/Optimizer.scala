@@ -821,7 +821,7 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
           if (!child.containsPattern(ALIAS)) {
             first = false
             child
-          } else if (protectOutput || (conf.unionIsResolvedWhenDuplicatesPerChildResolved &&
+          } else if (protectOutput || (u.requiresDistinctColumns &&
               hasDuplicateTopAlias(child))) {
             // An enclosing protected branch, or a branch whose top node re-aliases an attribute
             // it also outputs. Keep every alias, so the branch stays identical to its copies in
@@ -839,7 +839,7 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
             // child.
             val branchExcluded = excluded -- u.children.head.outputSet
             val newChild = removeRedundantAliases(child, branchExcluded, protectOutput)
-            if (conf.unionIsResolvedWhenDuplicatesPerChildResolved &&
+            if (u.requiresDistinctColumns &&
                 child.outputSet.size == child.output.size &&
                 newChild.outputSet.size < newChild.output.size) {
               // Stripping repeated an ExprId in the branch output, which would make the `Union`
@@ -1623,10 +1623,14 @@ object PushProjectionThroughUnion extends Rule[LogicalPlan] {
 
   /**
    * If [[SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED]] is true, [[Project]] can
-   * only be pushed down if there are no duplicate [[ExprId]]s in the project list.
+   * only be pushed down if there are no duplicate [[ExprId]]s in the project list. If it is false,
+   * this is only so if the new union has a column with an OBJECT, see
+   * [[Union.requiresDistinctColumns]].
    */
   def canPushProjectionThroughUnion(project: Project): Boolean = {
-    !conf.unionIsResolvedWhenDuplicatesPerChildResolved ||
+    def hasObjectColumn: Boolean = project.projectList.exists(
+      _.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+    (!conf.unionIsResolvedWhenDuplicatesPerChildResolved && !hasObjectColumn) ||
     project.outputSet.size == project.projectList.size
   }
 

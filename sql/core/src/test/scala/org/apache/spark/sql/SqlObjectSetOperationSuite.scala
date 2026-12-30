@@ -205,7 +205,8 @@ class SqlObjectSetOperationSuite extends StreamTest {
 
   test("SPARK-62176: declared VARCHAR types and comments are kept as for a STRUCT") {
     val tables = Seq(
-      ("n5", "INT NOT NULL", 5), ("y7", "INT", 7), ("y10", "INT", 10), ("n10", "INT NOT NULL", 10))
+      ("n5", "INT NOT NULL", 5), ("y7", "INT", 7), ("y10", "INT", 10), ("n10", "INT NOT NULL", 10),
+      ("y5", "BIGINT", 5))
     val kinds = Seq("OBJECT", "STRUCT")
     val names = kinds.flatMap(kind => tables.map(t => s"${kind}_${t._1}"))
     withTempView(names: _*)(withTable(names.map("testcat." + _): _*) {
@@ -249,6 +250,21 @@ class SqlObjectSetOperationSuite extends StreamTest {
             assert(objectSchema.head.metadata.json.replace("object<", "struct<") ===
               schema(query, "STRUCT").head.metadata.json)
           }
+        }
+        // A cast that also widens an attribute keeps only what the one of a STRUCT keeps.
+        Seq("UNION ALL", "UNION", "INTERSECT", "EXCEPT").foreach { op =>
+          Seq(s"SELECT c FROM n5 $op SELECT c FROM y5", s"SELECT c FROM y5 $op SELECT c FROM n5",
+            s"SELECT c, i FROM n5 $op SELECT c, l FROM y5").foreach { query =>
+            withClue(s"$query: ") {
+              val (objectSchema, structSchema) = (schema(query, "OBJECT"), schema(query, "STRUCT"))
+              assert(objectSchema.head.dataType.sql.contains("BIGINT"))
+              assert(objectSchema.head.getComment() === structSchema.head.getComment())
+              assert(objectSchema.head.metadata.json.replace("object<", "struct<") ===
+                structSchema.head.metadata.json)
+            }
+          }
+          assert(schema(s"SELECT c FROM n5 $op SELECT c FROM y5", "OBJECT").head.metadata ===
+            Metadata.empty)
         }
         // Another column needs a wider type. A STRUCT then loses its comment.
         Seq(s"SELECT c, i FROM n5 UNION ALL SELECT c, l FROM y10",
@@ -311,7 +327,8 @@ class SqlObjectSetOperationSuite extends StreamTest {
           Seq(a(LongType), a(LongType, nullable = false)))
       }
     }
-    // With the legacy settings, a UNION is resolved before it has the casts.
+    // With the legacy settings, only a UNION with an OBJECT waits for the casts and for different
+    // IDs of duplicate columns.
     Seq("true", "false").foreach { coercionFirst =>
       withObjectConf(noTentativeRun,
         SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION.key -> coercionFirst,
@@ -324,7 +341,10 @@ class SqlObjectSetOperationSuite extends StreamTest {
         def checkUnion(left: String, right: String, types: Seq[DataType], expected: Row*): Unit = {
           val union = s"SELECT $left FROM (SELECT id AS i, object('a', id) AS o FROM range(2)) " +
             s"UNION ALL SELECT $right AS t(v, w)"
-          Seq(s"SELECT * FROM ($union)", s"WITH c AS ($union) SELECT * FROM c").foreach { q =>
+          val names = types.indices.map(i => s"c$i").mkString(", ")
+          Seq(s"SELECT * FROM ($union)", s"WITH c AS ($union) SELECT * FROM c",
+            s"SELECT * FROM ($union) AS s($names)", s"WITH c($names) AS ($union) SELECT * FROM c",
+            s"SELECT $names FROM ($union) AS s($names)").foreach { q =>
             withClue(s"$q: ") {
               val df = sql(q)
               assert(df.schema.map(_.dataType) === types)
@@ -341,6 +361,35 @@ class SqlObjectSetOperationSuite extends StreamTest {
           Seq(LongType, LongType, a(LongType)),
           Row(0L, 0L, Row(0L)), Row(1L, 1L, Row(1L)), Row(1L, 5L, Row(1L)),
           Row(null, 6L, Row(null)))
+        // No column needs a cast.
+        checkUnion("i, i, o", "v, abs(w), object('a', w) FROM VALUES (1L, 5L), (2L, 6L)",
+          Seq(LongType, LongType, a(LongType, nullable = false)),
+          Row(0L, 0L, Row(0L)), Row(1L, 1L, Row(1L)), Row(1L, 5L, Row(5L)), Row(2L, 6L, Row(6L)))
+        // The first child is resolved in the same iteration as the second one, or after it.
+        withTempView("t1", "t2") {
+          sql("CREATE TEMPORARY VIEW t1 AS SELECT object('a', id) AS o FROM range(1)")
+          sql("CREATE TEMPORARY VIEW t2 AS SELECT id AS i, object('a', id) AS o FROM range(1)")
+          val union1 = "SELECT o, o FROM t1 UNION ALL SELECT object('a', v), object('a', w) " +
+            "FROM VALUES (1L, 1L), (NULL, 0L) AS t(v, w)"
+          val union2 = "SELECT i, i, o FROM t2 UNION ALL SELECT v, w, object('a', v) " +
+            "FROM VALUES (1L, 5L), (NULL, 6L) AS t(v, w)"
+          Seq(s"SELECT * FROM ($union1)", s"SELECT * FROM ($union1) AS s(x, y)",
+            s"WITH c(x, y) AS ($union1) SELECT * FROM c").foreach { q =>
+            checkQuery(q, a(LongType),
+              Seq(Row(Row(0L), Row(0L)), Row(Row(1L), Row(1L)), Row(Row(null), Row(0L))))
+          }
+          Seq(s"SELECT * FROM ($union2)", s"SELECT * FROM ($union2) AS s(x, y, z)",
+            s"WITH c(x, y, z) AS ($union2) SELECT * FROM c").foreach { q =>
+            checkQuery(q, LongType,
+              Seq(Row(0L, 0L, Row(0L)), Row(1L, 5L, Row(1L)), Row(null, 6L, Row(null))))
+          }
+        }
+        // The optimizer must not give a child of the union a duplicate column again.
+        checkQuery(s"SELECT o, o FROM ($nullable UNION ALL $becomesNotNull)", a(LongType),
+          Seq[Any](0L, 1L, 1L, null).map(v => Row(Row(v), Row(v))))
+        checkQuery("SELECT object('a', id), id, id FROM (SELECT id FROM range(1) UNION ALL " +
+          "SELECT id FROM range(1))", a(LongType, nullable = false),
+          Seq.fill(2)(Row(Row(0L), 0L, 0L)))
       }
     }
   }
@@ -450,6 +499,30 @@ class SqlObjectSetOperationSuite extends StreamTest {
         }
         assert(Set("CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE", "INCOMPATIBLE_COLUMN_TYPE")
           .contains(e.getCondition), recursion)
+      }
+    }
+  }
+
+  test("SPARK-62176: a recursive CTE that is never converted to a local relation") {
+    def query(recursion: String, condition: String = "true"): String =
+      s"""WITH RECURSIVE r(o, n) AS (
+         |  SELECT object('a', 1), 1 UNION ALL
+         |  SELECT $recursion, n + 1 FROM r WHERE n < 3 AND $condition)
+         |SELECT o.a, n FROM r""".stripMargin
+    val coalesce = "coalesce(o, object('a', CAST(NULL AS INT))).a"
+    withEachAnalyzer {
+      Seq("0", "100").foreach { limit =>
+        withSQLConf(
+          SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION.key -> limit) {
+          // The iterations are narrower than the reference to the CTE: `a` is NOT NULL.
+          checkQuery(query("object('a', 2)", s"$coalesce IS NOT NULL"), IntegerType,
+            Seq(Row(1, 1), Row(2, 2), Row(2, 3)))
+          checkQuery(query(s"object('a', $coalesce + 1)"), IntegerType,
+            Seq(Row(1, 1), Row(2, 2), Row(3, 3)))
+          checkQuery(query(s"object('a', 2 + $coalesce - $coalesce)"), IntegerType,
+            Seq(Row(1, 1), Row(2, 2), Row(2, 3)))
+          checkQuery(query("o"), IntegerType, Seq(Row(1, 1), Row(1, 2), Row(1, 3)))
+        }
       }
     }
   }
