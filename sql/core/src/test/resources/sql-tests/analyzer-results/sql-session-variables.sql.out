@@ -2310,14 +2310,14 @@ SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 1, 'b', NAM
 -- !query
 SELECT var1.a, var1.a IS NULL, coalesce(var1.a, -1), var1.b.c, var1.b.c IS NULL
 -- !query analysis
-Project [variablereference(system.session.var1=[1,0,1800000010,1,0]).a AS a#x, isnull(variablereference(system.session.var1=[1,0,1800000010,1,0]).a) AS (variablereference(system.session.var1=[1,0,1800000010,1,0]).a IS NULL)#x, coalesce(variablereference(system.session.var1=[1,0,1800000010,1,0]).a, -1) AS coalesce(variablereference(system.session.var1=[1,0,1800000010,1,0]).a, -1)#x, variablereference(system.session.var1=[1,0,1800000010,1,0]).b.c AS c#x, isnull(variablereference(system.session.var1=[1,0,1800000010,1,0]).b.c) AS (variablereference(system.session.var1=[1,0,1800000010,1,0]).b.c IS NULL)#x]
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).a AS a#x, isnull(variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).a) AS (variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).a IS NULL)#x, coalesce(variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).a, -1) AS coalesce(variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).a, -1)#x, variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).b.c AS c#x, isnull(variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).b.c) AS (variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).b.c IS NULL)#x]
 +- OneRowRelation
 
 
 -- !query
 SET VARIABLE var1 = DEFAULT
 -- !query analysis
-SetVariable [variablereference(system.session.var1=[1,0,1800000010,1,0])]
+SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT))))]
 +- Project [cast([1,[1]] as struct<a:int,b:struct<c:int>>) AS DEFAULT#x]
    +- OneRowRelation
 
@@ -2325,7 +2325,7 @@ SetVariable [variablereference(system.session.var1=[1,0,1800000010,1,0])]
 -- !query
 SELECT var1
 -- !query analysis
-Project [variablereference(system.session.var1=[0,1,1800000010,0,1]) AS var1#x]
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', 1, 'b', NAMED_STRUCT('c', 1))) AS var1#x]
 +- OneRowRelation
 
 
@@ -2347,7 +2347,7 @@ SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 1))]
 -- !query
 SELECT var1.a IS NULL
 -- !query analysis
-Project [isnull(variablereference(system.session.var1=[1,0]).a) AS (variablereference(system.session.var1=[1,0]).a IS NULL)#x]
+Project [isnull(variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT))).a) AS (variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT))).a IS NULL)#x]
 +- OneRowRelation
 
 
@@ -2377,14 +2377,14 @@ SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 1, 'b', 1))
 -- !query
 SELECT var1
 -- !query analysis
-Project [variablereference(system.session.var1=[2,2,0]) AS var1#x]
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', 2, 'b', CAST(NULL AS INT))) AS var1#x]
 +- OneRowRelation
 
 
 -- !query
 SET VARIABLE var1 = named_struct('x', 3, 'y', 3)
 -- !query analysis
-SetVariable [variablereference(system.session.var1=[2,2,0])]
+SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 2, 'b', CAST(NULL AS INT)))]
 +- Project [assertnestednotnull(cast(var1#x as struct<a:int,b:int>)) AS var1#x]
    +- Project [named_struct(x, 3, y, 3) AS var1#x]
       +- OneRowRelation
@@ -2393,14 +2393,14 @@ SetVariable [variablereference(system.session.var1=[2,2,0])]
 -- !query
 SELECT var1
 -- !query analysis
-Project [variablereference(system.session.var1=[0,3,3]) AS var1#x]
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', 3, 'b', 3)) AS var1#x]
 +- OneRowRelation
 
 
 -- !query
 SET VARIABLE var1 = NULL
 -- !query analysis
-SetVariable [variablereference(system.session.var1=[0,3,3])]
+SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 3, 'b', 3))]
 +- Project [assertnestednotnull(cast(var1#x as struct<a:int,b:int>)) AS var1#x]
    +- Project [null AS var1#x]
       +- OneRowRelation
@@ -2429,7 +2429,7 @@ SetVariable [variablereference(system.session.var1=NULL)]
 -- !query
 SELECT var1
 -- !query analysis
-Project [variablereference(system.session.var1=[0,1,1]) AS var1#x]
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', 1, 'b', 1)) AS var1#x]
 +- OneRowRelation
 
 
@@ -2458,7 +2458,7 @@ SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 4, 'b', 1))
 -- !query
 SET VARIABLE var1 = DEFAULT
 -- !query analysis
-SetVariable [variablereference(system.session.var1=[0,6,1])]
+SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 6, 'b', 1))]
 +- Project [assertnestednotnull(DEFAULT#x) AS var1#x]
    +- Project [cast([4,1] as struct<a:int,b:int>) AS DEFAULT#x]
       +- OneRowRelation
@@ -2467,7 +2467,7 @@ SetVariable [variablereference(system.session.var1=[0,6,1])]
 -- !query
 SELECT var1
 -- !query analysis
-Project [variablereference(system.session.var1=[0,4,1]) AS var1#x]
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', 4, 'b', 1)) AS var1#x]
 +- OneRowRelation
 
 
@@ -2710,7 +2710,7 @@ SetVariable [variablereference(system.session.var1=NAMED_STRUCT('a', 1))]
 -- !query
 SELECT var1, not_null_a(var2)
 -- !query analysis
-Project [variablereference(system.session.var1=[0,2]) AS var1#x, not_null_a(s#x) AS not_null_a(variablereference(system.session.var2=NAMED_STRUCT('a', 2)))#x]
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', 2)) AS var1#x, not_null_a(s#x) AS not_null_a(variablereference(system.session.var2=NAMED_STRUCT('a', 2)))#x]
 +- Project [assertnestednotnull(cast(variablereference(system.session.var2=NAMED_STRUCT('a', 2)) as struct<a:int>)) AS s#x]
    +- OneRowRelation
 
@@ -2795,8 +2795,8 @@ org.apache.spark.SparkRuntimeException
 -- !query
 SELECT not_null_a(var2)
 -- !query analysis
-Project [not_null_a(s#x) AS not_null_a(variablereference(system.session.var2=[1,0]))#x]
-+- Project [assertnestednotnull(cast(variablereference(system.session.var2=[1,0]) as struct<a:int>)) AS s#x]
+Project [not_null_a(s#x) AS not_null_a(variablereference(system.session.var2=NAMED_STRUCT('a', CAST(NULL AS INT))))#x]
++- Project [assertnestednotnull(cast(variablereference(system.session.var2=NAMED_STRUCT('a', CAST(NULL AS INT))) as struct<a:int>)) AS s#x]
    +- OneRowRelation
 
 
@@ -2807,7 +2807,7 @@ Project [a#x]
 +- SQLFunctionNode not_null_t
    +- SubqueryAlias not_null_t
       +- Project [cast(a#x as int) AS a#x]
-         +- Project [assertnestednotnull(cast(variablereference(system.session.var2=[1,0]) as struct<a:int>)).a AS a#x]
+         +- Project [assertnestednotnull(cast(variablereference(system.session.var2=NAMED_STRUCT('a', CAST(NULL AS INT))) as struct<a:int>)).a AS a#x]
             +- OneRowRelation
 
 
@@ -2826,7 +2826,7 @@ Project [s#x]
 +- SQLFunctionNode returns_not_null_t
    +- SubqueryAlias returns_not_null_t
       +- Project [assertnestednotnull(cast(var2#x as struct<a:int>)) AS s#x]
-         +- Project [variablereference(system.session.var2=[1,0]) AS var2#x]
+         +- Project [variablereference(system.session.var2=NAMED_STRUCT('a', CAST(NULL AS INT))) AS var2#x]
             +- OneRowRelation
 
 
@@ -2846,7 +2846,7 @@ org.apache.spark.SparkRuntimeException
 -- !query
 SELECT var1, var3
 -- !query analysis
-Project [variablereference(system.session.var1=[0,2]) AS var1#x, variablereference(system.session.var3=NAMED_STRUCT('a', 2)) AS var3#x]
+Project [variablereference(system.session.var1=NAMED_STRUCT('a', 2)) AS var1#x, variablereference(system.session.var3=NAMED_STRUCT('a', 2)) AS var3#x]
 +- OneRowRelation
 
 
