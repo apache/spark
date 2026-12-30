@@ -670,6 +670,24 @@ class NameScopeSuite extends SharedSparkSession {
     )
   }
 
+  test("A column that is repeated in another letter case counts once") {
+    val col3InUpperCase = col3Boolean.withName("COL3")
+    val stack = newNameScopeStack()
+
+    stack.overwriteCurrent(
+      output = Some(Seq(col1Integer)),
+      hiddenOutput = Some(Seq(col1Integer, col3Boolean, col3InUpperCase))
+    )
+
+    stack.current.markScopeForHiddenOutputResolution()
+    assert(
+      stack.resolveMultipartName(Seq("col3")) == NameTarget(
+        candidates = Seq(col3Boolean),
+        output = Seq(col1Integer)
+      )
+    )
+  }
+
   test("Hidden output gets properly propagated in a stack") {
     val stack = newNameScopeStack()
 
