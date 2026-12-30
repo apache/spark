@@ -511,10 +511,25 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       "CAST(map(1, s) AS MAP<INT, OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Map(1 -> r))),
       "map_entries(CAST(map(s, 'v') AS MAP<OBJECT<b BIGINT, a BIGINT>, STRING>))" ->
         ((r: Row) => Row(Seq(Row(r, "v")))),
-      "CAST(struct(s) AS STRUCT<x: OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Row(r)))
+      "CAST(struct(s) AS STRUCT<x: OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Row(r))),
+      // It can be inside of an OBJECT that is built above the UNION.
+      "CAST(object('p', s) AS OBJECT<p OBJECT<b BIGINT, a BIGINT>>)" ->
+        ((r: Row) => Row(Row(r))),
+      "CAST(object('p', s) AS STRUCT<p: OBJECT<b BIGINT, a BIGINT>>)" ->
+        ((r: Row) => Row(Row(r))),
+      "CAST(struct(object('p', s)) AS STRUCT<x: OBJECT<p OBJECT<b BIGINT, a BIGINT>>>)" ->
+        ((r: Row) => Row(Row(Row(r)))),
+      "CAST(array(object('p', s)) AS ARRAY<OBJECT<p OBJECT<b BIGINT, a BIGINT>>>)" ->
+        ((r: Row) => Row(Seq(Row(r)))),
+      "CAST(map(1, object('p', s)) AS MAP<INT, OBJECT<p OBJECT<b BIGINT, a BIGINT>>>)" ->
+        ((r: Row) => Row(Map(1 -> Row(r)))),
+      "CAST(object('p', array(s)) AS OBJECT<p ARRAY<OBJECT<b BIGINT, a BIGINT>>>)" ->
+        ((r: Row) => Row(Row(Seq(r))))
     ).foreach { case (nested, expected) =>
       checkAnswer(
         sql(s"SELECT $nested FROM ${union("true")}"), Seq(Row(1, 0), Row(20, 10)).map(expected))
+      checkAnswer(
+        sql(s"SELECT $nested FROM ${union("false")}"), Seq(Row(20, 10)).map(expected))
     }
     // The second branch casts a STRUCT that has the names of the first one.
     Seq("true", "false").foreach { firstFilter =>
