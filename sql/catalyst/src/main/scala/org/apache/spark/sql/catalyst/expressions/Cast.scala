@@ -576,14 +576,19 @@ object Cast extends QueryErrorsBase {
    * the values. They can differ in names, in metadata, and in attributes that become nullable.
    */
   private def returnsInput(from: DataType, to: DataType): Boolean = (from, to) match {
-    case (StructType(_), StructType(_)) => DataType.equalsStructurally(from, to)
+    case (StructType(_), StructType(_)) => equalsExceptFieldNames(from, to)
     case (StructLike(fromFields), StructLike(toFields)) =>
       fromFields.length == toFields.length && inSameOrder(sourceOrdinals(from, to)) &&
         fromFields.zip(toFields).forall { case (f, t) =>
           resolvableNullability(f.nullable, t.nullable) && returnsInput(f.dataType, t.dataType)
         }
-    case _ => DataType.equalsStructurally(from, to)
+    case _ => equalsExceptFieldNames(from, to)
   }
+
+  /** Like `equalsStructurally`, but also ignores the names of STRUCT fields inside of an OBJECT. */
+  private def equalsExceptFieldNames(from: DataType, to: DataType): Boolean =
+    DataType.equalsStructurally(from, to) ||
+      DataType.equalsIgnoreFieldMetadata(withFieldNames(from, to), to)
 
   /**
    * Whether a cast that stores a value of type `from` in a table column of type `to` is valid.
@@ -709,23 +714,30 @@ object Cast extends QueryErrorsBase {
    * child if the cast matches these names, as only a user CAST of a STRUCT to an OBJECT does, also
    * a nested one. The branches of a UNION can have STRUCTs with other field names, as only the
    * names of the first branch count. The optimizer replaces a column of the UNION by the one of a
-   * branch, and the cast must not see its names. The names are kept by a cast by position to
-   * the type of the new child with other names, so it returns its input. It uses the LEGACY
-   * mode, which is valid for any such type. An ANSI cast is not if a VARIANT field is NOT NULL.
+   * branch, and the cast must not see its names. This includes STRUCTs inside of an OBJECT, which
+   * can be built above the UNION.
+   *
+   * The names are kept by a cast to the type of the new child with other STRUCT field names, so it
+   * returns its input. It has the tags of a user CAST, as no other cast pairs the fields of a
+   * STRUCT inside of an OBJECT by position. The names of the OBJECT attributes are the same, so
+   * they are compared exactly. It uses the LEGACY mode, which is valid for any such type. An ANSI
+   * cast is not if a VARIANT field is NOT NULL.
    */
   private def keepFieldNames(cast: Cast, newChild: Expression): Expression = {
-    def differOnlyInNames(from: DataType, to: DataType): Boolean =
-      !DataType.equalsStructurallyByName(from, to, _ == _) &&
-        // This does not ignore the nullability of OBJECT attributes.
-        DataType.equalsStructurally(from.asNullable, to.asNullable, ignoreNullability = true)
+    lazy val dataType = withFieldNames(newChild.dataType, cast.child.dataType)
     if (cast.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]) &&
         // This comes first, as a canonicalized plan must not compute the rest.
         !haveSameShape(cast.child, newChild) &&
         cast.child.resolved && newChild.resolved &&
         readsFieldNames(cast.child.dataType, cast.dataType) &&
-        differOnlyInNames(newChild.dataType, cast.child.dataType) && cast.resolved) {
-      val dataType = withFieldNames(newChild.dataType, cast.child.dataType)
-      Cast(newChild, dataType, cast.timeZoneId, EvalMode.LEGACY)
+        // The types differ in STRUCT field names, and in nothing else but nullability and metadata.
+        dataType != newChild.dataType &&
+        DataType.equalsIgnoreFieldMetadata(dataType.asNullable, cast.child.dataType.asNullable) &&
+        cast.resolved) {
+      val withNames = Cast(newChild, dataType, cast.timeZoneId, EvalMode.LEGACY)
+      withNames.setTagValue(USER_SPECIFIED_CAST, ())
+      withNames.setTagValue(OBJECT_CASE_SENSITIVE, true)
+      withNames
     } else {
       newChild
     }
@@ -765,18 +777,25 @@ object Cast extends QueryErrorsBase {
     case _ => false
   }
 
-  /** Returns `dataType` with the STRUCT field names of `names`, which has the same structure. */
+  /**
+   * Returns `dataType` with the STRUCT field names of `names`, also inside of an OBJECT, where the
+   * types have the same structure. The names of OBJECT attributes and the nullability stay.
+   */
   private def withFieldNames(dataType: DataType, names: DataType): DataType =
     (dataType, names) match {
-      case (StructType(fields), StructType(namedFields)) =>
+      case (StructType(fields), StructType(namedFields)) if fields.length == namedFields.length =>
         StructType(fields.zip(namedFields).map { case (f, n) =>
           f.copy(name = n.name, dataType = withFieldNames(f.dataType, n.dataType))
+        })
+      case (SqlObjectType(fields), SqlObjectType(namedFields))
+          if fields.length == namedFields.length =>
+        SqlObjectType(fields.zip(namedFields).map { case (f, n) =>
+          f.copy(dataType = withFieldNames(f.dataType, n.dataType))
         })
       case (ArrayType(element, containsNull), ArrayType(namedElement, _)) =>
         ArrayType(withFieldNames(element, namedElement), containsNull)
       case (MapType(key, value, containsNull), MapType(namedKey, namedValue, _)) =>
         MapType(withFieldNames(key, namedKey), withFieldNames(value, namedValue), containsNull)
-      // The names in an OBJECT are the same.
       case _ => dataType
     }
 
