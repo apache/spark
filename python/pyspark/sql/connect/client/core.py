@@ -2881,7 +2881,7 @@ class SparkConnectClient(object):
                 self._plan_compression_threshold = -1
                 self._plan_compression_algorithm = "NONE"
                 logger.debug(
-                    "Plan compression is disabled because the server does not support it.", e
+                    "Plan compression is disabled because the server does not support it: %s", e
                 )
         return (
             self._plan_compression_threshold,
