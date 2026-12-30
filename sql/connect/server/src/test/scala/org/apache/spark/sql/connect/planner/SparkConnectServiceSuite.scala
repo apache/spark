@@ -18,7 +18,7 @@ package org.apache.spark.sql.connect.planner
 
 import java.io.SequenceInputStream
 import java.util.UUID
-import java.util.concurrent.Semaphore
+import java.util.concurrent.{ConcurrentLinkedQueue, Semaphore}
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable
@@ -56,6 +56,9 @@ import org.apache.spark.sql.connect.plugin.SparkConnectPluginRegistry
 import org.apache.spark.sql.connect.service.{ExecuteHolder, ExecuteKey, ExecuteStatus, SessionStatus, SparkConnectAnalyzeHandler, SparkConnectService, SparkListenerConnectOperationStarted}
 import org.apache.spark.sql.connect.service.SharedSparkConnectSession
 import org.apache.spark.sql.connector.catalog.InMemoryPartitionTableCatalog
+import org.apache.spark.sql.execution.{CollectTailExec, QueryExecution}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionEnd
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.test.SharedSparkSession
@@ -1349,6 +1352,96 @@ class SparkConnectServiceSuite
         numTasks.get() < numPartitions,
         s"Expected fewer tasks than partitions ($numPartitions), but got ${numTasks.get()}")
       assert(numTasks.get() >= 1)
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+  }
+
+  test("SPARK-63432: a root TAIL wrapped by adaptive execution is collected on the driver") {
+    val connect = new MockRemoteSession()
+    // Descending order requires an exchange because the range is partitioned in ascending order.
+    val sorted = connect.range(Some(0L), 10000L, Some(1L), Some(100)).sort("id")
+    val sortOrder = sorted.getSort.getOrder(0).toBuilder
+      .setDirection(proto.Expression.SortOrder.SortDirection.SORT_DIRECTION_DESCENDING)
+      .setNullOrdering(proto.Expression.SortOrder.NullOrdering.SORT_NULLS_LAST)
+      .build()
+    val tail = sorted.toBuilder
+      .setSort(sorted.getSort.toBuilder.setOrder(0, sortOrder))
+      .build()
+      .tail(5)
+    val plan = proto.Plan.newBuilder().setRoot(tail).build()
+
+    val sessionId = UUID.randomUUID.toString
+    val session = SparkConnectService.getOrCreateIsolatedSession("c1", sessionId, None).session
+    session.conf.set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "true")
+    session.conf.set(SQLConf.COALESCE_PARTITIONS_ENABLED.key, "false")
+    session.conf.set(SQLConf.SHUFFLE_PARTITIONS.key, "4")
+    val context = proto.UserContext.newBuilder().setUserId("c1").build()
+    val request = proto.ExecutePlanRequest
+      .newBuilder()
+      .setPlan(plan)
+      .setUserContext(context)
+      .setSessionId(sessionId)
+      .build()
+
+    val executions = new ConcurrentLinkedQueue[(String, QueryExecution)]()
+    val listener = new SparkListener {
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case end: SparkListenerSQLExecutionEnd =>
+          end.executionName.foreach(name => executions.add((name, end.qe)))
+        case _ =>
+      }
+    }
+    spark.sparkContext.listenerBus.waitUntilEmpty()
+    spark.sparkContext.addSparkListener(listener)
+
+    try {
+      val instance = new SparkConnectService(false)
+      val responses = mutable.Buffer.empty[proto.ExecutePlanResponse]
+      @volatile var done = false
+      instance.executePlan(
+        request,
+        new StreamObserver[proto.ExecutePlanResponse] {
+          override def onNext(v: proto.ExecutePlanResponse): Unit = responses += v
+          override def onError(t: Throwable): Unit = throw t
+          override def onCompleted(): Unit = { done = true }
+        })
+
+      Eventually.eventually(timeout(10.seconds)) {
+        assert(done)
+      }
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+
+      // The rows must be the last 5 rows of the sorted range, in order.
+      val allocator = new RootAllocator()
+      try {
+        val values = responses.filter(_.hasArrowBatch).flatMap { r =>
+          val reader = new ArrowStreamReader(r.getArrowBatch.getData.newInput(), allocator)
+          try {
+            val buf = mutable.Buffer.empty[Long]
+            while (reader.loadNextBatch()) {
+              val vec = reader.getVectorSchemaRoot.getVector(0).asInstanceOf[BigIntVector]
+              (0 until vec.getValueCount).foreach(i => buf += vec.get(i))
+            }
+            buf.toSeq
+          } finally {
+            reader.close()
+          }
+        }.toSeq
+        assert(values == Seq(4L, 3L, 2L, 1L, 0L), s"Unexpected TAIL rows: $values")
+      } finally {
+        allocator.close()
+      }
+
+      val completed = executions.asScala.toSeq
+      val tailExecutions = completed.filter(_._1 == "collectTailArrow")
+      assert(
+        tailExecutions.size == 1,
+        s"Expected one collectTailArrow execution, but SQL executions were ${completed.map(_._1)}")
+      val executedPlan = tailExecutions.head._2.executedPlan
+      assert(executedPlan.isInstanceOf[AdaptiveSparkPlanExec])
+      assert(executedPlan.asInstanceOf[AdaptiveSparkPlanExec].inputPlan
+        .isInstanceOf[CollectTailExec])
     } finally {
       spark.sparkContext.removeSparkListener(listener)
     }

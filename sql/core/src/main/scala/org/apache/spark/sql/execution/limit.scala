@@ -179,10 +179,6 @@ case class CollectTailExec(limit: Int, child: SparkPlan) extends LimitExec {
     if (childRDD.getNumPartitions == 0 || limit == 0) {
       new ParallelCollectionRDD(sparkContext, Seq.empty[InternalRow], 1, Map.empty)
     } else {
-      // TODO: unlike `CollectLimitExec` with the ordered gather, this gather returns the child
-      // partitions in arrival order, so the last rows of a sorted child can be wrong. It is not
-      // covered by `spark.sql.execution.collectLimit.orderedGather.enabled`, and will get the
-      // ordered gather, without a limit, under its own flag in a follow-up.
       val singlePartitionRDD = if (childRDD.getNumPartitions == 1) {
         childRDD
       } else {
