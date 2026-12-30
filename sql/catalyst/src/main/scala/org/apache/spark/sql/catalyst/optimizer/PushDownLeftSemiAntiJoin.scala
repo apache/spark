@@ -280,7 +280,7 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
   private def hasUnionInputThatCannotBeSplit(
       plan: LogicalPlan,
       canPushThroughAggregate: Boolean): Boolean = plan.exists {
-    // TODO(SPARK-63326): Narrow the static relation case once PushLeftSemiLeftAntiThroughJoin no
+    // TODO(SPARK-63472): Narrow the static relation case once PushLeftSemiLeftAntiThroughJoin no
     // longer pushes a stream-stream left semi join onto a static side. Until then it keeps one
     // join for every union input that reads a static relation, also for inputs whose static side
     // the split semi join can never reach: an IN or EXISTS subquery, which becomes a left semi,
