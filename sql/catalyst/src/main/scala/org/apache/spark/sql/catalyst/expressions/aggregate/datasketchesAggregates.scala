@@ -116,11 +116,7 @@ case class HllSketchAgg(
 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(
-      // AnyTimeType MUST stay last. ANSI implicit coercion walks these members in order and casts
-      // an input the collection does not directly accept to the first one it permits. DATE permits
-      // both STRING and TIME, so a TIME member ahead of StringType would give DATE a TIME target
-      // that has no cast rule. TIME inputs are unaffected by the position (accepted via the
-      // order-independent acceptsType short-circuit). See SPARK-59440.
+      // Keep AnyTimeType last after StringType (SPARK-59440).
       TypeCollection(
         IntegerType,
         LongType,

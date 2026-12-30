@@ -27,7 +27,7 @@ import org.apache.spark.annotation.Stable
  * @since 1.3.0
  */
 @Stable
-class DateType private () extends DatetimeType {
+class DateType private () extends DatetimeType with CalendarDatetimeType {
 
   /**
    * The default size of a value of the DateType is 4 bytes.

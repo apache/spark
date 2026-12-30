@@ -277,7 +277,7 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
 
   test("SPARK-56152: implicit type cast - TimeType") {
     val checkedType = TimeType()
-    checkTypeCasting(checkedType, castableTypes = Seq(checkedType, StringType) ++ datetimeTypes)
+    checkTypeCasting(checkedType, castableTypes = Seq(checkedType, StringType))
     shouldCast(checkedType, AnyTimeType, AnyTimeType.defaultConcreteType)
     shouldNotCast(checkedType, DecimalType)
     shouldNotCast(checkedType, NumericType)
@@ -463,12 +463,16 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
       shouldNotCast(new StructType().add("a", ts), new StructType().add("a", TimeType()))
     }
 
+    shouldNotCast(DateType, TimeType())
+    shouldNotCast(DateType, AnyTimeType)
+    shouldNotCast(TimeType(), DateType)
+    shouldNotCast(TimeType(), TimestampType)
+    shouldNotCast(TimeType(), TimestampNTZType)
+    shouldCast(TimeType(3), TimeType(6), TimeType(6))
     shouldCast(TimeType(), AnyTimeType, TimeType())
     shouldCast(StringType, AnyTimeType, AnyTimeType.defaultConcreteType)
     shouldCast(TimestampType, TimestampLTZNanosType(9), TimestampLTZNanosType(9))
     shouldCast(TimestampType, DateType, DateType)
-    shouldCast(TimeType(), TimestampType, TimestampType)
-    shouldCast(TimeType(), TimestampNTZType, TimestampNTZType)
   }
 
   test("implicit type cast - micro timestamp arguments are not cast to TIME") {

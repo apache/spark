@@ -29,7 +29,7 @@ import org.apache.spark.annotation.Unstable
  * @since 3.4.0
  */
 @Unstable
-class TimestampNTZType private () extends DatetimeType {
+class TimestampNTZType private () extends DatetimeType with CalendarDatetimeType {
 
   /**
    * The default size of a value of the TimestampNTZType is 8 bytes.

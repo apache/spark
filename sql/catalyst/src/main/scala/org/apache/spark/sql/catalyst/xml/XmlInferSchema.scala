@@ -884,8 +884,8 @@ object XmlInferSchema {
       case (_: TimestampNTZNanosType, TimestampNTZType) |
           (TimestampNTZType, _: TimestampNTZNanosType) =>
         return TimestampNTZType
-      case (_: AnyTimestampNanoType, _: DatetimeType) |
-          (_: DatetimeType, _: AnyTimestampNanoType) =>
+      case (_: AnyTimestampNanoType, _: CalendarDatetimeType) |
+          (_: CalendarDatetimeType, _: AnyTimestampNanoType) =>
         return TimestampType
       case (StructType(fields1), StructType(fields2)) =>
         val newFields = (fields1 ++ fields2)

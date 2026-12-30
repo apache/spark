@@ -1112,17 +1112,19 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       assert(Cast.canANSIStoreAssign(ts, DateType), s"$ts -> DATE should be store-assignable")
     }
 
-    // TIME anchors: TIME is intentionally outside the timestamp family, so TIME <-> ts matches the
-    // micro TIME <-> TIMESTAMP behavior - never an up-cast, but ANSI-store-assignable both ways.
+    // TIME anchors: TIME has no calendar date, so it is neither an up-cast nor ANSI
+    // store-assignable to or from DATE or any timestamp type (requires an explicit CAST).
     for {
       tq <- TimeType.MIN_PRECISION to TimeType.MAX_PRECISION
-      ts <- tsTypes
+      other <- DateType +: tsTypes
     } {
       val time = TimeType(tq)
-      assert(!Cast.canUpCast(time, ts), s"$time -> $ts should not be an up-cast")
-      assert(!Cast.canUpCast(ts, time), s"$ts -> $time should not be an up-cast")
-      assert(Cast.canANSIStoreAssign(time, ts), s"$time -> $ts should be store-assignable")
-      assert(Cast.canANSIStoreAssign(ts, time), s"$ts -> $time should be store-assignable")
+      assert(!Cast.canUpCast(time, other), s"$time -> $other should not be an up-cast")
+      assert(!Cast.canUpCast(other, time), s"$other -> $time should not be an up-cast")
+      assert(!Cast.canANSIStoreAssign(time, other),
+        s"$time -> $other should not be store-assignable")
+      assert(!Cast.canANSIStoreAssign(other, time),
+        s"$other -> $time should not be store-assignable")
     }
   }
 

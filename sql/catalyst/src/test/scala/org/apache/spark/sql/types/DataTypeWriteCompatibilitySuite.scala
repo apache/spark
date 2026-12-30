@@ -472,7 +472,7 @@ abstract class DataTypeWriteCompatibilityBaseSuite extends SparkFunSuite {
     // Expectations are derived from the policy-bound `canCast` (canUpCast for the strict suite,
     // canANSIStoreAssign for the ANSI suite), so this single test stays correct under both
     // subclasses: strict allows only TIME -> identical TIME, while ANSI additionally allows
-    // writes across datetime types and across TIME precisions.
+    // lossless widening across TIME precisions and rejects DATE/TIMESTAMP <-> TIME writes.
     def checkPair(write: DataType, read: DataType): Unit = {
       if (canCast(write, read)) {
         assertAllowed(write, read, "t",
