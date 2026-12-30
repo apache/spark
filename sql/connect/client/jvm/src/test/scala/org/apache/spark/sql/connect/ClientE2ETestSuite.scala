@@ -31,7 +31,7 @@ import org.apache.commons.io.output.TeeOutputStream
 import org.scalactic.TolerantNumerics
 import org.scalatest.PrivateMethodTester
 
-import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException, SparkUpgradeException}
+import org.apache.spark.{SparkArithmeticException, SparkException, SparkRuntimeException, SparkUnsupportedOperationException, SparkUpgradeException}
 import org.apache.spark.SparkBuildInfo.{spark_version => SPARK_VERSION}
 import org.apache.spark.connect.proto
 import org.apache.spark.internal.config.ConfigBuilder
@@ -1976,6 +1976,22 @@ class ClientE2ETestSuite
     assert(observation.get.size === 1)
     assert(observation.get.contains("struct"))
     assert(observation.get("struct") === expectedValue)
+  }
+
+  test("SPARK-63466: a column that is no struct cannot be read as a tuple or row") {
+    val session: SparkSession = spark
+    import session.implicits._
+    Seq("parse_json('7')" -> "\"VARIANT\"", "1" -> "\"INT\"").foreach { case (value, typeName) =>
+      val df = spark.sql(s"SELECT $value AS _1, 5 AS _2")
+      Seq(
+        () => df.as[((Array[Byte], Array[Byte]), Int)].collect(),
+        () => df.select($"_1".as[Row](df.encoder), $"_2".as[Int]).collect()).foreach { read =>
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException](read()),
+          condition = "UNSUPPORTED_DATATYPE",
+          parameters = Map("typeName" -> typeName))
+      }
+    }
   }
 
   test("SPARK-63466: OBJECT values and types") {

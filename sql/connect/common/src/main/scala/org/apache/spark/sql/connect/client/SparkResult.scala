@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{ProductEncoder, 
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema
 import org.apache.spark.sql.connect.client.arrow.ArrowDeserializingIterator
 import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, LiteralValueProtoConverter}
+import org.apache.spark.sql.errors.ExecutionErrors
 import org.apache.spark.sql.types.{DataType, StructLike, StructType}
 import org.apache.spark.sql.util.{AbstractMessageIterator, ArrowUtils, CloseableIterator, ConcatenatingArrowStreamReader, MessageIterator}
 
@@ -111,6 +112,11 @@ private[sql] class SparkResult[T](
           f.copy(enc = createEncoder(f.enc, schemaFields(id).dataType))
         }
         ProductEncoder(clsTag, updatedFields, outer)
+      case (UnboundRowEncoder, _) =>
+        throw ExecutionErrors.unsupportedDataTypeError(dataType)
+      case (ProductEncoder(clsTag, _, _), _) if ProductEncoder.isTuple(clsTag) =>
+        // Some other types, such as VARIANT, are also structs in Arrow. Do not read their storage.
+        throw ExecutionErrors.unsupportedDataTypeError(dataType)
       case _ =>
         enc
     }
