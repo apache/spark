@@ -108,6 +108,14 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     )
   }
 
+  test("SPARK-63457: Invoke on a nondeterministic target object is nondeterministic") {
+    val target = Cast(Rand(Literal(42L)), StringType)
+    assert(!Invoke(target, "isValid", BooleanType).deterministic)
+    assert(!Invoke(Literal("a"), "isValid", BooleanType, arguments = Seq(target)).deterministic)
+    assert(!Invoke(Literal("a"), "isValid", BooleanType, isDeterministic = false).deterministic)
+    assert(Invoke(Literal("a"), "isValid", BooleanType).deterministic)
+  }
+
   test("SPARK-43253: unresolved map objects have no inferred data type") {
     val input = Literal.create(Seq(1), ArrayType(IntegerType, containsNull = false))
     val unresolved = UnresolvedMapObjects(identity, input)

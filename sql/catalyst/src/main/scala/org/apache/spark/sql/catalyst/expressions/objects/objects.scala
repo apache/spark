@@ -464,7 +464,8 @@ case class Invoke(
 
   override def nullable: Boolean = targetObject.nullable || needNullCheck || returnNullable
   override def children: Seq[Expression] = targetObject +: arguments
-  override lazy val deterministic: Boolean = isDeterministic && arguments.forall(_.deterministic)
+  override lazy val deterministic: Boolean =
+    isDeterministic && targetObject.deterministic && arguments.forall(_.deterministic)
   override def inputTypes: Seq[AbstractDataType] =
     if (methodInputTypes.nonEmpty) {
       Seq(targetObject.dataType) ++ methodInputTypes
