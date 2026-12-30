@@ -1903,6 +1903,15 @@ class Analyzer(
       }
     }
 
+    /** Whether a child of the union has the same attribute more than once in its output. */
+    private def hasDuplicateColumns(u: Union): Boolean =
+      u.children.exists(c => c.output.map(_.exprId).distinct.length < c.output.length)
+
+    private def widenSetOperationTypes(plan: LogicalPlan): LogicalPlan = {
+      val typeCoercion = if (conf.ansiEnabled) AnsiTypeCoercion else TypeCoercion
+      typeCoercion.WidenSetOperationTypes(plan)
+    }
+
     def apply(plan: LogicalPlan): LogicalPlan = {
       val collatedPlan =
         if (conf.getConf(SQLConf.RUN_COLLATION_TYPE_CASTS_BEFORE_ALIAS_ASSIGNMENT)) {
@@ -1982,20 +1991,29 @@ class Analyzer(
           values = up.values.map(_.flatMap(buildExpandedProjectList(_, up.child)).map(Seq(_)))
         )
 
-      case u @ Union(children, _, _)
+      case u: Union
           // if there are duplicate output columns, give them unique expr ids
           if (u.allChildrenCompatible &&
           conf.getConf(SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION)) &&
-          children.exists(c => c.output.map(_.exprId).distinct.length < c.output.length) &&
+          hasDuplicateColumns(u) &&
           // Type coercion comes first, also if it only changes the nullability in an OBJECT.
           !u.needsNullabilityCasts =>
         DeduplicateUnionChildOutput.deduplicateOutputPerChild(u)
 
+      // With `unionIsResolvedWhenDuplicatesPerChildResolved` off, a union with duplicate columns is
+      // resolved before it has these casts. Add them, and give the duplicates different expr ids,
+      // before the parents are resolved. Otherwise the parents read one column for all duplicates.
+      case u: Union if u.resolved && hasDuplicateColumns(u) && u.needsNullabilityCasts =>
+        widenSetOperationTypes(u) match {
+          case widened: Union if hasDuplicateColumns(widened) =>
+            DeduplicateUnionChildOutput.deduplicateOutputPerChild(widened)
+          case widened => widened
+        }
+
       // The casts give duplicate columns different expr ids, so add them before the parents are
       // resolved.
       case s: SetOperation if s.resolved && s.castsDuplicateColumn =>
-        val typeCoercion = if (conf.ansiEnabled) AnsiTypeCoercion else TypeCoercion
-        typeCoercion.WidenSetOperationTypes(s)
+        widenSetOperationTypes(s)
 
       // A special case for Generate, because the output of Generate should not be resolved by
       // ResolveReferences. Attributes in the output will be resolved by ResolveGenerate.

@@ -311,13 +311,36 @@ class SqlObjectSetOperationSuite extends StreamTest {
           Seq(a(LongType), a(LongType, nullable = false)))
       }
     }
-    // With the legacy settings, the columns of a UNION keep one ID.
+    // With the legacy settings, a UNION is resolved before it has the casts.
     Seq("true", "false").foreach { coercionFirst =>
       withObjectConf(noTentativeRun,
         SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION.key -> coercionFirst,
         SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED.key -> "false") {
-        checkQuery(query("UNION ALL", "o, o", "o, o", "o"), a(LongType),
-          Seq[Any](0L, 1L, 1L, null).map(v => Row(Row(v))))
+        checkFails(query("UNION ALL", "o, o", "o, o", "o"), "AMBIGUOUS_REFERENCE")
+        checkQuery(query("UNION ALL", "o, o", "o, o"), a(LongType),
+          Seq[Any](0L, 1L, 1L, null).map(v => Row(Row(v), Row(v))))
+
+        // The second child has other values at the position of the duplicate column.
+        def checkUnion(left: String, right: String, types: Seq[DataType], expected: Row*): Unit = {
+          val union = s"SELECT $left FROM (SELECT id AS i, object('a', id) AS o FROM range(2)) " +
+            s"UNION ALL SELECT $right AS t(v, w)"
+          Seq(s"SELECT * FROM ($union)", s"WITH c AS ($union) SELECT * FROM c").foreach { q =>
+            withClue(s"$q: ") {
+              val df = sql(q)
+              assert(df.schema.map(_.dataType) === types)
+              checkAnswer(df, expected)
+            }
+          }
+        }
+        // Only the first column needs a cast.
+        checkUnion("o, o", "object('a', v), object('a', w) FROM VALUES (1L, 1L), (NULL, 0L)",
+          Seq(a(LongType), a(LongType, nullable = false)),
+          Row(Row(0L), Row(0L)), Row(Row(1L), Row(1L)), Row(Row(1L), Row(1L)),
+          Row(Row(null), Row(0L)))
+        checkUnion("i, i, o", "v, w, object('a', v) FROM VALUES (1L, 5L), (NULL, 6L)",
+          Seq(LongType, LongType, a(LongType)),
+          Row(0L, 0L, Row(0L)), Row(1L, 1L, Row(1L)), Row(1L, 5L, Row(1L)),
+          Row(null, 6L, Row(null)))
       }
     }
   }
@@ -329,15 +352,15 @@ class SqlObjectSetOperationSuite extends StreamTest {
     val dates = "FROM VALUES (DATE'1970-01-01'), (NULL) AS t(v)"
     val date = "object('a', CAST('epoch' AS DATE))"
     val epoch = java.sql.Date.valueOf("1970-01-01")
-    // Tests exclude the rule that removes the empty branch.
+    // Tests exclude ConvertToLocalRelation, which empties the branch for the optimizer to remove.
     withObjectConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
       def query(op: String): String = s"SELECT o, o FROM (SELECT object('a', v) AS o $values) " +
         s"$op SELECT object('a', v), object('a', v) FROM ($emptyBranch)"
       checkQuery(query("INTERSECT"), a(LongType), Seq(Row(Row(1L), Row(1L))))
       checkQuery(query("EXCEPT"), a(LongType), Seq(Row(Row(null), Row(null))))
     }
-    // The string is replaced by a date before the optimizer runs. Without ANSI mode, the cast is
-    // nullable.
+    // The optimizer replaces the string with a date in its Finish Analysis batch, after analysis.
+    // Without ANSI mode, the cast is nullable.
     withObjectConf(SQLConf.ANSI_ENABLED.key -> "false") {
       def query(op: String): String =
         s"SELECT o, o FROM (SELECT object('a', v) AS o $dates) $op SELECT $date, $date"
