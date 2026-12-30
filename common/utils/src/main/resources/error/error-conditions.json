@@ -2327,6 +2327,11 @@
           "Null typed values cannot be used as arguments of <functionName>."
         ]
       },
+      "OBJECT_ADD_FIELD_NOT_NULLABLE" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType> with ADD FIELDS, because the new attribute <attributeName> is NOT NULL. An attribute that ADD FIELDS adds is NULL, so it must be nullable. Remove NOT NULL from <attributeName>."
+        ]
+      },
       "PARAMETER_CONSTRAINT_VIOLATION" : {
         "message" : [
           "The <leftExprName>(<leftExprValue>) must be <constraint> the <rightExprName>(<rightExprValue>)."
@@ -6243,6 +6248,11 @@
       "ANALYZE_TABLE_UNEXPECTED_NOSCAN" : {
         "message" : [
           "ANALYZE TABLE(S) ... COMPUTE STATISTICS ... <ctx> must be either NOSCAN or empty."
+        ]
+      },
+      "CAST_MODIFIER_WITHOUT_OBJECT" : {
+        "message" : [
+          "<modifier> is only allowed in a cast to an OBJECT type, but the target type is <targetType>."
         ]
       },
       "COMMENT_ON_COLUMN_INCORRECT_IDENTIFIER" : {
