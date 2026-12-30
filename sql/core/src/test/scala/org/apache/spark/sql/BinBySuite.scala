@@ -193,6 +193,25 @@ class BinBySuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-63413: BIN BY keeps the name of each copy of a DISTRIBUTE column") {
+    withSQLConf(
+        SQLConf.BIN_BY_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val df = spark.sql(
+        """SELECT * FROM (SELECT ts, te, v, V FROM VALUES
+          |  (TIMESTAMP_NTZ '2024-01-01 00:00:00', TIMESTAMP_NTZ '2024-01-01 02:00:00', 100.0D)
+          |  AS t(ts, te, v))
+          |BIN BY (RANGE ts TO te BIN WIDTH INTERVAL 1 HOUR DISTRIBUTE UNIFORM (v))""".stripMargin)
+      val expected = Seq("ts", "te", "v", "V", "bin_start", "bin_end", "bin_distribute_ratio")
+      assert(df.columns.toSeq == expected)
+      val plan = df.queryExecution.executedPlan
+      val binBy = plan.collectFirst { case b: BinByExec => b }
+        .getOrElse(fail(s"No BinByExec in plan:\n$plan"))
+      assert(binBy.output.map(_.name) == expected)
+    }
+  }
+
   test("BIN BY passes a single-bin range through with ratio 1.0") {
     withSQLConf(
         SQLConf.BIN_BY_ENABLED.key -> "true",
