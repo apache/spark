@@ -319,6 +319,80 @@ class StreamRealTimeModeSuite extends StreamRealTimeModeSuiteBase {
     }
   }
 
+  test("SPARK-62903: a real-time query that fails to commit its first batch restarts with one " +
+      "join and records it") {
+    // Real-Time Mode writes the offset log entry of a batch before the batch commits. A restart
+    // after a failure in between sees the entry, so the guardrail of a new query does not run, and
+    // the restart deletes the entry. The new batch 0 must record the value that the deleted entry
+    // recorded, which the plan of this run was tagged from, or a later restart plans the joins
+    // differently from the state.
+    val splitKey = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key
+    withSQLConf(
+        SQLConf.STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key ->
+          classOf[FailureInjectionCheckpointFileManager].getName,
+        SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+      withTempDir { checkpointDir =>
+        val injectionState = FailureInjectionFileSystem.registerTempPath(checkpointDir.getPath)
+        try {
+          val a = LowLatencyMemoryStream.singlePartition[(Int, Long)]
+          val b = LowLatencyMemoryStream.singlePartition[(Int, Long)]
+          val r = LowLatencyMemoryStream.singlePartition[(Int, Long)]
+          def side(s: LowLatencyMemoryStream[(Int, Long)]): DataFrame = s.toDF().toDF("k", "s")
+            .select($"k", timestamp_seconds($"s").as("t")).withWatermark("t", "0 seconds")
+          val right = r.toDF().toDF("rk", "rs")
+            .select($"rk", timestamp_seconds($"rs").as("rt")).withWatermark("rt", "0 seconds")
+          val joined = side(a).union(side(b))
+            .join(right, expr("k = rk AND rt >= t AND rt <= t + interval 10 seconds"), "left_semi")
+            .select($"k", $"t".cast("long"))
+          def assertOneJoin(q: StreamExecution): Unit = {
+            val joins = q.lastExecution.executedPlan.collect {
+              case j: StreamingSymmetricHashJoinExec => j
+            }
+            assert(joins.size === 1)
+          }
+          val checkpoint = checkpointDir.getAbsolutePath
+
+          // The commit of batch 0 fails, after its offset log entry is written.
+          injectionState.failureCreateAtomicRegex = Seq(".*/commits/0")
+          testStream(joined, OutputMode.Update, Map.empty, new ContinuousMemorySink())(
+            AddData(a, (1, 100L)),
+            AddData(b, (2, 100L)),
+            AddData(r, (1, 105L), (2, 105L)),
+            StartStream(checkpointLocation = checkpoint),
+            ExpectFailure[IOException]()
+          )
+
+          // The restart deletes the uncommitted entry, plans one join, and records false.
+          injectionState.failureCreateAtomicRegex = Seq.empty
+          testStream(joined, OutputMode.Update, Map.empty, new ContinuousMemorySink())(
+            StartStream(checkpointLocation = checkpoint),
+            WaitUntilBatchProcessed(0),
+            Execute { q =>
+              assertOneJoin(q)
+              assert(q.offsetLog.get(0).get.metadataOpt.get.conf.get(splitKey) === Some("false"))
+            },
+            StopStream
+          )
+
+          // A further restart still plans one join, as the state holds.
+          testStream(joined, OutputMode.Update, Map.empty, new ContinuousMemorySink())(
+            StartStream(checkpointLocation = checkpoint),
+            WaitUntilBatchProcessed(1),
+            Execute { q =>
+              assertOneJoin(q)
+              assert(q.offsetLog.getLatest().get._2.metadataOpt.get.conf.get(splitKey) ===
+                Some("false"))
+            },
+            StopStream
+          )
+        } finally {
+          FailureInjectionFileSystem.removePathFromTempToInjectionState(checkpointDir.getPath)
+        }
+      }
+    }
+  }
+
   test("multiple broadcast joins with the same static table run in Real-Time Mode") {
     // Two broadcast joins against the SAME static table -- exchange reuse collapses the second
     // broadcast into a ReusedExchangeExec. This is the supported reuse shape in Real-Time Mode: a

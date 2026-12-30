@@ -18,7 +18,7 @@
 package org.apache.spark.sql.streaming
 
 import java.io.File
-import java.nio.file.Files
+import java.nio.file.{Files, StandardCopyOption}
 
 import scala.collection.mutable.ArrayBuffer
 
@@ -1128,9 +1128,14 @@ class StreamingLeftSemiJoinUnionSuite extends StreamTest {
           (warmup :+ lateByT1).zipWithIndex.foreach { case (batch, i) =>
             Seq("a" -> batch.a, "b" -> batch.b, "r" -> batch.r).foreach { case (n, rows) =>
               if (rows.nonEmpty) {
-                Files.writeString(new File(in(n), s"part-$i.json").toPath, rows.map {
+                // Write the file outside the directory that the source lists, and move it in
+                // when it is complete, so that a trigger never reads a half-written file.
+                val staged = new File(dir, s"staged-$n-$i.json").toPath
+                Files.writeString(staged, rows.map {
                   case (k, s1, s2) => s"""{"k":$k,"s1":$s1,"s2":$s2}"""
                 }.mkString("\n"))
+                Files.move(staged, new File(in(n), s"part-$i.json").toPath,
+                  StandardCopyOption.ATOMIC_MOVE)
               }
             }
             written += batch.a.size + batch.b.size + batch.r.size

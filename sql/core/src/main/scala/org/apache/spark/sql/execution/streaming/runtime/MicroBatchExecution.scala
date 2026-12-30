@@ -754,6 +754,18 @@ class MicroBatchExecution(
           log"last offset log batch id = ${MDC(CURRENT_BATCH_ID, lastOffsetLogBatchId)}")
         offsetLog.purgeAfter(lastCommittedBatchId)
         latestStartedBatch = offsetLog.getLatest()
+        // When the deleted entry was the only one, the new batch 0 builds its metadata from the
+        // session. This run planned its joins from the value that the deleted entry records, and
+        // the left semi join split guardrail did not run, because that entry existed, so the
+        // session still has the default. The new batch 0 must record the value that the plan was
+        // tagged from, or a later restart plans the joins differently from the state.
+        if (latestStartedBatch.isEmpty) {
+          initialLatestOffsetSeq.flatMap(_._2.metadataOpt).foreach { metadata =>
+            val split = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
+            sparkSessionForStream.sessionState.conf.setConf(
+              split, OffsetSeqMetadata.readValue(metadata, split).toBoolean)
+          }
+        }
       }
     }
 

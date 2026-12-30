@@ -8244,9 +8244,16 @@ object SQLConf {
         "including DISTINCT, while " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key} is true, or when " +
         s"${PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key} is true, which " +
-        "removes a Union input without data in a micro-batch, or when the check of " +
-        "stream-stream joins that the first micro-batch runs rejects the plan that splits " +
-        "the join, which the query tests when it starts. A streaming query " +
+        "removes a Union input without data in a micro-batch, or when the query has a " +
+        "real-time trigger, or when the output watermark check of stream-stream joins " +
+        "(STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF), which the first micro-batch runs " +
+        "and which the query also runs on the plan that splits the join when it starts, " +
+        "rejects that plan; when that check rejects the single join too, the first " +
+        "micro-batch still fails. A split join that the watermark direction check of " +
+        "stream-stream joins (STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE) rejects " +
+        "does not keep one join: the query fails. A query restarted from a checkpoint that " +
+        "has a committed batch keeps the value that the checkpoint records, also with a " +
+        "real-time trigger. A streaming query " +
         "restarted from a checkpoint written before this flag existed reads it as false and " +
         "keeps the plan that " +
         s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key} gives it.")
