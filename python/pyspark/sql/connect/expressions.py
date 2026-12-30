@@ -57,6 +57,7 @@ from pyspark.sql.types import (
     MapType,
     NullType,
     ShortType,
+    SqlObjectType,
     StringType,
     StructType,
     TimestampNTZType,
@@ -447,10 +448,10 @@ class LiteralExpression(Expression):
             }
         elif literal.HasField("struct"):
             struct_type = cast(
-                StructType, proto_schema_to_pyspark_data_type(literal.struct.struct_type)
+                Union[StructType, SqlObjectType],
+                proto_schema_to_pyspark_data_type(literal.struct.struct_type),
             )
             if dataType is not None:
-                assert isinstance(dataType, StructType)
                 assert struct_type == dataType
             values = [
                 LiteralExpression._to_value(v, f.dataType)

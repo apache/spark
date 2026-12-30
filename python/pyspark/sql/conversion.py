@@ -68,6 +68,7 @@ from pyspark.sql.types import (
     NullType,
     Row,
     ShortType,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -442,10 +443,10 @@ class PandasToArrowConversion:
         converted: List[Union["pa.Array", "pa.ChunkedArray"]] = []
         for col, field in zip(columns, schema.fields):
             if isinstance(col, pd.DataFrame):
-                assert isinstance(field.dataType, StructType)
+                assert isinstance(field.dataType, (StructType, SqlObjectType))
                 nested_batch = cls.from_pandas(
                     col,
-                    field.dataType,
+                    StructType(field.dataType.fields),
                     timezone=timezone,
                     safecheck=safecheck,
                     arrow_cast=arrow_cast,
@@ -626,7 +627,7 @@ class LocalDataToArrowConversion:
         elif isinstance(dataType, NullType):
             # always check the nullability
             return True
-        elif isinstance(dataType, StructType):
+        elif isinstance(dataType, (StructType, SqlObjectType)):
             # Struct maybe rows, should convert to dict.
             return True
         elif isinstance(dataType, ArrayType):
@@ -706,7 +707,7 @@ class LocalDataToArrowConversion:
 
             return convert_null
 
-        elif isinstance(dataType, StructType):
+        elif isinstance(dataType, (StructType, SqlObjectType)):
             field_names = dataType.fieldNames()
             len_field_names = len(field_names)
             dedup_field_names = _dedup_names(dataType.names)
@@ -1292,7 +1293,7 @@ class ArrowTableToRowsConversion:
     def _need_converter(dataType: DataType) -> bool:
         if isinstance(dataType, NullType):
             return True
-        elif isinstance(dataType, StructType):
+        elif isinstance(dataType, (StructType, SqlObjectType)):
             return True
         elif isinstance(dataType, ArrayType):
             return ArrowTableToRowsConversion._need_converter(dataType.elementType)
@@ -1345,7 +1346,7 @@ class ArrowTableToRowsConversion:
         if isinstance(dataType, NullType):
             return lambda value: None
 
-        elif isinstance(dataType, StructType):
+        elif isinstance(dataType, (StructType, SqlObjectType)):
             field_names = dataType.names
             dedup_field_names = _dedup_names(field_names)
 
@@ -1791,7 +1792,7 @@ class RowFileRefConversion:
                 return _file_ref_dict(value)
 
             return convert_file_ref
-        if isinstance(data_type, StructType):
+        if isinstance(data_type, (StructType, SqlObjectType)):
             field_converters: List[Tuple[int, str, Callable[[Any], Any]]] = []
             for i, field in enumerate(data_type.fields):
                 converter = RowFileRefConversion.output_converter(field.dataType)
@@ -2227,7 +2228,7 @@ class ArrowToPandasConversion:
 
         assert isinstance(arr, (pa.Array, pa.ChunkedArray))
 
-        if df_for_struct and isinstance(spark_type, StructType):
+        if df_for_struct and isinstance(spark_type, (StructType, SqlObjectType)):
             import pyarrow.types as types
 
             assert types.is_struct(arr.type)
@@ -2300,7 +2301,7 @@ class ArrowToPandasConversion:
             GeographyType,
             GeometryType,
         )
-        if df_for_struct and isinstance(spark_type, StructType):
+        if df_for_struct and isinstance(spark_type, (StructType, SqlObjectType)):
             return all(isinstance(f.dataType, supported_types) for f in spark_type.fields)
         else:
             return isinstance(spark_type, supported_types)
@@ -2323,7 +2324,7 @@ class ArrowToPandasConversion:
 
         assert isinstance(arr, (pa.Array, pa.ChunkedArray))
 
-        if df_for_struct and isinstance(spark_type, StructType):
+        if df_for_struct and isinstance(spark_type, (StructType, SqlObjectType)):
             import pyarrow.types as types
 
             assert types.is_struct(arr.type)

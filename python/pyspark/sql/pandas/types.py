@@ -54,6 +54,7 @@ from pyspark.sql.types import (
     MapType,
     NullType,
     ShortType,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -90,13 +91,23 @@ metadata_key = b"SPARK::metadata::json"
 # Spark Connect, which reconstructs the schema from the Arrow field rather than a passed schema).
 timestamp_nanos_precision_key = b"SPARK::timestampNanos::precision"
 
+# Should keep in line with org.apache.spark.sql.util.ArrowUtils.objectStructKey. An OBJECT is
+# an Arrow struct whose field has this key in its metadata.
+object_struct_key = b"SPARK::object::struct"
 
-def _with_timestamp_nanos_precision(
+
+def _with_type_tag(
     dt: DataType, metadata: Optional[Dict[bytes, bytes]]
 ) -> Optional[Dict[bytes, bytes]]:
-    """Merge the nanosecond-precision tag into an Arrow field's metadata for a nanosecond
-    timestamp type, mirroring the JVM's ``toPrecisionTaggedArrowField``; other types are
-    unchanged."""
+    """Merge the tag of a type that the Arrow type alone does not identify into the metadata of
+    its Arrow field: the precision of a nanosecond timestamp type, mirroring the JVM's
+    ``toPrecisionTaggedArrowField``, or the marker of an OBJECT. Other types are unchanged."""
+    if isinstance(dt, UserDefinedType):
+        return _with_type_tag(dt.sqlType(), metadata)
+    if isinstance(dt, SqlObjectType):
+        merged = dict(metadata) if metadata else {}
+        merged[object_struct_key] = b"true"
+        return merged
     if isinstance(dt, AnyTimestampNanoType):
         merged = dict(metadata) if metadata else {}
         merged[timestamp_nanos_precision_key] = str(dt.precision).encode("utf-8")
@@ -282,7 +293,7 @@ def to_arrow_type(
                 prefers_large_types=prefers_large_types,
             ),
             nullable=dt.containsNull,
-            metadata=_with_timestamp_nanos_precision(dt.elementType, None),
+            metadata=_with_type_tag(dt.elementType, None),
         )
         arrow_type = pa.list_(field)
     elif isinstance(dt, MapType):
@@ -295,7 +306,7 @@ def to_arrow_type(
                 prefers_large_types=prefers_large_types,
             ),
             nullable=False,
-            metadata=_with_timestamp_nanos_precision(dt.keyType, None),
+            metadata=_with_type_tag(dt.keyType, None),
         )
         value_field = pa.field(
             "value",
@@ -306,10 +317,10 @@ def to_arrow_type(
                 prefers_large_types=prefers_large_types,
             ),
             nullable=dt.valueContainsNull,
-            metadata=_with_timestamp_nanos_precision(dt.valueType, None),
+            metadata=_with_type_tag(dt.valueType, None),
         )
         arrow_type = pa.map_(key_field, value_field)
-    elif isinstance(dt, StructType):
+    elif isinstance(dt, (StructType, SqlObjectType)):
         field_names = dt.names
         if error_on_duplicated_field_names_in_struct and len(set(field_names)) != len(field_names):
             raise UnsupportedOperationException(
@@ -326,9 +337,7 @@ def to_arrow_type(
                     prefers_large_types=prefers_large_types,
                 ),
                 nullable=field.nullable,
-                metadata=_with_timestamp_nanos_precision(
-                    field.dataType, to_arrow_metadata(field.metadata)
-                ),
+                metadata=_with_type_tag(field.dataType, to_arrow_metadata(field.metadata)),
             )
             for field in dt
         ]
@@ -435,9 +444,7 @@ def to_arrow_schema(
                 prefers_large_types=prefers_large_types,
             ),
             nullable=field.nullable,
-            metadata=_with_timestamp_nanos_precision(
-                field.dataType, to_arrow_metadata(field.metadata)
-            ),
+            metadata=_with_type_tag(field.dataType, to_arrow_metadata(field.metadata)),
         )
         for field in schema
     ]
@@ -622,23 +629,23 @@ def from_arrow_type(
         spark_type = YearMonthIntervalType()
     elif types.is_list(at):
         spark_type = ArrayType(
-            elementType=from_arrow_type(at.value_type, prefer_timestamp_ntz),
+            elementType=_from_arrow_field_type(at.value_field, prefer_timestamp_ntz),
             containsNull=at.value_field.nullable,
         )
     elif types.is_fixed_size_list(at):
         spark_type = ArrayType(
-            elementType=from_arrow_type(at.value_type, prefer_timestamp_ntz),
+            elementType=_from_arrow_field_type(at.value_field, prefer_timestamp_ntz),
             containsNull=at.value_field.nullable,
         )
     elif types.is_large_list(at):
         spark_type = ArrayType(
-            elementType=from_arrow_type(at.value_type, prefer_timestamp_ntz),
+            elementType=_from_arrow_field_type(at.value_field, prefer_timestamp_ntz),
             containsNull=at.value_field.nullable,
         )
     elif types.is_map(at):
         spark_type = MapType(
-            keyType=from_arrow_type(at.key_type, prefer_timestamp_ntz),
-            valueType=from_arrow_type(at.item_type, prefer_timestamp_ntz),
+            keyType=_from_arrow_field_type(at.key_field, prefer_timestamp_ntz),
+            valueType=_from_arrow_field_type(at.item_field, prefer_timestamp_ntz),
             valueContainsNull=at.item_field.nullable,
         )
     elif types.is_struct(at):
@@ -662,7 +669,7 @@ def from_arrow_type(
             [
                 StructField(
                     field.name,
-                    from_arrow_type(field.type, prefer_timestamp_ntz),
+                    _from_arrow_field_type(field, prefer_timestamp_ntz),
                     nullable=field.nullable,
                     metadata=from_arrow_metadata(field.metadata),
                 )
@@ -681,6 +688,19 @@ def from_arrow_type(
     return spark_type
 
 
+def _from_arrow_field_type(field: "pa.Field", prefer_timestamp_ntz: bool = True) -> DataType:
+    """Convert the type of an Arrow field to Spark data type. A struct with the marker of an
+    OBJECT in the metadata of its field is an OBJECT."""
+    spark_type = from_arrow_type(field.type, prefer_timestamp_ntz)
+    if (
+        isinstance(spark_type, StructType)
+        and field.metadata is not None
+        and field.metadata.get(object_struct_key) == b"true"
+    ):
+        return SqlObjectType(spark_type.fields)
+    return spark_type
+
+
 def from_arrow_schema(
     arrow_schema: "pa.Schema",
     prefer_timestamp_ntz: bool = True,
@@ -690,7 +710,7 @@ def from_arrow_schema(
         [
             StructField(
                 field.name,
-                from_arrow_type(field.type, prefer_timestamp_ntz),
+                _from_arrow_field_type(field, prefer_timestamp_ntz),
                 nullable=field.nullable,
                 metadata=from_arrow_metadata(field.metadata),
             )
@@ -1329,7 +1349,7 @@ def _create_converter_to_pandas(
 
             return convert_map
 
-        elif isinstance(dt, StructType):
+        elif isinstance(dt, (StructType, SqlObjectType)):
             assert _struct_in_pandas is not None
 
             field_names = dt.names
@@ -1725,7 +1745,7 @@ def _create_converter_from_pandas(
 
             return convert_map
 
-        elif isinstance(dt, StructType):
+        elif isinstance(dt, (StructType, SqlObjectType)):
             field_names = dt.names
 
             if error_on_duplicated_field_names and len(set(field_names)) != len(field_names):
@@ -1943,10 +1963,10 @@ def _dedup_names(names: List[str]) -> List[str]:
 
 
 def _deduplicate_field_names(dt: DataType) -> DataType:
-    if isinstance(dt, StructType):
+    if isinstance(dt, (StructType, SqlObjectType)):
         dedup_field_names = _dedup_names(dt.names)
 
-        return StructType(
+        return type(dt)(
             [
                 StructField(
                     dedup_field_names[i],

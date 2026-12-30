@@ -232,6 +232,7 @@ object TypeUtils extends QueryErrorsBase {
 
   private[sql] def failIfPythonTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
     checkPreviewTypes(dataType, conf)
+    checkObjectTypes(dataType, conf)
   }
 
   def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit = {

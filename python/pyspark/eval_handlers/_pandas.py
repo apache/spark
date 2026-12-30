@@ -58,7 +58,7 @@ from pyspark.sql.pandas.utils import (
     require_minimum_pandas_version,
     require_minimum_pyarrow_version,
 )
-from pyspark.sql.types import BinaryType, StringType, StructField, StructType
+from pyspark.sql.types import BinaryType, SqlObjectType, StringType, StructField, StructType
 from pyspark.util import PythonEvalType, fail_on_stopiteration
 
 if TYPE_CHECKING:
@@ -115,7 +115,7 @@ class PandasScalarUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
                 if not hasattr(result, "__len__"):
                     pd_type = (
                         "pandas.DataFrame"
-                        if isinstance(return_type, StructType)
+                        if isinstance(return_type, (StructType, SqlObjectType))
                         else "pandas.Series"
                     )
                     raise PySparkTypeError(
@@ -124,7 +124,9 @@ class PandasScalarUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
                     )
                 verify_result_row_count(len(result), num_rows)
                 # struct_in_pandas="dict": UDF must return a DataFrame for struct types.
-                if isinstance(return_type, StructType) and not isinstance(result, pd.DataFrame):
+                if isinstance(return_type, (StructType, SqlObjectType)) and not isinstance(
+                    result, pd.DataFrame
+                ):
                     raise PySparkValueError(
                         "Invalid return type. Please make sure that the UDF returns a "
                         "pandas.DataFrame when the specified return type is StructType."
@@ -166,7 +168,7 @@ class PandasScalarIterUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
         self._return_schema = StructType([StructField("_0", self._udf_desc.return_type)])
         self._expected_iter_type = (
             Iterator[pd.DataFrame]
-            if isinstance(self._udf_desc.return_type, StructType)
+            if isinstance(self._udf_desc.return_type, (StructType, SqlObjectType))
             else Iterator[pd.Series]
         )
 

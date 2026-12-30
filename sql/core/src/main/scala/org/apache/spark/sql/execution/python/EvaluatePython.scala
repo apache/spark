@@ -56,7 +56,7 @@ object EvaluatePython {
     case ArrayType(elementType, _) => typeCarriesTimestampNanos(elementType)
     case MapType(keyType, valueType, _) =>
       typeCarriesTimestampNanos(keyType) || typeCarriesTimestampNanos(valueType)
-    case StructType(fields) => fields.exists(f => typeCarriesTimestampNanos(f.dataType))
+    case StructLike(fields) => fields.exists(f => typeCarriesTimestampNanos(f.dataType))
     case udt: UserDefinedType[_] => typeCarriesTimestampNanos(udt.sqlType)
     case _ => false
   }
@@ -64,7 +64,7 @@ object EvaluatePython {
   private def needConversionInPythonDefault(dt: DataType): Boolean = dt match {
     case DateType | TimestampType | TimestampNTZType | VariantType | _: DayTimeIntervalType
          | _: GeometryType | _: GeographyType | _: FileType => true
-    case _: StructType => true
+    case StructLike(_) => true
     case _: UserDefinedType[_] => true
     case ArrayType(elementType, _) => needConversionInPython(elementType)
     case MapType(keyType, valueType, _) =>
@@ -106,6 +106,10 @@ object EvaluatePython {
           i += 1
         }
         new GenericRowWithSchema(values, struct)
+
+      // `toStructType` is always the same object, which `RowPickler` needs for the memoization.
+      case (row: InternalRow, obj: SqlObjectType) =>
+        toJava(row, obj.toStructType, binaryAsBytes, sizeAcc)
 
       case (a: ArrayData, array: ArrayType) =>
         sizeAcc.foreach(_.add(PickledSizeAccumulator.PER_VALUE_OVERHEAD))
@@ -290,7 +294,7 @@ object EvaluatePython {
             (value: Any) => valueFromJava(value))
       }
 
-    case StructType(fields) =>
+    case StructLike(fields) =>
       val fieldsFromJava = fields.map(f => makeFromJava(f.dataType))
 
       (obj: Any) => nullSafeConvert(obj) {

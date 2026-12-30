@@ -290,6 +290,24 @@ class TypeUtilsSuite extends SparkFunSuite with SQLHelper {
     }
   }
 
+  test("SPARK-63468: Python schema validation checks OBJECT") {
+    val obj = SqlObjectType(Array(StructField("a", IntegerType), StructField("A", IntegerType)))
+    val udt = new PythonUserDefinedType(ArrayType(obj), "test.Objects", "")
+    Seq(obj, ArrayType(obj), MapType(StringType, obj), udt).foreach { dt =>
+      val schema = new StructType().add("o", dt)
+      val conf = new SQLConf
+      conf.setConf(SQLConf.OBJECT_TYPE_ENABLED, false)
+      val disabled = intercept[SparkThrowable](TypeUtils.failIfPythonTypeDisabled(schema, conf))
+      assert(disabled.getCondition === "FEATURE_NOT_ENABLED")
+      conf.setConf(SQLConf.OBJECT_TYPE_ENABLED, true)
+      conf.setConf(SQLConf.CASE_SENSITIVE, true)
+      TypeUtils.failIfPythonTypeDisabled(schema, conf)
+      conf.setConf(SQLConf.CASE_SENSITIVE, false)
+      val duplicate = intercept[SparkThrowable](TypeUtils.failIfPythonTypeDisabled(schema, conf))
+      assert(duplicate.getCondition === "OBJECT_DUPLICATE_ATTRIBUTE")
+    }
+  }
+
   test("SPARK-62609: UUID arguments and results force pickle independently of UDT fallback") {
     val storage = new PythonUserDefinedType(ArrayType(UuidType), "test.UUIDs", "")
     val other = new PythonUserDefinedType(StringType, "test.String", "")

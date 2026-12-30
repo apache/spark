@@ -75,6 +75,7 @@ from pyspark.sql.types import (
     LongType,
     MapType,
     ShortType,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -334,7 +335,7 @@ def _pickled_result_coercer(data_type: DataType) -> Callable[[Any], Any]:
 
         return coerce_map
 
-    if isinstance(data_type, StructType):
+    if isinstance(data_type, (StructType, SqlObjectType)):
         field_names = data_type.fieldNames()
         coerce_fields = [_pickled_result_coercer(f.dataType) for f in data_type.fields]
 
@@ -814,7 +815,11 @@ class PandasScalarElementwiseUDFHandler(_PandasElementwiseUDFHandler, _ScalarEle
         import pandas as pd
 
         if not hasattr(result, "__len__"):
-            pd_type = "pandas.DataFrame" if isinstance(return_type, StructType) else "pandas.Series"
+            pd_type = (
+                "pandas.DataFrame"
+                if isinstance(return_type, (StructType, SqlObjectType))
+                else "pandas.Series"
+            )
             raise PySparkTypeError(
                 errorClass="UDF_RETURN_TYPE",
                 messageParameters={
@@ -823,7 +828,9 @@ class PandasScalarElementwiseUDFHandler(_PandasElementwiseUDFHandler, _ScalarEle
                 },
             )
         # struct return type must be a DataFrame (matches the base pandas path).
-        if isinstance(return_type, StructType) and not isinstance(result, pd.DataFrame):
+        if isinstance(return_type, (StructType, SqlObjectType)) and not isinstance(
+            result, pd.DataFrame
+        ):
             raise PySparkValueError(
                 "Invalid return type. Please make sure that the UDF returns a "
                 "pandas.DataFrame when the specified return type is StructType."
@@ -993,7 +1000,7 @@ class PandasScalarIterElementwiseUDFHandler(
 
         pandas_iter_type = (
             Iterator[pd.DataFrame]
-            if isinstance(self._udf_desc.return_type, StructType)
+            if isinstance(self._udf_desc.return_type, (StructType, SqlObjectType))
             else Iterator[pd.Series]
         )
         return verify_return_type(results, pandas_iter_type)

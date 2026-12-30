@@ -44,6 +44,7 @@ from pyspark.sql.types import (
     DataType,
     FileType,
     MapType,
+    SqlObjectType,
     StringType,
     StructType,
     TimestampType,
@@ -282,7 +283,7 @@ def _convert_arrow_table_to_pandas(
     # Handle legacy struct handling mode
     error_on_duplicated_field_names = False
     if struct_handling_mode == "legacy" and any(
-        _has_type(f.dataType, StructType) for f in schema.fields
+        _has_type(f.dataType, (StructType, SqlObjectType)) for f in schema.fields
     ):
         error_on_duplicated_field_names = True
         struct_handling_mode = "dict"
@@ -768,7 +769,7 @@ class SparkConversionMixin:
 
                             return convert_map
 
-                        elif isinstance(dt, StructType):
+                        elif isinstance(dt, (StructType, SqlObjectType)):
                             field_names = dt.names
                             dedup_field_names = _dedup_names(field_names)
                             field_convs = [
@@ -1089,8 +1090,8 @@ class SparkConversionMixin:
         from pyspark.sql.pandas.serializers import ArrowStreamSerializer
         from pyspark.sql.pandas.types import (
             _check_arrow_table_timestamps_localize,
+            _from_arrow_field_type,
             from_arrow_schema,
-            from_arrow_type,
             to_arrow_schema,
         )
         from pyspark.sql.pandas.utils import require_minimum_pyarrow_version
@@ -1105,7 +1106,7 @@ class SparkConversionMixin:
             for name, field in zip(schema, arrow_schema):
                 struct.add(
                     name,
-                    from_arrow_type(field.type, prefer_timestamp_ntz),
+                    _from_arrow_field_type(field, prefer_timestamp_ntz),
                     nullable=field.nullable,
                 )
             schema = struct
