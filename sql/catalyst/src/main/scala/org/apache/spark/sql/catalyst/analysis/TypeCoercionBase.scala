@@ -354,10 +354,11 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
 
     /**
      * The metadata to keep on the cast of a column. A cast of a column with an OBJECT that changes
-     * only nullability keeps all metadata. A STRUCT column that differs only in nullability gets no
-     * cast, and so keeps its metadata, too, unless another column needs a wider type: then it gets
-     * a cast that keeps only what `Union.coercionCastMetadata` returns. A cast that also changes
-     * the type of an OBJECT attribute is like the one of a STRUCT.
+     * only what `Union.areTypesCompatible` ignores, which is nullability, the names of STRUCT
+     * fields and the metadata of fields, keeps all metadata. Any other cast, such as the one of a
+     * STRUCT column that differs only in nullability when another column needs a wider type, keeps
+     * what `Union.coercionCastMetadata` returns for a UNION or the union of a recursive CTE, and
+     * no metadata for INTERSECT and EXCEPT.
      */
     private[analysis] def castMetadata(
         column: Attribute,
