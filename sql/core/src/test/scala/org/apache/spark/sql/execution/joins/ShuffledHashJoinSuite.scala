@@ -26,7 +26,7 @@ import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.LocalSparkSession.withSparkSession
 import org.apache.spark.sql.catalyst.{InternalRow, SQLConfHelper}
 import org.apache.spark.sql.catalyst.expressions.{
-  Alias, AttributeReference, BoundReference, Literal, Remainder}
+  Add, Alias, AttributeReference, BoundReference, IntegralDivide, Literal, Remainder}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftAnti, LeftOuter, LeftSemi}
@@ -268,6 +268,64 @@ class ShuffledHashJoinSuite extends SparkFunSuite
           assert(run(join(probe, scan(InternalRow(1L)), LeftSemi)) == Seq(Row(1L)))
           assert(run(join(probe, scan(), LeftAnti)) == Seq(Row(1L)))
           assert(run(join(probe, scan(), LeftOuter)) == Seq(Row(1L, null)))
+        }
+      }
+    }
+
+    test("SPARK-63062: drain chained shuffled hash join without evaluating throwing " +
+        s"projection (codegen=$codegen)") {
+      withPipelinedSession("chained-shj-projection", aqe = false, channelBatchSize = 2,
+          channelQueueCapacity = 1) { _ =>
+        withSQLConf(
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+            SQLConf.CODEGEN_FALLBACK.key -> "false",
+            SQLConf.ANSI_ENABLED.key -> "true") {
+          val rows = (1L to 100L).map(i => InternalRow(i))
+          for (kind <- Seq(Inner, LeftSemi)) {
+            val lowerProbe = ShuffleExchangeExec(SinglePartition, scan(rows: _*), pipelined = true)
+            val lowerBuild = ShuffleExchangeExec(
+              SinglePartition, scan(rows.take(4): _*), pipelined = true)
+            val lower = join(lowerProbe, lowerBuild, Inner)
+            val bad = Alias(IntegralDivide(Literal(1L), Literal(0L)), "bad")()
+            val projected = ProjectExec(Seq(lower.output.head, bad), lower)
+            assert(run(join(projected, scan(), kind)).isEmpty)
+            assert(lowerProbe.longMetric("recordsRead").value == rows.size)
+            assert(lowerBuild.longMetric("recordsRead").value == 4)
+          }
+
+          // Non-empty upper build must still evaluate the projection between the joins.
+          val lowerProbe = ShuffleExchangeExec(SinglePartition, scan(rows: _*), pipelined = true)
+          val lowerBuild = ShuffleExchangeExec(
+            SinglePartition, scan(rows.take(4): _*), pipelined = true)
+          val lower = join(lowerProbe, lowerBuild, Inner)
+          val bad = Alias(IntegralDivide(Literal(1L), Literal(0L)), "bad")()
+          val projected = ProjectExec(Seq(lower.output.head, bad), lower)
+          val err = intercept[Exception] {
+            run(join(projected, scan(InternalRow(1L)), Inner))
+          }
+          assert(Iterator.iterate[Throwable](err)(_.getCause).takeWhile(_ != null)
+            .exists(_.isInstanceOf[ArithmeticException]))
+
+          // Preserved outer join with empty upper build must evaluate the intervening projection.
+          val outerProbe = ShuffleExchangeExec(SinglePartition, scan(rows: _*), pipelined = true)
+          val outerLowerBuild = ShuffleExchangeExec(
+            SinglePartition, scan(rows.take(2): _*), pipelined = true)
+          val outerLower = join(outerProbe, outerLowerBuild, Inner)
+          val plusTen = Alias(Add(outerLower.output.head, Literal(10L)), "v")()
+          val outerProjected = ProjectExec(Seq(plusTen), outerLower)
+          assert(run(join(outerProjected, scan(), LeftOuter)) ==
+            Seq(Row(11L, null), Row(12L, null)))
+
+          // Non-pipelined lower probe needs no draining at all when the upper build is empty.
+          val scanProbe = scan(InternalRow(1L), InternalRow(2L))
+          val scanLowerBuild = ShuffleExchangeExec(
+            SinglePartition, scan(InternalRow(1L)), pipelined = true)
+          val scanLower = join(scanProbe, scanLowerBuild, Inner)
+          val scanBad = Alias(IntegralDivide(Literal(1L), Literal(0L)), "bad")()
+          val scanProjected = ProjectExec(Seq(scanLower.output.head, scanBad), scanLower)
+          assert(run(join(scanProjected, scan(), Inner)).isEmpty)
+          assert(scanLowerBuild.longMetric("recordsRead").value == 1)
+          assert(scanProbe.longMetric("numOutputRows").value == 0)
         }
       }
     }

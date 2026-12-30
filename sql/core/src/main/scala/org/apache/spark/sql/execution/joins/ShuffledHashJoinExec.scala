@@ -20,7 +20,7 @@ package org.apache.spark.sql.execution.joins
 import java.util.concurrent.TimeUnit._
 
 import org.apache.spark.{Partition, TaskContext}
-import org.apache.spark.rdd.RDD
+import org.apache.spark.rdd.{RDD, ZippedPartitionsPartition}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen._
@@ -138,12 +138,27 @@ case class ShuffledHashJoinExec private (
     val input = streamedPlan.execute()
     if (!canSkipProbeOnEmptyBuild) return input
 
+    def sameSplit(left: Partition, right: Partition): Boolean = (left, right) match {
+      case (l, r) if l eq r => true
+      case (l: ZippedPartitionsPartition, r: ZippedPartitionsPartition) =>
+        l.index == r.index && l.partitions.length == r.partitions.length &&
+          l.partitions.indices.forall(i => sameSplit(l.partitions(i), r.partitions(i)))
+      case _ => false
+    }
+
+    def sameSplits(left: Array[Partition], right: Array[Partition]): Boolean = {
+      (left eq right) || (left.length == right.length &&
+        left.indices.forall(i => sameSplit(left(i), right(i))))
+    }
+
     // Adapters alone can be drained as usual. A projection or filter, including one in a
     // separate generated stage, must not run just to acknowledge an unused shuffle input.
     def rawInput(plan: SparkPlan, bypass: Boolean): Option[RDD[InternalRow]] = plan match {
       case s: ShuffleExchangeExec if s.pipelined && bypass => Some(s.execute())
       case s: ShuffleQueryStageExec => rawInput(s.shuffle, bypass)
       case _: Exchange => None
+      case j: ShuffledHashJoinExec if bypass && readsPipelinedShuffle(j.streamedPlan) =>
+        Some(j.execute())
       case _: InputAdapter | _: WholeStageCodegenExec | _: ColumnarToRowExec |
           _: RowToColumnarExec => rawInput(plan.children.head, bypass)
       case p if p.children.size == 1 => rawInput(p.children.head, bypass = true)
@@ -151,9 +166,9 @@ case class ShuffledHashJoinExec private (
     }
 
     rawInput(streamedPlan, bypass = false) match {
-      // Map-partition operators pass through the exact same splits. Never infer a reducer
-      // from the task index (e.g. after coalescing or a partition remapping).
-      case Some(raw) if raw.partitions eq input.partitions => new ProbeRDD(input, raw)
+      // Map-partition and zipped join operators preserve the exact leaf splits. Never infer a
+      // reducer from the task index (e.g. after coalescing or a partition remapping).
+      case Some(raw) if sameSplits(raw.partitions, input.partitions) => new ProbeRDD(input, raw)
       case _ => input
     }
   }
@@ -431,7 +446,7 @@ case class ShuffledHashJoinExec private (
     HashedRelationInfo(buildRelationTerm, keyIsUnique = false, isEmpty = false)
   }
 
-  override def doProduce(ctx: CodegenContext): String = {
+  override def doProduce(ctx: CodegenContext): String = try {
     // Specialize `doProduce` code for full outer join and build-side outer join,
     // because we need to iterate streamed and build side separately.
     val specializedProduce = joinType match {
@@ -452,9 +467,11 @@ case class ShuffledHashJoinExec private (
       } else {
         ""
       }
+      val relationTerm = buildRelationTerm
+      require(relationTerm != null)
       // Guard only this producer: a fused parent may still have work after its input ends.
       return s"""
-         |if ($buildRelationTerm != ${EmptyHashedRelation.getClass.getName}.MODULE$$) {
+         |if ($relationTerm != ${EmptyHashedRelation.getClass.getName}.MODULE$$) {
          |  $probe
          |} $drain
        """.stripMargin
@@ -525,6 +542,8 @@ case class ShuffledHashJoinExec private (
        |  $joinWithNonUniqueKey
        |}
      """.stripMargin
+  } finally {
+    buildRelationTerm = null
   }
 
   /**
