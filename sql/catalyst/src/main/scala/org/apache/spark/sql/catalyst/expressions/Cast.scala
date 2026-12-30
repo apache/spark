@@ -2638,22 +2638,37 @@ case class Cast(
     val castFuncs: Array[(Any) => Any] = fromTypes.zip(to.fields).map {
       case (fromType, toField) => cast(fromType, toField.dataType, toField.nullable)
     }
-    // TODO: Could be faster?
-    buildCast[InternalRow](_, row => {
-      val newRow = new GenericInternalRow(ordinals.length)
-      var i = 0
-      while (i < ordinals.length) {
-        val ordinal = ordinals(i)
-        newRow.update(i,
-          if (ordinal < 0 || row.isNullAt(ordinal)) {
-            null
-          } else {
-            castFuncs(i)(row.get(ordinal, fromTypes(i)))
-          })
-        i += 1
-      }
-      newRow
-    })
+    if (ordinals.contains(-1)) {
+      // Only ADD FIELDS gets here, so that no other cast checks the ordinals for each row.
+      buildCast[InternalRow](_, row => {
+        val newRow = new GenericInternalRow(ordinals.length)
+        var i = 0
+        while (i < ordinals.length) {
+          val ordinal = ordinals(i)
+          newRow.update(i,
+            if (ordinal < 0 || row.isNullAt(ordinal)) {
+              null
+            } else {
+              castFuncs(i)(row.get(ordinal, fromTypes(i)))
+            })
+          i += 1
+        }
+        newRow
+      })
+    } else {
+      // TODO: Could be faster?
+      buildCast[InternalRow](_, row => {
+        val newRow = new GenericInternalRow(ordinals.length)
+        var i = 0
+        while (i < ordinals.length) {
+          val ordinal = ordinals(i)
+          newRow.update(i,
+            if (row.isNullAt(ordinal)) null else castFuncs(i)(row.get(ordinal, fromTypes(i))))
+          i += 1
+        }
+        newRow
+      })
+    }
   }
 
   private def castInternal(from: DataType, to: DataType): Any => Any = {

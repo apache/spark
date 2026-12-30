@@ -1079,7 +1079,8 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           "CAST(named_struct('a', 1, 'A', 2) AS OBJECT<a INT, b INT, c INT> ADD FIELDS)",
           "CAST(object('a', 1, 'b', 2) AS OBJECT<a INT, c INT NOT NULL> ADD FIELDS)",
           "CAST(object('a', nullif(1, 2)) AS OBJECT<a INT NOT NULL, b INT> ADD FIELDS)",
-          // Without the modifier, it is not the reason that a new attribute is NOT NULL.
+          // Without the modifier, the cast fails because the source has no attribute `b`,
+          // not because `b` is NOT NULL.
           "CAST(object('a', 1) AS OBJECT<a INT, b INT NOT NULL>)",
           "CAST(object('a', array(1)) AS OBJECT<a INT, b INT> ADD FIELDS)",
           "CAST(object('s', named_struct('a', 1)) AS OBJECT<s STRUCT<a: INT, b: INT>> ADD FIELDS)",
