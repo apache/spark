@@ -1107,11 +1107,11 @@ class LocIndexer(LocIndexerLike):
 
             return reduce(lambda x, y: x & y, conds), None, None
         else:
-            from pyspark.sql.types import ArrayType, StructType
+            from pyspark.sql.types import ArrayType, SqlObjectType, StructType
 
             index = self._psdf_or_psser.index
             data_type = index.to_series().spark.data_type
-            if isinstance(data_type, StructType):
+            if isinstance(data_type, (StructType, SqlObjectType)):
                 index_data_type = [f.dataType for f in data_type]  # type: ignore[assignment]
             elif isinstance(data_type, ArrayType):
                 index_data_type = [  # type: ignore[assignment]

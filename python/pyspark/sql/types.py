@@ -2360,8 +2360,10 @@ class SqlObjectType(DataType):
         return len(self._struct)
 
     def __getitem__(self, key: Union[str, int]) -> StructField:
-        """Access an attribute by name or position."""
-        return self._struct[key]
+        """Access attributes by name, position or slice."""
+        result = self._struct[key]
+        # A slice of a StructType is a StructType.
+        return SqlObjectType(result.fields) if isinstance(result, StructType) else result
 
     def fieldNames(self) -> List[str]:
         """Returns all attribute names in a list."""
@@ -3398,9 +3400,7 @@ def _parse_datatype_json_value(  # type: ignore[return]
                     remainingCharVarcharPaths,
                     inStructField,
                 )
-            elif complex_type is SqlObjectType:
-                return SqlObjectType.fromJson(json_value)
-            return StructType.fromJson(json_value)
+            return complex_type.fromJson(json_value)
         elif tpe == "vector":
             if json_value.keys() != {"type", "elementType", "dimension"} or not isinstance(
                 json_value["elementType"], str

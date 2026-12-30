@@ -100,6 +100,7 @@ from pyspark.sql.types import (
     LongType,
     NumericType,
     ShortType,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -3849,7 +3850,9 @@ def json_normalize(
 
     index_spark_column_names = internal.index_spark_column_names
 
-    def flatten_schema(schema: StructType, prefix: str = "") -> Tuple[List[str], List[str]]:
+    def flatten_schema(
+        schema: Union[StructType, SqlObjectType], prefix: str = ""
+    ) -> Tuple[List[str], List[str]]:
         """
         Recursively flattens a nested schema and returns a list of columns and aliases.
         """
@@ -3860,7 +3863,7 @@ def json_normalize(
             if field_name not in index_spark_column_names + [NATURAL_ORDER_COLUMN_NAME]:
                 name = f"{prefix}.{field_name}" if prefix else field_name
                 alias = f"{prefix}{sep}{field_name}" if prefix else field_name
-                if isinstance(field.dataType, StructType):
+                if isinstance(field.dataType, (StructType, SqlObjectType)):
                     subfields, subaliases = flatten_schema(field.dataType, prefix=name)
                     fields += subfields
                     aliases += subaliases

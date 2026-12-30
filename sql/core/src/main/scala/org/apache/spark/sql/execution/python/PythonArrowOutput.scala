@@ -53,7 +53,7 @@ private[python] object PythonArrowOutput {
     }
   }
 
-  private def objectsAsStructs(dataType: DataType): DataType = dataType.transformRecursively {
+  def objectsAsStructs(dataType: DataType): DataType = dataType.transformRecursively {
     case SqlObjectType(fields) =>
       StructType(fields.map(f => f.copy(dataType = objectsAsStructs(f.dataType))))
   }

@@ -3402,9 +3402,119 @@ class TypesTestsMixin:
                         [Row(o=plus_one, arr=[plus_one, None]), Row(o=None, arr=None)],
                     )
 
-        with self.sql_conf({"spark.sql.objectType.enabled": False}):
-            with self.assertRaisesRegex(Exception, "FEATURE_NOT_ENABLED"):
-                self.spark.range(1).select(F.udf(lambda _: value, obj)("id")).collect()
+    def test_object_type_checks_of_function_results(self):
+        # The checks do not depend on the flags of the other types that are checked there.
+        other_flags = [f"spark.sql.{t}Type.enabled" for t in ("file", "vector", "uuid")]
+        fields = [StructField("a", IntegerType()), StructField("A", IntegerType())]
+
+        class Udtf:
+            def eval(self):
+                yield ((1, 2),)
+
+        def row_schema(obj):
+            return StructType([StructField("o", obj)])
+
+        df = self.spark.range(1)
+        functions = {
+            "udf": lambda obj: df.select(F.udf(lambda _: (1, 2), obj)("id")),
+            "udf array": lambda obj: df.select(F.udf(lambda _: [(1, 2)], ArrayType(obj))("id")),
+            "udtf": lambda obj: F.udtf(Udtf, returnType=row_schema(obj))(),
+        }
+        if have_pandas and have_pyarrow:
+            functions.update(
+                {
+                    "arrow udf": lambda obj: df.select(
+                        F.udf(lambda _: (1, 2), obj, useArrow=True)("id")
+                    ),
+                    "mapInPandas": lambda obj: df.mapInPandas(lambda it: it, row_schema(obj)),
+                    "applyInPandas": lambda obj: df.groupBy("id").applyInPandas(
+                        lambda pdf: pdf, row_schema(obj)
+                    ),
+                }
+            )
+
+        for others in (True, False):
+            conf = {flag: others for flag in other_flags}
+            for enabled, dt, condition in (
+                (False, SqlObjectType(fields[:1]), "FEATURE_NOT_ENABLED"),
+                (True, SqlObjectType(fields), "OBJECT_DUPLICATE_ATTRIBUTE"),
+            ):
+                conf["spark.sql.objectType.enabled"] = enabled
+                conf["spark.sql.caseSensitive"] = False
+                with self.sql_conf(conf):
+                    for name, function in functions.items():
+                        with (
+                            self.subTest(others=others, condition=condition, name=name),
+                            self.assertRaisesRegex(Exception, condition),
+                        ):
+                            function(dt).collect()
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow, "Pandas and PyArrow are required to run the test"
+    )
+    def test_object_type_map_and_grouped_functions(self):
+        import pyarrow as pa
+
+        obj = SqlObjectType([StructField("a", IntegerType()), StructField("b", StringType())])
+        schema = StructType(
+            [
+                StructField("k", IntegerType()),
+                StructField("o", obj),
+                StructField("arr", ArrayType(obj)),
+            ]
+        )
+        rows = [Row(k=1, o=Row(a=1, b="x"), arr=[Row(a=2, b="y")]), Row(k=2, o=None, arr=None)]
+
+        def without_marker(t):
+            # The type of a string depends on `useLargeVarTypes`.
+            string = t.schema.field("o").type.field("b").type
+            struct = pa.struct([("a", pa.int32()), ("b", string)])
+            target = pa.schema([("k", pa.int32()), ("o", struct), ("arr", pa.list_(struct))])
+            columns = [pa.array(t.column(f.name).to_pylist(), f.type) for f in target]
+            return type(t).from_arrays(columns, schema=target)
+
+        def same(value):
+            return value
+
+        def map_without_marker(batches):
+            for batch in batches:
+                yield without_marker(batch)
+
+        for large in (False, True):
+            confs = {
+                "spark.sql.objectType.enabled": True,
+                "spark.sql.execution.arrow.useLargeVarTypes": large,
+            }
+            with self.sql_conf(confs):
+                df = self.spark.createDataFrame(rows, schema)
+                grouped = df.groupBy("k")
+                for name, result in {
+                    "mapInPandas": df.mapInPandas(same, schema),
+                    "mapInArrow": df.mapInArrow(same, schema),
+                    "mapInArrow without the marker": df.mapInArrow(map_without_marker, schema),
+                    "applyInPandas": grouped.applyInPandas(same, schema),
+                    "applyInArrow": grouped.applyInArrow(same, schema),
+                    "applyInArrow without the marker": grouped.applyInArrow(without_marker, schema),
+                    "cogroup": grouped.cogroup(grouped).applyInArrow(lambda a, _: a, schema),
+                }.items():
+                    with self.subTest(name=name, large=large):
+                        self.assertEqual(result.schema, schema)
+                        self.assertEqual(sorted(result.collect(), key=lambda r: r.k), rows)
+
+    def test_object_type_in_udt(self):
+        value = self._object_value
+        schema = StructType([StructField("u", _ObjectStorage())])
+        data = [Row(u=_ObjectWrapper(value.a)), Row(u=None)]
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            df = self.spark.createDataFrame(data, schema)
+            self.assertEqual(df.schema, schema)
+            self.assertEqual(df.collect(), data)
+            self.assertEqual(df.select(F.udf(lambda u: u and u.a, "int")("u")).first()[0], value.a)
+        with (
+            self.sql_conf({"spark.sql.objectType.enabled": False}),
+            self.assertRaisesRegex(Exception, "FEATURE_NOT_ENABLED"),
+        ):
+            self.spark.createDataFrame(data, schema).collect()
 
     @unittest.skipIf(
         not have_pandas or not have_pyarrow, "Pandas and PyArrow are required to run the test"
@@ -4455,6 +4565,7 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
             (list(obj), len(obj), obj["b"], obj[0], obj.names),
             (fields, 2, fields[1], fields[0], ["a", "b"]),
         )
+        self.assertEqual(obj[1:], SqlObjectType(fields[1:]))
         self.assertIn("|    |-- a: integer", StructType([StructField("o", obj)]).treeString())
         for dt in (
             obj,
@@ -4463,6 +4574,12 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
             ArrayType(obj),
             MapType(StringType(), obj),
             StructType([StructField("o", obj)]),
+            SqlObjectType(
+                [
+                    StructField("s", StringType("UNICODE_CI")),
+                    StructField("v", ArrayType(VarcharType(3, "UTF8_LCASE"))),
+                ]
+            ),
         ):
             with self.subTest(dt=dt):
                 self.assertEqual(_parse_datatype_json_string(dt.json()), dt)
@@ -4918,6 +5035,32 @@ class DataTypeVerificationTests(unittest.TestCase, PySparkErrorTestUtils):
 class _Id:
     def __init__(self, value):
         self.value = value
+
+
+@dataclass
+class _ObjectWrapper:
+    a: int
+
+
+class _ObjectStorage(UserDefinedType):
+    """A UDT stored as an OBJECT."""
+
+    @classmethod
+    def sqlType(cls):
+        return SqlObjectType([StructField("a", IntegerType())])
+
+    @classmethod
+    def module(cls):
+        return __name__
+
+    def serialize(self, obj):
+        return None if obj is None else (obj.a,)
+
+    def deserialize(self, datum):
+        return _ObjectWrapper(datum[0])
+
+
+_ObjectWrapper.__UDT__ = _ObjectStorage()
 
 
 class _IdStorage(UserDefinedType):

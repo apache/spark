@@ -39,6 +39,7 @@ from pyspark.sql.types import (
     IntegerType,
     LongType,
     ShortType,
+    SqlObjectType,
     StringType,
     StructType,
 )
@@ -287,8 +288,8 @@ def _validate_and_transform_prediction_result(
 ) -> pd.DataFrame | pd.Series:
     """Validate numpy-based model predictions against the expected pandas_udf return_type and
     transforms the predictions into an equivalent pandas DataFrame or Series."""
-    if isinstance(return_type, StructType):
-        struct_rtype: StructType = return_type
+    if isinstance(return_type, (StructType, SqlObjectType)):
+        struct_rtype = return_type
         fieldNames = struct_rtype.names
         if isinstance(preds, dict):
             # dictionary of columns
