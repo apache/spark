@@ -941,7 +941,8 @@ object SQLConf {
       .internal()
       .doc("When true, the FILE data type is supported. This is a preview feature under " +
         "SPARK-59132 and may change in future releases. The default is false in production; " +
-        "tests enable it by default via Utils.isTesting. It also decides whether the Parquet " +
+        "tests enable it by default via Utils.isTesting. This setting does not gate the JVM " +
+        "FileRef I/O methods. It also decides whether the Parquet " +
         "data sources store FILE columns. For a Parquet table whose data schema holds a FILE, " +
         "V2 aggregate pushdown answers an aggregation from the file footers only when every " +
         "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. A cast of " +
@@ -968,9 +969,10 @@ object SQLConf {
         "non-equi join condition is evaluated for each pair of rows compared. The planner " +
         "estimates a read at the default size of a BINARY or STRING value, whatever the size " +
         "of the file, so a join can broadcast a side that projects one; reading the file after " +
-        "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter with " +
-        "such a cast over a local relation is evaluated by a job instead of on the driver. A " +
-        "filter that reads a file is not used to prune partitions, so such a filter on a " +
+        "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter over a " +
+        "local relation with such a cast or with a Scala or Java UDF whose arguments or result " +
+        "hold a FILE is evaluated by a job instead of on the driver. A filter that reads a " +
+        "file is not used to prune partitions, so such a filter on a " +
         "partition column scans every partition the other filters keep and is evaluated for " +
         "each row. A condition that reads a file is not used to turn an outer join into an " +
         "inner join. A runtime bloom filter is not built from a side whose filter or join key " +
@@ -10357,6 +10359,28 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN =
+    buildConf("spark.sql.optimizer.rewriteNestedSubqueriesAgainstOwningPlan.enabled")
+      .internal()
+      .doc("When true, an EXISTS or IN subquery nested in the correlated condition of another " +
+        "predicate subquery is rewritten against the plan that produces the attributes it " +
+        "references, which is the plan of the subquery it is nested in when it references only " +
+        "that one. One that references both plans is left in the join condition, or rejected " +
+        "when it is correlated or contains a correlated subquery; the NOT IN rewrite can leave " +
+        "one in its anti-join condition; " +
+        "one whose result can be unknown is rejected where that result is observable and it " +
+        "would otherwise be rewritten against the plan of the subquery it is nested in; and " +
+        "some nested IN subqueries keep their two-valued answer. When false, as " +
+        "before SPARK-59351, the EXISTS, NOT EXISTS and IN rewrites rewrite every such subquery " +
+        "against the outer plan, which can fail with an internal error when it references the " +
+        "plan of the subquery it is nested in; the NOT IN rewrite leaves such subqueries in its " +
+        "anti-join condition; and a subquery carried into the condition of an existence join is " +
+        "left there.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val EXCLUDE_SUBQUERY_EXP_REFS_FROM_REMOVE_REDUNDANT_ALIASES =
     buildConf("spark.sql.optimizer.excludeSubqueryRefsFromRemoveRedundantAliases.enabled")
       .internal()
@@ -10473,6 +10497,23 @@ object SQLConf {
         "optimizer folds the argument into a constant, as it does for a one-row subquery such " +
         "as (SELECT 5). When false, any subquery in an argument of a CALL statement fails the " +
         "analysis.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_RUN_CALL_DURING_ANALYSIS =
+    buildConf("spark.sql.legacy.runCallDuringAnalysis")
+      .internal()
+      .doc("When true (legacy behavior), the analysis of a CALL statement invokes the procedure " +
+        "and replaces the CALL with its result, so the analysis of the statement runs the " +
+        "procedure, except for EXPLAIN and parse_sql ANALYZE. When false, a CALL runs when the " +
+        "statement executes, once per statement, except that EXECUTE IMMEDIATE ... INTO runs " +
+        "its CALL during analysis, and a Spark Connect SCHEMA or TREE_STRING request runs an " +
+        "unexecuted CALL to report its columns. With either value, EXPLAIN does not run a " +
+        "CALL, except that a Spark Connect EXPLAIN of SQL with references whose root or a " +
+        "reference runs a command or SQL script runs the request with its CALLs, and a SQL " +
+        "script that a Spark Connect EXPLAIN runs runs a CALL that it assigns INTO variables.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

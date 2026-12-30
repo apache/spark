@@ -17,7 +17,9 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SparkConf, SparkNumberFormatException, SparkRuntimeException}
+import org.apache.spark.{SparkConf, SparkException, SparkNumberFormatException, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRowLevelOperationTableCatalog}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
@@ -175,9 +177,9 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           "CAST(object('a', 1) AS OBJECT<a INT, b INT>)",
           "CAST(object('o', object('a', 1)) AS OBJECT<o OBJECT<b INT>>)",
           "CAST(array(object('a', 1)) AS ARRAY<OBJECT<b INT>>)",
-          "CAST(object('a', 1) AS STRUCT<a: INT>)",
-          "CAST(named_struct('a', 1) AS OBJECT<a INT>)",
-          "CAST(object('o', named_struct('a', 1)) AS OBJECT<o OBJECT<a INT>>)",
+          "TRY_CAST(object('a', 1) AS STRUCT<a: INT>)",
+          "TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>)",
+          "TRY_CAST(object('o', named_struct('a', 1)) AS OBJECT<o OBJECT<a INT>>)",
           "TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>)").foreach { cast =>
           assertCastFails(s"SELECT $cast")
         }
@@ -207,6 +209,12 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       "CAST(object('a', id, 'b', id + 1) AS OBJECT<b BIGINT, a BIGINT>)" -> Row(2L, 1L),
       "CAST(object('t', TIMESTAMP'2026-01-02 03:04:05', 'd', id) AS OBJECT<d INT, t STRING>)" ->
         Row(1, "2026-01-02 03:04:05"))
+    checkInAllModes(
+      queries, "(SELECT id, object('a', id, 'b', string(id + 1)) AS o FROM range(1, 2))")
+  }
+
+  /** Checks each value with ANSI mode on and off, interpreted and with generated code. */
+  private def checkInAllModes(values: Seq[(String, Any)], source: String): Unit = {
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
       for {
         ansi <- Seq("true", "false")
@@ -215,10 +223,8 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           SQLConf.ANSI_ENABLED.key -> ansi,
           SQLConf.CODEGEN_FACTORY_MODE.key -> codegen,
           SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
-        queries.foreach { case (value, expected) =>
-          val query = s"SELECT $value FROM " +
-            "(SELECT id, object('a', id, 'b', string(id + 1)) AS o FROM range(1, 2))"
-          checkAnswer(sql(query), Row(expected))
+        values.foreach { case (value, expected) =>
+          checkAnswer(sql(s"SELECT $value FROM $source"), Row(expected))
         }
       }
     }
@@ -275,8 +281,11 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
   }
 
   test("SPARK-62169: only a user CAST reorders the attributes of an OBJECT") {
-    val o = "object('a', 1, 'b', 2)"
-    val target = "OBJECT<b INT, a INT>"
+    checkNeedsUserCast("object('a', 1, 'b', 2)", "OBJECT<b INT, a INT>", Row(2, 1))
+  }
+
+  /** Checks that only a user CAST converts the value `o` to `target`, with the given result. */
+  private def checkNeedsUserCast(o: String, target: String, result: Row): Unit = {
     def assertFails(query: String): Unit = {
       withClue(query)(intercept[AnalysisException](sql(query).collect()))
     }
@@ -285,14 +294,14 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       sql(s"DECLARE x $target")
       assertFails(s"SET VAR x = $o")
       sql(s"SET VAR x = CAST($o AS $target)")
-      checkAnswer(sql("SELECT x"), Row(Row(2, 1)))
+      checkAnswer(sql("SELECT x"), Row(result))
       assertFails(s"SELECT x = $o")
       checkAnswer(sql(s"SELECT x = CAST($o AS $target)"), Row(true))
     }
     withUserDefinedFunction("f" -> false) {
-      sql(s"CREATE FUNCTION f(o $target) RETURNS INT RETURN o.a")
+      sql(s"CREATE FUNCTION f(o $target) RETURNS $target RETURN o")
       assertFails(s"SELECT f($o)")
-      checkAnswer(sql(s"SELECT f(CAST($o AS $target))"), Row(1))
+      checkAnswer(sql(s"SELECT f(CAST($o AS $target))"), Row(result))
     }
     def fetch(value: String): String =
       s"""BEGIN
@@ -304,15 +313,18 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
          |END""".stripMargin
     withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
       assertFails(fetch(o))
-      checkAnswer(sql(fetch(s"CAST($o AS $target)")), Row(Row(2, 1)))
+      checkAnswer(sql(fetch(s"CAST($o AS $target)")), Row(result))
     }
     withTable("testcat.t") {
       sql(s"CREATE TABLE testcat.t (o $target) USING foo")
       assertFails(s"INSERT INTO testcat.t SELECT $o")
       sql(s"INSERT INTO testcat.t SELECT CAST($o AS $target)")
-      checkAnswer(spark.table("testcat.t"), Row(Row(2, 1)))
+      checkAnswer(spark.table("testcat.t"), Row(result))
     }
-    assertFails(s"SELECT $o UNION ALL SELECT object('b', 2, 'a', 1)")
+    Seq("UNION ALL", "INTERSECT", "EXCEPT").foreach { setOperation =>
+      assertFails(s"SELECT $o $setOperation SELECT CAST($o AS $target)")
+    }
+    assertFails(s"SELECT coalesce($o, CAST($o AS $target))")
     withSQLConf(
         "spark.sql.catalog.rowcat" -> classOf[InMemoryRowLevelOperationTableCatalog].getName) {
       withTable("rowcat.t") {
@@ -326,7 +338,7 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           sql("INSERT INTO rowcat.t VALUES (1, NULL)")
           assertFails(statement(o))
           sql(statement(s"CAST($o AS $target)"))
-          checkAnswer(sql("SELECT o FROM rowcat.t"), Row(Row(2, 1)))
+          checkAnswer(sql("SELECT o FROM rowcat.t"), Row(result))
         }
       }
     }
@@ -378,6 +390,381 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       val e = intercept[SparkRuntimeException](
         sql("INSERT INTO testcat.t (id, o) SELECT 1, object('a', 2, 'b', 1)").collect())
       assert(e.getCondition === "CHECK_CONSTRAINT_VIOLATION")
+    }
+  }
+
+  test("SPARK-62170: CAST converts between STRUCT and OBJECT") {
+    // Each value with its result. The attributes of an OBJECT are matched by name.
+    val toObject = Seq(
+      "CAST(s AS OBJECT<a BIGINT, b STRING>)" -> Row(1L, "2"),
+      "CAST(s AS OBJECT<B INT, a STRING>)" -> Row(2, "1"),
+      "s :: OBJECT<b STRING, a BIGINT>" -> Row("2", 1L),
+      "CAST(s AS OBJECT<b STRING, a BIGINT>).a" -> 1L,
+      "CAST(array(s) AS ARRAY<OBJECT<b INT, a INT>>)" -> Seq(Row(2, 1)),
+      "CAST(map('k', s) AS MAP<STRING, OBJECT<b INT, a INT>>)" -> Map("k" -> Row(2, 1)),
+      "map_entries(CAST(map(s, 'v') AS MAP<OBJECT<b INT, a INT>, STRING>))" ->
+        Seq(Row(Row(2, 1), "v")),
+      "CAST(named_struct('x', s) AS STRUCT<y: OBJECT<b INT, a INT>>)" -> Row(Row(2, 1)),
+      "CAST(object('p', s, 'q', id) AS OBJECT<q INT, p OBJECT<b INT, a INT>>)" ->
+        Row(1, Row(2, 1)),
+      "CAST(IF(id = 1, NULL, s) AS OBJECT<b INT, a INT>)" -> null,
+      "CAST(named_struct('a', nullif(id, 1), 'b', id) AS OBJECT<b INT, a INT>)" -> Row(1, null),
+      "CAST(named_struct('a', 'x', 'b', 'y') AS OBJECT<b STRING, a STRING>)" -> Row("y", "x"),
+      "CAST(named_struct('t', TIMESTAMP'2026-01-02 03:04:05', 'd', id) " +
+        "AS OBJECT<d INT, t STRING>)" -> Row(1, "2026-01-02 03:04:05"))
+    // The fields of a STRUCT are matched by position.
+    val toStruct = Seq(
+      "CAST(o AS STRUCT<a: BIGINT, b: STRING>)" -> Row(1L, "2"),
+      "CAST(o AS STRUCT<b: STRING, a: INT>)" -> Row("1", 2),
+      "o :: STRUCT<x: BIGINT, x: INT>" -> Row(1L, 2),
+      "CAST(o AS STRUCT<b: STRING, a: INT>).a" -> 2,
+      "CAST(array(o) AS ARRAY<STRUCT<x: INT, y: INT>>)" -> Seq(Row(1, 2)),
+      "CAST(map('k', o) AS MAP<STRING, STRUCT<x: INT, y: INT>>)" -> Map("k" -> Row(1, 2)),
+      "map_entries(CAST(map(o, 'v') AS MAP<STRUCT<x: INT, y: INT>, STRING>))" ->
+        Seq(Row(Row(1, 2), "v")),
+      "CAST(named_struct('x', o) AS STRUCT<y: STRUCT<x: INT, y: INT>>)" -> Row(Row(1, 2)),
+      "CAST(object('p', o, 'q', id) AS OBJECT<q INT, p STRUCT<x: INT, y: INT>>)" ->
+        Row(1, Row(1, 2)),
+      "CAST(IF(id = 1, NULL, o) AS STRUCT<x: INT, y: INT>)" -> null,
+      "CAST(object('t', TIMESTAMP'2026-01-02 03:04:05', 'd', id) AS STRUCT<x: STRING, y: INT>)" ->
+        Row("2026-01-02 03:04:05", 1))
+    val both = Seq(
+      "CAST(object('x', s, 'y', o) AS OBJECT<y STRUCT<p: INT, q: INT>, x OBJECT<b INT, a INT>>)" ->
+        Row(Row(1, 2), Row(2, 1)),
+      "CAST(CAST(s AS OBJECT<b INT, a INT>) AS STRUCT<a: STRING, b: STRING>)" -> Row("2", "1"))
+    checkInAllModes(toObject ++ toStruct ++ both,
+      "(SELECT id, named_struct('a', id, 'b', string(id + 1)) AS s, " +
+        "object('a', id, 'b', string(id + 1)) AS o FROM range(1, 2))")
+    checkInAllModes(
+      Seq("CAST(object() AS STRUCT<>)" -> Row(), "CAST(struct() AS OBJECT<>)" -> Row()), "range(1)")
+
+    val df = sql("SELECT named_struct('a', 1, 'b', 2) AS s, object('a', 1, 'b', 2) AS o")
+    checkAnswer(
+      df.select(col("s").cast("OBJECT<b INT, a INT>"), col("o").cast("STRUCT<b: INT, a: INT>")),
+      Row(Row(2, 1), Row(1, 2)))
+  }
+
+  test("SPARK-62170: CAST of a STRUCT to an OBJECT needs the same field names") {
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi, SQLConf.CASE_SENSITIVE.key -> "false") {
+        Seq(
+          "CAST(named_struct('a', 1, 'b', 2) AS OBJECT<a INT, c INT>)",
+          "CAST(named_struct('a', 1) AS OBJECT<a INT, b INT>)",
+          "CAST(named_struct('a', 1, 'b', 2) AS OBJECT<a INT>)",
+          "CAST(struct(1, 2) AS OBJECT<a INT, b INT>)",
+          "CAST(named_struct('a', array(1)) AS OBJECT<a INT>)",
+          // A STRUCT can repeat a name, and an OBJECT cannot.
+          "CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>)",
+          "CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT>)",
+          "CAST(named_struct('a', 1, 'A', 2) AS OBJECT<a INT, b INT>)",
+          "CAST(array(named_struct('a', 1, 'a', 2)) AS ARRAY<OBJECT<a INT, b INT>>)",
+          "CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>)",
+          "CAST(object('a', 1) AS STRUCT<a: INT, b: INT>)",
+          "CAST(object('a', array(1)) AS STRUCT<a: INT>)",
+          // As between OBJECT types, a value that can be NULL does not fill a NOT NULL attribute.
+          "CAST(named_struct('a', nullif(1, 2)) AS OBJECT<a INT NOT NULL>)",
+          "CAST(object('a', nullif(1, 2)) AS STRUCT<a: INT NOT NULL>)").foreach { cast =>
+          assertCastFails(s"SELECT $cast")
+        }
+      }
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      val value = "named_struct('a', 1, 'A', 2)"
+      checkAnswer(sql(s"SELECT CAST($value AS OBJECT<A INT, a INT>)"), Row(Row(2, 1)))
+      assertCastFails(s"SELECT CAST($value AS OBJECT<a INT, B INT>)")
+    }
+  }
+
+  test("SPARK-62170: only a user CAST converts between STRUCT and OBJECT") {
+    val struct = "named_struct('a', 1, 'b', 2)"
+    val obj = "object('a', 1, 'b', 2)"
+    checkNeedsUserCast(struct, "OBJECT<b INT, a INT>", Row(2, 1))
+    checkNeedsUserCast(obj, "STRUCT<b: INT, a: INT>", Row(1, 2))
+    // Also if the fields are the same.
+    checkNeedsUserCast(struct, "OBJECT<a INT, b INT>", Row(1, 2))
+    checkNeedsUserCast(obj, "STRUCT<a: INT, b: INT>", Row(1, 2))
+  }
+
+  test("SPARK-62170: CAST to an OBJECT reads a UNION of STRUCTs with other field names") {
+    // The first branch gives the names, so in the second one `a` is 10 and `b` is 20.
+    def union(firstFilter: String): String =
+      s"(SELECT named_struct('a', id, 'b', id + 1) AS s FROM range(1) WHERE $firstFilter " +
+        "UNION ALL SELECT named_struct('b', id + 10, 'a', id + 20) AS s FROM range(1))"
+    val cast = "CAST(s AS OBJECT<b BIGINT, a BIGINT>)"
+    checkAnswer(sql(s"SELECT $cast FROM ${union("true")}"), Seq(Row(Row(1, 0)), Row(Row(20, 10))))
+    checkAnswer(sql(s"SELECT $cast FROM ${union("false")}"), Row(Row(20, 10)))
+    checkAnswer(sql(s"SELECT s.b FROM ${union("true")} WHERE $cast.a = 10"), Row(20))
+    checkAnswer(
+      sql(s"SELECT s.b FROM ${union("true")} WHERE $cast.a IN (SELECT id + 10 FROM range(1))"),
+      Row(20))
+    checkAnswer(
+      sql("SELECT CAST(s AS OBJECT<b INT, a INT>) FROM (SELECT named_struct('a', 1, 'b', 2) AS s " +
+        "UNION ALL SELECT struct(3, 4))"),
+      Seq(Row(Row(2, 1)), Row(Row(4, 3))))
+    checkAnswer(
+      sql("SELECT transform(arr, x -> CAST(x AS OBJECT<b BIGINT, a BIGINT>)) " +
+        s"FROM (SELECT array(s) AS arr FROM ${union("true")})"),
+      Seq(Row(Seq(Row(1, 0))), Row(Seq(Row(20, 10)))))
+    // The STRUCT is nested in the child of the cast.
+    Seq(
+      "CAST(array(s) AS ARRAY<OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Seq(r))),
+      "CAST(map(1, s) AS MAP<INT, OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Map(1 -> r))),
+      "map_entries(CAST(map(s, 'v') AS MAP<OBJECT<b BIGINT, a BIGINT>, STRING>))" ->
+        ((r: Row) => Row(Seq(Row(r, "v")))),
+      "CAST(struct(s) AS STRUCT<x: OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Row(r))),
+      // It can be inside of an OBJECT that is built above the UNION.
+      "CAST(object('p', s) AS OBJECT<p OBJECT<b BIGINT, a BIGINT>>)" ->
+        ((r: Row) => Row(Row(r))),
+      "CAST(object('p', s) AS STRUCT<p: OBJECT<b BIGINT, a BIGINT>>)" ->
+        ((r: Row) => Row(Row(r))),
+      "CAST(struct(object('p', s)) AS STRUCT<x: OBJECT<p OBJECT<b BIGINT, a BIGINT>>>)" ->
+        ((r: Row) => Row(Row(Row(r)))),
+      "CAST(array(object('p', s)) AS ARRAY<OBJECT<p OBJECT<b BIGINT, a BIGINT>>>)" ->
+        ((r: Row) => Row(Seq(Row(r)))),
+      "CAST(map(1, object('p', s)) AS MAP<INT, OBJECT<p OBJECT<b BIGINT, a BIGINT>>>)" ->
+        ((r: Row) => Row(Map(1 -> Row(r)))),
+      "CAST(object('p', array(s)) AS OBJECT<p ARRAY<OBJECT<b BIGINT, a BIGINT>>>)" ->
+        ((r: Row) => Row(Row(Seq(r))))
+    ).foreach { case (nested, expected) =>
+      checkAnswer(
+        sql(s"SELECT $nested FROM ${union("true")}"), Seq(Row(1, 0), Row(20, 10)).map(expected))
+      checkAnswer(
+        sql(s"SELECT $nested FROM ${union("false")}"), Seq(Row(20, 10)).map(expected))
+    }
+    // The second branch casts a STRUCT that has the names of the first one.
+    Seq("true", "false").foreach { firstFilter =>
+      checkAnswer(
+        sql(s"SELECT $cast FROM (SELECT named_struct('a', id, 'b', id + 1) AS s FROM range(1) " +
+          s"WHERE $firstFilter UNION ALL SELECT CAST(t AS STRUCT<b: BIGINT, a: BIGINT>) FROM " +
+          "(SELECT named_struct('a', id + 10, 'b', id + 20) AS t FROM range(1)))"),
+        (if (firstFilter == "true") Seq(Row(Row(1, 0))) else Nil) :+ Row(Row(20, 10)))
+    }
+    // The optimizer makes `k` NOT NULL before it moves the CAST into the branches.
+    Seq("1" -> "3", "id + 1" -> "id + 3").foreach { case (k1, k3) =>
+      checkAnswer(
+        sql("SELECT CAST(s AS OBJECT<b OBJECT<k BIGINT, j BIGINT>, a OBJECT<k BIGINT, j BIGINT>>)" +
+          s" FROM (SELECT named_struct('a', object('k', IF(1 = 2, NULL, $k1), 'j', id), " +
+          "'b', object('k', 2, 'j', id)) AS s FROM range(1) UNION ALL " +
+          s"SELECT named_struct('b', object('k', IF(1 = 2, NULL, $k3), 'j', id), " +
+          "'a', object('k', 4, 'j', id)) AS s FROM range(1)) WHERE s.b IS NOT NULL"),
+        Seq(Row(Row(Row(2, 0), Row(1, 0))), Row(Row(Row(4, 0), Row(3, 0)))))
+    }
+    // The optimizer changes the names in the result of a subquery. In tests, the validation of the
+    // plans reports this as a change of the schema of the subquery.
+    withSQLConf(SQLConf.PLAN_CHANGE_VALIDATION.key -> "false") {
+      val subquery = s"(SELECT s FROM ${union("false")})"
+      checkAnswer(sql(s"SELECT CAST($subquery AS OBJECT<b BIGINT, a BIGINT>)"), Row(Row(20, 10)))
+      checkAnswer(sql(s"SELECT CAST(array($subquery) AS ARRAY<OBJECT<b BIGINT, a BIGINT>>)"),
+        Row(Seq(Row(20, 10))))
+      val correlated = "(SELECT s FROM (SELECT named_struct('a', id, 'b', id + 1) AS s FROM " +
+        "range(1) WHERE false UNION ALL SELECT named_struct('b', id + 10, 'a', id + 20) AS s " +
+        "FROM range(1)) WHERE s.a = o.id + 10)"
+      checkAnswer(
+        sql(s"SELECT CAST($correlated AS OBJECT<b BIGINT, a BIGINT>) FROM range(1) AS o"),
+        Row(Row(20, 10)))
+      // Nothing is added if the names stay the same.
+      val sameNames = sql("SELECT CAST((SELECT named_struct('a', id, 'b', id + 1) FROM range(1)) " +
+        "AS OBJECT<b BIGINT, a BIGINT>) FROM range(1)")
+      checkAnswer(sameNames, Row(Row(1, 0)))
+      assert(sameNames.queryExecution.optimizedPlan.expressions.flatMap(_.collect {
+        case c: Cast => c
+      }).length === 1)
+    }
+    // A NOT NULL field of type VARIANT.
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        val variants = "(SELECT named_struct('a', 1, 'b', CAST(1 AS VARIANT)) AS s UNION ALL " +
+          "SELECT named_struct('x', 2, 'y', CAST(2 AS VARIANT)) AS s)"
+        checkAnswer(
+          sql("SELECT o.a, CAST(o.b AS INT) FROM " +
+            s"(SELECT CAST(s AS OBJECT<b VARIANT, a INT>) AS o FROM $variants)"),
+          Seq(Row(1, 1), Row(2, 2)))
+        checkAnswer(
+          sql("SELECT o[0].a, CAST(o[0].b AS INT) FROM " +
+            s"(SELECT CAST(array(s) AS ARRAY<OBJECT<b VARIANT, a INT>>) AS o FROM $variants)"),
+          Seq(Row(1, 1), Row(2, 2)))
+      }
+    }
+    // Only adaptive execution finds that the first branch is empty.
+    withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
+      checkAnswer(
+        sql(s"SELECT $cast FROM (SELECT named_struct('a', id % 5, 'b', count(*)) AS s " +
+          "FROM range(10) GROUP BY id % 5 HAVING count(*) > 2 " +
+          "UNION ALL SELECT named_struct('b', id + 10, 'a', id + 20) FROM range(1))"),
+        Row(Row(20, 10)))
+    }
+  }
+
+  test("SPARK-62170: a cached CAST to an OBJECT does not fail the queries of other sessions") {
+    val u = "(SELECT CAST('123e4567-e89b-12d3-a456-426614174000' AS UUID) AS u)"
+    Seq(
+      "CAST(IF(CAST(u AS STRING) = 'x', object('a', 1), object('a', 2)) AS OBJECT<a INT>)",
+      "CAST(named_struct('u', CAST(u AS STRING)) AS OBJECT<u STRING>)").foreach { cast =>
+      withClue(s"$cast: ") {
+        spark.catalog.clearCache()
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+          // An attribute with another ID, so that the canonicalization changes the plan.
+          sql(s"SELECT u FROM $u").queryExecution.analyzed
+          val df = sql(s"SELECT $cast AS o FROM $u")
+          val same = sql(s"SELECT $cast AS o FROM $u").queryExecution.analyzed
+          df.cache()
+          try {
+            withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+              checkAnswer(spark.range(1).toDF(), Row(0))
+              val other = spark.newSession()
+              other.conf.set(SQLConf.UUID_TYPE_ENABLED.key, "false")
+              assert(other.range(1).collect().toSeq === Seq(0L))
+              assert(same.sameResult(df.queryExecution.analyzed))
+            }
+          } finally {
+            df.unpersist(blocking = true)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62170: canonicalization adds no cast to a CAST of a subquery to an OBJECT") {
+    def plan(): LogicalPlan = {
+      sql("SELECT CAST((SELECT named_struct('a', max(i.id), 'b', min(i.id)) FROM range(3) AS i " +
+        "WHERE i.id = o.id) AS OBJECT<b BIGINT, a BIGINT>) AS c FROM range(2) AS o")
+        .queryExecution.analyzed
+    }
+    def casts(plan: LogicalPlan): Int =
+      plan.expressions.flatMap(_.collect { case c: Cast => c }).length
+    assert(plan().sameResult(plan()))
+    assert(casts(plan()) === 1)
+    assert(casts(plan().canonicalized) === 1)
+  }
+
+  test("SPARK-62170: CAST between STRUCT and OBJECT whose generated code is split") {
+    val names = (0 until 150).map(i => s"c$i")
+    val fields = names.zipWithIndex.map { case (n, i) =>
+      s"'$n', ${if (i % 3 == 0) s"nullif(id + $i, $i)" else s"id + $i"}"
+    }.mkString("(", ", ", ")")
+    val reversed = names.reverse.map(n => s"$n: STRING").mkString("<", ", ", ">")
+    def value(id: Int, i: Int): String = if (i % 3 == 0 && id == 0) null else (id + i).toString
+    def expected(id: Int): Row = {
+      val values = names.indices.map(value(id, _))
+      Row(Row.fromSeq(values.reverse), Row.fromSeq(values))
+    }
+    Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+      withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+          SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1000",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString) {
+        checkAnswer(
+          sql(s"SELECT CAST(named_struct$fields AS OBJECT$reversed), " +
+            s"CAST(object$fields AS STRUCT$reversed) FROM range(2)"),
+          Seq(expected(0), expected(1)))
+      }
+    }
+  }
+
+  test("SPARK-62170: CAST of a STRUCT to an OBJECT keeps its case sensitivity") {
+    val cast = "CAST(named_struct('A', id, 'b', id + 1) AS OBJECT<b INT, a INT>)"
+    Seq(true, false).foreach { singlePass =>
+      // `checkAnswer` does not work with the single-pass analyzer, so it only analyzes the query.
+      def analyze(caseSensitive: Boolean): DataFrame = withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString) {
+        sql(s"SELECT $cast AS o FROM range(1)")
+      }
+      checkAnswer(analyze(caseSensitive = false), Row(Row(1, 0)))
+      val e = intercept[AnalysisException](analyze(caseSensitive = true))
+      assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+    }
+    withView("v") {
+      withTempView("tv") {
+        withUserDefinedFunction("f" -> false, "g" -> false) {
+          withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+            sql("CREATE FUNCTION g(o OBJECT<b INT, a INT>) RETURNS INT RETURN o.a")
+            checkAnswer(sql(s"SELECT g($cast) FROM range(1)"), Row(0))
+            sql(s"CREATE VIEW v AS SELECT $cast AS o FROM range(1)")
+            sql(s"CREATE TEMPORARY VIEW tv AS SELECT $cast AS o FROM range(1)")
+            sql(s"CREATE FUNCTION f(id BIGINT) RETURNS INT RETURN $cast.a")
+          }
+          withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+            Seq("v", "tv").foreach(view => checkAnswer(spark.table(view), Row(Row(1, 0))))
+            checkAnswer(sql("SELECT f(id) FROM range(1)"), Row(0))
+            assertCastFails(s"SELECT $cast FROM range(1)")
+            // The CAST uses the setting of the caller, not the one of the function.
+            assertCastFails(s"SELECT g($cast) FROM range(1)")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62170: constraints, generated columns and defaults cast STRUCT and OBJECT") {
+    withTable("testcat.t") {
+      sql(
+        """CREATE TABLE testcat.t (
+          |  id INT,
+          |  s STRUCT<a: INT, b: INT>,
+          |  o OBJECT<b INT, a INT> GENERATED ALWAYS AS (CAST(s AS OBJECT<b INT, a INT>)),
+          |  p OBJECT<a INT, b INT>,
+          |  q STRUCT<x: BIGINT, y: INT> GENERATED ALWAYS AS (CAST(p AS STRUCT<x: BIGINT, y: INT>)),
+          |  d OBJECT<b INT, a INT>
+          |    DEFAULT CAST(named_struct('a', 3, 'b', 4) AS OBJECT<b INT, a INT>),
+          |  e STRUCT<x: INT, y: INT>
+          |    DEFAULT CAST(object('a', 5, 'b', 6) AS STRUCT<x: INT, y: INT>),
+          |  CONSTRAINT c1 CHECK (CAST(s AS OBJECT<b INT, a INT>) = object('b', id + 1, 'a', id)),
+          |  CONSTRAINT c2 CHECK (CAST(p AS STRUCT<x: INT, y: INT>).x = id))
+          |""".stripMargin)
+      def insert(a: Int, x: Int): DataFrame = sql(
+        s"INSERT INTO testcat.t (id, s, p) SELECT 1, named_struct('a', $a, 'b', 2), " +
+          s"object('a', $x, 'b', 7)")
+      insert(1, 1)
+      checkAnswer(
+        spark.table("testcat.t"),
+        Row(1, Row(1, 2), Row(2, 1), Row(1, 7), Row(1L, 7), Row(4, 3), Row(5, 6)))
+      Seq("c1" -> (2, 1), "c2" -> (1, 2)).foreach { case (constraint, (a, x)) =>
+        val e = intercept[SparkRuntimeException](insert(a, x).collect())
+        assert(e.getCondition === "CHECK_CONSTRAINT_VIOLATION")
+        assert(e.getMessage.contains(constraint), e.getMessage)
+      }
+    }
+  }
+
+  test("SPARK-62170: collations and CHAR/VARCHAR in a CAST between STRUCT and OBJECT") {
+    checkAnswer(
+      sql(
+        """SELECT o.s = 'X', typeof(o), t.y = 'X', typeof(t) FROM (SELECT
+          |  CAST(named_struct('n', id, 's', 'x')
+          |    AS OBJECT<s STRING COLLATE UTF8_LCASE, n INT>) AS o,
+          |  CAST(object('n', id, 's', 'x') AS STRUCT<x: INT, y: STRING COLLATE UTF8_LCASE>) AS t
+          |  FROM range(1))""".stripMargin),
+      Row(true, "object<s:string collate UTF8_LCASE,n:int>",
+        true, "struct<x:int,y:string collate UTF8_LCASE>"))
+    // As in the other casts of a STRUCT or OBJECT, a nested CHAR or VARCHAR is a STRING.
+    Seq("CHAR(2)", "VARCHAR(2)").foreach { dt =>
+      checkAnswer(
+        sql(s"SELECT CAST(named_struct('c', concat('abc', id)) AS OBJECT<c $dt>), " +
+          s"CAST(object('c', concat('abc', id)) AS STRUCT<c: $dt>), " +
+          s"CAST(object('c', concat('abc', id)) AS OBJECT<c $dt>) FROM range(1)"),
+        Row(Row("abc0"), Row("abc0"), Row("abc0")))
+    }
+    withView("v") {
+      sql(
+        """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS SELECT
+          |  CAST(named_struct('a', 1, 'b', 'x') AS OBJECT<b STRING, a INT>) AS o,
+          |  CAST(object('a', 'x') AS STRUCT<b: STRING>) AS s""".stripMargin)
+      checkAnswer(sql("SELECT o.b = 'X', s.b = 'X' FROM v"), Row(true, true))
+    }
+    // The collation of the last operand rebuilds the CAST to a STRUCT with another type.
+    checkAnswer(
+      sql("SELECT coalesce(CAST(object('a', 'x') AS STRUCT<s: STRING>), " +
+        "named_struct('s', 'X' COLLATE UTF8_LCASE))"),
+      Row(Row("x")))
+  }
+
+  test("SPARK-62170: CAST between STRUCT and OBJECT needs the OBJECT type to be enabled") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val e = intercept[SparkException](
+        sql("SELECT CAST(named_struct('a', 1) AS OBJECT<a INT>)"))
+      assert(e.getCondition === "FEATURE_NOT_ENABLED")
     }
   }
 
@@ -525,17 +912,15 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("SPARK-62168: type coercion does not convert between OBJECT types") {
-    val implicitErrors = Set("DATATYPE_MISMATCH.DATA_DIFF_TYPES", "INCOMPATIBLE_COLUMN_TYPE")
+  test("SPARK-62168: type coercion outside set operations does not convert between OBJECT types") {
     val objectType: DataType => SqlObjectType = dt => SqlObjectType(Array(StructField("a", dt)))
     val df = sql("SELECT object('a', nullif(id, 0)) AS o FROM range(2)")
     assert(df.schema.head.dataType === objectType(LongType))
     Seq(
       "SELECT coalesce(object('a', 1), object('a', 1L))",
-      "SELECT array(object('a', 1), object('a', 1L))",
-      "SELECT object('a', 1) UNION ALL SELECT object('a', 1L)").foreach { query =>
+      "SELECT array(object('a', 1), object('a', 1L))").foreach { query =>
       val e = intercept[AnalysisException](sql(query).collect())
-      assert(implicitErrors.contains(e.getCondition), query)
+      assert(e.getCondition === "DATATYPE_MISMATCH.DATA_DIFF_TYPES", query)
     }
   }
 

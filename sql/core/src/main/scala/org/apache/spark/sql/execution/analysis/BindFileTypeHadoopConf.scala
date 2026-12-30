@@ -17,10 +17,11 @@
 package org.apache.spark.sql.execution.analysis
 
 import org.apache.spark.broadcast.Broadcast
+import org.apache.spark.sql.catalyst.expressions.ScalaUDF
 import org.apache.spark.sql.catalyst.expressions.fileref.FileStorageExpression
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{COPY_FILE, CREATE_FILE, LOAD_FILE_CONTENT, TO_FILE}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{COPY_FILE, CREATE_FILE, LOAD_FILE_CONTENT, SCALA_UDF, TO_FILE}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.util.SerializableConfiguration
 
@@ -28,7 +29,8 @@ import org.apache.spark.util.SerializableConfiguration
  * Gives the [[FileStorageExpression]]s of a plan, including reads, metadata lookups and writes,
  * the Hadoop configuration of the session, in a broadcast, so that a task accesses a file with
  * the file system settings and credentials of the session, including the ones that are not Spark
- * configuration. A scan of a file source also
+ * configuration. It also binds Scala and Java UDFs whose arguments or result hold a FILE.
+ * A scan of a file source also
  * applies the options of its read or table, such as an `fs.s3a.endpoint` given with
  * `DataFrameReader.option`, to the Hadoop configuration it reads with; the read of a FILE value
  * does not, also when the value comes from that scan. One broadcast serves the expressions of one
@@ -36,24 +38,27 @@ import org.apache.spark.util.SerializableConfiguration
  * own gets its own, and so does each analysis of a plan, also one that only asks for the schema or
  * explains the plan. Expressions that already have a configuration keep it.
  *
- * A projection or filter with such an expression over a local relation is evaluated by a job
- * with that configuration, not on the driver.
+ * A projection or filter over a local relation with a [[FileStorageExpression]] or a Scala or
+ * Java UDF whose arguments or result hold a FILE is evaluated by a job with that configuration,
+ * not on the driver.
  *
  * It is a post-hoc resolution rule of the fixed-point analyzer and of the single-pass analyzer.
  */
 case class BindFileTypeHadoopConf(session: SparkSession) extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
-    if (!plan.containsAnyPattern(LOAD_FILE_CONTENT, CREATE_FILE, COPY_FILE, TO_FILE)) {
+    if (!plan.containsAnyPattern(LOAD_FILE_CONTENT, CREATE_FILE, COPY_FILE, SCALA_UDF, TO_FILE)) {
       plan
     } else {
       lazy val hadoopConf: Broadcast[SerializableConfiguration] =
         session.sparkContext.broadcast(
           new SerializableConfiguration(session.sessionState.newHadoopConf()))
       plan.resolveExpressionsWithPruning(
-          _.containsAnyPattern(LOAD_FILE_CONTENT, CREATE_FILE, COPY_FILE, TO_FILE)) {
-        case storage: FileStorageExpression if storage.hadoopConf.isEmpty =>
-          storage.withHadoopConf(hadoopConf)
+          _.containsAnyPattern(LOAD_FILE_CONTENT, CREATE_FILE, COPY_FILE, SCALA_UDF, TO_FILE)) {
+        case e: FileStorageExpression if e.hadoopConf.isEmpty => e.withHadoopConf(hadoopConf)
+        // Both analyzers resolve expressions before their post-hoc rules.
+        case udf: ScalaUDF if udf.hadoopConf.isEmpty && udf.resolved && ScalaUDF.holdsFile(udf) =>
+          udf.copy(hadoopConf = Some(hadoopConf))
       }
     }
   }

@@ -348,7 +348,8 @@ DropTable true, false
 
 
 -- !query
-CREATE TABLE streaming_sql_golden_object_cast_sink (v INT, a INT, b BIGINT, c STRING) USING parquet
+CREATE TABLE streaming_sql_golden_object_cast_sink (
+  v INT, a INT, b BIGINT, c STRING, d STRING) USING parquet
 -- !query analysis
 CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_golden_object_cast_sink`, false
 
@@ -358,10 +359,12 @@ CREATE FLOW streaming_sql_golden_object_cast_flow AS
 INSERT INTO streaming_sql_golden_object_cast_sink BY NAME
 SELECT v, CAST(object('a', coalesce(v, 0)) AS OBJECT<a INT>).a AS a,
   CAST(object('a', v) AS OBJECT<a BIGINT>).a AS b,
-  to_json(CAST(object('a', v, 'b', v + 1) AS OBJECT<b BIGINT, a INT>)) AS c
+  to_json(CAST(object('a', v, 'b', v + 1) AS OBJECT<b BIGINT, a INT>)) AS c,
+  to_json(CAST(CAST(named_struct('a', v, 'b', v + 1) AS OBJECT<b BIGINT, a INT>)
+    AS STRUCT<x: BIGINT, y: STRING>)) AS d
 FROM STREAM(streaming_sql_golden_object_enabled_source)
 -- !query analysis
-~Project [v#x, cast(object(a, coalesce(v#x, 0)) as object<a:int>).a AS a#x, cast(object(a, v#x) as object<a:bigint>).a AS b#xL, to_json(cast(object(a, v#x, b, (v#x + 1)) as object<b:bigint,a:int>), Some(America/Los_Angeles)) AS c#x]
+~Project [v#x, cast(object(a, coalesce(v#x, 0)) as object<a:int>).a AS a#x, cast(object(a, v#x) as object<a:bigint>).a AS b#xL, to_json(cast(object(a, v#x, b, (v#x + 1)) as object<b:bigint,a:int>), Some(America/Los_Angeles)) AS c#x, to_json(cast(cast(named_struct(a, v#x, b, (v#x + 1)) as object<b:bigint,a:int>) as struct<x:bigint,y:string>), Some(America/Los_Angeles)) AS d#x]
 +- ~SubqueryAlias spark_catalog.default.streaming_sql_golden_object_enabled_source
    +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_golden_object_enabled_source], [v#x], name=<Unassigned>
 
@@ -373,12 +376,12 @@ REFRESH FLOW streaming_sql_golden_object_cast_flow
 
 
 -- !query
-SELECT v, a, b, c FROM streaming_sql_golden_object_cast_sink ORDER BY v
+SELECT v, a, b, c, d FROM streaming_sql_golden_object_cast_sink ORDER BY v
 -- !query analysis
 Sort [v#x ASC NULLS FIRST], true
-+- Project [v#x, a#x, b#xL, c#x]
++- Project [v#x, a#x, b#xL, c#x, d#x]
    +- SubqueryAlias spark_catalog.default.streaming_sql_golden_object_cast_sink
-      +- Relation spark_catalog.default.streaming_sql_golden_object_cast_sink[v#x,a#x,b#xL,c#x] parquet
+      +- Relation spark_catalog.default.streaming_sql_golden_object_cast_sink[v#x,a#x,b#xL,c#x,d#x] parquet
 
 
 -- !query
@@ -386,6 +389,63 @@ DROP TABLE streaming_sql_golden_object_cast_sink
 -- !query analysis
 DropTable false, false
 +- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_cast_sink
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_union_sink
+-- !query analysis
+DropTable true, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_union_sink
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_union_sink (a BIGINT, shape STRING) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_golden_object_union_sink`, false
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_union_flow AS
+INSERT INTO streaming_sql_golden_object_union_sink BY NAME
+SELECT o.a AS a, typeof(o) AS shape FROM (
+  SELECT object('a', coalesce(v, 0)) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source)
+  UNION ALL
+  SELECT object('a', nullif(v * 10L, 20L)) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source))
+-- !query analysis
+~Project [o#x.a AS a#xL, typeof(o#x) AS shape#x]
++- ~SubqueryAlias __auto_generated_subquery_name
+   +- ~Union false, false
+      :- ~Project [cast(o#x as object<a:bigint>) AS o#x]
+      :  +- ~Project [object(a, coalesce(v#x, 0)) AS o#x]
+      :     +- ~SubqueryAlias spark_catalog.default.streaming_sql_golden_object_enabled_source
+      :        +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_golden_object_enabled_source], [v#x], name=<Unassigned>
+      +- ~Project [object(a, nullif((cast(v#x as bigint) * 10), 20)) AS o#x]
+         +- ~SubqueryAlias spark_catalog.default.streaming_sql_golden_object_enabled_source
+            +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_golden_object_enabled_source], [v#x], name=<Unassigned>
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_union_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT a, shape FROM streaming_sql_golden_object_union_sink ORDER BY a
+-- !query analysis
+Sort [a#xL ASC NULLS FIRST], true
++- Project [a#xL, shape#x]
+   +- SubqueryAlias spark_catalog.default.streaming_sql_golden_object_union_sink
+      +- Relation spark_catalog.default.streaming_sql_golden_object_union_sink[a#xL,shape#x] parquet
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_union_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_union_sink
 
 
 -- !query

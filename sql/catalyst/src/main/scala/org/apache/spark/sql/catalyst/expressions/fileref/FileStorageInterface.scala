@@ -16,13 +16,13 @@
  */
 package org.apache.spark.sql.catalyst.expressions.fileref
 
-import java.io.{Closeable, EOFException, FileNotFoundException, IOException, OutputStream}
+import java.io.{Closeable, EOFException, FileNotFoundException, InputStream, IOException, OutputStream}
 import java.nio.file.AccessDeniedException
 
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, LocalFileSystem, Path, PathIsDirectoryException, RawLocalFileSystem, StreamCapabilities}
+import org.apache.hadoop.fs.{EtagSource, FileStatus, FileSystem, FSDataInputStream, LocalFileSystem, Path, PathIsDirectoryException, RawLocalFileSystem, StreamCapabilities}
 import org.apache.hadoop.fs.Options.OpenFileOptions.{FS_OPTION_OPENFILE_SPLIT_END, FS_OPTION_OPENFILE_SPLIT_START}
 import org.apache.hadoop.security.AccessControlException
 import org.apache.hadoop.util.functional.FutureIO
@@ -81,6 +81,16 @@ trait FileStorageInterface extends Closeable {
    * Fails with a `LOAD_FILE_ERROR` error condition.
    */
   def getFileContent(path: String, maxBytes: Long, request: FileByteRequest): Array[Byte]
+
+  /**
+   * Opens a stream of the bytes of the file at `path` that `request` asks for. Unlike
+   * [[getFileContent]] it does not bound their number by a configured maximum; the stream is
+   * bounded to the file length or range determined when it is opened. It checks what it can before
+   * the stream is returned, as [[getFileContent]] does, and fails with `SHORT_READ` when the file
+   * ends before that length. Fails with a `LOAD_FILE_ERROR` error condition, except for the I/O
+   * failures of reading the stream, which it throws as they are.
+   */
+  def openFileContent(path: String, request: FileByteRequest): InputStream
 
   /**
    * The metadata of the file at `path`. Throws the Hadoop FileSystem exceptions unmapped:
@@ -167,22 +177,91 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
       maxBytes: Long,
       request: FileByteRequest): Array[Byte] = {
     val limit = math.min(maxBytes, ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
-    try {
-      // TODO: whether the uri of a FILE value is an encoded URI or a Hadoop path string is left to
-      // the FILE specification (SPARK-59132). Until then the uri is passed to `Path` as it is,
-      // without decoding percent-escapes, so `file:/data/Q1%20report.pdf` names a file called
-      // `Q1%20report.pdf`.
-      val hadoopPath = try new Path(path) catch {
-        case e: IllegalArgumentException =>
-          throw QueryExecutionErrors.loadFileContentFailedToReadError(
-            path, new InvalidFilePathException(e))
-      }
-      val fs = hadoopPath.getFileSystem(hadoopConf)
+    withReadErrors(path) {
+      val (fs, hadoopPath) = resolve(path)
       request match {
         case FileByteRequest.WholeFile => readWholeFile(fs, hadoopPath, path, limit)
         case FileByteRequest.ByteRange(offset, length) =>
           readRange(fs, hadoopPath, path, offset, length, limit)
       }
+    }
+  }
+
+  override def openFileContent(path: String, request: FileByteRequest): InputStream = {
+    withReadErrors(path) {
+      val (fs, hadoopPath) = resolve(path)
+      request match {
+        case FileByteRequest.WholeFile =>
+          val status = getFileStatus(fs, hadoopPath, path)
+          val length = status.getLen
+          val in = openAt(fs, hadoopPath, path, 0L, length, Some(status), isRange = false)
+          new RangeInputStream(in, path, 0L, length)
+        case FileByteRequest.ByteRange(start, length) =>
+          val status = if (start > 0) Some(checkedRangeStatus(fs, hadoopPath, path, start, length))
+            else None
+          val in = openAt(fs, hadoopPath, path, start, length, status, isRange = true)
+          new RangeInputStream(in, path, start, length)
+      }
+    }
+  }
+
+  override def writeFile(path: String, overwrite: Boolean)(
+      write: OutputStream => Unit): FileMetadata = {
+    val hadoopPath = new Path(path)
+    val fs = hadoopPath.getFileSystem(hadoopConf)
+    // HDFS and the built-in local file systems check for a conflict at create time. Do not
+    // delete on overwrite or elsewhere: the path might hold an old or competing upload.
+    val createsEagerly = fs.getUri.getScheme == "hdfs" ||
+      fs.getClass == classOf[LocalFileSystem] || fs.getClass == classOf[RawLocalFileSystem]
+    val out = fs.create(hadoopPath, overwrite)
+    var closing = false
+    var closed = false
+    try {
+      write(out)
+      closing = true
+      out.close()
+      closed = true
+      getFileMetadata(path)
+    } catch {
+      case e: Throwable =>
+        if (closed) {
+          // The file is complete, so it cannot be aborted any more. Only a put-if-absent file
+          // that the create checked for is removed; the others stay.
+          if (!overwrite && createsEagerly) {
+            try fs.delete(hadoopPath, false) catch { case NonFatal(_) => }
+          }
+        } else if (out.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) {
+          // Closing can publish an incomplete upload. Aborting discards it instead.
+          try out.abort() catch { case NonFatal(_) => }
+        } else {
+          if (!closing) {
+            try out.close() catch { case NonFatal(_) => }
+          }
+          if (!overwrite && createsEagerly) {
+            try fs.delete(hadoopPath, false) catch { case NonFatal(_) => }
+          }
+        }
+        throw e
+    }
+  }
+
+  // TODO: whether the uri of a FILE value is an encoded URI or a Hadoop path string is left to
+  // the FILE specification (SPARK-59132). Until then the uri is passed to `Path` as it is,
+  // without decoding percent-escapes, so `file:/data/Q1%20report.pdf` names a file called
+  // `Q1%20report.pdf`.
+  private def resolve(path: String): (FileSystem, Path) = {
+    val hadoopPath = try new Path(path) catch {
+      case e: IllegalArgumentException =>
+        throw QueryExecutionErrors.loadFileContentFailedToReadError(
+          path, new InvalidFilePathException(e))
+    }
+    (hadoopPath.getFileSystem(hadoopConf), hadoopPath)
+  }
+
+  // Maps the failures of a read of `path` to `LOAD_FILE_ERROR` error conditions.
+  private def withReadErrors[T](path: String)(read: => T): T = {
+    try {
+      read
     } catch {
       case e: SparkRuntimeException => throw e
       case e: FileNotFoundException =>
@@ -316,12 +395,7 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
     if (start > 0) {
       // The range must lie inside the file, so that a wrong `size` cannot make us allocate memory
       // for bytes the file does not have.
-      val status = getFileStatus(fs, hadoopPath, path)
-      val fileLength = status.getLen
-      if (start > fileLength || length > fileLength - start) {
-        throw QueryExecutionErrors.loadFileContentInvalidByteRangeError(
-          path, start, length, fileLength)
-      }
+      val status = checkedRangeStatus(fs, hadoopPath, path, start, length)
       readFrom(fs, hadoopPath, path, start, length, Some(status), isRange = true)
     } else {
       // The length of the file is not checked, so that a range that ends beyond it fails with
@@ -330,14 +404,27 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
     }
   }
 
+  // The status of the file, after checking that the range that starts after the beginning of the
+  // file lies inside it.
+  private def checkedRangeStatus(
+      fs: FileSystem,
+      hadoopPath: Path,
+      path: String,
+      start: Long,
+      length: Long): FileStatus = {
+    val status = getFileStatus(fs, hadoopPath, path)
+    val fileLength = status.getLen
+    if (start > fileLength || length > fileLength - start) {
+      throw QueryExecutionErrors.loadFileContentInvalidByteRangeError(
+        path, start, length, fileLength)
+    }
+    status
+  }
+
   // Reads `length` bytes at `start`, and fails if the file has fewer. `length` is at most the
   // limit, so it fits an Int. When the status of the file is given, `length` has been checked
   // against it, so the array is allocated once. Otherwise `length` may be forged, and the array
   // grows with the bytes that are actually read.
-  //
-  // A range is declared to the file system as the split to read, as `HadoopLineRecordReader`
-  // declares its split, so that a connector can fetch only those bytes. A connector that ignores
-  // the options is unaffected.
   private def readFrom(
       fs: FileSystem,
       hadoopPath: Path,
@@ -346,23 +433,7 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
       length: Long,
       status: Option[FileStatus],
       isRange: Boolean): Array[Byte] = {
-    val builder = fs.openFile(hadoopPath)
-    status.foreach(builder.withFileStatus)
-    if (isRange) {
-      builder.optLong(FS_OPTION_OPENFILE_SPLIT_START, start)
-      builder.optLong(FS_OPTION_OPENFILE_SPLIT_END, start + length)
-    }
-    val stream = FutureIO.awaitFuture(builder.build())
-    Utils.tryWithResource(stream) { in =>
-      if (start > 0 && length > 0) {
-        try in.seek(start) catch {
-          // The position after a failed seek is not specified, so the stream is not read from it.
-          // The file ended before `start`, for example because it shrank since its status was
-          // read, so none of the range is there.
-          case _: EOFException =>
-            throw QueryExecutionErrors.loadFileContentShortReadError(path, start, length, 0L)
-        }
-      }
+    Utils.tryWithResource(openAt(fs, hadoopPath, path, start, length, status, isRange)) { in =>
       if (status.isDefined) {
         val array = new Array[Byte](length.toInt)
         val count = in.readNBytes(array, 0, array.length)
@@ -381,4 +452,80 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
       }
     }
   }
+
+  // Opens the file at `start`. A range is declared to the file system as the split to read, as
+  // `HadoopLineRecordReader` declares its split, so that a connector can fetch only those bytes.
+  // A connector that ignores the options is unaffected.
+  private def openAt(
+      fs: FileSystem,
+      hadoopPath: Path,
+      path: String,
+      start: Long,
+      length: Long,
+      status: Option[FileStatus],
+      isRange: Boolean): FSDataInputStream = {
+    val builder = fs.openFile(hadoopPath)
+    status.foreach(builder.withFileStatus)
+    if (isRange) {
+      builder.optLong(FS_OPTION_OPENFILE_SPLIT_START, start)
+      builder.optLong(FS_OPTION_OPENFILE_SPLIT_END, start + length)
+    }
+    val stream = FutureIO.awaitFuture(builder.build())
+    if (start > 0 && length > 0) {
+      try stream.seek(start) catch {
+        // The position after a failed seek is not specified, so the stream is not read from it.
+        // The file ended before `start`, for example because it shrank since its status was
+        // read, so none of the range is there.
+        case _: EOFException =>
+          Utils.closeQuietly(stream)
+          throw QueryExecutionErrors.loadFileContentShortReadError(path, start, length, 0L)
+        case NonFatal(e) =>
+          Utils.closeQuietly(stream)
+          throw e
+      }
+    }
+    stream
+  }
+}
+
+/**
+ * The `length` bytes of a range that `in` is positioned at, which fails with `SHORT_READ` when
+ * `in` ends before them.
+ */
+private class RangeInputStream(in: InputStream, path: String, start: Long, length: Long)
+  extends InputStream {
+
+  private var remaining = length
+
+  override def read(): Int = {
+    if (remaining == 0) {
+      -1
+    } else {
+      val b = in.read()
+      if (b < 0) throw shortRead()
+      remaining -= 1
+      b
+    }
+  }
+
+  override def read(buffer: Array[Byte], offset: Int, len: Int): Int = {
+    java.util.Objects.checkFromIndexSize(offset, len, buffer.length)
+    if (len == 0) {
+      0
+    } else if (remaining == 0) {
+      -1
+    } else {
+      val count = in.read(buffer, offset, math.min(len.toLong, remaining).toInt)
+      if (count < 0) throw shortRead()
+      remaining -= count
+      count
+    }
+  }
+
+  override def available(): Int = math.min(in.available().toLong, remaining).toInt
+
+  override def close(): Unit = in.close()
+
+  private def shortRead(): Throwable =
+    QueryExecutionErrors.loadFileContentShortReadError(path, start, length, length - remaining)
 }

@@ -2419,6 +2419,15 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df10, Seq(Row(6, "jen", 12000, 1200, true)))
   }
 
+  test("SPARK-63225: a filter with a CAST to a collated string is evaluated by Spark") {
+    // H2 would reject the pushed `CAST(NAME AS string collate UTF8_LCASE)`.
+    val df = sql("SELECT * FROM h2.test.employee WHERE " +
+      "CAST(name AS STRING COLLATE UTF8_LCASE) = 'JEN'")
+    checkFiltersRemoved(df, false)
+    checkPushedInfo(df, "PushedFilters: [NAME IS NOT NULL]")
+    checkAnswer(df, Seq(Row(6, "jen", 12000, 1200, true)))
+  }
+
   test("CHAR padding preserves JDBC row selection before a throwable projection") {
     val table = "h2.test.char_raw"
     withTable(table) {

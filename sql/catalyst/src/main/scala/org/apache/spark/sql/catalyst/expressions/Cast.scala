@@ -204,7 +204,7 @@ object Cast extends QueryErrorsBase {
                 toField.nullable)
         }
 
-    // Other casts between OBJECT types need a tag, see `canCastMatchingObjects`.
+    // Other casts from or to OBJECT types need a tag, see `canCastMatchingObjects`.
     case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
@@ -440,16 +440,17 @@ object Cast extends QueryErrorsBase {
 
   /**
    * A tag to identify an internal OBJECT comparison coercion (SPARK-62160, SPARK-62161): a cast
-   * the analyzer adds, for the operands of a comparison only, between OBJECTs with matching
-   * attribute names, in order, or between ARRAYs and STRUCTs that contain such OBJECTs. Unlike
-   * [[BY_TABLE_INSERTION]] it validates through `canCastForObjectComparison`.
+   * the analyzer adds, for the operands of a comparison and the columns of a set operation
+   * (SPARK-62176), between OBJECTs with matching attribute names, in order, or between ARRAYs,
+   * MAPs and STRUCTs that contain such OBJECTs. Unlike [[BY_TABLE_INSERTION]] it validates through
+   * `canCastForObjectComparison`.
    */
   val OBJECT_COMPARISON = TreeNodeTag[Unit]("object_comparison")
 
   /**
    * Validation for the internal OBJECT comparison coercion (SPARK-62160). Accepts only a cast
    * between OBJECTs whose attribute names match in order, with castable corresponding attribute
-   * types, also when they are nested in ARRAYs and STRUCTs. Names are compared case-insensitively
+   * types, also when they are nested in ARRAYs, MAPs and STRUCTs. Names are compared ignoring case
    * whatever `spark.sql.caseSensitive` is set to: the coercion already matched them with
    * `haveSameNamesInOrder` under the session's setting, and a plan analyzed under one setting, such
    * as a view body, must stay valid when this check runs again under the other.
@@ -471,16 +472,20 @@ object Cast extends QueryErrorsBase {
         canCastFields(f, t) && haveSameNamesInOrder(f, t, caseSensitive = false)
       case (StructType(f), StructType(t)) => canCastFields(f, t)
       case (ArrayType(f, fn), ArrayType(t, tn)) => canCastValue(f, fn, t, tn)
+      case (MapType(fk, fv, fn), MapType(tk, tv, tn)) =>
+        canCastValue(fk, false, tk, false) && canCastValue(fv, fn, tv, tn)
       case _ => canCast(from, to)
     }
   }
 
   /**
-   * For each attribute of the OBJECT type `to`, the position of the attribute of `from` with the
-   * same name, if both types have the same names in any order. An exact match wins over one that
-   * differs in case, and a name must not match several attributes only by ignoring the case. So a
-   * name that matches case-sensitively matches the same attribute when the case is ignored, and
-   * the result of a valid cast only depends on its types, not on `spark.sql.caseSensitive`.
+   * For each attribute of the OBJECT type `to`, the position of the attribute or STRUCT field of
+   * `from` with the same name, if both types have the same names in any order. An exact match wins
+   * over one that differs in case, and a name must not match several attributes only by ignoring
+   * the case. So a name that matches case-sensitively matches the same attribute when the case is
+   * ignored, and the result of a valid cast only depends on its types, not on
+   * `spark.sql.caseSensitive`. A STRUCT that repeats a name never matches, as the names of an
+   * OBJECT are unique.
    */
   private def attributeOrdinals(
       from: Array[StructField],
@@ -513,11 +518,11 @@ object Cast extends QueryErrorsBase {
 
   /**
    * For each field of `to`, the position of the field of `from` that a valid cast reads. A cast
-   * between OBJECTs matches the attributes by name. All others use the fields in order, and so
-   * does an assignment or comparison of OBJECTs, which is only valid if the order is the same.
+   * to an OBJECT matches the attributes by name. A cast to a STRUCT uses the fields in order, and
+   * so does an assignment or comparison of OBJECTs, which is only valid if the order is the same.
    */
   private def sourceOrdinals(from: DataType, to: DataType): Array[Int] = (from, to) match {
-    case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
+    case (StructLike(fromFields), SqlObjectType(toFields)) =>
       attributeOrdinals(fromFields, toFields, caseSensitive = false)
         .getOrElse(fromFields.indices.toArray)
     case (StructLike(fromFields), _) => fromFields.indices.toArray
@@ -540,19 +545,31 @@ object Cast extends QueryErrorsBase {
   private def inSameOrder(ordinals: Array[Int]): Boolean =
     ordinals.indices.forall(i => ordinals(i) == i)
 
+  /** The STRUCT type with the fields of a STRUCT or OBJECT type, whose values are the same rows. */
+  private def toStructType(dataType: DataType): StructType = dataType match {
+    case s: StructType => s
+    case SqlObjectType(fields) => StructType(fields)
+  }
+
   /**
    * Whether a valid cast of `from` to `to` returns its input: the types have the same structure,
-   * or are OBJECTs that differ only in the case of attribute names, in metadata, or in attributes
-   * that become nullable.
+   * or one is an OBJECT and the other an OBJECT or STRUCT, and the cast does not reorder or convert
+   * the values. They can differ in names, in metadata, and in attributes that become nullable.
    */
   private def returnsInput(from: DataType, to: DataType): Boolean = (from, to) match {
-    case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
+    case (StructType(_), StructType(_)) => equalsExceptFieldNames(from, to)
+    case (StructLike(fromFields), StructLike(toFields)) =>
       fromFields.length == toFields.length && inSameOrder(sourceOrdinals(from, to)) &&
         fromFields.zip(toFields).forall { case (f, t) =>
           resolvableNullability(f.nullable, t.nullable) && returnsInput(f.dataType, t.dataType)
         }
-    case _ => DataType.equalsStructurally(from, to)
+    case _ => equalsExceptFieldNames(from, to)
   }
+
+  /** Like `equalsStructurally`, but also ignores the names of STRUCT fields inside of an OBJECT. */
+  private def equalsExceptFieldNames(from: DataType, to: DataType): Boolean =
+    DataType.equalsStructurally(from, to) ||
+      DataType.equalsIgnoreFieldMetadata(withFieldNames(from, to), to)
 
   /**
    * Whether a cast that stores a value of type `from` in a table column of type `to` is valid.
@@ -576,24 +593,26 @@ object Cast extends QueryErrorsBase {
   /**
    * Whether an assignment to a declared type `to`, or a user CAST to it, accepts a value of type
    * `from`. Both convert an OBJECT to another OBJECT whose attributes have the same names, if a
-   * STRUCT with these fields could be cast. An assignment needs them in the same order, too. A user
-   * CAST, for which `anyOrder` is true, reorders the attributes by name. Neither converts between
-   * OBJECT and STRUCT.
+   * STRUCT with these fields could be cast. An assignment needs them in the same order, too. Only a
+   * user CAST, for which `byUser` is true, reorders the attributes by name, converts a STRUCT to an
+   * OBJECT in the same way, and converts an OBJECT to a STRUCT by position, whatever the names are.
    */
   private def canCastMatchingObjects(
       from: DataType,
       to: DataType,
       caseSensitive: Boolean,
-      anyOrder: Boolean,
+      byUser: Boolean,
       canCast: (DataType, DataType) => Boolean): Boolean = {
     def objectsMatch(from: DataType, to: DataType): Boolean = (from, to) match {
-      case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
+      case (StructLike(fromFields), SqlObjectType(toFields))
+          if byUser || from.isInstanceOf[SqlObjectType] =>
         attributeOrdinals(fromFields, toFields, caseSensitive).exists { ordinals =>
-          (anyOrder || inSameOrder(ordinals)) && ordinals.zip(toFields).forall { case (i, t) =>
+          (byUser || inSameOrder(ordinals)) && ordinals.zip(toFields).forall { case (i, t) =>
             objectsMatch(fromFields(i).dataType, t.dataType)
           }
         }
-      case (StructType(fromFields), StructType(toFields)) =>
+      case (StructLike(fromFields), StructType(toFields))
+          if byUser || from.isInstanceOf[StructType] =>
         fromFields.length == toFields.length && fromFields.zip(toFields).forall { case (f, t) =>
           objectsMatch(f.dataType, t.dataType)
         }
@@ -603,8 +622,19 @@ object Cast extends QueryErrorsBase {
       case _ => canCast(from, to)
     }
 
-    // The types with a STRUCT for each OBJECT, with the source fields in the order of the target.
-    def objectsToStructs(from: DataType, to: DataType): (DataType, DataType) = (from, to) match {
+    def canCastAsStructs: Boolean = {
+      val (fromType, toType) = objectsToStructs(from, to)
+      canCast(fromType, toType)
+    }
+
+    canCast(from, to) ||
+      (Seq(from, to).exists(_.existsRecursively(_.isInstanceOf[SqlObjectType])) &&
+        objectsMatch(from, to) && canCastAsStructs)
+  }
+
+  /** The types with a STRUCT for each OBJECT, with the source fields in the order of the target. */
+  private def objectsToStructs(from: DataType, to: DataType): (DataType, DataType) =
+    (from, to) match {
       case CastFields(fields) =>
         val (fromFields, toFields) = fields.map { case (f, t) =>
           val (fromType, toType) = objectsToStructs(f.dataType, t.dataType)
@@ -621,14 +651,97 @@ object Cast extends QueryErrorsBase {
       case _ => (from, to)
     }
 
-    def canCastAsStructs: Boolean = {
-      val (fromType, toType) = objectsToStructs(from, to)
-      canCast(fromType, toType)
+  /**
+   * Returns `newChild`, which replaces the child of `cast`, with the STRUCT field names of the old
+   * child if the cast matches these names, as only a user CAST of a STRUCT to an OBJECT does, also
+   * a nested one. The branches of a UNION can have STRUCTs with other field names, as only the
+   * names of the first branch count. The optimizer replaces a column of the UNION by the one of a
+   * branch, and the cast must not see its names. This includes STRUCTs inside of an OBJECT, which
+   * can be built above the UNION.
+   *
+   * The names are kept by a cast to the type of the new child with other STRUCT field names, so it
+   * returns its input. It has the tags of a user CAST, as a cast without a tag only converts
+   * between OBJECT types whose field names are all the same, also inside of them, while the type
+   * check of a user CAST pairs the attributes of an OBJECT by name and the fields of a STRUCT by
+   * position. The names of the OBJECT attributes are the same, so they are compared exactly. It
+   * uses the LEGACY mode, which is valid for any such type. An ANSI cast is not if a VARIANT field
+   * is NOT NULL.
+   */
+  private def keepFieldNames(cast: Cast, newChild: Expression): Expression = {
+    lazy val dataType = withFieldNames(newChild.dataType, cast.child.dataType)
+    if (cast.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]) &&
+        // This comes first, as a canonicalized plan must not compute the rest.
+        !haveSameShape(cast.child, newChild) &&
+        cast.child.resolved && newChild.resolved &&
+        readsFieldNames(cast.child.dataType, cast.dataType) &&
+        // The types differ in STRUCT field names, and in nothing else but nullability and metadata.
+        dataType != newChild.dataType &&
+        DataType.equalsIgnoreFieldMetadata(dataType.asNullable, cast.child.dataType.asNullable) &&
+        cast.resolved) {
+      val withNames = Cast(newChild, dataType, cast.timeZoneId, EvalMode.LEGACY)
+      withNames.setTagValue(USER_SPECIFIED_CAST, ())
+      withNames.setTagValue(OBJECT_CASE_SENSITIVE, true)
+      withNames
+    } else {
+      newChild
     }
-
-    canCast(from, to) || (to.existsRecursively(_.isInstanceOf[SqlObjectType]) &&
-      objectsMatch(from, to) && canCastAsStructs)
   }
+
+  /**
+   * Whether two expressions are the same except for attributes and lambda variables, which only
+   * need the same type. This is so if the canonicalization of a plan only changes the IDs of
+   * attributes. It compares all constructor arguments, so also those that are not children, such as
+   * the plan of a subquery, the ordinal of a GetStructField or the schema of a JsonToStructs.
+   *
+   * This must not compute `resolved` or a type that depends on it: the type check depends on the
+   * session and can throw, and a lookup in the cache canonicalizes the cached plans of all
+   * sessions.
+   */
+  private def haveSameShape(left: Any, right: Any): Boolean = (left, right) match {
+    case (l: AnyRef, r: AnyRef) if l eq r => true
+    case (_: ExprId, _: ExprId) => true
+    case (l: AttributeReference, r: AttributeReference) => l.dataType == r.dataType
+    case (l: NamedLambdaVariable, r: NamedLambdaVariable) => l.dataType == r.dataType
+    case (_: Literal, _: Literal) | (_: DataType, _: DataType) => left == right
+    case (l: Iterable[_], r: Iterable[_]) =>
+      l.size == r.size && l.zip(r).forall { case (a, b) => haveSameShape(a, b) }
+    case (l: Product, r: Product) =>
+      l.getClass == r.getClass && haveSameShape(l.productIterator.toSeq, r.productIterator.toSeq)
+    case _ => left == right
+  }
+
+  /** Whether a valid cast of `from` to `to` matches the field names of a STRUCT in `from`. */
+  private def readsFieldNames(from: DataType, to: DataType): Boolean = (from, to) match {
+    case (_: StructType, _: SqlObjectType) => true
+    case CastFields(fields) =>
+      fields.exists { case (f, t) => readsFieldNames(f.dataType, t.dataType) }
+    case (ArrayType(fromType, _), ArrayType(toType, _)) => readsFieldNames(fromType, toType)
+    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+      readsFieldNames(fromKey, toKey) || readsFieldNames(fromValue, toValue)
+    case _ => false
+  }
+
+  /**
+   * Returns `dataType` with the STRUCT field names of `names`, also inside of an OBJECT, where the
+   * types have the same structure. The names of OBJECT attributes and the nullability stay.
+   */
+  private def withFieldNames(dataType: DataType, names: DataType): DataType =
+    (dataType, names) match {
+      case (StructType(fields), StructType(namedFields)) if fields.length == namedFields.length =>
+        StructType(fields.zip(namedFields).map { case (f, n) =>
+          f.copy(name = n.name, dataType = withFieldNames(f.dataType, n.dataType))
+        })
+      case (SqlObjectType(fields), SqlObjectType(namedFields))
+          if fields.length == namedFields.length =>
+        SqlObjectType(fields.zip(namedFields).map { case (f, n) =>
+          f.copy(dataType = withFieldNames(f.dataType, n.dataType))
+        })
+      case (ArrayType(element, containsNull), ArrayType(namedElement, _)) =>
+        ArrayType(withFieldNames(element, namedElement), containsNull)
+      case (MapType(key, value, containsNull), MapType(namedKey, namedValue, _)) =>
+        MapType(withFieldNames(key, namedKey), withFieldNames(value, namedValue), containsNull)
+      case _ => dataType
+    }
 
   /**
    * A tag to decide if a CAST is specified by user.
@@ -782,7 +895,7 @@ object Cast extends QueryErrorsBase {
                 toField.nullable)
         }
 
-    // Other casts between OBJECT types need a tag, see `canCastMatchingObjects`.
+    // Other casts from or to OBJECT types need a tag, see `canCastMatchingObjects`.
     case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
@@ -1177,10 +1290,13 @@ object Cast extends QueryErrorsBase {
    * Whether a cast to `to`, which can have nested NOT NULL fields, never returns a NULL in such a
    * field in LEGACY and ANSI mode. `canAnsiCast` is not enough: also in ANSI mode, a cast of STRING
    * to INTERVAL returns NULL for a string that is not an interval, and a cast of DOUBLE to DECIMAL
-   * returns NULL for NaN. The cast can still be invalid in ANSI mode.
+   * returns NULL for NaN. The cast can still be invalid, in ANSI mode or because the attribute
+   * names of an OBJECT, which this does not compare, do not match.
    */
   private[catalyst] def neverAddsNestedNull(from: DataType, to: DataType): Boolean = {
-    canCast(from, to) && !(from.existsRecursively(_ == VariantType) &&
+    val (fromType, toType) = objectsToStructs(from, to)
+    canCast(fromType, toType) &&
+      !(from.existsRecursively(_ == VariantType) &&
       SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET))
   }
 
@@ -1452,7 +1568,8 @@ case class Cast(
   override protected def truncateCharVarcharOnCast: Boolean =
     containsTag(Cast.USER_SPECIFIED_CAST)
 
-  override protected def withNewChildInternal(newChild: Expression): Cast = copy(child = newChild)
+  override protected def withNewChildInternal(newChild: Expression): Cast =
+    copy(child = Cast.keepFieldNames(this, newChild))
 
   override def isTotal: Boolean = Cast.isTotalCast(child.dataType, dataType, evalMode)
 
@@ -1558,15 +1675,17 @@ case class Cast(
     lazy val caseSensitive = getTagValue(Cast.OBJECT_CASE_SENSITIVE).getOrElse(false)
     val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
       Cast.canCastMatchingObjects(
-        child.dataType, dataType, caseSensitive, anyOrder = false,
+        child.dataType, dataType, caseSensitive, byUser = false,
         Cast.canCastForTableInsertion(_, _, canCastFn))
     } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
       Cast.canCastMatchingObjects(
-        child.dataType, dataType, caseSensitive, anyOrder = false, canCastFn)
+        child.dataType, dataType, caseSensitive, byUser = false, canCastFn)
     } else if (containsTag(Cast.USER_SPECIFIED_CAST) && !isTryCast) {
-      // TRY_CAST between OBJECT types is not supported yet (SPARK-62171).
+      // TRY_CAST between STRUCT and OBJECT, or between OBJECT types that differ in more than field
+      // metadata and attributes that become nullable, also nested, is not supported yet
+      // (SPARK-62171).
       Cast.canCastMatchingObjects(
-        child.dataType, dataType, caseSensitive, anyOrder = true, canCastFn)
+        child.dataType, dataType, caseSensitive, byUser = true, canCastFn)
     } else if (containsTag(Cast.OBJECT_COMPARISON)) {
       Cast.canCastForObjectComparison(child.dataType, dataType)
     } else {
@@ -1614,8 +1733,9 @@ case class Cast(
   }
 
   // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it is
-  // a user CAST or a variable assignment, such as a DECLARE default, between types that contain an
-  // OBJECT, only once its case sensitivity is recorded. Otherwise behave like Expression.resolved.
+  // a user CAST or a variable assignment, such as a DECLARE default, that can match the attributes
+  // of an OBJECT by name, only once its case sensitivity is recorded. Otherwise behave like
+  // Expression.resolved.
   // A canonicalized cast to a type with NOT NULL nested values, which carries CANONICALIZED_FROM,
   // skips these checks: it is resolved when its children and the cast it comes from are resolved.
   override lazy val resolved: Boolean = childrenResolved &&
@@ -1623,11 +1743,18 @@ case class Cast(
       checkInputDataTypes().isSuccess &&
         (!needsTimeZone || timeZoneId.isDefined) &&
         !(Cast.lacksCaseSensitivity(this) &&
-          child.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+          child.dataType.existsRecursively(StructLike.unapply(_).isDefined))
     }
 
   override lazy val canonicalized: Expression = {
-    val basic = withNewChildren(Seq(child.canonicalized)).asInstanceOf[Cast]
+    // Not `withNewChildren`, which can check the names of the child, see `Cast.keepFieldNames`.
+    val basic = if (child.canonicalized.fastEquals(child)) {
+      this
+    } else {
+      val copied = copy(child = child.canonicalized)
+      copied.copyTagsFrom(this)
+      copied
+    }
     val result = if (timeZoneId.isDefined && !needsTimeZone) {
       // The tags must stay, as a cast between OBJECT types is only valid with them, and
       // canonicalized plans need resolved casts.
@@ -2444,18 +2571,14 @@ case class Cast(
           castArray(from.asInstanceOf[ArrayType].elementType, array.elementType,
             array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
-        case struct: StructType =>
-          castStruct(from.asInstanceOf[StructType], struct, Cast.sourceOrdinals(from, to))
         // OBJECT values are struct-shaped rows. Only a user CAST (SPARK-62168), an assignment
         // (SPARK-62167), the comparison coercion (SPARK-62160) or a change of field metadata or
         // nullability, also of nested values (SPARK-62183), casts between OBJECTs, and
         // `checkInputDataTypes` checks that the attributes match by name, and that only a user CAST
-        // changes their order (SPARK-62169).
-        case SqlObjectType(fields) if from.isInstanceOf[SqlObjectType] =>
+        // changes their order (SPARK-62169) or casts between STRUCT and OBJECT (SPARK-62170).
+        case StructLike(_) =>
           castStruct(
-            StructType(from.asInstanceOf[SqlObjectType].fields),
-            StructType(fields),
-            Cast.sourceOrdinals(from, to))
+            Cast.toStructType(from), Cast.toStructType(to), Cast.sourceOrdinals(from, to))
         case udt: UserDefinedType[_] if udt.acceptsType(from) =>
           identity[Any]
         case ft: FileType if ft.acceptsType(from) =>
@@ -2604,17 +2727,14 @@ case class Cast(
       castArrayCode(
         from.asInstanceOf[ArrayType].elementType, array.elementType, array.containsNull, ctx)
     case map: MapType => castMapCode(from.asInstanceOf[MapType], map, ctx)
-    case struct: StructType =>
+    case struct: StructType if from.isInstanceOf[StructType] =>
       castStructCode(from.asInstanceOf[StructType], struct, Cast.sourceOrdinals(from, to), ctx)
-    case _: SqlObjectType if Cast.returnsInput(from, to) =>
+    case StructLike(_) if Cast.returnsInput(from, to) =>
       (c, evPrim, evNull) => code"$evPrim = $c;"
     // See the comment in `castInternal`.
-    case SqlObjectType(fields) if from.isInstanceOf[SqlObjectType] =>
+    case StructLike(_) =>
       castStructCode(
-        StructType(from.asInstanceOf[SqlObjectType].fields),
-        StructType(fields),
-        Cast.sourceOrdinals(from, to),
-        ctx)
+        Cast.toStructType(from), Cast.toStructType(to), Cast.sourceOrdinals(from, to), ctx)
     case udt: UserDefinedType[_] if udt.acceptsType(from) =>
       (c, evPrim, evNull) => code"$evPrim = $c;"
     case ft: FileType if ft.acceptsType(from) =>

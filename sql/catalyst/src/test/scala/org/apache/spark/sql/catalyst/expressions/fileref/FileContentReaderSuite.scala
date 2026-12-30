@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.catalyst.expressions.fileref
 
-import java.io.{ByteArrayInputStream, EOFException, File, FileNotFoundException, IOException}
+import java.io.{ByteArrayInputStream, EOFException, File, FileNotFoundException, InputStream, IOException, OutputStream}
 import java.lang.management.ManagementFactory
 import java.net.URI
 import java.nio.charset.StandardCharsets
@@ -242,12 +242,12 @@ class FileContentReaderSuite extends SparkFunSuite {
       override def getFileContent(
           path: String, maxBytes: Long, request: FileByteRequest): Array[Byte] =
         fail("The storage must not be called.")
-
+      override def openFileContent(path: String, request: FileByteRequest): InputStream =
+        fail("The storage must not be called.")
       override def getFileMetadata(path: String): FileMetadata =
         fail("The storage must not be called.")
-
       override def writeFile(path: String, overwrite: Boolean)(
-          write: java.io.OutputStream => Unit): FileMetadata =
+          write: OutputStream => Unit): FileMetadata =
         fail("The storage must not be called.")
     }
     checkLoadError("LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE", Map("offset" -> "-4", "size" -> "1")) {

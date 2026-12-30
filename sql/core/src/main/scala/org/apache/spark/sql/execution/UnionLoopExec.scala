@@ -22,7 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.SparkException
 import org.apache.spark.rdd.{EmptyRDD, RDD}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, ExpressionWithRandomSeed, InterpretedMutableProjection, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.optimizer.ConvertToLocalRelation.hasUnevaluableExpr
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.{LocalLimit, LocalRelation, LogicalPlan, OneRowRelation, Project, Union, UnionLoopRef}
@@ -30,6 +30,7 @@ import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.execution.LogicalRDD.rewriteStatsAndConstraints
 import org.apache.spark.sql.execution.metric.SQLMetrics
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.SqlObjectType
 
 
 /**
@@ -145,6 +146,20 @@ case class UnionLoopExec(
   }
 
   /**
+   * Whether the reference to the CTE has a column with an OBJECT whose type differs from the one of
+   * this iteration. In the reference, the attributes of the OBJECT are nullable. An expression that
+   * needs OBJECTs of one type, such as coalesce, is then only valid with the reference's type.
+   */
+  private def changesObjectType(
+      iteration: Seq[NamedExpression],
+      reference: Seq[Attribute]): Boolean = {
+    iteration.zip(reference).exists { case (column, ref) =>
+      column.dataType != ref.dataType &&
+        ref.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
+    }
+  }
+
+  /**
    * In the first iteration, anchor term is executed.
    * Then, in each following iteration, the UnionLoopRef node is substituted with the plan from the
    * previous iteration, and such plan is executed.
@@ -216,7 +231,8 @@ case class UnionLoopExec(
             // SQLConf.CTE_RECURSION_ANCHOR_ROWS_LIMIT_TO_CONVERT_TO_LOCAL_RELATION is set to be
             // anything larger than 0. However, we still handle this case in a special way to
             // optimize the case when the flag is set to 0.
-            case p @ Project(projectList, _: OneRowRelation) if p.subqueries.isEmpty =>
+            case p @ Project(projectList, _: OneRowRelation)
+                if p.subqueries.isEmpty && !changesObjectType(projectList, r.output) =>
               prevPlan = p
               val prevPlanToRefMapping = projectList.zip(r.output).map {
                 case (fa: Alias, ta) => fa.withExprId(ta.exprId).withName(ta.name)

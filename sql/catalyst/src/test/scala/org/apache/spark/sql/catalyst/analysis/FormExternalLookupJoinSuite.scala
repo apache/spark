@@ -198,23 +198,25 @@ class FormExternalLookupJoinSuite extends AnalysisTest {
       stream.join(other.hint("external_lookup"), Inner, Some(stream.output(1) === other.output(0)))
         -> "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.LOOKUP_PLAN",
       stream.hint("external_lookup").join(other, Inner, Some(stream.output(1) === other.output(0)))
-        -> "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+        -> "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
       // A hint over the join, through any unary operator, is on the lookup side of no join.
       stream.join(other, Inner, Some(stream.output(1) === other.output(0)))
         .select(other.output(1)).hint("external_lookup")
-        -> "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+        -> "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
       // So is a hint over a set operation with a join below one of its inputs.
       stream.join(other, Inner, Some(stream.output(1) === other.output(0)))
         .select(other.output(1)).union(other.select(other.output(1))).hint("external_lookup")
-        -> "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+        -> "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
       other.select(other.output(1)).except(
         stream.join(other, Inner, Some(stream.output(1) === other.output(0)))
           .select(other.output(1)), isAll = false).hint("external_lookup")
-        -> "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE").foreach { case (join, condition) =>
+        -> "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE"
+    ).foreach { case (join, condition) =>
       val analyzed = analyze(join)
       checkError(
         exception = intercept[AnalysisException](CheckExternalLookupJoin(analyzed)),
         condition = condition,
+        sqlState = "0A000",
         parameters = Map.empty)
     }
   }

@@ -168,7 +168,7 @@ class HadoopFileStorageWriteSuite extends SparkFunSuite {
         storage.writeFile(s"hdfs://test${file.getAbsolutePath}", overwrite = false)(_.write(1))
       }
       assert(e.getMessage === "status failed")
-      // The complete file is removed, so a retry does not fail with FILE_ALREADY_EXISTS.
+      // The complete file is removed, so a retry does not find DESTINATION_EXISTS.
       assert(!file.exists())
     }
   }
@@ -184,7 +184,7 @@ class HadoopFileStorageWriteSuite extends SparkFunSuite {
     }
   }
 
-  test("a failed metadata lookup after close keeps the old file on an eager overwrite") {
+  test("a failed metadata lookup after close does not delete the file of an eager overwrite") {
     val conf = new Configuration()
     conf.setClass("fs.hdfs.impl", classOf[EagerFileSystem], classOf[RawLocalFileSystem])
     conf.setBoolean("fs.hdfs.impl.disable.cache", true)
