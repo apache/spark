@@ -5130,7 +5130,11 @@ object SQLConf {
         "all of the output, and the state of that partition would be missing in the next " +
         "micro-batch. A `foreachBatch` that runs a partial action such as `take` on the batch " +
         "DataFrame, and then another action, runs the operator over the whole partition in " +
-        "both jobs when this is true. Set it to false to restore the earlier behavior.")
+        "both jobs when this is true. The commit validation of the micro-batch " +
+        "(spark.sql.streaming.stateStore.commitValidation.enabled) then only rejects the " +
+        "partitions that the partial action did not run: with one shuffle partition, a " +
+        "foreachBatch that only calls take(1) commits its state instead of failing the " +
+        "validation. Set it to false to restore the earlier behavior.")
       .version("4.5.0")
       .booleanConf
       .createWithDefault(true)

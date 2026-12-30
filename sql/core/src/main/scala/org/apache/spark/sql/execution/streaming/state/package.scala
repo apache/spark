@@ -55,6 +55,14 @@ package object state {
    * commits the same version again. The second commit overwrites the first one with the same
    * content, and the checkpoint format version 2 picks one of the stores of each partition, so
    * it is safe. Two actions without `persist` already ran the operator twice before.
+   *
+   * It also changes what the commit validation of the micro-batch reports for a `foreachBatch`
+   * that only reads part of the batch (see `STATE_STORE_COMMIT_VALIDATION_ENABLED`). A partial
+   * action such as `take(1)` now commits the state of every partition that it runs, so the
+   * validation only rejects the micro-batch for partitions that the action did not run at all.
+   * A `foreachBatch` that only calls `take(1)` on a query with one shuffle partition now commits
+   * its state instead of failing the validation.
+   *
    * `spark.sql.streaming.statefulOperator.readRemainingOutputOnTaskCompletion` turns this off.
    */
   private[streaming] def processUnreadOutputOnTaskCompletion[U](

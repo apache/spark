@@ -100,6 +100,28 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
     }
   }
 
+  test("SPARK-63433: flatMapGroupsWithState below the right side of a sort-merge join") {
+    withSortMergeJoin {
+      val a = MemoryStream[(Int, Long)]
+      val stateful = a.toDF().toDF("k", "v").as[(Int, Long)].groupByKey(_._1)
+        .flatMapGroupsWithState(OutputMode.Update, GroupStateTimeout.NoTimeout) {
+          (k: Int, rows: Iterator[(Int, Long)], state: GroupState[Int]) =>
+            val count = state.getOption.getOrElse(0) + rows.size
+            state.update(count)
+            Iterator((k, count))
+        }.toDF("k", "count")
+      val df = static.join(stateful, $"sk" === $"k")
+      testStream(df, OutputMode.Update)(
+        AddData(a, (1, 1L)),
+        CheckNewAnswer((1, 100L, 1, 1)),
+        assertJoinIsSortMerge,
+        AddData(a, (1, 2L)),
+        CheckNewAnswer((1, 100L, 1, 2)),
+        AddData(a, (1, 3L)),
+        CheckNewAnswer((1, 100L, 1, 3)))
+    }
+  }
+
   test("SPARK-63433: a static side on the right of the join is not affected") {
     withSortMergeJoin {
       val a = MemoryStream[(Int, Long)]
@@ -286,22 +308,59 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
     }
   }
 
-  test("SPARK-63433: the setting to read the remaining output turns the fix off") {
+  private def failWithoutFix(commitValidation: Boolean): Exception = {
+    var failure: Option[Exception] = None
     withSortMergeJoin {
-      withSQLConf(SQLConf.STREAMING_STATEFUL_OPERATOR_READ_REMAINING_OUTPUT.key -> "false") {
+      withSQLConf(
+          SQLConf.STREAMING_STATEFUL_OPERATOR_READ_REMAINING_OUTPUT.key -> "false",
+          SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> commitValidation.toString) {
         val a = MemoryStream[(Int, Long)]
         val df = static.join(a.toDF().toDF("k", "v").dropDuplicates("k"), $"sk" === $"k")
-        val e = intercept[Exception] {
+        failure = Some(intercept[Exception] {
           runBatches(df, OutputMode.Append, Seq(
             () => a.addData((1, 1L)), () => a.addData((1, 2L))))(_.collect().toSeq)
-        }
-        // Without the fix, the validation of the commits of the micro-batch rejects it, or the
-        // next micro-batch fails to read the delta file, depending on the validation setting.
-        val message = Utils.exceptionString(e)
-        assert(message.contains("STATE_STORE_COMMIT_VALIDATION_FAILED") ||
-          message.contains("CANNOT_READ_DELTA_FILE_NOT_EXISTS"), message)
+        })
       }
     }
+    failure.get
+  }
+
+  test("SPARK-63433: with the setting off, the commit validation rejects the micro-batch") {
+    val message = Utils.exceptionString(failWithoutFix(commitValidation = true))
+    assert(message.contains("STATE_STORE_COMMIT_VALIDATION_FAILED"), message)
+    assert(!message.contains("CANNOT_READ_DELTA_FILE_NOT_EXISTS"), message)
+  }
+
+  test("SPARK-63433: with the setting off and no commit validation, the next micro-batch " +
+      "fails to read the delta file") {
+    val message = Utils.exceptionString(failWithoutFix(commitValidation = false))
+    assert(message.contains("CANNOT_READ_DELTA_FILE_NOT_EXISTS"), message)
+    assert(!message.contains("STATE_STORE_COMMIT_VALIDATION_FAILED"), message)
+  }
+
+  test("SPARK-63433: a foreachBatch that only reads part of the batch commits the state of " +
+      "the partitions that it reads, so the commit validation does not reject it") {
+    // With one shuffle partition, the partial action runs the only partition. Without the fix
+    // the commit validation rejects a foreachBatch that does not read all the rows; with it the
+    // partition commits its state. With more partitions that the action does not run, the
+    // commit validation still rejects the micro-batch.
+    def run(readRemainingOutput: Boolean): Seq[Seq[Row]] = {
+      withSQLConf(
+          SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+          SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true",
+          SQLConf.STREAMING_STATEFUL_OPERATOR_READ_REMAINING_OUTPUT.key ->
+            readRemainingOutput.toString) {
+        val input = MemoryStream[Int]
+        val df = input.toDS().dropDuplicates().toDF("a")
+        runBatches(df, OutputMode.Append, Seq(
+          () => input.addData(1 to 10), () => input.addData(1 to 10)))(_.take(1).toSeq)
+      }
+    }
+    val res = run(readRemainingOutput = true)
+    // The second micro-batch has no new key, because the first one committed its state.
+    assert(res.size == 2 && res.head.size == 1 && res(1).isEmpty)
+    val e = intercept[Exception](run(readRemainingOutput = false))
+    assert(Utils.exceptionString(e).contains("STATE_STORE_COMMIT_VALIDATION_FAILED"))
   }
 
   private def assertJoinIsSortMerge: AssertOnQuery = Execute("assert a sort-merge join") { q =>

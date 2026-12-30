@@ -125,6 +125,67 @@ class GroupedApplyInPandasWithStateTestsMixin:
 
         self._test_apply_in_pandas_with_state_basic(func, check_results)
 
+    def test_apply_in_pandas_with_state_below_sort_merge_join(self):
+        # SPARK-63433: a sort-merge join with a static left side does not read its right child in
+        # a shuffle partition in which the static side has no rows. The stateful operator must
+        # still process its input and commit its state, so that the next micro-batch succeeds.
+        output_type = StructType(
+            [StructField("key", StringType()), StructField("countAsString", StringType())]
+        )
+        state_type = StructType([StructField("c", LongType())])
+
+        def func(key, pdf_iter, state):
+            total_len = state.get[0] if state.exists else 0
+            for pdf in pdf_iter:
+                total_len += len(pdf)
+            state.update((total_len,))
+            yield pd.DataFrame({"key": [key[0]], "countAsString": [str(total_len)]})
+
+        results = []
+
+        def collect_results(batch_df, batch_id):
+            results.append((batch_id, sorted(tuple(row) for row in batch_df.collect())))
+
+        input_path = tempfile.mkdtemp()
+        for q in self.spark.streams.active:
+            q.stop()
+
+        def write_input(file_name):
+            with open(input_path + "/" + file_name, "w") as fw:
+                fw.write("hello\n")
+
+        # The static side has one key, so most of the 5 shuffle partitions of it are empty. The
+        # broadcast threshold is off so that the planner picks a sort-merge join.
+        static_df = self.spark.createDataFrame([("hello", 100)], "sk string, sv int")
+        with self.sql_conf({"spark.sql.autoBroadcastJoinThreshold": "-1"}):
+            df = self.spark.readStream.format("text").load(input_path)
+            stateful_df = df.groupBy(df["value"]).applyInPandasWithState(
+                func, output_type, state_type, "Update", GroupStateTimeout.NoTimeout
+            )
+            q = (
+                static_df.join(stateful_df, static_df["sk"] == stateful_df["key"])
+                .writeStream.foreachBatch(collect_results)
+                .outputMode("update")
+                .start()
+            )
+            try:
+                write_input("first.txt")
+                q.processAllAvailable()
+                write_input("second.txt")
+                q.processAllAvailable()
+                self.assertTrue(q.exception() is None)
+            finally:
+                q.stop()
+                shutil.rmtree(input_path, ignore_errors=True)
+
+        self.assertEqual(
+            results,
+            [
+                (0, [("hello", 100, "hello", "1")]),
+                (1, [("hello", 100, "hello", "2")]),
+            ],
+        )
+
     def test_apply_in_pandas_with_state_basic_no_state(self):
         def func(key, pdf_iter, state):
             assert isinstance(state, GroupState)
