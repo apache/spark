@@ -228,8 +228,9 @@ WithCTE
 :  +- SubqueryAlias r
 :     +- Project [1#x AS n#x, object(a, x)#x AS o#x]
 :        +- UnionLoop xxxx
-:           :- Project [1 AS 1#x, object(a, x) AS object(a, x)#x]
-:           :  +- OneRowRelation
+:           :- Project [1#x, cast(object(a, x)#x as object<a:string>) AS object(a, x)#x]
+:           :  +- Project [1 AS 1#x, object(a, x) AS object(a, x)#x]
+:           :     +- OneRowRelation
 :           +- Project [(n#x + 1) AS (n + 1)#x, o#x]
 :              +- Filter (n#x < 3)
 :                 +- SubqueryAlias r
