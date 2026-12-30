@@ -431,6 +431,16 @@ INSERT INTO time_narrow_tbl SELECT CAST('01:02:03.456789' :: TIME(6) AS TIME(3))
 SELECT typeof(t3), t3 FROM time_narrow_tbl;
 DROP TABLE time_narrow_tbl;
 
+-- Store assignment rejects implicit conversions between TIMESTAMP / TIMESTAMP_NTZ and TIME.
+CREATE TABLE time_ts_reject_tbl (t6 TIME(6)) USING parquet;
+INSERT INTO time_ts_reject_tbl SELECT TIMESTAMP_NTZ '2026-12-23 10:15:00';
+INSERT INTO time_ts_reject_tbl SELECT TIMESTAMP '2026-12-23 10:15:00';
+DROP TABLE time_ts_reject_tbl;
+
+CREATE TABLE ts_time_reject_tbl (ts TIMESTAMP_NTZ) USING parquet;
+INSERT INTO ts_time_reject_tbl SELECT TIME '10:15:00';
+DROP TABLE ts_time_reject_tbl;
+
 -- width_bucket over the TIME type: 09:00:00 .. 17:00:00 split into 8 one-hour buckets
 select width_bucket(TIME'12:00:00', TIME'09:00:00', TIME'17:00:00', 8);
 select width_bucket(TIME'09:00:00', TIME'09:00:00', TIME'17:00:00', 8);
@@ -443,3 +453,6 @@ select width_bucket(TIME'12:00:00', CAST(TIME'09:00:00' AS TIME(3)), CAST(TIME'1
 -- null and degenerate inputs
 select width_bucket(CAST(null AS TIME), TIME'09:00:00', TIME'17:00:00', 8);
 select width_bucket(TIME'12:00:00', TIME'09:00:00', TIME'09:00:00', 8);
+-- TIMESTAMP arguments are rejected instead of implicitly cast to TIME
+select width_bucket(TIMESTAMP '2026-01-01 10:00:00', TIMESTAMP '2020-01-01 09:00:00', TIMESTAMP '2020-01-01 11:00:00', 2);
+select percentile(TIMESTAMP_NTZ '2026-12-23 10:15:00', 0.5);

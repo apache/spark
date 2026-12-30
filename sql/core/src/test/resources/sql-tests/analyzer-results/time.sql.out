@@ -2530,6 +2530,80 @@ DropTable false, false
 
 
 -- !query
+CREATE TABLE time_ts_reject_tbl (t6 TIME(6)) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`time_ts_reject_tbl`, false
+
+
+-- !query
+INSERT INTO time_ts_reject_tbl SELECT TIMESTAMP_NTZ '2026-12-23 10:15:00'
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
+  "sqlState" : "KD000",
+  "messageParameters" : {
+    "colName" : "`t6`",
+    "srcType" : "\"TIMESTAMP_NTZ\"",
+    "tableName" : "`spark_catalog`.`default`.`time_ts_reject_tbl`",
+    "targetType" : "\"TIME(6)\""
+  }
+}
+
+
+-- !query
+INSERT INTO time_ts_reject_tbl SELECT TIMESTAMP '2026-12-23 10:15:00'
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
+  "sqlState" : "KD000",
+  "messageParameters" : {
+    "colName" : "`t6`",
+    "srcType" : "\"TIMESTAMP\"",
+    "tableName" : "`spark_catalog`.`default`.`time_ts_reject_tbl`",
+    "targetType" : "\"TIME(6)\""
+  }
+}
+
+
+-- !query
+DROP TABLE time_ts_reject_tbl
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.time_ts_reject_tbl
+
+
+-- !query
+CREATE TABLE ts_time_reject_tbl (ts TIMESTAMP_NTZ) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`ts_time_reject_tbl`, false
+
+
+-- !query
+INSERT INTO ts_time_reject_tbl SELECT TIME '10:15:00'
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
+  "sqlState" : "KD000",
+  "messageParameters" : {
+    "colName" : "`ts`",
+    "srcType" : "\"TIME(6)\"",
+    "tableName" : "`spark_catalog`.`default`.`ts_time_reject_tbl`",
+    "targetType" : "\"TIMESTAMP_NTZ\""
+  }
+}
+
+
+-- !query
+DROP TABLE ts_time_reject_tbl
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.ts_time_reject_tbl
+
+
+-- !query
 select width_bucket(TIME'12:00:00', TIME'09:00:00', TIME'17:00:00', 8)
 -- !query analysis
 Project [width_bucket(12:00:00, 09:00:00, 17:00:00, cast(8 as bigint)) AS width_bucket(TIME '12:00:00', TIME '09:00:00', TIME '17:00:00', 8)#xL]
@@ -2583,3 +2657,51 @@ select width_bucket(TIME'12:00:00', TIME'09:00:00', TIME'09:00:00', 8)
 -- !query analysis
 Project [width_bucket(12:00:00, 09:00:00, 09:00:00, cast(8 as bigint)) AS width_bucket(TIME '12:00:00', TIME '09:00:00', TIME '09:00:00', 8)#xL]
 +- OneRowRelation
+
+
+-- !query
+select width_bucket(TIMESTAMP '2026-01-01 10:00:00', TIMESTAMP '2020-01-01 09:00:00', TIMESTAMP '2020-01-01 11:00:00', 2)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"TIMESTAMP '2026-01-01 10:00:00'\"",
+    "inputType" : "\"TIMESTAMP\"",
+    "paramIndex" : "first",
+    "requiredType" : "(\"DOUBLE\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL DAY TO SECOND\" or \"TIME\")",
+    "sqlExpr" : "\"width_bucket(TIMESTAMP '2026-01-01 10:00:00', TIMESTAMP '2020-01-01 09:00:00', TIMESTAMP '2020-01-01 11:00:00', 2)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 121,
+    "fragment" : "width_bucket(TIMESTAMP '2026-01-01 10:00:00', TIMESTAMP '2020-01-01 09:00:00', TIMESTAMP '2020-01-01 11:00:00', 2)"
+  } ]
+}
+
+
+-- !query
+select percentile(TIMESTAMP_NTZ '2026-12-23 10:15:00', 0.5)
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"TIMESTAMP_NTZ '2026-12-23 10:15:00'\"",
+    "inputType" : "\"TIMESTAMP_NTZ\"",
+    "paramIndex" : "first",
+    "requiredType" : "((\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\") or \"TIME\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")",
+    "sqlExpr" : "\"percentile(TIMESTAMP_NTZ '2026-12-23 10:15:00', 0.5, 1)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 59,
+    "fragment" : "percentile(TIMESTAMP_NTZ '2026-12-23 10:15:00', 0.5)"
+  } ]
+}

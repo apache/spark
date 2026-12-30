@@ -532,12 +532,25 @@ abstract class TimeFunctionsSuiteBase extends SharedSparkSession {
     Seq(s"CAST($ntz AS TIME)", s"CAST($ltz AS TIME)", "TIME'10:15:00'").foreach { input =>
       checkAnswer(sql(s"SELECT time_trunc('HOUR', $input)"), Row(LocalTime.of(10, 0, 0)))
     }
+
+    // Functions with AnyTimeType in a TypeCollection also reject timestamps instead of
+    // silently casting to TIME(6) and dropping the date.
+    Seq(
+      s"SELECT percentile($ntz, 0.5)",
+      s"SELECT median($ltz)",
+      "SELECT width_bucket(TIMESTAMP '2026-01-01 10:00:00', " +
+        "TIMESTAMP '2020-01-01 09:00:00', TIMESTAMP '2020-01-01 11:00:00', 2)"
+    ).foreach { query =>
+      val ex = intercept[AnalysisException](sql(query))
+      assert(ex.getCondition == "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+    }
   }
 
   test("ANSI store assignment and DDL/DML reject implicit TIMESTAMP <-> TIME conversions") {
     withSQLConf(
       SQLConf.STORE_ASSIGNMENT_POLICY.key -> SQLConf.StoreAssignmentPolicy.ANSI.toString) {
-      withTable("t_time_store_assign", "t_ts_store_assign", "t_time_ctas") {
+      withTable(
+        "t_time_store_assign", "t_ts_store_assign", "t_time_ctas", "t_time_arr_store_assign") {
         sql("CREATE TABLE t_time_store_assign (c TIME) USING parquet")
         Seq(
           "TIMESTAMP_NTZ '2026-12-23 10:15:00'" -> "\"TIMESTAMP_NTZ\"",
@@ -556,6 +569,19 @@ abstract class TimeFunctionsSuiteBase extends SharedSparkSession {
         sql("INSERT INTO t_time_store_assign VALUES " +
           "(CAST(TIMESTAMP_NTZ '2026-12-23 10:15:00' AS TIME))")
         checkAnswer(sql("SELECT c FROM t_time_store_assign"), Row(LocalTime.of(10, 15, 0)))
+
+        // Nested ARRAY<TIMESTAMP_NTZ> -> ARRAY<TIME> insert is also rejected.
+        sql("CREATE TABLE t_time_arr_store_assign (c ARRAY<TIME>) USING parquet")
+        checkError(
+          exception = intercept[AnalysisException](
+            sql("INSERT INTO t_time_arr_store_assign VALUES " +
+              "(array(TIMESTAMP_NTZ '2026-12-23 10:15:00'))")),
+          condition = "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`t_time_arr_store_assign`",
+            "colName" -> "`c`.`element`",
+            "srcType" -> "\"TIMESTAMP_NTZ\"",
+            "targetType" -> "\"TIME(6)\""))
 
         sql("CREATE TABLE t_ts_store_assign (c TIMESTAMP_NTZ) USING parquet")
         checkError(
