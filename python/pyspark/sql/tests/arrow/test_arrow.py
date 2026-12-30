@@ -28,6 +28,7 @@ from pyspark.errors import ArithmeticException, PySparkTypeError, UnsupportedOpe
 from pyspark.sql import Row, SparkSession
 from pyspark.sql.functions import assert_true, lit, rand, udf
 from pyspark.sql.pandas.types import (
+    _check_arrow_table_timestamps_localize,
     from_arrow_schema,
     from_arrow_type,
     to_arrow_schema,
@@ -2018,6 +2019,32 @@ class ArrowTestsMixin:
                 "unix_micros(d)", "unix_micros(s.x)", "unix_micros(l[0])"
             ).collect()[0]
         self.assertEqual(tuple(row), (1735770600000000,) * 3)
+
+    def test_arrow_timestamp_sliced_dictionary(self):
+        # The excluded dictionary entry is in the New York spring-forward gap.
+        gap = datetime.datetime(2025, 3, 9, 2, 30)
+        noon = datetime.datetime(2025, 3, 10, 12)
+        column = pa.array([gap, noon, None, noon]).dictionary_encode()
+        table = pa.table({"d": column}).slice(1)
+        with self.sql_conf(
+            {
+                "spark.sql.session.timeZone": "America/New_York",
+                "spark.sql.timestampType": "TIMESTAMP_LTZ",
+            }
+        ):
+            df = self.spark.createDataFrame(table)
+            rows = df.selectExpr("unix_micros(d)").collect()
+        # Noon in New York is 16:00 UTC after the transition.
+        self.assertCountEqual([row[0] for row in rows], [1741622400000000, None, 1741622400000000])
+
+    def test_arrow_timestamp_empty_dictionary(self):
+        schema = pa.schema([("d", pa.dictionary(pa.int32(), pa.timestamp("us")))])
+        table = pa.Table.from_batches([], schema=schema)
+        result = _check_arrow_table_timestamps_localize(
+            table, StructType([StructField("d", TimestampType())]), timezone="America/New_York"
+        )
+        self.assertEqual(result.schema, schema)
+        self.assertEqual(result.num_rows, 0)
 
     def test_arrow_timestamp_sliced_nested_nulls(self):
         # SPARK-63322: sliced parents with nulls must convert without raising and keep nulls.

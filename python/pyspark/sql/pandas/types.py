@@ -747,6 +747,8 @@ def _check_arrow_array_timestamps_localize(
     import pyarrow.types as types
 
     if isinstance(a, pa.ChunkedArray) and (types.is_nested(a.type) or types.is_dictionary(a.type)):
+        if a.num_chunks == 0:
+            return a
         return pa.chunked_array(
             [
                 _check_arrow_array_timestamps_localize(chunk, dt, truncate, timezone)
@@ -866,9 +868,24 @@ def _check_arrow_array_timestamps_localize(
             mask=a.is_null() if a.null_count else None,
         )
     if types.is_dictionary(a.type):
+        indices = a.indices
+        dictionary = a.dictionary
+        if (
+            types.is_timestamp(dictionary.type)
+            and dictionary.type.tz is None
+            and isinstance(dt, (TimestampType, TimestampLTZNanosType))
+        ):
+            # Slices retain unused dictionary entries, which may fall in a DST gap.
+            used = indices.unique().drop_null()
+            if len(used) < len(dictionary):
+                if a.type.ordered:
+                    used = used.sort()
+                dictionary = dictionary.take(used)
+                indices = pc.index_in(indices, value_set=used).cast(indices.type)
         return pa.DictionaryArray.from_arrays(
-            a.indices,
-            _check_arrow_array_timestamps_localize(a.dictionary, dt, truncate, timezone),
+            indices,
+            _check_arrow_array_timestamps_localize(dictionary, dt, truncate, timezone),
+            ordered=a.type.ordered,
         )
     return a
 
