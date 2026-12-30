@@ -157,6 +157,13 @@ class PostgresDialectSuite extends SparkFunSuite with MockitoSugar {
     val and = new Predicate("AND", Array[Expression](
       like("STARTS_WITH", "t", "a"), like("STARTS_WITH", "id", "a")))
     assert(compile(and).isEmpty)
+    // An operand computed from such a column is declined too.
+    val caseWhen = new GeneralScalarExpression("CASE_WHEN", Array[Expression](
+      new Predicate("IS_NOT_NULL", Array[Expression](FieldReference("t"))), FieldReference("id")))
+    val likeCaseWhen = new GeneralScalarExpression("STARTS_WITH", Array[Expression](
+      caseWhen, LiteralValue(UTF8String.fromString("a"), StringType)))
+    assert(compile(likeCaseWhen).isEmpty)
+    assert(compile(likeCaseWhen, new StructType()).isDefined)
   }
 
   test("SPARK-63317: LIKE on a character column or a column of unknown type is pushed down") {
@@ -191,6 +198,15 @@ class PostgresDialectSuite extends SparkFunSuite with MockitoSugar {
         Some(s""""t" LIKE 'a%' ESCAPE '\\'"""), s"dialect=$d")
     }
     assert(new AggregatedDialect(List(custom, NoopDialect))
+      .compileExpressionWithColumns(like("STARTS_WITH", "id", "a"), likeColumns) ===
+      Some(s""""id" LIKE 'a%' ESCAPE '\\'"""))
+    // A dialect whose compiler throws does not decline the expression.
+    val throwing = new JdbcDialect {
+      override def canHandle(url: String): Boolean = url.startsWith("jdbc:postgresql")
+      override def compileExpression(expr: Expression): Option[String] =
+        throw new IllegalStateException("unsupported")
+    }
+    assert(new AggregatedDialect(List(throwing, NoopDialect))
       .compileExpressionWithColumns(like("STARTS_WITH", "id", "a"), likeColumns) ===
       Some(s""""id" LIKE 'a%' ESCAPE '\\'"""))
   }

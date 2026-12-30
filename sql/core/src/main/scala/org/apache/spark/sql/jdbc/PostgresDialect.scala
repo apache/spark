@@ -368,10 +368,12 @@ private case class PostgresDialect()
       extends JDBCSQLBuilder {
     // PostgreSQL has no LIKE operator for uuid, json, jsonb, enums and other types that Spark
     // reads as strings, and no implicit cast to text, so LIKE on such a column fails with
-    // SQLSTATE 42883. Such a predicate is not pushed down, and Spark evaluates it.
+    // SQLSTATE 42883. Such a predicate is not pushed down, and Spark evaluates it. An operand
+    // computed from such a column, such as a CASE WHEN that returns it, can have its type too,
+    // so it is declined as well.
     override protected def likeOperandToSQL(operand: Expression): String = operand match {
-      case ref: NamedReference if ref.fieldNames().length == 1 &&
-          nonCharacterColumns.contains(ref.fieldNames().head) =>
+      case _ if operand.references().exists(ref => ref.fieldNames().length == 1 &&
+          nonCharacterColumns.contains(ref.fieldNames().head)) =>
         throw new SparkUnsupportedOperationException(
           errorClass = "_LEGACY_ERROR_TEMP_3177",
           messageParameters = Map(
