@@ -428,6 +428,16 @@ class ParseSqlAnalyzeSuite extends ParseSqlAnalyzeSuiteBase {
     }
   }
 
+  test("SPARK-62159: ANALYZE shows the fields of an OBJECT") {
+    withSQLConf(
+        SQLConf.PARSE_SQL_ENABLED.key -> "true",
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val field = JObject("name" -> JString("a"), "type" -> jsonInt, "nullable" -> JBool(false))
+      assert(evalBatch("SELECT object('a', 1) AS o").head \ "select_list" === typedColumns(
+        "o" -> JObject("name" -> JString("object"), "fields" -> JArray(List(field)))))
+    }
+  }
+
   test("ANALYZE CREATE VIEW preserves the schema on conflict and changes it on replacement") {
     withSQLConf(SQLConf.PARSE_SQL_ENABLED.key -> "true") {
       val v = "parse_sql_conflict_v"
@@ -3107,6 +3117,27 @@ class ParseSqlAnalyzeSuite extends ParseSqlAnalyzeSuiteBase {
       assert(statements(1) \ "select_list" === typedColumns("condition" -> jsonBoolean))
       assert(statements(4) \ "select_list" === typedColumns(
         "i" -> jsonInt, "n" -> jsonString, "k" -> jsonInt))
+    }
+  }
+
+  test("SPARK-63364: ANALYZE reports the nested nullability of inferred variable types") {
+    Seq(true, false).foreach { keepNotNull =>
+      withSQLConf(
+          SQLConf.PARSE_SQL_ENABLED.key -> "true",
+          SQLConf.LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE.key ->
+            keepNotNull.toString) {
+        val script = evalStatement(
+          """BEGIN
+            |  DECLARE v = array(1);
+            |  FOR r AS SELECT named_struct('x', 1) AS s DO
+            |    SELECT v, r.s AS s;
+            |  END FOR;
+            |END""".stripMargin)
+        assert(script \ "analyze_success" === JBool(true), script)
+        val columns = (nested(script).last \ "select_list").children
+        assert(columns(0) \ "type" \ "element_nullable" === JBool(!keepNotNull))
+        assert((columns(1) \ "type" \ "fields")(0) \ "nullable" === JBool(!keepNotNull))
+      }
     }
   }
 

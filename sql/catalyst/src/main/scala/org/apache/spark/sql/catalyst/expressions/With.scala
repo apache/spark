@@ -270,6 +270,20 @@ case class With(child: Expression, defs: Seq[CommonExpressionDef])
   )
 }
 
+/**
+ * Marks the [[With]]s in `child` as evaluated where they are: the optimizer inlines the
+ * definitions that gain nothing from being shared, but never hoists one into a projection, and
+ * drops this marker once no `With` is left in `child`. A builder of a `With` whose definition must
+ * be evaluated once per evaluation of the `With`, such as a nondeterministic value that a lambda
+ * function reads, or that is read only for some rows, wraps it in this. As a node of the tree,
+ * unlike a tag, it is kept by a rule that rebuilds the `With`. Its data type, nullability and
+ * evaluation are those of `child`.
+ */
+case class KeepWithInPlace(child: Expression) extends TaggingExpression {
+  override protected def withNewChildInternal(newChild: Expression): KeepWithInPlace =
+    copy(child = newChild)
+}
+
 object With {
   /**
    * Helper function to create a [[With]] statement with an arbitrary number of common expressions.
@@ -354,7 +368,21 @@ case class CommonExpressionDef(child: Expression, id: CommonExpressionId = new C
  */
 case class CommonExpressionRef(id: CommonExpressionId, dataType: DataType, nullable: Boolean)
   extends LeafExpression {
-  def this(exprDef: CommonExpressionDef) = this(exprDef.id, exprDef.dataType, exprDef.nullable)
+  def this(exprDef: CommonExpressionDef) = {
+    this(exprDef.id, exprDef.dataType, exprDef.nullable)
+    createdFrom = exprDef.child
+  }
+
+  /**
+   * The definition this reference was created from, kept only so that an error message or a
+   * generated name shows the user's expression instead of the reference (see
+   * `usePrettyExpression`). Like the binding below, it is left out of the case class parameters,
+   * so equality, hashing and canonicalization are unchanged. It is not that binding, which is
+   * empty outside `With.eval`. A copy or a deserialized reference does not have it.
+   */
+  @transient private var createdFrom: Expression = _
+
+  private[sql] def definitionCreatedFrom: Option[Expression] = Option(createdFrom)
 
   /**
    * The definition this reference names, and the cell holding its value for the current row. Both

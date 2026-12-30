@@ -1,6 +1,6 @@
 // Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
 //   src/main/java/com/clearspring/analytics/stream/cardinality/HyperLogLogPlus.java
-// Only the package prefix com.clearspring.analytics is changed.
+// Changed: the package prefix, and some code that Spark does not use is removed.
 
 /*
  * Copyright (C) 2011 Clearspring Technologies, Inc.
@@ -34,15 +34,12 @@ import java.io.Serializable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
 import org.apache.spark.util.collection.streamlib.hash.MurmurHash;
 import org.apache.spark.util.collection.streamlib.util.Bits;
-import org.apache.spark.util.collection.streamlib.util.IBuilder;
 import org.apache.spark.util.collection.streamlib.util.Varint;
 
 
@@ -168,18 +165,6 @@ public class HyperLogLogPlus implements ICardinality, Serializable {
     private int[] tmpSet;
     private int tmpIndex = 0;
     private int[] sparseSet;
-
-    /**
-     * This constructor disables the sparse set.  If the counter is likely to exceed
-     * the sparse set thresholds than using this constructor will help avoid the
-     * extra memory pressure created by maintaining the sparse set until that threshold is
-     * breached.
-     *
-     * @param p - the precision value for the normal set
-     */
-    public HyperLogLogPlus(int p) {
-        this(p, 0);
-    }
 
     /**
      * Basic constructor for creating a instance that supports sparse and normal
@@ -635,14 +620,6 @@ public class HyperLogLogPlus implements ICardinality, Serializable {
         return (newSetCounter < newSet.length)?Arrays.copyOf(newSet, newSetCounter):newSet;
     }
 
-    private static int[] toIntArray(List<Integer> list) {
-        int[] ret = new int[list.size()];
-        for (int i = 0; i < ret.length; i++) {
-            ret[i] = list.get(i);
-        }
-        return ret;
-    }
-
     /**
      * Eats up the inferior duplicates from the temp list
      *
@@ -909,28 +886,7 @@ public class HyperLogLogPlus implements ICardinality, Serializable {
         return sparseSet;
     }
 
-    public static class Builder implements IBuilder<ICardinality>, Serializable {
-        private static final long serialVersionUID = -14775219914128662L;
-
-        private final int p;
-        private final int sp;
-
-        public Builder(int p, int sp) {
-            this.p = p;
-            this.sp = sp;
-        }
-
-        @Override
-        public HyperLogLogPlus build() {
-            return new HyperLogLogPlus(p, sp);
-        }
-
-        @Override
-        public int sizeof() {
-            int k = 1 << p;
-            return RegisterSet.getBits(k) * 5;
-        }
-
+    public static class Builder {
         public static HyperLogLogPlus build(byte[] bytes) throws IOException {
             ByteArrayInputStream bais = new ByteArrayInputStream(bytes);
             DataInputStream oi = new DataInputStream(bais);

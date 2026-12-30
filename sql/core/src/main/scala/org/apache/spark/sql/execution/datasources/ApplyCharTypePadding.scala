@@ -20,7 +20,7 @@ package org.apache.spark.sql.execution.datasources
 import java.util.concurrent.atomic.AtomicBoolean
 
 import org.apache.spark.internal.LogKeys
-import org.apache.spark.sql.catalyst.analysis.ApplyCharTypePaddingHelper
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, ApplyCharTypePaddingHelper}
 import org.apache.spark.sql.catalyst.catalog.HiveTableRelation
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, Expression, NamedExpression, OuterReference, SubExprUtils, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{DeleteFromTable, LogicalPlan,
@@ -61,12 +61,31 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = {
     // standardSemantics takes precedence over legacy charVarcharAsString.
-    if (conf.charVarcharAsString && !conf.charVarcharStandardSemantics) {
-      return plan
+    val padCharCol = ApplyCharTypePaddingHelper.stringComparisonPadCharCol(conf) match {
+      case Some(padCharCol) => padCharCol
+      case None => return plan
     }
 
     if (conf.charVarcharStandardSemantics && !conf.readSideCharPadding) {
       warnReadSidePaddingOverride()
+    }
+
+    // A subquery is named after the outer references of its plan, e.g. `exists(c)`, which the
+    // analyzer collects when it has resolved the plan. The padding of a comparison can refer to an
+    // outer column more than once: an IN that is split refers to its value once per IN, and the
+    // padding of a struct refers to the struct once per field and in its NULL check. So while the
+    // analyzer resolves the plan of a subquery expression, the comparisons are left to the
+    // analysis of the query around the subquery, which pads them after the outer references are
+    // collected. The subquery is then named after its comparisons as they are written. The
+    // single-pass analyzer, which runs this rule on the plan of each subquery expression before
+    // the whole plan, leaves them to its pass over the whole plan too, see `PlanRewriter`. So both
+    // analyzers look up the CTEs that a constant subquery in a comparison reads in the whole plan.
+    def padComparisons(plan: LogicalPlan): LogicalPlan = {
+      if (AnalysisContext.get.isSubqueryPlan) {
+        plan
+      } else {
+        ApplyCharTypePaddingHelper.paddingForStringComparison(plan, padCharCol)
+      }
     }
 
     // fromConf re-reads configs that the checks above already read, so that this rule decides
@@ -85,11 +104,9 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
         // of its command, and this rule pads it in the same run.
         val flagOn = conf.getConf(SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED)
         val newPlan = padRelations(plan, mode, scanOwned = flagOn)
-        padRowLevelConditions(padDeleteConditions(
-          ApplyCharTypePaddingHelper.paddingForStringComparison(newPlan, padCharCol = false)))
+        padRowLevelConditions(padDeleteConditions(padComparisons(newPlan)))
       case None =>
-        ApplyCharTypePaddingHelper.paddingForStringComparison(
-          plan, padCharCol = !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
+        padComparisons(plan)
     }
   }
 
@@ -168,9 +185,13 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
           raw.copyTagsFrom(r)
           raw
         }
+        // Like the padding of other relations, it keeps the type of the column, which the plan
+        // above it was resolved against: under first-class CHAR/VARCHAR typing, a column that the
+        // relation keeps as STRING with CHAR/VARCHAR metadata is padded as STRING.
         val (read, mapping) = ApplyCharTypePaddingHelper.readSidePadding(r, cleanedRelation,
           attr => CharVarcharUtils.getRawType(attr.metadata).map { raw =>
-            CharVarcharUtils.addPaddingForScan(attr, raw, mode, r.readPolicy.firstClassTypes,
+            lazy val firstClassTypes = CharVarcharUtils.hasCharVarchar(attr.dataType)
+            CharVarcharUtils.addPaddingForScan(attr, raw, mode, firstClassTypes,
               r.readPolicy.trustNestedNotNull)
           }.getOrElse(attr))
         read match {
@@ -359,8 +380,11 @@ object ApplyCharTypePadding extends Rule[LogicalPlan] {
       // The analyzer pads the subqueries it resolves, but the group filter subquery of a MERGE is
       // built from a resolved source, which only gets its read-side padding here. `apply` leaves
       // a subquery that is already padded unchanged: its relations no longer have the raw type,
-      // and its padded comparisons are not padded again. The outer attributes are collected from
-      // the new plan, as the analyzer does, because they may refer to the padded alias.
+      // and its padded comparisons are not padded again. The outer attributes are collected again
+      // from the new plan, because they may refer to the padded alias. Unlike the analyzer, which
+      // collects them before it pads the comparisons of a subquery, this collects them after the
+      // padding, so they can list an outer column more than once, e.g. once per IN of a split IN;
+      // that does not matter, as these subqueries name no column.
       case subquery: SubqueryExpression =>
         val newPlan = apply(subquery.plan).transformAllExpressionsWithSubqueries {
           case OuterReference(attr: AttributeReference) if isPadded(attr) =>

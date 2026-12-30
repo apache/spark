@@ -19,10 +19,11 @@ package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.ArrayBasedMapData
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{MapType, NullType, StringType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, NullType, StringType, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
 
@@ -237,11 +238,18 @@ case class FromAvro(
 case class ToAvro(
     child: Expression,
     jsonFormatSchema: Expression,
-    // PERSISTED: the map builder settings at analysis time, spark.sql.mapKeyDedupPolicy and
-    // spark.sql.legacy.disableMapKeyNormalization. Constructor parameters, so that copies keep
-    // them and evaluate the arguments the same way.
+    // PERSISTED: the settings at analysis time that the replacement reads, the map builder
+    // settings spark.sql.mapKeyDedupPolicy and spark.sql.legacy.disableMapKeyNormalization, and
+    // spark.sql.legacy.avro.deriveSchemaFromOptimizedInput. Constructor parameters, so that
+    // copies keep them, evaluate the arguments the same way and derive the same schema.
     mapKeyDedupPolicy: SQLConf.MapKeyDedupPolicy.Value,
-    disableMapKeyNormalization: Boolean)
+    disableMapKeyNormalization: Boolean,
+    deriveSchemaFromOptimizedInput: Boolean,
+    // The type and nullability of `child` at analysis, carried through the copies that rewrites
+    // make before the replacement is built, so that a rewrite that narrows the nullability of
+    // `child`, such as Python UDF transpilation, does not change the derived schema. Empty
+    // until a copy replaces a resolved `child`; see `carriedInputType`.
+    analyzedInputType: Option[(DataType, Boolean)] = None)
   extends BinaryExpression with RuntimeReplaceable {
 
   def this(child: Expression, jsonFormatSchema: Expression) =
@@ -249,7 +257,9 @@ case class ToAvro(
       child,
       jsonFormatSchema,
       SQLConf.get.getConf(SQLConf.MAP_KEY_DEDUP_POLICY),
-      SQLConf.get.getConf(SQLConf.DISABLE_MAP_KEY_NORMALIZATION))
+      SQLConf.get.getConf(SQLConf.DISABLE_MAP_KEY_NORMALIZATION),
+      SQLConf.get.getConf(SQLConf.LEGACY_AVRO_DERIVE_SCHEMA_FROM_OPTIMIZED_INPUT),
+      None)
 
   def this(child: Expression) = this(child, Literal(null))
 
@@ -258,7 +268,71 @@ case class ToAvro(
   override def right: Expression = jsonFormatSchema
 
   override def withNewChildrenInternal(newLeft: Expression, newRight: Expression): Expression = {
-    copy(child = newLeft, jsonFormatSchema = newRight)
+    copy(
+      child = newLeft,
+      jsonFormatSchema = newRight,
+      analyzedInputType = carriedInputType(newLeft))
+  }
+
+  /**
+   * The input type that a copy whose child is `newChild` carries: the type of `newChild`, with
+   * the nullability at each position (the top level, struct fields, array elements and map
+   * values) widened to that of the type carried so far, or of `child` when nothing is carried
+   * yet. Nullability only widens, so the serializer never reads as non-null a position that
+   * analysis makes nullable after `to_avro` is built, such as a column of the null-supplying
+   * side of an outer join. Empty when `child` or `newChild` is not resolved, or when their types
+   * differ beyond nullability, so that capture starts again from `newChild`.
+   */
+  private def carriedInputType(newChild: Expression): Option[(DataType, Boolean)] = {
+    if (child.resolved && newChild.resolved &&
+        DataTypeUtils.equalsIgnoreNullability(child.dataType, newChild.dataType)) {
+      Some(widenNullability(
+        (newChild.dataType, newChild.nullable),
+        analyzedInputType.getOrElse((child.dataType, child.nullable))))
+    } else {
+      None
+    }
+  }
+
+  /**
+   * The type and nullability of `child` at analysis: those it has now, widened to the input type
+   * that the copies of this expression carried.
+   */
+  private def inputTypeAtAnalysis: (DataType, Boolean) = {
+    val current = (child.dataType, child.nullable)
+    analyzedInputType
+      .filter { case (carriedType, _) =>
+        DataTypeUtils.equalsIgnoreNullability(carriedType, child.dataType)
+      }
+      .map(widenNullability(current, _))
+      .getOrElse(current)
+  }
+
+  /**
+   * `inputType` with the nullability at each position widened to that of `other`, whose type
+   * equals the type of `inputType` apart from nullability.
+   */
+  private def widenNullability(
+      inputType: (DataType, Boolean),
+      other: (DataType, Boolean)): (DataType, Boolean) = {
+    def widen(dataType: DataType, otherType: DataType): DataType = (dataType, otherType) match {
+      case (ArrayType(elementType, containsNull), ArrayType(otherElementType, otherNull)) =>
+        ArrayType(widen(elementType, otherElementType), containsNull || otherNull)
+      case (MapType(keyType, valueType, valueContainsNull),
+          MapType(otherKeyType, otherValueType, otherNull)) =>
+        MapType(
+          widen(keyType, otherKeyType),
+          widen(valueType, otherValueType),
+          valueContainsNull || otherNull)
+      case (StructType(fields), StructType(otherFields)) =>
+        StructType(fields.zip(otherFields).map { case (field, otherField) =>
+          field.copy(
+            dataType = widen(field.dataType, otherField.dataType),
+            nullable = field.nullable || otherField.nullable)
+        })
+      case _ => dataType
+    }
+    (widen(inputType._1, other._1), inputType._2 || other._2)
   }
 
   override def checkInputDataTypes(): TypeCheckResult = {
@@ -307,11 +381,25 @@ case class ToAvro(
       case _: java.lang.ClassNotFoundException =>
         throw QueryCompilationErrors.avroNotLoadedSqlFunctionsUnusable(functionName = "TO_AVRO")
     }
-    val expr = constructor.newInstance(child, schemaValue)
+    // Without a schema, the Avro schema is derived from the type that `child` has at analysis:
+    // its type now, with the nullability that the copies of this expression carried through
+    // the rewrites that ran before this replacement is built, Python UDF transpilation
+    // included. The optimizer can narrow the nullability of `child`, for example by removing a
+    // cast that only makes struct fields nullable, and the schema must not change with it.
+    // spark.sql.legacy.avro.deriveSchemaFromOptimizedInput passes no type, so that the schema
+    // follows the input type after optimization.
+    val inputType =
+      if (schemaValue.isEmpty && !deriveSchemaFromOptimizedInput) {
+        Some(inputTypeAtAnalysis)
+      } else {
+        None
+      }
+    val expr = constructor.newInstance(child, schemaValue, inputType)
     expr.asInstanceOf[Expression]
   }
 
-  // The map builder settings are not user arguments; keep them out of EXPLAIN output.
+  // The persisted settings and the analyzed input type are not user arguments; keep them out of
+  // EXPLAIN output.
   override protected def stringArgs: Iterator[Any] = super.stringArgs.take(2)
 
   override def prettyName: String =

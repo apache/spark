@@ -21,12 +21,13 @@ import java.util.Locale
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.Column
-import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.classic.{DataFrame, Dataset, ExpressionUtils}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
+import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 
 object StatFunctions extends Logging {
@@ -161,32 +162,38 @@ object StatFunctions extends Logging {
 
   /** Generate a table of frequencies for the elements of two columns. */
   def crossTabulate(df: DataFrame, col1: String, col2: String): DataFrame = {
-    df.groupBy(
-      when(isnull(col(col1)), "null")
-        .otherwise(castToString(df, col1))
-        .as(s"${col1}_$col2")
-    ).pivot(
-      when(isnull(col(col2)), "null")
-        .otherwise(regexp_replace(castToString(df, col2), "`", ""))
-    ).count().na.fill(0L)
+    // The pivot value of a non-null value is computed by crossTabulatePivotValue, which decodes
+    // the value into a Java String, turning each ill-formed UTF-8 subsequence into U+FFFD, before
+    // it removes the backticks. So values that decode to the same text share one column, as they
+    // share its name, and removing a backtick does not join the bytes around it.
+    val pivotValue = ExpressionUtils.column(StaticInvoke(
+      StatFunctions.getClass,
+      StringType,
+      "crossTabulatePivotValue",
+      Seq(ExpressionUtils.expression(col(col2).cast("string")))))
+    // Name a key "null" only when its input value is NULL.
+    def key(name: String, value: Column): Column =
+      when(isnull(col(name)), "null").otherwise(value)
+    val groupName = s"${col1}_$col2"
+    // collectPivotValues sorts by the pivot expression again after distinct(), which would read
+    // each file again. Projecting the keys first avoids that extra read.
+    // TODO(SPARK-63321): drop this projection once collectPivotValues sorts by the value.
+    val projected = df.select(
+      key(col1, col(col1).cast("string")).as(groupName),
+      key(col2, pivotValue).as("pivot"))
+    // Use the projection's attributes rather than parsing names that can contain dots or quotes.
+    val Seq(groupColumn, pivotColumn) = projected.queryExecution.analyzed.output.map(
+      ExpressionUtils.column)
+    projected.groupBy(groupColumn).pivot(pivotColumn).count().na.fill(0L)
   }
 
   /**
-   * The cast of a column of `df` to STRING, for an operation that casts a caller's column itself.
-   * `Column.cast` tags its cast as written by the user, and a cast of a FILE that a user writes
-   * reads the file. So the cast of a FILE column is built without that tag: it fails at analysis,
-   * as a cast of a FILE to STRING that no user wrote, before any file is read.
+   * The pivot value of `crossTabulate` for a non-null value of its second column cast to STRING:
+   * the value decoded into a Java String, which turns each ill-formed UTF-8 subsequence into
+   * U+FFFD, without its backticks, encoded as UTF-8.
    */
-  private def castToString(df: DataFrame, name: String): Column = {
-    val isFile = df.queryExecution.analyzed
-      .resolveQuoted(name, df.sparkSession.sessionState.analyzer.resolver)
-      .exists(_.dataType.isInstanceOf[FileType])
-    if (isFile) {
-      ExpressionUtils.column(Cast(ExpressionUtils.expression(col(name)), StringType))
-    } else {
-      col(name).cast("string")
-    }
-  }
+  def crossTabulatePivotValue(value: UTF8String): UTF8String =
+    UTF8String.fromString(value.toString.replace("`", ""))
 
   /** Calculate selected summary statistics for a dataset */
   def summary(ds: Dataset[_], statistics: Seq[String]): DataFrame = {

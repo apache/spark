@@ -500,7 +500,7 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     val left = Seq(leftTime, expiry, leftDate)
     val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
       evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
-      wholeInputFallback = false, anySignCutoffs = false)
+      wholeInputFallback = false, anySignCutoffs = false, evictWithoutOwnWatermark = true)
     // The rules that a checkpoint of an earlier version restores.
     val withoutFix = defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true,
       evictByOppositeKey = false)
@@ -546,7 +546,13 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       ByValue(expiry, conditionBoundsColumn = true))
     assert(eviction(repeated && dateCast >= rightTime, defaultRules) ===
       ByValue(leftDate, conditionBoundsColumn = true, cast = Some(dateCast)))
-    assert(eviction(byExpiry, defaultRules, input = Seq(expiry, leftDate)) === NotEvicted)
+    // An input without its own watermark is evicted by the TIMESTAMP column that the condition
+    // bounds, unless the checkpoint keeps the earlier behavior, which never evicts it.
+    assert(eviction(byExpiry, defaultRules, input = Seq(expiry, leftDate)) ===
+      ByValue(expiry, conditionBoundsColumn = true))
+    Seq(defaultRules.copy(evictWithoutOwnWatermark = false), JoinEvictionRules.legacy).foreach {
+      rules => assert(eviction(byExpiry, rules, input = Seq(expiry, leftDate)) === NotEvicted)
+    }
     assert(eviction(byExpiry, defaultRules, keyOrdinal = Some(1)) === ByKey(1))
 
     def cutoff(eviction: ByValue): Option[Long] = StreamingJoinHelper.stateValueCutoff(
@@ -559,13 +565,48 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(cutoff(ByValue(leftTime, conditionBoundsColumn = false)) === Some(5000L))
   }
 
+  // An input without a watermark of its own is never late-filtered. That is safe only because
+  // the other input, which has a watermark, is never evicted by a range condition: its cutoff
+  // would need a watermark on the input without one. A change that gives it a cutoff, for
+  // example through a cast or another column, fails this test, and must also late-filter the
+  // input without a watermark, or late rows of that input would silently miss matches.
+  test("the watermarked input of a join whose other input has no watermark is never evicted") {
+    import JoinStateEviction._
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    val rightEnd = AttributeReference("rightEnd", TimestampType)()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val leftDate = AttributeReference("leftDate", DateType)()
+    val defaultRules = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
+      evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
+      wholeInputFallback = false, anySignCutoffs = false, evictWithoutOwnWatermark = true)
+    val rules = Seq(
+      defaultRules,
+      defaultRules.copy(evictByBoundedColumn = false, wholeInputFallback = true),
+      defaultRules.copy(anySignCutoffs = true, inexactTermsAsExact = true),
+      JoinEvictionRules.legacy)
+    val conditions = Seq(
+      rightTime >= TimestampAddInterval(leftTime, Literal(Duration.ofSeconds(-5))),
+      rightTime >= leftTime &&
+        rightTime <= TimestampAddInterval(leftTime, Literal(Duration.ofMinutes(10))),
+      rightEnd >= leftTime,
+      rightTime >= Cast(leftDate, TimestampType, Some("UTC")),
+      Cast(rightTime, LongType) + Cast(leftTime, LongType) > Literal(100L))
+    for (r <- rules; condition <- conditions) {
+      assert(StreamingJoinHelper.stateEviction(Seq(rightTime, rightEnd), Seq(leftTime, leftDate),
+        None, Some(condition), r) === NotEvicted, s"$condition $r")
+    }
+  }
+
   test("eviction rules from the confs") {
     val fixed = JoinEvictionRules(legacyMode = false, evictByBoundedColumn = true,
       evictByOppositeKey = true, inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true,
-      wholeInputFallback = false, anySignCutoffs = false)
+      wholeInputFallback = false, anySignCutoffs = false, evictWithoutOwnWatermark = true)
     val earlier = fixed.copy(evictByBoundedColumn = false, wholeInputFallback = true)
-    // The legacy mode keeps evicting both inputs by the shared key.
-    val legacyMode = earlier.copy(legacyMode = true, evictByOppositeKey = false)
+    // The legacy mode keeps evicting both inputs by the shared key, and never evicts an input
+    // without its own watermark.
+    val legacyMode = earlier.copy(legacyMode = true, evictByOppositeKey = false,
+      evictWithoutOwnWatermark = false)
     // A restored checkpoint keeps the earlier eviction, with the whole-input fallback.
     Seq(
       (true, false) -> fixed,
@@ -581,7 +622,9 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     }
     // The cutoffs follow their own conf.
     withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_COUNT_INEXACT_CUTOFF_TERMS_AS_EXACT.key -> "true") {
-      assert(JoinEvictionRules.fromConf(SQLConf.get) === fixed.copy(inexactTermsAsExact = true))
+      // An input without its own watermark is evicted only with the cutoff rules of this version.
+      assert(JoinEvictionRules.fromConf(SQLConf.get) ===
+        fixed.copy(inexactTermsAsExact = true, evictWithoutOwnWatermark = false))
     }
     withSQLConf(
         SQLConf.STREAMING_JOIN_LEGACY_DERIVE_NO_CUTOFF_THROUGH_UNIX_TIME_FUNCTIONS.key -> "true") {
@@ -593,7 +636,8 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     }
     withSQLConf(SQLConf.STREAMING_JOIN_LEGACY_USE_ANY_SIGN_CUTOFFS.key -> "true") {
       val earlierCutoffs = JoinEvictionRules.fromConf(SQLConf.get)
-      assert(earlierCutoffs === fixed.copy(anySignCutoffs = true))
+      assert(earlierCutoffs ===
+        fixed.copy(anySignCutoffs = true, evictWithoutOwnWatermark = false))
       assert(earlierCutoffs.cutoffConjuncts === CutoffConjuncts.AnySign)
     }
     assert(fixed.cutoffConjuncts === CutoffConjuncts.RisingOnly)
@@ -997,6 +1041,65 @@ class StreamingJoinHelperSuite extends AnalysisTest {
     assert(cutoff(leftTime >
       plus(plus(rightTime, oneDay, Some("UTC")), oneDay, Some("America/Los_Angeles"))) ===
       Some(10000L + 2 * day - hour))
+  }
+
+  test("SPARK-62899: TIMESTAMP literal in range condition under cast and unix_seconds") {
+    val metadata = new MetadataBuilder().putLong(EventTimeWatermark.delayKey, 1000).build()
+    val leftTime = AttributeReference("leftTime", TimestampType)()
+    val rightTime = AttributeReference("rightTime", TimestampType, metadata = metadata)()
+    def cutoff(
+        condition: Expression,
+        watermarkMs: Long,
+        seesThroughUnixTimeFunctions: Boolean = true): Option[Long] =
+      StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(condition), Some(watermarkMs),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions, CutoffConjuncts.RisingOnly)
+
+    val tenSecondsTs = Literal(10000000L, TimestampType)
+    val castPlus = leftTime.cast(DoubleType) > rightTime.cast(DoubleType) +
+      tenSecondsTs.cast(DoubleType)
+    // Rules that do not see through unix time functions give a TIMESTAMP literal inside a cast
+    // no terms, so checkpoints written before Spark 4.5 keep their earlier cutoffs.
+    Seq(CutoffConjuncts.RisingOnly, CutoffConjuncts.AnySign).foreach { conjuncts =>
+      assert(StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(castPlus), Some(10000L),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions = false, conjuncts) === None)
+    }
+    assert(cutoff(castPlus, 10000L) === Some(20000L))
+    assert(cutoff(leftTime.cast(DoubleType) > rightTime.cast(DoubleType) -
+      tenSecondsTs.cast(DoubleType), 20000L) === Some(10000L))
+
+    // Each of the three UnixSeconds calls lowers the cutoff by 1 second.
+    assert(cutoff(UnixSeconds(leftTime) > UnixSeconds(rightTime) + UnixSeconds(tenSecondsTs),
+      10000L) === Some(17000L))
+    assert(cutoff(UnixSeconds(leftTime) > UnixSeconds(rightTime) - UnixSeconds(tenSecondsTs),
+      20000L) === Some(7000L))
+
+    // The literal gives its microseconds whatever the unit of its conversion: each of the three
+    // UnixMillis calls lowers the cutoff by 1 millisecond, and the UnixMicros calls by nothing.
+    assert(cutoff(UnixMillis(leftTime) > UnixMillis(rightTime) + UnixMillis(tenSecondsTs),
+      10000L) === Some(19997L))
+    assert(cutoff(UnixMicros(leftTime) > UnixMicros(rightTime) + UnixMicros(tenSecondsTs),
+      10000L) === Some(20000L))
+
+    // Null TIMESTAMP literal yields no cutoff.
+    val nullTs = Literal(null, TimestampType)
+    assert(cutoff(leftTime.cast(DoubleType) > rightTime.cast(DoubleType) +
+      nullTs.cast(DoubleType), 10000L) === None)
+
+    // A bare TIMESTAMP literal gives no cutoff and does not cap another conjunct under AnySign.
+    val bareLit = Literal(5000000L, TimestampType)
+    val bareLitOnly = leftTime > bareLit
+    val bareLitWithRange = (leftTime > rightTime) && bareLitOnly
+    Seq(CutoffConjuncts.RisingOnly, CutoffConjuncts.AnySign).foreach { conjuncts =>
+      assert(StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(bareLitOnly), Some(100000L),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, conjuncts) === None)
+      assert(StreamingJoinHelper.getStateValueWatermark(AttributeSet(Seq(leftTime)),
+        AttributeSet(Seq(rightTime)), Some(bareLitWithRange), Some(100000L),
+        inexactTermsAsExact = false, seesThroughUnixTimeFunctions = true, conjuncts) ===
+        Some(100000L))
+    }
   }
 
   test("the equality key that evicts each input is the other input's watermarked key") {

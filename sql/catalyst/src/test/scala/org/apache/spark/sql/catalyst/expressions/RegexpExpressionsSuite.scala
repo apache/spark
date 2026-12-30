@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import java.nio.charset.StandardCharsets
+
 import org.apache.spark.{SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
@@ -27,6 +29,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjectio
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StringType}
+import org.apache.spark.unsafe.types.UTF8String
 
 /**
  * Unit tests for regular expression (regexp) related SQL expressions.
@@ -395,6 +398,154 @@ class RegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       RegExpReplace(Literal("a😀b"), Literal("b"), Literal("Z"), Literal(3)),
       "a😀Z")
     // scalastyle:on nonascii
+  }
+
+  private def fromHex(hex: String): UTF8String =
+    UTF8String.fromBytes(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+
+  test("regexp_replace keeps invalid UTF-8 bytes outside the matches") {
+    val s = $"s".string.at(0)
+    def check(source: String, regexp: String, rep: String, expected: String, pos: Int = 1): Unit =
+      checkEvaluation(
+        RegExpReplace(s, Literal(regexp), Literal(rep), Literal(pos)),
+        fromHex(expected),
+        create_row(fromHex(source)))
+
+    // Invalid bytes before, between and after the matches.
+    check("E92020" + "61E820" + "62FF", "\\s+", " ", "E920" + "61E820" + "62FF")
+    check("4A6F73E9202050E972657A", "\\s+", " ", "4A6F73E92050E972657A")
+    check("4A6F73E82050E872657A", "\\s+", " ", "4A6F73E82050E872657A")
+    // No match.
+    check("4A6F73E9", "x", "y", "4A6F73E9")
+    // Position out of range, and a position after invalid bytes.
+    check("4A6F73E9", "J", "y", "4A6F73E9", pos = 6)
+    check("E96161", "a", "b", "E96162", pos = 3)
+    // Truncated multi-byte sequences next to a match.
+    check("61E9802D62", "-", "_", "61E9805F62")
+    check("2DE980", "-", "_", "5FE980")
+    check("F09F982D", "-", "_", "F09F985F")
+    // An encoded surrogate, which the UTF-8 decoder reads as one ill-formed subsequence.
+    check("EDA0802D", "-", "_", "EDA0805F")
+    check("2DEDA0", "-", "_", "5FEDA0")
+    // A valid supplementary character, an encoded U+FFFD and an invalid byte.
+    check("F09F9880EFBFBDE92D", "-", "_", "F09F9880EFBFBDE95F")
+    // Valid UTF-8 with an encoded U+FFFD next to a match.
+    check("EFBFBD2D61", "-", "_", "EFBFBD5F61")
+    // Invalid bytes inside a match are replaced with the replacement text; each ill-formed
+    // subsequence matches as one U+FFFD.
+    check("61E962", "a.b", "X", "58")
+    check("E98061", "^.a$", "X", "58")
+    check("E961", "\\x{FFFD}", "?", "3F61")
+    // Group references keep the bytes they capture, including from a lookbehind.
+    check("61E962", "a(.)b", "[$1]", "5BE95D")
+    check("61E962", "a(?<x>.)b", "${x}", "E9")
+    check("61E962", "a(.)b", "\\$1$10", "2431E930")
+    // With ten groups, $10 references the tenth group, and $11 references group 1 followed by a
+    // literal 1.
+    check("616263646566676869E9", "(a)(b)(c)(d)(e)(f)(g)(h)(i)(.)", "[$10]", "5BE95D")
+    check("616263646566676869E9", "(a)(b)(c)(d)(e)(f)(g)(h)(i)(.)", "[$11]", "5B61315D")
+    check("E961", "(?<=(.))a", "$1", "E9E9")
+    check("E961", "(x)?a", "[$1]", "E95B5D")
+    // A match boundary can split a surrogate pair, e.g. after an empty match. As for valid UTF-8
+    // input, the two chars of a split pair rejoin when they end up next to each other, in order,
+    // and otherwise each becomes '?'.
+    check("F09F9880E9", "(?=.)", "", "F09F9880E9")
+    check("F09F9880E9", "^|(.)", "$1", "F09F9880E9")
+    check("F09F988061", "^|.", "X", "583F5858")
+    check("F09F9880E9", "^|.", "X", "583F5858")
+    check("F09F9880E9", "^|(.)", "[$1]", "5B5D3F5B3F5D5BE95D")
+    check("F09F9880E9", "", "-", "2D3F2D3F2DE92D")
+    check("E9F09F9880E8", "", "-", "2DE92D3F2D3F2DE82D")
+    check("F09F988061", "(?=.)", "-", "2D3F2D3F2D61")
+    check("F09F9880E9", "(?=.)", "-", "2D3F2D3F2DE9")
+    // A complete supplementary character next to invalid bytes and empty matches.
+    check("F09F9880E9", "(?=\\x{FFFD})", "-", "F09F98802DE9")
+    check("E9F09F9880", "\\b|$", "-", "E9F09F98802D")
+
+    // An invalid replacement fails as for valid UTF-8 input, with the decoded input as the source.
+    Seq("$3", "${nosuch}", "\\").foreach { rep =>
+      checkErrorInExpression[SparkRuntimeException](
+        RegExpReplace(s, Literal("a(.)b"), Literal(rep)),
+        create_row(fromHex("61E962")),
+        "INVALID_REGEXP_REPLACE",
+        Map(
+          "source" -> fromHex("61E962").toString,
+          "pattern" -> "a(.)b",
+          "replacement" -> rep,
+          "position" -> "1"))
+    }
+  }
+
+  test("regexp_replace maps every ill-formed UTF-8 subsequence to its own bytes") {
+    // Prefixes every code point with a 0x01 marker. Splitting the result at the markers must
+    // give the input split into the bytes of each code point of the decoded input.
+    val alphabet = Seq(0x41, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC2, 0xDF, 0xE0, 0xE1,
+      0xED, 0xEF, 0xF0, 0xF4, 0xF5, 0xFF).map(_.toByte)
+    def sequences(length: Int): Iterator[Seq[Byte]] = if (length == 0) {
+      Iterator(Seq.empty)
+    } else {
+      sequences(length - 1).flatMap(prefix => alphabet.map(prefix :+ _))
+    }
+    val expr = RegExpReplace($"s".string.at(0), Literal("(?s)."), Literal("\u0001$0"))
+    (1 to 4).iterator.flatMap(sequences).foreach { input =>
+      val source = UTF8String.fromBytes(input.toArray)
+      val result = expr.eval(create_row(source)).asInstanceOf[UTF8String].getBytes
+      val pieces = new String(result, StandardCharsets.ISO_8859_1).split("\u0001", -1).drop(1)
+        .map(_.getBytes(StandardCharsets.ISO_8859_1))
+      val codePoints = source.toString.codePoints().toArray.map(Character.toString)
+      val clue = input.map("%02X".format(_)).mkString
+      assert(pieces.flatten.toSeq == input, clue)
+      assert(pieces.map(new String(_, StandardCharsets.UTF_8)).toSeq == codePoints.toSeq, clue)
+    }
+  }
+
+  test("split and the regexp_extract functions keep invalid UTF-8 bytes in the text they return") {
+    val s = $"s".string.at(0)
+    def check(expr: Expression, source: String, expected: Any): Unit =
+      checkEvaluation(expr, expected, create_row(fromHex(source)))
+    def split(regex: String, limit: Int): Expression =
+      StringSplit(s, Literal(regex), Literal(limit))
+
+    // Two distinct values whose pieces differ only in invalid bytes give distinct pieces.
+    check(split("\\s+", -1), "4A6F73E9202050E972657A",
+      Seq("4A6F73E9", "50E972657A").map(fromHex))
+    check(split("\\s+", -1), "4A6F73E82050E872657A",
+      Seq("4A6F73E8", "50E872657A").map(fromHex))
+    // The pieces are those of String.split on the decoded string: with a positive limit, with
+    // trailing empty pieces, with no leading empty piece for a zero-width match at the start, and
+    // with no match.
+    check(split(",", 2), "E92CE82CFF", Seq("E9", "E82CFF").map(fromHex))
+    check(split(",", 1), "E92CE8", Seq(fromHex("E92CE8")))
+    check(split(",", 0), "E92C2C", Seq("E9", "", "").map(fromHex))
+    check(split("(?=\\x{FFFD})", -1), "E961E8", Seq("E961", "E8").map(fromHex))
+    check(split(",", -1), "E9E8", Seq(fromHex("E9E8")))
+    // A piece boundary that splits a surrogate pair makes each of its chars '?', as for valid
+    // UTF-8 input.
+    check(split("(?=.)", -1), "F09F9880E9", Seq("3F", "3F", "E9").map(fromHex))
+    check(split("(?=.)", -1), "F09F988061", Seq("3F", "3F", "61").map(fromHex))
+
+    check(RegExpExtract(s, Literal("a(.)b"), Literal(1)), "61E962", fromHex("E9"))
+    // Groups with ill-formed input followed by a supplementary character or more ill-formed input.
+    check(RegExpExtract(s, Literal("a(.)b"), Literal(1)), "61E962F09F9880E980FF", fromHex("E9"))
+    check(RegExpExtract(s, Literal("a(.)b(..)"), Literal(2)), "61E962F09F9880E980FF",
+      fromHex("F09F9880E980"))
+    check(RegExpExtract(s, Literal("(\\S+)"), Literal(1)), "4A6F73E9202050E972657A",
+      fromHex("4A6F73E9"))
+    check(RegExpExtract(s, Literal("(.)(.)"), Literal(2)), "E961", fromHex("61"))
+    check(RegExpExtract(s, Literal("(x)?a"), Literal(1)), "E961", fromHex(""))
+    check(RegExpExtractAll(s, Literal("a(.)b"), Literal(1)), "61E96261E862",
+      Seq("E9", "E8").map(fromHex))
+    // A group that starts inside a surrogate pair makes its first char '?', as for valid UTF-8
+    // input.
+    check(RegExpExtractAll(s, Literal("(?=(.+))"), Literal(1)), "F09F9880E9",
+      Seq("F09F9880E9", "3FE9", "E9").map(fromHex))
+    check(RegExpExtractAll(s, Literal("(?=(.+))"), Literal(1)), "F09F988061",
+      Seq("F09F988061", "3F61", "61").map(fromHex))
+    // The NullIf that regexp_substr is replaced with needs its common expression inlined to be
+    // evaluated outside of a query.
+    withSQLConf(SQLConf.ALWAYS_INLINE_COMMON_EXPR.key -> "true") {
+      check(RegExpSubStr(s, Literal("\\S+")), "4A6F73E92050E8", fromHex("4A6F73E9"))
+    }
   }
 
   test("SPARK-22570: RegExpReplace should not create a lot of global variables") {

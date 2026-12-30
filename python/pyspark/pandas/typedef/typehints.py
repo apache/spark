@@ -68,6 +68,7 @@ import pyspark.sql.types as types
 
 # For running doctests and reference resolution in PyCharm.
 from pyspark import pandas as ps  # noqa: F401
+from pyspark.errors import PySparkTypeError
 from pyspark.pandas._typing import Dtype, T
 from pyspark.sql.pandas.types import from_arrow_type, to_arrow_type
 
@@ -415,7 +416,21 @@ def infer_pd_series_spark_type(
         if hasattr(notnull.iloc[0], "__UDT__"):
             return notnull.iloc[0].__UDT__
         else:
-            return from_arrow_type(pa.Array.from_pandas(pser).type, prefer_timestamp_ntz)
+            try:
+                arrow_type = pa.Array.from_pandas(pser).type
+            except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
+                type_names = sorted({t.__name__ for t in set(map(type, notnull.to_numpy()))})
+                if len(type_names) == 1:
+                    # Keep the Arrow error when all non-null values have the same Python type.
+                    raise
+                raise PySparkTypeError(
+                    errorClass="CANNOT_INFER_TYPE_FOR_MIXED_VALUES",
+                    messageParameters={
+                        "column_name": str(pser.name),
+                        "data_types": ", ".join(type_names),
+                    },
+                ) from e
+            return from_arrow_type(arrow_type, prefer_timestamp_ntz)
     elif isinstance(dtype, CategoricalDtype):
         if isinstance(pser.dtype, CategoricalDtype):
             return as_spark_type(pser.cat.codes.dtype, prefer_timestamp_ntz=prefer_timestamp_ntz)

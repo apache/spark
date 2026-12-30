@@ -21,6 +21,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.catalyst.{InternalRow, SQLConfHelper}
+import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.util.{escapeSingleQuotedString, quoteIfNeeded, ResolveDefaultColumns}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumnsUtils.CURRENT_DEFAULT_COLUMN_METADATA_KEY
@@ -37,6 +38,16 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
  * `ResolveSessionCatalog` before strategy fires. The catalog name and identifier are passed
  * alongside `viewInfo` for output formatting (qualified names, EXTENDED block headers).
  */
+
+/**
+ * View properties that the v2 view inspection execs do not list: the reserved first-class keys,
+ * and the internal column-list marker, which v1 hides with the other `view.` properties.
+ */
+private object V2ViewProperties {
+  def isHidden(key: String): Boolean =
+    CatalogV2Util.TABLE_RESERVED_PROPERTIES.contains(key) ||
+      key == CatalogTable.VIEW_HAS_COLUMN_LIST
+}
 
 /**
  * Physical plan node for SHOW CREATE TABLE on a v2 view. Reconstructs the {@code CREATE VIEW}
@@ -87,7 +98,7 @@ case class ShowCreateV2ViewExec(
     // (PROP_OWNER, PROP_TABLE_TYPE, etc.). Mirrors the v1 SHOW CREATE TABLE filter, which
     // hides the same first-class fields from the rendered TBLPROPERTIES clause.
     val viewProps = viewInfo.properties.asScala
-      .filter { case (k, _) => !CatalogV2Util.TABLE_RESERVED_PROPERTIES.contains(k) }
+      .filter { case (k, _) => !V2ViewProperties.isHidden(k) }
     if (viewProps.nonEmpty) {
       val props = viewProps.toSeq.sortBy(_._1).map { case (key, value) =>
         s"'${escapeSingleQuotedString(key)}' = '${escapeSingleQuotedString(value)}'"
@@ -125,7 +136,7 @@ case class ShowV2ViewPropertiesExec(
         }
       case None =>
         redacted
-          .filter { case (k, _) => !CatalogV2Util.TABLE_RESERVED_PROPERTIES.contains(k) }
+          .filter { case (k, _) => !V2ViewProperties.isHidden(k) }
           .toSeq.sortBy(_._1).map(p => toCatalystRow(p._1, p._2))
     }
   }
@@ -211,7 +222,7 @@ case class DescribeV2ViewExec(
       // `Properties` row mirrors `SHOW TBLPROPERTIES` and matches v1 (which hides these
       // first-class fields because they live in typed `CatalogTable` fields).
       val userProps = viewInfo.properties.asScala
-        .filter { case (k, _) => !CatalogV2Util.TABLE_RESERVED_PROPERTIES.contains(k) }
+        .filter { case (k, _) => !V2ViewProperties.isHidden(k) }
       if (userProps.nonEmpty) {
         val props = conf.redactOptions(userProps.toMap).toSeq.sortBy(_._1).map {
           case (k, v) => s"$k=$v"

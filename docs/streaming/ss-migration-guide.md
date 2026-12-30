@@ -45,9 +45,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   upstream operator. A `dropDuplicates` whose columns do not include the event time column does not
   count as such a downstream operator. The only exception to the failure is a session that turns off
   all streaming unsupported-operation checks with `spark.sql.streaming.unsupportedOperationCheck`.
-  Earlier versions let such a query run, with only a warning, when the config was set to `false`.
+  Earlier versions let such a query run, with only a warning, when
+  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` was set to `false`.
   Some of those queries returned correct results, because their downstream operator dropped or
-  re-counted no rows; they fail now too. Setting the config to `false` now fails with an error, also
+  re-counted no rows; they fail now too. Setting
+  `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` to `false` now fails with an error, also
   when it is set in the Spark configuration of an application, as for other removed configs; remove
   the setting. Setting it to `true`, the old default, is accepted and has no effect. Such a query
   also fails when it restarts from an existing checkpoint. The error names the upstream operator and
@@ -73,6 +75,36 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
 
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
+- Since Spark 4.5, in a new streaming query, a streaming union no longer merges two of its inputs
+  that hold stateful operators, such as joins or deduplications, over different sources, when the
+  sources that they do not share have no data in a micro-batch. Earlier, the optimizer saw them as
+  equal plans in such a micro-batch, so the number of stateful operators changed between
+  micro-batches, and the query could fail, for example with `CANNOT_LOAD_STATE_STORE`, or silently
+  miss rows, for example when a join has no watermark. This applies to a streaming union directly
+  under a deduplication, such as `dropDuplicates`, `dropDuplicatesWithinWatermark`, `distinct()`,
+  SQL `UNION` or `SELECT DISTINCT`: for example, to stream-stream joins of each input with one
+  shared right input, unioned under `dropDuplicates`. Inputs over the same source are merged in
+  every micro-batch, as before. Queries restarted from existing checkpoints keep the earlier
+  behavior, so they can still fail or silently miss rows. To get the fix, start the query with a
+  new checkpoint location.
+
+- Since Spark 4.5, a `TRY_CAST` of a map whose key cast Spark does not know to keep distinct keys
+  distinct, and whose keys can be compared, is nullable, as the cast returns `NULL` when two keys
+  become equal, for example from `MAP<BIGINT, INT>` to `MAP<DOUBLE, INT>`. So is a `TRY_CAST`
+  that holds such a map cast in an array element, map value or struct field declared `NOT NULL`
+  when every array element, map value and struct field around it up to the result is declared
+  `NOT NULL` too, for example from `STRUCT<m: MAP<BIGINT, INT> NOT NULL>` to
+  `STRUCT<m: MAP<DOUBLE, INT> NOT NULL>`, as the whole result then becomes `NULL` when the map
+  cast fails. A query can fail to restart if its checkpoint records a previously non-nullable
+  result of such a `TRY_CAST` in its state, as can happen with checkpoints created before
+  Spark 4.3. The query can report
+  `STATE_STORE_KEY_SCHEMA_NOT_COMPATIBLE` for a state key, such as a grouping key, or
+  `STATE_STORE_VALUE_SCHEMA_NOT_COMPATIBLE` for a state value, such as an input column retained
+  by a stream-stream join. `spark.sql.legacy.castMapAllowDuplicateKeys` does not restore the
+  previous nullability. You can use a new checkpoint location to start with fresh state, or set
+  `spark.sql.streaming.stateStore.stateSchemaCheck` to `false` to bypass these schema
+  compatibility errors for the query.
+
 - Since Spark 4.5, the results of `kll_sketch_get_quantile_bigint`, `kll_sketch_get_quantile_float`
   and `kll_sketch_get_quantile_double` are nullable even for non-NULL inputs by default. A query
   can fail to restart if its checkpoint records a previously non-nullable result in its state,
@@ -84,6 +116,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   `true` before analyzing the query on each restart. You can also use a new checkpoint location
   to start with fresh state, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`
   to bypass these schema compatibility errors for the query.
+
+- Since Spark 4.5, in a new streaming query, the optimizer keeps a streaming limit in every
+  micro-batch. Earlier, it removed the limit in a micro-batch in which the input of the limit had no
+  more rows than the limit, for example because its source had no data in that micro-batch. Such a
+  limit keeps state, so the stateful operators changed between micro-batches. The query could then
+  fail with `CANNOT_LOAD_STATE_STORE`, for example `a.limit(3).union(b)` in Append mode, or the same
+  union under an aggregation in Complete mode, in a micro-batch in which only `b` has data. With
+  more than one limit, the query could also return fewer rows without an error: in
+  `a.limit(2).union(b.limit(4))`, the limit on `b` read the count of the removed limit on `a`.
+  Queries restarted from existing checkpoints keep the earlier behavior, so they can still fail, or
+  return fewer rows when the query has more than one limit. To get the fix, start the query with a
+  new checkpoint location.
 
 - Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
   batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
@@ -118,9 +162,12 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   The join keeps more state, emits unmatched outer rows later, and its output watermark, which
   later stateful operators use, can fall further behind, by up to the same amount. A condition
   that adds the times of both inputs through casts, as in
-  `CAST(lt AS BIGINT) + CAST(rt AS BIGINT) > c`, still gets a cutoff that a later row far above
-  the watermark can undercut, so such a join can still lose matches. The checkpoint does not
-  record the session time zone, so a query restarted in another zone uses that zone's margin.
+  `CAST(lt AS BIGINT) + CAST(rt AS BIGINT) > c`, gets no cutoff in a new query, as the entry below
+  on time ranges whose bound does not rise describes. A query restarted from a checkpoint written
+  by an earlier Spark version, and the legacy mode, still give it a cutoff that a later row far
+  above the watermark can undercut, so such a join can still lose matches there. The checkpoint
+  does not record the session time zone, so a query restarted in another zone uses that zone's
+  margin.
   Queries restarted from checkpoints written by earlier Spark versions keep their previous
   behavior.
 
@@ -351,16 +398,81 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     `leftTime > 100 - rightTime`. Earlier versions removed rows that later rows of the other
     input still matched, so the join lost those matches. It now keeps them.
 
-  A new outer join without a watermark in the join keys whose only time ranges are of these two
-  kinds now fails in its first micro-batch, because it would never output its unmatched rows. A
+  A new outer join without a watermark in the join keys whose only time ranges on an input it
+  emits are of these two kinds now fails in its first micro-batch, because it would never output
+  its unmatched rows, when that input has a watermark of its own. When it has none, the join logs
+  a warning instead, as the entry below on inputs without a watermark of their own describes, and
+  a full outer join with a watermark on one input only already fails when it starts. A
   new query in which an operator that drops late rows follows a join whose only time ranges on an
   input are of these two kinds fails too, as described above for an input whose state is never
   evicted. To run such a query, add a time range such as
   `leftTime > rightTime - INTERVAL 5 SECONDS`, or a watermark in the join keys. An inner or left
   semi join with only such conditions keeps every row in its state. Queries restarted from
   checkpoints written by earlier Spark versions keep their previous behavior.
+- Since Spark 4.5, a stream-stream join evicts the state of an input without a watermark of its
+  own, when the join keys have no watermark, by a TIMESTAMP column of that input that the join
+  condition bounds by the other input's watermark. For example, in
+  `leftTime BETWEEN rightTime - INTERVAL 5 SECONDS AND rightTime + INTERVAL 5 SECONDS` with a
+  watermark only on `rightTime`, the left input is evicted by `leftTime`, and a left outer join
+  emits a left row without a match once the right watermark passes the row's time plus 5 seconds.
+  Earlier versions never
+  evicted such an input, so its state grew without limit and an outer join never emitted its
+  unmatched rows.
+  - Inexact bounds: where the condition bounds the column only through a cast to a number that
+    can round, or through whole days added in a time zone with daylight saving, the cutoff is
+    lowered by the most that the bound can be off, so the join keeps every row that a later row
+    of the other input can still match. Spark adds the whole days of any interval of a day or
+    more, `INTERVAL 24 HOURS` included, in the session time zone, so the cutoff through it is
+    lowered by that zone's range of UTC offsets: an hour in America/Los_Angeles, and nothing in a
+    zone with a fixed offset such as UTC.
+  - Inputs that are not evicted: an outer join that emits the unmatched rows of an input without
+    a watermark of its own, which state eviction never removes although the other input has a
+    watermark, logs a warning at its first micro-batch, as it never emits those rows. Bound a
+    TIMESTAMP column of that input by the other input's watermark with a range condition whose
+    bound rises with the watermark, or add a watermark to that input.
+  - Restarted queries: a query restarted from a checkpoint of an earlier version keeps never
+    evicting such an input, in every micro-batch, and logs the same warning for an outer join;
+    start it from a new checkpoint to use the new eviction.
+  - Cost: every state format reads every row of such an input's state in each micro-batch to evict
+    it. State formats 1 to 3 test each stored row, and state format 4 keeps such an input's state
+    out of its index and scans its whole state. Inner and left semi joins, which earlier versions
+    never evicted, now pay that cost for bounded state.
+  - Cost, extra micro-batches: after a micro-batch that advances the watermark, the join runs one
+    more micro-batch without new data to evict by the new watermark, so a join of this kind can run
+    up to about twice as many micro-batches. Each of the extra ones plans the query, writes its
+    logs and loads and commits the state of every partition. Setting
+    `spark.sql.streaming.noDataMicroBatches.enabled` to `false` skips micro-batches without new
+    data for the whole query, so the join evicts its state, and emits the outer join rows that the
+    eviction gives, only in the next micro-batch with data.
+  - Cost, state format 4: such an input's rows are stored in random buckets, so one stored entry
+    holds rows of every time, and an eviction rewrites the kept rows of each entry that loses a
+    row. For a key that gains many rows in every micro-batch, nearly all kept rows are written
+    again in each micro-batch, so an eviction micro-batch can write many times what a micro-batch
+    with data writes; a key with fewer rows than buckets rewrites little.
+
+- Since Spark 4.5, in a new streaming query, the optimizer no longer pushes a stream-stream left
+  semi join below a streaming aggregation. Earlier, it pushed the join down in each micro-batch in
+  which the right input of the join was small enough to broadcast, for example because its source
+  had no data in that micro-batch, so the stateful operators changed between micro-batches and the
+  query could fail with `CANNOT_LOAD_STATE_STORE`. Queries restarted from existing checkpoints keep
+  the plan rules of the Spark version that wrote them, so a query that failed this way keeps
+  failing after the upgrade; start it from a new checkpoint.
+
+- Since Spark 4.5, `array_agg`, `collect_list` and `collect_set` with `RESPECT NULLS`, `any_value`
+  without `IGNORE NULLS`, and user-defined and DataSource V2 aggregate functions see only the rows
+  of their pivot value in a `PIVOT` clause or `Dataset.groupBy(...).pivot(...)` where some
+  aggregate returns a value that is not numeric or boolean. A streaming aggregation restarted from
+  a checkpoint written by an earlier version keeps the `NULL`s of other pivot values that its state
+  already holds and stops adding new ones. So for groups already in its state, `array_agg`,
+  `collect_list`, and user-defined and DataSource V2 aggregate functions that use their `NULL`
+  inputs can return results that match neither the previous nor the new behavior, while
+  `collect_set` and `any_value` return either the previous or the new result. To keep the previous
+  behavior, set `spark.sql.legacy.pivot.keepNullsOfOtherPivotValues` to `true` before analyzing
+  the query on each restart; to drop the old `NULL`s, use a new checkpoint location.
 
 ## Upgrading from Structured Streaming 4.3 to 4.4
+
+- Since Spark 4.4, a comparison of two decimals, or of an integral and a decimal, whose least common type needs more than 38 digits compares the original values exactly instead of rounding one of them to that type (see the [SQL migration guide](../sql-migration-guide.html#upgrading-from-spark-sql-43-to-44)). A stream-stream join whose equality compares such operands, such as `DECIMAL(38, 6)` and `DECIMAL(38, 3)`, or `BIGINT` and `DECIMAL(38, 20)`, keeps its join key, the operand rounded to the common type, so it restarts from a checkpoint written by an earlier version. So does a join whose condition holds an `IN` list with a value from one side and items from the other. After the restart, rows that the join stored before it match only the rows whose values are exactly equal: a stored `1.0005` no longer joins a new `1.001`.
 
 - Since Spark 4.4, in a new streaming query, a watermark defined on a window column, such as
   `df.select(window($"time", "10 minutes").as("w")).withWatermark("w", "10 minutes")`, tracks the
@@ -529,6 +641,59 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   query can hold the wrong keys. The same holds for a query started on Spark 4.3 or later, which
   restarts and then puts new NULL values under a separate NULL key. To drop such keys, use a new
   checkpoint location.
+
+- Since Spark 4.4, a stream-stream join with state format version 4
+  (`spark.sql.streaming.join.stateFormatVersion` set to 4) fails to restart with
+  `STREAM_STREAM_JOIN_STATE_ORDER_CHANGED` when its watermark changed in a way that orders the
+  state of an input differently. State format version 4 stores each row under the value of the
+  first watermarked join key, else of the input's event time, else a random bucket, so after
+  such a change the restarted query looked up and evicted the stored rows by the wrong values:
+  it could miss matches, and an outer join could never emit a stored row with NULLs. When the
+  restarted query orders each input by a join key or an event time, the restart fails if an
+  input's order differs from the previous run's. When a join key carries a watermark, the first
+  such key, looking at the left input's join keys before the right input's, orders both inputs,
+  so the restart fails when:
+  - that join key is at another position than in the previous run, or only one of the two runs
+    has one, as when the watermark moved onto a join key while none carried one, moved off the
+    only join key that carried one, or was removed from the join key that ordered both inputs
+    while the other input's watermark is on a join key at another position;
+  - neither run has such a join key, and the watermark moved to another column of an input or
+    was added to an input, including one whose watermark an earlier restart removed.
+
+  A watermark change that keeps the order of both inputs runs, such as moving the watermark of
+  one input between columns that are not join keys while the same watermarked join key orders
+  both inputs in both runs.
+
+  This also holds for a query that reads no stored row by its timestamp, such as an inner join
+  whose condition bounds no event time, and for a restart that only switches a join key between
+  a reference to the watermarked column taken before `withWatermark` and one taken after it,
+  which moves the order between that join key and the event time, although both restarts would
+  read the stored rows correctly. To run the query, revert the change or start the changed query
+  from a new checkpoint.
+
+  These restarts still run: a change of the watermark delay; a renamed watermarked column;
+  any other removal of the watermark from an input; and any watermark change of one input while
+  the other input has no watermark and no join key carries one. In the last two, unless a
+  watermarked join key still orders both inputs, neither input is then evicted or probed by a
+  range, and the query reads every stored row of a key of either input. A restart with
+  `spark.sql.streaming.stateStore.stateSchemaCheck` set to `false` is not checked either. It
+  records its order, and once it commits a micro-batch, the next restart is compared with that
+  order, so any row stored under the earlier order is then read by the new order. Nor is a
+  restart that re-runs a first micro-batch that an earlier run never wrote to the commit log:
+  if that earlier attempt already stored the join's state and the sink skips the batch that it
+  already wrote, as the file sink does, the restarted query reads that state by its new order.
+  Keep the watermark unchanged when restarting a query whose last run stopped before it committed
+  its first micro-batch.
+
+  A checkpoint written by an earlier version records no order, so the check reads the
+  watermarks of the query's first run from its state schema, if it can read the schema where
+  the checkpoint records it. A restart that orders each input by a join key or an event time fails
+  when that order differs from the one those watermarks give, and one that restores them runs
+  without a check against the rows that later runs stored. The check does
+  not decide, and the restart runs as before, when it cannot read that schema, or when a join
+  key refers to a watermarked column as it was before `withWatermark`. If any earlier
+  run of such a checkpoint changed the watermark, including a first attempt that never
+  committed, start the query from a new checkpoint.
 
 ## Upgrading from Structured Streaming 4.2 to 4.3
 

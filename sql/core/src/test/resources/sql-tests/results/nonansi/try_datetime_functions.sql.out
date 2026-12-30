@@ -59,7 +59,7 @@ org.apache.spark.SparkUpgradeException
 -- !query
 select try_to_time(null), try_to_time('00:12:00'), try_to_time('01:02:03', 'HH:mm:ss')
 -- !query schema
-struct<try_to_time(to_time(NULL)):time(6),try_to_time(to_time(00:12:00)):time(6),try_to_time(to_time(01:02:03, HH:mm:ss)):time(6)>
+struct<try_to_time(NULL):time(6),try_to_time(00:12:00):time(6),try_to_time(01:02:03, HH:mm:ss):time(6)>
 -- !query output
 NULL	00:12:00	01:02:03
 
@@ -78,7 +78,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
     "inputType" : "\"INT\"",
     "paramIndex" : "first",
     "requiredType" : "\"STRING\"",
-    "sqlExpr" : "\"to_time(1)\""
+    "sqlExpr" : "\"try_to_time(1)\""
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -93,7 +93,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 -- !query
 select try_to_time('12:00:00 abc')
 -- !query schema
-struct<try_to_time(to_time(12:00:00 abc)):time(6)>
+struct<try_to_time(12:00:00 abc):time(6)>
 -- !query output
 NULL
 
@@ -101,7 +101,7 @@ NULL
 -- !query
 select try_to_time('10:11:12.', 'HH:mm:ss.SSSSSS')
 -- !query schema
-struct<try_to_time(to_time(10:11:12., HH:mm:ss.SSSSSS)):time(6)>
+struct<try_to_time(10:11:12., HH:mm:ss.SSSSSS):time(6)>
 -- !query output
 NULL
 
@@ -109,6 +109,88 @@ NULL
 -- !query
 select try_to_time('24-00', 'HH-mm')
 -- !query schema
-struct<try_to_time(to_time(24-00, HH-mm)):time(6)>
+struct<try_to_time(24-00, HH-mm):time(6)>
+-- !query output
+NULL
+
+
+-- !query
+select try_to_time(element_at(array('10:00:00'), 5))
+-- !query schema
+struct<try_to_time(element_at(array(10:00:00), 5)):time(6)>
+-- !query output
+NULL
+
+
+-- !query
+select try_to_time('10:00', element_at(array('HH:mm'), 5))
+-- !query schema
+struct<try_to_time(10:00, element_at(array(HH:mm), 5)):time(6)>
+-- !query output
+NULL
+
+
+-- !query
+select try_to_time(s), try_to_time(s, 'HH:mm'), try_to_time('10:00', s)
+from (select string(id) || 'x' as s from range(1))
+-- !query schema
+struct<try_to_time(s):time(6),try_to_time(s, HH:mm):time(6),try_to_time(10:00, s):time(6)>
+-- !query output
+NULL	NULL	NULL
+
+
+-- !query
+select try_to_time(element_at(array(s), 5)) from (select string(id) as s from range(1))
+-- !query schema
+struct<try_to_time(element_at(array(s), 5)):time(6)>
+-- !query output
+NULL
+
+
+-- !query
+select try_to_time('10:00', element_at(array(s), 5)) from (select string(id) as s from range(1))
+-- !query schema
+struct<try_to_time(10:00, element_at(array(s), 5)):time(6)>
+-- !query output
+NULL
+
+
+-- !query
+select try_make_timestamp_ntz(element_at(array(date'2024-01-01'), 5), time'10:00:00')
+-- !query schema
+struct<try_make_timestamp_ntz(element_at(array(DATE '2024-01-01'), 5), TIME '10:00:00'):timestamp_ntz>
+-- !query output
+NULL
+
+
+-- !query
+select try_make_timestamp_ntz(date'2024-01-01', element_at(array(time'10:00:00'), 5))
+-- !query schema
+struct<try_make_timestamp_ntz(DATE '2024-01-01', element_at(array(TIME '10:00:00'), 5)):timestamp_ntz>
+-- !query output
+NULL
+
+
+-- !query
+select try_make_timestamp_ntz(date_from_unix_date(2147483647), time'10:00:00')
+-- !query schema
+struct<try_make_timestamp_ntz(date_from_unix_date(2147483647), TIME '10:00:00'):timestamp_ntz>
+-- !query output
+NULL
+
+
+-- !query
+select try_make_timestamp_ntz(element_at(array(date_from_unix_date(id)), 5), time'10:00:00')
+from range(1)
+-- !query schema
+struct<try_make_timestamp_ntz(element_at(array(date_from_unix_date(id)), 5), TIME '10:00:00'):timestamp_ntz>
+-- !query output
+NULL
+
+
+-- !query
+select try_make_timestamp_ntz(date_from_unix_date(2147483647 - id), time'10:00:00') from range(1)
+-- !query schema
+struct<try_make_timestamp_ntz(date_from_unix_date((2147483647 - id)), TIME '10:00:00'):timestamp_ntz>
 -- !query output
 NULL

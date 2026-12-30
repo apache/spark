@@ -397,7 +397,7 @@ private[spark] class TaskSetManager(
         list.remove(indexOffset)
         // Speculatable task should only be launched when at most one copy of the
         // original task is running
-        if (!successful(index)) {
+        if (isTaskPendingForDequeue(index, speculative)) {
           if (copiesRunning(index) == 0 && !barrierPendingLaunchTasks.contains(index)) {
             return Some(index)
           } else if (speculative && copiesRunning(index) == 1) {
@@ -408,6 +408,22 @@ private[spark] class TaskSetManager(
     }
     None
   }
+
+  /**
+   * Pending lists are cleaned up lazily, so a speculative entry can outlive the speculation it
+   * was added for, e.g. when the task succeeds and is later resubmitted. Only launch a
+   * speculative copy while its index is still in `speculatableTasks`.
+   */
+  private def isTaskPendingForDequeue(index: Int, speculative: Boolean): Boolean = {
+    !successful(index) && (!speculative || speculatableTasks.contains(index))
+  }
+
+  /**
+   * Whether a requested speculative copy is still waiting to launch. `pendingSpeculatableTasks`
+   * can hold stale entries, and they are not scanned once `speculatableTasks` is empty, so it
+   * cannot answer this on its own.
+   */
+  private def hasPendingSpeculativeTasks: Boolean = speculatableTasks.nonEmpty
 
   /** Check whether a task once ran an attempt on a given host */
   private def hasAttemptOnHost(taskIndex: Int, host: String): Boolean = {
@@ -570,7 +586,7 @@ private[spark] class TaskSetManager(
                 curTime)
             }
           }
-      val hasPendingTasks = pendingTasks.all.nonEmpty || pendingSpeculatableTasks.all.nonEmpty
+      val hasPendingTasks = pendingTasks.all.nonEmpty || hasPendingSpeculativeTasks
       val hasScheduleDelayReject =
         taskDescription.isEmpty &&
           maxLocality == TaskLocality.ANY &&
@@ -874,6 +890,27 @@ private[spark] class TaskSetManager(
   }
 
   /**
+   * Marks the task at `index` as successful and stops the task set once all tasks have succeeded.
+   * Also drops the index from `speculatableTasks`: a succeeded task needs no speculative copy,
+   * and a stale entry would block speculating it again if it is resubmitted later, e.g. after
+   * its shuffle output is lost. Returns false if the task had already succeeded.
+   */
+  private def markTaskSuccessful(index: Int): Boolean = {
+    speculatableTasks -= index
+    if (successful(index)) {
+      false
+    } else {
+      tasksSuccessful += 1
+      successful(index) = true
+      numFailures(index) = 0
+      if (tasksSuccessful == numTasks) {
+        isZombie = true
+      }
+      true
+    }
+  }
+
+  /**
    * Marks a task as successful and notifies the DAGScheduler that the task has ended.
    */
   def handleSuccessfulTask(tid: Long, result: DirectTaskResult[_]): Unit = {
@@ -932,18 +969,11 @@ private[spark] class TaskSetManager(
         interruptThread = true,
         reason = "another attempt succeeded")
     }
-    if (!successful(index)) {
-      tasksSuccessful += 1
+    if (markTaskSuccessful(index)) {
       logInfo(log"Finished ${MDC(TASK_NAME, taskName(info.taskId))} in " +
         log"${MDC(DURATION, info.duration)} ms on ${MDC(HOST, info.host)} " +
         log"(executor ${MDC(LogKeys.EXECUTOR_ID, info.executorId)}) " +
         log"(${MDC(NUM_SUCCESSFUL_TASKS, tasksSuccessful)}/${MDC(NUM_TASKS, numTasks)})")
-      // Mark successful and stop if all the tasks have succeeded.
-      successful(index) = true
-      numFailures(index) = 0
-      if (tasksSuccessful == numTasks) {
-        isZombie = true
-      }
     } else {
       logInfo(log"Ignoring task-finished event for " +
         log"${MDC(TASK_NAME, taskName(info.taskId))} " +
@@ -1030,13 +1060,7 @@ private[spark] class TaskSetManager(
 
   private[scheduler] def markPartitionCompleted(partitionId: Int): Unit = {
     partitionToIndex.get(partitionId).foreach { index =>
-      if (!successful(index)) {
-        tasksSuccessful += 1
-        successful(index) = true
-        numFailures(index) = 0
-        if (tasksSuccessful == numTasks) {
-          isZombie = true
-        }
+      if (markTaskSuccessful(index)) {
         maybeFinishTaskSet()
       }
     }
@@ -1173,6 +1197,16 @@ private[spark] class TaskSetManager(
     emptyTaskInfoAccumulablesAndNotifyDagScheduler(tid, tasks(index), reason, null,
       accumUpdates, metricPeaks)
 
+    val pipelinedLoss = taskSet.isPipelined && (reason match {
+      case _: ExecutorLostFailure | _: ExecutorShutdownFailure | TaskResultLost => true
+      case _ => false
+    })
+    if (isZombie && pipelinedLoss) {
+      // A peer may have aborted the set while the getter was decoding this failure or
+      // fetching an indirect result. Preserve the loss without aborting the set again.
+      sched.recordPipelinedStageExecutorLoss(taskSet.stageId)
+    }
+
     // A pipelined-group member's transient shuffle cannot be recovered per-task: the rest of the
     // group has already exchanged part of the stream with this attempt, so retrying the task in
     // the same stage attempt could deliver rows twice (a producer) or wait for a stream that is
@@ -1197,13 +1231,11 @@ private[spark] class TaskSetManager(
         val abortMessage =
           "Task %d in stage %s failed %d times, most recent failure: %s\nDriver stacktrace:"
             .format(index, taskSet.id, effectiveMaxTaskFailures, failureReasonString)
-        val abortException = reason match {
-          case _: ExecutorLostFailure | _: ExecutorShutdownFailure if taskSet.isPipelined =>
-            sched.recordPipelinedStageExecutorLoss(taskSet.stageId)
-            Some(new PipelinedGroupLostException(abortMessage))
-          case _ => failureException
+        if (pipelinedLoss) {
+          abortOnPipelinedExecutorLoss(abortMessage)
+        } else {
+          abort(abortMessage, failureException)
         }
-        abort(abortMessage, abortException)
         return
       }
     }
@@ -1218,6 +1250,11 @@ private[spark] class TaskSetManager(
     }
 
     maybeFinishTaskSet()
+  }
+
+  private[scheduler] def abortOnPipelinedExecutorLoss(message: String): Unit = {
+    sched.recordPipelinedStageExecutorLoss(taskSet.stageId)
+    abort(message, Some(new PipelinedGroupLostException(message)))
   }
 
   def abort(message: String, exception: Option[Throwable] = None): Unit = sched.synchronized {
@@ -1259,7 +1296,7 @@ private[spark] class TaskSetManager(
   }
 
   override def isSchedulable: Boolean = !isZombie &&
-    (pendingTasks.all.nonEmpty || pendingSpeculatableTasks.all.nonEmpty)
+    (pendingTasks.all.nonEmpty || hasPendingSpeculativeTasks)
 
   override def addSchedulable(schedulable: Schedulable): Unit = {}
 
@@ -1344,7 +1381,9 @@ private[spark] class TaskSetManager(
     while (iter2.hasNext) {
       val tid = iter2.next()
       val info = taskInfos(tid)
-      if (info.running) {
+      // A terminal status removes the attempt from runningTasksSet before the result getter
+      // updates TaskInfo. Let it finish: pipelined tasks have no stored map output to invalidate.
+      if (info.running && (!taskSet.isPipelined || runningTasksSet.contains(tid))) {
         val exitCausedByApp: Boolean = reason match {
           case ExecutorExited(_, false, _) => false
           case ExecutorKilled | ExecutorDecommission(_, _) => false

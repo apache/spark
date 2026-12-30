@@ -825,12 +825,14 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
     }
   }
 
-  test("UNSUPPORTED_FEATURE.GAP_FILL_PARTITION_KEY_TYPE, also inside a STRUCT or ARRAY") {
+  test("UNSUPPORTED_FEATURE.GAP_FILL_PARTITION_KEY_TYPE, also inside a STRUCT, OBJECT or ARRAY") {
     // The SQL type of ExamplePointUDT is ARRAY<DOUBLE>.
     Seq(
       DoubleType, FloatType, StringType("UTF8_LCASE"), MapType(IntegerType, IntegerType),
       VariantType, CalendarIntervalType, ArrayType(FloatType), GeometryType(4326),
       GeographyType(4326), StructType.fromDDL("a INT, b ARRAY<DOUBLE>"),
+      SqlObjectType(Array(StructField("a", ArrayType(DoubleType)))),
+      SqlObjectType(Array(StructField("a", StringType("UTF8_LCASE")))), new ExampleObjectUDT,
       new ExamplePointUDT, FileType.external, ArrayType(FileType.external)).foreach { keyType =>
       val plan = unresolved(LocalRelation(AttributeReference("k", keyType)(), $"ts".timestampNTZ))
         .copy(partitionColumns = Seq($"k"))
@@ -839,6 +841,7 @@ class ResolveGapFillSuite extends AnalysisTest with QueryErrorsBase {
     }
     // The SQL type of GroupableUDT is INT.
     Seq(StringType, IntegerType, DecimalType(10, 2), StructType.fromDDL("a INT, b STRING"),
+      SqlObjectType(Array(StructField("a", IntegerType), StructField("b", StringType))),
       ArrayType(IntegerType), new GroupableUDT).foreach { keyType =>
       analyze(unresolved(LocalRelation(AttributeReference("k", keyType)(), $"ts".timestampNTZ))
         .copy(partitionColumns = Seq($"k")))

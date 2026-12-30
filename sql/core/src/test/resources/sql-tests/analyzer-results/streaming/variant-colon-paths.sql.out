@@ -56,3 +56,62 @@ DROP TABLE variant_colon_sink
 -- !query analysis
 DropTable false, false
 +- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.variant_colon_sink
+
+
+-- !query
+CREATE TABLE variant_wildcard_source (v VARIANT) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`variant_wildcard_source`, false
+
+
+-- !query
+INSERT INTO variant_wildcard_source SELECT parse_json('{"a":[{"b":1},{"c":2},{"b":3}]}')
+-- !query analysis
+InsertIntoHadoopFsRelationCommand file:[not included in comparison]/{warehouse_dir}/variant_wildcard_source, false, Parquet, [path=file:[not included in comparison]/{warehouse_dir}/variant_wildcard_source], Append, `spark_catalog`.`default`.`variant_wildcard_source`, org.apache.spark.sql.execution.datasources.InMemoryFileIndex(file:[not included in comparison]/{warehouse_dir}/variant_wildcard_source), [v]
++- Project [parse_json({"a":[{"b":1},{"c":2},{"b":3}]})#x AS v#x]
+   +- Project [parse_json({"a":[{"b":1},{"c":2},{"b":3}]}, true) AS parse_json({"a":[{"b":1},{"c":2},{"b":3}]})#x]
+      +- OneRowRelation
+
+
+-- !query
+CREATE TABLE variant_wildcard_sink (b VARIANT) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`variant_wildcard_sink`, false
+
+
+-- !query
+CREATE FLOW variant_wildcard_flow AS
+INSERT INTO variant_wildcard_sink BY NAME
+SELECT v:a[*].b FROM STREAM(variant_wildcard_source)
+-- !query analysis
+~Project [variant_get(v#x, $.a[*].b, VariantType, true, Some(America/Los_Angeles), false) AS b#x]
++- ~SubqueryAlias spark_catalog.default.variant_wildcard_source
+   +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/variant_wildcard_source], [v#x], name=<Unassigned>
+
+
+-- !query
+REFRESH FLOW variant_wildcard_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT b::string AS value FROM variant_wildcard_sink
+-- !query analysis
+Project [cast(b#x as string) AS value#x]
++- SubqueryAlias spark_catalog.default.variant_wildcard_sink
+   +- Relation spark_catalog.default.variant_wildcard_sink[b#x] parquet
+
+
+-- !query
+DROP TABLE variant_wildcard_source
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.variant_wildcard_source
+
+
+-- !query
+DROP TABLE variant_wildcard_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.variant_wildcard_sink

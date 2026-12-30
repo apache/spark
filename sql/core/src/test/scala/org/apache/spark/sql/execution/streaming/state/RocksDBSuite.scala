@@ -305,7 +305,7 @@ trait AlsoTestWithRocksDBFeatures
     Seq(true, false).foreach { enableStateStoreCheckpointIds =>
       val newTestName = s"$testName - with enableStateStoreCheckpointIds = " +
         s"$enableStateStoreCheckpointIds"
-      testWithChangelogCheckpointingDisabled(newTestName, testTags: _*) {
+      testWithChangelogCheckpointingEnabled(newTestName, testTags: _*) {
         val v2Confs = if (enableStateStoreCheckpointIds) {
           Seq(SQLConf.STATE_STORE_CHECKPOINT_FORMAT_VERSION.key -> "2")
         } else {
@@ -3850,12 +3850,12 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
         val conf = dbConf.copy(minDeltasForSnapshot = 3, compactOnCommit = false)
         new File(remoteDir).delete() // to make sure that the directory gets created
         val versionToUniqueId = new mutable.HashMap[Long, String]()
-        withDB(remoteDir, conf = dbConf,
+        withDB(remoteDir, conf = conf,
           enableStateStoreCheckpointIds = enableStateStoreCheckpointIds,
           versionToUniqueId = versionToUniqueId) { db =>
           // A second DB is opened to simulate another executor that runs some batches that
           // skipped in the current DB.
-          withDB(remoteDir, conf = dbConf,
+          withDB(remoteDir, conf = conf,
             enableStateStoreCheckpointIds = enableStateStoreCheckpointIds,
             versionToUniqueId = versionToUniqueId) { db2 =>
             val random = new Random(randomSeed)

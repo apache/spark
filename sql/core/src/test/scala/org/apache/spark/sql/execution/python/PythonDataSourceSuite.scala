@@ -21,6 +21,8 @@ import java.io.{File, FileWriter}
 
 import scala.collection.mutable.ArrayBuffer
 
+import org.scalatest.exceptions.TestFailedException
+
 import org.apache.spark.api.python.PythonException
 import org.apache.spark.api.python.PythonUtils
 import org.apache.spark.sql.{AnalysisException, IntegratedUDFTestUtils, Row}
@@ -121,7 +123,8 @@ abstract class PythonDataSourceSuiteBase
   protected def dataSourceName = "SimpleDataSource"
 }
 
-class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
+class PythonDataSourceSuite extends PythonDataSourceSuiteBase
+    with PythonPlannerInterruptTestHelper {
   import IntegratedUDFTestUtils._
 
   test("SPARK-50426: should not trigger static Python data source lookup") {
@@ -1506,5 +1509,84 @@ class PythonDataSourceSuite extends PythonDataSourceSuiteBase {
       .format(dataSourceName).load()
     checkAnswer(df, Row("1", "2", "true"))
     df.write.option("foo", 1).option("bar", 2).format(dataSourceName).mode("append").save()
+  }
+
+  test("SPARK-62898: the interrupt check fails at once for a planning call that ends before " +
+      "it writes its marker") {
+    withTempDir { dir =>
+      val marker = new File(dir, "marker")
+      val start = System.nanoTime()
+      val thrown = intercept[TestFailedException] {
+        checkInterruptEndsPlanning(marker) {
+          throw new IllegalStateException("the call failed for the test")
+        }
+      }
+      assert(thrown.getMessage.contains("failed before it wrote the marker"), thrown)
+      assert(thrown.getCause.getMessage === "the call failed for the test")
+      val returned = intercept[TestFailedException] {
+        checkInterruptEndsPlanning(marker) {}
+      }
+      assert(returned.getMessage.contains("returned before it wrote the marker"), returned)
+      // Both end without the 60-second wait for the marker.
+      assert((System.nanoTime() - start) / 1000000000L < 30)
+    }
+  }
+
+  Seq("schema", "pushFilters", "partitions").foreach { stage =>
+    test(s"SPARK-62898: interrupting the planning thread ends a data source planning call " +
+        s"blocked in $stage") {
+      assume(shouldTestPandasUDFs)
+      val dataSourceScript =
+        s"""
+           |import os
+           |import time
+           |from pyspark.sql.datasource import DataSource, DataSourceReader, InputPartition
+           |
+           |def block_in(options, stage):
+           |    if options["block"] == stage:
+           |        with open(options["marker"], "w") as f:
+           |            f.write(str(os.getpid()))
+           |        time.sleep(60)
+           |
+           |class BlockingReader(DataSourceReader):
+           |    def __init__(self, options):
+           |        self.options = options
+           |
+           |    def pushFilters(self, filters):
+           |        block_in(self.options, "pushFilters")
+           |        yield from filters
+           |
+           |    def partitions(self):
+           |        block_in(self.options, "partitions")
+           |        return [InputPartition(0)]
+           |
+           |    def read(self, partition):
+           |        yield (1,)
+           |
+           |class $dataSourceName(DataSource):
+           |    def schema(self):
+           |        block_in(self.options, "schema")
+           |        return "id BIGINT"
+           |
+           |    def reader(self, schema):
+           |        return BlockingReader(self.options)
+           |""".stripMargin
+      spark.dataSource.registerPython(
+        dataSourceName, createUserDefinedPythonDataSource(dataSourceName, dataSourceScript))
+      withSQLConf(SQLConf.PYTHON_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+        withTempDir { dir =>
+          val marker = new File(dir, "planning-started")
+          val options = Map("block" -> stage, "marker" -> marker.getAbsolutePath)
+          checkInterruptEndsPlanning(marker) {
+            val reader = spark.read.format(dataSourceName).options(options)
+            stage match {
+              case "schema" => reader.load()
+              case "pushFilters" => reader.schema("id BIGINT").load().filter("id = 1").collect()
+              case "partitions" => reader.schema("id BIGINT").load().collect()
+            }
+          }
+        }
+      }
+    }
   }
 }
