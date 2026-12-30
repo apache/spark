@@ -152,8 +152,10 @@ public class OrcColumnarBatchReader extends RecordReader<Void, ColumnarBatch> {
         .maxLength(OrcConf.MAX_FILE_LENGTH.getLong(conf))
         .filesystem(fileSplit.getPath().getFileSystem(conf))
         .orcTail(orcTail));
+    // Spark's columnar vectors do not support ORC's selection vector.
     Reader.Options options =
-      OrcInputFormat.buildOptions(conf, reader, fileSplit.getStart(), fileSplit.getLength());
+      OrcInputFormat.buildOptions(conf, reader, fileSplit.getStart(), fileSplit.getLength())
+        .useSelected(false);
     if (sarg != null) {
       // Set it directly rather than with `OrcInputFormat.setSearchArgument`, whose Kryo round
       // trip truncates timestamp values to milliseconds.
