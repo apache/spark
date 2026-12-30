@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, MetadataBuilder}
+import org.apache.spark.sql.types.{DoubleType, IntegerType, MetadataBuilder, TimestampNTZType}
 
 class RemoveRedundantAliasAndProjectSuite extends PlanTest {
 
@@ -703,5 +703,30 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
         case _ => false
       })
     }
+  }
+
+  test("keep the aliases of a DISTRIBUTE column below BinBy") {
+    val start = AttributeReference("ts_start", TimestampNTZType)()
+    val end = AttributeReference("ts_end", TimestampNTZType)()
+    val value = AttributeReference("value", DoubleType)()
+    // Two copies of one column, with one ExprId and two names.
+    val copy = Alias(value, "value")()
+    val upperCaseCopy = Alias(value, "VALUE")(exprId = copy.exprId)
+    val binBy = BinBy(
+      binWidthMicros = 300000000L,
+      rangeStart = start,
+      rangeEnd = end,
+      originMicros = 0L,
+      distributeColumns = Seq(copy.toAttribute),
+      scaledDistributeColumns = Seq(AttributeReference("value", DoubleType)()),
+      appendedAttributes = Seq(
+        AttributeReference("bin_start", TimestampNTZType)(),
+        AttributeReference("bin_end", TimestampNTZType)(),
+        AttributeReference("bin_distribute_ratio", DoubleType)()),
+      child = Project(
+        Seq(start, end, copy, upperCaseCopy), LocalRelation(start, end, value)),
+      timeZoneId = None)
+    val optimized = Optimize.execute(binBy)
+    assert(optimized.output.map(_.exprId) == binBy.output.map(_.exprId))
   }
 }

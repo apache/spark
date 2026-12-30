@@ -772,8 +772,9 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
    * Remove redundant alias expression from a LogicalPlan and its subtree.
    * A set of excludes is used to prevent the removal of:
    * - seemingly redundant aliases used to deduplicate the input for a (self) join,
-   * - top-level subquery attributes and
-   * - attributes of a Union's first child
+   * - top-level subquery attributes,
+   * - attributes of a Union's first child and
+   * - the DISTRIBUTE columns of a [[BinBy]]
    *
    * `protectOutput` says that this node and every branch of every [[Union]] below it keep all
    * of their aliases, except an ObjectType alias that `removeRedundantAlias` can remove, so that
@@ -880,11 +881,19 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
           AttributeSet.empty
         }
 
+        // BinBy finds every copy of a DISTRIBUTE column by its ExprId. So the copies must keep one
+        // ExprId, and no other column may get it.
+        val matchedById = plan match {
+          case b: BinBy => AttributeSet(b.distributeColumns)
+          case _ => AttributeSet.empty
+        }
+
         // Remove redundant aliases in the subtree(s).
         val currentNextAttrPairs = mutable.Buffer.empty[(Attribute, Attribute)]
         val newNode = plan.mapChildren { child =>
           val newChild =
-            removeRedundantAliases(child, excluded ++ subQueryAttributes, protectOutput)
+            removeRedundantAliases(
+              child, excluded ++ subQueryAttributes ++ matchedById, protectOutput)
           currentNextAttrPairs ++= createAttributeMapping(child, newChild)
           newChild
         }
