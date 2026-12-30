@@ -355,8 +355,8 @@ case class EnsureRequirements(
   private def pickCoPartitionTarget(
       children: Seq[SparkPlan],
       specs: Seq[Option[ShuffleSpec]]): Option[CoPartitionTarget] = {
-    // A member of a child serves as the layout when it can create a partitioning, and either Spark
-    // can evaluate that partitioning or no child has to be shuffled onto it: every other
+    // A member of a child serves as the layout when it can create a partitioning, and either it
+    // can receive a child shuffled onto it or no child has to be shuffled onto it: every other
     // co-partitioned child pairs with it as it stands, which evaluates nothing. One that cannot
     // serve does not keep its child from being re-shuffled, so it counts towards neither the
     // parallelism guard nor the ranking below.
