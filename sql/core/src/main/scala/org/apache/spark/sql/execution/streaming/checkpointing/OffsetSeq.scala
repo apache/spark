@@ -322,9 +322,10 @@ object OffsetSeqMetadata extends Logging {
     // A checkpoint written before Spark 4.4 keeps reading a window struct the old way: its
     // stored dedup expiries and join state format 4 time indexes come from that read.
     STREAMING_WATERMARK_READ_WINDOW_END.key -> "false",
-    // A checkpoint written before Spark 4.5 keeps reading allowMultiple where its stateful
-    // operators first use it, as such a query ran: a task of another session's job got the
-    // value of that session.
+    // A checkpoint written before Spark 4.5 keeps reading allowMultiple where the operators
+    // built on WatermarkSupport first use it, as such a query ran: a task of another session's
+    // job got the value of that session. The stream-stream join uses the value read on the
+    // driver for every checkpoint.
     STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER.key -> "false",
     REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0",
     RLIKE_SIMPLIFICATION_ENABLED.key -> "false",
