@@ -43,6 +43,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Project,
   ReplaceTable,
   SetOperation,
+  SetOperationLike,
   Union,
   UnionBase,
   UnionLoop,
@@ -233,10 +234,7 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
           if (newChildren.isEmpty) {
             s -> Nil
           } else {
-            // A union with duplicate columns is resolved if
-            // `unionIsResolvedWhenDuplicatesPerChildResolved` is off.
-            val attrMapping =
-              s.children.head.output.zip(newChildren.head.output).distinctBy(_._1.exprId)
+            val attrMapping = s.children.head.output.zip(newChildren.head.output)
             s.copy(children = newChildren) -> attrMapping
           }
 
@@ -270,8 +268,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       }
     }
 
-    private def needsCoercion(plan: LogicalPlan): Boolean =
-      !plan.resolved || columnsToCoerce(plan).contains(true)
+    private def needsCoercion(plan: SetOperationLike): Boolean =
+      !plan.resolved || (plan.hasObjectColumn && columnsToCoerce(plan).contains(true))
 
     /**
      * For each column, whether it is cast to the common type of the children. If the types of all
@@ -320,8 +318,11 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
         (hasObject(anchorType) && Union.areTypesCompatible(widerType, anchorType))
 
     /**
-     * The metadata to keep on the cast of a column. If a column with an OBJECT only changes
-     * nullability, it keeps all metadata, as a STRUCT column does, which gets no cast then.
+     * The metadata to keep on the cast of a column. A cast of a column with an OBJECT that changes
+     * only nullability keeps all metadata. A STRUCT column that differs only in nullability gets no
+     * cast, and so keeps its metadata, too, unless another column needs a wider type: then it gets
+     * a cast that keeps only what `Union.coercionCastMetadata` returns. A cast that also changes
+     * the type of an OBJECT attribute is like the one of a STRUCT.
      */
     private[analysis] def castMetadata(
         column: Attribute,
@@ -383,7 +384,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
      * Given a plan, add an extra project on top to widen some columns' data types. For a union,
      * a cast that changes only nullability keeps the column's declared CHAR/VARCHAR type, see
      * Union.coercionCastMetadata. INTERSECT and EXCEPT take their output from the first child
-     * only, so their casts keep no metadata, except for a column with an OBJECT, see castMetadata.
+     * only, so their casts keep no metadata, except for a cast of a column with an OBJECT that
+     * changes only nullability, see castMetadata.
      */
     private def widenTypes(
         plan: LogicalPlan,

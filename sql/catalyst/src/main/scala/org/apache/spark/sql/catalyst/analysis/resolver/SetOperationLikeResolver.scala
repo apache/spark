@@ -420,7 +420,8 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
    *  - Validates that the data types of columns can be widened to a common type.
    *  - Deduces the widened data types for each column.
    *  - In the case of recursive CTEs (UnionLoop), we follow the logic of the fixed point analyzer
-   *  which only widens the type of the recursion, but never the anchor.
+   *  which widens the type of the recursion, and casts the anchor only to make the nested values of
+   *  a column that contains an OBJECT nullable.
    *  - If the types of all columns are compatible, and casts are only needed because of the
    *  nullability of OBJECT attributes, the other columns stay as they are and have no type here.
    */
@@ -504,10 +505,10 @@ class SetOperationLikeResolver(resolver: Resolver, expressionResolver: Expressio
 
   /**
    * Validates type compatibility for recursive CTEs. For recursive CTEs, we follow the logic
-   * of the fixed point analyzer which only widens the type of the recursion, but never the anchor.
-   * This means the wider type must equal the anchor type (widenedColumnType), except that
-   * every nested value of a column that contains an OBJECT can become nullable, otherwise we throw
-   * an error.
+   * of the fixed point analyzer which widens the type of the recursion, and casts the anchor only
+   * to make the nested values of a column that contains an OBJECT nullable. This means the wider
+   * type must equal the anchor type (widenedColumnType), except for that nullability, otherwise we
+   * throw an error.
    */
   private def validateRecursiveCteTypeCompatibility(
       widerType: DataType,
