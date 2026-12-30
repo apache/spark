@@ -24,8 +24,10 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.TaskContext
 import org.apache.spark.api.python.PipelinedWriterTestHelper
 import org.apache.spark.sql.{DataFrame, Row}
-import org.apache.spark.sql.execution.joins.SortMergeJoinExec
-import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateExec
+import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryWrapper}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
@@ -36,6 +38,10 @@ import org.apache.spark.util.Utils
  * right side in a shuffle partition in which the static side has no rows, and a broadcast or
  * shuffled hash join with an empty build side does not read its streamed side. The join then
  * reads the rest of its inputs, as the streaming local limit does.
+ *
+ * Only the sort-merge cases with generated code, and the hash and nested-loop cases with the
+ * interpreted join, fail without the change. The others, such as the interpreted sort-merge join,
+ * which reads both inputs when it starts, check that the answers stay as they were.
  */
 class StatefulOperatorUnreadOutputSuite extends StreamTest {
   import testImplicits._
@@ -138,8 +144,11 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
       }
     }
 
+    // A compatibility test: the exchange that flatMapGroupsWithState needs below it puts the
+    // operator and the join in different stages, so the join does not read it, with or without
+    // the rest of its input.
     test(s"SPARK-63433: flatMapGroupsWithState below the right side of a sort-merge join " +
-        suffix) {
+        suffix + " keeps its rows") {
       withSortMergeJoin(codegen) {
         val a = MemoryStream[(Int, Long)]
         val stateful = a.toDF().toDF("k", "v").as[(Int, Long)].groupByKey(_._1)
@@ -210,8 +219,9 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
           () => { a.addData((1, 1L), (2, 2L), (3, 3L)); b.addData((4, 4L), (5, 5L)) },
           () => b.addData((1, 6L))))(_.collect().toSeq)
         // Every key is deduplicated per input by the micro-batch that first has it, so only the
-        // new key 1 of the second input gives a row in the third micro-batch.
-        assert(res.map(_.size) == Seq(1, 0, 1), res.toString)
+        // new key 1 of the second input gives a row after the first one. The data of the first
+        // elements can fall into two micro-batches, so the rows are compared across them.
+        assert(res.flatten.map(_.getLong(3)) == Seq(1L, 6L), res.toString)
       }
     }
   }
@@ -449,10 +459,149 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
     }
   }
 
+  // A join does not read the input of its other side that master does not read, when the
+  // stateful operator is on the side that it reads: the other input has a user function that
+  // fails if it is evaluated.
+  // The interpreted sort-merge join reads both inputs when it starts, and a generated shuffled
+  // hash join builds the other side, so they read the static input before and are not listed.
+  for ((hint, codegen) <- Seq(("merge", true), ("shuffle_hash", false))) {
+    test(s"SPARK-63433: a $hint join does not read a static input that it skipped before " +
+        s"(codegen $codegen)") {
+      withSQLConf(
+          SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+          SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true",
+          SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+        val input = MemoryStream[(Long, Int)]
+        // The deduplication has no output, as every row fails the filter below it.
+        val left = input.toDF().toDF("k", "v").where($"v" < 0).dropDuplicates("k")
+        val boom = udf { (v: Long) =>
+          if (v == 0L) throw new IllegalStateException(s"static branch $v")
+          v
+        }
+        val right = spark.range(1).repartition(1, $"id")
+          .select($"id" as "sk", boom($"id") as "sv")
+        val joined = left.hint(hint).join(right, $"k" === $"sk")
+        val res = runBatches(joined, OutputMode.Append(), Seq(
+          () => input.addData((0L, 1)),
+          () => input.addData((0L, 2))))(_.collect().toSeq)
+        assert(res == Seq(Seq.empty, Seq.empty), res.toString)
+      }
+    }
+  }
+
+  private def checkAntiJoinCommitsState(
+      makePlan: DataFrame => DataFrame,
+      hasJoin: SparkPlan => Boolean): Unit = {
+    withSQLConf(
+        SQLConf.SHUFFLE_PARTITIONS.key -> "3",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true",
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val input = MemoryStream[Long]
+      val left = input.toDF().toDF("k").dropDuplicates("k")
+      val dir = Utils.createTempDir()
+      val query = makePlan(left).writeStream
+        .option("checkpointLocation", dir.getCanonicalPath)
+        .foreachBatch { (batch: DataFrame, _: Long) =>
+          assert(batch.collect().isEmpty)
+          ()
+        }.start().asInstanceOf[StreamingQueryWrapper]
+      try {
+        input.addData(0L, 1L, 2L)
+        query.processAllAvailable()
+        val plan = query.streamingQuery.lastExecution.executedPlan
+        assert(plan.exists(hasJoin), plan.toString)
+        input.addData(3L)
+        query.processAllAvailable()
+      } finally {
+        query.stop()
+      }
+    }
+  }
+
+  test("SPARK-63433: an interpreted null-aware anti join with an all-null build side does not " +
+      "lose the state") {
+    withTempView("stream63433", "static63433") {
+      checkAntiJoinCommitsState({ left =>
+        left.createOrReplaceTempView("stream63433")
+        spark.range(4L).select(when($"id" > 10L, $"id").as("sk"))
+          .createOrReplaceTempView("static63433")
+        spark.sql("select k from stream63433 where k not in (select sk from static63433)")
+      }, {
+        case j: BroadcastHashJoinExec => j.isNullAwareAntiJoin
+        case _ => false
+      })
+    }
+  }
+
+  test("SPARK-63433: an interpreted nested loop anti join without a condition and with a " +
+      "nonempty build side does not lose the state") {
+    checkAntiJoinCommitsState(
+      left => left.join(broadcast(spark.range(2L)), Seq.empty[String], "left_anti"), {
+        case j: BroadcastNestedLoopJoinExec => j.condition.isEmpty
+        case _ => false
+      })
+  }
+
+  test("SPARK-63433: a batch transformWithState below a join is not read to the end") {
+    withSQLConf(
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+      val stateful = spark.range(2L).map(_.longValue).groupByKey(identity)
+        .transformWithState(new ThrowingBatchProcessor, TimeMode.None(), OutputMode.Append())
+        .toDF("k")
+      val empty = spark.range(10L).where($"id" > 100L).toDF("sk")
+      val joined = stateful.join(broadcast(empty), $"k" === $"sk")
+      val plan = joined.queryExecution.executedPlan
+      assert(plan.exists(_.isInstanceOf[BroadcastHashJoinExec]), plan.toString)
+      assert(plan.exists {
+        case t: TransformWithStateExec => !t.isStreaming
+        case _ => false
+      }, plan.toString)
+      // The join knows its result from the empty build side, and the processor never runs.
+      assert(joined.collect().isEmpty)
+    }
+  }
+
+  test("SPARK-63433: a batch query with no stateful streaming operator reads no more than " +
+      "before") {
+    for (codegen <- Seq(true, false); hint <- Seq("merge", "shuffle_hash")) {
+      withSQLConf(
+          SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+        val boom = udf { (v: Long) =>
+          if (v == 0L) throw new IllegalStateException(s"input $v")
+          v
+        }
+        val empty = spark.range(1).where($"id" < 0).repartition(1, $"id")
+          .select($"id" as "k", $"id" as "v")
+        val other = spark.range(1).repartition(1, $"id")
+          .select($"id" as "sk", boom($"id") as "sv")
+        assert(empty.hint(hint).join(other, $"k" === $"sk").collect().isEmpty,
+          s"$hint codegen $codegen")
+      }
+    }
+  }
+
   private def assertJoinIsSortMerge: AssertOnQuery = Execute("assert a sort-merge join") { q =>
     val joins = q.lastExecution.executedPlan.collect {
       case j: SortMergeJoinExec => j
     }
     assert(joins.size == 1, q.lastExecution.executedPlan.toString)
+  }
+}
+
+class ThrowingBatchProcessor extends StatefulProcessor[Long, Long, Long] {
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {}
+
+  override def handleInputRows(
+      key: Long,
+      rows: Iterator[Long],
+      timerValues: TimerValues): Iterator[Long] = {
+    throw new IllegalStateException(s"batch stateful processor $key")
   }
 }

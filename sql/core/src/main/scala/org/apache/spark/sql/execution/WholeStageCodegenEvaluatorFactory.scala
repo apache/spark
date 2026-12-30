@@ -46,9 +46,15 @@ class WholeStageCodegenEvaluatorFactory(
       val buffer = clazz.generate(references).asInstanceOf[BufferedRowIterator]
       buffer.init(partitionIndex, inputs.toArray)
       new Iterator[InternalRow] {
+        // The duration is the time since the start, so it is added once, when the end is reached,
+        // however often a consumer asks for the next row after that.
+        private var durationAdded = false
         override def hasNext: Boolean = {
           val v = buffer.hasNext
-          if (!v) durationMs += buffer.durationMs()
+          if (!v && !durationAdded) {
+            durationAdded = true
+            durationMs += buffer.durationMs()
+          }
           v
         }
         override def next(): InternalRow = buffer.next()

@@ -136,7 +136,7 @@ case class BroadcastHashJoinExec private(
     val broadcastRelation = buildPlan.executeBroadcast[HashedRelation]()
     // A stateful operator below the join commits its state only when its output is read to the
     // end, which the join does not do when its result is empty without reading its streamed side.
-    val readRemaining = ReadRemainingInput.hasStateStoreWriterInStage(this)
+    val readRemaining = ReadRemainingInput.hasStreamingStateStoreWriter(streamedPlan)
     if (isNullAwareAntiJoin) {
       streamedPlan.execute().mapPartitionsInternal { streamedIter =>
         val hashed = BroadcastHashJoinExec.buildReadOnlyRelation(broadcastRelation)

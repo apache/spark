@@ -20,7 +20,9 @@ package org.apache.spark.sql.execution.joins
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.exchange.Exchange
+import org.apache.spark.sql.execution.python.streaming.TransformWithStateInPySparkExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWriter
+import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateExec
 
 /**
  * A join that knows its result before it has read all of its inputs stops reading them. A
@@ -29,23 +31,27 @@ import org.apache.spark.sql.execution.streaming.operators.stateful.StateStoreWri
  * micro-batch. This is the case, for example, in a partition in which the static side of a
  * sort-merge join has no rows, or in which the build side of a hash join is empty.
  *
- * A join reads the rest of its inputs, as `StreamingLocalLimitExec` does, when a stateful
- * operator is below it, and before it releases the resources of the operators below it.
+ * A join reads the rest of an input, as `StreamingLocalLimitExec` does, when a stateful
+ * streaming operator is below that input, and before it releases the resources of the operators
+ * below it. It reads no more of an input that has no such operator than it did.
  */
 private[joins] object ReadRemainingInput {
 
   /**
-   * Whether a stateful streaming operator runs in the same task as `join`, below it: one that is
-   * found below the join up to an [[Exchange]], as for the cleaners of
-   * `TaskResourceCleaner.inStage`.
+   * Whether a stateful streaming operator runs in the same task as `input`, below it, or is
+   * `input`: one that is found up to an [[Exchange]], as for the cleaners of
+   * `TaskResourceCleaner.inStage`. A join passes the input it would stop reading, so that it
+   * reads no more of another input than it did, and the operators of a batch query, which keep
+   * no state between executions, do not count.
    */
-  def hasStateStoreWriterInStage(join: SparkPlan): Boolean = {
-    def visit(plan: SparkPlan): Boolean = plan match {
-      case _: Exchange => false
-      case _: StateStoreWriter => true
-      case other => other.children.exists(visit)
-    }
-    join.children.exists(visit)
+  def hasStreamingStateStoreWriter(input: SparkPlan): Boolean = input match {
+    case _: Exchange => false
+    case t: TransformWithStateExec if !t.isStreaming => input.children.exists(
+      hasStreamingStateStoreWriter)
+    case p: TransformWithStateInPySparkExec if !p.isStreaming => input.children.exists(
+      hasStreamingStateStoreWriter)
+    case _: StateStoreWriter => true
+    case other => other.children.exists(hasStreamingStateStoreWriter)
   }
 
   /**

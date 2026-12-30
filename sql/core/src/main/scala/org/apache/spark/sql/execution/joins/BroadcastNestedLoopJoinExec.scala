@@ -216,7 +216,7 @@ case class BroadcastNestedLoopJoinExec(
       case BuildRight =>
         // A stateful operator below the join commits its state only when its output is read to
         // the end, which the join does not do when its result is empty without reading it.
-        val readRemaining = ReadRemainingInput.hasStateStoreWriterInStage(this)
+        val readRemaining = ReadRemainingInput.hasStreamingStateStoreWriter(streamed)
         streamed.execute().mapPartitionsInternal { streamedIter =>
           val buildRows = relation.value
           val joinedRow = new JoinedRow

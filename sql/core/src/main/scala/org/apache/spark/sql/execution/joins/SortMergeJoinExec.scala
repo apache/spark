@@ -625,17 +625,18 @@ case class SortMergeJoinExec(
       case _ => outputRow
     }
     val findNextJoinRows = s"$findNextJoinRowsFuncName($streamedInput, $bufferedInput)"
-    // A stateful operator below the join commits its state only when its output is read to the
-    // end, so the rest of the inputs is read before the resources of the operators below the join
-    // are released.
-    val readRemaining = if (ReadRemainingInput.hasStateStoreWriterInStage(this)) {
-      s"""
-         |while ($streamedInput.hasNext()) { $streamedInput.next(); }
-         |while ($bufferedInput.hasNext()) { $bufferedInput.next(); }
-       """.stripMargin
-    } else {
-      ""
+    // A stateful streaming operator below an input commits its state only when its output is read
+    // to the end, so the rest of such an input is read before the resources of the operators
+    // below the join are released. An input without one is not read further than before.
+    def readRest(input: String, child: SparkPlan): String = {
+      if (ReadRemainingInput.hasStreamingStateStoreWriter(child)) {
+        s"while ($input.hasNext()) { $input.next(); }\n"
+      } else {
+        ""
+      }
     }
+    val readRemaining =
+      readRest(streamedInput, streamedPlan) + readRest(bufferedInput, bufferedPlan)
     val eagerCleanup = readRemaining + TaskResourceCleaner.genCleanupInStage(ctx, this)
 
     // For join types with a streamed-only guard, prepend the guard to beforeLoop
