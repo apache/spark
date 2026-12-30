@@ -381,14 +381,15 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
         queryContext = Array(ExpectedContext(query.substring(start), start, query.length - 1)))
       // A cast of a special datetime string, such as 'today', reads the clock for itself, both in
       // a clause value and when a CONSTANT is cast to its column type, so it gives the date of
-      // current_date() unless the query runs over midnight. A TIME CONSTANT that is cast to the
-      // TIMESTAMP_NTZ type of its column gets the date of the whole query, from ComputeCurrentTime.
+      // current_date() unless the query runs over midnight. An explicit CAST of a TIME CONSTANT to
+      // TIMESTAMP_NTZ gets the date of the whole query, from ComputeCurrentTime.
       Seq("true", "false").foreach { ansi =>
         withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
           val query = "SELECT current_date() AS today, * FROM (SELECT CAST(ts AS DATE) AS d, " +
             "CAST(ts AS DATE) AS d2, ts AS t FROM readings) GAP FILL (ORDER BY d " +
             "BIN WIDTH INTERVAL 1 DAY RANGE BETWEEN CAST('yesterday' AS DATE) AND " +
-            "CAST('today' AS DATE) FILL (d2 CONSTANT 'today', t CONSTANT TIME '00:05:00'))"
+            "CAST('today' AS DATE) FILL (d2 CONSTANT 'today', " +
+            "t CONSTANT CAST(TIME '00:05:00' AS TIMESTAMP_NTZ)))"
           // Analysis keeps them as expressions, so that the optimizer evaluates them.
           val analyzed = generatorOf(query)
           val kept = (analyzed.rangeStart ++ analyzed.rangeEnd).toSeq ++
