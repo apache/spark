@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, GenericArrayData, MapData}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
@@ -4089,6 +4090,10 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       structType("n" -> TimestampType, "t" -> StringType)))
   }
 
+  /** The cast that keeps the names of a STRUCT below a cast to an OBJECT. */
+  private def namesCast(child: Expression, dataType: DataType): Cast =
+    Cast(child, dataType, UTC_OPT, EvalMode.LEGACY)
+
   test("SPARK-62170: a cast to an OBJECT keeps the names of the STRUCT when its child changes") {
     val to = objectType("b" -> LongType, "a" -> LongType)
     def attribute(names: String*): Attribute =
@@ -4098,7 +4103,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     Cast.recordCaseSensitivity(original, SQLConf.get)
     val otherNames = attribute("b", "a")
     val changed = original.withNewChildren(Seq(otherNames)).asInstanceOf[Cast]
-    assert(changed.child === cast(otherNames, original.child.dataType, UTC_OPT))
+    assert(changed.child === namesCast(otherNames, original.child.dataType))
     assert(changed.resolved)
     assert(changed.withNewChildren(Seq(changed.child.clone())) === changed)
     val sameNames = attribute("a", "b")
@@ -4106,7 +4111,36 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     // The attributes have the same type, but the children do not.
     val renamed = cast(sameNames, otherNames.dataType, UTC_OPT)
     assert(original.withNewChildren(Seq(renamed)).children ===
-      Seq(cast(renamed, original.child.dataType, UTC_OPT)))
+      Seq(namesCast(renamed, original.child.dataType)))
+    // The same for a subquery and for arguments that are not children.
+    def subquery(attribute: Attribute): Expression = ScalarSubquery(LocalRelation(attribute))
+    def field(names: String*): Expression =
+      GetStructField(AttributeReference("t", structType(
+        "x" -> structType(names.map(_ -> LongType): _*),
+        "y" -> structType(names.reverse.map(_ -> LongType): _*)))(), 0)
+    def json(names: String*): Expression = JsonToStructs(
+      structType(names.map(_ -> LongType): _*), Map.empty, AttributeReference("j", StringType)(),
+      UTC_OPT)
+    val x = field("a", "b").asInstanceOf[GetStructField]
+    Seq(
+      subquery(attribute("a", "b")) -> subquery(attribute("b", "a")),
+      subquery(attribute("a", "b")) ->
+        ScalarSubquery(Project(Seq(Alias(renamed, "s")()), LocalRelation(sameNames))),
+      x -> x.copy(ordinal = 1),
+      json("a", "b") -> json("b", "a")).foreach { case (oldChild, newChild) =>
+      val withOldChild = cast(oldChild, to, UTC_OPT)
+      withOldChild.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+      Cast.recordCaseSensitivity(withOldChild, SQLConf.get)
+      assert(withOldChild.resolved)
+      val withNewChild = withOldChild.withNewChildren(Seq(newChild))
+      assert(withNewChild.children === Seq(namesCast(newChild, original.child.dataType)))
+      assert(withNewChild.resolved)
+    }
+    Seq(subquery(attribute("a", "b")) -> subquery(attribute("a", "b")), x -> field("a", "b"),
+      json("a", "b") -> json("a", "b")).foreach { case (oldChild, newChild) =>
+      assert(original.withNewChildren(Seq(oldChild)).withNewChildren(Seq(newChild)).children ===
+        Seq(newChild))
+    }
   }
 
   test("SPARK-62170: a cast keeps the names of a STRUCT, but the nullability of its new child") {
@@ -4128,8 +4162,8 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
         val from = StructType(Seq("a", "b").map(field(_, LongType, oldNullable)))
         val (changed, attribute) = replaceChild(from, to,
           StructType(Seq(field("b", LongType, n1), field("a", LongType, n2))))
-        assert(changed.child === cast(attribute,
-          StructType(Seq(field("a", LongType, n1), field("b", LongType, n2))), UTC_OPT))
+        assert(changed.child === namesCast(attribute,
+          StructType(Seq(field("a", LongType, n1), field("b", LongType, n2)))))
         // The added cast returns its input, so it has no code of its own.
         val bound = BindReferences.bindReference[Expression](changed.child, Seq(attribute))
         val ctx = new CodegenContext
@@ -4139,6 +4173,14 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
           Row(4L, 3L), InternalRow(InternalRow(3L, 4L)))
       }
     }
+
+    // An ANSI cast does not accept a NOT NULL field of type VARIANT.
+    def withVariant(names: String*): StructType = StructType(
+      names.zip(Seq(IntegerType, VariantType)).map { case (n, dt) => field(n, dt, false) })
+    val (variant, renamed) = replaceChild(
+      withVariant("a", "b"), objectType("b" -> VariantType, "a" -> IntegerType),
+      withVariant("x", "y"))
+    assert(variant.child === namesCast(renamed, withVariant("a", "b")))
 
     // The attributes of an OBJECT in the STRUCT become NOT NULL.
     def k(nullable: Boolean): SqlObjectType =

@@ -758,8 +758,9 @@ object Cast extends QueryErrorsBase {
    * child if the cast matches these names, as only a user CAST of a STRUCT to an OBJECT does, also
    * a nested one. The branches of a UNION can have STRUCTs with other field names, as only the
    * names of the first branch count. The optimizer replaces a column of the UNION by the one of a
-   * branch, and the cast must not see its names. The names are kept by a cast by position, which
-   * keeps the nullability of the new child, so it is always valid and returns its input.
+   * branch, and the cast must not see its names. The names are kept by a cast by position to
+   * the type of the new child with other names, so it returns its input. It uses the LEGACY
+   * mode, which is valid for any such type. An ANSI cast is not if a VARIANT field is NOT NULL.
    */
   private def keepFieldNames(cast: Cast, newChild: Expression): Expression = {
     def differOnlyInNames(from: DataType, to: DataType): Boolean =
@@ -773,30 +774,34 @@ object Cast extends QueryErrorsBase {
         readsFieldNames(cast.child.dataType, cast.dataType) &&
         differOnlyInNames(newChild.dataType, cast.child.dataType) && cast.resolved) {
       val dataType = withFieldNames(newChild.dataType, cast.child.dataType)
-      Cast(newChild, dataType, cast.timeZoneId, cast.evalMode)
+      Cast(newChild, dataType, cast.timeZoneId, EvalMode.LEGACY)
     } else {
       newChild
     }
   }
 
   /**
-   * Whether two expressions have the same operators and types, so that they differ at most in the
-   * IDs of attributes, as a canonicalized expression does. This must not compute `resolved` or a
-   * type that depends on it: the type check depends on the session and can throw, and a lookup in
-   * the cache canonicalizes the cached plans of all sessions.
+   * Whether two expressions are the same except for attributes and lambda variables, which only
+   * need the same type. This is so if the canonicalization of a plan only changes the IDs of
+   * attributes. It compares all constructor arguments, so also those that are not children, such as
+   * the plan of a subquery, the ordinal of a GetStructField or the schema of a JsonToStructs.
+   *
+   * This must not compute `resolved` or a type that depends on it: the type check depends on the
+   * session and can throw, and a lookup in the cache canonicalizes the cached plans of all
+   * sessions.
    */
-  private def haveSameShape(left: Expression, right: Expression): Boolean =
-    (left, right) match {
-      case (l: Literal, r: Literal) => l == r
-      case (l: AttributeReference, r: AttributeReference) => l.dataType == r.dataType
-      case (l: BoundReference, r: BoundReference) => l.dataType == r.dataType
-      case (l: NamedLambdaVariable, r: NamedLambdaVariable) => l.dataType == r.dataType
-      case (OuterReference(l), OuterReference(r)) => haveSameShape(l, r)
-      case (l: Cast, r: Cast) => l.dataType == r.dataType && haveSameShape(l.child, r.child)
-      case _ =>
-        left.getClass == right.getClass && left.children.length == right.children.length &&
-          left.children.zip(right.children).forall { case (l, r) => haveSameShape(l, r) }
-    }
+  private def haveSameShape(left: Any, right: Any): Boolean = (left, right) match {
+    case (l: AnyRef, r: AnyRef) if l eq r => true
+    case (_: ExprId, _: ExprId) => true
+    case (l: AttributeReference, r: AttributeReference) => l.dataType == r.dataType
+    case (l: NamedLambdaVariable, r: NamedLambdaVariable) => l.dataType == r.dataType
+    case (_: Literal, _: Literal) | (_: DataType, _: DataType) => left == right
+    case (l: Iterable[_], r: Iterable[_]) =>
+      l.size == r.size && l.zip(r).forall { case (a, b) => haveSameShape(a, b) }
+    case (l: Product, r: Product) =>
+      l.getClass == r.getClass && haveSameShape(l.productIterator.toSeq, r.productIterator.toSeq)
+    case _ => left == right
+  }
 
   /** Whether a valid cast of `from` to `to` matches the field names of a STRUCT in `from`. */
   private def readsFieldNames(from: DataType, to: DataType): Boolean = (from, to) match {
