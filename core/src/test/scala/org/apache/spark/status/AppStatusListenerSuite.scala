@@ -1410,6 +1410,31 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     assert(sortedErrors(ascending = false) == errors.sorted.reverse)
   }
 
+  test("SPARK-60536: preserve and sort task accumulators containing NUL") {
+    val listener = new AppStatusListener(store, conf, true)
+    val appStore = new AppStatusStore(store)
+    listener.onExecutorAdded(createExecutorAddedEvent(1))
+    listener.onStageSubmitted(createStageSubmittedEvent(1))
+
+    val values = Seq("a\u0001", "a\u0000z", "a", "a\u0002", "a\u0000\u0000", "a\u0000")
+    createTasks(values.size, Array("1")).zip(values).foreach { case (task, value) =>
+      listener.onTaskStart(SparkListenerTaskStart(1, 0, task))
+      time += 1
+      task.setAccumulables(Seq(new AccumulableInfo(
+        1L, Some("x\u0000"), None, Some(value), false, false, None)))
+      task.markFinished(TaskState.FINISHED, time)
+      listener.onTaskEnd(SparkListenerTaskEnd(
+        1, 0, "taskType", Success, task, new ExecutorMetrics, null))
+    }
+
+    def sortedValues(ascending: Boolean): Seq[String] = {
+      appStore.taskList(1, 0, 0, values.size, Some(TaskIndexNames.ACCUMULATORS), ascending)
+        .map(_.accumulatorUpdates.head.value)
+    }
+    assert(sortedValues(ascending = true) == values.sorted)
+    assert(sortedValues(ascending = false) == values.sorted.reverse)
+  }
+
   test("SPARK-24415: update metrics for tasks that finish late") {
     val listener = new AppStatusListener(store, conf, true)
 
