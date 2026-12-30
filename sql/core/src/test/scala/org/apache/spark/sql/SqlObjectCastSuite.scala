@@ -18,6 +18,8 @@
 package org.apache.spark.sql
 
 import org.apache.spark.{SparkConf, SparkException, SparkNumberFormatException, SparkRuntimeException}
+import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRowLevelOperationTableCatalog}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
@@ -506,6 +508,8 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     Seq(
       "CAST(array(s) AS ARRAY<OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Seq(r))),
       "CAST(map(1, s) AS MAP<INT, OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Map(1 -> r))),
+      "map_entries(CAST(map(s, 'v') AS MAP<OBJECT<b BIGINT, a BIGINT>, STRING>))" ->
+        ((r: Row) => Row(Seq(Row(r, "v")))),
       "CAST(struct(s) AS STRUCT<x: OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Row(r)))
     ).foreach { case (nested, expected) =>
       checkAnswer(
@@ -528,6 +532,42 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           s"SELECT named_struct('b', object('k', IF(1 = 2, NULL, $k3), 'j', id), " +
           "'a', object('k', 4, 'j', id)) AS s FROM range(1)) WHERE s.b IS NOT NULL"),
         Seq(Row(Row(Row(2, 0), Row(1, 0))), Row(Row(Row(4, 0), Row(3, 0)))))
+    }
+    // The optimizer changes the names in the result of a subquery. In tests, the validation of the
+    // plans reports this as a change of the schema of the subquery.
+    withSQLConf(SQLConf.PLAN_CHANGE_VALIDATION.key -> "false") {
+      val subquery = s"(SELECT s FROM ${union("false")})"
+      checkAnswer(sql(s"SELECT CAST($subquery AS OBJECT<b BIGINT, a BIGINT>)"), Row(Row(20, 10)))
+      checkAnswer(sql(s"SELECT CAST(array($subquery) AS ARRAY<OBJECT<b BIGINT, a BIGINT>>)"),
+        Row(Seq(Row(20, 10))))
+      val correlated = "(SELECT s FROM (SELECT named_struct('a', id, 'b', id + 1) AS s FROM " +
+        "range(1) WHERE false UNION ALL SELECT named_struct('b', id + 10, 'a', id + 20) AS s " +
+        "FROM range(1)) WHERE s.a = o.id + 10)"
+      checkAnswer(
+        sql(s"SELECT CAST($correlated AS OBJECT<b BIGINT, a BIGINT>) FROM range(1) AS o"),
+        Row(Row(20, 10)))
+      // Nothing is added if the names stay the same.
+      val sameNames = sql("SELECT CAST((SELECT named_struct('a', id, 'b', id + 1) FROM range(1)) " +
+        "AS OBJECT<b BIGINT, a BIGINT>) FROM range(1)")
+      checkAnswer(sameNames, Row(Row(1, 0)))
+      assert(sameNames.queryExecution.optimizedPlan.expressions.flatMap(_.collect {
+        case c: Cast => c
+      }).length === 1)
+    }
+    // A NOT NULL field of type VARIANT.
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        val variants = "(SELECT named_struct('a', 1, 'b', CAST(1 AS VARIANT)) AS s UNION ALL " +
+          "SELECT named_struct('x', 2, 'y', CAST(2 AS VARIANT)) AS s)"
+        checkAnswer(
+          sql("SELECT o.a, CAST(o.b AS INT) FROM " +
+            s"(SELECT CAST(s AS OBJECT<b VARIANT, a INT>) AS o FROM $variants)"),
+          Seq(Row(1, 1), Row(2, 2)))
+        checkAnswer(
+          sql("SELECT o[0].a, CAST(o[0].b AS INT) FROM " +
+            s"(SELECT CAST(array(s) AS ARRAY<OBJECT<b VARIANT, a INT>>) AS o FROM $variants)"),
+          Seq(Row(1, 1), Row(2, 2)))
+      }
     }
     // Only adaptive execution finds that the first branch is empty.
     withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
@@ -566,6 +606,19 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
         }
       }
     }
+  }
+
+  test("SPARK-62170: canonicalization adds no cast to a CAST of a subquery to an OBJECT") {
+    def plan(): LogicalPlan = {
+      sql("SELECT CAST((SELECT named_struct('a', max(i.id), 'b', min(i.id)) FROM range(3) AS i " +
+        "WHERE i.id = o.id) AS OBJECT<b BIGINT, a BIGINT>) AS c FROM range(2) AS o")
+        .queryExecution.analyzed
+    }
+    def casts(plan: LogicalPlan): Int =
+      plan.expressions.flatMap(_.collect { case c: Cast => c }).length
+    assert(plan().sameResult(plan()))
+    assert(casts(plan()) === 1)
+    assert(casts(plan().canonicalized) === 1)
   }
 
   test("SPARK-62170: CAST between STRUCT and OBJECT whose generated code is split") {
