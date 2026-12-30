@@ -204,6 +204,19 @@ class MapInPandasTestsMixin:
         with self.assertRaisesRegex(Exception, "is null"):
             df.collect()
 
+    def test_array_of_floating_point_with_null(self):
+        df = self.spark.sql(
+            """
+            SELECT
+              array(1.5F, NULL) AS f,
+              array(1.5D, NULL) AS d,
+              array(array(1.5F, NULL), NULL) AS nested,
+              named_struct('f', array(1.5F, NULL)) AS s
+            """
+        )
+        actual = df.mapInPandas(lambda it: it, df.schema).collect()
+        self.assertEqual(actual, df.collect())
+
     def test_different_output_length(self):
         def func(iterator):
             for _ in iterator:
