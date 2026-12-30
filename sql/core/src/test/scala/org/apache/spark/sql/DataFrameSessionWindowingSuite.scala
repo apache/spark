@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{Ascending, AttributeReference, GreaterThan, SortOrder}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, LogicalPlan, Project}
 import org.apache.spark.sql.execution.{LocalTableScanExec, SortExec}
-import org.apache.spark.sql.execution.aggregate.{SortAggregateExec, UpdatingSessionsExec}
+import org.apache.spark.sql.execution.aggregate.{MergingSessionsExec, SortAggregateExec, UpdatingSessionsExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -126,29 +126,64 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
     )
   }
 
-  test("session window with DISTINCT and equal grouping keys with different bytes") {
-    val df = Seq(
-      ("2016-03-27 19:00:00", 0.0, "a", 1),
-      ("2016-03-27 19:20:00", -0.0, "A", 2),
-      ("2016-03-27 19:40:00", 0.0, "a", 3),
-      ("2016-03-27 20:00:00", 0.0, "a", 4),
-      ("2016-03-27 20:01:00", 0.0, "a", 5),
-      ("2016-03-27 20:02:00", -0.0, "A", 6)).toDF("time", "doubleKey", "stringKey", "value")
-      .withColumn("stringKey", collate($"stringKey", "UTF8_LCASE"))
+  Seq(true, false).foreach { distinct =>
+    val distinctLabel = if (distinct) "with DISTINCT" else "without DISTINCT"
+    test(s"session window $distinctLabel and equal grouping keys with different bytes") {
+      val df = Seq(
+        ("2016-03-27 19:00:00", 0.0, "a", 1),
+        ("2016-03-27 19:20:00", -0.0, "A", 2),
+        ("2016-03-27 19:40:00", 0.0, "a", 3),
+        ("2016-03-27 20:00:00", 0.0, "a", 4),
+        ("2016-03-27 20:01:00", 0.0, "a", 5),
+        ("2016-03-27 20:02:00", -0.0, "A", 6)).toDF("time", "doubleKey", "stringKey", "value")
+        .withColumn("stringKey", collate($"stringKey", "UTF8_LCASE"))
 
-    Seq($"doubleKey", $"stringKey").foreach { key =>
+      val counts = if (distinct) count_distinct($"value") else count("*")
+      Seq("doubleKey", "stringKey").foreach { key =>
+        withClue(s"Grouping key: $key. ") {
+          checkAnswer(
+            df.groupBy(session_window($"time", "5 minutes"), col(key))
+              .agg(counts.as("counts"))
+              .selectExpr("CAST(session_window.start AS STRING)",
+                "CAST(session_window.end AS STRING)", "counts"),
+            Seq(
+              Row("2016-03-27 19:00:00", "2016-03-27 19:05:00", 1L),
+              Row("2016-03-27 19:20:00", "2016-03-27 19:25:00", 1L),
+              Row("2016-03-27 19:40:00", "2016-03-27 19:45:00", 1L),
+              Row("2016-03-27 20:00:00", "2016-03-27 20:07:00", 3L)
+            )
+          )
+        }
+      }
+    }
+  }
+
+  test("session window merges overlapping sessions across collated keys") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      val df = spark.sql(
+        """
+          |WITH events AS (
+          |  SELECT (CASE id WHEN 1 THEN 'a' WHEN 3 THEN 'B' ELSE 'A' END)
+          |           COLLATE UTF8_LCASE AS k,
+          |         timestampadd(MINUTE, IF(id = 3, 4, id * 4),
+          |                      TIMESTAMP '2024-01-01 10:00:00') AS ts
+          |  FROM range(0, 4, 1, 4)
+          |)
+          |SELECT lower(k) AS grp, session_window.start, session_window.end, count(*) AS cnt
+          |FROM events
+          |GROUP BY k, session_window(ts, '5 minutes')
+          |ORDER BY grp, session_window.start
+          |""".stripMargin)
+
+      val plan = df.queryExecution.executedPlan
+      assert(plan.exists(_.isInstanceOf[MergingSessionsExec]), plan)
       checkAnswer(
-        df.groupBy(session_window($"time", "5 minutes"), key)
-          .agg(count_distinct($"value").as("counts"))
-          .selectExpr("CAST(session_window.start AS STRING)", "CAST(session_window.end AS STRING)",
-            "counts"),
+        df.selectExpr("grp", "CAST(start AS STRING)", "CAST(end AS STRING)", "cnt"),
         Seq(
-          Row("2016-03-27 19:00:00", "2016-03-27 19:05:00", 1L),
-          Row("2016-03-27 19:20:00", "2016-03-27 19:25:00", 1L),
-          Row("2016-03-27 19:40:00", "2016-03-27 19:45:00", 1L),
-          Row("2016-03-27 20:00:00", "2016-03-27 20:07:00", 3L)
-        )
-      )
+          Row("a", "2024-01-01 10:00:00", "2024-01-01 10:13:00", 3L),
+          Row("b", "2024-01-01 10:04:00", "2024-01-01 10:09:00", 1L)))
     }
   }
 

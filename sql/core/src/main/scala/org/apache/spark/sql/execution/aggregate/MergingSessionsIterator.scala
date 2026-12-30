@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.aggregate
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, JoinedRow, MutableProjection, NamedExpression, SpecificInternalRow, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow, JoinedRow, MutableProjection, NamedExpression, RowOrdering, SpecificInternalRow, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.execution.metric.SQLMetric
@@ -106,6 +106,9 @@ class MergingSessionsIterator(
   private[this] val groupingWithoutSessionProjection: UnsafeProjection =
     UnsafeProjection.create(groupingWithoutSession, valueAttributes)
 
+  private[this] val keyOrdering =
+    RowOrdering.createNaturalAscendingOrdering(groupingWithoutSession.map(_.dataType))
+
   private[this] val sessionProjection: UnsafeProjection =
     UnsafeProjection.create(Seq(sessionExpression), valueAttributes)
 
@@ -162,23 +165,23 @@ class MergingSessionsIterator(
 
       val sessionStart = getSessionStart(sessionStruct)
       val sessionEnd = getSessionEnd(sessionStruct)
-
-      // Check if the current row belongs the current input row.
-      if (currentGroupingKey == groupingKey) {
-        if (sessionStart < getSessionStart(currentSession)) {
-          errorOnIterator = true
-          throw SparkException.internalError("Input iterator is not sorted based on session!")
-        } else if (sessionStart <= getSessionEnd(currentSession)) {
-          // expanding session length if needed
-          expandEndOfCurrentSession(sessionEnd)
-          processRow(sortBasedAggregationBuffer, currentRow)
-        } else {
-          // We find a new session window in the same group.
-          findNextGroup = true
-          startNewSession(currentRow, groupingKey, sessionStruct)
-        }
+      val keyComparison = if (groupingKey == currentGroupingKey) {
+        0
       } else {
-        // We find a new group.
+        keyOrdering.compare(groupingKey, currentGroupingKey)
+      }
+
+      if (keyComparison < 0) {
+        errorOnIterator = true
+        throw SparkException.internalError("Input iterator is not sorted based on grouping keys!")
+      } else if (keyComparison == 0 && sessionStart < getSessionStart(currentSession)) {
+        errorOnIterator = true
+        throw SparkException.internalError("Input iterator is not sorted based on session!")
+      } else if (keyComparison == 0 && sessionStart <= getSessionEnd(currentSession)) {
+        // expanding session length if needed
+        expandEndOfCurrentSession(sessionEnd)
+        processRow(sortBasedAggregationBuffer, currentRow)
+      } else {
         findNextGroup = true
         startNewSession(currentRow, groupingKey, sessionStruct)
       }
