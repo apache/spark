@@ -614,8 +614,19 @@ object Cast extends QueryErrorsBase {
       case _ => canCast(from, to)
     }
 
-    // The types with a STRUCT for each OBJECT, with the source fields in the order of the target.
-    def objectsToStructs(from: DataType, to: DataType): (DataType, DataType) = (from, to) match {
+    def canCastAsStructs: Boolean = {
+      val (fromType, toType) = objectsToStructs(from, to)
+      canCast(fromType, toType)
+    }
+
+    canCast(from, to) ||
+      (Seq(from, to).exists(_.existsRecursively(_.isInstanceOf[SqlObjectType])) &&
+        objectsMatch(from, to) && canCastAsStructs)
+  }
+
+  /** The types with a STRUCT for each OBJECT, with the source fields in the order of the target. */
+  private def objectsToStructs(from: DataType, to: DataType): (DataType, DataType) =
+    (from, to) match {
       case CastFields(fields) =>
         val (fromFields, toFields) = fields.map { case (f, t) =>
           val (fromType, toType) = objectsToStructs(f.dataType, t.dataType)
@@ -631,16 +642,6 @@ object Cast extends QueryErrorsBase {
         (MapType(fromKeyType, fromValueType, fn), MapType(toKeyType, toValueType, tn))
       case _ => (from, to)
     }
-
-    def canCastAsStructs: Boolean = {
-      val (fromType, toType) = objectsToStructs(from, to)
-      canCast(fromType, toType)
-    }
-
-    canCast(from, to) ||
-      (Seq(from, to).exists(_.existsRecursively(_.isInstanceOf[SqlObjectType])) &&
-        objectsMatch(from, to) && canCastAsStructs)
-  }
 
   /**
    * Returns `newChild`, which replaces the child of `cast`, with the STRUCT field names of the old
@@ -1265,10 +1266,13 @@ object Cast extends QueryErrorsBase {
    * Whether a cast to `to`, which can have nested NOT NULL fields, never returns a NULL in such a
    * field in LEGACY and ANSI mode. `canAnsiCast` is not enough: also in ANSI mode, a cast of STRING
    * to INTERVAL returns NULL for a string that is not an interval, and a cast of DOUBLE to DECIMAL
-   * returns NULL for NaN. The cast can still be invalid in ANSI mode.
+   * returns NULL for NaN. The cast can still be invalid, in ANSI mode or because the attribute
+   * names of an OBJECT, which this does not compare, do not match.
    */
   private[catalyst] def neverAddsNestedNull(from: DataType, to: DataType): Boolean = {
-    canCast(from, to) && !(from.existsRecursively(_ == VariantType) &&
+    val (fromType, toType) = objectsToStructs(from, to)
+    canCast(fromType, toType) &&
+      !(from.existsRecursively(_ == VariantType) &&
       SQLConf.get.getConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET))
   }
 

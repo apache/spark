@@ -197,20 +197,31 @@ class SessionCatalog(
     }
 
   /**
-   * True if `name` is a builtin that needs the OBJECT type (see
-   * `FunctionRegistry.isObjectFunction`) and the type is disabled. Function lookups and listings
-   * then treat the builtin as absent, so that it does not hide a routine of that name that a user
-   * created before the builtin was added. A call that finds no such routine reports the disabled
-   * feature, see `FunctionResolution.checkObjectConstructorEnabled`.
+   * True if `name` is a builtin that needs a disabled type: OBJECT (see
+   * `FunctionRegistry.isObjectFunction`) or FILE (see `FunctionRegistry.isFileFunction`). Function
+   * lookups and listings then treat the builtin as absent, so that it does not hide a routine of
+   * that name that a user created before the builtin was added. A call that finds no such routine
+   * reports the disabled type, see `FunctionResolution.checkTypeBuiltinEnabled`.
    */
-  private[sql] def disabledObjectBuiltin(name: String): Boolean = {
-    FunctionRegistry.isObjectFunction(name) &&
-      !conf.objectTypeEnabled && isStockBuiltinFunction(name)
+  private[sql] def disabledTypeBuiltin(name: String): Boolean = {
+    val disabled = (FunctionRegistry.isObjectFunction(name) && !conf.objectTypeEnabled) ||
+      (FunctionRegistry.isFileFunction(name) && !conf.isFileTypeEnabled)
+    disabled && isStockBuiltinFunction(name)
+  }
+
+  private[sql] def checkTypeBuiltinEnabled(name: String): Unit = {
+    if (disabledTypeBuiltin(name)) {
+      if (FunctionRegistry.isObjectFunction(name)) {
+        throw DataTypeErrors.objectTypeNotEnabledError()
+      } else {
+        throw QueryCompilationErrors.unsupportedFileTypeError()
+      }
+    }
   }
 
   /** Like the overload for a name, for an identifier that may be that of another function. */
-  private[sql] def disabledObjectBuiltin(ident: FunctionIdentifier): Boolean =
-    disabledObjectBuiltin(ident.funcName) &&
+  private[sql] def disabledTypeBuiltin(ident: FunctionIdentifier): Boolean =
+    disabledTypeBuiltin(ident.funcName) &&
       ident == FunctionRegistry.builtinFunctionIdentifier(ident.funcName)
 
   /**
@@ -2281,7 +2292,7 @@ class SessionCatalog(
       val funcName = func.funcName
       // Check if function exists in builtin namespace (extensions are stored as builtins)
       val builtinIdent = FunctionRegistry.builtinFunctionIdentifier(funcName)
-      if ((functionRegistry.functionExists(builtinIdent) && !disabledObjectBuiltin(funcName)) ||
+      if ((functionRegistry.functionExists(builtinIdent) && !disabledTypeBuiltin(funcName)) ||
           tableFunctionRegistry.functionExists(builtinIdent)) {
         throw QueryCompilationErrors.functionAlreadyExistsError(func)
       }
@@ -2435,7 +2446,7 @@ class SessionCatalog(
         val funcName = function.name.funcName
         // Check if function exists in builtin namespace (extensions are stored as builtins)
         val builtinIdent = FunctionRegistry.builtinFunctionIdentifier(funcName)
-        if ((functionRegistry.functionExists(builtinIdent) && !disabledObjectBuiltin(funcName)) ||
+        if ((functionRegistry.functionExists(builtinIdent) && !disabledTypeBuiltin(funcName)) ||
             tableFunctionRegistry.functionExists(builtinIdent)) {
           throw QueryCompilationErrors.functionAlreadyExistsError(function.name)
         }
@@ -2577,11 +2588,11 @@ class SessionCatalog(
                      tableFunctionRegistry.functionExists(tempIdent)
 
       // Check if builtin exists - but ONLY if it's actually a builtin, not a cached persistent
-      val hasBuiltin = (FunctionRegistry.functionSet.contains(builtinIdent) ||
-                        TableFunctionRegistry.functionSet.contains(builtinIdent)) &&
-                       (functionRegistry.functionExists(builtinIdent) ||
-                        tableFunctionRegistry.functionExists(builtinIdent)) &&
-                       !disabledObjectBuiltin(name.funcName)
+      val hasBuiltin = (FunctionRegistry.functionSet.contains(builtinIdent) &&
+                        functionRegistry.functionExists(builtinIdent) &&
+                        !disabledTypeBuiltin(name.funcName)) ||
+                       (TableFunctionRegistry.functionSet.contains(builtinIdent) &&
+                        tableFunctionRegistry.functionExists(builtinIdent))
 
       hasTemp || hasBuiltin
     } else {
@@ -2607,7 +2618,7 @@ class SessionCatalog(
    */
   def isBuiltinFunction(name: String): Boolean = {
     (FunctionRegistry.builtin.functionExists(FunctionIdentifier(name)) &&
-      !disabledObjectBuiltin(name)) ||
+      !disabledTypeBuiltin(name)) ||
       TableFunctionRegistry.builtin.functionExists(FunctionIdentifier(name))
   }
 
@@ -2751,7 +2762,7 @@ class SessionCatalog(
   def lookupFunctionInfoByIdentifier(
       ident: FunctionIdentifier,
       tableFunction: Boolean): Option[ExpressionInfo] = {
-    if (!tableFunction && disabledObjectBuiltin(ident)) return None
+    if (!tableFunction && disabledTypeBuiltin(ident)) return None
     val registry = if (tableFunction) tableFunctionRegistry else functionRegistry
     val result = registry.lookupFunction(ident)
     if (isTempFunctionIdentifier(ident)) {
@@ -2768,7 +2779,7 @@ class SessionCatalog(
   def resolveScalarFunctionByIdentifier(
       ident: FunctionIdentifier,
       arguments: Seq[Expression]): Option[Expression] = {
-    if (!functionRegistry.functionExists(ident) || disabledObjectBuiltin(ident)) {
+    if (!functionRegistry.functionExists(ident) || disabledTypeBuiltin(ident)) {
       None
     } else if (isTempFunctionIdentifier(ident)) {
       synchronized {
@@ -3007,9 +3018,10 @@ class SessionCatalog(
           val function = try {
             loadPersistentScalarFunction(name)
           } catch {
-            case _: NoSuchFunctionException if disabledObjectBuiltin(name.funcName) &&
+            case e: NoSuchFunctionException if disabledTypeBuiltin(name.funcName) &&
                 sessionFunctionKindsInResolutionOrder.contains(Builtin) =>
-              throw DataTypeErrors.objectTypeNotEnabledError()
+              checkTypeBuiltinEnabled(name.funcName)
+              throw e
           }
           function.invoke(children)
         }
@@ -3034,7 +3046,7 @@ class SessionCatalog(
    */
   private def listBuiltinAndTempFunctions(pattern: String): Seq[FunctionIdentifier] = {
     // An extension can register a table function under the identifier of the disabled builtin.
-    val scalarFunctions = functionRegistry.listFunction().filterNot(disabledObjectBuiltin(_))
+    val scalarFunctions = functionRegistry.listFunction().filterNot(disabledTypeBuiltin(_))
     val functions = (scalarFunctions ++ tableFunctionRegistry.listFunction())
       .filter(_.catalog.exists(_.equalsIgnoreCase(CatalogManager.SYSTEM_CATALOG_NAME)))
     val matched = StringUtils.filterPattern(functions.map(_.funcName), pattern).toSet
