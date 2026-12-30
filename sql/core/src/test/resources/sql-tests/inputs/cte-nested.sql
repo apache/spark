@@ -64,6 +64,7 @@ SELECT * FROM VALUES (0) AS o(id) WHERE EXISTS (
 -- subquery in that body without inlining the subquery's own CTEs. The single-pass resolver
 -- doesn't know yet whether the CTE is referenced when it validates such a subquery, so these
 -- cases run with the fixed-point analyzer only.
+set spark.sql.analyzer.singlePassResolver.enabledTentatively = false;
 set spark.sql.analyzer.singlePassResolver.dualRunWithLegacy = false;
 
 -- un-referenced CTE of the main query: holds a scalar subquery whose own correlated CTE is on the
@@ -114,6 +115,7 @@ SELECT * FROM unreferenced_cte_view;
 DROP VIEW unreferenced_cte_view;
 
 reset spark.sql.analyzer.singlePassResolver.dualRunWithLegacy;
+reset spark.sql.analyzer.singlePassResolver.enabledTentatively;
 
 -- Make sure CTE in subquery is scoped to that subquery rather than global
 -- the 2nd half of the union should fail because the cte is scoped to the first half

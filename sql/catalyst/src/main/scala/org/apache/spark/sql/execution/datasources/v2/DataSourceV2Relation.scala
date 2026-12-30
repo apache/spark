@@ -22,14 +22,14 @@ import java.util.{Collections, Optional, OptionalLong}
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.sql.catalyst.analysis.{MultiInstanceRelation, NamedRelation, TimeTravelSpec}
 import org.apache.spark.sql.catalyst.catalog.{CatalogColumnStat, CatalogStatistics}
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeMap, AttributeReference, AttributeSeq, AttributeSet, Expression, ExpressionSet, Literal, ProjectionOverSchema, SortOrder, V2ExpressionUtils}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSeq, AttributeSet, Expression, ExpressionSet, Literal, ProjectionOverSchema, SortOrder, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, ExposesMetadataColumns, Histogram, HistogramBin, LeafNode, LogicalPlan, Statistics}
+import org.apache.spark.sql.catalyst.plans.logical.{ColumnStat, ExposesMetadataColumns, Histogram, HistogramBin, LeafNode, LogicalPlan, Project, Statistics}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.{EstimationUtils, FilterEstimation}
 import org.apache.spark.sql.catalyst.streaming.{StreamingSourceIdentifyingName, Unassigned}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{DATA_SOURCE_V2_RELATION, DATA_SOURCE_V2_SCAN_RELATION, LOOKUP_ONLY_RELATION, TreePattern}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{DATA_SOURCE_V2_NORMALIZED_READ, DATA_SOURCE_V2_RELATION, DATA_SOURCE_V2_SCAN_RELATION, LOOKUP_ONLY_RELATION, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.{fromAttributes, toAttributes}
-import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, truncatedString, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, truncatedString, CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharReadPolicy, CharVarcharUtils}
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, Identifier, SupportsMetadataColumns, Table, TableCapability, TableCatalog, V2TableUtil}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.CatalogHelper
 import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference}
@@ -39,9 +39,10 @@ import org.apache.spark.sql.connector.read.streaming.{Offset, SparkDataStream}
 import org.apache.spark.sql.connector.write.{RowLevelOperation, RowLevelOperationTable, SupportsDelta}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.{SupportsRuntimeCatalystFiltering, V2StatisticsUtils}
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsRuntimeCatalystFiltering, V2StatisticsUtils}
+import org.apache.spark.sql.types.{DataType, MetadataBuilder, StringType, StructField, StructType, VarcharType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 import org.apache.spark.util.collection.BitSet
 
@@ -111,6 +112,12 @@ abstract class DataSourceV2RelationBase(
 
 /**
  * A specialization of [[DataSourceV2RelationBase]] that supports batch scan.
+ *
+ * @param charVarcharReadMode the CHAR/VARCHAR read mode that the scan of this relation applies to
+ *                            the values it returns, when the scan normalizes them (see
+ *                            `spark.sql.charVarchar.readSideInScan.enabled`). A batch scan
+ *                            normalizes them in its readers, a V1 fallback or local scan in the
+ *                            rows it returns. None when the scan does not normalize them.
  */
 case class DataSourceV2Relation(
     table: Table,
@@ -118,14 +125,107 @@ case class DataSourceV2Relation(
     catalog: Option[CatalogPlugin],
     identifier: Option[Identifier],
     options: CaseInsensitiveStringMap,
-    timeTravelSpec: Option[TimeTravelSpec] = None)
+    timeTravelSpec: Option[TimeTravelSpec],
+    charVarcharReadMode: Option[CharVarcharReadMode])(
+    private[sql] val readPolicy: CharVarcharReadPolicy)
   extends DataSourceV2RelationBase(table, output, catalog, identifier, options, timeTravelSpec)
   with ExposesMetadataColumns {
 
   import DataSourceV2Implicits._
 
+  def this(
+      table: Table,
+      output: Seq[AttributeReference],
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap,
+      timeTravelSpec: Option[TimeTravelSpec] = None) =
+    this(table, output, catalog, identifier, options, timeTravelSpec, None)(
+      CharVarcharReadPolicy.fromConf(SQLConf.get))
+
+  private[datasources] lazy val readNormalization =
+    CharVarcharReadNormalization.ofRelation(
+      charVarcharReadMode, output, readPolicy.trustNestedNotNull)
+
+  /**
+   * Restore the ordinary read projection, keeping the IDs its consumers already reference.
+   * A raw column and the result of its check must have distinct IDs: inferring a constraint or
+   * removing a redundant projection must not substitute one for the other.
+   */
+  private[sql] def withReadModeAsProjection: LogicalPlan = readNormalization match {
+    case Some(norm) =>
+      val rawTypes = norm.columns.map(c => c.ordinal -> c.rawType).toMap
+      val (rawOutput, projectList) = output.zipWithIndex.map { case (attr, ordinal) =>
+        val cleaned = CharVarcharUtils.cleanAttrMetadata(attr)
+        rawTypes.get(ordinal) match {
+          case Some(rawType) =>
+            val raw = cleaned.newInstance()
+            val value = CharVarcharUtils.addPaddingForScan(
+              raw, rawType, norm.mode, readPolicy.firstClassTypes, norm.trustNestedNotNull)
+            raw -> Alias(value, attr.name)(attr.exprId, attr.qualifier, Some(attr.metadata))
+          case None => cleaned -> attr
+        }
+      }.unzip
+      val raw = copy(output = rawOutput, charVarcharReadMode = None)
+      raw.copyTagsFrom(this)
+      val project = Project(projectList, raw)
+      project.copyTagsFrom(this)
+      project
+    case None => this
+  }
+
+  // The policy in the second parameter list is for a future schema change, not the cache key.
+  // Preserve it in both tree copies and direct Scala copies.
+  override protected def otherCopyArgs: Seq[AnyRef] = Seq(readPolicy)
+
+  // Keep the original six-argument copy for already compiled callers.
+  def copy(
+      table: Table,
+      output: Seq[AttributeReference],
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap,
+      timeTravelSpec: Option[TimeTravelSpec]): DataSourceV2Relation =
+    copy(table, output, catalog, identifier, options, timeTravelSpec, charVarcharReadMode)
+
+  def copy(
+      table: Table = this.table,
+      output: Seq[AttributeReference] = this.output,
+      catalog: Option[CatalogPlugin] = this.catalog,
+      identifier: Option[Identifier] = this.identifier,
+      options: CaseInsensitiveStringMap = this.options,
+      timeTravelSpec: Option[TimeTravelSpec] = this.timeTravelSpec,
+      charVarcharReadMode: Option[CharVarcharReadMode] = this.charVarcharReadMode)
+      : DataSourceV2Relation =
+    new DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec,
+      charVarcharReadMode)(readPolicy)
+
   override def newInstance(): DataSourceV2Relation = {
     copy(output = output.map(_.newInstance()))
+  }
+
+  override def doCanonicalize(): DataSourceV2Relation = {
+    val canonical = super.doCanonicalize().asInstanceOf[DataSourceV2Relation]
+    readNormalization match {
+      case Some(normalization) =>
+        // AttributeReference.canonicalized drops metadata. In a STRING output, only the
+        // declaration at each normalized ordinal distinguishes e.g. CHAR(2) from VARCHAR(2).
+        val attrs = canonical.output.toArray
+        normalization.columns.foreach { column =>
+          // A nested VARCHAR beside a padded CHAR is still untouched in padding mode.
+          val declaration = normalization.mode match {
+            case CharVarcharReadMode.Padding =>
+              column.rawType.transformRecursively { case v: VarcharType => v.toStringType }
+            case CharVarcharReadMode.Check => column.rawType
+          }
+          val metadata = new MetadataBuilder().putString(
+            CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, declaration.sql)
+          attrs(column.ordinal) = attrs(column.ordinal).withMetadata(metadata.build())
+        }
+        canonical.copy(output = attrs.toImmutableArraySeq)
+      case None if charVarcharReadMode.isDefined => canonical.copy(charVarcharReadMode = None)
+      case None => canonical
+    }
   }
 
   override lazy val metadataOutput: Seq[AttributeReference] = table match {
@@ -152,10 +252,19 @@ case class DataSourceV2Relation(
 
   def isVersioned: Boolean = table.version != null
 
+  /** Expose the current table columns in this read's analyzed CHAR/VARCHAR representation. */
+  private[sql] def outputForRefreshedTable(currentTable: Table): Seq[AttributeReference] =
+    DataSourceV2Relation.outputAttributes(currentTable, readPolicy)
+
   override val nodePatterns: Seq[TreePattern] = Seq(DATA_SOURCE_V2_RELATION)
 
-  override protected def getDefaultTreePatternBits: BitSet =
-    ExternalLookupRelations.withLookupOnlyPattern(super.getDefaultTreePatternBits, table)
+  override protected def getDefaultTreePatternBits: BitSet = {
+    val bits = ExternalLookupRelations.withLookupOnlyPattern(super.getDefaultTreePatternBits, table)
+    if (charVarcharReadMode.isDefined) {
+      bits.set(DATA_SOURCE_V2_NORMALIZED_READ.id)
+    }
+    bits
+  }
 }
 
 /**
@@ -242,16 +351,20 @@ object ExternalLookupRelations {
  *                               rows in the scan across different partitions
  * @param ordering if set, the ordering provided by the scan
  * @param pushedFilters Catalyst expressions for filters that were fully pushed to the data source
- *                      and do not appear as post-scan filters. These reference the relation's
- *                      (pre-pruning) output, so they may reference columns pruned out of `output`
- *                      (e.g. an unselected partition column the source enforces internally). This
- *                      complete set is what lets `PlanMerger` soundly compare and re-enforce a
- *                      scan's filters when fusing two scans via a Spark-side scan merge
- *                      (`TableCapability.SCAN_MERGING`).
+ *                      and are neither post-scan filters nor conjuncts of one. These reference
+ *                      the relation's (pre-pruning) output, so they may reference columns pruned
+ *                      out of `output` (e.g. an unselected partition column the source enforces
+ *                      internally). This complete set is what lets `PlanMerger` soundly compare
+ *                      and re-enforce a scan's filters when fusing two scans via a Spark-side scan
+ *                      merge (`TableCapability.SCAN_MERGING`). It is empty, and the scan is not
+ *                      mergeable, when the source returned a post-scan filter that is neither a
+ *                      filter that it was passed nor a conjunction of such filters: Spark cannot
+ *                      tell which filters such a scan enforces.
  * @param inferredFilters Source-guaranteed Catalyst expressions inferred from pushed query
  *                        filters. Spark may add matching logical Filters for statistics adjustment.
  *                        Scans that opt into `useInferredFilterEstimation` keep them as metadata
- *                        and take the smaller estimate from the original and inferred predicates.
+ *                        and compare each connected group of original and inferred predicates.
+ *                        Removal of inferred predicates from executable filters is best effort.
  *                        They are discarded by join, aggregate, or variant extraction pushdown,
  *                        and do not duplicate `pushedFilters`.
  * @param mergeableScan whether this scan may be fused with an equivalent scan by a Spark-side scan
@@ -285,7 +398,7 @@ case class DataSourceV2ScanRelation(
     keyGroupedPartitioning: Option[Seq[Expression]] = None,
     ordering: Option[Seq[SortOrder]] = None,
     pushedFilters: Seq[Expression] = Seq.empty,
-    inferredFilters: Seq[Expression] = Seq.empty,
+    inferredFilters: Seq[InferredFilter] = Seq.empty,
     mergeableScan: Boolean = false,
     onlyRowWisePushdowns: Boolean = false,
     repeatableRead: Boolean = false) extends LeafNode with NamedRelation {
@@ -451,27 +564,38 @@ case class DataSourceV2ScanRelation(
   }
 
   /**
-   * Include residual filters in the original predicate group before comparing it with the
-   * inferred group. Re-read the unadjusted scan statistics instead of filtering this node's
-   * already adjusted stats, which would count the inferred selectivity a second time.
+   * Includes residual predicates when comparing mapped original and inferred groups. Re-read
+   * unadjusted scan statistics so a parent filter does not count inferred selectivity twice.
    */
   private[sql] def estimateStatsWithFilters(filters: Seq[Expression]): Option[Statistics] = {
-    estimateStatsWithFilters(computeScanStats(), filters)
+    val residuals = filters.filterNot(_ == Literal.TrueLiteral)
+    val scanStats = computeScanStats()
+    val scanEstimate = estimateStatsWithFilters(scanStats, Nil, hasResidualFilters = false)
+    if (residuals.isEmpty) {
+      scanEstimate
+    } else {
+      // Unmatched provenance must not make a filter's estimate exceed the scan's own estimate.
+      for {
+        filtered <- estimateStatsWithFilters(scanStats, residuals, hasResidualFilters = true)
+        bound <- scanEstimate
+      } yield if (filtered.rowCount.get <= bound.rowCount.get) filtered else bound
+    }
   }
 
   private def estimateStatsWithFilters(
       scanStats: Statistics,
-      filters: Seq[Expression]): Option[Statistics] = {
+      filters: Seq[Expression],
+      hasResidualFilters: Boolean): Option[Statistics] = {
     val originalCondition = ExpressionSet(outputBoundPushedFilters ++ filters).toSeq
       .reduceLeftOption(And).getOrElse(Literal.TrueLiteral)
     FilterEstimation(originalCondition, scanStats, output, childIsLeaf = true)
-      .estimateWithInferredCondition(inferredFilters.reduceLeft(And))
+      .estimateWithInferredFilters(inferredFilters, hasResidualFilters)
   }
 
   private def computeFullStats(): Statistics = {
     val scanStats = computeScanStats()
     if (conf.cboEnabled && shouldEstimateInferredFilters) {
-      estimateStatsWithFilters(scanStats, Nil).getOrElse(scanStats)
+      estimateStatsWithFilters(scanStats, Nil, hasResidualFilters = false).getOrElse(scanStats)
     } else {
       scanStats
     }
@@ -480,7 +604,20 @@ case class DataSourceV2ScanRelation(
   private def computeScanStats(): Statistics = {
     V2StatisticsUtils.computeStats(scan) match {
       case Some(v2Stats) =>
-        DataSourceV2Relation.transformV2Stats(v2Stats, conf.defaultSizeInBytes, output)
+        val stats = DataSourceV2Relation.transformV2Stats(v2Stats, conf.defaultSizeInBytes, output)
+        // The scan returns the padded values of the CHAR columns it normalizes, see
+        // `LogicalRelation.computeStats`. The scan's attributes may take their metadata from a
+        // read schema that reports STRING for a CHAR column, so the raw types come from the
+        // relation attributes with the same exprIds, as `CharVarcharReadNormalization` does.
+        if (relation.charVarcharReadMode.isEmpty) {
+          stats
+        } else {
+          val relationAttrs = AttributeMap(relation.output.map(attr => attr -> attr))
+          val rawOutput = output.map { attr =>
+            relationAttrs.get(attr).fold(attr)(raw => attr.withMetadata(raw.metadata))
+          }
+          EstimationUtils.padCharColumnStats(stats, rawOutput)
+        }
       case _ => defaultSizeOnlyStats
     }
   }
@@ -530,11 +667,13 @@ case class DataSourceV2ScanRelation(
   }
 
   override def doCanonicalize(): DataSourceV2ScanRelation = {
+    // Keep the link between a scan output and its source ordinal: an equal-looking STRING at
+    // another ordinal can have a different normalization. Append scan-only outputs (e.g. pushed
+    // aggregates) so their fresh IDs are normalized too. AttributeSeq uses the first match.
+    val attributes = AttributeSeq(relation.output ++ output)
     this.copy(
-      relation = this.relation.copy(
-        output = this.relation.output.map(QueryPlan.normalizeExpressions(_, this.relation.output))
-      ),
-      output = this.output.map(QueryPlan.normalizeExpressions(_, this.output)),
+      relation = relation.canonicalized.asInstanceOf[DataSourceV2Relation],
+      output = output.map(QueryPlan.normalizeExpressions(_, attributes)),
       // keyGroupedPartitioning may reference columns pruned out of `output`, which is kept as long
       // as any key survives. A pruned key carries no information for plan comparison, since the
       // physical outputPartitioning projects it away, so drop it before normalizing; otherwise the
@@ -542,20 +681,20 @@ case class DataSourceV2ScanRelation(
       // subplan merging.
       keyGroupedPartitioning = keyGroupedPartitioning.map(
         _.filter(_.references.subsetOf(outputSet))
-          .map(QueryPlan.normalizeExpressions(_, output))
+          .map(QueryPlan.normalizeExpressions(_, attributes))
       ),
       // ordering may likewise reference columns pruned out of `output`. Ordering is prefix-based,
       // so keep only the leading run of sort orders that reference output columns and drop the rest
       // before normalizing, for the same reason as keyGroupedPartitioning above.
       ordering = ordering.map(
         _.takeWhile(_.references.subsetOf(outputSet))
-          .map(o => o.copy(child = QueryPlan.normalizeExpressions(o.child, output)))
+          .map(o => o.copy(child = QueryPlan.normalizeExpressions(o.child, attributes)))
       ),
       // pushedFilters may reference columns pruned out of `output` (see the field doc), so they are
-      // normalized against the relation's full output rather than `output`. inferredFilters only
-      // reference `output` (pruneColumns drops the rest), so the same normalization is safe.
-      pushedFilters = pushedFilters.map(QueryPlan.normalizeExpressions(_, relation.output)),
-      inferredFilters = inferredFilters.map(QueryPlan.normalizeExpressions(_, relation.output))
+      // normalized against the relation's full output. InferredFilter.canonicalized drops the
+      // originals, leaving only inferred predicates that reference the pruned output.
+      pushedFilters = pushedFilters.map(QueryPlan.normalizeExpressions(_, attributes)),
+      inferredFilters = inferredFilters.map(QueryPlan.normalizeExpressions(_, attributes))
     )
   }
 }
@@ -704,23 +843,112 @@ object DataSourceV2Relation {
   private val EMPTY_V2_COLUMN_STATS =
     Collections.emptyMap[NamedReference, ColumnStatistics]()
 
+  def apply(
+      table: Table,
+      output: Seq[AttributeReference],
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap,
+      timeTravelSpec: Option[TimeTravelSpec] = None): DataSourceV2Relation =
+    new DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec)
+
+  // Preserve the six-field extractor without dropping the scan's read mode from plan equality.
+  def unapply(relation: DataSourceV2Relation): Option[(
+      Table, Seq[AttributeReference], Option[CatalogPlugin], Option[Identifier],
+      CaseInsensitiveStringMap, Option[TimeTravelSpec])] = Option(relation).map { r =>
+    (r.table, r.output, r.catalog, r.identifier, r.options, r.timeTravelSpec)
+  }
+
   def create(
       table: Table,
       catalog: Option[CatalogPlugin],
       identifier: Option[Identifier],
       options: CaseInsensitiveStringMap,
       timeTravelSpec: Option[TimeTravelSpec] = None): DataSourceV2Relation = {
+    val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
+    val output = outputAttributes(table, policy)
+    DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec, None)(policy)
+  }
+
+  /**
+   * Like [[create]], but takes the column types from `columnTypes`, a load of the same table
+   * under the CHAR/VARCHAR typing of this read, while the relation reads `table`. A table may type
+   * its columns by the session that loaded it (e.g. JDBC), so a read under other CHAR/VARCHAR
+   * typing than the one `table` was loaded under types its columns as a fresh read does.
+   */
+  private[sql] def createTypedAs(
+      table: Table,
+      columnTypes: Table,
+      catalog: Option[CatalogPlugin],
+      identifier: Option[Identifier],
+      options: CaseInsensitiveStringMap,
+      timeTravelSpec: Option[TimeTravelSpec]): DataSourceV2Relation = {
+    val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
+    val output = outputAttributes(table, policy, Some(columnTypes))
+    DataSourceV2Relation(table, output, catalog, identifier, options, timeTravelSpec, None)(policy)
+  }
+
+  /**
+   * Resolve a fresh read of a cached table, as opposed to a reference to an analyzed read.
+   * `columnTypes`, when given, is a load of the same table under the configs of this read, whose
+   * column types the read takes when it does not keep the cached output, as [[createTypedAs]]
+   * does.
+   */
+  private[sql] def newInstanceForRead(
+      r: DataSourceV2Relation,
+      columnTypes: Option[Table] = None): DataSourceV2Relation = {
+    val policy = CharVarcharReadPolicy.fromConf(SQLConf.get)
+    if (policy.inScan || r.readPolicy.inScan ||
+        policy.firstClassTypes != r.readPolicy.firstClassTypes) {
+      // Scan-owned reads may restore bounds and collation from metadata. Start from the table
+      // when entering or leaving that representation, and when the cached relation types
+      // CHAR/VARCHAR otherwise than this read, with the column types of a fresh read.
+      val output = outputAttributes(r.table, policy, columnTypes)
+      DataSourceV2Relation(r.table, output, r.catalog, r.identifier, r.options, r.timeTravelSpec,
+        None)(policy)
+    } else {
+      // Keep the cached input, which types CHAR/VARCHAR as this read does. The read projection
+      // above it takes its read mode and nested NOT NULL handling from the current settings.
+      if (policy == r.readPolicy) r.newInstance() else {
+        DataSourceV2Relation(r.table, r.output.map(_.newInstance()), r.catalog, r.identifier,
+          r.options, r.timeTravelSpec, None)(policy)
+      }
+    }
+  }
+
+  private def outputAttributes(
+      table: Table,
+      policy: CharVarcharReadPolicy,
+      columnTypes: Option[Table] = None): Seq[AttributeReference] = {
     import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
-    // The v2 source may return schema containing char/varchar type. We replace char/varchar
-    // with "annotated" string type here as the query engine doesn't support char/varchar yet.
-    // We also strip internal metadata that may have leaked onto the table columns, so it does
+    val columns = table.columns.asSchema
+    // The columns of `table`, with the type of each CHAR/VARCHAR column taken from the same column
+    // of `columnTypes`. The two are loads of one table state, so they differ at most in the
+    // CHAR/VARCHAR typing of the session that loaded them, which under
+    // spark.sql.legacy.charVarcharAsString may report a CHAR/VARCHAR column as plain STRING.
+    val typedColumns = columnTypes.filterNot(_ eq table).fold(columns) { typedTable =>
+      def isCharVarchar(f: StructField): Boolean =
+        CharVarcharUtils.hasCharVarchar(f.dataType) ||
+          CharVarcharUtils.getRawTypeString(f.metadata).isDefined
+      val typed = typedTable.columns.asSchema.filter(isCharVarchar).map(f => f.name -> f).toMap
+      StructType(columns.map { field =>
+        typed.get(field.name) match {
+          case Some(t) if isCharVarchar(field) || field.dataType.isInstanceOf[StringType] =>
+            field.copy(dataType = t.dataType, metadata = t.metadata)
+          case _ => field
+        }
+      })
+    }
+    // Annotate CHAR/VARCHAR columns whether represented as first-class types or STRING.
+    // Strip internal metadata that may have leaked onto the table columns, so it does
     // not surface on the relation's output. Column IDs (FIELD_ID_METADATA_KEY) are an exception:
     // although the key is listed in INTERNAL_METADATA_KEYS so that other paths drop it, the
     // column-ID feature deliberately surfaces field IDs on the relation's output, so we keep them.
     val schema = removeInternalMetadata(
-      CharVarcharUtils.replaceCharVarcharWithStringInSchema(table.columns.asSchema),
+      CharVarcharUtils.charVarcharSchema(typedColumns, policy.firstClassTypes,
+        restoreDeclaredTypes = policy.inScan),
       keepFieldIds = true)
-    DataSourceV2Relation(table, toAttributes(schema), catalog, identifier, options, timeTravelSpec)
+    toAttributes(schema)
   }
 
   def create(

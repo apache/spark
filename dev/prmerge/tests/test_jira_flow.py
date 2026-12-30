@@ -21,7 +21,7 @@ Tests for how the merge script checks and updates JIRA tickets.
 
 import io
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 from urllib.error import HTTPError, URLError
@@ -93,6 +93,10 @@ class RevertJiraIssueTests(unittest.TestCase):
         issue, client, _ = self._revert(["", "y"], catalog)
         issue.update.assert_called_once_with(update={"fixVersions": _REMOVE_BOTH})
         self.assertEqual(client.mock_calls, [call.project_versions("SPARK")])
+
+    def test_names_the_revert_branches_as_the_other_messages_do(self):
+        _, _, output = self._revert(["", "y"], _catalog())
+        self.assertIn("Revert merged into: master and branch-4.x\n", output)
 
     def test_committer_can_narrow_decline_or_skip(self):
         catalog = _catalog()
@@ -222,7 +226,7 @@ class UpdateJiraForPrTests(unittest.TestCase):
         self.resolver = Mock()
         self.confirm = Mock()
 
-    def _update(self, title, branches, disabled=False):
+    def _update(self, title, branches, disabled=False, pr_title=None):
         self.reverter.reset_mock()
         self.resolver.reset_mock()
         self.confirm.reset_mock()
@@ -238,8 +242,13 @@ class UpdateJiraForPrTests(unittest.TestCase):
             patch.dict(script.update_jira_for_pr.__globals__, globals_),
             redirect_stdout(output),
         ):
-            script.update_jira_for_pr("123", title, branches)
+            script.update_jira_for_pr("123", title, branches, pr_title)
         return output.getvalue()
+
+    @staticmethod
+    def _todo(output):
+        """What the disabled message asks the committer to do, after its first sentence."""
+        return output.strip().removesuffix("\033[0m").split(". ", 1)[1]
 
     def _assert_idle(self):
         self.reverter.assert_not_called()
@@ -265,6 +274,13 @@ class UpdateJiraForPrTests(unittest.TestCase):
         self.reverter.assert_called_once_with(["master"], "")
         self._update('Revert "SPARK-49004"', ["master"])
         self.reverter.assert_called_once_with(["master"], "SPARK-49004")
+
+    def test_enabled_backport_ignores_the_current_pr_title(self):
+        # The committer has already chosen the title, so the current PR title passed on a
+        # backport does not change the update.
+        self._update('Revert "[SPARK-1234][SQL] Fix"', ["master"], pr_title="[SPARK-2][SQL] Fix")
+        self.reverter.assert_called_once_with(["master"], "SPARK-1234")
+        self.resolver.assert_not_called()
 
     def test_skip_tags_bypass_revert_and_resolve(self):
         titles = (
@@ -333,19 +349,94 @@ class UpdateJiraForPrTests(unittest.TestCase):
         self._update('Reapply "Fix"', ["master"])
         self.resolver.assert_called_once_with(["master"], _COMMENT, title_components=[])
 
-    def test_disabled_jira_skips_every_shape_without_the_title_reason(self):
-        titles = (
-            "[SPARK-1234][SQL] Fix",
-            'Revert "[SPARK-1234][SQL] Fix"',
-            'Revert "[MINOR][SQL] Fix"',
-            "[SPARK-1234][SQL][FOLLOWUP] Fix",
+    def test_disabled_jira_skips_every_shape_and_says_what_to_reconcile(self):
+        # After the first sentence, the message names the branches and asks to reconcile
+        # manually what the update would have done, except for a title with skip tags, which
+        # leaves nothing to reconcile, as the line before the push says (see
+        # jira_update_summary). A Reapply or a revert of a revert resolves rather than
+        # reverts, so it names "the change", not "the revert".
+        resolve = (
+            "The change landed on master. Reconcile manually what the JIRA update would have "
+            "done: resolve SPARK-1234, or offer to add fix versions to it. A ticket resolved "
+            "other than as Fixed would be left as is."
         )
-        for title in titles:
+        cases = (
+            ("[SPARK-1234][SQL] Fix", resolve),
+            ('Reapply "[SPARK-1234][SQL] Fix"', resolve),
+            ('Revert "Revert "[SPARK-1234][SQL] Fix""', resolve),
+            (
+                'Revert "[SPARK-1234][SQL] Fix"',
+                "The revert landed on master. Reconcile manually what the JIRA update would "
+                "have done: offer to remove the unreleased fix versions of the revert's "
+                "branches from SPARK-1234, and to reopen it if resolved. A ticket resolved "
+                "other than as Fixed would be left as is.",
+            ),
+            (
+                'Revert "[MINOR][SQL] Fix"',
+                'JIRA would be skipped anyway, as the title Revert "[MINOR][SQL] Fix" has [MINOR].',
+            ),
+            (
+                "[SPARK-1234][SQL][FOLLOWUP] Fix",
+                "JIRA would be skipped anyway, as the title [SPARK-1234][SQL][FOLLOWUP] Fix "
+                "has [FOLLOWUP].",
+            ),
+        )
+        for title, todo in cases:
             with self.subTest(title=title):
                 output = self._update(title, ["master"], disabled=True)
                 self._assert_idle()
                 self.assertIn("JIRA is disabled; skipping JIRA update for PR #123", output)
                 self.assertNotIn("because title has", output)
+                self.assertEqual(self._todo(output), todo)
+
+    def test_disabled_backport_refers_to_both_titles_when_they_differ(self):
+        # On a backport whose current PR title would update JIRA differently,
+        # jira_title_for_backport() has just shown both titles, and the message refers to
+        # them, whatever either title says. Otherwise it is about the title alone.
+        both = (
+            "Landed on: master and branch-4.x. Reconcile JIRA manually for the title "
+            "that applies, shown above."
+        )
+        cases = (
+            ("[SPARK-1][SQL][FOLLOWUP] Fix", "[SPARK-1][SQL] Fix", both),
+            ('Revert "[SPARK-1][SQL] Fix"', "[SPARK-1][SQL] Fix", both),
+            ('Revert "[SPARK-1][SQL] Fix"', 'Revert "[SPARK-2][SQL] Fix"', both),
+            ("[SPARK-1][SQL] Fix", 'Revert "[SPARK-1][SQL] Fix"', both),
+            ("[SPARK-1][SQL] Fix", "[SPARK-2][SQL] Fix", both),
+            (
+                "Fix",
+                None,
+                "The change landed on master and branch-4.x. Reconcile manually what the JIRA "
+                "update would have done: resolve the change's ticket, if any, or offer to add "
+                "fix versions to it. A ticket resolved other than as Fixed would be left as is.",
+            ),
+            (
+                'Revert "Fix"',
+                None,
+                "The revert landed on master and branch-4.x. Reconcile manually what the JIRA "
+                "update would have done: offer to remove the unreleased fix versions of the "
+                "revert's branches from the reverted change's ticket, if any, and to reopen it "
+                "if resolved. A ticket resolved other than as Fixed would be left as is.",
+            ),
+            (
+                "[MINOR][TRIVIAL][SQL] Fix",
+                None,
+                "JIRA would be skipped anyway, as the title [MINOR][TRIVIAL][SQL] Fix has "
+                "[MINOR], [TRIVIAL].",
+            ),
+            (
+                "[SPARK-1][SQL] Fix",
+                " [SPARK-1][CORE] Fixed ",
+                "The change landed on master and branch-4.x. Reconcile manually what the JIRA "
+                "update would have done: resolve SPARK-1, or offer to add fix versions to it. A "
+                "ticket resolved other than as Fixed would be left as is.",
+            ),
+        )
+        for title, pr_title, todo in cases:
+            with self.subTest(title=title, pr_title=pr_title):
+                output = self._update(title, _BRANCHES, disabled=True, pr_title=pr_title)
+                self._assert_idle()
+                self.assertEqual(self._todo(output), todo)
 
 
 def _issue(issue_type):
@@ -452,6 +543,26 @@ class CheckLinkedJiraIssuesTests(unittest.TestCase):
                 self.assertIsNone(self._check(title))
                 self.assertEqual(self.verify.call_args.kwargs["is_followup"], followup)
 
+    def test_revert_and_reapply_titles_are_passed_on_as_wrapped(self):
+        # A Revert/Reapply title, in either direction and however nested, is passed on as
+        # wrapped, so a ticket still resolved as Fixed is not warned about (see
+        # format_jira_verification), while a title that only mentions a revert is not, and
+        # neither is a follow-up inside the wrappers, which is warned about as a follow-up is.
+        titles = (
+            ('Revert "[SPARK-60328][SQL] Fix"', True),
+            ('Revert "Revert "[SPARK-60328][SQL] Fix""', True),
+            ('Reapply "[SPARK-60328][SQL] Fix"', True),
+            ('Revert "Reapply "[SPARK-60328][SQL] Fix""', True),
+            (' Revert "[SPARK-60328][SQL] Fix" ', True),
+            ("[SPARK-60328][SQL] Fix", False),
+            ('[SPARK-60328][SQL] Revert "Fix"', False),
+            ('Revert "[SPARK-60328][SQL][FOLLOWUP] Fix"', False),
+        )
+        for title, wrapped in titles:
+            with self.subTest(title=title):
+                self.assertIsNone(self._check(title))
+                self.assertEqual(self.verify.call_args.kwargs["is_wrapped"], wrapped)
+
 
 class ReconcileAffectsVersionsTests(unittest.TestCase):
     def test_blank_input_appends_the_suggestion(self):
@@ -483,6 +594,162 @@ class ReconcileAffectsVersionsTests(unittest.TestCase):
             script.reconcile_jira_affects_versions(issue, ["4.4.0"], {"5.0.0", "4.4.0"}, ["4.4.0"])
         self.assertEqual(writer.mock_calls, [])
         self.assertEqual(user_input.call_count, 1)
+
+    def test_eof_stops_instead_of_retrying(self):
+        issue = SimpleNamespace(
+            key="SPARK-1",
+            fields=SimpleNamespace(versions=[SimpleNamespace(name="5.0.0")]),
+        )
+        with (
+            patch.dict(script.reconcile_jira_affects_versions.__globals__, jira_ops=Mock()),
+            patch("builtins.input", side_effect=[EOFError, KeyboardInterrupt]) as user_input,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            try:
+                with self.assertRaises(EOFError):
+                    script.reconcile_jira_affects_versions(
+                        issue, ["4.4.0"], {"5.0.0", "4.4.0"}, ["4.4.0"]
+                    )
+            except KeyboardInterrupt:
+                self.fail("prompted again after the answers ran out")
+        self.assertEqual(user_input.call_count, 1)
+
+
+class ResolveJiraIssueTests(unittest.TestCase):
+    def test_eof_at_the_fix_version_prompt_stops_instead_of_retrying(self):
+        issue = Mock(key="SPARK-1234")
+        issue.fields.status.name = "Open"
+        client = Mock()
+        client.project_versions.return_value = _catalog()
+        with (
+            patch.dict(
+                script.resolve_jira_issue.__globals__,
+                asf_jira=client,
+                jira_ops=Mock(),
+                get_jira_issue=Mock(return_value=issue),
+                reconcile_jira_components=Mock(),
+            ),
+            patch("builtins.input", side_effect=[EOFError, KeyboardInterrupt]) as user_input,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            try:
+                with self.assertRaises(EOFError):
+                    script.resolve_jira_issue(_BRANCHES, _COMMENT, "SPARK-1234")
+            except KeyboardInterrupt:
+                self.fail("prompted again after the answers ran out")
+        self.assertIn("fix version(s)", user_input.call_args[0][0])
+        self.assertEqual(user_input.call_count, 1)
+
+
+class JIRAError(Exception):
+    """Stands in for python-jira's JIRAError, which the script matches by class name."""
+
+    def __init__(self, text):
+        super().__init__(text)
+        self.response = SimpleNamespace(text=text)
+
+
+def _user(name):
+    user = Mock(key=name, displayName=name)
+    user.name = name
+    return user
+
+
+class ChooseJiraAssigneeTests(unittest.TestCase):
+    def setUp(self):
+        self.bob = _user("bob")
+
+    def _choose(self, answers, writer):
+        """Run choose_jira_assignee with the reporter, self.bob, as the only candidate.
+
+        Returns (outcome, input mock, stdout): the outcome is the chosen user, or the EOFError or
+        SystemExit that ended the prompt. A prompt after the answers ran out fails the test, and so
+        does an error the retry loop caught and reported, or a call to clean_up: the retry after
+        such an error asks for an assignee again, as a declined grant does, so the answers alone
+        cannot tell the two apart.
+        """
+        issue = SimpleNamespace(
+            key="SPARK-1234",
+            fields=SimpleNamespace(reporter=self.bob, comment=SimpleNamespace(comments=[])),
+        )
+        output, errors, clean_up = io.StringIO(), io.StringIO(), Mock()
+        with (
+            patch.dict(script.choose_jira_assignee.__globals__, jira_ops=writer, clean_up=clean_up),
+            # KeyboardInterrupt is the one exception the retry loop has always let through.
+            patch("builtins.input", side_effect=[*answers, KeyboardInterrupt]) as user_input,
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            try:
+                outcome = script.choose_jira_assignee(issue)
+            except KeyboardInterrupt:
+                self.fail("prompted again after the answers ran out")
+            except (EOFError, SystemExit) as e:
+                outcome = e
+        self.assertEqual(errors.getvalue(), "")
+        self.assertNotIn("Error assigning JIRA", output.getvalue())
+        clean_up.assert_not_called()
+        return outcome, user_input, output.getvalue()
+
+    def _unassignable_client(self):
+        client = Mock()
+        client._session.put.side_effect = [
+            JIRAError("User 'bob' cannot be assigned issues."),
+            None,
+        ]
+        return client
+
+    def test_eof_at_the_assignee_prompt_stops_instead_of_retrying(self):
+        outcome, user_input, _ = self._choose([EOFError], Jira(Mock()))
+        self.assertIsInstance(outcome, EOFError)
+        self.assertEqual(user_input.call_count, 1)
+
+    def test_declining_the_contributor_grant_asks_for_another_assignee(self):
+        client = self._unassignable_client()
+        outcome, user_input, _ = self._choose(["0", "n", ""], Jira(client))
+        self.assertIsNone(outcome)
+        prompts = [c[0][0] for c in user_input.call_args_list]
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("cannot be assigned, add to contributors role", prompts[1])
+        self.assertIn("blank to leave unassigned", prompts[2])
+        client.project_role.assert_not_called()
+        self.assertEqual(client._session.put.call_count, 1)
+
+    def test_accepting_the_contributor_grant_adds_the_user_and_assigns(self):
+        client = self._unassignable_client()
+        outcome, _, _ = self._choose(["0", "y"], Jira(client))
+        self.assertIs(outcome, self.bob)
+        client.project_role.return_value.add_user.assert_called_once_with("bob")
+        self.assertEqual(client._session.put.call_count, 2)
+
+    def test_dry_run_asks_the_grant_prompt_for_an_unassignable_user(self):
+        client = Mock()
+        client.search_assignable_users_for_issues.return_value = [_user("bobby")]
+        outcome, user_input, output = self._choose(["0", "y"], DryRunJira(client))
+        self.assertIs(outcome, self.bob)
+        self.assertIn("cannot be assigned, add to contributors role", user_input.call_args[0][0])
+        self.assertIn("DRY-RUN: would add user 'bob' to the SPARK contributors role.", output)
+        self.assertIn("DRY-RUN: would assign JIRA SPARK-1234 to 'bob'.", output)
+        # One lookup: the assign after the rehearsed grant does not search again.
+        client.search_assignable_users_for_issues.assert_called_once_with(
+            "bob", issueKey="SPARK-1234", maxResults=1000
+        )
+        client.project_role.assert_not_called()
+        client._session.put.assert_not_called()
+
+    def test_dry_run_assigns_an_assignable_user_without_the_grant_prompt(self):
+        client = Mock()
+        client.search_assignable_users_for_issues.return_value = [_user("bob")]
+        outcome, user_input, output = self._choose(["0"], DryRunJira(client))
+        self.assertIs(outcome, self.bob)
+        self.assertEqual(user_input.call_count, 1)
+        self.assertIn("DRY-RUN: would assign JIRA SPARK-1234 to 'bob'.", output)
+        client.search_assignable_users_for_issues.assert_called_once_with(
+            "bob", issueKey="SPARK-1234", maxResults=1000
+        )
+        client._session.put.assert_not_called()
 
 
 class JiraProbeTests(unittest.TestCase):
@@ -527,7 +794,10 @@ class JiraProbeTests(unittest.TestCase):
         self.assertEqual(state, (True, None))
         text = output.getvalue()
         self.assertIn("JIRA is unreachable or unhealthy (server answered HTTP 503)", text)
-        self.assertIn("disabling all JIRA steps for this merge", text)
+        self.assertIn("disabling all JIRA steps for this run", text)
+        self.assertIn(
+            "What to reconcile manually, if anything, is shown before anything is pushed", text
+        )
 
 
 class JiraIdsToVerifyTests(unittest.TestCase):
@@ -552,3 +822,6 @@ class JiraIdsToVerifyTests(unittest.TestCase):
         ids, output = self._ids("[SQL] Fix", True)
         self.assertEqual(ids, [])
         self.assertIn("the linked ticket(s)", output)
+
+        _, output = self._ids("[SPARK-1][SPARK-2][SPARK-3][SQL] Fix", True)
+        self.assertIn("Confirm SPARK-1, SPARK-2 and SPARK-3 manually", output)

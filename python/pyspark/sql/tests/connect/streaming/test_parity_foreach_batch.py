@@ -117,6 +117,34 @@ class StreamingForeachBatchParityTests(StreamingTestsForeachBatchMixin, ReusedCo
             except Exception:
                 pass
 
+    @timeout(timeout=60)
+    def test_operation_tags_on_captured_and_batch_sessions(self):
+        root = self.spark
+        tags = {"foreach-batch-first", "foreach-batch-second"}
+
+        def process(batch_df, _):
+            root_tags = root.getTags()
+            batch_tags = batch_df.sparkSession.getTags()
+            assert tags <= root_tags, f"Missing root session tags: {tags - root_tags}"
+            assert tags <= batch_tags, f"Missing batch session tags: {tags - batch_tags}"
+            root.range(1).count()
+            batch_df.count()
+
+        q = None
+        with self.sql_conf({"spark.sql.connect.streaming.foreachBatch.useClonedSession": "true"}):
+            try:
+                for tag in tags:
+                    root.addTag(tag)
+                df = root.readStream.format("text").load("python/test_support/sql/streaming")
+                q = df.writeStream.foreachBatch(process).start()
+                q.processAllAvailable()
+                self.assertTrue(any(p.numInputRows > 0 for p in q.recentProgress))
+            finally:
+                for tag in tags:
+                    root.removeTag(tag)
+                if q:
+                    q.stop()
+
     def test_batch_uses_stream_session_for_stateful_aqe(self):
         # SPARK-44462: the batch runs on the stream's cloned session, which pins the stateful
         # configs (AQE off) independently of the root session. Proves the isolation this PR adds.

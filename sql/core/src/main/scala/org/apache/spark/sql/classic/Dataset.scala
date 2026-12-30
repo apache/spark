@@ -519,10 +519,14 @@ class Dataset[T] private[sql](
   def as[U : Encoder]: Dataset[U] = Dataset[U](sparkSession, logicalPlan)
 
   /** @inheritdoc */
-  def to(schema: StructType): DataFrame = withPlan {
-    val replaced = CharVarcharUtils.failIfHasCharVarchar(schema).asInstanceOf[StructType]
-    Project.matchSchema(logicalPlan, replaced, sparkSession.sessionState.conf)
-  }
+  def to(schema: StructType): DataFrame = to(schema, allowTimePrecisionNarrowing = false)
+
+  private[sql] def to(schema: StructType, allowTimePrecisionNarrowing: Boolean): DataFrame =
+    withPlan {
+      val replaced = CharVarcharUtils.failIfHasCharVarchar(schema).asInstanceOf[StructType]
+      Project.matchSchema(
+        logicalPlan, replaced, sparkSession.sessionState.conf, allowTimePrecisionNarrowing)
+    }
 
   /** @inheritdoc */
   @scala.annotation.varargs
@@ -1652,6 +1656,13 @@ class Dataset[T] private[sql](
   /** @inheritdoc */
   def collect(): Array[T] = withAction("collect", queryExecution)(collectFromPlan)
 
+  /**
+   * Returns all rows as Catalyst internal rows, tracked as a "collect" action like `collect()`.
+   * Each value keeps its internal form, such as a `UTF8String` with the exact bytes of a string.
+   */
+  private[sql] def collectInternalRows(): Array[InternalRow] =
+    withAction("collect", queryExecution)(_.executeCollect())
+
   /** @inheritdoc */
   def collectAsList(): java.util.List[T] = withAction("collectAsList", queryExecution) { plan =>
     val values = collectFromPlan(plan)
@@ -1848,11 +1859,12 @@ class Dataset[T] private[sql](
   override def toJSON: Dataset[String] = {
     val rowSchema = exprEnc.schema
     val sessionLocalTimeZone = sparkSession.sessionState.conf.sessionLocalTimeZone
+    val allowUuid = sparkSession.sessionState.conf.isUuidTypeEnabled
     mapPartitions { iter =>
       val writer = new CharArrayWriter()
       // create the Generator without separator inserted between 2 records
       val gen = new JacksonGenerator(rowSchema, writer,
-        new JSONOptions(Map.empty[String, String], sessionLocalTimeZone))
+        new JSONOptions(Map.empty[String, String], sessionLocalTimeZone), allowUuid)
 
       new NextIterator[String] {
         private val toRow = exprEnc.createSerializer()

@@ -27,11 +27,12 @@ object V2CommandStrategy extends Strategy {
 
   // TODO: move v2 commands to here which are not data source v2 related.
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-    case CreateVariable(idents: Seq[LogicalPlan], defaultExpr, replace)
+    case c @ CreateVariable(idents: Seq[LogicalPlan], defaultExpr, replace, _)
         if idents.forall(_.isInstanceOf[ResolvedIdentifier]) =>
       CreateVariableExec(
         idents.map(_.asInstanceOf[ResolvedIdentifier]),
         defaultExpr,
+        c.variableType,
         replace) :: Nil
 
     case DropVariable(ident: ResolvedIdentifier, ifExists) =>

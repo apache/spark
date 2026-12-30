@@ -21,7 +21,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BinaryExecNode, SparkPlan}
-import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.exchange.{CTEReuseExchange, ORDERED_LIMIT, PipelinedShuffleEligibility, ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 
 /**
@@ -97,17 +97,15 @@ object AQEEnablePipelinedShuffle extends Rule[SparkPlan] {
     // transformDown, NOT transformUp: candidates can be nested (a SinglePartition candidate
     // above a hash candidate). transformUp rebuilds children first, so by the time it
     // reaches the upper candidate that node is a NEW instance whose (already flipped) child
-    // no longer matches the collected original structurally, and the upper flip is silently
+    // caused it to be rebuilt with a fresh ID. toFlip holds the original ID, so the upper flip is
     // dropped -- leaving a regular exchange above a pipelined one, which the scheduler then
     // rejects. transformDown hands each candidate to the pattern before its subtree is
     // rebuilt, so both nested flips apply.
-    plan.transformDown {
-      case s: ShuffleExchangeExec if toFlip.contains(s.id) => s.copy(pipelined = true)
-    }
+    PipelinedShuffleEligibility.markExchanges(plan)(s => toFlip.contains(s.id))
   }
 
   private def isCandidate(s: ShuffleExchangeExec, shared: Set[SparkPlan]): Boolean =
-    !s.pipelined && !s.isCreatedForSubplanReuse &&
+    !s.pipelined && !s.isCreatedForSubplanReuse && s.shuffleOrigin != ORDERED_LIMIT &&
       (shared.isEmpty || !shared.contains(s.canonicalized))
 
   /**

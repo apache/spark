@@ -138,6 +138,13 @@ object ArrowWriter {
           createFieldWriter(vector.getChildByOrdinal(ordinal))
         }
         new StructWriter(vector, children.toArray)
+      // Struct representation of FILE (ArrowUtils.toArrowField). A FILE is a struct of the
+      // FileType.FIELDS in the row infrastructure, so the generic struct writer applies.
+      case (_: FileType, vector: StructVector) =>
+        val children = (0 until vector.size()).map { ordinal =>
+          createFieldWriter(vector.getChildByOrdinal(ordinal))
+        }
+        new StructWriter(vector, children.toArray)
       case (dt: GeometryType, vector: StructVector) =>
         val children = (0 until vector.size()).map { ordinal =>
           createFieldWriter(vector.getChildByOrdinal(ordinal))
@@ -359,6 +366,16 @@ private[arrow] class LargeStringWriter(
     // todo: for off-heap UTF8String, how to pass in to arrow without copy?
     valueVector.setSafe(count, utf8ByteBuffer, utf8ByteBuffer.position(), utf8.numBytes())
   }
+}
+
+private[sql] class UuidWriter(
+    val valueVector: ValueVector,
+    storage: FixedSizeBinaryVector) extends ArrowFieldWriter {
+
+  override def setNull(): Unit = storage.setNull(count)
+
+  override def setValue(input: SpecializedGetters, ordinal: Int): Unit =
+    storage.setSafe(count, input.getBinary(ordinal))
 }
 
 private[arrow] class BinaryWriter(

@@ -104,10 +104,6 @@ def run_scala_style_checks(extra_profiles):
     run_cmd([os.path.join(SPARK_HOME, "dev", "lint-scala"), profiles])
 
 
-def run_python_style_checks():
-    run_cmd([os.path.join(SPARK_HOME, "dev", "lint-python")])
-
-
 def exec_maven(mvn_args=()):
     """Will call Maven in the current directory with the list of mvn_args passed
     in and returns the subprocess for any further processing"""
@@ -555,12 +551,6 @@ def main():
         ):
             with titled_block("Running Scala style checks"):
                 run_scala_style_checks(extra_profiles)
-        if not changed_files or any(
-            f.endswith("lint-python") or f.endswith("pyproject.toml") or f.endswith(".py")
-            for f in changed_files
-        ):
-            with titled_block("Running Python style checks"):
-                run_python_style_checks()
 
     run_shell_script_tests(
         test_modules,

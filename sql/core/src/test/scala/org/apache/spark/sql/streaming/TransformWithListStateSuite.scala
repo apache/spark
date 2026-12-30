@@ -22,7 +22,7 @@ import org.apache.spark.sql.Encoders
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.{AlsoTestWithEncodingTypes, AlsoTestWithRocksDBFeatures, EnableStateStoreRowChecksum, RocksDBStateStoreProvider}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.tags.StreamingSQLTest
 
 case class InputRow(key: String, action: String, value: String)
 
@@ -222,7 +222,7 @@ class ToggleSaveAndEmitProcessor
   }
 }
 
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithListStateSuite extends StreamTest
   with AlsoTestWithRocksDBFeatures with AlsoTestWithEncodingTypes with StateStoreMetricsTest {
   import testImplicits._
@@ -499,6 +499,6 @@ class TransformWithListStateSuite extends StreamTest
 /**
  * Test suite that runs all TransformWithListStateSuite tests with row checksum enabled.
  */
-@SlowSQLTest
+@StreamingSQLTest
 class TransformWithListStateSuiteWithRowChecksum
   extends TransformWithListStateSuite with EnableStateStoreRowChecksum

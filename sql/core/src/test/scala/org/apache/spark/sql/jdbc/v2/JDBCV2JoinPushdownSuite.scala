@@ -58,4 +58,8 @@ class JDBCV2JoinPushdownSuite
     Utils.deleteRecursively(tempDir)
     super.afterAll()
   }
+
+  test("H2 defines no join validation query") {
+    assert(jdbcDialect.getJoinValidationQuery("test").isEmpty)
+  }
 }

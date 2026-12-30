@@ -17,11 +17,14 @@
 
 package org.apache.spark.sql.execution
 
+import java.util.UUID
+
 import scala.util.Random
 
 import org.apache.spark.AccumulatorSuite
 import org.apache.spark.sql.{RandomDataGenerator, Row}
 import org.apache.spark.sql.catalyst.dsl.expressions._
+import org.apache.spark.sql.catalyst.expressions.{Ascending, BoundReference, Descending, NullsFirst, NullsLast, SortOrder, SortPrefix}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -136,9 +139,46 @@ class SortSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62609: UUID uses binary prefix comparisons but still compares tied suffixes") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      // Unsigned order crosses the sign bit in both halves of the UUID.
+      val sorted = Seq(new UUID(0L, 0L), new UUID(0L, Long.MaxValue),
+        new UUID(0L, Long.MinValue), new UUID(Long.MaxValue, 0L),
+        new UUID(Long.MinValue, 0L), new UUID(-1L, -1L))
+      val rows = Seq(4, 2, 5, 1, 0, 3).map(i => Row(sorted(i))) :+ Row(null)
+      val df = spark.createDataFrame(
+        sparkContext.parallelize(rows, 1), new StructType().add("id", UuidType))
+      for (direction <- Seq(Ascending, Descending); nulls <- Seq(NullsFirst, NullsLast)) {
+        def order(dt: DataType): SortOrder =
+          SortOrder(BoundReference(0, dt, nullable = true), direction, nulls, Nil)
+        val uuid = order(UuidType)
+        val binary = order(BinaryType)
+        assert(SortPrefixUtils.getPrefixComparator(uuid) eq
+          SortPrefixUtils.getPrefixComparator(binary))
+        assert(SortPrefix(uuid).nullValue == SortPrefix(binary).nullValue)
+        assert(!SortPrefixUtils.canSortFullyWithPrefix(uuid))
+
+        val keys = if (direction == Ascending) sorted else sorted.reverse
+        val expected = if (nulls == NullsFirst) null +: keys else keys :+ null
+        val orderById = SortOrder($"id", direction, nulls, Nil)
+        checkAnswer(
+          df,
+          (child: SparkPlan) => SortExec(orderById :: Nil, global = true, child = child),
+          expected.map(Row(_)),
+          sortAnswers = false)
+      }
+    }
+  }
+
+  // An OBJECT with ties in its first attributes.
+  private def sortedObjectType: DataType = SqlObjectType(Array(
+    StructField("a", BooleanType),
+    StructField("n", SqlObjectType(Array(StructField("b", ByteType)))),
+    StructField("s", StringType)))
+
   // Test sorting on different data types
   for (
-    dataType <- DataTypeTestUtils.atomicTypes ++ Set(NullType);
+    dataType <- DataTypeTestUtils.atomicTypes ++ Set(NullType, sortedObjectType);
     nullable <- Seq(true, false);
     sortOrder <-
       Seq($"a".asc :: Nil, $"a".asc_nullsLast :: Nil, $"a".desc :: Nil,

@@ -153,10 +153,10 @@ case class GeneratedColumnExpression(
   // be represented as a V2 expression (e.g. CURRENT_TIMESTAMP), the V2 expression is null and the
   // connector falls back to the SQL-string form. The V2 expression describes the generated value
   // rather than a source evaluation, so it keeps its time-zone-dependent casts and datetime fields
-  // (`checkTimeZone = false`).
+  // (`checkTimeZone = false`) and its rounded decimal arithmetic (`checkResultScale = false`).
   def toV2: GenerationExpression = {
-    val v2Expr =
-      analyzedChild.flatMap(new V2ExpressionBuilder(_, checkTimeZone = false).build()).orNull
+    val v2Expr = analyzedChild.flatMap(
+      new V2ExpressionBuilder(_, checkTimeZone = false, checkResultScale = false).build()).orNull
     new GenerationExpression(originalSQL, v2Expr)
   }
 }

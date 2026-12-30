@@ -177,6 +177,25 @@ trait SupportsEvictByCondition { self: SymmetricHashJoinStateManager =>
 }
 
 /**
+ * This trait is for state manager implementations that order the state by a timestamp but can
+ * also evict it by a predicate on a value column that does not give that timestamp, by scanning
+ * the whole state.
+ */
+trait SupportsEvictByValueScan { self: SymmetricHashJoinStateManager =>
+  import SymmetricHashJoinStateManager._
+
+  /** Evict the values that `removalCondition` holds for. Returns the number of values evicted. */
+  def evictByValueScan(removalCondition: UnsafeRow => Boolean): Long
+
+  /**
+   * Evict the values that `removalCondition` holds for, and return them.
+   *
+   * It is caller's responsibility to consume the whole iterator.
+   */
+  def evictAndReturnByValueScan(removalCondition: UnsafeRow => Boolean): Iterator[KeyToValuePair]
+}
+
+/**
  * This trait is for state manager implementations that support eviction by timestamp. This is for
  * the state manager implementations which maintain the state with event time and can efficiently
  * scan the keys with event time smaller than the given timestamp for eviction.
@@ -190,7 +209,7 @@ trait SupportsEvictByTimestamp { self: SymmetricHashJoinStateManager =>
    * @param endTimestamp Inclusive upper bound: evicts entries with timestamp <= endTimestamp.
    * @param startTimestamp Exclusive lower bound. When provided, the caller guarantees that
    *   entries with timestamp <= startTimestamp were evicted already and no newly admitted rows
-   *   have timestamps <= startTimestamp, so the scan starts from startTimestamp + 1. `None`
+   *   have timestamps <= startTimestamp, so such entries are neither evicted nor counted. `None`
    *   scans all timestamps up to endTimestamp.
    */
   def evictByTimestamp(endTimestamp: Long, startTimestamp: Option[Long] = None): Long
@@ -203,8 +222,8 @@ trait SupportsEvictByTimestamp { self: SymmetricHashJoinStateManager =>
    * @param endTimestamp Inclusive upper bound: evicts entries with timestamp <= endTimestamp.
    * @param startTimestamp Exclusive lower bound. When provided, the caller guarantees that
    *   entries with timestamp <= startTimestamp were evicted already and no newly admitted rows
-   *   have timestamps <= startTimestamp, so the scan starts from startTimestamp + 1. `None`
-   *   scans all timestamps up to endTimestamp.
+   *   have timestamps <= startTimestamp, so such entries are neither evicted nor returned.
+   *   `None` scans all timestamps up to endTimestamp.
    */
   def evictAndReturnByTimestamp(
       endTimestamp: Long, startTimestamp: Option[Long] = None): Iterator[KeyToValuePair]
@@ -242,8 +261,10 @@ class SymmetricHashJoinStateManagerV4(
     snapshotOptions: Option[SnapshotOptions] = None,
     joinStoreGenerator: JoinStateManagerStoreGenerator,
     joinKeyOrdinalForWatermark: Option[Int] = None,
-    readOnly: Boolean = false)
-  extends SymmetricHashJoinStateManager with SupportsEvictByTimestamp with Logging {
+    readOnly: Boolean = false,
+    readWindowEnd: Boolean)
+  extends SymmetricHashJoinStateManager with SupportsEvictByTimestamp
+  with SupportsEvictByValueScan with Logging {
 
   // TODO: [SPARK-55729] Once the new state manager is integrated to stream-stream join operator,
   //  we should support state data source to understand the state for state format version v4.
@@ -275,7 +296,7 @@ class SymmetricHashJoinStateManagerV4(
   // The field count and ordinal used to read a window struct event time.
   private def windowEnd(dataType: DataType): Option[WatermarkSupport.WindowEventTimeRead] =
     dataType match {
-      case window: StructType => Some(WatermarkSupport.windowEndField(window))
+      case window: StructType => Some(WatermarkSupport.windowEndField(window, readWindowEnd))
       case _ => None
     }
   private val eventTimeColWindowEnd: Option[WatermarkSupport.WindowEventTimeRead] =
@@ -665,6 +686,44 @@ class SymmetricHashJoinStateManagerV4(
     }
   }
 
+  /**
+   * Evicts the values that `removalCondition` holds for, by a scan of the whole primary store. It
+   * first reads the store to find the (key, timestamp) entries with such a value, then rewrites
+   * each of them: the evicted values go, the other values stay with their matched flags, and the
+   * index keeps one entry for each value left, as it counts the values of an entry. Returns the
+   * evicted values.
+   */
+  private def evictEntriesByValueScan(
+      removalCondition: UnsafeRow => Boolean): Iterator[(UnsafeRow, ValueAndMatchPair)] = {
+    val entries = scala.collection.mutable.LinkedHashSet[(UnsafeRow, Long)]()
+    keyWithTsToValues.iterator().foreach { kv =>
+      if (removalCondition(kv.value)) entries += ((kv.key.copy(), kv.timestamp))
+    }
+    entries.iterator.flatMap { case (key, timestamp) =>
+      val values = keyWithTsToValues.get(key, timestamp)
+        .map(v => ValueAndMatchPair(v.value.copy(), v.matched)).toSeq
+      val (evicted, kept) = values.partition(v => removalCondition(v.value))
+      keyWithTsToValues.remove(key, timestamp)
+      if (hasEventTime) tsWithKey.remove(key, timestamp)
+      if (kept.nonEmpty) {
+        keyWithTsToValues.put(key, timestamp, kept.map(v => (v.value, v.matched)))
+        if (hasEventTime) kept.foreach(_ => tsWithKey.add(timestamp, key))
+      }
+      evicted.iterator.map(key -> _)
+    }
+  }
+
+  override def evictByValueScan(removalCondition: UnsafeRow => Boolean): Long =
+    evictEntriesByValueScan(removalCondition).size.toLong
+
+  override def evictAndReturnByValueScan(
+      removalCondition: UnsafeRow => Boolean): Iterator[KeyToValuePair] = {
+    val reusableKeyToValuePair = KeyToValuePair()
+    evictEntriesByValueScan(removalCondition).map { case (key, value) =>
+      reusableKeyToValuePair.withNew(key, value)
+    }
+  }
+
   override def commit(): Unit = {
     stateStore.commit()
     logDebug("Committed, metrics = " + stateStore.metrics)
@@ -795,9 +854,11 @@ class SymmetricHashJoinStateManagerV4(
           val startKey = createKeyRow(key, minTs).copy()
           // rangeScanWithMultiValues endKey is exclusive, so use maxTs + 1
           val endKey = Some(createKeyRow(key, maxTs + 1))
-          readStateStore.rangeScanWithMultiValues(Some(startKey), endKey, colFamilyName)
+          readStateStore.rangeScanWithMultiValues(
+            Some(startKey), endKey, colFamilyName, storeConf.reuseJoinProbeIterators)
         } else {
-          readStateStore.prefixScanWithMultiValues(key, colFamilyName)
+          readStateStore.prefixScanWithMultiValues(
+            key, colFamilyName, storeConf.reuseJoinProbeIterators)
         }
 
         private var currentTs = -1L
@@ -925,18 +986,20 @@ class SymmetricHashJoinStateManagerV4(
     // Reusable default key row for scan boundary construction; see
     // [[RangeScanBoundaryUtils]] for rationale. Safe to reuse because createKeyRow
     // only reads this row (via BoundReference evaluations) and writes to the
-    // projection's own internal buffer. Correctness relies on real stored entries
-    // never having internally-null key fields, which is preserved by join-key
-    // expressions being evaluated via the user's expression encoder. Preserve this
-    // invariant if you change how entries are written.
+    // projection's own internal buffer. Stored keys can sort before this row, see
+    // createScanBoundaryRow.
     private lazy val defaultKey: UnsafeRow = RangeScanBoundaryUtils.defaultUnsafeRow(keySchema)
 
     /**
      * Build a scan boundary row for rangeScan. The TsWithKeyTypeStore uses
      * TimestampAsPrefixKeyStateEncoder, which encodes the row as [timestamp][key_fields].
      * We need a full-schema row (not just the timestamp) because the encoder expects all
-     * key columns to be present. Default values are used for the key fields since only the
-     * timestamp matters for ordering in the prefix encoder.
+     * key columns to be present. Default values are used for the key fields.
+     *
+     * The row does not sort before every stored key with the same timestamp: larger values of a
+     * STRUCT, OBJECT or ARRAY field, or of a CHAR field of 64 or more characters, can sort before
+     * it, see [[RangeScanBoundaryUtils]]. So a scan that starts at this row can miss keys with
+     * this timestamp, but none with a later one.
      */
     private def createScanBoundaryRow(timestamp: Long): UnsafeRow = {
       createKeyRow(defaultKey, timestamp).copy()
@@ -951,23 +1014,23 @@ class SymmetricHashJoinStateManagerV4(
      *   eligible for eviction.
      * @param startTimestamp Exclusive lower bound. When provided, the caller guarantees that
      *   entries with timestamp <= startTimestamp were evicted already and no newly admitted rows
-     *   have timestamps <= startTimestamp, so the scan starts from startTimestamp + 1. `None`
-     *   scans all timestamps up to endTimestamp.
+     *   have timestamps <= startTimestamp, so the scan returns no such entries. `None` scans all
+     *   timestamps up to endTimestamp.
      */
     def scanEvictedKeys(
         endTimestamp: Long,
         startTimestamp: Option[Long] = None): Iterator[EvictedKeysResult] = {
-      // If startTimestamp == Long.MaxValue, everything has already been evicted;
-      // nothing can match, so return immediately.
-      if (startTimestamp.contains(Long.MaxValue)) {
+      // The range to evict, (startTimestamp, endTimestamp], is empty, e.g. when the watermark did
+      // not advance or everything was evicted already, so return immediately.
+      if (startTimestamp.exists(_ >= endTimestamp)) {
         return Iterator.empty
       }
 
       // rangeScanWithMultiValues: startKey is inclusive, endKey is exclusive.
-      // startTimestamp is exclusive (already evicted), so we seek from st + 1.
-      val startKeyRow = startTimestamp.map { st =>
-        createScanBoundaryRow(st + 1)
-      }
+      // startTimestamp is exclusive (already evicted), but we seek from it and not from the next
+      // timestamp, whose boundary row can sort after stored keys (see createScanBoundaryRow). The
+      // iterator below skips what the scan finds at startTimestamp.
+      val startKeyRow = startTimestamp.map(createScanBoundaryRow)
       // endTimestamp is inclusive, so we use endTimestamp + 1 as the exclusive upper bound.
       // When endTimestamp == Long.MaxValue we cannot add 1, so endKeyRow is None. This is
       // safe because rangeScanWithMultiValues with no end key uses the column-family prefix
@@ -992,7 +1055,9 @@ class SymmetricHashJoinStateManagerV4(
             val keyRow = detachTimestampProjection(kv.key)
             val ts = TimestampKeyStateEncoder.extractTimestamp(kv.key)
 
-            if (keyRow == currentKeyRow && ts == currentEventTime) {
+            if (startTimestamp.exists(ts <= _)) {
+              // before the range - the caller guarantees that such entries were evicted already
+            } else if (keyRow == currentKeyRow && ts == currentEventTime) {
               // new value with same (key, ts)
               count += 1
             } else if (ts > endTimestamp) {
@@ -2192,7 +2257,11 @@ object SymmetricHashJoinStateManager {
   val legacyVersion = 1
 
   // scalastyle:off argcount
-  /** Factory method to determines which version of the join state manager should be created */
+  /**
+   * Factory method to determines which version of the join state manager should be created.
+   * `readWindowEnd` is the value of the window end setting for the query, as in
+   * [[WatermarkSupport.windowEndOrdinal]]. Only version 4 reads it.
+   */
   def apply(
       joinSide: JoinSide,
       inputValueAttributes: Seq[Attribute],
@@ -2209,13 +2278,14 @@ object SymmetricHashJoinStateManager {
       snapshotOptions: Option[SnapshotOptions] = None,
       joinStoreGenerator: JoinStateManagerStoreGenerator,
       joinKeyOrdinalForWatermark: Option[Int] = None,
-      readOnly: Boolean = false): SymmetricHashJoinStateManager = {
+      readOnly: Boolean = false,
+      readWindowEnd: Boolean): SymmetricHashJoinStateManager = {
     if (stateFormatVersion == 4) {
       new SymmetricHashJoinStateManagerV4(
         joinSide, inputValueAttributes, joinKeys, stateInfo, storeConf, hadoopConf,
         partitionId, keyToNumValuesStateStoreCkptId, keyWithIndexToValueStateStoreCkptId,
         stateFormatVersion, skippedNullValueCount, useStateStoreCoordinator, snapshotOptions,
-        joinStoreGenerator, joinKeyOrdinalForWatermark, readOnly
+        joinStoreGenerator, joinKeyOrdinalForWatermark, readOnly, readWindowEnd
       )
     } else if (stateFormatVersion == 3) {
       new SymmetricHashJoinStateManagerV2(

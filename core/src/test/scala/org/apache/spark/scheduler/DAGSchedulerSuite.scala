@@ -54,7 +54,7 @@ import org.apache.spark.rpc.RpcTimeoutException
 import org.apache.spark.scheduler.SchedulingMode.SchedulingMode
 import org.apache.spark.scheduler.local.LocalSchedulerBackend
 import org.apache.spark.shuffle.{BaseShuffleHandle, FetchFailedException, MetadataFetchFailedException, ShuffleHandle}
-import org.apache.spark.storage.{BlockId, BlockManager, BlockManagerId, BlockManagerMaster}
+import org.apache.spark.storage.{BlockId, BlockManager, BlockManagerId, BlockManagerMaster, StorageLevel}
 import org.apache.spark.util.{AccumulatorContext, AccumulatorV2, CallSite, Clock, LongAccumulator, SystemClock, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.collection.Utils.createArray
@@ -222,8 +222,26 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
 
   val tasksMarkedAsCompleted = new ArrayBuffer[Task[_]]()
 
+  @volatile private var lostStageId: Option[Int] = None
+  private val deferredStageIds = new HashSet[Int]()
+  private val deferredReplays = new ArrayBuffer[StageFailed]()
+  private val classifiedStageSets = new ArrayBuffer[Set[Int]]()
+
   val taskScheduler = new TaskScheduler() {
     val executorsPendingDecommission = new HashMap[String, ExecutorDecommissionState]
+    override private[scheduler] def classifyPipelinedFailure(
+        stageIds: scala.collection.Set[Int],
+        failure: Option[StageFailed]): PipelinedFailure = {
+      classifiedStageSets += stageIds.toSet
+      if (lostStageId.exists(stageIds.contains)) {
+        PipelinedFailure.GroupLost
+      } else if (deferredStageIds.exists(stageIds.contains)) {
+        failure.foreach(deferredReplays += _)
+        PipelinedFailure.Deferred
+      } else {
+        PipelinedFailure.PlainFailure
+      }
+    }
     override def schedulingMode: SchedulingMode = SchedulingMode.FIFO
     override def rootPool: Pool = new Pool("", schedulingMode, 0, 0)
     override def start() = {}
@@ -476,6 +494,9 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     taskSets.clear()
     tasksMarkedAsCompleted.clear()
     cancelledStages.clear()
+    deferredStageIds.clear()
+    deferredReplays.clear()
+    classifiedStageSets.clear()
     cacheLocations.clear()
     results.clear()
     securityMgr = new SecurityManager(sc.getConf)
@@ -7693,7 +7714,15 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     // map side (2) and reduce side (3) are deliberately asymmetric: materialization
     // completeness must be measured in MAP outputs, and a symmetric count would hide a check
     // against the wrong side.
-    val regularRoot = new MyRDD(sc, 2, Nil)
+    val prefixEdgeReads = new AtomicInteger
+    val prefixInput = new MyRDD(sc, 2, Nil).cache()
+    val countedDependency = new OneToOneDependency(prefixInput) {
+      override def rdd: RDD[(Int, Int)] = {
+        prefixEdgeReads.incrementAndGet()
+        super.rdd
+      }
+    }
+    val regularRoot = new MyRDD(sc, 2, List(countedDependency))
     val regularDep = new ShuffleDependency(regularRoot, new HashPartitioner(3))
     val prefixReader = new MyRDD(sc, 3, List(regularDep), tracker = mapOutputTracker)
     submit(prefixReader, Array(0, 1, 2))
@@ -7707,7 +7736,19 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     val producerRdd = new MyRDD(sc, 3, List(regularDep), tracker = mapOutputTracker)
     val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
     val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
+    var prefixEdgeReadsAtAdmission = -1
+    scheduler.asInstanceOf[MyDAGScheduler].outstandingTasksForOtherWorkForTest = (_, _) => {
+      if (prefixEdgeReadsAtAdmission == -1) {
+        prefixEdgeReadsAtAdmission = prefixEdgeReads.get()
+      }
+      0
+    }
+    prefixEdgeReads.set(0)
     submit(consumerRdd, Array(0, 1))
+
+    // The two classification walks and admission visit the prefix; the cache preflight must not.
+    assert(prefixEdgeReadsAtAdmission === 3)
+    assert(prefixInput.getStorageLevel === StorageLevel.MEMORY_ONLY)
 
     // Not rejected; the prefix stage is available (not resubmitted); producer and consumer
     // gang-run concurrently.
@@ -8260,8 +8301,9 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
         exception = failure.asInstanceOf[SparkException],
         condition = "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT",
         parameters = scala.collection.immutable.Map("numTasks" -> "4", "numSlots" -> "0"))
-      // Classification and admission each enumerate the edge once; no stage was created.
-      assert(edgeVisits.get() === 2)
+      // Classification, cache preflight and admission each enumerate the edge once;
+      // no stage was created.
+      assert(edgeVisits.get() === 3)
       assert(taskSets.isEmpty)
       assertDataStructuresEmpty()
     } finally {
@@ -8442,6 +8484,38 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
   }
 
+  test("pipelined shuffle: an invalid slot-check configuration fails only its job") {
+    val dependency = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
+    val consumer = new MyRDD(sc, 2, List(dependency))
+    val configKey = config.PIPELINED_GROUP_SLOT_CHECK_ENABLED.key
+    sc.conf.set(configKey, "invalid")
+    try {
+      val error = submitAndCaptureFailure(consumer, Array(0, 1))
+      assert(error.isInstanceOf[SparkIllegalArgumentException])
+      checkError(
+        exception = error.asInstanceOf[SparkIllegalArgumentException],
+        condition = "INVALID_CONF_VALUE.TYPE_MISMATCH",
+        parameters = immutable.Map(
+          "confName" -> configKey,
+          "confValue" -> "invalid",
+          "confType" -> "boolean"))
+      assertNoPipelinedSubmissionState(Seq(dependency.shuffleId))
+      assert(taskSets.isEmpty)
+      assert(results.isEmpty)
+      assert(sparkListener.submittedStageInfos.isEmpty)
+    } finally {
+      sc.conf.remove(configKey)
+    }
+
+    submit(consumer, Array(0, 1))
+    assert(failure === null)
+    assert(taskSets.size === 2)
+    completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+    complete(taskSets.last, Seq((Success, 42), (Success, 43)))
+    assert(results === Map(0 -> 42, 1 -> 43))
+    assertDataStructuresEmpty()
+  }
+
   test("pipelined shuffle: a group whose demand exactly equals free capacity is admitted") {
     // Boundary: demand == free capacity must be admitted, not rejected by an off-by-one (the check
     // is `demand > freeSlots`, not `>=`). 4 total slots, other-work occupancy 0 -> free 4 >= demand
@@ -8466,6 +8540,39 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     } finally {
       myScheduler.maxConcurrentTasksForTest = 1000
       myScheduler.outstandingTasksForOtherWorkForTest = (_, _) => 0
+    }
+  }
+
+  test("SPARK-62875: pipelined shuffle: admission reads the outstanding tasks before the " +
+      "capacity") {
+    // An executor can start decommissioning while admission runs. The count of outstanding tasks
+    // leaves out the tasks of a decommissioning executor, and the capacity leaves out its slots.
+    // Reading the capacity first could count that executor's slots while its tasks are already
+    // left out, and admit a group that does not fit. Here the capacity becomes sufficient only
+    // when the outstanding tasks are read, so the group is admitted only if that read comes first.
+    val producerRdd = new MyRDD(sc, 2, Nil)
+    val myScheduler = scheduler.asInstanceOf[MyDAGScheduler]
+    myScheduler.maxConcurrentTasksForTest = 0
+    myScheduler.outstandingTasksForOtherWorkForTest = (_, _) => {
+      myScheduler.maxConcurrentTasksForTest = 4
+      0
+    }
+    val prev = sc.conf.get(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED)
+    sc.conf.set(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+    try {
+      val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+      val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
+      submit(consumerRdd, Array(0, 1))
+      assert(taskSets.size === 2,
+        "the group fits the capacity that is read after the outstanding tasks")
+      completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+      complete(taskSets(1), Seq((Success, 42), (Success, 43)))
+      assert(results === Map(0 -> 42, 1 -> 43))
+      assertDataStructuresEmpty()
+    } finally {
+      myScheduler.maxConcurrentTasksForTest = 1000
+      myScheduler.outstandingTasksForOtherWorkForTest = (_, _) => 0
+      sc.conf.set(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED, prev)
     }
   }
 
@@ -9042,6 +9149,125 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
   }
 
+  test("SPARK-63032: pending executor loss aborts the pipelined group before YARN reports " +
+      "preemption but sends TaskEnd only with the final reason") {
+    val dep = new PipelinedShuffleDependency(new MyRDD(sc, 1, Nil), new HashPartitioner(1))
+    submit(new MyRDD(sc, 1, List(dep), tracker = mapOutputTracker), Array(0))
+    val producer = taskSets.head
+    val ends = new LinkedBlockingQueue[SparkListenerTaskEnd]()
+    val listener = new SparkListener {
+      override def onTaskEnd(event: SparkListenerTaskEnd): Unit = ends.add(event)
+    }
+    sc.addSparkListener(listener)
+    // Launch the captured producer through the real loss and result handling paths.
+    val tasks = new TaskSchedulerImpl(sc, maxTaskFailures = 4, isLocal = true)
+    tasks.initialize(new org.apache.spark.scheduler.FakeSchedulerBackend)
+    tasks.setDAGScheduler(scheduler)
+    try {
+      tasks.submitTasks(producer)
+      val task = tasks.resourceOffers(IndexedSeq(WorkerOffer("exec", "host", 1))).flatten.head
+      tasks.statusUpdate(task.taskId, TaskState.RUNNING, null)
+      tasks.executorLost(task.executorId, LossReasonPending)
+      dagEventProcessLoopTester.runEvents()
+      assert(failure.isInstanceOf[PipelinedGroupLostException])
+      assertDataStructuresEmpty()
+      sc.listenerBus.waitUntilEmpty(10000)
+      assert(ends.isEmpty)
+
+      val preempted = ExecutorExited(-102, exitCausedByApp = false, "Container was preempted.")
+      tasks.executorLost(task.executorId, preempted)
+      dagEventProcessLoopTester.runEvents()
+      sc.listenerBus.waitUntilEmpty(10000)
+      assert(ends.asScala.map(_.reason).toList == List(
+        ExecutorLostFailure(task.executorId, exitCausedByApp = false, Some(preempted.message))))
+      assert(ends.element().taskInfo.taskId == task.taskId)
+      assert(tasks.taskSetManagerForAttempt(producer.stageId, producer.stageAttemptId).isEmpty)
+    } finally {
+      tasks.stop()
+      sc.removeSparkListener(listener)
+    }
+  }
+
+  test("pipelined shuffle: peer failure after a group executor with a live task goes inactive " +
+      "surfaces PipelinedGroupLostException") {
+    val producerRdd = new MyRDD(sc, 2, Nil)
+    val pipelinedDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+    val consumerRdd = new MyRDD(sc, 2, List(pipelinedDep), tracker = mapOutputTracker)
+    submit(consumerRdd, Array(0, 1))
+    val producerTs = taskSets.head
+    val consumerTs =
+      taskSets.find(ts => scheduler.stageIdToStage(ts.stageId).rdd eq consumerRdd).get
+    // stageDependsOn also finds the job reading the same RDD through a different shuffle.
+    // Its group has not lost an executor, so it should see only the original peer failure.
+    val otherDep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+    val otherListener = new SimpleListener
+    submit(new MyRDD(sc, 2, List(otherDep), tracker = mapOutputTracker), Array(0, 1),
+      listener = otherListener)
+    assert(otherListener.failure == null)
+    lostStageId = Some(consumerTs.stageId)
+    try {
+      failed(producerTs, "Connection reset by peer")
+      assert(failure.isInstanceOf[PipelinedGroupLostException],
+        s"expected PipelinedGroupLostException when a group executor is lost, got: $failure")
+      assert(otherListener.failure.getClass == classOf[SparkException])
+      assert(otherListener.failure.getMessage.contains("Connection reset by peer"))
+    } finally {
+      lostStageId = None
+    }
+    sc.listenerBus.waitUntilEmpty(10000)
+    assertDataStructuresEmpty()
+  }
+
+  for (lostVisitIdx <- 0 until 3) {
+    test("SPARK-63032: pipelined peer failure deferral classifies all dependent jobs and " +
+        s"preserves GroupLost on replay (lost visit index: $lostVisitIdx)") {
+      // Three jobs share producerRdd across distinct pipelined shuffles. activeJobs is a HashSet
+      // over identity hashCode, so pick the GroupLost job by abortStage's actual visit order to
+      // cover GroupLost visited before, between, and after Deferred jobs, and assert the visit
+      // sequence directly.
+      val producerRdd = new MyRDD(sc, 2, Nil)
+      val listeners = new HashMap[Int, SimpleListener]()
+      for (_ <- 0 until 3) {
+        val dep = new PipelinedShuffleDependency(producerRdd, new HashPartitioner(2))
+        val consumerRdd = new MyRDD(sc, 2, List(dep), tracker = mapOutputTracker)
+        val listener = new SimpleListener
+        listeners(submit(consumerRdd, Array(0, 1), listener = listener)) = listener
+      }
+      val producerTs = taskSets.head
+      val visitOrder = scheduler.activeJobs.filter(j => listeners.contains(j.jobId)).toSeq
+      assert(visitOrder.size === 3)
+      val expectedSets = visitOrder.map(j => scheduler.jobIdToStageIds(j.jobId).toSet)
+      val lostJob = visitOrder(lostVisitIdx)
+      val deferredJobs = visitOrder.patch(lostVisitIdx, Nil, 1)
+      lostStageId = Some(lostJob.finalStage.id)
+      deferredStageIds ++= deferredJobs.map(_.finalStage.id)
+      classifiedStageSets.clear()
+      try {
+        failed(producerTs, "Connection reset by peer")
+        assert(listeners.values.forall(_.failure == null))
+        assert(classifiedStageSets.toSeq === expectedSets)
+        assert(deferredReplays.size === 1)
+        lostStageId = None
+        deferredStageIds.clear()
+        classifiedStageSets.clear()
+        runEvent(deferredReplays.head)
+        assert(classifiedStageSets.toSeq === expectedSets.patch(lostVisitIdx, Nil, 1))
+        assert(listeners(lostJob.jobId).failure.isInstanceOf[PipelinedGroupLostException])
+        for (job <- deferredJobs) {
+          assert(listeners(job.jobId).failure.getClass == classOf[SparkException])
+          assert(listeners(job.jobId).failure.getMessage.contains("Connection reset by peer"))
+        }
+      } finally {
+        lostStageId = None
+        deferredStageIds.clear()
+        deferredReplays.clear()
+        classifiedStageSets.clear()
+      }
+      sc.listenerBus.waitUntilEmpty(10000)
+      assertDataStructuresEmpty()
+    }
+  }
+
   test("pipelined shuffle: a multi-producer consumer's buffered successes are dropped when one " +
       "producer fails (no stale replay via a sibling)") {
     // Group-atomic drop across MULTIPLE producers. Consumer C reads TWO pipelined producers P1 and
@@ -9602,6 +9828,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     // confirm nothing new is launched.
     scheduler.resubmitFailedStages()
     assert(failure != null, "a FetchFailed on a pipelined group member must fail the job")
+    assert(failure.isInstanceOf[PipelinedGroupLostException],
+      s"expected PipelinedGroupLostException on FetchFailed, got: $failure")
     assert(taskSets.size === taskSetsBeforeFetchFailure,
       "a pipelined group member's FetchFailed must NOT resubmit a single stage")
     assert(!scheduler.runningStages.exists(_.isInstanceOf[ShuffleMapStage]),
@@ -9635,6 +9863,8 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     // member). This must fail the whole group and tear down the still-running producer.
     failed(consumerTs, "consumer result task threw")
     assert(failure != null, "a consumer task failure must fail the group's job")
+    assert(!failure.isInstanceOf[PipelinedGroupLostException],
+      "a task exception must not be reported as PipelinedGroupLostException")
     assert(!scheduler.runningStages.contains(producerStage),
       "the still-running pipelined producer must be torn down when the consumer fails the group")
     sc.listenerBus.waitUntilEmpty()
@@ -10256,6 +10486,191 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     assertDataStructuresEmpty()
   }
 
+  for ((cacheState, cachedPartitions) <- Seq(
+      "cold" -> Seq.empty[Int], "partial" -> Seq(0), "full" -> Seq(0, 1))) {
+    test(s"pipelined cache preflight: reject a persisted consumer before admission " +
+        s"(cache=$cacheState)") {
+      val producer = new MyRDD(sc, 2, Nil)
+      val dependency = new PipelinedShuffleDependency(producer, new HashPartitioner(2))
+      val consumer = new MyRDD(sc, 2, List(dependency)).cache()
+      cachedPartitions.foreach { partition =>
+        cacheLocations(consumer.id -> partition) = Seq(makeBlockManagerId("hostA"))
+      }
+      scheduler.asInstanceOf[MyDAGScheduler].maxConcurrentTasksForTest = 3
+
+      assertPersistedPipelinedConsumerRejected(consumer, consumer, Seq(dependency.shuffleId))
+    }
+  }
+
+  test("pipelined cache preflight: reject persisted consumers with slot checking disabled") {
+    conf.set(config.PIPELINED_GROUP_SLOT_CHECK_ENABLED, false)
+    val dependency = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
+    val consumer = new MyRDD(sc, 2, List(dependency)).persist(StorageLevel.MEMORY_AND_DISK)
+
+    assertPersistedPipelinedConsumerRejected(consumer, consumer, Seq(dependency.shuffleId))
+  }
+
+  test("pipelined cache preflight: reject a persisted narrow descendant inside a consumer stage") {
+    val dependency = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
+    val reads = new MyRDD(sc, 2, List(dependency))
+    val cached = new MyRDD(sc, 2, List(new OneToOneDependency(reads))).cache()
+    val result = new MyRDD(sc, 2, List(new OneToOneDependency(cached)))
+
+    assertPersistedPipelinedConsumerRejected(result, cached, Seq(dependency.shuffleId))
+  }
+
+  test("pipelined cache preflight: skip an allowed cache before naming the persisted consumer") {
+    val input = new MyRDD(sc, 2, Nil).cache()
+    val producer = new MyRDD(sc, 2, List(new OneToOneDependency(input))).cache()
+    val dependency = new PipelinedShuffleDependency(producer, new HashPartitioner(2))
+    val consumer = new MyRDD(sc, 2, List(dependency)).persist(StorageLevel.MEMORY_AND_DISK)
+    val sibling = new MyRDD(sc, 2, Nil).cache()
+    // The dependency walk prepends, so put the allowed cache last to visit it first.
+    val result = new MyRDD(sc, 2,
+      List(new OneToOneDependency(consumer), new OneToOneDependency(sibling)))
+
+    assertPersistedPipelinedConsumerRejected(result, consumer, Seq(dependency.shuffleId))
+    assert(input.getStorageLevel === StorageLevel.MEMORY_ONLY)
+    assert(producer.getStorageLevel === StorageLevel.MEMORY_ONLY)
+    assert(sibling.getStorageLevel === StorageLevel.MEMORY_ONLY)
+  }
+
+  test("pipelined cache preflight: name the first persisted offender in traversal order") {
+    val dependency = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
+    // Give the consumer the lower hash to catch unordered offender selection.
+    val consumer = new MyRDD(sc, 2, List(dependency)) {
+      override def equals(other: Any): Boolean = super.equals(other)
+      override def hashCode(): Int = 0
+    }.cache()
+    val descendant = new MyRDD(sc, 2, List(new OneToOneDependency(consumer))) {
+      override def equals(other: Any): Boolean = super.equals(other)
+      override def hashCode(): Int = 1
+    }.cache()
+    val result = new MyRDD(sc, 2, List(new OneToOneDependency(descendant)))
+
+    assertPersistedPipelinedConsumerRejected(result, descendant, Seq(dependency.shuffleId))
+    descendant.unpersist(blocking = true)
+    assertPersistedPipelinedConsumerRejected(result, consumer, Seq(dependency.shuffleId))
+  }
+
+  test("pipelined cache preflight: reject a persisted stage that consumes and produces shuffles") {
+    val first = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
+    val middle = new MyRDD(sc, 2, List(first)).cache()
+    val second = new PipelinedShuffleDependency(middle, new HashPartitioner(2))
+    val result = new MyRDD(sc, 2, List(second))
+
+    assertPersistedPipelinedConsumerRejected(
+      result, middle, Seq(first.shuffleId, second.shuffleId))
+  }
+
+  test("pipelined cache preflight: reject a pending local checkpoint in a consumer") {
+    val dependency = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
+    val consumer = new MyRDD(sc, 2, List(dependency)).localCheckpoint()
+    assert(consumer.isLocallyCheckpointed)
+    assert(!consumer.isCheckpointed)
+    assert(consumer.getStorageLevel != StorageLevel.NONE)
+
+    assertPersistedPipelinedConsumerRejected(consumer, consumer, Seq(dependency.shuffleId))
+  }
+
+  test("pipelined cache preflight: unpersisting a pending local checkpoint still requires " +
+      "rebuilding the consumer") {
+    val dependency = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
+    val consumer = new MyRDD(sc, 2, List(dependency)).localCheckpoint()
+    consumer.unpersist(blocking = true)
+    assert(consumer.getStorageLevel === StorageLevel.NONE)
+    assert(consumer.isLocallyCheckpointed)
+    assert(!consumer.isCheckpointed)
+
+    assertPersistedPipelinedConsumerRejected(consumer, consumer, Seq(dependency.shuffleId))
+  }
+
+  test("pipelined cache preflight: rebuild a cached consumer with a pending reliable checkpoint") {
+    withTempDir { dir =>
+      sc.setCheckpointDir(dir.getCanonicalPath)
+      val dependency = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
+      val consumer = new MyCheckpointRDD(sc, 2, List(dependency)).cache()
+      consumer.checkpoint()
+      val checkpointData = consumer.checkpointData
+      assert(checkpointData.exists(_.isInstanceOf[ReliableRDDCheckpointData[_]]))
+      assert(!consumer.isCheckpointed)
+      scheduler.asInstanceOf[MyDAGScheduler].maxConcurrentTasksForTest = 4
+
+      val reason =
+        s"cache/persist/localCheckpoint on RDD $consumer in a pipelined consumer's within-stage " +
+          "chain (this RDD has a pending reliable checkpoint; rebuild it without checkpoint() " +
+          "and persistence before submitting the job; persist only RDDs that do not read a " +
+          "pipelined shuffle within their stage)"
+      assertPipelinedRejectedBeforeStageRegistration(consumer, reason, Seq(dependency.shuffleId))
+      assert(consumer.getStorageLevel === StorageLevel.MEMORY_ONLY)
+      assert(consumer.checkpointData === checkpointData)
+      assert(!consumer.isCheckpointed)
+
+      consumer.unpersist(blocking = true)
+      assert(consumer.getStorageLevel === StorageLevel.NONE)
+      assert(consumer.checkpointData === checkpointData)
+      assert(!consumer.isCheckpointed)
+      assertPipelinedRejectedBeforeStageRegistration(
+        consumer,
+        "a reliable RDD checkpoint in a pipelined-group member's within-stage chain",
+        Seq(dependency.shuffleId))
+      assert(consumer.checkpointData === checkpointData)
+      assert(!consumer.isCheckpointed)
+    }
+  }
+
+  for (cachedProducerRoot <- Seq(false, true)) {
+    test(s"pipelined cache preflight: allow cached producer input " +
+        s"(producerRoot=$cachedProducerRoot)") {
+      val input = new MyRDD(sc, 2, Nil)
+      val producer = new MyRDD(sc, 2, List(new OneToOneDependency(input)))
+      val cached = if (cachedProducerRoot) producer else input
+      cached.cache()
+      for (partition <- 0 until 2) {
+        cacheLocations(cached.id -> partition) = Seq(makeBlockManagerId("hostA"))
+      }
+      val dependency = new PipelinedShuffleDependency(producer, new HashPartitioner(2))
+      val result = new MyRDD(sc, 2, List(dependency))
+      scheduler.asInstanceOf[MyDAGScheduler].maxConcurrentTasksForTest = 4
+
+      submit(result, Array(0, 1))
+      assert(failure === null)
+      assert(taskSets.size === 2)
+      assert(taskSets.forall(_.isPipelined))
+      completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+      complete(taskSets.last, Seq((Success, 42), (Success, 43)))
+      assert(results === Map(0 -> 42, 1 -> 43))
+      assertDataStructuresEmpty()
+    }
+  }
+
+  test("pipelined cache preflight: persistence changes are checked on every submission") {
+    val dependency = new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2))
+    val consumer = new MyRDD(sc, 2, List(dependency))
+    submit(consumer, Array(0, 1))
+    completeShuffleMapStageSuccessfully(taskSets.head.stageId, 0, 2)
+    complete(taskSets.last, Seq((Success, 42), (Success, 43)))
+    assertDataStructuresEmpty()
+
+    consumer.persist(StorageLevel.MEMORY_AND_DISK)
+    clearInvocations(scheduler, mapOutputTracker)
+    assertPipelinedUnsupportedExactly(
+      submitAndCaptureFailure(consumer, Array(0, 1)), pipelinedCacheRejectionReason(consumer))
+    assertNoPipelinedSubmissionState(Nil)
+    assert(taskSets.size === 2, "the rejected submission must launch no additional tasks")
+
+    consumer.unpersist(blocking = true)
+    assert(consumer.getStorageLevel === StorageLevel.NONE)
+    results.clear()
+    submit(consumer, Array(0, 1))
+    assert(taskSets.size === 4)
+    assert(failure === null)
+    completeShuffleMapStageSuccessfully(taskSets(2).stageId, 0, 2)
+    complete(taskSets.last, Seq((Success, 44), (Success, 45)))
+    assert(results === Map(0 -> 44, 1 -> 45))
+    assertDataStructuresEmpty()
+  }
+
   test("pipelined shuffle: a reliable RDD checkpoint in a PRODUCER's chain is rejected") {
     // A reliable checkpoint writes a durable, lineage-truncated snapshot -> reintroduces cross-time
     // reuse of a transient edge and needs a post-success recompute of the vanished input. Rejected
@@ -10319,10 +10734,10 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
   }
 
   for {
-    roots <- Seq("consumer", "producer", "no-checkpoint")
+    roots <- Seq("consumer", "producer", "no-checkpoint", "cache")
     numRoots <- Seq(1, 32)
   } {
-    test(s"pipelined checkpoint preflight: shared ancestry is visited once " +
+    test(s"pipelined preflight: shared ancestry is visited once " +
         s"(roots=$roots, numRoots=$numRoots)") {
       withTempDir { dir =>
         sc.setCheckpointDir(dir.getCanonicalPath)
@@ -10337,7 +10752,7 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
           }
           shared = new MyRDD(sc, 2, List(dependency))
         }
-        val pipelined = if (roots == "consumer") {
+        val pipelined = if (roots == "consumer" || roots == "cache") {
           Seq(new PipelinedShuffleDependency(new MyRDD(sc, 2, Nil), new HashPartitioner(2)))
         } else {
           (0 until numRoots).map { _ =>
@@ -10351,10 +10766,20 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
               new MyCheckpointRDD(sc, 2, List(new OneToOneDependency(shared)))
             }
           case "producer" => Seq(new MyCheckpointRDD(sc, 2, Nil))
-          case "no-checkpoint" => Seq.empty[MyCheckpointRDD]
+          case "no-checkpoint" | "cache" => Seq.empty[MyCheckpointRDD]
         }
         checkpoints.foreach(_.checkpoint())
-        val dependencies = pipelined.toList ++ checkpoints.map(new OneToOneDependency(_)).toList
+        val cached = if (roots == "cache") {
+          (0 until numRoots).map { _ =>
+            val rdd = new MyRDD(sc, 2, List(new OneToOneDependency(shared))).cache()
+            cacheLocations(rdd.id -> 0) = Seq(makeBlockManagerId("hostA"))
+            rdd
+          }
+        } else {
+          Seq.empty[RDD[(Int, Int)]]
+        }
+        val dependencies = pipelined.toList ++
+          (checkpoints ++ cached).map(new OneToOneDependency(_)).toList
         val result = new MyRDD(sc, 2, dependencies)
         var preflightEdgeReads = Seq.empty[Int]
         doAnswer { invocation =>
@@ -10367,10 +10792,10 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
         edgeReads.foreach(_.set(0))
         submit(result, Array(0, 1))
         assert(failure === null)
-        // Classification, admission, group collection, and the member resource-profile search
-        // each visit once. Only the checkpoint search rooted on this shared chain adds a visit,
+        // Classification, cache preflight, admission, group collection, and the member
+        // resource-profile search each visit once. A checkpoint or cache search adds one visit,
         // regardless of the number of roots.
-        val expected = if (roots == "no-checkpoint") 4 else 5
+        val expected = if (roots == "no-checkpoint") 5 else 6
         assert(preflightEdgeReads === Seq.fill(edgeReads.size)(expected))
         pipelined.foreach { dep =>
           completeShuffleMapStageSuccessfully(
@@ -10505,7 +10930,12 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
   }
 
   for (storage <- Seq("uncached", "persisted", "local checkpoint")) {
-    test(s"pipelined repeated consumption: self zip is rejected ($storage)") {
+    val preflight = if (storage == "uncached") {
+      "pipelined repeated consumption"
+    } else {
+      "pipelined cache preflight before repeated consumption"
+    }
+    test(s"$preflight: self zip is rejected ($storage)") {
       val dependency = new PipelinedShuffleDependency(
         new MyRDD(sc, 2, Nil), new HashPartitioner(2))
       val consumer = new MyRDD(sc, 2, List(dependency))
@@ -10514,10 +10944,12 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
         case "local checkpoint" => consumer.localCheckpoint()
         case _ =>
       }
-      // Both zip inputs evaluate the same consumer partition. Persistence cannot guarantee
-      // that its block survives, and a pending local checkpoint has not replaced its lineage.
       val result = consumer.zipPartitions(consumer)((left, right) => left ++ right)
-      assertRepeatedPipelinedConsumptionRejected(result, dependency.shuffleId)
+      if (storage == "uncached") {
+        assertRepeatedPipelinedConsumptionRejected(result, dependency.shuffleId)
+      } else {
+        assertPersistedPipelinedConsumerRejected(result, consumer, Seq(dependency.shuffleId))
+      }
     }
   }
 
@@ -10900,6 +11332,11 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     }
   }
 
+  private def assertNoPipelinedSubmissionState(shuffleIds: Seq[Int]): Unit = {
+    assertNoPipelinedStageRegistration(shuffleIds)
+    assertDataStructuresEmpty()
+  }
+
   private def assertRepeatedPipelinedConsumptionRejected(
       result: RDD[_],
       expectedShuffleId: Int,
@@ -10921,18 +11358,11 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
     for (_ <- 0 until 2) {
       clearInvocations(scheduler, mapOutputTracker)
       val failure = submitAndCaptureFailure(result, partitions)
-      assertPipelinedUnsupported(failure, reason)
-      checkError(
-        exception = failure.asInstanceOf[PipelinedShuffleUnsupportedException],
-        condition = "PIPELINED_SHUFFLE_UNSUPPORTED",
-        sqlState = Some("0A000"),
-        parameters = immutable.Map("reason" -> reason))
-      assertNoPipelinedStageRegistration(shuffleIds)
+      assertPipelinedUnsupportedExactly(failure, reason)
+      assertNoPipelinedSubmissionState(shuffleIds)
       assert(taskSets.isEmpty)
       assert(results.isEmpty)
       assert(sparkListener.submittedStageInfos.isEmpty)
-      assertDataStructuresEmpty()
-      assert(!sc.isStopped)
     }
   }
 
@@ -10959,6 +11389,40 @@ class DAGSchedulerSuite extends SparkFunSuite with TempLocalSparkContext with Ti
           matchPVals = true)
       case other => fail(s"expected a PipelinedShuffleUnsupportedException, not $other")
     }
+  }
+
+  private def assertPipelinedUnsupportedExactly(failure: Exception, reason: String): Unit = {
+    assertPipelinedUnsupported(failure, reason)
+    checkError(
+      exception = failure.asInstanceOf[PipelinedShuffleUnsupportedException],
+      condition = "PIPELINED_SHUFFLE_UNSUPPORTED",
+      sqlState = Some("0A000"),
+      parameters = immutable.Map("reason" -> reason))
+  }
+
+  private def pipelinedCacheRejectionReason(rdd: RDD[_]): String = {
+    val recovery = if (rdd.isLocallyCheckpointed) {
+      "this RDD has a pending local checkpoint, which unpersist() does not clear; " +
+        "rebuild it without localCheckpoint() and persistence before submitting the job"
+    } else {
+      "unpersist this RDD before submitting the job"
+    }
+    s"cache/persist/localCheckpoint on RDD $rdd in a pipelined consumer's within-stage chain " +
+      s"($recovery; " +
+      "persist only RDDs that do not read a pipelined shuffle within their stage)"
+  }
+
+  private def assertPersistedPipelinedConsumerRejected(
+      result: RDD[_],
+      persistedRdd: RDD[_],
+      shuffleIds: Seq[Int]): Unit = {
+    val storageLevel = persistedRdd.getStorageLevel
+    val locallyCheckpointed = persistedRdd.isLocallyCheckpointed
+    assert(storageLevel != StorageLevel.NONE || locallyCheckpointed)
+    assertPipelinedRejectedBeforeStageRegistration(
+      result, pipelinedCacheRejectionReason(persistedRdd), shuffleIds)
+    assert(persistedRdd.getStorageLevel === storageLevel)
+    assert(persistedRdd.isLocallyCheckpointed === locallyCheckpointed)
   }
 
   test("submitMapStage on an RDD with 0 partitions reports an internal error") {

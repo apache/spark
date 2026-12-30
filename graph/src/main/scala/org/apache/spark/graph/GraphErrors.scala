@@ -108,6 +108,20 @@ private[graph] object GraphErrors {
         "expectedType" -> toSQLType(expectedType)))
   }
 
+  def parameterTypeMismatchError(
+      parameter: String,
+      operation: String,
+      actualType: DataType,
+      expectedType: DataType): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_PARAMETER_TYPE_MISMATCH",
+      messageParameters = Map(
+        "parameter" -> parameter,
+        "operation" -> operation,
+        "actualType" -> toSQLType(actualType),
+        "expectedType" -> toSQLType(expectedType)))
+  }
+
   def columnAlreadyExistsError(columnName: String): AnalysisException = {
     new AnalysisException(
       errorClass = "COLUMN_ALREADY_EXISTS",
@@ -143,6 +157,32 @@ private[graph] object GraphErrors {
     new AnalysisException(
       errorClass = "GRAPH_INVALID_ACCUMULATOR_NAME.VERTEX_COLUMN",
       messageParameters = Map("accumulatorName" -> quoteIdentifier(name)))
+  }
+
+  def reservedColumnNameError(
+      dataFrameKind: String,
+      columnName: String,
+      operation: String,
+      reservedNames: Seq[String]): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_RESERVED_COLUMN_NAME",
+      messageParameters = Map(
+        "dataFrameKind" -> dataFrameKind,
+        "columnName" -> quoteIdentifier(columnName),
+        "operation" -> operation,
+        "reservedNames" -> reservedNames.map(quoteIdentifier).mkString(", ")))
+  }
+
+  def reservedNewColumnNameError(
+      columnName: String,
+      operation: String,
+      reservedNames: Seq[String]): AnalysisException = {
+    new AnalysisException(
+      errorClass = "GRAPH_RESERVED_NEW_COLUMN_NAME",
+      messageParameters = Map(
+        "columnName" -> quoteIdentifier(columnName),
+        "operation" -> operation,
+        "reservedNames" -> reservedNames.map(quoteIdentifier).mkString(", ")))
   }
 
   def missingParameterError(

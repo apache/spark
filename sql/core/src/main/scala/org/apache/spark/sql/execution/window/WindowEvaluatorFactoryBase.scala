@@ -22,12 +22,13 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, Ascending, Attribute, BoundReference, CurrentRow, DateAdd, DateAddYMInterval, DecimalAddNoOverflowCheck, Descending, Expression, ExtractANSIIntervalDays, FrameLessOffsetWindowFunction, FrameType, IdentityProjection, IntegerLiteral, MutableProjection, NamedExpression, OffsetWindowFunction, PythonFuncExpression, RangeFrame, RowFrame, RowOrdering, SortOrder, SpecifiedWindowFrame, TimestampAddInterval, TimestampAddYMInterval, UnaryMinus, UnboundedFollowing, UnboundedPreceding, UnsafeProjection, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, Ascending, Attribute, BoundReference, Cast, CurrentRow, DateAddYMInterval, DecimalAddNoOverflowCheck, Descending, Expression, ExtractANSIIntervalDays, FrameLessOffsetWindowFunction, FrameType, GapFillNeighbors, IdentityProjection, IntegerLiteral, InterpolateFunction, InterpretedOrdering, MutableProjection, NamedExpression, OffsetWindowFunction, PythonFuncExpression, RangeFrame, RowFrame, RowOrdering, SortOrder, SpecifiedWindowFrame, TimestampAddInterval, TimestampAddYMInterval, UnaryMinus, UnboundedFollowing, UnboundedPreceding, UnixDate, UnsafeProjection, UnsafeRow, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, DeclarativeAggregate, Max, Min}
+import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CalendarIntervalType, DateType, DayTimeIntervalType, DecimalType, IntegerType, TimestampNTZType, TimestampType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{CalendarIntervalType, DataType, DateType, DayTimeIntervalType, DecimalType, IntegerType, LongType, TimestampNTZType, TimestampType, UserDefinedType, YearMonthIntervalType}
 import org.apache.spark.sql.types.DayTimeIntervalType.DAY
 import org.apache.spark.util.collection.Utils
 
@@ -59,6 +60,25 @@ trait WindowEvaluatorFactoryBase {
       numRows: Long, frames: Array[WindowFunctionFrame]): Unit = {
     if (numRows > Int.MaxValue && frames.exists(!_.supportsLargePartition)) {
       throw QueryExecutionErrors.windowFunctionPartitionSizeExceedsLimitError(numRows)
+    }
+  }
+
+  /**
+   * Create the comparison of two partition keys, i.e. of two results of the projection to
+   * `partitionSpec`. Equal keys with different bytes, e.g. of a string with the collation
+   * UTF8_LCASE, belong to the same partition.
+   */
+  protected def createPartitionKeyEquality(): (UnsafeRow, UnsafeRow) => Boolean = {
+    if (partitionSpec.forall(e => UnsafeRowUtils.isBinaryStableWindowKey(e.dataType))) {
+      (key1, key2) => key1.equals(key2)
+    } else {
+      // The ordering of an array does not look through a user-defined type of its elements.
+      def storageType(dataType: DataType): DataType = dataType.transformRecursively {
+        case udt: UserDefinedType[_] => storageType(udt.sqlType)
+      }
+      val ordering = InterpretedOrdering.forSchema(partitionSpec.map(e => storageType(e.dataType)))
+      // Keys with the same bytes hold the same values, so only others need the slower ordering.
+      (key1, key2) => key1.equals(key2) || ordering.compare(key1, key2) == 0
     }
   }
 
@@ -116,6 +136,29 @@ trait WindowEvaluatorFactoryBase {
         val ordering = RowOrdering.create(orderSpec, childOutput)
         RangeBoundOrdering(ordering, IdentityProjection, IdentityProjection)
 
+      case (RangeFrame, offset: Expression) if orderSpec.size == 1 &&
+          orderSpec.head.dataType == DateType &&
+          (offset.dataType == IntegerType || offset.dataType == DayTimeIntervalType(DAY, DAY)) =>
+        // Compare the dates and the bound as numbers of days since the epoch in a BIGINT, where
+        // the bound cannot overflow. A DATE bound would not fit past the ends of the DATE range,
+        // where the frame still has a meaning: `2147483647 FOLLOWING` reaches all the following
+        // rows, and `1 FOLLOWING AND 2 FOLLOWING` is empty for the maximum DATE.
+        val sortExpr = orderSpec.head
+        val days = Cast(UnixDate(sortExpr.child), LongType)
+        val offsetDays = offset.dataType match {
+          case IntegerType => Cast(offset, LongType)
+          case _ => Cast(ExtractANSIIntervalDays(offset), LongType)
+        }
+        val boundOffset = sortExpr.direction match {
+          case Descending => UnaryMinus(offsetDays)
+          case Ascending => offsetDays
+        }
+        val current = MutableProjection.create(days :: Nil, childOutput)
+        val bound = MutableProjection.create(Add(days, boundOffset) :: Nil, childOutput)
+        val boundSortExprs =
+          sortExpr.copy(BoundReference(0, LongType, sortExpr.child.nullable)) :: Nil
+        RangeBoundOrdering(RowOrdering.create(boundSortExprs, Nil), current, bound)
+
       case (RangeFrame, offset: Expression) if orderSpec.size == 1 =>
         // Use only the first order expression when the offset is non-null.
         val sortExpr = orderSpec.head
@@ -132,10 +175,7 @@ trait WindowEvaluatorFactoryBase {
 
         // Create the projection which returns the current 'value' modified by adding the offset.
         val boundExpr = (expr.dataType, boundOffset.dataType) match {
-          case (DateType, IntegerType) => DateAdd(expr, boundOffset)
           case (DateType, _: YearMonthIntervalType) => DateAddYMInterval(expr, boundOffset)
-          case (DateType, DayTimeIntervalType(DAY, DAY)) =>
-            DateAdd(expr, ExtractANSIIntervalDays(boundOffset))
           case (TimestampType | TimestampNTZType, CalendarIntervalType) =>
             TimestampAddInterval(expr, boundOffset, Some(timeZone))
           case (TimestampType | TimestampNTZType, _: YearMonthIntervalType) =>
@@ -179,6 +219,8 @@ trait WindowEvaluatorFactoryBase {
         // by row. Therefore, we put these functions in different window frames.
         case f: OffsetWindowFunction if f.ignoreNulls =>
           (tpe, fr.frameType, fr.lower, fr.upper, f.children.map(_.canonicalized))
+        // GAP FILL calls that are not equal get their own frames, and equal calls share one.
+        case f: GapFillNeighbors => (tpe, fr.frameType, fr.lower, fr.upper, Seq(f.canonicalized))
         case _ => (tpe, fr.frameType, fr.lower, fr.upper, Nil)
       }
       val (es, fns) = framedFunctions.getOrElseUpdate(
@@ -204,6 +246,8 @@ trait WindowEvaluatorFactoryBase {
                 case _ => collect("AGGREGATE", frame, e, f)
               }
             case f: AggregateWindowFunction => collect("AGGREGATE", frame, e, f)
+            case f: GapFillNeighbors => collect("GAP_FILL", frame, e, f)
+            case f: InterpolateFunction => collect("INTERPOLATE", frame, e, f)
             case f => throw SparkException.internalError(s"Unsupported window function: $f")
           }
         case _ =>
@@ -287,6 +331,29 @@ trait WindowEvaluatorFactoryBase {
                 offset,
                 expr.nonEmpty)
             }
+
+          // One frame for all the INTERPOLATE functions of the window.
+          case ("INTERPOLATE", _, _, _, _) =>
+            target: InternalRow =>
+              new InterpolateWindowFunctionFrame(
+                target,
+                ordinal,
+                functions.map(_.asInstanceOf[InterpolateFunction]),
+                childOutput,
+                (expressions, schema) =>
+                  MutableProjection.create(expressions, schema))
+
+          // One frame for the equal GAP FILL calls of the window, which makes one pass over each
+          // partition.
+          case ("GAP_FILL", _, _, _, _) =>
+            target: InternalRow =>
+              new GapFillNeighborsWindowFunctionFrame(
+                target,
+                ordinal,
+                functions.map(_.asInstanceOf[GapFillNeighbors]),
+                childOutput,
+                (expressions, schema) =>
+                  MutableProjection.create(expressions, schema))
 
           // Entire Partition Frame.
           case ("AGGREGATE", _, UnboundedPreceding, UnboundedFollowing, _) =>

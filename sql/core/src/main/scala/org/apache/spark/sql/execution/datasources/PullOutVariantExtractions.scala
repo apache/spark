@@ -19,8 +19,9 @@ package org.apache.spark.sql.execution.datasources
 
 import scala.collection.mutable
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, Cast, Expression,
-  NamedExpression, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeSet, Cast,
+  ConditionalExpression, EvalMode, Expression, HigherOrderFunction, In, NamedExpression, Or,
+  SortOrder, TryEval}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.catalyst.plans.LeftExistence
@@ -28,7 +29,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, JOIN, SORT}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.VariantType
+import org.apache.spark.sql.types.{StringType, VariantType}
 
 /**
  * Hoists variant extractions out of operators that variant-into-scan pushdown cannot see through,
@@ -114,6 +115,18 @@ import org.apache.spark.sql.types.VariantType
  * operator. With the flag off, strict `VariantGet` and `Cast` retain their existing behavior
  * because they are not currently classified as [[Expression.throwable]]. If an extraction is
  * classified as throwable, it crosses a join only when cast-error deferral is enabled.
+ *
+ * An extraction that can fail is never hoisted from a position that its operator guards: one it
+ * does not always evaluate -- a branch of a [[ConditionalExpression]] (`CASE WHEN`, `IF`,
+ * `COALESCE`, ...), an operand of a short-circuiting `AND`/`OR` other than the first, an `IN` list,
+ * a lambda function of a [[HigherOrderFunction]], or the function of an aggregate with a `FILTER`
+ * clause -- or the child of a [[TryEval]], which returns null when its child fails. The hoisted
+ * `Project` evaluates the extraction on every row and lets it fail, so a guard such as
+ * `max(CASE WHEN k = 'int' THEN cast(v AS int) END)` would no longer protect the rows it skips,
+ * and the query would fail on them. Such an extraction stays in place and its variant is read
+ * whole, unless the operator also evaluates the same extraction where nothing guards it. That
+ * copy is hoisted, so the guarded copy reuses its alias: the `Project` evaluates the extraction on
+ * every row either way.
  */
 object PullOutVariantExtractions extends Rule[LogicalPlan] {
 
@@ -161,8 +174,10 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     // no benefit. It would also break Once-batch idempotence: the hoisted `_ve0` is a VariantType
     // attribute, so a wrapping `cast(_ve0 as string)` (e.g. from `v:a::string`, which desugars to
     // `cast(variant_get(v, '$.a') as string)`) would match the Cast branch below on the next pass.
+    // A path with `[*]` is not pushed down either.
     case g: VariantGet =>
-      !g.targetType.isInstanceOf[VariantType] && g.path.foldable && isVariantColumnPath(g.child)
+      !g.targetType.isInstanceOf[VariantType] && g.path.foldable && !g.hasWildcardPath &&
+        isVariantColumnPath(g.child)
     // A variant-to-variant `Cast` (e.g. `cast(v as variant)`) is a whole-variant read: its sole
     // requested field targets `VariantType`, which the pushdown drops (see SPARK-57499) because a
     // lone variant-typed slot saves no I/O and is mishandled by the reader. Hoisting it would add a
@@ -177,6 +192,50 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     // the original error timing with its per-row cast-error companion column when enabled.
     isHoistable(e) && (!e.throwable ||
       SQLConf.get.getConf(SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR))
+  }
+
+  // Whether evaluating a hoistable extraction can raise an error: a `variant_get` or a cast fails
+  // on a value it cannot convert to the target type, unless it is the `try_` form. A conversion to
+  // the default STRING type cannot fail: an object or an array becomes its JSON text, and every
+  // scalar has a string form. A collated or length-limited STRING is not the default type.
+  private def canFail(e: Expression): Boolean = e match {
+    case g: VariantGet => g.failOnError && g.targetType != StringType
+    case c: Cast => c.evalMode != EvalMode.TRY && c.dataType != StringType
+    case _ => true
+  }
+
+  // The children of `e` that it does not guard: those it evaluates whenever it is evaluated, and
+  // whose errors it does not catch. A conditional expression can skip its other children, and so
+  // can a short-circuiting `AND`/`OR` its right operand. `IN` evaluates its list only until an
+  // element matches, and nothing at all when the list is empty. A higher-order function does not
+  // call its lambda functions on an empty array, and an aggregate with a FILTER clause evaluates
+  // its function only on the rows that pass it. A `TryEval` returns null when its child fails.
+  private def unguardedChildren(e: Expression): Seq[Expression] = e match {
+    case _: TryEval => Nil
+    case c: ConditionalExpression => c.alwaysEvaluatedInputs
+    case and: And => Seq(and.left)
+    case or: Or => Seq(or.left)
+    case in: In => if (in.list.nonEmpty) Seq(in.value) else Nil
+    case h: HigherOrderFunction => h.alwaysEvaluatedArguments
+    case ae: AggregateExpression if ae.filter.isDefined => ae.filter.toSeq
+    case _ => e.children
+  }
+
+  /**
+   * Applies `rule` to the extractions in `e`, top-down, except that an extraction which can fail is
+   * left in place where `e` guards it (see the class doc).
+   */
+  private def transformExtractions(e: Expression)(
+      rule: PartialFunction[Expression, Expression]): Expression = {
+    def visit(expr: Expression, unguarded: Boolean): Expression = expr match {
+      case ex if (unguarded || !canFail(ex)) && rule.isDefinedAt(ex) => rule(ex)
+      case _ =>
+        val unguardedInputs = unguardedChildren(expr)
+        expr.mapChildren { child =>
+          visit(child, unguarded && unguardedInputs.exists(_ eq child))
+        }
+    }
+    visit(e, unguarded = true)
   }
 
   /**
@@ -195,8 +254,19 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
       extracted.getOrElseUpdate(ex.canonicalized, Alias(ex, s"_ve${extracted.size}")()).toAttribute
 
     /** Replaces every hoistable extraction in `e` with a reference to its (new) alias. */
-    def hoist(e: Expression): Expression = e.transformDown {
+    def hoist(e: Expression): Expression = transformExtractions(e) {
       case ex if hoistable(ex) => aliasFor(ex)
+    }
+
+    /**
+     * Replaces each extraction in `e` that this hoister has already hoisted with a reference to its
+     * alias, also where `hoist` left it in place. The hoisted `Project` evaluates the extraction on
+     * every row anyway, so the reference adds no evaluation and no error, and the variant need not
+     * be read whole for it. Call it after `hoist` has run on every expression of the operator.
+     */
+    def reuse(e: Expression): Expression = if (isEmpty) e else e.transformDown {
+      case ex if isHoistable(ex) && extracted.contains(ex.canonicalized) =>
+        extracted(ex.canonicalized).toAttribute
     }
   }
 
@@ -315,7 +385,7 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
       leftHoister: ExtractionHoister,
       rightHoister: ExtractionHoister): Seq[NamedExpression] = {
     projectList.map { e =>
-      e.transformDown {
+      transformExtractions(e) {
         case ex if isJoinHoistable(ex) =>
           if (ex.references.subsetOf(leftOutput)) {
             leftHoister.aliasFor(ex)
@@ -334,9 +404,14 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     // top-level extraction in `aggregateExpressions` is a grouping-key reference (grouping keys are
     // already pulled out by `PullOutGroupingExpressions`); hoisting it would leave the `Aggregate`
     // referencing a column that is neither grouped nor aggregated.
-    val newAggExprs = agg.aggregateExpressions.map {
+    val hoistedAggExprs = agg.aggregateExpressions.map {
       _.transform {
-        case ae: AggregateExpression => ae.withNewChildren(ae.children.map(hoister.hoist))
+        case ae: AggregateExpression => hoister.hoist(ae)
+      }.asInstanceOf[NamedExpression]
+    }
+    val newAggExprs = hoistedAggExprs.map {
+      _.transform {
+        case ae: AggregateExpression => hoister.reuse(ae)
       }.asInstanceOf[NamedExpression]
     }
 
@@ -403,10 +478,16 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     carried.forall(_.references.subsetOf(grandChildOutput))
   }
 
+  // Hoists the extractions of every sort key, then lets a guarded copy of one reuse its alias.
+  private def hoistSortOrder(
+      order: Seq[SortOrder], hoister: ExtractionHoister): Seq[SortOrder] = {
+    order.map(hoister.hoist).map(hoister.reuse(_).asInstanceOf[SortOrder])
+  }
+
   private def rewriteSortUnderProject(
       project: Project, projectList: Seq[NamedExpression], sort: Sort): LogicalPlan = {
     val hoister = extractionHoister(sort.child)
-    val newOrder = sort.order.map(hoister.hoist(_).asInstanceOf[SortOrder])
+    val newOrder = hoistSortOrder(sort.order, hoister)
     if (hoister.isEmpty) {
       project
     } else {
@@ -437,7 +518,7 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
   // Sort-under-Project whose `v` is also selected. See the class doc.
   private def rewriteBareSort(sort: Sort): LogicalPlan = {
     val hoister = extractionHoister(sort.child)
-    val newOrder = sort.order.map(hoister.hoist(_).asInstanceOf[SortOrder])
+    val newOrder = hoistSortOrder(sort.order, hoister)
     if (hoister.isEmpty) {
       sort
     } else {
@@ -468,7 +549,7 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
     // the join condition (its extractions feed the equi-key comparison) and the Project above the
     // join (its extractions -- e.g. aggregate arguments hoisted here by `rewriteAggregate`, or a
     // user's `SELECT variant_get(...)`), so the pushdown sees them below the join.
-    val newCondition = join.condition.map(_.transformDown {
+    val hoistedCondition = join.condition.map(transformExtractions(_) {
       case ex if isJoinHoistable(ex) =>
         if (ex.references.subsetOf(leftOutput)) {
           leftHoister.aliasFor(ex)
@@ -478,8 +559,13 @@ object PullOutVariantExtractions extends Rule[LogicalPlan] {
           ex
         }
     })
-    val newProjectList =
+    val hoistedProjectList =
       hoistProjectListExtractions(projectList, leftOutput, rightOutput, leftHoister, rightHoister)
+    // A guarded copy of an extraction that either side already computes reuses its alias. An alias
+    // of one side resolves only extractions over that side's columns.
+    def reuse(e: Expression): Expression = rightHoister.reuse(leftHoister.reuse(e))
+    val newCondition = hoistedCondition.map(reuse)
+    val newProjectList = hoistedProjectList.map(reuse(_).asInstanceOf[NamedExpression])
 
     if (leftHoister.isEmpty && rightHoister.isEmpty) {
       project

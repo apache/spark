@@ -57,12 +57,14 @@ import org.apache.spark.storage.StorageLevel
  *                          handed a different child can say so, and in the case class product so
  *                          that `QueryPlan.doCanonicalize` normalizes its exprIds along with
  *                          `plannedPartitioning`'s, which is what keeps the comparison meaningful.
- * @param joinKeyPositions Optional projection selecting a subset of the partitioning key positions,
- *                         so that partitions sharing the projected key are coalesced. Used whenever
- *                         the cluster keys are a subset of the partition keys, either the join
- *                         keys of a storage-partitioned join or the `PARTITION BY` and grouping
- *                         keys of a single-child operator. The name is historical, the projection
- *                         is not join-specific.
+ * @param joinKeyPositions Optional projection selecting partitioning key positions, in the order
+ *                         listed, so that partitions sharing the projected key are coalesced. Used
+ *                         whenever the cluster keys are a subset of the partition keys, either the
+ *                         join keys of a storage-partitioned join or the `PARTITION BY` and
+ *                         grouping keys of a single-child operator. A storage-partitioned join may
+ *                         also list the positions in another order than the child's, to line it up
+ *                         with the other side. The name is historical, the projection is not
+ *                         join-specific.
  * @param expectedKeyCount How many partition keys the planner expected, when it aligned this node
  *                         to a merged key set. The keys themselves live in `grouping`, so this
  *                         carries no second copy of them.
@@ -738,11 +740,18 @@ private[sql] object GroupPartitionsExec {
                   // argument takes the place of `reduced`'s. A side shuffled onto this layout
                   // reports `bucket(8, b + 1)` next to `bucket(8, id)`, or `b + 1` next to an
                   // identity `id`.
+                  // Only the column argument is replaced; `reduced` keeps its own literal
+                  // parameters, e.g. the reduced bucket count, and `rewriteColumnSlots` gives
+                  // the partner it was reduced together with the same argument shape.
                   val argument = expr match {
-                    case t: TransformExpression => t.children
-                    case e => Seq(e)
+                    case t: TransformExpression => t.columnSlots match {
+                      case Seq(slot) => slot
+                      case slots => throw SparkException.internalError(
+                        s"Expected one column argument in $t, got ${slots.length}")
+                    }
+                    case e => e
                   }
-                  reduced.copy(children = argument)
+                  reduced.rewriteColumnSlots(_ => argument)
                 case (expr, None) => expr
               }
             case None => projectedExpressions
@@ -866,11 +875,11 @@ private[sql] object GroupPartitionsExec {
 
     // A projection that only reorders the key columns merges no key, but it still re-labels the
     // groups into a different key space, which no index alignment can undo, so `isIdentity` reads
-    // this rather than the narrower "dropped a position" test. No producer of `joinKeyPositions`
-    // emits anything but ascending positions today, so the difference is defence in depth. The
-    // cheap term also gates the scan below: a grouping that left the keys as they are groups the
-    // child's own key values, and one of those groups can only ever cover the one key it was built
-    // from.
+    // this rather than the narrower "dropped a position" test. A storage-partitioned join reorders
+    // one side onto the other's order (`KeyedShuffleSpec.pairedProjections`), so the difference is
+    // reachable. The cheap term also gates the scan below: a grouping that left the keys as they
+    // are groups the child's own key values, and one of those groups can only ever cover the one
+    // key it was built from.
     val keysRewritten =
       joinKeyPositions.exists(_ != childKp.expressions.indices) || reducers.isDefined
     val isCollapsed = childKp.isCollapsed || keysRewritten && {

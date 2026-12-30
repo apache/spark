@@ -15,9 +15,13 @@
 # limitations under the License.
 #
 
+import unittest
 
+from pyspark.errors import PySparkValueError
 from pyspark.sql import Row
+from pyspark.sql.functions import lit
 from pyspark.testing.sqlutils import ReusedSQLTestCase
+from pyspark.testing.utils import have_numpy
 
 
 class SQLTestsMixin:
@@ -55,6 +59,56 @@ class SQLTestsMixin:
 
             self.assertEqual(df.take(1), [Row(id=2)])
             self.assertEqual(df.tail(1), [Row(id=5)])
+
+    @unittest.skipIf(not have_numpy, "NumPy is required for this test.")
+    def test_args_numpy_arrays(self):
+        import numpy as np
+
+        values = [
+            (np.array([1, 2]), "array<bigint>", [1, 2]),
+            (np.array([1, 2], np.int32), "array<int>", [1, 2]),
+            (np.array([1.5], np.float32), "array<float>", [1.5]),
+            (np.array([True, False]), "array<boolean>", [True, False]),
+            (np.array(["a", "b"]), "array<string>", ["a", "b"]),
+        ]
+        for value, type_name, expected in values:
+            with self.subTest(value=value):
+                row = self.spark.sql("SELECT typeof(:a) AS t, :a AS v", args={"a": value}).first()
+                self.assertEqual((row.t, row.v), (type_name, expected))
+                row = self.spark.sql("SELECT typeof(?) AS t, ? AS v", args=[value, value]).first()
+                self.assertEqual((row.t, row.v), (type_name, expected))
+
+    @unittest.skipIf(not have_numpy, "NumPy is required for this test.")
+    def test_args_numpy_arrays_in_lists(self):
+        import numpy as np
+
+        values = [
+            ([np.array([1, 2]), np.array([3])], "array<array<bigint>>", [[1, 2], [3]]),
+            (
+                [[np.array([1, 2])], [np.array([3])]],
+                "array<array<array<bigint>>>",
+                [[[1, 2]], [[3]]],
+            ),
+            ([np.array([1, 2]), np.array([], np.int64)], "array<array<bigint>>", [[1, 2], []]),
+            (np.array([], np.int64), "array<void>", []),
+            ([[1], [2, 3]], "array<array<int>>", [[1], [2, 3]]),
+        ]
+        # The element type of an empty array depends on this config.
+        with self.sql_conf({"spark.sql.legacy.createEmptyCollectionUsingStringType": False}):
+            for value, type_name, expected in values:
+                with self.subTest(value=value):
+                    row = self.spark.sql(
+                        "SELECT typeof(:a) AS t, :a AS v", args={"a": value}
+                    ).first()
+                    self.assertEqual((row.t, row.v), (type_name, expected))
+                    row = self.spark.sql(
+                        "SELECT typeof(?) AS t, ? AS v", args=[value, value]
+                    ).first()
+                    self.assertEqual((row.t, row.v), (type_name, expected))
+
+        with self.assertRaises(PySparkValueError) as pe:
+            self.spark.sql("SELECT :a", args={"a": [np.array([1]), lit(1)]})
+        self.assertEqual(pe.exception.getCondition(), "COLUMN_IN_LIST")
 
     def test_kwargs_literal(self):
         with self.temp_view("test"):

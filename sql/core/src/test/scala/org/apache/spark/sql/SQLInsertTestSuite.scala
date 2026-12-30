@@ -385,10 +385,14 @@ trait SQLInsertTestSuite extends QueryTest with AdaptiveSparkPlanHelper {
         Row("a", "2019-01-01", "2019-01-01 11:11:11", "Spark SQL", "p1",
           "2019-01-01", "2019-01-01 11:11:11", "Spark SQL"))
 
-      val e = intercept[AnalysisException] {
-        sql("CREATE TABLE t2(name STRING, part INTERVAL) USING PARQUET PARTITIONED BY (part)")
-      }.getMessage
-      assert(e.contains("Cannot use \"INTERVAL\""))
+      checkV1AndV2Error(
+        exception = intercept[AnalysisException] {
+          sql("CREATE TABLE t2(name STRING, part INTERVAL) USING PARQUET PARTITIONED BY (part)")
+        },
+        v1ErrorClass = "INVALID_PARTITION_COLUMN_DATA_TYPE",
+        v2ErrorClass = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+        v1Parameters = Map("type" -> "\"INTERVAL\""),
+        v2Parameters = Map("columnName" -> "`part`", "columnType" -> "\"INTERVAL\""))
     }
   }
 

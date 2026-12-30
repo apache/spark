@@ -18,7 +18,7 @@
 package org.apache.spark.scheduler
 
 import java.util.Properties
-import java.util.concurrent.{Callable, CountDownLatch, FutureTask, LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, FutureTask, LinkedBlockingQueue, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import scala.collection.mutable
@@ -45,7 +45,7 @@ import org.apache.spark.resource.TestResourceIDs._
 import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcEnv, RpcTimeout}
 import org.apache.spark.scheduler.cluster.{CoarseGrainedSchedulerBackend, ExecutorInfo}
 import org.apache.spark.scheduler.cluster.CoarseGrainedClusterMessages._
-import org.apache.spark.util.{RpcUtils, SerializableBuffer, Utils}
+import org.apache.spark.util.{ManualClock, RpcUtils, SerializableBuffer, ThreadUtils, Utils}
 
 class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkContext
     with Eventually {
@@ -255,12 +255,12 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
       s"/users/${attributes("USER")}/containers/${attributes("CONTAINER_ID")}"
 
     var executorAddedCount: Int = 0
+    // An assertion in the listener would not fail the test, so check the log urls afterwards.
+    val addedLogUrls = new ConcurrentHashMap[String, Map[String, String]]()
     val listener = new SparkListener() {
       override def onExecutorAdded(executorAdded: SparkListenerExecutorAdded): Unit = {
         executorAddedCount += 1
-        assert(executorAdded.executorInfo.logUrlMap === Seq("stdout", "stderr").map { file =>
-          file -> (baseUrl + s"/$file")
-        }.toMap)
+        addedLogUrls.put(executorAdded.executorId, executorAdded.executorInfo.logUrlMap)
       }
     }
 
@@ -278,6 +278,42 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
 
     sc.listenerBus.waitUntilEmpty(executorUpTimeout.toMillis)
     assert(executorAddedCount === 3)
+    Seq("1", "2", "3").foreach { executorId =>
+      assert(addedLogUrls.get(executorId) === Seq("stdout", "stderr").map { file =>
+        file -> (baseUrl + s"/$file")
+      }.toMap)
+    }
+  }
+
+  test("SPARK-62643: empty custom log url for Spark UI is not applied") {
+    val conf = new SparkConf()
+      .set(UI.CUSTOM_EXECUTOR_LOG_URL, "")
+      .setMaster("local-cluster[0, 3, 1024]")
+      .setAppName("test")
+
+    sc = new SparkContext(conf)
+    val backend = sc.schedulerBackend.asInstanceOf[CoarseGrainedSchedulerBackend]
+    val mockEndpointRef = mock[RpcEndpointRef]
+    val mockAddress = mock[RpcAddress]
+
+    val logUrls = Map(
+      "stdout" -> "http://oldhost:8888/logs/dummy/stdout",
+      "stderr" -> "http://oldhost:8888/logs/dummy/stderr")
+
+    // An assertion in the listener would not fail the test, so check the log urls afterwards.
+    val addedLogUrls = new AtomicReference[Map[String, String]]()
+    sc.addSparkListener(new SparkListener() {
+      override def onExecutorAdded(executorAdded: SparkListenerExecutorAdded): Unit = {
+        addedLogUrls.set(executorAdded.executorInfo.logUrlMap)
+      }
+    })
+
+    backend.driverEndpoint.askSync[Boolean](
+      RegisterExecutor("1", mockEndpointRef, mockAddress.host, 1, logUrls, Map.empty,
+        Map.empty, ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID))
+
+    sc.listenerBus.waitUntilEmpty(executorUpTimeout.toMillis)
+    assert(addedLogUrls.get() === logUrls)
   }
 
   test("extra resources from executor") {
@@ -728,6 +764,319 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
     assert(executor.launchedTasks.isEmpty)
   }
 
+  test("SPARK-62875: pipelined slot check: a group is admitted while another job's task runs " +
+    "on a decommissioning executor") {
+    val conf = new SparkConf().set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+    val backend = createDecommissionBackend(conf)
+    // Another job's only task runs on executor 1, the only executor so far.
+    val executor1 = registerDecommissionExecutor(backend, "1")
+    val otherJob = submitDecommissionTestJob(new MyRDD(sc, 1, Nil))
+    eventually(timeout(10.seconds)) {
+      assert(outstandingTasksOfDecommissionTest(backend) === 1)
+    }
+    backend.driverEndpoint.send(ReviveOffers)
+    val otherTask = executor1.nextTask()
+    val executor2 = registerDecommissionExecutor(backend, "2")
+    val executor3 = registerDecommissionExecutor(backend, "3")
+
+    // Executor 1 starts decommissioning. The two slots of executors 2 and 3 remain, and both are
+    // idle. The other job's task keeps running on executor 1 and holds neither of them.
+    assert(backend.decommissionExecutors(
+      Array("1" -> ExecutorDecommissionInfo("host drain")), false, false) === Seq("1"))
+    assert(!backend.isExecutorActive("1"))
+
+    // The group needs two slots at once, for its producer task and its consumer task.
+    val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+    eventually(timeout(10.seconds)) {
+      pipelinedJob.value.foreach { result =>
+        assert(result.isSuccess, s"the group fits the two idle slots but was rejected: $result")
+      }
+      assert(outstandingTasksOfDecommissionTest(backend) === 2)
+    }
+    backend.driverEndpoint.send(ReviveOffers)
+    val groupTasks = Seq(executor2.nextTask(), executor3.nextTask())
+    assert(executor1.launchedTasks.isEmpty)
+    groupTasks.foreach(completeDecommissionTestTask(backend, _))
+    ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+
+    completeDecommissionTestTask(backend, otherTask)
+    ThreadUtils.awaitResult(otherJob, 10.seconds)
+  }
+
+  test("SPARK-62875: pipelined slot check: a group that does not fit is still rejected while " +
+    "an executor decommissions") {
+    val conf = new SparkConf().set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+    val backend = createDecommissionBackend(conf)
+    // Another job has two tasks: one runs on executor 1, the other on executor 2.
+    val executor1 = registerDecommissionExecutor(backend, "1")
+    val otherJob = submitDecommissionTestJob(new MyRDD(sc, 2, Nil))
+    eventually(timeout(10.seconds)) {
+      assert(outstandingTasksOfDecommissionTest(backend) === 2)
+    }
+    backend.driverEndpoint.send(ReviveOffers)
+    val otherTasks = mutable.ArrayBuffer(executor1.nextTask())
+    val executor2 = registerDecommissionExecutor(backend, "2")
+    backend.driverEndpoint.send(ReviveOffers)
+    otherTasks += executor2.nextTask()
+    registerDecommissionExecutor(backend, "3")
+
+    // Executor 1 starts decommissioning. Of the two remaining slots, the other job's task on
+    // executor 2 holds one, so a group that needs two slots at once does not fit.
+    assert(backend.decommissionExecutors(
+      Array("1" -> ExecutorDecommissionInfo("host drain")), false, false) === Seq("1"))
+    val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+    val failure = intercept[SparkException] {
+      ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+    }
+    checkError(
+      exception = failure.getCause.asInstanceOf[SparkException],
+      condition = "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT",
+      parameters = Map("numTasks" -> "2", "numSlots" -> "1"))
+
+    otherTasks.foreach(completeDecommissionTestTask(backend, _))
+    ThreadUtils.awaitResult(otherJob, 10.seconds)
+  }
+
+  test("pipelined slot check: a group that does not fit is rejected while an executor is " +
+    "excluded on failure") {
+    val conf = new SparkConf()
+      .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+    val backend = createDecommissionBackend(conf)
+    registerDecommissionExecutor(backend, "1")
+    registerDecommissionExecutor(backend, "2")
+
+    // The excluded executor stays registered, but the task scheduler filters its offers.
+    val scheduler = backend.taskScheduler
+    scheduler.synchronized {
+      val healthTracker = scheduler.healthTrackerOpt.get
+      healthTracker.updateExcludedForFetchFailure("localhost", "1")
+      assert(healthTracker.isExecutorExcluded("1"))
+      assert(backend.isExecutorActive("1"))
+    }
+
+    val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+    val failure = withClue("the group was admitted against the excluded executor's slot: ") {
+      intercept[SparkException] {
+        ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+      }
+    }
+    checkError(
+      exception = failure.getCause.asInstanceOf[SparkException],
+      condition = "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT",
+      parameters = Map("numTasks" -> "2", "numSlots" -> "1"))
+  }
+
+  test("pipelined slot check: a group that does not fit is rejected while a node is excluded") {
+    val conf = new SparkConf()
+      .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+      .set(SHUFFLE_SERVICE_ENABLED, true)
+    val backend = createDecommissionBackend(conf)
+    registerDecommissionExecutor(backend, "1")
+    registerDecommissionExecutor(backend, "2")
+    registerDecommissionExecutor(backend, "3", host = "other-host")
+
+    val scheduler = backend.taskScheduler
+    scheduler.synchronized {
+      val healthTracker = scheduler.healthTrackerOpt.get
+      healthTracker.updateExcludedForFetchFailure("localhost", "1")
+      assert(healthTracker.isNodeExcluded("localhost"))
+      assert(!healthTracker.isExecutorExcluded("2"))
+    }
+    assert(backend.maxNumConcurrentTasks(sc.resourceProfileManager.defaultResourceProfile) === 3)
+
+    val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+    val failure = intercept[SparkException] {
+      ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+    }
+    checkError(
+      exception = failure.getCause.asInstanceOf[SparkException],
+      condition = "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT",
+      parameters = Map("numTasks" -> "2", "numSlots" -> "1"))
+  }
+
+  for (excludeNode <- Seq(false, true)) {
+    val excluded = if (excludeNode) "node-excluded sibling executor" else "excluded executor"
+    test(s"pipelined slot check: another task on the $excluded does not block admission") {
+      val conf = new SparkConf()
+        .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+        .set(EXCLUDE_ON_FAILURE_ENABLED, true)
+        .set(EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+        .set(EXCLUDE_ON_FAILURE_KILL_ENABLED, false)
+        .set(SHUFFLE_SERVICE_ENABLED, excludeNode)
+      val backend = createDecommissionBackend(conf)
+      val executor1 = registerDecommissionExecutor(backend, "1")
+      val otherJob = submitDecommissionTestJob(new MyRDD(sc, 1, Nil))
+      eventually(timeout(10.seconds)) {
+        assert(outstandingTasksOfDecommissionTest(backend) === 1)
+      }
+      backend.driverEndpoint.send(ReviveOffers)
+      val otherTask = executor1.nextTask()
+      if (excludeNode) {
+        registerDecommissionExecutor(backend, "4")
+      }
+      val executor2 = registerDecommissionExecutor(backend, "2", host = "other-host")
+      val executor3 = registerDecommissionExecutor(backend, "3", host = "other-host")
+
+      val scheduler = backend.taskScheduler
+      scheduler.synchronized {
+        val tracker = scheduler.healthTrackerOpt.get
+        tracker.updateExcludedForFetchFailure("localhost", if (excludeNode) "4" else "1")
+        assert(tracker.isNodeExcluded("localhost") === excludeNode)
+        assert(tracker.isExecutorExcluded("1") === !excludeNode)
+      }
+
+      val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+      eventually(timeout(10.seconds)) {
+        pipelinedJob.value.foreach { result =>
+          assert(result.isSuccess, s"the group fits the two idle slots but was rejected: $result")
+        }
+        assert(outstandingTasksOfDecommissionTest(backend) === 2)
+      }
+      backend.driverEndpoint.send(ReviveOffers)
+      val tasks = Seq(executor2.nextTask(), executor3.nextTask())
+      tasks.foreach(completeDecommissionTestTask(backend, _))
+      ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+
+      completeDecommissionTestTask(backend, otherTask)
+      ThreadUtils.awaitResult(otherJob, 10.seconds)
+    }
+  }
+
+  test("pipelined slot check: an expired exclusion is cleared at admission") {
+    val conf = new SparkConf()
+      .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_KILL_ENABLED, false)
+      .set(SHUFFLE_SERVICE_ENABLED, false)
+    val backend = createDecommissionBackend(conf)
+    val executor1 = registerDecommissionExecutor(backend, "1")
+    val executor2 = registerDecommissionExecutor(backend, "2")
+    val scheduler = backend.taskScheduler
+    scheduler.synchronized {
+      val tracker = scheduler.healthTrackerOpt.get
+      tracker.updateExcludedForFetchFailure("localhost", "1")
+      scheduler.exclusionClock.advance(tracker.EXCLUDE_ON_FAILURE_TIMEOUT_MILLIS + 1)
+      assert(tracker.isExecutorExcluded("1"))
+    }
+
+    val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+    eventually(timeout(10.seconds)) {
+      pipelinedJob.value.foreach { result =>
+        assert(result.isSuccess, s"the group fits the two idle slots but was rejected: $result")
+      }
+      assert(outstandingTasksOfDecommissionTest(backend) === 2)
+    }
+    assert(backend.heldSchedulerLockForPipelinedCapacity,
+      "admission must still hold the task scheduler lock when it reads capacity")
+    backend.driverEndpoint.send(ReviveOffers)
+    val tasks = Seq(executor1.nextTask(), executor2.nextTask())
+    tasks.foreach(completeDecommissionTestTask(backend, _))
+    ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+  }
+
+  test("pipelined slot check: expiry restores both a running task and its executor's slot") {
+    val conf = new SparkConf()
+      .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_KILL_ENABLED, false)
+      .set(SHUFFLE_SERVICE_ENABLED, false)
+    val backend = createDecommissionBackend(conf)
+    val executor1 = registerDecommissionExecutor(backend, "1")
+    val otherJob = submitDecommissionTestJob(new MyRDD(sc, 1, Nil))
+    eventually(timeout(10.seconds)) {
+      assert(outstandingTasksOfDecommissionTest(backend) === 1)
+    }
+    backend.driverEndpoint.send(ReviveOffers)
+    val otherTask = executor1.nextTask()
+    registerDecommissionExecutor(backend, "2")
+
+    val scheduler = backend.taskScheduler
+    scheduler.synchronized {
+      val tracker = scheduler.healthTrackerOpt.get
+      tracker.updateExcludedForFetchFailure("localhost", "1")
+      scheduler.exclusionClock.advance(tracker.EXCLUDE_ON_FAILURE_TIMEOUT_MILLIS + 1)
+      assert(tracker.isExecutorExcluded("1"))
+    }
+    // With no intervening offers, admission must expire the exclusion before counting the
+    // running task. Expiring only before the capacity read would report two free slots.
+    val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+    val failure = withClue("the group was admitted against the still-running task's slot: ") {
+      intercept[SparkException] {
+        ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
+      }
+    }
+    checkError(
+      exception = failure.getCause.asInstanceOf[SparkException],
+      condition = "CONCURRENT_SCHEDULER_INSUFFICIENT_SLOT",
+      parameters = Map("numTasks" -> "2", "numSlots" -> "1"))
+
+    completeDecommissionTestTask(backend, otherTask)
+    ThreadUtils.awaitResult(otherJob, 10.seconds)
+  }
+
+  test("SPARK-62875: pipelined slot check: a running task is left out only while its " +
+    "executor is decommissioning") {
+    // Keep the decommission state of a removed executor (dropped at once by default), so that a
+    // count keyed on that state, not on the executors the task scheduler tracks, fails below.
+    val conf = new SparkConf().set(SCHEDULER_MAX_RETAINED_REMOVED_EXECUTORS, 10)
+    val backend = createDecommissionBackend(conf)
+    val scheduler = backend.taskScheduler
+    // A job has two tasks: one runs on executor 1, the other on executor 2.
+    val executor1 = registerDecommissionExecutor(backend, "1")
+    submitDecommissionTestJob(new MyRDD(sc, 2, Nil))
+    eventually(timeout(10.seconds)) {
+      assert(outstandingTasksOfDecommissionTest(backend) === 2)
+    }
+    backend.driverEndpoint.send(ReviveOffers)
+    executor1.nextTask()
+    val executor2 = registerDecommissionExecutor(backend, "2")
+    backend.driverEndpoint.send(ReviveOffers)
+    executor2.nextTask()
+    assert(backend.isExecutorActive("1") && backend.isExecutorActive("2"))
+
+    // Executor 1 starts decommissioning: it leaves the capacity, and its task leaves the count.
+    assert(backend.decommissionExecutors(
+      Array("1" -> ExecutorDecommissionInfo("host drain")), false, false) === Seq("1"))
+    assert(!backend.isExecutorActive("1"))
+    assert(outstandingTasksOfDecommissionTest(backend) === 1)
+
+    // The driver also asks to kill executor 1. The task scheduler does not learn of a kill
+    // request, so the task on this decommissioning executor stays left out until the executor's
+    // loss is reported, which is the accepted case.
+    backend.killExecutors(Seq("1"), adjustTargetNumExecutors = false, countFailures = false,
+      force = true)
+    assert(backend.executorsPendingToRemove.contains("1"))
+    assert(!backend.isExecutorActive("1"))
+    assert(outstandingTasksOfDecommissionTest(backend) === 1)
+
+    // The driver asks to kill executor 2, which is not decommissioning. It leaves the capacity
+    // too, but its task stays in the count: a task on an executor that is not decommissioning was
+    // never left out, and the task scheduler does not learn of this kill request either. The task
+    // is enqueued again when the executor is gone.
+    backend.killExecutors(Seq("2"), adjustTargetNumExecutors = false, countFailures = false,
+      force = true)
+    assert(backend.executorsPendingToRemove.contains("2"))
+    assert(!backend.isExecutorActive("2"))
+    assert(outstandingTasksOfDecommissionTest(backend) === 1)
+
+    // The loss of executor 1 is reported before its reason is known. Its task will be enqueued
+    // again when the reason arrives, so it is counted again from now on.
+    scheduler.executorLost("1", LossReasonPending)
+    assert(outstandingTasksOfDecommissionTest(backend) === 2)
+
+    // Executor 1 is removed, and its task is enqueued again.
+    backend.driverEndpoint.send(RemoveExecutor("1", ExecutorProcessLost("test")))
+    flushDecommissionBackend(backend)
+    assert(!backend.isExecutorActive("1"))
+    assert(outstandingTasksOfDecommissionTest(backend) === 2)
+  }
+
   test("SPARK-41766: New registered executor should receive decommission request" +
     " sent before registration") {
     val conf = new SparkConf()
@@ -1034,11 +1383,12 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
   private def registerDecommissionExecutor(
       backend: DecommissionTestSchedulerBackend,
       executorId: String,
-      cores: Int = 1)
+      cores: Int = 1,
+      host: String = "localhost")
       : DecommissionTestExecutorRpcEndpointRef = {
     val executor = new DecommissionTestExecutorRpcEndpointRef(sc.conf, executorId)
     assert(backend.driverEndpoint.askSync[Boolean](
-      RegisterExecutor(executorId, executor, "localhost", cores, Map.empty, Map.empty,
+      RegisterExecutor(executorId, executor, host, cores, Map.empty, Map.empty,
         Map.empty, ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)))
     backend.driverEndpoint.send(LaunchedExecutor(executorId))
     flushDecommissionBackend(backend)
@@ -1061,6 +1411,27 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
       task.executorId, task.taskId, TaskState.FINISHED, new SerializableBuffer(serializedResult),
       task.cpus, task.resources))
     flushDecommissionBackend(backend)
+  }
+
+  /**
+   * Submits a job with one result task per partition of `rdd`. The tasks do not run: a test
+   * finishes each of them with `completeDecommissionTestTask`.
+   */
+  private def submitDecommissionTestJob(rdd: RDD[(Int, Int)]): FutureAction[Unit] = {
+    sc.submitJob(rdd, (_: Iterator[(Int, Int)]) => 0, rdd.partitions.indices,
+      (_: Int, _: Int) => (), ())
+  }
+
+  /** A job with one pipelined producer task and one consumer task, which need a slot at once. */
+  private def pipelinedDecommissionTestRdd(): RDD[(Int, Int)] = {
+    val producer = new MyRDD(sc, 1, Nil)
+    new MyRDD(sc, 1, List(new PipelinedShuffleDependency(producer, new HashPartitioner(1))))
+  }
+
+  /** The count that the pipelined slot check subtracts from the capacity. */
+  private def outstandingTasksOfDecommissionTest(backend: DecommissionTestSchedulerBackend): Int = {
+    backend.taskScheduler.outstandingTasksForOtherWorkInProfile(
+      ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID, Set.empty)
   }
 
   private def startDecommissionRequest[T](body: => T): (Thread, FutureTask[T]) = {
@@ -1098,7 +1469,7 @@ private class CSMockExternalClusterManager extends ExternalClusterManager {
     masterURL match {
       case MOCK_REGEX(backendClassName)
           if backendClassName == classOf[DecommissionTestSchedulerBackend].getName =>
-        ts = new TaskSchedulerImpl(sc, sc.conf.get(TASK_MAX_FAILURES))
+        ts = new DecommissionTestTaskScheduler(sc)
       case _ =>
         ts = mock[TaskSchedulerImpl]
         when(ts.sc).thenReturn(sc)
@@ -1114,8 +1485,10 @@ private class CSMockExternalClusterManager extends ExternalClusterManager {
       sc: SparkContext,
       masterURL: String,
       scheduler: TaskScheduler): SchedulerBackend = {
-    masterURL match {
-      case MOCK_REGEX(backendClassName) =>
+    (masterURL, scheduler) match {
+      case (_, s: DecommissionTestTaskScheduler) =>
+        new DecommissionTestSchedulerBackend(s, sc.env.rpcEnv)
+      case (MOCK_REGEX(backendClassName), _) =>
         val backendClass = Utils.classForName(backendClassName)
         val ctor = backendClass.getConstructor(classOf[TaskSchedulerImpl], classOf[RpcEnv])
         ctor.newInstance(scheduler, sc.env.rpcEnv).asInstanceOf[SchedulerBackend]
@@ -1134,14 +1507,40 @@ class TestCoarseGrainedSchedulerBackend(scheduler: TaskSchedulerImpl, override v
   def getTaskSchedulerImpl(): TaskSchedulerImpl = scheduler
 }
 
-private[spark] class DecommissionTestSchedulerBackend(
-    scheduler: TaskSchedulerImpl,
+private class DecommissionTestTaskScheduler(sc: SparkContext)
+  extends TaskSchedulerImpl(sc, sc.conf.get(TASK_MAX_FAILURES)) {
+
+  val exclusionClock = new ManualClock()
+
+  override def initialize(backend: SchedulerBackend): Unit = {
+    super.initialize(backend)
+    // Replace the tracker created by initialize with one driven by exclusionClock.
+    healthTrackerOpt = healthTrackerOpt.map { _ =>
+      val allocationClient = backend match {
+        case client: ExecutorAllocationClient => Some(client)
+        case _ => None
+      }
+      new HealthTracker(sc.listenerBus, sc.conf, allocationClient, exclusionClock)
+    }
+  }
+}
+
+private class DecommissionTestSchedulerBackend(
+    scheduler: DecommissionTestTaskScheduler,
     override val rpcEnv: RpcEnv)
   extends CoarseGrainedSchedulerBackend(scheduler, rpcEnv) {
 
   val taskScheduler = scheduler
   @volatile var beforeOffers: () => Unit = () => ()
   @volatile var beforeDecommission: (Seq[String], Boolean, Boolean) => Unit = (_, _, _) => ()
+  @volatile var heldSchedulerLockForPipelinedCapacity = false
+
+  override private[scheduler] def maxNumConcurrentTasksForPipelinedGroup(
+      rp: ResourceProfile): Int = {
+    // Record the state before the real capacity method takes its own locks.
+    heldSchedulerLockForPipelinedCapacity = Thread.holdsLock(taskScheduler)
+    super.maxNumConcurrentTasksForPipelinedGroup(rp)
+  }
 
   // Tests drive the real offer paths explicitly, without periodic or scheduler-triggered offers.
   override protected def createDriverEndpoint(): DriverEndpoint = new DriverEndpoint {

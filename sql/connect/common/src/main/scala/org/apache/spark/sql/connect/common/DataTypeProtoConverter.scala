@@ -22,6 +22,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.catalyst.util.CollationFactory
 import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
+import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.types._
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.SparkClassUtils
@@ -38,6 +39,8 @@ object DataTypeProtoConverter {
       case proto.DataType.KindCase.NULL => NullType
 
       case proto.DataType.KindCase.BINARY => BinaryType
+
+      case proto.DataType.KindCase.UUID => UuidType
 
       case proto.DataType.KindCase.BOOLEAN => BooleanType
 
@@ -64,10 +67,15 @@ object DataTypeProtoConverter {
         toCatalystDayTimeIntervalType(t.getDayTimeInterval)
 
       case proto.DataType.KindCase.ARRAY => toCatalystArrayType(t.getArray)
+      case proto.DataType.KindCase.VECTOR =>
+        val vector = t.getVector
+        if (!vector.hasElementType) {
+          throw DataTypeErrors.missingVectorCoordinateTypeError()
+        }
+        VectorDataType(toCatalystType(vector.getElementType), vector.getDimension)
       case proto.DataType.KindCase.STRUCT => toCatalystStructType(t.getStruct)
       case proto.DataType.KindCase.MAP => toCatalystMapType(t.getMap)
       case proto.DataType.KindCase.VARIANT => VariantType
-      case proto.DataType.KindCase.FILE => toCatalystFileType(t.getFile)
 
       case proto.DataType.KindCase.GEOMETRY =>
         val srid = t.getGeometry.getSrid
@@ -91,11 +99,6 @@ object DataTypeProtoConverter {
           "CONNECT_INVALID_PLAN.DATA_TYPE_UNSUPPORTED_PROTO_TO_CATALYST",
           Map("kindCase" -> t.getKindCase.toString))
     }
-  }
-
-  private def toCatalystFileType(t: proto.DataType.File): FileType = t.getMode match {
-    case proto.DataType.FileTypeMode.FILE_TYPE_MODE_EXTERNAL => FileType.external
-    case _ => FileType()
   }
 
   private def toCatalystDecimalType(t: proto.DataType.Decimal): DecimalType = {
@@ -204,6 +207,8 @@ object DataTypeProtoConverter {
 
       case BinaryType => ProtoDataTypes.BinaryType
 
+      case UuidType => ProtoDataTypes.UuidType
+
       case ByteType => ProtoDataTypes.ByteType
 
       case ShortType => ProtoDataTypes.ShortType
@@ -284,6 +289,16 @@ object DataTypeProtoConverter {
               .setStartField(startField)
               .setEndField(endField)
               .build())
+          .build()
+
+      case VectorDataType(elementType, dimension) =>
+        proto.DataType
+          .newBuilder()
+          .setVector(
+            proto.DataType.Vector
+              .newBuilder()
+              .setElementType(toConnectProtoTypeInternal(elementType, bytesToBinary))
+              .setDimension(dimension))
           .build()
 
       case ArrayType(elementType: DataType, containsNull: Boolean) =>
@@ -370,16 +385,6 @@ object DataTypeProtoConverter {
           .build()
 
       case VariantType => ProtoDataTypes.VariantType
-
-      case f: FileType =>
-        val mode = f.mode match {
-          case FileTypeMode.EXTERNAL => proto.DataType.FileTypeMode.FILE_TYPE_MODE_EXTERNAL
-          case _ => proto.DataType.FileTypeMode.FILE_TYPE_MODE_UNKNOWN
-        }
-        proto.DataType
-          .newBuilder()
-          .setFile(proto.DataType.File.newBuilder().setMode(mode).build())
-          .build()
 
       case pyudt: PythonUserDefinedType =>
         // Python UDT

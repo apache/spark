@@ -18,12 +18,14 @@
 package org.apache.spark.sql.execution.adaptive
 
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.exchange.PipelinedShuffleResultExec
 
 /**
  * This class provides utility methods related to tree traversal of an [[AdaptiveSparkPlanExec]]
  * plan. Unlike their counterparts in [[org.apache.spark.sql.catalyst.trees.TreeNode]] or
  * [[org.apache.spark.sql.catalyst.plans.QueryPlan]], these methods traverse down leaf nodes of
- * adaptive plans, i.e., [[AdaptiveSparkPlanExec]] and [[QueryStageExec]].
+ * adaptive plans, i.e., [[AdaptiveSparkPlanExec]] and [[QueryStageExec]], as well as the selected
+ * plan in [[PipelinedShuffleResultExec]].
  */
 trait AdaptiveSparkPlanHelper {
 
@@ -140,16 +142,18 @@ trait AdaptiveSparkPlanHelper {
   protected def allChildren(p: SparkPlan): Seq[SparkPlan] = p match {
     case a: AdaptiveSparkPlanExec => Seq(a.executedPlan)
     case s: QueryStageExec => Seq(s.plan)
+    case r: PipelinedShuffleResultExec => Seq(r.executedPlan)
     case _ => p.children
   }
 
   /**
-   * Strip the top [[AdaptiveSparkPlanExec]] and [[ResultQueryStageExec]] nodes off
-   * the [[SparkPlan]].
+   * Strip the top [[AdaptiveSparkPlanExec]], [[ResultQueryStageExec]], and
+   * [[PipelinedShuffleResultExec]] nodes off the [[SparkPlan]].
    */
   def stripAQEPlan(p: SparkPlan): SparkPlan = p match {
     case a: AdaptiveSparkPlanExec => stripAQEPlan(a.executedPlan)
     case ResultQueryStageExec(_, plan, _) => plan
+    case r: PipelinedShuffleResultExec => r.executedPlan
     case other => other
   }
 }

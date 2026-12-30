@@ -31,7 +31,8 @@ import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 import scala.util.Try
 
-import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkRuntimeException, TaskContext}
+import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkRuntimeException, SparkThrowable,
+  TaskContext}
 import org.apache.spark.api.python.{BasePythonRunner, PythonException, SimplePythonFunction}
 import org.apache.spark.internal.config.Python.{PYTHON_AUTH_SOCKET_TIMEOUT, PYTHON_TASK_KILL_TIMEOUT, PYTHON_WORKER_REUSE}
 import org.apache.spark.resource.ResourceProfile
@@ -55,6 +56,8 @@ import org.apache.spark.util.{ThreadUtils, Utils}
  * The lookup source has the schema `id BIGINT, pid INT, partition INT, match INT`. For each
  * parameter row with a non-negative `id`, it returns `matches` rows, numbered by `match`, with
  * the process id of the Python worker and the partition of the task; a negative `id` is a miss.
+ * With the option `recordBatches`, it returns the same rows as `pyarrow.RecordBatch`es of
+ * `batchRows` rows, by default 10, with the ordinal first.
  * It appends its events, with the process id, to the file `events` in `markerDir`.
  */
 abstract class PythonExternalLookupTestBase extends PythonDataSourceSuiteBase {
@@ -96,6 +99,28 @@ abstract class PythonExternalLookupTestBase extends PythonDataSourceSuiteBase {
        |        return [i for i, c in enumerate(candidates) if c.attribute == ("id",)][:1]
        |
        |    def lookup(self, parameters):
+       |        pairs = self.pairs(parameters)
+       |        if self.options.get("recordBatches") != "true":
+       |            return pairs
+       |        return self.record_batches(pairs)
+       |
+       |    def record_batches(self, pairs):
+       |        import pyarrow as pa
+       |        from itertools import islice
+       |        types = [pa.int64(), pa.int32(), pa.int32(), pa.int32()]
+       |        try:
+       |            while True:
+       |                chunk = list(islice(pairs, int(self.options.get("batchRows", "10"))))
+       |                if not chunk:
+       |                    return
+       |                yield pa.RecordBatch.from_arrays(
+       |                    [pa.array([o for o, _ in chunk], pa.int64())] +
+       |                    [pa.array([r[i] for _, r in chunk], t) for i, t in enumerate(types)],
+       |                    names=["ordinal", "id", "pid", "partition", "match"])
+       |        finally:
+       |            pairs.close()
+       |
+       |    def pairs(self, parameters):
        |        matches = int(self.options.get("matches", "1"))
        |        behavior = self.options.get("behavior", "")
        |        pid = os.getpid()
@@ -601,12 +626,13 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
           val failure = caught(cursor.next())
           val closeMillis = ThreadUtils.awaitResult(closing, 60.seconds)
           val afterClose = caught(reader.lookupBatch(parameterRows(Seq(1L))))
-          (pid, closeMillis, failure, afterClose.getMessage)
+          (pid, closeMillis, failure, afterClose)
         }
         assert(closeMillis < 5000, s"the close took $closeMillis ms")
         // The blocked read failed once the worker was destroyed.
         assert(failure.isInstanceOf[java.io.IOException], failure)
-        assert(afterClose.contains("used after it was closed"))
+        assert(afterClose.asInstanceOf[SparkThrowable].getCondition ===
+          "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED", afterClose)
         // The worker was destroyed: Python ran neither the generator's finally nor close().
         assert(events(markerDir).isEmpty)
         assert(eventuallyDead(pid))
@@ -885,22 +911,55 @@ class PythonExternalLookupWorkerSuite extends PythonExternalLookupTestBase {
     }
   }
 
-  test("the Arrow memory of a reader returns to the baseline") {
-    withLookup("matches" -> "1000")(
-        SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "10") { (factory, _) =>
-      val (before, during, after) = inTask() { _ =>
-        val before = ArrowUtils.rootAllocator.getAllocatedMemory
-        val reader = joinReader(factory)
-        readAll(reader.lookupBatch(parameterRows(Seq(1L, 2L))))
-        val cursor = reader.lookupBatch(parameterRows(Seq(3L)))
-        cursor.next()
-        val during = ArrowUtils.rootAllocator.getAllocatedMemory
-        // The cursor is closed by the reader's close.
-        reader.close()
-        (before, during, ArrowUtils.rootAllocator.getAllocatedMemory)
+  test("the RecordBatch form returns the rows of its batches") {
+    def results(options: (String, String)*): Seq[(Int, Long, Int)] = {
+      var rows: Seq[(Int, Long, Int)] = Nil
+      withLookup(options :+ ("matches" -> "3"): _*)() { (factory, _) =>
+        rows = inTask() { _ =>
+          val reader = joinReader(factory)
+          try {
+            readAll(reader.lookupBatch(parameterRows(Seq(7L, -1L, 9L)))).map { r =>
+              (r.ordinal, r.id, r.matchIndex)
+            }
+          } finally {
+            reader.close()
+          }
+        }
       }
-      assert(during > before)
-      assert(after === before)
+      rows
+    }
+    val expected = Seq(7L, 9L).zip(Seq(0, 2)).flatMap { case (key, ordinal) =>
+      (0 until 3).map(i => (ordinal, key, i))
+    }
+    assert(results() === expected)
+    // Batches of two rows, and of more rows than a request returns.
+    assert(results("recordBatches" -> "true", "batchRows" -> "2") === expected)
+    assert(results("recordBatches" -> "true", "batchRows" -> "100") === expected)
+  }
+
+  // The tuple form keeps the name of its test from before the RecordBatch form. Its rows come in
+  // batches of the configured maximum of 10. The RecordBatch form returns one batch of all 1000
+  // rows, more than that maximum, which is released too.
+  Seq(false, true).foreach { recordBatches =>
+    val form = if (recordBatches) ", in the RecordBatch form" else ""
+    test(s"the Arrow memory of a reader returns to the baseline$form") {
+      withLookup("matches" -> "1000", "recordBatches" -> recordBatches.toString,
+          "batchRows" -> "1000")(
+          SQLConf.ARROW_EXECUTION_MAX_RECORDS_PER_BATCH.key -> "10") { (factory, _) =>
+        val (before, during, after) = inTask() { _ =>
+          val before = ArrowUtils.rootAllocator.getAllocatedMemory
+          val reader = joinReader(factory)
+          readAll(reader.lookupBatch(parameterRows(Seq(1L, 2L))))
+          val cursor = reader.lookupBatch(parameterRows(Seq(3L)))
+          cursor.next()
+          val during = ArrowUtils.rootAllocator.getAllocatedMemory
+          // The cursor is closed by the reader's close.
+          reader.close()
+          (before, during, ArrowUtils.rootAllocator.getAllocatedMemory)
+        }
+        assert(during > before)
+        assert(after === before)
+      }
     }
   }
 

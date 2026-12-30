@@ -31,6 +31,17 @@ class TruncateTableSuite extends command.TruncateTableSuiteBase with CommandSuit
 
   override val invalidPartColumnError = "not a valid partition column in table"
 
+  test("truncate returns an empty result") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (c0 INT) $defaultUsing")
+      sql(s"INSERT INTO $t VALUES (1)")
+      val result = sql(s"TRUNCATE TABLE $t")
+      assert(result.schema.isEmpty)
+      checkAnswer(result, Seq.empty)
+      checkAnswer(sql(s"SELECT * FROM $t"), Seq.empty)
+    }
+  }
+
   test("truncate a partition of a table which does not support partitions") {
     withNamespaceAndTable("ns", "tbl", s"non_part_$catalog") { t =>
       sql(s"CREATE TABLE $t (c0 INT) $defaultUsing")

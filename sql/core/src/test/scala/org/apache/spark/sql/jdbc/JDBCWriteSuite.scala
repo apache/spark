@@ -513,6 +513,20 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
       parameters = Map("typeName" -> "\"CLOB(2000)\""))
   }
 
+  test("SPARK-62155: jdbc CreateTableColumnTypes option with OBJECT type") {
+    val df = spark.createDataFrame(sparkContext.parallelize(arr2x2), schema2)
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      checkError(
+        exception = intercept[SparkIllegalArgumentException] {
+          df.write.mode(SaveMode.Overwrite)
+            .option("createTableColumnTypes", "name OBJECT<a INT>")
+            .jdbc(url1, "TEST.USERDBTYPETEST", properties)
+        },
+        condition = "_LEGACY_ERROR_TEMP_2082",
+        parameters = Map("catalogString" -> "object<a:int>"))
+    }
+  }
+
   test("SPARK-10849: jdbc CreateTableColumnTypes option with invalid syntax") {
     val df = spark.createDataFrame(sparkContext.parallelize(arr2x2), schema2)
     checkError(
@@ -545,23 +559,33 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
     val df = spark.createDataFrame(sparkContext.parallelize(arr2x2), schema2)
 
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
-      val msg = intercept[AnalysisException] {
-        df.write.mode(SaveMode.Overwrite)
-          .option("createTableColumnTypes", "firstName CHAR(20), id int")
-          .jdbc(url1, "TEST.USERDBTYPETEST", properties)
-      }.getMessage()
-      assert(msg.contains("createTableColumnTypes option column firstName not found in " +
-        "schema struct<name:string,id:int>"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          df.write.mode(SaveMode.Overwrite)
+            .option("createTableColumnTypes", "firstName CHAR(20), id int")
+            .jdbc(url1, "TEST.USERDBTYPETEST", properties)
+        },
+        condition = "DATA_SOURCE_OPTION_COLUMN_NOT_FOUND",
+        sqlState = "42703",
+        parameters = Map(
+          "option" -> "\"createTableColumnTypes\"",
+          "columnName" -> "`firstName`",
+          "schema" -> "\"STRUCT<name: STRING, id: INT>\""))
     }
 
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
-      val msg = intercept[AnalysisException] {
-        df.write.mode(SaveMode.Overwrite)
-          .option("createTableColumnTypes", "id int, Name VARCHAR(100)")
-          .jdbc(url1, "TEST.USERDBTYPETEST", properties)
-      }.getMessage()
-      assert(msg.contains("createTableColumnTypes option column Name not found in " +
-        "schema struct<name:string,id:int>"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          df.write.mode(SaveMode.Overwrite)
+            .option("createTableColumnTypes", "id int, Name VARCHAR(100)")
+            .jdbc(url1, "TEST.USERDBTYPETEST", properties)
+        },
+        condition = "DATA_SOURCE_OPTION_COLUMN_NOT_FOUND",
+        sqlState = "42703",
+        parameters = Map(
+          "option" -> "\"createTableColumnTypes\"",
+          "columnName" -> "`Name`",
+          "schema" -> "\"STRUCT<name: STRING, id: INT>\""))
     }
   }
 

@@ -27,8 +27,10 @@ import os
 import re
 import sys
 import time
+import uuid
 from array import array
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import ItemsView, Iterable, KeysView, ValuesView
 from enum import Enum
 from functools import reduce
 from typing import (
@@ -88,6 +90,7 @@ __all__ = [
     "StringType",
     "VarcharType",
     "BinaryType",
+    "UuidType",
     "BooleanType",
     "DateType",
     "TimeType",
@@ -109,6 +112,7 @@ __all__ = [
     "Row",
     "ShortType",
     "ArrayType",
+    "VectorDataType",
     "MapType",
     "StructField",
     "StructType",
@@ -118,6 +122,7 @@ __all__ = [
     "GeometryType",
     "FileType",
     "FileTypeMode",
+    "FileRef",
 ]
 
 
@@ -413,6 +418,24 @@ class BinaryType(AtomicType, metaclass=DataTypeSingleton):
     """Binary (byte array) data type."""
 
     pass
+
+
+class UuidType(AtomicType, metaclass=DataTypeSingleton):
+    """A 128-bit UUID, represented in Python by :class:`uuid.UUID`.
+
+    Requires ``spark.sql.uuidType.enabled`` to be enabled for use in queries.
+
+    .. versionadded:: 4.5.0
+    """
+
+    def needConversion(self) -> bool:
+        return True
+
+    def toInternal(self, obj: Optional[uuid.UUID]) -> Optional[bytes]:
+        return None if obj is None else obj.bytes
+
+    def fromInternal(self, obj: Optional[Union[bytes, bytearray]]) -> Optional[uuid.UUID]:
+        return None if obj is None else uuid.UUID(bytes=bytes(obj))
 
 
 class BooleanType(AtomicType, metaclass=DataTypeSingleton):
@@ -1152,6 +1175,102 @@ class CalendarIntervalType(DataType, metaclass=DataTypeSingleton):
             errorClass="NOT_IMPLEMENTED",
             messageParameters={"feature": "CalendarIntervalType.fromInternal"},
         )
+
+
+class VectorDataType(DataType):
+    """A fixed-dimension vector of non-null floating-point coordinates.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    elementType : :class:`FloatType` or :class:`DoubleType`
+        The type of each coordinate.
+    dimension : int
+        The number of coordinates, from 1 through 16384.
+
+    Notes
+    -----
+    This type describes schemas only. Non-null vector values are not yet supported.
+    Parsing ``VECTOR(dimension, elementType)`` in DDL requires ``spark.sql.vectorType.enabled``.
+
+    The name matches the Scala class. In Scala, ``VectorType`` already refers to MLlib's vector
+    type in ``org.apache.spark.ml.linalg.SQLDataTypes``.
+
+    Examples
+    --------
+    >>> from pyspark.sql.types import FloatType, VectorDataType
+    >>> VectorDataType(FloatType(), 768).simpleString()
+    'vector(768,float)'
+    """
+
+    MAX_DIMENSION = 16384
+
+    def __init__(self, elementType: DataType, dimension: int):
+        if not isinstance(elementType, (FloatType, DoubleType)):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "elementType",
+                    "expected_type": "FloatType or DoubleType",
+                    "arg_type": type(elementType).__name__,
+                },
+            )
+        if not isinstance(dimension, int) or isinstance(dimension, bool):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "dimension",
+                    "expected_type": "int",
+                    "arg_type": type(dimension).__name__,
+                },
+            )
+        if not 1 <= dimension <= self.MAX_DIMENSION:
+            raise PySparkValueError(
+                errorClass="VALUE_NOT_BETWEEN",
+                messageParameters={
+                    "arg_name": "dimension",
+                    "min": "1",
+                    "max": str(self.MAX_DIMENSION),
+                },
+            )
+        self.elementType = elementType
+        self.dimension = dimension
+
+    def simpleString(self) -> str:
+        return f"vector({self.dimension},{self.elementType.simpleString()})"
+
+    class _TypeName:
+        """Keep the class name generic and include both parameters on instances, as on the JVM."""
+
+        def __get__(
+            self, instance: Optional["VectorDataType"], owner: Type["VectorDataType"]
+        ) -> Callable[[], str]:
+            return instance.simpleString if instance is not None else lambda: "vector"
+
+    typeName = _TypeName()
+
+    def __repr__(self) -> str:
+        return f"VectorDataType({self.elementType!r}, {self.dimension})"
+
+    def jsonValue(self) -> Dict[str, Any]:
+        return {
+            "type": "vector",
+            "elementType": self.elementType.jsonValue(),
+            "dimension": self.dimension,
+        }
+
+    def needConversion(self) -> bool:
+        return True
+
+    def toInternal(self, obj: Any) -> None:
+        if obj is not None:
+            raise PySparkNotImplementedError(
+                errorClass="NOT_IMPLEMENTED",
+                messageParameters={"feature": "Conversion of non-null VECTOR values"},
+            )
+
+    fromInternal = toInternal
 
 
 class ArrayType(DataType):
@@ -2093,6 +2212,8 @@ class StructType(DataType):
                     for f, v, c in zip(self.fields, obj, self._needConversion)
                 )
             elif hasattr(obj, "__dict__"):
+                if isinstance(obj, FileRef):
+                    raise PySparkValueError("Rows cannot be of type FileRef")
                 d = obj.__dict__
                 return tuple(
                     f.toInternal(d.get(n)) if c else d.get(n)
@@ -2109,6 +2230,8 @@ class StructType(DataType):
             elif isinstance(obj, (list, tuple)):
                 return tuple(obj)
             elif hasattr(obj, "__dict__"):
+                if isinstance(obj, FileRef):
+                    raise PySparkValueError("Rows cannot be of type FileRef")
                 d = obj.__dict__
                 return tuple(d.get(n) for n in self.names)
             else:
@@ -2225,8 +2348,16 @@ class FileType(DataType):
     Notes
     -----
     FILE is behind the ``spark.sql.fileType.enabled`` preview flag (disabled by default); while it
-    is off, DDL, casts and tables holding FILE raise an error. FILE values are not supported in
-    PySpark yet: they cannot be created, collected or converted to Arrow.
+    is off, DDL, casts and tables holding FILE raise an error, and so do local data, the results
+    of Python functions and Python data sources holding FILE.
+
+    A FILE value is a :class:`FileRef` in Python, physically a struct with six fields: ``uri``,
+    ``offset``, ``size``, ``content_type``, ``checksum`` and ``inline``. Python functions that
+    work on Arrow data directly, such as ``arrow_udf`` and ``mapInArrow``, see a FILE value
+    as that struct, with no :class:`FileRef` wrapper. The Arrow struct of a FILE tags its ``uri``
+    field with the metadata ``file`` (``"true"``) and ``file_mode`` (``"external"`` or
+    ``"unknown"``), and a function must return a struct with the same fields and the tags of the
+    FILE type that it declares.
 
     Examples
     --------
@@ -2249,6 +2380,14 @@ class FileType(DataType):
             )
         self.mode = mode
 
+    # Physical field names, in the order of ``org.apache.spark.sql.types.FileType.FIELDS`` on the
+    # JVM. Other code also names these fields or relies on their order: ``_file_ref_dict``,
+    # ``to_arrow_type``, ``is_file_ref`` and ``_file_ref_mode`` in pyspark.sql.pandas.types, the
+    # FILE converters in pyspark.sql.conversion and pyspark.sql.pandas.types, ``fromInternal`` and
+    # ``toInternal`` below, the FileType branch of ``_make_type_verifier``, and the FileRef class.
+    # A change to the layout must update them together.
+    FIELDS = ("uri", "offset", "size", "content_type", "checksum", "inline")
+
     @classmethod
     def external(cls) -> "FileType":
         """Returns an external :class:`FileType`."""
@@ -2266,6 +2405,68 @@ class FileType(DataType):
         if self.mode == FileTypeMode.EXTERNAL:
             return "FileType(FileTypeMode.EXTERNAL)"
         return "FileType()"
+
+    def needConversion(self) -> bool:
+        return True
+
+    def fromInternal(self, obj: Any) -> Optional["FileRef"]:
+        if obj is None:
+            return None
+        if isinstance(obj, FileRef):
+            return obj
+        # The pickle / StructType path sends a 6-element tuple or Row (positional). Direct
+        # callers may pass a dict keyed by field name. Accept both. Either may carry a null
+        # uri: a FILE value can store its bytes inline instead of naming a file.
+        if isinstance(obj, dict):
+            if "uri" not in obj:
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.MISSING_URI_KEY",
+                    messageParameters={},
+                )
+            uri = obj["uri"]
+            if uri is not None and not isinstance(uri, str):
+                raise PySparkValueError(
+                    errorClass="MALFORMED_FILE_REF.URI_NOT_STRING",
+                    messageParameters={"actualType": type(uri).__name__},
+                )
+            return FileRef(
+                uri,
+                obj.get("offset"),
+                obj.get("size"),
+                obj.get("content_type"),
+                obj.get("checksum"),
+                obj.get("inline"),
+            )
+        if len(obj) != len(FileType.FIELDS):
+            raise PySparkValueError(
+                errorClass="MALFORMED_FILE_REF.WRONG_ARITY",
+                messageParameters={
+                    "expected": str(len(FileType.FIELDS)),
+                    "actual": str(len(obj)),
+                },
+            )
+        if obj[0] is not None and not isinstance(obj[0], str):
+            raise PySparkValueError(
+                errorClass="MALFORMED_FILE_REF.URI_NOT_STRING",
+                messageParameters={"actualType": type(obj[0]).__name__},
+            )
+        return FileRef(obj[0], obj[1], obj[2], obj[3], obj[4], obj[5])
+
+    def toInternal(self, obj: Any) -> Any:
+        # Returns a positional tuple so the JVM Python-UDF return path
+        # (`EvaluatePython.makeFromJavaDefault` for FileType) can match the
+        # `c.getClass.isArray` branch. pyrolite encodes Python tuples as Java
+        # `Object[]` but Python dicts as `HashMap`, which would silently null out.
+        # Connect's `LocalDataToArrowConversion` builds the dict shape itself for
+        # pyarrow, so it does not depend on this method.
+        if obj is None:
+            return None
+        if not isinstance(obj, FileRef):
+            raise PySparkValueError(
+                errorClass="MALFORMED_FILE_REF.WRONG_TYPE",
+                messageParameters={"expected": "FileRef", "actualType": type(obj).__name__},
+            )
+        return (obj.uri, obj.offset, obj.size, obj.content_type, obj.checksum, obj._inline)
 
 
 class UserDefinedType(DataType):
@@ -2470,6 +2671,129 @@ class VariantVal:
         return VariantVal(value, metadata)
 
 
+class FileRef:
+    """
+    A class to represent a FILE reference value in Python. Mirrors the Java class
+    ``org.apache.spark.sql.types.FileRef``.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    uri : str or None
+        The opaque URI to the file, or ``None`` when the value does not name one. A valid FILE
+        value without a ``uri`` stores its bytes inline. A value with neither a ``uri`` nor
+        inline bytes is rejected with ``MALFORMED_FILE_REF.EMPTY_VALUE`` where Spark converts a
+        pickled Python value: rows and RDDs passed to ``createDataFrame`` on classic PySpark, a
+        pandas DataFrame passed to it without Arrow (with
+        ``spark.sql.execution.arrow.pyspark.enabled`` off, or after the Arrow attempt falls
+        back), and the results of Python UDFs and UDTFs that do not use Arrow, except a Python
+        UDF called inside the lambda of a higher-order function, which Spark evaluates through
+        Arrow. The Arrow paths do not check it yet.
+    offset : int, optional
+        The start of the referenced byte range.
+    size : int, optional
+        The length of the referenced byte range, which starts at ``offset``.
+    content_type : str, optional
+        The MIME/content type of the referenced bytes.
+    checksum : str, optional
+        An algorithm-tagged integrity token for the referenced bytes, e.g. ``"MD5:<digest>"``,
+        or ``"ETAG:<etag>"`` for the whole file.
+
+    Notes
+    -----
+    Two values are equal, and hash alike, when all their fields, the inline bytes included,
+    are equal. The fields can be reassigned, so a value that is changed after it is put in a set,
+    used as a dict key or held in a pandas category is no longer found there.
+
+    Examples
+    --------
+    >>> from pyspark.sql.types import FileRef
+    >>> ref = FileRef("s3://bucket/a.pdf", 0, 1024, "application/pdf", "ETAG:etag1")
+    >>> ref.uri
+    's3://bucket/a.pdf'
+    >>> ref.size
+    1024
+    """
+
+    def __init__(
+        self,
+        uri: Optional[str],
+        offset: Optional[int] = None,
+        size: Optional[int] = None,
+        content_type: Optional[str] = None,
+        checksum: Optional[str] = None,
+        _inline: Optional[bytes] = None,
+    ):
+        if uri is not None and not isinstance(uri, str):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "uri",
+                    "expected_type": "str or None",
+                    "arg_type": type(uri).__name__,
+                },
+            )
+        self.uri = uri
+        self.offset = offset
+        self.size = size
+        self.content_type = content_type
+        self.checksum = checksum
+        # Internal: the bytes of the file, when the value stores them instead of naming a file.
+        # A bytearray (classic collect with spark.sql.execution.pyspark.binaryAsBytes=false) is
+        # stored as bytes, so the value stays hashable.
+        self._inline = bytes(_inline) if isinstance(_inline, bytearray) else _inline
+
+    def __repr__(self) -> str:
+        # The inline bytes stay out of the repr, as in the JVM FileRef.toString; only their
+        # length is shown, so two values that differ only in their inline bytes print alike
+        # when both hold bytes of the same length, and differently otherwise. __eq__ and
+        # __hash__ still use the bytes.
+        if self._inline is not None:
+            return "FileRef(%r, %r, %r, %r, %r, inline=<%d bytes>)" % (
+                self.uri,
+                self.offset,
+                self.size,
+                self.content_type,
+                self.checksum,
+                len(self._inline),
+            )
+        return "FileRef(%r, %r, %r, %r, %r)" % (
+            self.uri,
+            self.offset,
+            self.size,
+            self.content_type,
+            self.checksum,
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, FileRef):
+            return NotImplemented
+        return (
+            self.uri == other.uri
+            and self.offset == other.offset
+            and self.size == other.size
+            and self.content_type == other.content_type
+            and self.checksum == other.checksum
+            and self._inline == other._inline
+        )
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.uri,
+                self.offset,
+                self.size,
+                self.content_type,
+                self.checksum,
+                self._inline,
+            )
+        )
+
+
 class Geography:
     """
     A class to represent a Geography value in Python.
@@ -2613,6 +2937,7 @@ _atomic_types: List[Type[DataType]] = [
     CharType,
     VarcharType,
     BinaryType,
+    UuidType,
     BooleanType,
     DecimalType,
     FloatType,
@@ -2860,6 +3185,9 @@ def _parse_datatype_json_value(  # type: ignore[return]
                 collation_name = collationsMap[fieldPath]
                 return StringType(collation_name)
             return _all_mappable_types[json_value]()
+        elif json_value == "uuid":
+            # Schema metadata is readable even when the UUID preview is disabled.
+            return UuidType()
         elif m := _FIXED_DECIMAL.match(json_value):
             return DecimalType(int(m.group(1)), int(m.group(2)))
         elif m := _TIME.match(json_value):
@@ -2954,6 +3282,23 @@ def _parse_datatype_json_value(  # type: ignore[return]
                     inStructField,
                 )
             return StructType.fromJson(json_value)
+        elif tpe == "vector":
+            if json_value.keys() != {"type", "elementType", "dimension"} or not isinstance(
+                json_value["elementType"], str
+            ):
+                raise PySparkValueError(
+                    errorClass="CANNOT_PARSE_DATATYPE",
+                    messageParameters={"msg": str(json_value)},
+                )
+            elementType = _parse_datatype_json_value(
+                json_value["elementType"],
+                _append_field_to_path(fieldPath, "element"),
+                collationsMap,
+                charVarcharCollationsMap,
+                remainingCharVarcharPaths,
+                inStructField,
+            )
+            return VectorDataType(elementType, json_value["dimension"])
         elif tpe == "udt":
             return UserDefinedType.fromJson(json_value)
         else:
@@ -3052,6 +3397,7 @@ _type_mappings = {
     datetime.time: TimeType,
     datetime.timedelta: DayTimeIntervalType,
     bytes: BinaryType,
+    uuid.UUID: UuidType,
 }
 
 # Mapping Python array types to Spark SQL DataType
@@ -3297,6 +3643,8 @@ def _infer_type(
             )
     elif isinstance(obj, VariantVal):
         return VariantType()
+    elif isinstance(obj, FileRef):
+        return FileType()
     else:
         try:
             return _infer_schema(
@@ -3493,9 +3841,9 @@ def _merge_type(
         return GeometryType("ANY")
     elif isinstance(a, GeographyType) and isinstance(b, GeographyType) and a.srid != b.srid:
         return GeographyType("ANY")
-    elif isinstance(a, AtomicType) and isinstance(b, StringType):
+    elif isinstance(a, AtomicType) and isinstance(b, StringType) and type(a) is not UuidType:
         return b
-    elif isinstance(a, StringType) and isinstance(b, AtomicType):
+    elif isinstance(a, StringType) and isinstance(b, AtomicType) and type(b) is not UuidType:
         return a
     elif type(a) is not type(b):
         # TODO: type cast (such as int -> long)
@@ -3553,58 +3901,163 @@ def _need_converter(dataType: DataType) -> bool:
         return False
 
 
-def _create_converter(dataType: DataType) -> Callable:
+# Skip the UUID scan for exact scalar types. Inference handles VariantVal and FileRef
+# separately from _type_mappings, so include both here.
+_non_uuid_scalar_types = (frozenset(_type_mappings) - {uuid.UUID}) | {VariantVal, FileRef}
+
+
+def _contains_uuid(value: Any, seen: Optional[Set[int]] = None) -> bool:
+    """Find UUIDs before a collection reaches a scalar or STRING column.
+
+    Check lists, tuples, sets, frozensets, deques, dict keys and values, and dict views.
+    """
+    if isinstance(value, uuid.UUID):
+        return True
+    if not isinstance(
+        value, (list, tuple, dict, set, frozenset, deque, KeysView, ValuesView, ItemsView)
+    ):
+        return False
+
+    # A collection can refer to itself. Only skip ancestors of the current value.
+    if seen is None:
+        seen = set()
+    if id(value) in seen:
+        return False
+    seen.add(id(value))
+    try:
+        if isinstance(value, dict):
+            return any(_contains_uuid(k, seen) or _contains_uuid(v, seen) for k, v in value.items())
+        return any(_contains_uuid(item, seen) for item in value)
+    finally:
+        seen.remove(id(value))
+
+
+def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callable:
     """Create a converter to drop the names of fields in obj"""
-    if not _need_converter(dataType):
-        return lambda x: x
+    needs_conversion = _need_converter(dataType)
+    if not check_uuid:
+        if not needs_conversion:
+            return lambda x: x
+        if isinstance(dataType, NullType):
+            return lambda x: None
 
-    if isinstance(dataType, ArrayType):
-        conv = _create_converter(dataType.elementType)
-        return lambda row: [conv(v) for v in row] if row is not None else None
-
-    elif isinstance(dataType, MapType):
-        kconv = _create_converter(dataType.keyType)
-        vconv = _create_converter(dataType.valueType)
-        return lambda row: (
-            dict((kconv(k), vconv(v)) for k, v in row.items()) if row is not None else None
+    def unacceptable_value(value: Any) -> PySparkTypeError:
+        return PySparkTypeError(
+            errorClass="FIELD_DATA_TYPE_UNACCEPTABLE",
+            messageParameters={
+                "data_type": str(dataType),
+                "obj": repr(value),
+                "obj_type": str(type(value)),
+            },
         )
 
-    elif isinstance(dataType, NullType):
-        return lambda x: None
+    if isinstance(dataType, ArrayType):
+        conv = _create_converter(dataType.elementType, check_uuid=check_uuid)
+        # A typed array holds only numbers or characters. Only a UUID or nested
+        # element type can reject those values when no conversion is needed.
+        scan_typed = isinstance(dataType.elementType, (UuidType, ArrayType, MapType, StructType))
+
+        def convert_array(row: Any) -> Any:
+            if row is None:
+                return None
+            if check_uuid and not isinstance(row, (list, tuple, array)):
+                raise unacceptable_value(row)
+            if needs_conversion:
+                return [conv(v) for v in row]
+            # Validation alone should not allocate a second collection.
+            if not scan_typed and isinstance(row, array):
+                return row
+            for item in row:
+                conv(item)
+            return row
+
+        return convert_array
+
+    elif isinstance(dataType, MapType):
+        kconv = _create_converter(dataType.keyType, check_uuid=check_uuid)
+        vconv = _create_converter(dataType.valueType, check_uuid=check_uuid)
+        check_keys = check_uuid and _has_type(dataType, UuidType)
+
+        def convert_map(row: Any) -> Any:
+            if row is None:
+                return None
+            if check_uuid and not isinstance(row, dict):
+                raise unacceptable_value(row)
+            if check_keys and None in row:
+                raise PySparkValueError(errorClass="FIELD_NOT_NULLABLE", messageParameters={})
+            if needs_conversion:
+                return {kconv(k): vconv(v) for k, v in row.items()}
+            for key, item in row.items():
+                kconv(key)
+                vconv(item)
+            return row
+
+        return convert_map
 
     elif isinstance(dataType, StringType):
 
         def convert_string(value: Any) -> Any:
-            if value is None:
-                return None
-            else:
-                if isinstance(value, bool):
-                    # To match the Classic behavior
-                    return str(value).lower()
-                else:
-                    # Coercion to StringType is allowed, e.g. dict -> str
-                    return str(value)
+            if value is None or type(value) is str:
+                return value
+            if check_uuid and _contains_uuid(value):
+                raise unacceptable_value(value)
+            if isinstance(value, bool):
+                # To match the Classic behavior
+                return str(value).lower()
+            # Coercion to StringType is allowed, e.g. dict -> str
+            return str(value)
 
         return convert_string
 
     elif not isinstance(dataType, StructType):
-        return lambda x: x
+        # A UUID in a list, tuple, dict, set, frozenset, deque or dict view must not
+        # become null or text in a scalar or STRING position, including array elements,
+        # map keys and values, and struct fields that inference skipped or misplaced.
+        # UUID columns require exact UUIDs, but a UDT may use a UUID subclass.
+        is_uuid = isinstance(dataType, UuidType)
+        is_udt = isinstance(dataType, UserDefinedType)
+        is_null = isinstance(dataType, NullType)
+
+        def convert_value(value: Any) -> Any:
+            if value is None:
+                return None
+            if is_uuid:
+                if type(value) is not uuid.UUID:
+                    raise unacceptable_value(value)
+            elif is_udt:
+                if type(value) is uuid.UUID:
+                    raise unacceptable_value(value)
+            elif type(value) not in _non_uuid_scalar_types and _contains_uuid(value):
+                raise unacceptable_value(value)
+            return None if is_null else value
+
+        return convert_value
 
     # dataType must be StructType
     names = [f.name for f in dataType.fields]
-    converters = [_create_converter(f.dataType) for f in dataType.fields]
-    convert_fields = any(_need_converter(f.dataType) for f in dataType.fields)
+    converters = [_create_converter(f.dataType, check_uuid=check_uuid) for f in dataType.fields]
+    convert_fields = check_uuid or any(_need_converter(f.dataType) for f in dataType.fields)
 
     def convert_struct(obj: Any) -> Optional[Tuple]:
         if obj is None:
             return None
 
         if isinstance(obj, (tuple, list)):
+            if check_uuid and len(obj) != len(converters):
+                raise PySparkValueError(
+                    errorClass="FIELD_STRUCT_LENGTH_MISMATCH",
+                    messageParameters={
+                        "object_length": str(len(obj)),
+                        "field_length": str(len(converters)),
+                    },
+                )
             if convert_fields:
                 return tuple(conv(v) for v, conv in zip(obj, converters))
             else:
                 return tuple(obj)
 
+        if check_uuid and isinstance(obj, uuid.UUID):
+            raise unacceptable_value(obj)
         if isinstance(obj, dict):
             d = obj
         elif hasattr(obj, "__dict__"):  # object
@@ -3636,6 +4089,7 @@ _acceptable_types = {
     CharType: (str,),
     VarcharType: (str,),
     BinaryType: (bytearray, bytes),
+    UuidType: (uuid.UUID,),
     DateType: (datetime.date, datetime.datetime),
     TimeType: (datetime.time,),
     TimestampType: (datetime.datetime,),
@@ -3648,6 +4102,7 @@ _acceptable_types = {
     StructType: (tuple, list, dict),
     GeometryType: (Geometry,),
     GeographyType: (Geography,),
+    FileType: (FileRef,),
     VariantType: (
         bool,
         int,
@@ -3766,6 +4221,16 @@ def _make_type_verifier(
         else:
             return False
 
+    if isinstance(dataType, VectorDataType):
+
+        def verify_vector(obj: Any) -> None:
+            if obj is None:
+                verify_nullability(obj)
+            else:
+                dataType.toInternal(obj)
+
+        return verify_vector
+
     _type = type(dataType)
 
     def assert_acceptable_types(obj: Any) -> None:
@@ -3801,7 +4266,10 @@ def _make_type_verifier(
             pass
 
     elif isinstance(dataType, UserDefinedType):
-        verifier = _make_type_verifier(dataType.sqlType(), name=name)
+        storage = dataType.sqlType()
+        verifier = _make_type_verifier(storage, name=name)
+        # The UUID verifier expects a Python UUID. toInternal has already encoded it as bytes.
+        convert_udt = dataType.serialize if _has_type(storage, UuidType) else dataType.toInternal
 
         def verify_udf(obj: Any) -> None:
             if not (hasattr(obj, "__UDT__") and obj.__UDT__ == dataType):
@@ -3821,7 +4289,7 @@ def _make_type_verifier(
                         "data_type": str(dataType),
                     },
                 )
-            verifier(dataType.toInternal(obj))
+            verifier(convert_udt(obj))
 
         verify_value = verify_udf
 
@@ -4016,6 +4484,41 @@ def _make_type_verifier(
             assert isinstance(obj, Geography)
 
         verify_value = verify_geography
+
+    elif isinstance(dataType, FileType):
+        # Check offset and size as a struct column's LongType fields are checked, and the inline
+        # bytes as its BinaryType fields are, so that a value the JVM would read as NULL, such
+        # as a float size, is rejected here. uri, content_type and checksum must be None or
+        # exactly str, which is stricter than a struct column's StringType field: its verifier
+        # accepts any value, and the JVM stores such a value as a string.
+        offset_verifier = _make_type_verifier(LongType(), True, name=new_name("offset"))
+        size_verifier = _make_type_verifier(LongType(), True, name=new_name("size"))
+        inline_verifier = _make_type_verifier(BinaryType(), True, name=new_name("inline"))
+        string_fields = ("uri", "content_type", "checksum")
+
+        def verify_string_field(field_name: str, value: Any) -> None:
+            if value is not None and type(value) is not str:
+                raise PySparkTypeError(
+                    errorClass="FIELD_DATA_TYPE_UNACCEPTABLE_WITH_NAME",
+                    messageParameters={
+                        "field_name": new_name(field_name),
+                        "data_type": str(StringType()),
+                        "obj": repr(value),
+                        "obj_type": str(type(value)),
+                    },
+                )
+
+        def verify_file(obj: Any) -> None:
+            assert_acceptable_types(obj)
+            verify_acceptable_types(obj)
+            assert isinstance(obj, FileRef)
+            for f in string_fields:
+                verify_string_field(f, getattr(obj, f))
+            offset_verifier(obj.offset)
+            size_verifier(obj.size)
+            inline_verifier(obj._inline)
+
+        verify_value = verify_file
 
     else:
 
