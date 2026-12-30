@@ -173,8 +173,10 @@ object TableCapabilityCheck extends (LogicalPlan => Unit) {
         // InlineCTE drops it, or only the lookup side of a lookup join reads it. Lookup join
         // formation runs before InlineCTE and fails on an ineligible join in either, as the
         // analysis check of a query does. So their joins are checked here, before the command runs.
-        // The analysis of a SQL or DataFrame command already rejects such a join; this covers a
-        // command whose query was not checked.
+        // A SQL or DataFrame command already fails on such a join before it writes: a DataFrame is
+        // checked when it is analyzed, and a V1 command analyzes its query when it runs. This check
+        // fails it earlier, during the analysis of the command, also for a command whose query is
+        // never checked.
         withCTE.cteDefs.filterNot(cteDef => walkedCTEs.contains(cteDef.id)).foreach { cteDef =>
           rejectIneligibleJoins(cteDef.child, cteDefs)
         }
