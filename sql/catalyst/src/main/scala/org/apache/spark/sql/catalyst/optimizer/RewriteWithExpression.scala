@@ -114,16 +114,23 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // of any join condition, so every definition is inlined at its references.
       case j: ExternalLookupJoin =>
         j.mapExpressions(inlineCommandWiths)
-      // A projection below a stream-stream join would give the join an input column with no
-      // watermark, which hides the watermarked column that the condition bounds: BETWEEN over an
-      // expression of an input's event time, for one, lets the join evict one input's state by
-      // that column and the other input's by none. The condition is deterministic, as analysis
-      // requires of any join condition, so every definition is inlined at its references, as it
-      // was before `With` was used in the condition. The checkpoint pins the setting, as the plan
-      // shape decides the state schema.
+      // A projection below a stream-stream join gives the join an input column without watermark
+      // metadata, which hides the watermarked column that the condition bounds: BETWEEN over an
+      // expression of an input's event time, for one, lets the join derive the state cutoff of
+      // one input from that column and none for the other. So a definition that is pure per row,
+      // one whose copies at every reference evaluate to the same value (see `isPure`), is inlined
+      // there. Determinism alone is not enough, as an `aes_encrypt` with no IV is deterministic
+      // and draws a new IV on each evaluation. Any other definition keeps its `With`, which the
+      // generic rewrite then evaluates once in a projection below the join, as it does without
+      // the setting. The checkpoint pins the setting, as the plan shape decides the state schema.
       case j: Join if j.left.isStreaming && j.right.isStreaming &&
           conf.getConf(SQLConf.STREAMING_JOIN_INLINE_COMMON_EXPR) =>
-        j.mapExpressions(inlineCommandWiths)
+        val inlined = j.mapExpressions(inlinePurePerRowWiths)
+        if (inlined.expressions.exists(_.containsPattern(WITH_EXPRESSION))) {
+          applyInternal(inlined)
+        } else {
+          inlined
+        }
       case p if p.expressions.exists(_.containsPattern(WITH_EXPRESSION)) =>
         applyInternal(p)
     }
@@ -184,14 +191,16 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
    * references an enclosing one is decided after it, and visits a definition's own nested `With`
    * before the definition itself. Ids are globally unique, so one flat set is enough.
    */
-  private def safeToDuplicateIds(expression: Expression): Set[CommonExpressionId] = {
+  private def safeToDuplicateIds(
+      expression: Expression,
+      perRow: Boolean = false): Set[CommonExpressionId] = {
     val safeIds = mutable.Set.empty[CommonExpressionId]
     def visit(e: Expression): Unit = if (e.containsPattern(WITH_EXPRESSION)) {
       e match {
         case With(child, defs) =>
           defs.foreach { commonExprDef =>
             visit(commonExprDef.child)
-            if (isSafeToDuplicate(commonExprDef.child, safeIds)) {
+            if (isPure(commonExprDef.child, safeIds, perRow)) {
               safeIds += commonExprDef.id
             }
           }
@@ -204,20 +213,34 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
   }
 
   /**
-   * Whether a copy of `e` at every reference always evaluates to the same value. `foldable` is not
-   * enough: `current_timestamp()` re-reads the clock, a TIME -> TIMESTAMP cast derives the current
-   * date, `aes_encrypt` is a foldable `StaticInvoke` with a random IV, and a Hive UDF is foldable
-   * on a user-declared determinism flag.
+   * Whether a copy of `e` at every reference always evaluates to the same value, with no column
+   * read. `foldable` is not enough: `current_timestamp()` re-reads the clock, a TIME -> TIMESTAMP
+   * cast derives the current date, `aes_encrypt` is a foldable `StaticInvoke` with a random IV,
+   * and a Hive UDF is foldable on a user-declared determinism flag.
    */
   private def isSafeToDuplicate(
       e: Expression,
-      safeIds: collection.Set[CommonExpressionId]): Boolean = {
+      safeIds: collection.Set[CommonExpressionId]): Boolean =
+    isPure(e, safeIds, perRow = false)
+
+  /**
+   * [[isSafeToDuplicate]], or with `perRow`, whether a copy of `e` at every reference evaluates to
+   * the same value for the same input row: columns of the input are read as well, and nothing else
+   * differs. `aes_encrypt` over a column, a UDF over a column and a clock read still do not
+   * qualify.
+   */
+  private def isPure(
+      e: Expression,
+      safeIds: collection.Set[CommonExpressionId],
+      perRow: Boolean): Boolean = {
     // A whitelist: an unrecognized expression is rejected rather than assumed safe.
     def isLiteralTree(e: Expression): Boolean = e match {
       case _: Literal => true
       // A ref is safe exactly when the definition it points to is.
       case ref: CommonExpressionRef => safeIds.contains(ref.id)
-      // Any other leaf varies per row (attribute) or reads a clock.
+      // A column of the input reads the same value in every copy within one row.
+      case _: Attribute => perRow
+      // Any other leaf varies per row or reads a clock.
       case _: LeafExpression => false
       // ComputeCurrentTime stabilizes a TIME -> TIMESTAMP cast into a DateTimeUtils.makeTimestamp*
       // builder, which depends only on its arguments (none read a clock). Accept it here, ahead
@@ -238,6 +261,18 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
     // `current_time()` is a non-leaf whose only leaf is a literal, so the tree walk accepts it;
     // the CURRENT_LIKE pattern is what rejects it.
     !e.containsPattern(CURRENT_LIKE) && isLiteralTree(e)
+  }
+
+  /**
+   * `e` with every definition that is pure per row (see `isPure`) inlined at its references,
+   * bottom-up for nested `With`s. The other definitions keep their `With`.
+   */
+  private def inlinePurePerRowWiths(e: Expression): Expression = {
+    val pureIds = safeToDuplicateIds(e, perRow = true)
+    e.transformUpWithPruning(_.containsPattern(WITH_EXPRESSION)) {
+      case w: With => inlineDefs(w)(d => pureIds.contains(d.id))
+      case inPlace: KeepWithInPlace => dropEmptyMarker(inPlace)
+    }
   }
 
   private def applyInternal(p: LogicalPlan): LogicalPlan = {

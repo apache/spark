@@ -5123,14 +5123,17 @@ object SQLConf {
   val STREAMING_JOIN_INLINE_COMMON_EXPR =
     buildConf("spark.sql.streaming.join.inlineCommonExpr")
       .internal()
-      .doc("When true, the common expressions of a stream-stream join condition, such as the " +
-        "operand of BETWEEN or the argument of NULLIF, are inlined at their references, so " +
-        "that the join keeps reading the input columns that the condition bounds, and evicts " +
-        "the state of both inputs by them. When false, they are computed once in a projection " +
-        "below the join, whose column has no watermark, so that a join condition written with " +
-        "BETWEEN over an expression of an input's event time loses the state eviction of the " +
-        "other input. The checkpoint pins the value across restarts, as it changes the schema " +
-        "of the join state. Checkpoints written without this setting restore false.")
+      .doc("When true, a common expression of a stream-stream join condition, such as the " +
+        "operand of BETWEEN, that depends only on the columns of the input row and evaluates " +
+        "to the same value in every copy, is inlined at its references. The join then reads " +
+        "the watermarked input columns that the condition bounds, so that it can derive the " +
+        "state cutoffs of its inputs from them. Any other common expression, such as one " +
+        "with a user-defined function or aes_encrypt without an IV, is still computed once in " +
+        "a projection below the join. When false, every one is computed there, and its " +
+        "column has no watermark, so that a condition written with BETWEEN over an expression " +
+        "of an input's event time loses the state cutoff of the other input. The checkpoint " +
+        "pins the value across restarts, as it changes the schema of the join state. " +
+        "Checkpoints written without this setting restore false.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

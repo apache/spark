@@ -68,9 +68,13 @@ class StreamingJoinCommonExprSuite extends StateStoreMetricsTest {
       .select($"pId", timestamp_seconds($"secs" + epoch).as("pTs"))
       .withWatermark("pTs", "1 minute")
     val joined = o.join(p, expr(s"oId = pId AND $condition"), joinType)
-      .select($"oId", $"pId", ($"oTs".cast("long") - epoch).as("oSecs"),
+    val result = if (joinType == "left_semi") {
+      joined.select($"oId", ($"oTs".cast("long") - epoch).as("oSecs"))
+    } else {
+      joined.select($"oId", $"pId", ($"oTs".cast("long") - epoch).as("oSecs"),
         ($"pTs".cast("long") - epoch).as("pSecs"))
-    (orders, payments, joined)
+    }
+    (orders, payments, result)
   }
 
   private val minute = 60L
@@ -252,6 +256,60 @@ class StreamingJoinCommonExprSuite extends StateStoreMetricsTest {
     }
   }
 
+  test("a left semi join evicts its state as the explicit range does") {
+    Seq(2, 4).foreach { version =>
+      val reference = run(explicit, "left_semi", version)
+      val inlined = run(between, "left_semi", version)
+      assert(inlined.answer.sortBy(_.toString) === reference.answer.sortBy(_.toString))
+      assert(reference.answer.nonEmpty)
+      assert(inlined.stateRows === reference.stateRows)
+    }
+  }
+
+  test("a nested common expression in the condition is inlined") {
+    // NULLIF is inside the operand of BETWEEN, so one With is nested in the other.
+    val condition = "NULLIF(oTs + INTERVAL 10 MINUTES, TIMESTAMP'1970-01-01 00:00:00') " +
+      "BETWEEN pTs AND pTs + INTERVAL 1 HOUR"
+    Seq(true, false).foreach { inline =>
+      withJoinConf(4, inlineConf -> inline.toString) {
+        val (orders, payments, joined) = inputs(condition, "inner")
+        testStream(joined)(
+          MultiAddData(orders, batches.head._1: _*)(payments, batches.head._2: _*),
+          CheckNewAnswer(Row(1, 1, 0L, 5 * minute)),
+          hoistedAfterEachBatch(!inline))
+      }
+    }
+  }
+
+  // aes_encrypt without an IV is deterministic but draws a new IV on each evaluation, so two
+  // copies of it can disagree about one row. No single value is between '9' and '8'.
+  for {
+    (wholeStage, subExpressions, guarded) <- Seq((true, true, true), (false, false, false))
+    inline <- Seq(true, false)
+  } {
+    test(s"a definition that is not pure per row is evaluated once, codegen=$wholeStage, " +
+        s"subexpression elimination=$subExpressions, guarded=$guarded, inline=$inline") {
+      withJoinConf(4, inlineConf -> inline.toString,
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage.toString,
+          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> subExpressions.toString) {
+        val orders = MemoryStream[Int]
+        val payments = MemoryStream[(Int, String, String)]
+        val left = orders.toDF().toDF("oId")
+        val right = payments.toDF().toDF("pId", "lowerBound", "upperBound")
+        val operand = "hex(aes_encrypt(cast(oId AS string), 'abcdefghijklmnop'))"
+        val range = s"$operand BETWEEN lowerBound AND upperBound"
+        val condition = if (guarded) s"IF(pId > 0, $range, false)" else range
+        val joined = left.join(right, expr(s"oId = pId AND $condition")).select("oId", "pId")
+        val impossible = (1 to 256).map(id => (id, "9", "8"))
+        val always = (1001 to 1010).map(id => (id, "0", "G"))
+        testStream(joined)(
+          AddData(orders, ((1 to 256) ++ (1001 to 1010)): _*),
+          AddData(payments, (impossible ++ always): _*),
+          CheckAnswer((1001 to 1010).map(id => Row(id, id)): _*))
+      }
+    }
+  }
+
   test("a new query records the setting as true in the offset log") {
     withTempDir { checkpoint =>
       withJoinConf(4) {
@@ -298,8 +356,8 @@ class StreamingJoinCommonExprSuite extends StateStoreMetricsTest {
             CheckNewAnswer(Row(1, 1, 0L, 5 * minute)),
             hoistedAfterEachBatch(true),
             AssertOnQuery { q =>
-              assert(q.offsetLog.get(1).get.metadataOpt.get.conf.get(inlineConf)
-                .forall(_ == "false"))
+              assert(q.offsetLog.get(1).get.metadataOpt.get.conf.get(inlineConf) ===
+                Some("false"))
               true
             })
         }

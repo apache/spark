@@ -32,11 +32,12 @@ import org.apache.spark.sql.catalyst.expressions.variant.ParseJson
 import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, DeleteFromTable, ExternalLookupCacheOptions, ExternalLookupJoin, Join, JoinHint, LocalRelation, LogicalPlan, MergeRows, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
+import org.apache.spark.sql.catalyst.trees.TreePattern.WITH_EXPRESSION
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.catalog.{DefaultCatalogManager, Identifier}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DateType, IntegerType, StringType, TimestampNTZType, TimestampType, TimeType}
+import org.apache.spark.sql.types.{BinaryType, DateType, IntegerType, StringType, TimestampNTZType, TimestampType, TimeType}
 
 class RewriteWithExpressionSuite extends PlanTest {
 
@@ -1087,6 +1088,91 @@ class RewriteWithExpressionSuite extends PlanTest {
     withSQLConf(SQLConf.STREAMING_JOIN_INLINE_COMMON_EXPR.key -> "false") {
       assert(hoistsBelowJoin(RewriteWithExpression(join)))
     }
+  }
+
+  // A stream-stream inner join whose condition is a BETWEEN of `definition` over the left columns
+  // `a` (int) and `t` (TIME), written as a `With`, and the same condition with the definition
+  // inlined.
+  private def streamJoinOver(definition: Attribute => Expression => Expression)
+      : (Join, Expression) = {
+    val a = $"a".int
+    val t = AttributeReference("t", TimeType(6))()
+    val left = LocalRelation(a, t).copy(isStreaming = true)
+    val right = LocalRelation($"b".int).copy(isStreaming = true)
+    val bound = right.output.head
+    val operand = definition(a)(t)
+    val withCond = With(operand) { case Seq(ref) => ref >= bound && ref <= bound + 10 }
+    val inlined = operand >= bound && operand <= bound + 10
+    (Join(left, right, Inner, Some(withCond), JoinHint.NONE), inlined)
+  }
+
+  private def aesOver(a: Expression): Expression = Length(ReplaceExpressions.replace(
+    new AesEncrypt(Cast(Cast(a, StringType), BinaryType), Literal("1234567890123456".getBytes))))
+
+  test("SPARK-63351: only a definition that is pure per row is inlined in a stream-stream join") {
+    // Pure arithmetic over a column is inlined, as is a cast between pure types.
+    Seq[Attribute => Expression => Expression](
+      a => _ => a + 1,
+      a => _ => Length(Cast(a, StringType)) * 2
+    ).foreach { definition =>
+      val (join, inlined) = streamJoinOver(definition)
+      assert(RewriteWithExpression(join) === join.copy(condition = Some(inlined)))
+    }
+    // Deterministic definitions that still evaluate differently per copy keep their `With`, so
+    // they are evaluated once in a projection below the join.
+    val impure = Seq[(String, Attribute => Expression => Expression)](
+      "aes_encrypt over a column" -> (a => _ => aesOver(a)),
+      "a Scala UDF" -> (a => _ => ScalaUDF((i: Int) => i, IntegerType, a :: Nil, Nil)),
+      "a clock read" -> (a => _ => a + UnixSeconds(CurrentTimestamp())),
+      "a TIME -> TIMESTAMP cast" -> (_ => t =>
+        UnixSeconds(Cast(t, TimestampType, Some("UTC")))))
+    impure.foreach { case (name, definition) =>
+      val (join, _) = streamJoinOver(definition)
+      assert(hoistsBelowJoin(RewriteWithExpression(join)), name)
+    }
+    // A Python UDF is no more pure than the others, so the setting leaves its definition to the
+    // generic rewrite, whatever that does with it (it takes it for cheap and inlines it, as the
+    // plan-level rewrite does for any join).
+    val (pythonJoin, _) = streamJoinOver(a => _ =>
+      PythonUDF("udf", null, IntegerType, Seq(a), PythonEvalType.SQL_BATCHED_UDF, true))
+    val withSetting = RewriteWithExpression(pythonJoin)
+    withSQLConf(SQLConf.STREAMING_JOIN_INLINE_COMMON_EXPR.key -> "false") {
+      assert(RewriteWithExpression(pythonJoin) === withSetting)
+    }
+  }
+
+  test("SPARK-63351: a stream-stream join condition inlines the pure definitions only") {
+    val left = LocalRelation($"a".int).copy(isStreaming = true)
+    val right = LocalRelation($"b".int).copy(isStreaming = true)
+    val a = left.output.head
+    val bound = right.output.head
+    val pure = a + 1
+    val impure = aesOver(a)
+    val pureCond = With(pure) { case Seq(ref) => ref >= bound && ref <= bound + 10 }
+    val impureCond = With(impure) { case Seq(ref) => ref >= bound && ref <= bound + 10 }
+    val join = Join(left, right, Inner, Some(pureCond && impureCond), JoinHint.NONE)
+    val Project(_, rewritten: Join) = RewriteWithExpression(join)
+    // The pure operand is read in place, and the impure one from a projection below the join.
+    val hoisted = rewritten.left.asInstanceOf[Project].projectList.collect {
+      case Alias(e, _) => e
+    }
+    assert(hoisted === Seq(impure))
+    assert(rewritten.condition.get.exists(_ == pure))
+    assert(!rewritten.condition.get.exists(_.isInstanceOf[With]))
+    assert(!rewritten.condition.get.exists(_ == impure))
+  }
+
+  test("SPARK-63351: a nested With in a stream-stream join condition is inlined") {
+    val left = LocalRelation($"a".int).copy(isStreaming = true)
+    val right = LocalRelation($"b".int).copy(isStreaming = true)
+    val a = left.output.head
+    val bound = right.output.head
+    val inner = With(a + 1) { case Seq(ref) => If(ref > 0, ref, Literal(0)) }
+    val cond = With(inner) { case Seq(ref) => ref >= bound && ref <= bound + 10 }
+    val join = Join(left, right, Inner, Some(cond), JoinHint.NONE)
+    val result = RewriteWithExpression(join)
+    assert(result.isInstanceOf[Join])
+    assert(!result.expressions.exists(_.containsPattern(WITH_EXPRESSION)))
   }
 
   test("SPARK-63351: a common expression in a batch join or a stream-static join is hoisted") {
