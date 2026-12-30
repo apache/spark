@@ -384,6 +384,73 @@ def _merge_real_time_offsets(
     return _encode_real_time_offset(merge_offsets(json.loads(start), offsets))
 
 
+def prepare_for_real_time_mode_func(outfile: IO) -> None:
+    write_int(0, outfile)
+
+
+def plan_real_time_partitions_func(
+    reader: SupportsRealTimeMode, infile: IO, outfile: IO
+) -> Tuple[int, bytes]:
+    start = json.loads(utf8_deserializer.loads(infile))
+    encoded_start = _encode_real_time_offset(start)
+    if getattr(
+        reader.mergeOffsets, "__func__", None
+    ) is SupportsRealTimeMode.mergeOffsets and not _has_partition_number_keys(start):
+        raise PySparkException(
+            errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",
+            messageParameters={
+                "msg": "Implement mergeOffsets() when using a custom "
+                "starting offset format. The implementation must include a "
+                "partition's starting offset if none of its poll() calls "
+                "complete during the trigger interval."
+            },
+        )
+    partitions = reader.planInputPartitions(start)
+    serialized = []
+    for partition in partitions:
+        if not isinstance(partition, InputPartition):
+            raise PySparkTypeError(
+                errorClass="DATA_SOURCE_TYPE_MISMATCH",
+                messageParameters={
+                    "expected": "an InputPartition",
+                    "actual": type(partition).__name__,
+                },
+            )
+        serialized.append(partition)
+    write_int(len(serialized), outfile)
+    for partition in serialized:
+        pickleSer._write_with_length(partition, outfile)
+    return len(serialized), encoded_start
+
+
+def merge_real_time_offsets_func(
+    reader: SupportsRealTimeMode, planned_start: bytes, planned_count: int, infile: IO
+) -> bytes:
+    offsets = json.loads(utf8_deserializer.loads(infile))
+    indices = [offset["partition"] for offset in offsets]
+    if len(set(indices)) != len(indices):
+        raise PySparkException(
+            errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",
+            messageParameters={"msg": "Duplicate real-time partition reports"},
+        )
+    if any(index < 0 or index >= planned_count for index in indices):
+        raise PySparkException(
+            errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",
+            messageParameters={"msg": "Out-of-range real-time partition report"},
+        )
+    return _merge_real_time_offsets(reader, offsets, planned_start)
+
+
+def initialize_real_time_partition_func(
+    reader: SupportsRealTimeMode, infile: IO, batch_delay_ns: Optional[int] = None
+) -> _RealTimePartitionReader:
+    partition = read_command(pickleSer, infile)
+    if batch_delay_ns is not None:
+        return _RealTimePartitionReader(reader, partition, batch_delay_ns)
+    else:
+        return _RealTimePartitionReader(reader, partition)
+
+
 def main(infile: IO, outfile: IO) -> None:
     try:
         if _WORKER_ROLE not in ("driver", "executor"):
@@ -520,70 +587,22 @@ def main(infile: IO, outfile: IO) -> None:
                             )
                         if func_id == PREPARE_FOR_REAL_TIME_MODE_FUNC_ID:
                             real_time_prepared = True
-                            write_int(0, outfile)
+                            prepare_for_real_time_mode_func(outfile)
                         elif func_id == MERGE_OFFSETS_FUNC_ID:
-                            offsets = json.loads(utf8_deserializer.loads(infile))
-                            indices = [offset["partition"] for offset in offsets]
-                            if len(set(indices)) != len(indices):
-                                raise PySparkException(
-                                    errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",
-                                    messageParameters={
-                                        "msg": "Duplicate real-time partition reports"
-                                    },
-                                )
-                            if any(index < 0 or index >= planned_count for index in indices):
-                                raise PySparkException(
-                                    errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",
-                                    messageParameters={
-                                        "msg": "Out-of-range real-time partition report"
-                                    },
-                                )
-                            encoded = _merge_real_time_offsets(reader, offsets, planned_start)
+                            encoded = merge_real_time_offsets_func(
+                                reader, planned_start, planned_count, infile
+                            )
                             latest_offset = encoded
                             write_with_length(encoded, outfile)
                         elif func_id == PLAN_REAL_TIME_PARTITIONS_FUNC_ID:
-                            start = json.loads(utf8_deserializer.loads(infile))
-                            encoded_start = _encode_real_time_offset(start)
-                            if (
-                                getattr(reader.mergeOffsets, "__func__", None)
-                                is SupportsRealTimeMode.mergeOffsets
-                                and not _has_partition_number_keys(start)
-                            ):
-                                raise PySparkException(
-                                    errorClass="PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR",
-                                    messageParameters={
-                                        "msg": "Implement mergeOffsets() when using a custom "
-                                        "starting offset format. The implementation must include a "
-                                        "partition's starting offset if none of its poll() calls "
-                                        "complete during the trigger interval."
-                                    },
-                                )
-                            partitions = reader.planInputPartitions(start)
-                            serialized = []
-                            for partition in partitions:
-                                if not isinstance(partition, InputPartition):
-                                    raise PySparkTypeError(
-                                        errorClass="DATA_SOURCE_TYPE_MISMATCH",
-                                        messageParameters={
-                                            "expected": "an InputPartition",
-                                            "actual": type(partition).__name__,
-                                        },
-                                    )
-                                serialized.append(partition)
-                            write_int(len(serialized), outfile)
-                            for partition in serialized:
-                                pickleSer._write_with_length(partition, outfile)
-                            planned_count = len(serialized)
-                            planned_start = encoded_start
-                            latest_offset = encoded_start
+                            planned_count, planned_start = plan_real_time_partitions_func(
+                                reader, infile, outfile
+                            )
+                            latest_offset = planned_start
                         elif func_id == INITIALIZE_REAL_TIME_PARTITION_FUNC_ID:
-                            partition = read_command(pickleSer, infile)
-                            if is_real_time_executor:
-                                partition_reader = _RealTimePartitionReader(
-                                    reader, partition, batch_delay_ns
-                                )
-                            else:
-                                partition_reader = _RealTimePartitionReader(reader, partition)
+                            partition_reader = initialize_real_time_partition_func(
+                                reader, infile, batch_delay_ns if is_real_time_executor else None
+                            )
                             write_int(0, outfile)
                         elif func_id == POLL_FUNC_ID:
                             if partition_reader is None:

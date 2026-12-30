@@ -1575,7 +1575,8 @@ class RealTimeSourceTests(unittest.TestCase):
             self.assertEqual(read_int(response), 0)
         return response
 
-    def _partition_worker_round_trip(self, role, delay_ns=0, initialize=True):
+    def _partition_worker_round_trip(self, role, delay_ns=0, initialize=True, fail_open_ack=False):
+        from pyspark.accumulators import _accumulatorRegistry
         from pyspark.core.files import SparkFiles
         from pyspark.taskcontext import TaskContext
 
@@ -1583,15 +1584,21 @@ class RealTimeSourceTests(unittest.TestCase):
             def __init__(self):
                 self.calls = []
                 self.closed = False
+                self.events = []
+
+            def open(self, partition):
+                self.events.append("open")
 
             def planInputPartitions(self, start):
                 return [InputPartition(start)]
 
             def poll(self, timeout):
+                self.events.append("poll")
                 self.calls.append(timeout)
                 return iter([]), 1
 
             def close(self):
+                self.events.append("close")
                 self.closed = True
 
         class Source(DataSource):
@@ -1629,7 +1636,22 @@ class RealTimeSourceTests(unittest.TestCase):
         write_int(worker.STOP_FUNC_ID, request)
         write_int(SpecialLengths.END_OF_STREAM, request)
         request.seek(0)
-        response, readers, clock = io.BytesIO(), [], self.Clock()
+        readers, clock = [], self.Clock()
+
+        class OpenAckFailureResponse(io.BytesIO):
+            writes = 0
+            events_at_error = None
+
+            def write(self, data):
+                self.writes += 1
+                if self.writes == 2:
+                    # Fail before the OPEN acknowledgement reaches the response stream.
+                    raise OSError("injected OPEN acknowledgement write failure")
+                if self.writes == 3:
+                    self.events_at_error = readers[0].events[:]
+                return super().write(data)
+
+        response = OpenAckFailureResponse() if fail_open_ack else io.BytesIO()
         stream_reader = worker._streamReader
 
         def record_reader(source, schema):
@@ -1639,6 +1661,9 @@ class RealTimeSourceTests(unittest.TestCase):
 
         old_root, old_path = SparkFiles._root_directory, sys.path[:]
         old_running, old_context = SparkFiles._is_running_on_worker, TaskContext.get()
+        old_accumulators = _accumulatorRegistry.copy()
+        old_stdout, old_stderr = sys.stdout, sys.stderr
+        old_handlers = logging.getLogger().handlers[:]
         try:
             TaskContext._setTaskContext(None)
             # Observe the real source-created reader; startup and dispatch still run unchanged.
@@ -1647,20 +1672,43 @@ class RealTimeSourceTests(unittest.TestCase):
                 patch.object(worker, "_streamReader", side_effect=record_reader),
                 self._patch_clock(clock),
             ):
-                if initialize:
+                if initialize and not fail_open_ack:
                     worker.main(request, response)
                 else:
                     with self.assertRaises(SystemExit) as error:
                         worker.main(request, response)
                     self.assertEqual(error.exception.code, -1)
+                self.assertIs(sys.stdout, old_stdout)
+                self.assertIs(sys.stderr, old_stderr)
+                self.assertEqual(logging.getLogger().handlers, old_handlers)
         finally:
             SparkFiles._root_directory = old_root
             SparkFiles._is_running_on_worker = old_running
             TaskContext._setTaskContext(old_context)
+            _accumulatorRegistry.clear()
+            _accumulatorRegistry.update(old_accumulators)
+            sys.stdout, sys.stderr = old_stdout, old_stderr
+            logging.getLogger().handlers[:] = old_handlers
             sys.path[:] = old_path
         self.assertEqual(len(readers), 1)
         response.seek(0)
         return request, response, readers[0]
+
+    def test_partition_open_ack_failure_closes_reader(self):
+        _, response, reader = self._partition_worker_round_trip("executor", fail_open_ack=True)
+        self.assertEqual(
+            reader.events,
+            ["open", "close"],
+            "OPEN acknowledgement failure must close the reader",
+        )
+        self.assertEqual(response.events_at_error, ["open", "close"])
+        self.assertTrue(reader.closed)
+        self.assertEqual(reader.calls, [])
+        self.assertEqual(read_int(response), 0)
+        self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+        message = response.read(read_int(response)).decode()
+        self.assertIn("injected OPEN acknowledgement write failure", message)
+        self.assertEqual(response.read(), b"")
 
     def test_poll_before_partition_initialization_fails(self):
         _, response, reader = self._partition_worker_round_trip("executor", initialize=False)
