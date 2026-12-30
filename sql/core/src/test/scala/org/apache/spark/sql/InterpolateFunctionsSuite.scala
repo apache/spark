@@ -263,9 +263,10 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
         SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true",
         SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
       withTempView("source") {
-        // Unique times, so every fill has one right value. A NULL time every 10 rows.
+        // Unique times, so every fill has one right value. A NULL time every 10 rows, on some rows
+        // with a value and on some rows without one.
         sql("""SELECT CAST(id % 3 AS INT) AS p,
-              |  IF(id % 10 = 7, NULL, timestamp_seconds(id)) AS ts,
+              |  IF(id % 10 = 6, NULL, timestamp_seconds(id)) AS ts,
               |  IF(id % 4 = 0, CAST(id AS INT), NULL) AS x
               |FROM range(0, 200, 1, 3)""".stripMargin).createOrReplaceTempView("source")
         // (the value made from x, keeping NULL as NULL, and how to compare it)
@@ -287,24 +288,34 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
           (x => s"parse_json(CAST($x AS STRING))", r => s"to_json($r)"),
           (x => s"CAST($x AS STRING) COLLATE UTF8_LCASE", r => s"collation($r) || $r"))
         val w = "OVER (PARTITION BY p ORDER BY ts)"
+        def checkFills(value: String => String, show: String => String, clue: String): Unit = {
+          // A fill of the value is the value of the fill of x.
+          val rows = sql(
+            s"""SELECT ${show(s"interpolate_ffill(${value("x")}) $w")},
+               |  ${show(value(s"interpolate_ffill(x) $w"))},
+               |  ${show(s"interpolate_bfill(${value("x")}) $w")},
+               |  ${show(value(s"interpolate_bfill(x) $w"))}
+               |FROM source""".stripMargin).collect()
+          assert(rows.length == 200)
+          rows.foreach { r =>
+            assert(r.get(0) == r.get(1) && r.get(2) == r.get(3), s"$clue: $r")
+          }
+          assert(rows.count(!_.isNullAt(0)) > 50, clue)
+        }
         // FFILL runs as an aggregate and BFILL in the INTERPOLATE frame, with and without code
-        // generation.
+        // generation. Each partition has more than 60 rows, so the small thresholds spill it. The
+        // rows of a spilled partition share one buffer, so a kept value must be a copy.
         val modes = Seq(CodegenObjectFactoryMode.FALLBACK, CodegenObjectFactoryMode.NO_CODEGEN)
-        modes.foreach { mode =>
+        for (mode <- modes; (value, show) <- types) {
+          val clue = s"${value("x")}, $mode"
           withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString) {
-            types.foreach { case (value, show) =>
-              // A fill of the value is the value of the fill of x.
-              val rows = sql(
-                s"""SELECT ${show(s"interpolate_ffill(${value("x")}) $w")},
-                   |  ${show(value(s"interpolate_ffill(x) $w"))},
-                   |  ${show(s"interpolate_bfill(${value("x")}) $w")},
-                   |  ${show(value(s"interpolate_bfill(x) $w"))}
-                   |FROM source""".stripMargin).collect()
-              assert(rows.length == 200)
-              rows.foreach { r =>
-                assert(r.get(0) == r.get(1) && r.get(2) == r.get(3), s"${value("x")}, $mode: $r")
+            checkFills(value, show, clue)
+            withSQLConf(
+                SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "4",
+                SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "16") {
+              assertSpilled(sparkContext, clue) {
+                checkFills(value, show, s"$clue, spilled")
               }
-              assert(rows.count(!_.isNullAt(0)) > 50, s"${value("x")}, $mode")
             }
           }
         }
@@ -369,21 +380,26 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
 
   test("a spilled partition keeps a STRING value that the next rows write over") {
     withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
-      // Two partitions of 2000 rows with unique times. a has a STRING value every 7 rows. A
-      // spilled row is read into a buffer that the next row reuses. b is short on the rows where
+      // Two partitions of 2000 rows. a has a STRING value every 7 rows, and the time is NULL every
+      // 5 rows, so some rows have a value and a NULL time. The other times are unique. A spilled
+      // row is read into a buffer that the next row reuses. b is short on the rows where
       // a has a value and long on the other rows, so on a row where a is NULL, the bytes of b
       // cover the place where the bytes of a were. FFILL keeps its value in an aggregate buffer
       // and BFILL in the INTERPOLATE frame. Each value must survive the next rows, with and
-      // without code generation.
+      // without code generation. For FFILL this includes the value of a row with a NULL time,
+      // because its frame reads the next row before it returns the value of the current row.
       val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
-        "timestamp_seconds(id) AS ts",
+        "IF(id % 5 = 3, NULL, timestamp_seconds(id)) AS ts",
         "IF(id % 7 = 0, concat('a', id), NULL) COLLATE UTF8_LCASE AS a",
         "concat(repeat('b', IF(id % 7 = 0, 1, 40)), id) AS b")
       val w = "PARTITION BY p ORDER BY ts"
-      // Without NULL times, a fill is the last value up to the row, or the first value from it.
+      // A row with a NULL time keeps its value. On the other rows, a fill is the last source up to
+      // the row, or the first source from it.
+      val source = "IF(ts IS NULL, NULL, a)"
       val expected = input.selectExpr("p", "id", "b",
-        s"last_value(a) IGNORE NULLS OVER ($w ROWS UNBOUNDED PRECEDING)",
-        s"first_value(a) IGNORE NULLS OVER ($w ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)")
+        s"IF(ts IS NULL, a, last_value($source) IGNORE NULLS OVER ($w ROWS UNBOUNDED PRECEDING))",
+        s"IF(ts IS NULL, a, first_value($source) IGNORE NULLS OVER " +
+          s"($w ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING))")
         .collect().toSeq
       def fills(): DataFrame = input.selectExpr("p", "id", "b",
         s"interpolate_ffill(a) OVER ($w)", s"interpolate_bfill(a) OVER ($w)")
