@@ -38,7 +38,7 @@ import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{ProductEncoder, 
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema
 import org.apache.spark.sql.connect.client.arrow.ArrowDeserializingIterator
 import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, LiteralValueProtoConverter}
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{DataType, StructLike, StructType}
 import org.apache.spark.sql.util.{AbstractMessageIterator, ArrowUtils, CloseableIterator, ConcatenatingArrowStreamReader, MessageIterator}
 
 private[sql] class SparkResult[T](
@@ -97,18 +97,18 @@ private[sql] class SparkResult[T](
   private def createEncoder[E](
       enc: AgnosticEncoder[E],
       dataType: DataType): AgnosticEncoder[E] = {
-    enc match {
-      case UnboundRowEncoder =>
+    (enc, dataType) match {
+      case (UnboundRowEncoder, StructLike(schemaFields)) =>
         // Replace the row encoder with the encoder inferred from the schema.
         RowEncoder
-          .encoderForResultSchema(dataType.asInstanceOf[StructType])
+          .encoderForResultSchema(StructType(schemaFields))
           .asInstanceOf[AgnosticEncoder[E]]
-      case ProductEncoder(clsTag, fields, outer) if ProductEncoder.isTuple(clsTag) =>
+      case (ProductEncoder(clsTag, fields, outer), StructLike(schemaFields))
+          if ProductEncoder.isTuple(clsTag) =>
         // Recursively continue updating the tuple product encoder
-        val schema = dataType.asInstanceOf[StructType]
-        assert(fields.length <= schema.fields.length)
+        assert(fields.length <= schemaFields.length)
         val updatedFields = fields.zipWithIndex.map { case (f, id) =>
-          f.copy(enc = createEncoder(f.enc, schema.fields(id).dataType))
+          f.copy(enc = createEncoder(f.enc, schemaFields(id).dataType))
         }
         ProductEncoder(clsTag, updatedFields, outer)
       case _ =>

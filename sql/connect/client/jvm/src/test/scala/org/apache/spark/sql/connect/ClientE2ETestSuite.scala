@@ -1979,6 +1979,8 @@ class ClientE2ETestSuite
   }
 
   test("SPARK-63466: OBJECT values and types") {
+    val session: SparkSession = spark
+    import session.implicits._
     val obj = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", StringType)))
     val schema = new StructType().add("o", obj).add("arr", ArrayType(obj))
     val rows = Seq(Row(Row(1, "x"), Seq(Row(2, "y"), null)), Row(null, null))
@@ -1999,6 +2001,12 @@ class ClientE2ETestSuite
           checkAnswer(cached, data)
         }
       }
+
+      // An OBJECT inside a tuple, read as a tuple and as a row.
+      val nested = spark.sql("SELECT object('_1', 1, '_2', 'x') AS _1, 5 AS _2")
+      assert(nested.as[((Int, String), Int)].collect() === Array(((1, "x"), 5)))
+      val typed = nested.select($"_1".as[Row](nested.encoder), $"_2".as[Int])
+      assert(typed.collect() === Array((Row(1, "x"), 5)))
 
       val df = spark.createDataFrame(rows.asJava, schema)
       // The attributes are paired by name.

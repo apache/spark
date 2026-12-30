@@ -1192,7 +1192,9 @@ class DataType(google.protobuf.message.Message):
         """A fixed-dimension SQL vector, distinct from an array or an MLlib VectorUDT."""
     @property
     def object(self) -> global___DataType.Object:
-        """A structured type like a struct, whose attribute names are part of the type."""
+        """Like a struct, but the attributes are identified by name. The names must not be empty and
+        must be unique.
+        """
     def __init__(
         self,
         *,
