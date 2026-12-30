@@ -55,7 +55,8 @@ object ResolveGapFill extends Rule[LogicalPlan] {
    * [[GapFillNeighbors]]. The Window partitions the input by the partition columns and orders
    * each series by the time. Only the partition columns pass through the Generate. Every other
    * input column becomes a new nullable column with the name and the table name of the input
-   * column, and the Project puts the columns back in input order.
+   * column. A column that the input repeats, also in another letter case, becomes one new column.
+   * The Project puts the columns back in input order, and there each copy keeps its own name.
    */
   private def resolve(gapFill: UnresolvedGapFill): LogicalPlan = {
     val child = gapFill.child

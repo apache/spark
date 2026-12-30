@@ -349,8 +349,8 @@ case class ReplicateRows(children: Seq[Expression]) extends Generator with Codeg
  * the struct that [[GapFillNeighbors]] computes for the row over its series. Its Generate keeps
  * only the partition columns of its input, so they pass through to every row it makes.
  *
- * Its children are, in this order, `neighbors`, the time column, the value columns (the input
- * columns other than the partition and time columns), the clause values from `binWidth` to
+ * Its children are, in this order, `neighbors`, the time column, the value columns (each input
+ * column other than the partition and time columns, once), the clause values from `binWidth` to
  * `maxGap`, and the CONSTANT values of `fillMethods`, which has one method per value column. When
  * the input sets the time or a value column to a constant, FoldablePropagation can replace that
  * column here with the constant, so these children are not always attributes. Each row it makes

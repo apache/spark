@@ -20,6 +20,7 @@ package org.apache.spark.sql
 import java.io.File
 import java.sql.Date
 import java.time.{Duration, LocalDateTime}
+import java.util.Locale
 
 import scala.concurrent.duration._
 
@@ -579,16 +580,29 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
   test("GAP FILL keeps the letter case of each input column") {
     withReadingsAnd(SQLConf.CASE_SENSITIVE.key -> "false") {
       for {
-        columns <- Seq("p, ts, v", "p, ts, v, V", "p, ts, V, v", "p, ts, TS, v", "p, TS, ts, v",
-          "p, P, ts, v", "P, p, TS, ts, V, v")
-        clause <- Seq("PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (v FFILL)",
-          "PARTITION BY P ORDER BY TS BIN WIDTH INTERVAL 15 MINUTES FILL (V FFILL)")
+        columns <- Seq("p, ts, v, w", "p, ts, v, V, w", "p, ts, V, w, v", "p, ts, TS, v, w",
+          "p, TS, ts, v, w", "p, P, ts, v, w", "P, p, TS, ts, w, V, v, W")
+        clause <- Seq(
+          "PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES FILL (v FFILL, w BFILL)",
+          "PARTITION BY P ORDER BY TS BIN WIDTH INTERVAL 15 MINUTES FILL (V FFILL, W BFILL)")
       } {
-        val df = sql(s"SELECT * FROM (SELECT $columns FROM readings) GAP FILL ($clause)")
+        val input = s"SELECT $columns FROM (SELECT *, v * 10 AS w FROM readings)"
+        val df = sql(s"SELECT * FROM ($input) GAP FILL ($clause)")
         assert(df.columns.mkString(", ") == columns, clause)
         // The generator reads and returns a repeated column only once.
         val generate = generateOf(df.queryExecution.analyzed)
-        assert(generate.generatorOutput.length == 2, s"$columns: $clause")
+        assert(generate.generatorOutput.length == 3, s"$columns: $clause")
+        // Each copy of a column has the values of that column, also in the two added rows.
+        val rows = Seq(
+          ("00:00", 90, 900), ("00:15", 90, 750), ("00:30", 90, 750), ("00:45", 75, 750))
+        checkAnswer(df, rows.map { case (time, v, w) =>
+          Row.fromSeq(columns.toLowerCase(Locale.ROOT).split(", ").toSeq.map {
+            case "p" => "p1"
+            case "ts" => ntz(s"2026-01-01 $time:00")
+            case "v" => v
+            case "w" => w
+          })
+        })
       }
     }
   }
