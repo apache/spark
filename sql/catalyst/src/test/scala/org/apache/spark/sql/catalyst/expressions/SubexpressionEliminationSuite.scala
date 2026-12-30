@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, DataType, IntegerType, ObjectType}
+import org.apache.spark.sql.types.{BinaryType, BooleanType, DataType, IntegerType, MapType, ObjectType, StringType}
 
 class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("Semantic equals and hash") {
@@ -569,6 +569,46 @@ class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHel
     assert(commonOf(Or(Or(equal, Literal(true)), Literal(false)), equal) == Seq(equal))
   }
 
+  test("SPARK-62644: an operand evaluated only after earlier ones are not NULL") {
+    val m = AttributeReference("m", MapType(IntegerType, IntegerType))()
+    val m2 = AttributeReference("m2", MapType(IntegerType, IntegerType))()
+    val s = AttributeReference("s", StringType)()
+    val k = AttributeReference("k", IntegerType)()
+    val i = AttributeReference("i", IntegerType, nullable = false)()
+    val ansiCast = Cast(s, IntegerType, evalMode = EvalMode.ANSI)
+    val legacyAdd = Add(k, Literal(1), EvalMode.LEGACY)
+
+    def commonOf(exprs: Expression*): Seq[Expression] = {
+      val equivalence = new EquivalentExpressions
+      exprs.foreach(equivalence.addExprTree(_))
+      equivalence.getCommonSubexpressions
+    }
+
+    // `m[key]` evaluates `key` only when `m` is not NULL, so a key that can fail is not a
+    // candidate, whether it is shared between lookups or repeated inside one key.
+    assert(commonOf(GetMapValue(m, ansiCast), GetMapValue(m2, ansiCast)).isEmpty)
+    assert(commonOf(GetMapValue(m, Add(ansiCast, ansiCast))).isEmpty)
+    // The same holds for each child after a nullable one of a ternary expression.
+    assert(commonOf(Substring(s, k, ansiCast), Substring(s, k, ansiCast)) ==
+      Seq(Substring(s, k, ansiCast)))
+    assert(commonOf(Substring(s, k, ansiCast), Substring(s, Literal(1), ansiCast)).isEmpty)
+    // A key that can not fail stays a candidate: evaluating it on more rows only costs time.
+    assert(commonOf(GetMapValue(m, legacyAdd), GetMapValue(m2, legacyAdd)) == Seq(legacyAdd))
+    // A child equal to one that is always evaluated is evaluated on those rows anyway.
+    assert(commonOf(Multiply(ansiCast, ansiCast)) == Seq(ansiCast))
+    // The first child is always evaluated, and so is a child after non-nullable ones only.
+    assert(commonOf(Add(ansiCast, k), Add(ansiCast, Literal(1))) == Seq(ansiCast))
+    assert(commonOf(Add(i, ansiCast), Subtract(i, ansiCast)) == Seq(ansiCast))
+    // A key shared with an expression that always evaluates it is still evaluated once there.
+    assert(commonOf(GetMapValue(m, ansiCast), ansiCast).isEmpty)
+    assert(commonOf(ansiCast, ansiCast, GetMapValue(m, ansiCast)) == Seq(ansiCast))
+    // `And` evaluates its right operand when the left one is NULL; its short-circuit is left to
+    // `skipForShortcutExpr`, which is off here.
+    val p = AttributeReference("p", BooleanType)()
+    val cmp = EqualTo(ansiCast, Literal(1))
+    assert(commonOf(And(p, cmp), cmp) == Seq(cmp))
+  }
+
   test("SPARK-58211: shortcut eliminate operand past the first in a chained AND/OR") {
     val add = Add(Literal(1), Literal(0))
     val equal = EqualTo(add, add)
@@ -694,7 +734,8 @@ class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHel
   }
 
   test("With exposes independent subexpressions but not unbound references") {
-    val input = AttributeReference("input", IntegerType)()
+    // Not nullable, so that `Add` evaluates its right operand on every row.
+    val input = AttributeReference("input", IntegerType, nullable = false)()
     val shared = Add(input, Literal(1))
     val expression = With(input) { case Seq(ref) =>
       Add(ref, Multiply(shared, shared))
@@ -708,7 +749,8 @@ class SubexpressionEliminationSuite extends SparkFunSuite with ExpressionEvalHel
   }
 
   test("With candidates must bind references in their lexical scope") {
-    val input = AttributeReference("input", IntegerType)()
+    // Not nullable, so that `Add` evaluates its right operand on every row.
+    val input = AttributeReference("input", IntegerType, nullable = false)()
     val shared = Add(input, Literal(1))
     var inner: Expression = null
     val outer = With(input) { case Seq(outerRef) =>

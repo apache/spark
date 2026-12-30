@@ -158,6 +158,7 @@ class EquivalentExpressions(
   //   3. HigherOrderFunction: lambda functions operate in the context of local lambdas and can't
   //        be called outside of that scope, only always-evaluated arguments can be evaluated
   //        ahead of time.
+  //   4. BinaryExpression, TernaryExpression and the like: see `nullShortCircuitChildren`.
   // The caller has already applied `skipForShortcut`, so these cases are asked about the operand
   // that the peel lands on rather than about the `And`/`Or`/`In` above it.
   private def childrenToRecurse(expr: Expression): Seq[Expression] = expr match {
@@ -173,7 +174,38 @@ class EquivalentExpressions(
     // `updateExprTree` the input itself rather than the operand its peel lands on.
     case c: ConditionalExpression => c.alwaysEvaluatedInputs.map(skipForShortcut)
     case h: HigherOrderFunction => h.alwaysEvaluatedArguments
-    case other => other.children
+    case other => nullShortCircuitChildren(other)
+  }
+
+  // The default `eval` and `nullSafeCodeGen` of `BinaryExpression`, `TernaryExpression`,
+  // `QuaternaryExpression`, `QuinaryExpression` and `SeptenaryExpression` evaluate the children in
+  // order and stop at the first one that is NULL, so a child after a nullable one is conditional:
+  // `m[k]` evaluates `k` only when `m` is not NULL. A common subexpression found in such a child
+  // would be evaluated ahead of the expression, also on the rows where the expression skips it,
+  // and raise an error there, e.g. `CAST(s AS INT)` in `m[CAST(s AS INT)], m2[CAST(s AS INT)]`
+  // when `m` and `m2` are NULL. Such a child is left out unless
+  // `ExprUtils.canEvaluateUnconditionally` accepts it, as evaluating it on more rows then only
+  // costs time: `k + 1` in `m[k + 1]` stays a candidate when the addition can not overflow. A
+  // child equal to one that is always evaluated is kept too, since it is evaluated on those rows
+  // anyway: `x` in `x * x`. A subclass that evaluates all its children anyway loses nothing but
+  // those candidates.
+  // `nullSafeCodeGen` only skips when the expression is nullable. `And` and `Or` evaluate their
+  // right operand also when the left one is NULL; `skipForShortcut` covers their short-circuit.
+  private def nullShortCircuitChildren(expr: Expression): Seq[Expression] = expr match {
+    case _: And | _: Or => expr.children
+    case _: BinaryExpression | _: TernaryExpression | _: QuaternaryExpression |
+         _: QuinaryExpression | _: SeptenaryExpression if expr.nullable =>
+      val children = expr.children
+      val firstNullable = children.indexWhere(_.nullable)
+      if (firstNullable < 0) {
+        children
+      } else {
+        val (always, conditional) = children.splitAt(firstNullable + 1)
+        always ++ conditional.filter { child =>
+          ExprUtils.canEvaluateUnconditionally(child) || always.exists(_.semanticEquals(child))
+        }
+      }
+    case _ => expr.children
   }
 
   private def alwaysEvaluatedDefinitions(withExpr: With): Seq[Expression] = {
