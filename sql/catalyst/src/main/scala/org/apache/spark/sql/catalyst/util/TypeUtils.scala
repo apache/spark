@@ -215,6 +215,10 @@ object TypeUtils extends QueryErrorsBase {
         if (!conf.objectTypeEnabled) throw DataTypeErrors.objectTypeNotEnabledError()
         o.checkAttributeNames(conf.caseSensitiveAnalysis)
         false
+      // `existsRecursively` does not look into a UDT.
+      case udt: UserDefinedType[_] =>
+        checkObjectTypes(udt.sqlType, conf)
+        false
       case _ => false
     }
   }

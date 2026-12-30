@@ -189,13 +189,21 @@ private[sql] object ArrowUtils {
   // that map to a struct, it is on the field itself, next to `metadataKey`, as the children are
   // the attributes of the OBJECT, with their own metadata.
   private val objectStructKey = "SPARK::object::struct"
-  private def toArrowMetaData(metadata: Metadata) = {
+  private def toArrowMetaData(metadata: Metadata): java.util.Map[String, String] = {
     if (metadata != null && !metadata.isEmpty) {
       Map(metadataKey -> metadata.json).asJava
     } else {
       null // Arrow metadata defaults to NULL
     }
   }
+
+  private def toArrowMetaData(
+      metadata: Metadata,
+      tag: (String, String)): java.util.Map[String, String] = {
+    val base = Option(toArrowMetaData(metadata)).map(_.asScala.toMap).getOrElse(Map.empty)
+    (base + tag).asJava
+  }
+
   private def fromArrowMetaData(map: java.util.Map[String, String]) = {
     if (map != null && map.containsKey(metadataKey)) {
       Metadata.fromJson(map.get(metadataKey))
@@ -219,8 +227,7 @@ private[sql] object ArrowUtils {
       timeZoneId: String,
       largeVarTypes: Boolean,
       metadata: Metadata): Field = {
-    val base = Option(toArrowMetaData(metadata)).map(_.asScala.toMap).getOrElse(Map.empty)
-    val md = (base + (precisionKey -> precision.toString)).asJava
+    val md = toArrowMetaData(metadata, precisionKey -> precision.toString)
     val fieldType = new FieldType(nullable, toArrowType(dt, timeZoneId, largeVarTypes), null, md)
     new Field(name, fieldType, Seq.empty[Field].asJava)
   }
@@ -377,9 +384,7 @@ private[sql] object ArrowUtils {
       case StructLike(fields) =>
         // An OBJECT is a struct with a marker, by which `fromArrowField` recognizes it.
         val arrowMetadata = dt match {
-          case _: SqlObjectType =>
-            val base = Option(toArrowMetaData(metadata)).map(_.asScala.toMap).getOrElse(Map.empty)
-            (base + (objectStructKey -> "true")).asJava
+          case _: SqlObjectType => toArrowMetaData(metadata, objectStructKey -> "true")
           case _ => toArrowMetaData(metadata)
         }
         val fieldType = new FieldType(nullable, ArrowType.Struct.INSTANCE, null, arrowMetadata)
@@ -813,15 +818,11 @@ private[sql] object ArrowUtils {
           GeographyType(srid)
         }
       case ArrowType.Struct.INSTANCE =>
-        val fields = field
-          .getChildren()
-          .asScala
-          .map { child =>
-            val dt = fromArrowField(child)
-            StructField(child.getName, dt, child.isNullable, fromArrowMetaData(child.getMetadata))
-          }
-          .toArray
-        if (isMarkedAsObject(field)) SqlObjectType(fields) else StructType(fields)
+        val fields = field.getChildren().asScala.map { child =>
+          val dt = fromArrowField(child)
+          StructField(child.getName, dt, child.isNullable, fromArrowMetaData(child.getMetadata))
+        }
+        if (isMarkedAsObject(field)) SqlObjectType(fields.toArray) else StructType(fields.toArray)
       // Recover the exact precision of nanosecond timestamps from the field metadata written by
       // `toPrecisionTaggedArrowField`. Foreign Arrow data (or an out-of-range value) has no usable
       // key, so fall back to the canonical maximum precision via `fromArrowType`.

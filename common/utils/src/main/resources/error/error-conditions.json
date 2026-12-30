@@ -148,7 +148,7 @@
     "message" : [
       "The Arrow field <fieldName> is marked as an OBJECT, but its Arrow type is <arrowType> and not a struct."
     ],
-    "sqlState" : "42K0G"
+    "sqlState" : "42000"
   },
   "ARROW_SCHEMA_FIELD_COUNT_MISMATCH" : {
     "message" : [

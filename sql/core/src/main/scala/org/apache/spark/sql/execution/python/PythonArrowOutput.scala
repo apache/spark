@@ -27,12 +27,37 @@ import org.apache.arrow.vector.ipc.ArrowStreamReader
 
 import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.api.python.{BasePythonRunner, PythonWorker, PythonWorkerHandle, SpecialLengths}
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.vectorized.ReusedArrowColumnVector
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DataType, SqlObjectType, StructType}
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
+
+private[python] object PythonArrowOutput {
+
+  /**
+   * Checks the types of the columns that a Python worker returned. An OBJECT matches a STRUCT:
+   * Arrow tells them apart only by field metadata, which a worker does not always replace with that
+   * of the declared type when a function returns its input.
+   */
+  def checkOutputTypes(
+      operation: String,
+      outputTypes: Seq[DataType],
+      actualTypes: Seq[DataType]): Unit = {
+    if (!DataType.equalsIgnoreCompatibleCollation(outputTypes, actualTypes) &&
+        !DataType.equalsIgnoreCompatibleCollation(
+          outputTypes.map(objectsAsStructs), actualTypes.map(objectsAsStructs))) {
+      throw QueryExecutionErrors.arrowDataTypeMismatchError(operation, outputTypes, actualTypes)
+    }
+  }
+
+  private def objectsAsStructs(dataType: DataType): DataType = dataType.transformRecursively {
+    case SqlObjectType(fields) =>
+      StructType(fields.map(f => f.copy(dataType = objectsAsStructs(f.dataType))))
+  }
+}
 
 /**
  * A trait that can be mixed-in with [[BasePythonRunner]]. It implements the logic from

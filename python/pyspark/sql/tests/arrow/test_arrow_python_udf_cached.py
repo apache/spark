@@ -171,6 +171,21 @@ class ArrowPythonUDFCachedInputTests(ReusedSQLTestCase):
         finally:
             df.unpersist()
 
+    def test_arrow_udf_return_cached_object_input_as_struct(self):
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            df = (
+                self.spark.range(1)
+                .selectExpr("array(object('a', nullif(id, 1)), NULL) AS c")
+                .cache()
+            )
+            try:
+                identity = arrow_udf(lambda c: c, "array<struct<a: long>>")
+                result = df.select(identity("c").alias("r"))
+                self._assert_columnar_arrow_eval(result, expected_nodes=1)
+                self.assertEqual(result.collect(), [Row(r=[Row(a=0), None])])
+            finally:
+                df.unpersist()
+
     def test_udf_on_timestamps_cached_under_different_time_zone(self):
         # Pins the timestamp pass-through end to end: the plan takes the columnar path and
         # the stored epoch round-trips unchanged across a session-timezone change between

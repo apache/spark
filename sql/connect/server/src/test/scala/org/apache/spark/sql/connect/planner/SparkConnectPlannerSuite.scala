@@ -1259,7 +1259,12 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     }
 
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
-      Seq(relation(obj, None), relation(struct, Some(obj)), withoutData(obj)).foreach { rel =>
+      val storedAsObject = new PythonUserDefinedType(obj, "test.ObjectUDT", "serialized")
+      Seq(
+        relation(obj, None),
+        relation(struct, Some(obj)),
+        withoutData(obj),
+        withoutData(storedAsObject)).foreach { rel =>
         checkError(
           exception = intercept[SparkException](transform(rel)),
           condition = "FEATURE_NOT_ENABLED",
