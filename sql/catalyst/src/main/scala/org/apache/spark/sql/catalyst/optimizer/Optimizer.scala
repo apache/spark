@@ -1052,10 +1052,9 @@ object LimitPushDown extends Rule[LogicalPlan] {
   private def pushLimitOneThroughGroupOnlyAggregate(
       limitExpr: Expression,
       agg: Aggregate): LogicalPlan = {
-    val outputsSessionWindow =
-      SessionWindow.findSessionWindow(agg.groupingExpressions).exists { key =>
-        agg.aggregateExpressions.exists(_.references.contains(key.toAttribute))
-      }
+    val outputsSessionWindow = agg.sessionWindowForOptimizer.exists { key =>
+      agg.aggregateExpressions.exists(_.references.contains(key.toAttribute))
+    }
     if (outputsSessionWindow) {
       agg
     } else if (!NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions)) {
@@ -3250,14 +3249,13 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
   // a streaming aggregate with a Project of the raw keys (see
   // NormalizeFloatingNumbers.readsNormalizedKeys). Keeping a conjunct above it could separate two
   // aggregates that RemoveRedundantAggregates would merge, adding a stateful operator.
-  // A conjunct that reads the merged session window stays above the aggregate in both batch
-  // and streaming queries because pushing it down can change which events belong to a session.
+  // A conjunct that reads the merged session window stays above the aggregate unless the
+  // query restarts from an older checkpoint (see Aggregate.sessionWindowForOptimizer).
   private[optimizer] def pushBelowAggregate(
       conds: Seq[Expression],
       aggregate: Aggregate): (Seq[Expression], Seq[Expression]) = {
     val aliasMap = getAliasMap(aggregate)
-    val sessionWindow = SessionWindow.findSessionWindow(aggregate.groupingExpressions)
-      .map(_.toAttribute)
+    val sessionWindow = aggregate.sessionWindowForOptimizer.map(_.toAttribute)
     val keys = if (aggregate.isStreaming) {
       Nil
     } else {

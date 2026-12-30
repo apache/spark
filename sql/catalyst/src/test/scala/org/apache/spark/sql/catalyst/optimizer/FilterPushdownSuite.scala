@@ -1616,6 +1616,18 @@ class FilterPushdownSuite extends PlanTest {
         .analyze
 
       comparePlans(optimized, correctAnswer)
+
+      withSQLConf(SQLConf.LEGACY_STREAMING_SESSION_WINDOW_OPTIMIZATIONS.key -> "true") {
+        val expected = if (isStreaming) {
+          relation
+            .where(session.getField("start") > Literal(0L, TimestampType) && pushable)
+            .groupBy(attrA, session, other)(attrA, start, other)
+            .analyze
+        } else {
+          correctAnswer
+        }
+        comparePlans(Optimize.execute(originalQuery.analyze), expected)
+      }
     }
   }
 

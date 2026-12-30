@@ -1496,6 +1496,14 @@ case class Aggregate(
 
   override def isStateful: Boolean = child.isStreaming
 
+  // On restart, changing which aggregate merges the sessions can change the order of the
+  // keys in state. Keep the previous optimizer behavior for checkpoints written before the fix.
+  private[sql] def sessionWindowForOptimizer: Option[NamedExpression] = {
+    SessionWindow.findSessionWindow(groupingExpressions).filterNot { _ =>
+      isStreaming && conf.getConf(SQLConf.LEGACY_STREAMING_SESSION_WINDOW_OPTIMIZATIONS)
+    }
+  }
+
   // Whether this Aggregate operator is group only. For example: SELECT a, a FROM t GROUP BY a
   private[sql] def groupOnly: Boolean = {
     // aggregateExpressions can be empty through Dateset.agg,

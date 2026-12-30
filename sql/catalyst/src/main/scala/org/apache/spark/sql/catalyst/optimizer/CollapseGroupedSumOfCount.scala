@@ -51,7 +51,9 @@ object CollapseGroupedSumOfCount extends Rule[LogicalPlan] {
    * lower aggregate is excluded because it produces one row even when its input is empty.
    */
   private def collapse(upper: Aggregate, lower: Aggregate): Option[Aggregate] = {
-    if (lower.groupingExpressions.isEmpty || !lower.groupingExpressions.forall(_.deterministic)) {
+    // Removing the session merge can change the boundaries that MIN and MAX read.
+    if (lower.groupingExpressions.isEmpty || !lower.groupingExpressions.forall(_.deterministic) ||
+        lower.sessionWindowForOptimizer.isDefined) {
       return None
     }
 

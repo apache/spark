@@ -87,12 +87,11 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   to start with fresh state, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`
   to bypass these schema compatibility errors for the query.
 
-- Since Spark 4.5, filters on `session_window.start` or `session_window.end` apply to merged
-  sessions. If Spark now keeps a session aggregation it previously removed, the query can
-  fail to restart from an earlier checkpoint with
-  `STREAMING_STATEFUL_OPERATOR_NOT_MATCH_IN_STATE_METADATA`. Even if the query restarts, its
-  state may be missing events that the filter previously dropped. To recompute the affected
-  sessions, start the query from a new checkpoint location and replay the input.
+- Since Spark 4.5, a new streaming query applies filters on `session_window.start` or
+  `session_window.end` to merged sessions. A query restarted from a checkpoint written by an
+  earlier version keeps the previous behavior, including filtering individual events before
+  merging, to preserve the number of stateful operators and the order of their keys. To get
+  the fix, start the query from a new checkpoint location and replay the affected input.
 
 - Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
   batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,

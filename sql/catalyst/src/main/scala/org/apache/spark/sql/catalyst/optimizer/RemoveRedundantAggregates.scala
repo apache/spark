@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import org.apache.spark.sql.catalyst.expressions.{AliasHelper, Attribute, AttributeSet, Expression, ExpressionSet, SessionWindow}
+import org.apache.spark.sql.catalyst.expressions.{AliasHelper, Attribute, AttributeSet, Expression, ExpressionSet}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
@@ -46,7 +46,7 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
   // Distinct windows can overlap. The lower aggregate must have merged the same session key
   // and the upper grouping must keep all the keys that separated those sessions.
   private def canSkipSessionMerge(agg: Aggregate): Boolean = {
-    SessionWindow.findSessionWindow(agg.groupingExpressions).forall { session =>
+    agg.sessionWindowForOptimizer.forall { session =>
       agg.child match {
         case PhysicalOperation(projects, _, lower: Aggregate) =>
           val projectAliases = getAliasMap(projects)
@@ -54,7 +54,7 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
           def expand(e: Expression): Expression =
             replaceAlias(replaceAlias(e, projectAliases), aggregateAliases)
 
-          SessionWindow.findSessionWindow(lower.groupingExpressions).exists { lowerSession =>
+          lower.sessionWindowForOptimizer.exists { lowerSession =>
             lowerSession.semanticEquals(expand(session)) &&
               ExpressionSet(lower.groupingExpressions).subsetOf(
                 ExpressionSet(agg.groupingExpressions.map(expand)))
@@ -86,19 +86,26 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     // relation, while a global aggregation will return a single row.
     lazy val lowerIsGlobalAgg = lower.groupingExpressions.isEmpty
 
-    // If both aggregates perform the same session merge, keep the upper one as before.
-    // Keeping the lower one instead can change the order of the keys in streaming state.
+    def upperReadsKeys(keys: AttributeSet, groupingExpressions: Seq[Expression]): Boolean = {
+      def readsKey(e: Expression): Boolean = e.references.intersect(keys).nonEmpty
+      groupingExpressions.exists(readsKey) || upper.aggregateExpressions.exists(_.exists {
+        case ae: AggregateExpression => readsKey(ae)
+        case _ => false
+      })
+    }
+
+    // Merging overlapping sessions in stages gives the same sessions as merging them once.
+    // Only the upper merge key can read the lower session directly. A second alias used as a
+    // grouping key or a function such as max(start) needs the merged boundaries.
     lazy val canRemoveLowerSession =
-      SessionWindow.findSessionWindow(lower.groupingExpressions).forall { lowerSession =>
-        val upperSession = SessionWindow.findSessionWindow(upper.groupingExpressions)
-        upper.groupOnly && upperSession.exists { key =>
-          val aliases = getAliasMap(lower)
-          // Only the first alias of a session window is merged. A second alias groups the
-          // events by their original windows, so compare the other keys separately.
-          lowerSession.semanticEquals(replaceAlias(key, aliases)) &&
-            ExpressionSet(lower.groupingExpressions.diff(Seq(lowerSession))) ==
-              ExpressionSet(upper.groupingExpressions.diff(Seq(key)).map(replaceAlias(_, aliases)))
+      lower.sessionWindowForOptimizer.forall { lowerSession =>
+        val sessionOutputs = AttributeSet(lower.aggregateExpressions
+          .filter(_.references.contains(lowerSession.toAttribute))
+          .map(_.toAttribute))
+        val upperSession = upper.sessionWindowForOptimizer.filter { key =>
+          lowerSession.semanticEquals(replaceAlias(key, getAliasMap(lower)))
         }
+        !upperReadsKeys(sessionOutputs, upper.groupingExpressions.diff(upperSession.toSeq))
       }
 
     // The lower aggregation outputs its float/double grouping keys normalized, so it is not
@@ -112,14 +119,9 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
         .filter(upper.references.contains(_))
         .partition(output => keys.exists(_.semanticEquals(trimAliases(output))))
       val keyAttributes = AttributeSet(keyOutputs.map(_.toAttribute))
-      def readsKey(e: Expression): Boolean = e.references.intersect(keyAttributes).nonEmpty
       NormalizeFloatingNumbers.readsNormalizedKeys(lower, otherOutputs) ||
-        keyAttributes.nonEmpty && (
-          upper.groupingExpressions.exists(g => !g.isInstanceOf[Attribute] && readsKey(g)) ||
-          upper.aggregateExpressions.exists(_.exists {
-            case ae: AggregateExpression => readsKey(ae)
-            case _ => false
-          }))
+        keyAttributes.nonEmpty && upperReadsKeys(
+          keyAttributes, upper.groupingExpressions.filterNot(_.isInstanceOf[Attribute]))
     }
 
     upperHasNoDuplicateSensitiveAgg && upperRefsOnlyDeterministicNonAgg && !lowerIsGlobalAgg &&

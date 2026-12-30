@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.streaming
 
+import java.sql.Timestamp
 import java.util.Locale
 
 import org.scalatest.BeforeAndAfter
@@ -24,6 +25,7 @@ import org.scalatest.matchers.must.Matchers
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Encoder, Encoders}
+import org.apache.spark.sql.execution.streaming.operators.stateful.SessionWindowStateStoreSaveExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.{HDFSBackedStateStoreProvider, RocksDBStateStoreProvider}
 import org.apache.spark.sql.expressions.Aggregator
@@ -395,6 +397,56 @@ class StreamingSessionWindowSuite extends StreamTest
       AddData(inputData, ("c", 100L)),
       CheckNewAnswer(("b", 20, 35, 15, 2))
     )
+  }
+
+  testWithAllOptions("SPARK-63091: keep the session key order on restart from an old checkpoint",
+      SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true",
+      SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "true") {
+    val key = SQLConf.LEGACY_STREAMING_SESSION_WINDOW_OPTIMIZATIONS.key
+    val inputData = MemoryStream[(String, String, Long)]
+    withTempView("events") {
+      inputData.toDF().toDF("a", "b", "t")
+        .withColumn("ts", timestamp_seconds($"t"))
+        .withWatermark("ts", "10 seconds")
+        .createOrReplaceTempView("events")
+      val sessions = spark.sql(
+        """
+          |SELECT DISTINCT b, a, session_window
+          |FROM (
+          |  SELECT a, b, session_window, count(*)
+          |  FROM events
+          |  GROUP BY a, b, session_window(ts, '5 seconds')
+          |)
+          |WHERE session_window.start > timestamp_seconds(12)
+          |""".stripMargin)
+
+      withTempDir { checkpointDir =>
+        // The old plan pushes the filter down and keeps the key order of the DISTINCT.
+        testStream(sessions, OutputMode.Append())(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+            additionalConfs = Map(key -> "true")),
+          AddData(inputData, ("x", "y", 20L)),
+          CheckNewAnswer(),
+          AssertOnQuery { q =>
+            q.lastExecution.executedPlan.collect {
+              case s: SessionWindowStateStoreSaveExec => s.keyExpressions.map(_.name)
+            } == Seq(Seq("b", "a"))
+          },
+          StopStream)
+
+        removeConfFromOffsetLog(checkpointDir, key, "true")
+
+        // Reading the stored key as (a, b) would merge the two events into one session.
+        testStream(sessions, OutputMode.Append())(
+          StartStream(checkpointLocation = checkpointDir.getCanonicalPath),
+          AddData(inputData, ("y", "x", 22L)),
+          CheckNewAnswer(),
+          AddData(inputData, ("z", "z", 100L)),
+          CheckNewAnswer(
+            ("y", "x", (new Timestamp(20000), new Timestamp(25000))),
+            ("x", "y", (new Timestamp(22000), new Timestamp(27000)))))
+      }
+    }
   }
 
   testWithAllOptions("SPARK-36465: dynamic gap duration") {

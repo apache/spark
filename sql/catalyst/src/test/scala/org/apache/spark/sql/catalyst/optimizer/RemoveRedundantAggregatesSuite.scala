@@ -338,6 +338,60 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
     }
   }
 
+  test("SPARK-63091: Remove the lower aggregate when merging sessions across groups") {
+    val a = $"a".int
+    val b = $"b".int
+    val events = LocalRelation(a, b, session)
+    val lower = events.groupBy(a, b, session)(a, b, session)
+    comparePlans(
+      Optimize.execute(lower.groupBy(a, session)(a, session).analyze),
+      events.select(a, session).groupBy(a, session)(a, session).analyze)
+    comparePlans(
+      Optimize.execute(lower.groupBy(a, session)(a, session, max(b).as("m")).analyze),
+      events.groupBy(a, session)(a, session, max(b).as("m")).analyze)
+  }
+
+  test("SPARK-63091: Remove the lower session aggregate when the upper ignores the session") {
+    val a = $"a".int
+    val events = LocalRelation(a, session)
+    val lower = events.groupBy(a, session)(a, session)
+    comparePlans(
+      Optimize.execute(lower.groupBy(a)(a).analyze),
+      events.select(a).groupBy(a)(a).analyze)
+    comparePlans(
+      Optimize.execute(lower.groupBy()(countDistinct(a).as("cnt")).analyze),
+      events.select(a).groupBy()(countDistinct(a).as("cnt")).analyze)
+  }
+
+  test("SPARK-63091: Keep the lower session aggregate when computing max of the session start") {
+    val a = $"a".int
+    val query = LocalRelation(a, session)
+      .groupBy(a, session)(a, session, session.getField("start").as("start"))
+      .groupBy(a, session)(a, session, max($"start").as("m"))
+      .analyze
+    comparePlans(Optimize.execute(query), query)
+  }
+
+  test("SPARK-63091: Keep the lower session aggregate when grouping by the session start") {
+    val a = $"a".int
+    val query = LocalRelation(a, session)
+      .groupBy(a, session)(a, session.getField("start").as("start"))
+      .groupBy(a, $"start")(a, $"start")
+      .analyze
+    comparePlans(Optimize.execute(query), query)
+  }
+
+  test("SPARK-63091: Keep the lower aggregate when grouping by two aliases of its session") {
+    withSQLConf(SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "false") {
+      val a = $"a".int
+      val query = LocalRelation(a, session)
+        .groupBy(a, session)(a, session.as("x"), session.as("y"))
+        .groupBy(a, $"x", $"y")(a, $"x", $"y")
+        .analyze
+      comparePlans(Optimize.execute(query), query)
+    }
+  }
+
   test("SPARK-63091: Remove a repeated session grouping when the lower count is used") {
     withSQLConf(SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "true") {
       val a = $"a".int

@@ -199,6 +199,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key).contains("false"))
   }
 
+  test("SPARK-63091: old checkpoints keep the previous session window optimizations") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.LEGACY_STREAMING_SESSION_WINDOW_OPTIMIZATIONS
+    assert(!metadata.conf.contains(entry.key))
+    assert(OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-63091: new checkpoints keep filters above session aggregates") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.LEGACY_STREAMING_SESSION_WINDOW_OPTIMIZATIONS.key).contains("false"))
+  }
+
   test("SPARK-61988: old checkpoints keep evicting stream-stream join state by the event time") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get

@@ -340,20 +340,21 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
   }
 
   test("SPARK-63091: keep the session aggregate when computing the latest session start") {
+    val sessions = spark.sql(
+      """
+        |SELECT a, session_window.start, count(*) AS cnt
+        |FROM VALUES
+        |  (1, TIMESTAMP '2024-01-01 10:00:00'),
+        |  (1, TIMESTAMP '2024-01-01 10:03:00') AS events(a, ts)
+        |GROUP BY a, session_window(ts, '5 minutes')
+        |""".stripMargin)
+
     checkAnswer(
-      spark.sql(
-        """
-          |SELECT a, CAST(max(start) AS STRING)
-          |FROM (
-          |  SELECT a, session_window.start
-          |  FROM VALUES
-          |    (1, TIMESTAMP '2024-01-01 10:00:00'),
-          |    (1, TIMESTAMP '2024-01-01 10:03:00') AS events(a, ts)
-          |  GROUP BY a, session_window(ts, '5 minutes')
-          |)
-          |GROUP BY a
-          |""".stripMargin),
+      sessions.groupBy($"a").agg(max($"start").cast("string")),
       Row(1, "2024-01-01 10:00:00"))
+    checkAnswer(
+      sessions.groupBy($"a").agg(max($"start").cast("string"), sum($"cnt")),
+      Row(1, "2024-01-01 10:00:00", 2L))
   }
 
   test("SPARK-63091: DISTINCT on two aliases of the same session window") {
