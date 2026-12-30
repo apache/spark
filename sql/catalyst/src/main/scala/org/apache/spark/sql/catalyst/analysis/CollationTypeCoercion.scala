@@ -179,8 +179,9 @@ object CollationTypeCoercion extends SQLConfHelper {
 
   /**
    * True when `from` and `to` differ inside an OBJECT type at any depth of nesting. A cast without
-   * a tag does not convert between such types, so collation coercion adds one with
-   * [[Cast.toCommonType]]. It also wraps a user CAST instead of changing its type.
+   * a tag does not convert between such types, so collation coercion wraps an operand whose type
+   * changes, a user CAST included, in a cast from [[Cast.toCommonType]]. A literal and a cast of
+   * NULL change their type as for other types, and a subquery has its output changed.
    */
   private def objectTypeChanged(from: DataType, to: DataType): Boolean = (from, to) match {
     case (f: SqlObjectType, t: SqlObjectType) => f != t

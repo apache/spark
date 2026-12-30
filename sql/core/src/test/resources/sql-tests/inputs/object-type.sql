@@ -392,7 +392,9 @@ SET spark.sql.caseSensitive=true;
 SELECT object('A', 1) UNION ALL SELECT object('a', 1);
 SET spark.sql.caseSensitive=false;
 
--- Expressions with several values widen each attribute in the same way (SPARK-62177).
+-- Expressions with several values combine them attribute by attribute (SPARK-62177). lag and
+-- lead cast their default to the type of the input apart from nullability, and nullif keeps the
+-- type of its first argument.
 SELECT o, typeof(o) FROM (
   SELECT IF(v = 1, object('a', v, 'b', 2L), object('a', 3L, 'b', NULL)) AS o FROM object_groups);
 SELECT CASE v WHEN 1 THEN object('a', v) WHEN 2 THEN NULL ELSE object('a', 1.5) END FROM object_groups;
@@ -416,8 +418,9 @@ SELECT typeof(coalesce(array(object('a', 1)), array(object('a', 2L)))),
   typeof(coalesce(named_struct('o', object('a', 1)), named_struct('o', object('a', 2L)))),
   typeof(coalesce(object('o', object('a', 1)), object('o', object('a', 2L)))),
   typeof(coalesce(object('A', 1), object('a', 2L)));
--- The attribute is NOT NULL in only one of the values, or becomes it when the query is optimized.
+-- count(DISTINCT) over an IF of two OBJECT values.
 SELECT count(DISTINCT IF(id > 1, object('a', id), object('a', 1L))) FROM range(4);
+-- The attribute is NOT NULL in only one of the values, or becomes it when the query is optimized.
 SELECT coalesce(object('a', v), object('a', length(o.s))) FROM object_groups WHERE v > 1;
 SELECT object('a', nullif(id, NULL)) FROM range(2);
 -- ASSERT ERROR: the names, order and number of the attributes must match.

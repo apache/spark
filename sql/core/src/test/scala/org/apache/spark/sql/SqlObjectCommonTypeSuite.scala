@@ -323,6 +323,37 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62177: array and map functions with an integral attribute and a FLOAT one") {
+    withEachAnalyzer {
+      val floats = ArrayType(a(FloatType, nullable = false), containsNull = false)
+      Seq("TINYINT", "SMALLINT", "INT", "BIGINT").foreach { dt =>
+        val i = s"object('a', CAST(1 AS $dt))"
+        def f(value: String): String = s"object('a', CAST($value AS FLOAT))"
+        Seq("1.0" -> true, "1.5" -> false).foreach { case (value, equal) =>
+          Seq(i -> f(value), f(value) -> i).foreach { case (l, r) =>
+            checkQuery(s"SELECT array_contains(array($l), $r)", BooleanType, equal)
+            checkQuery(s"SELECT array_position(array($l), $r)", LongType, if (equal) 1L else 0L)
+            checkQuery(s"SELECT size(array_remove(array($l), $r))",
+              IntegerType, if (equal) 0 else 1)
+            checkQuery(s"SELECT arrays_overlap(array($l), array($r))", BooleanType, equal)
+            checkQuery(s"SELECT size(array_union(array($l), array($r)))",
+              IntegerType, if (equal) 1 else 2)
+            checkQuery(s"SELECT map_contains_key(map($l, 'x'), $r)", BooleanType, equal)
+            checkQuery(s"SELECT element_at(map($l, 'x'), $r)",
+              StringType, if (equal) "x" else null)
+            checkQuery(s"SELECT map($l, 'x')[$r]", StringType, if (equal) "x" else null)
+          }
+        }
+        checkQuery(s"SELECT array_append(array($i), ${f("1.5")})",
+          floats, Seq(Row(1.0f), Row(1.5f)))
+        checkQuery(s"SELECT array_insert(array(${f("1.5")}), 1, $i)",
+          floats, Seq(Row(1.0f), Row(1.5f)))
+        checkQuery(s"SELECT array_contains(array(object('o', $i)), object('o', ${f("1.0")}))",
+          BooleanType, true)
+      }
+    }
+  }
+
   test("SPARK-62177: the default of lag and lead") {
     // The single-pass analyzer does not support these functions with an OVER clause.
     Seq("true", "false").foreach { ansi =>
@@ -350,6 +381,9 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
         check("named_struct('s', object('a', nullif(id, 0L)))",
           "named_struct('S', object('a', 5L))",
           new StructType().add("s", a(LongType), nullable = false), Row(Row(5L)), Row(Row(null)))
+        // A default that is a STRUCT with other field names is cast, also if only it can be NULL.
+        check("named_struct('s', id)", "named_struct('t', nullif(1L, 1L))",
+          new StructType().add("s", LongType), Row(null), Row(0L))
         def query(value: String, default: String): String =
           s"SELECT lag(object('a', $value), 1, $default) OVER (ORDER BY id) FROM range(2)"
         val tooLarge = query("CAST(id AS INT)", "object('a', 3000000000L)")
@@ -603,6 +637,12 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  private def unbound(function: BoundFunction): UnboundFunction = new UnboundFunction {
+    override def bind(inputType: StructType): BoundFunction = function
+    override def description(): String = name()
+    override def name(): String = function.name()
+  }
+
   test("SPARK-62177: user-defined functions do not get NULL in a NOT NULL attribute") {
     // The functions read the attribute without a check for NULL.
     class Scalar(dataType: DataType) extends ScalarFunction[Long] {
@@ -621,12 +661,6 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
       override def merge(l: java.lang.Long, r: java.lang.Long): java.lang.Long = l + r
       override def produceResult(state: java.lang.Long): Long = state
     }
-    def unbound(function: BoundFunction): UnboundFunction = new UnboundFunction {
-      override def bind(inputType: StructType): BoundFunction = function
-      override def description(): String = name()
-      override def name(): String = function.name()
-    }
-
     withObjectConf("spark.sql.catalog.testcat" -> classOf[InMemoryCatalog].getName) {
       val catalog = spark.sessionState.catalogManager.catalog("testcat")
         .asInstanceOf[InMemoryCatalog]
@@ -642,6 +676,32 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
         }
         checkQuery(s"SELECT testcat.ns.${f}_false(object('a', id)) FROM range(5, 6)", LongType, 5L)
         checkFails(s"SELECT testcat.ns.${f}_false(object('a', nullif(id, 5L))) FROM range(5, 6)",
+          "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+      }
+    }
+  }
+
+  test("SPARK-62177: a user-defined function with a FLOAT attribute takes an integral one") {
+    class FloatFunction(dataType: DataType) extends ScalarFunction[Float] {
+      override def inputTypes(): Array[DataType] = Array(a(dataType))
+      override def resultType(): DataType = FloatType
+      override def name(): String = s"f_${dataType.typeName}"
+      override def produceResult(input: InternalRow): Float = input.getStruct(0, 1).getFloat(0)
+    }
+    Seq("true", "false").foreach { ansi =>
+      withObjectConf(
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          "spark.sql.catalog.testcat" -> classOf[InMemoryCatalog].getName) {
+        val catalog = spark.sessionState.catalogManager.catalog("testcat")
+          .asInstanceOf[InMemoryCatalog]
+        Seq(FloatType, IntegerType).foreach { dataType =>
+          val function = new FloatFunction(dataType)
+          catalog.createFunction(Identifier.of(Array("ns"), function.name()), unbound(function))
+        }
+        checkQuery("SELECT testcat.ns.f_float(object('a', CAST(id AS INT))) FROM range(5, 6)",
+          FloatType, 5.0f)
+        // A FLOAT is not narrowed.
+        checkFails("SELECT testcat.ns.f_integer(object('a', CAST(id AS FLOAT))) FROM range(5, 6)",
           "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
       }
     }

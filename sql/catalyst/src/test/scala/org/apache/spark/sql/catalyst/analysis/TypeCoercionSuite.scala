@@ -911,6 +911,12 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
     val nullable = obj(IntegerType, nullable = true)
     ruleTest(implicitTypeCastsRule, GetMapValue(lit(map(int)), lit(nullable)),
       GetMapValue(Cast(lit(map(int)), map(nullable)), lit(nullable)))
+    // As for the array functions, the common type of INT and FLOAT is FLOAT in ANSI mode, too.
+    val float = obj(FloatType)
+    ruleTest(implicitTypeCastsRule, GetMapValue(lit(map(int)), lit(float)),
+      GetMapValue(Cast(lit(map(int)), map(float)), lit(float)))
+    ruleTest(implicitTypeCastsRule, GetMapValue(lit(map(float)), lit(int)),
+      GetMapValue(lit(map(float)), Cast(lit(int), float)))
   }
 
   test("SPARK-62177: IN and array functions with OBJECT values") {
@@ -919,6 +925,7 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
     def lit(dataType: DataType): Expression = Literal.create(null, dataType)
     def array(dataType: DataType): Expression = lit(ArrayType(dataType, containsNull = false))
     val (int, long) = (obj(IntegerType), obj(LongType))
+    val float = obj(FloatType)
     val nullableInt = obj(IntegerType, nullable = true)
 
     val in = typeCoercion.InConversion
@@ -937,6 +944,13 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
         f(array(int), lit(long)), f(Cast(array(int), ArrayType(long, false)), lit(long)))
       ruleTest(implicitTypeCastsRule,
         f(array(long), lit(int)), f(array(long), Cast(lit(int), long)))
+      // These functions widen an integral type and FLOAT to FLOAT, also in ANSI mode.
+      Seq(ByteType, ShortType, IntegerType, LongType).map(obj(_)).foreach { integral =>
+        ruleTest(implicitTypeCastsRule, f(array(integral), lit(float)),
+          f(Cast(array(integral), ArrayType(float, false)), lit(float)))
+        ruleTest(implicitTypeCastsRule,
+          f(array(float), lit(integral)), f(array(float), Cast(lit(integral), float)))
+      }
       ruleTest(implicitTypeCastsRule, f(array(int), lit(nullableInt)),
         f(Cast(array(int), ArrayType(nullableInt, false)), lit(nullableInt)))
       val mismatch = f(array(int), lit(StructType(int.fields)))

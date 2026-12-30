@@ -518,8 +518,8 @@ sealed abstract class FrameLessOffsetWindowFunction
   override def dataType: DataType = resultType
 
   override def inputTypes: Seq[AbstractDataType] = {
-    // A default that differs only in nullability, or in the case of STRUCT field names, needs no
-    // cast.
+    // A default that differs only in nullability or field metadata, or, when analysis is
+    // case-insensitive, in the case of STRUCT field names outside an OBJECT, needs no cast.
     val defaultType =
       if (DataTypeUtils.sameTypeAsNullable(input.dataType, default.dataType)) default.dataType
       else dataType

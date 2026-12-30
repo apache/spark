@@ -874,13 +874,15 @@ abstract class TypeCoercionHelper {
 
     /**
      * Casts an argument with an OBJECT to the expected type if that is the common type of both.
-     * Functions such as `array_contains` expect the common type of their arguments.
+     * Functions such as `array_contains` expect the common type of their arguments. It is the one
+     * that [[TypeCoercion]] finds, also in ANSI mode, because these functions compute it that way.
+     * For an integral type and FLOAT, it is FLOAT, and not DOUBLE as in [[AnsiTypeCoercion]].
      */
     private def castToExpectedObject(
         e: Expression,
         expected: AbstractDataType): Option[Expression] = expected match {
       case dt: DataType if hasObject(dt) && !DataType.equalsIgnoreFieldMetadata(e.dataType, dt) &&
-          findWiderTypeWithoutStringPromotionForTwo(dt, e.dataType)
+          TypeCoercion.findWiderTypeWithoutStringPromotionForTwo(dt, e.dataType)
             .exists(DataType.equalsIgnoreFieldMetadata(_, dt)) =>
         Some(Cast.toCommonType(e, dt))
       case _ => None

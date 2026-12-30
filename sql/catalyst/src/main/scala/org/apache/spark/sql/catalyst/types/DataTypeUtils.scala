@@ -55,6 +55,12 @@ object DataTypeUtils {
     equalsAsNullable(left, right, (_, _) => true)
 
   /**
+   * Like [[equalsIgnoreNullability]], but also ignores the nullability of OBJECT attributes.
+   */
+  def equalsIgnoreAllNullability(left: DataType, right: DataType): Boolean =
+    equalsAsNullable(left, right, _ == _)
+
+  /**
    * Whether the types are equal except for nullability and field metadata. `sameName` compares the
    * field names of STRUCTs. In an OBJECT, all names must be equal, as for
    * [[DataType.equalsIgnoreFieldMetadata]].
