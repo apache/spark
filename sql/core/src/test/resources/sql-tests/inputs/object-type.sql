@@ -322,7 +322,7 @@ SELECT CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
 SELECT CAST(object('a', true) AS STRUCT<a: DATE>);
 -- ASSERT ERROR: implicit casts between OBJECT and STRUCT.
 SELECT coalesce(named_struct('a', 1), object('a', 1));
--- TRY_CAST accepts the same types as CAST, and gives NULL for an attribute that does not convert.
+-- TRY_CAST pairs attributes as CAST does, and a nullable attribute that does not convert is NULL.
 SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT TRY_CAST(object('a', 1) AS STRUCT<a: INT>);
 SELECT TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>);

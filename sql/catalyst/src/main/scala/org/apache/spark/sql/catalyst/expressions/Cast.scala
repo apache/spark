@@ -1728,44 +1728,46 @@ case class Cast(
     evalMode == EvalMode.TRY
   }
 
-  private def typeCheckFailureInCast: DataTypeMismatch = evalMode match {
-    case _ if child.dataType == VariantType && !Cast.variantFileInNotNullSlot(dataType) &&
-        variant.VariantGet.checkDataType(dataType, allowFileType = true) &&
-        Cast.variantCastTargetRejected(dataType) =>
-      DataTypeMismatch(
-        errorSubClass = "CAST_VARIANT_TO_NON_NULLABLE_TARGET",
-        messageParameters = Map(
-          "srcType" -> toSQLType(child.dataType),
-          "targetType" -> toSQLType(dataType),
-          "config" -> toSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key)))
-    case _ if notNullAddedField.isDefined => notNullAddedField.get
-    case _ if renameDegreeMismatch.isDefined => renameDegreeMismatch.get
-    case _ if renameNestedReorder.isDefined => renameNestedReorder.get
-    case _ if suggestedObjectCast.isDefined =>
-      Cast.suggestFunctions(child.dataType, dataType, suggestedObjectCast.get)
-    case EvalMode.ANSI =>
-      if (containsTag(Cast.BY_TABLE_INSERTION)) {
-        Cast.typeCheckFailureMessage(child.dataType, dataType,
-          Some(SQLConf.STORE_ASSIGNMENT_POLICY.key ->
-            SQLConf.StoreAssignmentPolicy.LEGACY.toString))
-      } else {
-        // Check if there's a config workaround for this cast failure:
-        // - If canTryCast supports this cast, pass None here and let typeCheckFailureMessage
-        //   suggest try_cast (which is more user-friendly than disabling ANSI mode)
-        // - If canTryCast doesn't support it BUT the cast works in non-ANSI mode,
-        //   suggest disabling ANSI mode as a migration path
-        // - Otherwise, pass None and let typeCheckFailureMessage decide
-        val fallbackConf = if (!Cast.canTryCast(child.dataType, dataType) &&
-            Cast.canCast(child.dataType, dataType)) {
-          Some(SQLConf.ANSI_ENABLED.key -> "false")
+  private def typeCheckFailureInCast: DataTypeMismatch = {
+    lazy val objectFailure = notNullAddedField
+      .orElse(renameDegreeMismatch)
+      .orElse(renameNestedReorder)
+      .orElse(suggestedObjectCast.map(Cast.suggestFunctions(child.dataType, dataType, _)))
+    evalMode match {
+      case _ if child.dataType == VariantType && !Cast.variantFileInNotNullSlot(dataType) &&
+          variant.VariantGet.checkDataType(dataType, allowFileType = true) &&
+          Cast.variantCastTargetRejected(dataType) =>
+        DataTypeMismatch(
+          errorSubClass = "CAST_VARIANT_TO_NON_NULLABLE_TARGET",
+          messageParameters = Map(
+            "srcType" -> toSQLType(child.dataType),
+            "targetType" -> toSQLType(dataType),
+            "config" -> toSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key)))
+      case _ if objectFailure.isDefined => objectFailure.get
+      case EvalMode.ANSI =>
+        if (containsTag(Cast.BY_TABLE_INSERTION)) {
+          Cast.typeCheckFailureMessage(child.dataType, dataType,
+            Some(SQLConf.STORE_ASSIGNMENT_POLICY.key ->
+              SQLConf.StoreAssignmentPolicy.LEGACY.toString))
         } else {
-          None
+          // Check if there's a config workaround for this cast failure:
+          // - If canTryCast supports this cast, pass None here and let typeCheckFailureMessage
+          //   suggest try_cast (which is more user-friendly than disabling ANSI mode)
+          // - If canTryCast doesn't support it BUT the cast works in non-ANSI mode,
+          //   suggest disabling ANSI mode as a migration path
+          // - Otherwise, pass None and let typeCheckFailureMessage decide
+          val fallbackConf = if (!Cast.canTryCast(child.dataType, dataType) &&
+              Cast.canCast(child.dataType, dataType)) {
+            Some(SQLConf.ANSI_ENABLED.key -> "false")
+          } else {
+            None
+          }
+          Cast.typeCheckFailureMessage(child.dataType, dataType, fallbackConf)
         }
-        Cast.typeCheckFailureMessage(child.dataType, dataType, fallbackConf)
-      }
-    case EvalMode.TRY =>
-      Cast.typeCheckFailureMessage(child.dataType, dataType, None)
-    case _ => castWithoutSuggestion
+      case EvalMode.TRY =>
+        Cast.typeCheckFailureMessage(child.dataType, dataType, None)
+      case _ => castWithoutSuggestion
+    }
   }
 
   // The cast to suggest for a cast from or to a type with an OBJECT that is not valid. For an
@@ -1901,15 +1903,19 @@ case class Cast(
     }
   }
 
-  override def nullable: Boolean = if (!isTryCast) {
-    child.nullable || Cast.forceNullable(child.dataType, dataType)
-  } else {
-    val types = if (Cast.containsObject(child.dataType, dataType)) {
+  // The source and target type that decide whether a TRY_CAST can return NULL. Computed once, as
+  // `nullable` is called often and this visits all nested types.
+  @transient private lazy val tryCastTypes: (DataType, DataType) =
+    if (Cast.containsObject(child.dataType, dataType)) {
       Cast.objectsToStructs(childType, dataType)
     } else {
       (child.dataType, dataType)
     }
-    types match {
+
+  override def nullable: Boolean = if (!isTryCast) {
+    child.nullable || Cast.forceNullable(child.dataType, dataType)
+  } else {
+    tryCastTypes match {
       case (_: StringType, BinaryType) => child.nullable
       // An up-cast that can still overflow, and the TRY cast returns NULL for it.
       case (from, to) if Cast.tryUpCastCanOverflow(from, to) => true
@@ -2683,7 +2689,8 @@ case class Cast(
     })
   }
 
-  // Read once per instance, and only if a map cast needs it.
+  // Read once per instance, by `castMapAppliesDedupPolicy` for a map cast whose key cast can make
+  // distinct keys equal, and by `castArgs`, which every cast from VARIANT to another type uses.
   private lazy val allowDuplicateMapKeys =
     SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
 
