@@ -620,6 +620,8 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
         Seq((1, 2), (1, 3)).toDF("k", "v").createOrReplaceTempView("t")
         val agg = sql("SELECT sum(v) AS s FROM t GROUP BY k")
         assertAmbiguousSelfJoin(agg.join(agg.select($"s").filter($"k" > 0), agg("s") > 1))
+        assertAmbiguousSelfJoin(agg.join(agg.select($"s").sort($"k"), agg("s") > 1))
+        assertAmbiguousSelfJoin(agg.join(agg.select($"s").repartition($"k"), agg("s") > 1))
       }
     }
   }

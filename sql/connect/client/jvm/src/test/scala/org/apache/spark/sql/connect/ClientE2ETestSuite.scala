@@ -1052,6 +1052,11 @@ class ClientE2ETestSuite
     }
   }
 
+  test("SPARK-63222: a column of an aggregate that a filter on its grouping column rebuilt") {
+    val g = spark.sql("SELECT sum(v) AS s FROM VALUES (1, 2), (1, 3) AS t(k, v) GROUP BY k")
+    checkAnswer(g.select("s").filter("k > 0").select(g("s")), Row(5L))
+  }
+
   test("broadcast join") {
     withSQLConf("spark.sql.autoBroadcastJoinThreshold" -> "-1") {
       val left = spark.range(100).select(col("id"), rand(10).as("a"))
