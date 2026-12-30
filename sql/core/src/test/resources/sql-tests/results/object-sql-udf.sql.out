@@ -833,50 +833,50 @@ struct<spark_catalog.default.obj_nn_param(object(a, 1)):object<a:int>,spark_cata
 
 
 -- !query
-CREATE FUNCTION obj_nn_bad(x INT) RETURNS OBJECT<a INT NOT NULL> RETURN object('a', x)
+CREATE FUNCTION obj_nn_check(x INT) RETURNS OBJECT<a INT NOT NULL> RETURN object('a', x)
 -- !query schema
 struct<>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+
+
+
+-- !query
+SELECT id, obj_nn_check(n), obj_nn_param(object('a', n)) FROM testcat.obj_t
+  WHERE id <> 2 ORDER BY id
+-- !query schema
+struct<id:int,spark_catalog.default.obj_nn_check(n):object<a:int>,spark_catalog.default.obj_nn_param(object(a, n)):object<a:int>>
+-- !query output
+1	{"a":5}	{"a":5}
+3	{"a":6}	{"a":6}
+
+
+-- !query
+SELECT obj_nn_check(n) FROM testcat.obj_t WHERE id = 2
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
   "messageParameters" : {
-    "sqlExpr" : "\"object(a, x)\"",
-    "srcType" : "\"OBJECT<a: INT>\"",
-    "targetType" : "\"OBJECT<a: INT NOT NULL>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 86,
-    "fragment" : "CREATE FUNCTION obj_nn_bad(x INT) RETURNS OBJECT<a INT NOT NULL> RETURN object('a', x)"
-  } ]
+    "walkedTypePath" : "\nobj_nn_check\na\n"
+  }
 }
 
 
 -- !query
-SELECT obj_nn_param(object('a', n)) FROM testcat.obj_t
+SELECT obj_nn_param(object('a', n)) FROM testcat.obj_t WHERE id = 2
 -- !query schema
 struct<>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
+org.apache.spark.SparkRuntimeException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-  "sqlState" : "42K09",
+  "errorClass" : "NOT_NULL_ASSERT_VIOLATION",
+  "sqlState" : "42000",
   "messageParameters" : {
-    "sqlExpr" : "\"object(a, outer(testcat.obj_t.n))\"",
-    "srcType" : "\"OBJECT<a: INT>\"",
-    "targetType" : "\"OBJECT<a: INT NOT NULL>\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 35,
-    "fragment" : "obj_nn_param(object('a', n))"
-  } ]
+    "walkedTypePath" : "\no\na\n"
+  }
 }
 
 
@@ -1565,6 +1565,14 @@ struct<>
 
 -- !query
 DROP FUNCTION obj_nn_param
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP FUNCTION obj_nn_check
 -- !query schema
 struct<>
 -- !query output
