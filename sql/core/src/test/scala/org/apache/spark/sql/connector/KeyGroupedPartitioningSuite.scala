@@ -35,7 +35,7 @@ import org.apache.spark.sql.connector.read.{HasPartitionKey, Scan, ScanBuilder}
 import org.apache.spark.sql.execution.{RDDScanExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
-import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
+import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, ValidateRequirements}
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.functions.{col, count, lit, max}
 import org.apache.spark.sql.internal.SQLConf
@@ -1619,6 +1619,43 @@ class KeyGroupedPartitioningSuite extends DistributionAndOrderingSuiteBase {
         SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true") {
         val df = createJoinTestDF(Seq("id" -> "item_id"))
         checkAnswer(df, Seq(Row(1, "aa", 40.0, 42.0), Row(3, "bb", 10.0, 19.5)))
+      }
+    }
+  }
+
+  test("SPARK-63200: a zero-partition layout cannot serve as a one-side shuffle target") {
+    withTable("testcat.ns.a", "testcat.ns.b", "testcat.ns.c") {
+      val cols = Array(Column.create("id", IntegerType))
+      createTable("a", cols, Array(identity("id")))
+      createTable("b", cols, Array(identity("id")))
+      createTable("c", cols, Array.empty)
+      sql("INSERT INTO testcat.ns.a VALUES (1), (2)")
+      sql("INSERT INTO testcat.ns.b VALUES (3), (4)")
+      sql("INSERT INTO testcat.ns.c VALUES (5), (6)")
+
+      // The inner join has no common keys. Shuffling c onto its empty layout would drop
+      // both rows with no reduce tasks, or divide by zero when AQE materializes the shuffle.
+      val numPartitions = 4
+      Seq(false, true).foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.SHUFFLE_PARTITIONS.key -> numPartitions.toString,
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+          val df = sql(
+            """SELECT c.id FROM testcat.ns.c c LEFT OUTER JOIN (
+              |  SELECT a.id FROM testcat.ns.a a JOIN testcat.ns.b b ON a.id = b.id
+              |) d ON c.id = d.id""".stripMargin)
+          val plan = df.queryExecution.executedPlan
+          assert(collectScans(plan).count(_.spjParams.commonPartitionValues.exists(_.isEmpty)) == 2)
+          val exchanges = collectAllShuffles(plan)
+          assert(exchanges.size == 2)
+          assert(exchanges.forall(_.outputPartitioning.numPartitions == numPartitions))
+          checkAnswer(df, Seq(Row(5), Row(6)))
+          assert(ValidateRequirements.validate(stripAQEPlan(plan)))
+        }
       }
     }
   }
