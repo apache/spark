@@ -17,10 +17,11 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import java.time.{LocalDate, LocalDateTime, LocalTime, ZoneId}
+import java.time.{Instant, LocalDate, LocalDateTime, LocalTime, ZoneId, ZoneOffset}
 
 import scala.collection.immutable.HashSet
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans.DslLogicalPlan
 import org.apache.spark.sql.catalyst.expressions._
@@ -30,8 +31,8 @@ import org.apache.spark.sql.catalyst.optimizer.UnwrapCastInBinaryComparison._
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.catalyst.util.{DateTimeTestUtils, SparkDateTimeUtils}
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
 
 class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelper {
@@ -446,6 +447,103 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     doTest(tsNTZLit2, timePartsAllZero = false)
   }
 
+  test("SPARK-62378: Support unwrap string type to date type") {
+    val maxDateLit = Literal.create(LocalDate.of(9999, 12, 31), DateType)
+    val dateToStrCast = Cast(f7, StringType)
+    val dateLit = Literal.create(LocalDate.of(2023, 1, 1), DateType)
+
+    assertEquivalent(dateToStrCast > "2023-01-01",
+      And(f7 > dateLit, LessThanOrEqual(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast >= "2023-01-01",
+      And(f7 >= dateLit, LessThanOrEqual(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast < "2023-01-01",
+      Or(f7 < dateLit, GreaterThan(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast <= "2023-01-01",
+      Or(f7 <= dateLit, GreaterThan(f7, maxDateLit)))
+    assertEquivalent("2023-01-01" >= dateToStrCast,
+      Or(f7 <= dateLit, GreaterThan(f7, maxDateLit)))
+    assertEquivalent(dateToStrCast === "2023-01-01", f7 === dateLit)
+    assertEquivalent(dateToStrCast <=> "2023-01-01", f7 <=> dateLit)
+
+    // Non-canonical, unparseable, and null literals must stay untouched.
+    for (lit <- Seq(Literal("2023-1-1"), Literal("foobar"), Literal.create(null, StringType))) {
+      for (original <- Seq(dateToStrCast <= lit, dateToStrCast === lit)) {
+        assertEquivalent(original, original)
+      }
+    }
+
+    // Expensive or nondeterministic fromExp: decline range predicates, still rewrite `=`/`<=>`.
+    val nondeterministicDate = PythonUDF(
+      "udf", null, DateType, Seq(f7), PythonEvalType.SQL_BATCHED_UDF, udfDeterministic = false)
+    for ((expr, evaluate) <- Seq((DateAdd(f7, Literal(1)), true), (nondeterministicDate, false))) {
+      val castExpr = Cast(expr, StringType)
+      assertEquivalent(castExpr > "2023-01-01", castExpr > "2023-01-01", evaluate = evaluate)
+      assertEquivalent(castExpr <= "2023-01-01", castExpr <= "2023-01-01", evaluate = evaluate)
+      assertEquivalent(castExpr === "2023-01-01", expr === dateLit, evaluate = evaluate)
+      assertEquivalent(castExpr <=> "2023-01-01", expr <=> dateLit, evaluate = evaluate)
+    }
+
+    // Runtime evaluation on out-of-range (> 9999 and < 0), in-range, and null column values.
+    val rows = Seq(
+      LocalDate.of(9999, 12, 31).plusDays(100).toEpochDay.toInt,
+      LocalDate.of(-10, 1, 1).toEpochDay.toInt,
+      LocalDate.of(2023, 1, 1).toEpochDay.toInt,
+      null
+    ).map(d => create_row(null, null, null, null, null, null, d, null))
+    for (original <- Seq(
+        dateToStrCast <= "2024-01-01",
+        dateToStrCast > "2024-01-01",
+        dateToStrCast === "2024-01-01",
+        dateToStrCast <=> "2024-01-01")) {
+      val optimized = Optimize.execute(testRelation.where(original).analyze)
+        .asInstanceOf[Filter].condition
+      rows.foreach(r => checkEvaluation(optimized, original.eval(r), r))
+    }
+  }
+
+  test("SPARK-62378: unwrap string to date fallback guards") {
+    val g = testRelation.output(6).asInstanceOf[AttributeReference]
+    val dateToStrCast = Cast(g, StringType)
+
+    def assertNotRewritten(lit: String): Unit = {
+      for (original <- Seq(
+          dateToStrCast < lit,
+          dateToStrCast <= lit,
+          dateToStrCast > lit,
+          dateToStrCast >= lit,
+          dateToStrCast === lit,
+          dateToStrCast <=> lit)) {
+        assertEquivalent(original, original, evaluate = false)
+      }
+    }
+
+    // Out-of-range literals (including Int.MinValue days, where toJavaDate overflows).
+    assert(Cast(Literal("-5877641-06-23"), DateType, ansiEnabled = false).eval() == Int.MinValue)
+    Seq("+10000-04-09", "0000-01-01", "-0005-01-01", "-5877641-06-23").foreach(assertNotRewritten)
+
+    // 1582-10-05..1582-10-14 Julian/Gregorian cutover gap (adjacent days still rewrite).
+    (5 to 14).map(d => f"1582-10-$d%02d").foreach(assertNotRewritten)
+    assertEquivalent(Cast(f7, StringType) === "1582-10-04",
+      f7 === Literal.create(LocalDate.of(1582, 10, 4), DateType))
+    assertEquivalent(Cast(f7, StringType) === "1582-10-15",
+      f7 === Literal.create(LocalDate.of(1582, 10, 15), DateType))
+
+    // Day skipped by the JVM default time zone (Pacific/Apia skipped 2011-12-30).
+    DateTimeTestUtils.withDefaultTimeZone(ZoneId.of("Pacific/Apia")) {
+      assertNotRewritten("2011-12-30")
+      assertEquivalent(Cast(f7, StringType) === "2011-12-29",
+        f7 === Literal.create(LocalDate.of(2011, 12, 29), DateType))
+      assertEquivalent(Cast(f7, StringType) === "2011-12-31",
+        f7 === Literal.create(LocalDate.of(2011, 12, 31), DateType))
+    }
+
+    // LEGACY timeParserPolicy breaks both ordering and injectivity, so skip every operator.
+    withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> LegacyBehaviorPolicy.LEGACY.toString) {
+      assertNotRewritten("2024-01-01")
+      assertNotRewritten("1582-10-15")
+    }
+  }
+
   test("SPARK-46502: Support unwrap timestamp_ntz to timestamp type") {
     def doTest(tsLit: Literal): Unit = {
       val tz = Some(conf.sessionLocalTimeZone)
@@ -502,6 +600,89 @@ class UnwrapCastInBinaryComparisonSuite extends PlanTest with ExpressionEvalHelp
     doTest(tsNtzLit3)
     val tsNtzLit4 = Literal.create(ts.withSecond(30), TimestampNTZType)
     doTest(tsNtzLit4)
+  }
+
+  private val comparisons: Seq[(Expression, Expression) => Expression] =
+    Seq(_ > _, _ >= _, _ === _, _ <=> _, _ <= _, _ < _)
+
+  private def unwrapped(cond: Expression): Boolean = {
+    val plan = Optimize.execute(testRelation.where(cond).analyze)
+    !plan.expressions.exists(_.exists {
+      case Cast(_: BoundReference, _, _, _) => true
+      case _ => false
+    })
+  }
+
+  test("SPARK-63330: do not unwrap a cast to date if clocks go back across midnight") {
+    // At 00:01 on 2010-11-07 clocks went back to 23:01 on 2010-11-06.
+    val tz = Some("America/St_Johns")
+    def date(day: Int): Literal = Literal(LocalDate.of(2010, 11, day))
+    Seq(6 -> Seq(false, true, false, false, false, true),
+      7 -> Seq(true, false, false, false, true, false),
+      8 -> Seq.fill(6)(true)).foreach { case (day, expected) =>
+      val actual = comparisons.map(op => unwrapped(op(Cast(f5, DateType, tz), date(day))))
+      assert(actual === expected, s"day $day")
+      assert(unwrapped(Cast(f6, DateType, tz) < date(day)))
+    }
+  }
+
+  test("SPARK-63330: unwrap a cast to date if a clock change leaves the start of the date alone") {
+    Seq(
+      "America/Los_Angeles" -> LocalDate.of(2024, 11, 3),
+      "America/Los_Angeles" -> LocalDate.of(2024, 3, 10),
+      // Clocks went back from 01:00 to 00:00.
+      "America/Havana" -> LocalDate.of(2024, 11, 3),
+      // Clocks went forward from 00:00 to 01:00.
+      "America/Sao_Paulo" -> LocalDate.of(2018, 11, 4)).foreach { case (tz, date) =>
+      Seq(-1, 0, 1).foreach { i =>
+        val cast = Cast(f5, DateType, Some(tz))
+        assert(unwrapped(cast === Literal(date.plusDays(i))), s"$tz $date $i")
+      }
+    }
+  }
+
+  test("SPARK-63330: do not unwrap a cast of date if a date starts twice or is skipped") {
+    def check(tz: String, instant: String, expected: Boolean): Unit = {
+      val lit = Literal(Instant.parse(instant))
+      comparisons.foreach { op =>
+        assert(unwrapped(op(Cast(f7, TimestampType, Some(tz)), lit)) === expected,
+          s"$tz $instant")
+      }
+    }
+    check("America/St_Johns", "2010-11-07T02:30:59Z", true)
+    check("America/St_Johns", "2010-11-07T02:31:00Z", false)
+    check("America/St_Johns", "2010-11-07T03:29:59Z", false)
+    check("America/St_Johns", "2010-11-07T03:30:00Z", true)
+    // 2011-12-30 was skipped, so it starts together with 2011-12-31.
+    check("Pacific/Apia", "2011-12-30T09:59:59Z", true)
+    check("Pacific/Apia", "2011-12-30T10:00:00Z", false)
+    check("Pacific/Apia", "2011-12-30T10:00:01Z", true)
+    // The next and the previous midnight do not fit in a timestamp.
+    val oneDay = SparkDateTimeUtils.daysToMicros(1, ZoneOffset.UTC)
+    Seq("UTC", "America/Los_Angeles", "Asia/Tokyo").foreach { tz =>
+      Seq(Long.MaxValue, Long.MinValue + oneDay).foreach { micros =>
+        check(tz, SparkDateTimeUtils.microsToInstant(micros).toString, true)
+      }
+    }
+  }
+
+  test("SPARK-63330: do not unwrap casts between timestamp types around a clock change") {
+    val tz = Some("America/Los_Angeles")
+    def check(cast: Cast, lit: Literal, expected: Boolean): Unit = {
+      comparisons.foreach(op => assert(unwrapped(op(cast, lit)) === expected, lit))
+    }
+    // Local times from 01:00 to 02:00 occurred twice.
+    Seq("00:59:59" -> true, "01:00:00" -> false, "01:59:59" -> false, "02:00:00" -> true)
+      .foreach { case (time, expected) =>
+        val lit = Literal(LocalDateTime.parse(s"2024-11-03T$time"))
+        check(Cast(f5, TimestampNTZType, tz), lit, expected)
+      }
+    // Clocks went forward from 02:00 to 03:00 at 10:00 UTC.
+    Seq("09:59:59" -> true, "10:00:00" -> false, "10:59:59" -> false, "11:00:00" -> true)
+      .foreach { case (time, expected) =>
+        val lit = Literal(Instant.parse(s"2024-03-10T${time}Z"))
+        check(Cast(f6, TimestampType, tz), lit, expected)
+      }
   }
 
   test("SPARK-60355: Support unwrap time type to time type with a larger precision") {

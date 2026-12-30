@@ -21,6 +21,7 @@ import java.sql.Timestamp
 import java.time.{Duration, LocalDateTime, LocalTime, Period}
 
 import org.apache.spark.internal.config.Tests.IS_TESTING
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.analysis.TypeCoercion._
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
@@ -719,6 +720,43 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
         op(timestampLiteral, Cast(timestampNTZLiteral, TimestampType)))
     }
   }
+
+  test("SPARK-62160: nested OBJECT equality coercion") {
+    def obj(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+    val innerInt = obj(StructField("x", IntegerType, nullable = false))
+    val innerLong = obj(StructField("X", LongType, nullable = true))
+    val outerInt = obj(StructField("n", innerInt, nullable = false))
+    val outerLong = obj(StructField("n", innerLong, nullable = false))
+    val common = obj(StructField("n", obj(StructField("x", LongType)), nullable = false))
+    val left = Literal.create(Row(Row(1)), outerInt)
+    val right = Literal.create(Row(Row(1L)), outerLong)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      ruleTest(implicitTypeCastsRule, EqualTo(left, right),
+        EqualTo(Cast(left, common), Cast(right, common)))
+      val nullable = obj(StructField("n", obj(StructField("x", IntegerType)), nullable = false))
+      val nullableLiteral = Literal.create(Row(Row(1)), nullable)
+      ruleTest(implicitTypeCastsRule, EqualTo(left, nullableLiteral),
+        EqualTo(Cast(left, nullable), nullableLiteral))
+      val renamed = obj(StructField("n", obj(StructField("y", LongType))))
+      val renamedLiteral = Literal.create(Row(Row(1L)), renamed)
+      val mismatch = EqualTo(left, renamedLiteral)
+      ruleTest(implicitTypeCastsRule, mismatch, mismatch)
+      assert(mismatch.checkInputDataTypes().isFailure)
+      val ordered = obj(StructField("n", obj(StructField("x", IntegerType),
+        StructField("y", IntegerType))))
+      val reordered = obj(StructField("n", obj(StructField("y", IntegerType),
+        StructField("x", IntegerType))))
+      val orderMismatch = EqualTo(Literal.create(Row(Row(1, 2)), ordered),
+        Literal.create(Row(Row(2, 1)), reordered))
+      ruleTest(implicitTypeCastsRule, orderMismatch, orderMismatch)
+      assert(orderMismatch.checkInputDataTypes().isFailure)
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      val mismatch = EqualTo(left, right)
+      ruleTest(implicitTypeCastsRule, mismatch, mismatch)
+      assert(mismatch.checkInputDataTypes().isFailure)
+    }
+  }
 }
 
 class TypeCoercionSuite extends TypeCoercionSuiteBase {
@@ -1313,6 +1351,92 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
       NumericTypeBinaryOperator(Literal.create(null, DoubleType), Literal.create(null, DoubleType)))
   }
 
+  test("SPARK-62160: OBJECT equality coerces matching attributes field-wise") {
+    def objectType(fields: StructField*): SqlObjectType = SqlObjectType(fields.toArray)
+    val objectInt = objectType(StructField("a", IntegerType, nullable = false))
+    val objectLong = objectType(StructField("a", LongType, nullable = false))
+    val objectNullableInt = objectType(StructField("a", IntegerType, nullable = true))
+    val objectTwo = objectType(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true))
+    val objectCased = objectType(StructField("A", IntegerType, nullable = false))
+    val objectRenamed = objectType(
+      StructField("a", IntegerType, nullable = false),
+      StructField("c", StringType, nullable = true))
+    val objectReordered = objectType(
+      StructField("b", StringType, nullable = true),
+      StructField("a", IntegerType, nullable = false))
+    val structInt = new StructType().add("a", IntegerType, nullable = false)
+    def lit(dt: SqlObjectType, value: Row): Literal = Literal.create(value, dt)
+
+    // Matching attribute names unify corresponding attribute types like STRUCT fields do.
+    ruleTest(implicitTypeCastsRule,
+      EqualTo(lit(objectInt, Row(1)), lit(objectLong, Row(1L))),
+      EqualTo(Cast(lit(objectInt, Row(1)), objectLong), lit(objectLong, Row(1L))))
+    ruleTest(implicitTypeCastsRule,
+      EqualNullSafe(lit(objectInt, Row(1)), lit(objectLong, Row(1L))),
+      EqualNullSafe(Cast(lit(objectInt, Row(1)), objectLong), lit(objectLong, Row(1L))))
+
+    // Attribute names match under the case-insensitive resolver.
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      ruleTest(implicitTypeCastsRule,
+        EqualTo(lit(objectInt, Row(1)), lit(objectCased, Row(1))),
+        EqualTo(lit(objectInt, Row(1)), Cast(lit(objectCased, Row(1)), objectInt)))
+    }
+
+    // Nullability-only differences unify on the nullable OBJECT.
+    ruleTest(implicitTypeCastsRule,
+      EqualTo(lit(objectInt, Row(1)), Literal.create(null, objectNullableInt)),
+      EqualTo(Cast(lit(objectInt, Row(1)), objectNullableInt),
+        Literal.create(null, objectNullableInt)))
+
+    // A name or attribute-order mismatch is left unchanged for the type check to reject.
+    ruleTest(implicitTypeCastsRule,
+      EqualTo(lit(objectTwo, Row(1, "x")), lit(objectRenamed, Row(1, "x"))),
+      EqualTo(lit(objectTwo, Row(1, "x")), lit(objectRenamed, Row(1, "x"))))
+    ruleTest(implicitTypeCastsRule,
+      EqualTo(lit(objectTwo, Row(1, "x")), lit(objectReordered, Row("x", 1))),
+      EqualTo(lit(objectTwo, Row(1, "x")), lit(objectReordered, Row("x", 1))))
+
+    // Ordering comparisons coerce their operands in the same way (SPARK-62161).
+    Seq[(Expression, Expression) => Expression](
+      LessThan(_, _), LessThanOrEqual(_, _), GreaterThan(_, _), GreaterThanOrEqual(_, _)
+    ).foreach { comparison =>
+      ruleTest(implicitTypeCastsRule,
+        comparison(lit(objectInt, Row(1)), lit(objectLong, Row(1L))),
+        comparison(Cast(lit(objectInt, Row(1)), objectLong), lit(objectLong, Row(1L))))
+      ruleTest(implicitTypeCastsRule,
+        comparison(lit(objectTwo, Row(1, "x")), lit(objectReordered, Row("x", 1))),
+        comparison(lit(objectTwo, Row(1, "x")), lit(objectReordered, Row("x", 1))))
+    }
+
+    // OBJECTs nested in an ARRAY or STRUCT follow the same rules.
+    Seq[DataType => DataType](
+      ArrayType(_, containsNull = false), new StructType().add("o", _, nullable = false)
+    ).foreach { nest =>
+      def value(dt: DataType): Expression = Literal.create(null, nest(dt))
+      Seq(objectLong -> objectLong, objectNullableInt -> objectNullableInt,
+          objectCased -> objectInt).foreach { case (right, common) =>
+        def cast(dt: DataType): Expression =
+          if (dt == common) value(dt) else Cast(value(dt), nest(common))
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+          Seq[(Expression, Expression) => Expression](EqualTo(_, _), LessThan(_, _)).foreach { c =>
+            ruleTest(implicitTypeCastsRule, c(value(objectInt), value(right)),
+              c(cast(objectInt), cast(right)))
+          }
+        }
+      }
+      ruleTest(implicitTypeCastsRule,
+        EqualTo(value(objectTwo), value(objectReordered)),
+        EqualTo(value(objectTwo), value(objectReordered)))
+    }
+
+    // OBJECT and STRUCT remain incompatible types.
+    ruleTest(implicitTypeCastsRule,
+      EqualTo(lit(objectInt, Row(1)), Literal.create(Row(1), structInt)),
+      EqualTo(lit(objectInt, Row(1)), Literal.create(Row(1), structInt)))
+  }
+
   test("coalesce casts") {
     val rule = TypeCoercion.FunctionArgumentConversion
 
@@ -1814,6 +1938,191 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
     // thirdTable has same datatypes as expected ones, so no need to add extra Project.
     assert(unionRelation.children(2).isInstanceOf[LocalRelation])
     assert(unionRelation.children(3).isInstanceOf[Project])
+  }
+
+  test("SPARK-62176: WidenSetOperationTypes for OBJECT") {
+    def obj(name: String, dataType: DataType, nullable: Boolean = false): SqlObjectType =
+      SqlObjectType(Array(StructField(name, dataType, nullable)))
+    def relation(dataType: DataType): LocalRelation =
+      LocalRelation(AttributeReference("o", dataType)())
+    def operators(types: DataType*): Seq[LogicalPlan] = {
+      val children = types.map(relation)
+      Union(children) +: (if (types.length > 2) Nil else Seq(
+        Intersect(children.head, children.last, isAll = false),
+        Except(children.head, children.last, isAll = false)))
+    }
+
+    def checkWidened(expected: DataType)(types: DataType*): Unit = {
+      operators(types: _*).foreach { plan =>
+        val widened = widenSetOperationTypes(plan)
+        assert(widened.resolved)
+        assert(widened.output.head.dataType === expected)
+        widened.children.zip(types).foreach { case (child, original) =>
+          assert(child.output.head.dataType === expected)
+          assert(child.isInstanceOf[Project] === (original != expected))
+        }
+        comparePlans(widenSetOperationTypes(widened), widened)
+      }
+    }
+
+    def checkNotWidened(left: DataType, right: DataType): Unit = {
+      operators(left, right).foreach { plan =>
+        val widened = widenSetOperationTypes(plan)
+        assert(!widened.resolved)
+        assert(widened.children.map(_.output.head.dataType) === Seq(left, right))
+      }
+    }
+
+    val int = obj("a", IntegerType)
+    val nullableInt = obj("a", IntegerType, nullable = true)
+    val nullableLong = obj("a", LongType, nullable = true)
+    val wrappers = Seq[DataType => DataType](
+      identity,
+      obj("n", _),
+      ArrayType(_, containsNull = false),
+      MapType(StringType, _, valueContainsNull = false),
+      MapType(_, StringType, valueContainsNull = false),
+      dt => StructType(Array(StructField("n", dt, nullable = false))),
+      dt => obj("n", ArrayType(StructType(Array(StructField("n", dt, nullable = false))))))
+    wrappers.foreach { wrap =>
+      checkWidened(wrap(nullableInt))(wrap(int), wrap(nullableInt))
+      checkWidened(wrap(nullableInt))(wrap(nullableInt), wrap(int))
+      checkWidened(wrap(nullableLong))(wrap(int), wrap(nullableLong))
+      checkWidened(wrap(nullableLong))(wrap(nullableLong), wrap(int))
+      checkWidened(wrap(nullableLong))(wrap(int), wrap(nullableInt), wrap(obj("a", LongType)))
+      checkWidened(wrap(int))(NullType, wrap(int))
+      checkNotWidened(wrap(int), wrap(obj("b", IntegerType)))
+      checkNotWidened(wrap(int), wrap(obj("a", DateType)))
+      checkNotWidened(wrap(int), wrap(StructType(int.fields)))
+    }
+
+    val ab = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", IntegerType)))
+    checkNotWidened(ab, SqlObjectType(ab.fields.reverse))
+    checkNotWidened(ab, int)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkWidened(obj("A", LongType))(obj("A", IntegerType), obj("a", LongType))
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkNotWidened(obj("A", IntegerType), obj("a", LongType))
+    }
+    val upperLower =
+      SqlObjectType(Array(StructField("A", IntegerType), StructField("a", IntegerType)))
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkNotWidened(upperLower, SqlObjectType(upperLower.fields.reverse))
+      }
+    }
+
+    // Field metadata, e.g. a comment, does not need a cast.
+    val comment = new MetadataBuilder().putString("comment", "c").build()
+    val withComment = SqlObjectType(int.fields.map(_.copy(metadata = comment)))
+    val withInt = Union(
+      LocalRelation(AttributeReference("o", withComment)(), AttributeReference("i", IntegerType)()),
+      LocalRelation(AttributeReference("o", int)(), AttributeReference("i", LongType)()))
+    val widened = widenSetOperationTypes(withInt)
+    assert(widened.resolved)
+    assert(widened.expressions.isEmpty && widened.children.last == withInt.children.last)
+    assert(widened.children.head.output.head.dataType === withComment)
+
+    // Other expressions do not convert between OBJECT types.
+    assert(TypeCoercion.findWiderTypeForTwo(int, nullableInt).isEmpty)
+  }
+
+  test("SPARK-62176: WidenSetOperationTypes for STRUCTs with different names around an OBJECT") {
+    def relation(name: String, nullable: Boolean, objectName: String = "a"): LocalRelation = {
+      val objectType = SqlObjectType(Array(StructField(objectName, IntegerType, nullable)))
+      LocalRelation(AttributeReference("s", new StructType().add(name, objectType))())
+    }
+    Seq(true, false).foreach { nullable =>
+      val (left, right) = (relation("x", nullable), relation("y", !nullable))
+      val union = widenSetOperationTypes(Union(left, right))
+      assert(union.resolved)
+      union.children.foreach { child =>
+        assert(child.output.head.dataType === relation("x", true).output.head.dataType)
+      }
+      comparePlans(widenSetOperationTypes(union), union)
+      assert(!widenSetOperationTypes(Intersect(left, right, isAll = false)).resolved)
+      assert(!widenSetOperationTypes(Except(left, right, isAll = false)).resolved)
+      assert(!widenSetOperationTypes(Union(left, relation("y", nullable, "b"))).resolved)
+    }
+    // Without an OBJECT there is no cast.
+    val structs = Union(
+      LocalRelation(AttributeReference("s", new StructType().add("x", IntegerType, false))()),
+      LocalRelation(AttributeReference("s", new StructType().add("y", IntegerType))()))
+    assert(widenSetOperationTypes(structs) eq structs)
+  }
+
+  test("SPARK-62176: a recursive CTE only casts the OBJECT if its nullability differs") {
+    def objectType(nullable: Boolean): DataType =
+      SqlObjectType(Array(StructField("a", IntegerType, nullable)))
+    def loop(anchor: Seq[DataType], recursion: Seq[DataType]): UnionLoop = {
+      def relation(types: Seq[DataType]): LocalRelation =
+        LocalRelation(types.map(AttributeReference("c", _)()))
+      val outputIds = anchor.map(_ => NamedExpression.newExprId)
+      UnionLoop(1, relation(anchor), relation(recursion), outputIds)
+    }
+    Seq(
+      ArrayType(IntegerType, false) -> ArrayType(IntegerType),
+      ArrayType(IntegerType) -> ArrayType(IntegerType, false),
+      new StructType().add("x", IntegerType, false) -> new StructType().add("y", IntegerType)
+    ).foreach { case (anchorType, recursionType) =>
+      val original = loop(
+        Seq(anchorType, objectType(false)), Seq(recursionType, objectType(true)))
+      val widened = widenSetOperationTypes(original).asInstanceOf[UnionLoop]
+      assert(widened.resolved)
+      assert(widened.anchor.output.map(_.dataType) === Seq(anchorType, objectType(true)))
+      assert(widened.anchor.output.head == original.anchor.output.head)
+      assert(widened.recursion === original.recursion)
+    }
+  }
+
+  test("SPARK-62176: the types of a resolved union without an OBJECT are not compared again") {
+    var comparisons = 0
+    class TestType extends DataType {
+      override def defaultSize: Int = 1
+      override private[spark] def asNullable: DataType = this
+      override def equals(other: Any): Boolean = {
+        comparisons += 1
+        other.isInstanceOf[TestType]
+      }
+      override def hashCode(): Int = 1
+    }
+    def relation: LocalRelation = LocalRelation(AttributeReference("t", new TestType)())
+    val union = Union(relation, relation)
+    assert(union.resolved && comparisons === 1)
+    assert(TypeCoercion.WidenSetOperationTypes(union) eq union)
+    assert(comparisons === 1)
+  }
+
+  test("SPARK-62176: compatible types of set operations are not made nullable to compare them") {
+    case object TestType extends DataType {
+      override def defaultSize: Int = 1
+      override private[spark] def asNullable: DataType = throw new UnsupportedOperationException
+    }
+    def relation(nullable: Boolean): LocalRelation =
+      LocalRelation(AttributeReference("s", new StructType().add("x", TestType, nullable))())
+    val (left, right) = (relation(true), relation(false))
+    assert(Union(left, right).resolved)
+    assert(Intersect(left, right, isAll = false).resolved)
+    assert(Except(left, right, isAll = false).resolved)
+  }
+
+  test("SPARK-62176: set operations stay valid if the optimizer makes an attribute NOT NULL") {
+    def relation(wrap: DataType => DataType, nullable: Boolean): LocalRelation = {
+      val objectType = SqlObjectType(Array(StructField("a", IntegerType, nullable)))
+      LocalRelation(AttributeReference("o", wrap(objectType))())
+    }
+    Seq[DataType => DataType](identity, ArrayType(_), dt => SqlObjectType(Array(
+      StructField("n", dt)))).foreach { wrap =>
+      Seq(true, false).foreach { nullable =>
+        val (left, right) = (relation(wrap, nullable), relation(wrap, !nullable))
+        val union = Union(left, right)
+        assert(union.resolved)
+        assert(union.output.head.dataType === relation(wrap, nullable = true).output.head.dataType)
+        assert(Intersect(left, right, isAll = false).resolved)
+        assert(Except(left, right, isAll = false).resolved)
+      }
+    }
   }
 
   test("Transform Decimal precision/scale for union except and intersect") {

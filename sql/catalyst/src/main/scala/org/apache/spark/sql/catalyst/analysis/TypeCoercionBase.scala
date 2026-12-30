@@ -22,6 +22,7 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
+  Attribute,
   CaseWhen,
   Cast,
   Concat,
@@ -41,7 +42,10 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LogicalPlan,
   Project,
   ReplaceTable,
+  SetOperation,
+  SetOperationLike,
   Union,
+  UnionBase,
   UnionLoop,
   Unpivot
 }
@@ -50,7 +54,7 @@ import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
 import org.apache.spark.sql.errors.DataTypeErrors.cannotMergeIncompatibleDataTypesError
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{DataType, Metadata, NullType, SqlObjectType, StructType}
 
 abstract class TypeCoercionBase extends TypeCoercionHelper {
 
@@ -192,37 +196,40 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       plan resolveOperatorsUpWithNewOutput {
         case s @ Except(left, right, isAll)
             if s.childrenResolved &&
-            left.output.length == right.output.length && !s.resolved =>
+            left.output.length == right.output.length && needsCoercion(s) =>
           val newChildren: Seq[LogicalPlan] = withOrigin(s.origin) {
-            buildNewChildrenWithWiderTypes(left :: right :: Nil)
+            buildNewChildrenWithWiderTypes(s)
           }
           if (newChildren.isEmpty) {
             s -> Nil
           } else {
             assert(newChildren.length == 2)
-            val attrMapping = left.output.zip(newChildren.head.output)
+            // If a column is twice in the output, only one of the new columns can replace it.
+            val attrMapping = left.output.zip(newChildren.head.output).distinctBy(_._1.exprId)
             Except(newChildren.head, newChildren.last, isAll) -> attrMapping
           }
 
         case s @ Intersect(left, right, isAll)
             if s.childrenResolved &&
-            left.output.length == right.output.length && !s.resolved =>
+            left.output.length == right.output.length && needsCoercion(s) =>
           val newChildren: Seq[LogicalPlan] = withOrigin(s.origin) {
-            buildNewChildrenWithWiderTypes(left :: right :: Nil)
+            buildNewChildrenWithWiderTypes(s)
           }
           if (newChildren.isEmpty) {
             s -> Nil
           } else {
             assert(newChildren.length == 2)
-            val attrMapping = left.output.zip(newChildren.head.output)
+            // If a column is twice in the output, only one of the new columns can replace it.
+            val attrMapping = left.output.zip(newChildren.head.output).distinctBy(_._1.exprId)
             Intersect(newChildren.head, newChildren.last, isAll) -> attrMapping
           }
 
         case s: Union
             if s.childrenResolved && !s.byName &&
-            s.children.forall(_.output.length == s.children.head.output.length) && !s.resolved =>
+            s.children.forall(_.output.length == s.children.head.output.length) &&
+            needsCoercion(s) =>
           val newChildren: Seq[LogicalPlan] = withOrigin(s.origin) {
-            buildNewChildrenWithWiderTypes(s.children)
+            buildNewChildrenWithWiderTypes(s, isUnion = true)
           }
           if (newChildren.isEmpty) {
             s -> Nil
@@ -233,41 +240,155 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
 
         case s: UnionLoop
             if s.childrenResolved && s.anchor.output.length == s.recursion.output.length
-              && !s.resolved =>
+              && needsCoercion(s) =>
           // If the anchor data type is wider than the recursion data type, we cast the recursion
           // type to match the anchor type.
           // On the other hand, we cannot cast the anchor type into a wider recursion type, as at
           // this point the UnionLoopRefs inside the recursion are already resolved with the
-          // narrower anchor type.
-          val projectList = s.recursion.output.zip(s.anchor.output.map(_.dataType)).map {
-            case (attr, dt) =>
-              val widerType = findWiderTypeForTwo(attr.dataType, dt)
-              if (widerType.isDefined && widerType.get == dt) {
-                if (attr.dataType != dt) {
-                  Alias(Cast(attr, dt), attr.name)()
-                } else {
-                  attr
-                }
+          // narrower anchor type. Only the anchor's columns that contain an OBJECT can become
+          // nullable, in all their nested values, as they are nullable in the UnionLoopRefs.
+          val columns = s.anchor.output.zip(s.recursion.output).zip(columnsToCoerce(s))
+          val targetTypes = columns.map {
+            case ((anchor, attr), true) =>
+              val widerType = if (hasObject(anchor.dataType)) {
+                findWiderUnionColumnType(anchor.dataType, attr.dataType)
               } else {
-                throw cannotMergeIncompatibleDataTypesError(dt, attr.dataType)
+                // The common type takes the field names of the first type.
+                findWiderTypeForTwo(attr.dataType, anchor.dataType)
               }
+              if (!widerType.exists(isRecursiveCteType(_, anchor.dataType))) {
+                throw cannotMergeIncompatibleDataTypesError(anchor.dataType, attr.dataType)
+              }
+              widerType
+            case _ => None
           }
-          s.copy(recursion = Project(projectList, s.recursion)) -> Nil
+          s.copy(
+            anchor = widenTypes(s.anchor, targetTypes, isUnion = true),
+            recursion = widenTypes(s.recursion, targetTypes, isUnion = true)) -> Nil
+      }
+    }
+
+    private def needsCoercion(plan: SetOperationLike): Boolean =
+      !plan.resolved || (plan.hasObjectColumn && columnsToCoerce(plan).contains(true))
+
+    /**
+     * For each column, whether it is cast to the common type of the children. If the types of all
+     * columns are compatible, columns that need no cast stay as they are when an OBJECT needs one.
+     */
+    private def columnsToCoerce(plan: LogicalPlan): Seq[Boolean] = {
+      val columns = plan.children.map(_.output.map(_.dataType)).transpose
+      val casts = columns.map { types =>
+        hasObject(types.head) && types.tail.exists(Union.needsNullabilityCast(types.head, _))
+      }
+      // An operator with duplicate columns is not resolved, but can have compatible types.
+      def areTypesCompatible(left: DataType, right: DataType): Boolean = plan match {
+        case _: UnionBase => Union.areTypesCompatible(left, right)
+        case _ => SetOperation.areTypesCompatible(left, right)
+      }
+      if (casts.contains(true) &&
+          columns.forall(types => types.tail.forall(areTypesCompatible(types.head, _)))) {
+        casts
+      } else {
+        casts.map(_ => !plan.resolved)
+      }
+    }
+
+    private[analysis] def hasObject(dataType: DataType): Boolean =
+      dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
+
+    /**
+     * The common type of two columns of a set operation. Two OBJECTs, also nested ones, have one
+     * if their attributes have the same names in the same order, and it is found like the one of
+     * two STRUCTs: attribute by attribute, and nullable if either side is. `findWiderTypeForTwo`
+     * does not convert OBJECTs, as other expressions do not support that yet (SPARK-62177).
+     */
+    private[analysis] def findWiderColumnType(left: DataType, right: DataType): Option[DataType] = {
+      (left, right) match {
+        case (SqlObjectType(l), SqlObjectType(r)) =>
+          // Names that only match by ignoring the case can belong to attributes at other positions.
+          if (Cast.haveSameNamesInOrder(l, r, conf.caseSensitiveAnalysis)) {
+            findTypeForComplex(StructType(l), StructType(r), findWiderColumnType).collect {
+              case StructType(fields) => SqlObjectType(fields)
+            }
+          } else {
+            None
+          }
+        case _ =>
+          findWiderTypeForTwo(left, right)
+            .orElse(findTypeForComplex(left, right, findWiderColumnType))
+      }
+    }
+
+    /**
+     * Like `findWiderColumnType`, but for a UNION, which also accepts STRUCTs with different field
+     * names if `left` contains an OBJECT and nothing but nullability has to be widened. It uses the
+     * names of the first one.
+     */
+    private[analysis] def findWiderUnionColumnType(
+        left: DataType,
+        right: DataType): Option[DataType] = {
+      findWiderColumnType(left, right).orElse {
+        Option.when(hasObject(left) && Union.areTypesCompatible(left, right)) {
+          StructType.unionLikeMerge(left, right)
+        }
+      }
+    }
+
+    /**
+     * Whether a column of a recursive CTE can have the type `widerType`. This is only the type of
+     * the anchor, except that every nested value of a column that contains an OBJECT can become
+     * nullable.
+     */
+    private[analysis] def isRecursiveCteType(widerType: DataType, anchorType: DataType): Boolean =
+      widerType == anchorType ||
+        (hasObject(anchorType) && Union.areTypesCompatible(widerType, anchorType))
+
+    /** Casts a column to the common type. */
+    private[analysis] def castColumn(column: Attribute, dataType: DataType): Cast = {
+      val cast = Cast(column, dataType, Some(conf.sessionLocalTimeZone))
+      if (hasObject(dataType)) {
+        cast.setTagValue(Cast.OBJECT_COMPARISON, ())
+      }
+      cast
+    }
+
+    /**
+     * The metadata to keep on the cast of a column. A cast of a column with an OBJECT that changes
+     * only what `Union.areTypesCompatible` ignores, which is nullability, the names of STRUCT
+     * fields and the metadata of fields, keeps all metadata. Any other cast, such as the one of a
+     * STRUCT column that differs only in nullability when another column needs a wider type, keeps
+     * what `Union.coercionCastMetadata` returns for a UNION or the union of a recursive CTE, and
+     * no metadata for INTERSECT and EXCEPT.
+     */
+    private[analysis] def castMetadata(
+        column: Attribute,
+        dataType: DataType,
+        isUnion: Boolean): Option[Metadata] = {
+      if (hasObject(dataType) && Union.areTypesCompatible(column.dataType, dataType)) {
+        Some(column.metadata)
+      } else if (isUnion) {
+        Union.coercionCastMetadata(column, dataType)
+      } else {
+        None
       }
     }
 
     /** Build new children with the widest types for each attribute among all the children */
-    private def buildNewChildrenWithWiderTypes(children: Seq[LogicalPlan]): Seq[LogicalPlan] = {
+    private def buildNewChildrenWithWiderTypes(
+        plan: LogicalPlan,
+        isUnion: Boolean = false): Seq[LogicalPlan] = {
+      val children = plan.children
       require(children.forall(_.output.length == children.head.output.length))
 
       // Get a sequence of data types, each of which is the widest type of this specific attribute
       // in all the children
       val targetTypes: Seq[Option[DataType]] =
-        getWidestTypes(children, attrIndex = 0, mutable.Queue[Option[DataType]]())
+        getWidestTypes(children, attrIndex = 0, mutable.Queue[Option[DataType]](), isUnion)
+          .zip(columnsToCoerce(plan)).map { case (dt, coerce) => dt.filter(_ => coerce) }
 
       if (targetTypes.exists(_.isDefined)) {
         // Add an extra Project if the targetTypes are different from the original types.
-        children.map(widenTypes(_, targetTypes))
+        children.map(widenTypes(_, targetTypes, isUnion))
       } else {
         Nil
       }
@@ -277,23 +398,45 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
     @tailrec private def getWidestTypes(
         children: Seq[LogicalPlan],
         attrIndex: Int,
-        castedTypes: mutable.Queue[Option[DataType]]): Seq[Option[DataType]] = {
+        castedTypes: mutable.Queue[Option[DataType]],
+        isUnion: Boolean): Seq[Option[DataType]] = {
       // Return the result after the widen data types have been found for all the children
       if (attrIndex >= children.head.output.length) return castedTypes.toSeq
 
       // For the attrIndex-th attribute, find the widest type
-      val widenTypeOpt = findWiderCommonType(children.map(_.output(attrIndex).dataType))
+      val types = children.map(_.output(attrIndex).dataType)
+      val widenTypeOpt = if (types.exists(hasObject)) {
+        types.foldLeft[Option[DataType]](Some(NullType)) { (widened, dataType) =>
+          widened.flatMap { w =>
+            if (isUnion) findWiderUnionColumnType(w, dataType) else findWiderColumnType(w, dataType)
+          }
+        }
+      } else {
+        findWiderCommonType(types)
+      }
       castedTypes.enqueue(widenTypeOpt)
-      getWidestTypes(children, attrIndex + 1, castedTypes)
+      getWidestTypes(children, attrIndex + 1, castedTypes, isUnion)
     }
 
-    /** Given a plan, add an extra project on top to widen some columns' data types. */
-    private def widenTypes(plan: LogicalPlan, targetTypes: Seq[Option[DataType]]): LogicalPlan = {
+    /**
+     * Given a plan, add an extra project on top to widen some columns' data types. For a union,
+     * a cast that changes only nullability keeps the column's declared CHAR/VARCHAR type, see
+     * Union.coercionCastMetadata. INTERSECT and EXCEPT take their output from the first child
+     * only, so their casts keep no metadata, except for a cast of a column with an OBJECT that
+     * changes only nullability, see castMetadata.
+     */
+    private def widenTypes(
+        plan: LogicalPlan,
+        targetTypes: Seq[Option[DataType]],
+        isUnion: Boolean): LogicalPlan = {
       var changed = false
       val casted = plan.output.zip(targetTypes).map {
+        // The metadata of an OBJECT attribute can differ between equal types.
+        case (e, Some(dt))
+            if hasObject(dt) && DataType.equalsIgnoreFieldMetadata(e.dataType, dt) => e
         case (e, Some(dt)) if e.dataType != dt =>
           changed = true
-          Alias(Cast(e, dt, Some(conf.sessionLocalTimeZone)), e.name)()
+          Alias(castColumn(e, dt), e.name)(explicitMetadata = castMetadata(e, dt, isUnion))
         case (e, _) => e
       }
       if (changed) {

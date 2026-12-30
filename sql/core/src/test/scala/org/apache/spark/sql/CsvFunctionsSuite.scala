@@ -49,6 +49,14 @@ class CsvFunctionsSuite extends SharedSparkSession {
       Row(Row(1)) :: Nil)
   }
 
+  test("SPARK-62697: ORDER BY compares distinct from_csv results") {
+    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+      checkAnswer(
+        sql("SELECT id FROM range(0, 3, 1, 1) ORDER BY from_csv(CAST(2L - id AS STRING), 'k INT')"),
+        Seq(Row(2L), Row(1L), Row(0L)))
+    }
+  }
+
   test("SPARK-57164: from_csv with a nanos timestamp DDL schema string") {
     val df = Seq("2020-01-01T00:00:00.123456789").toDF("value")
     // Fix the session timezone so the TIMESTAMP_LTZ expected value is deterministic.
@@ -658,6 +666,21 @@ class CsvFunctionsSuite extends SharedSparkSession {
 
         checkAnswer(df, Seq(Row("a,b,c,d")))
       }
+    }
+  }
+
+  test("SPARK-62960: from_csv with a repeated field name and a corrupt record column") {
+    withSQLConf(SQLConf.COLUMN_NAME_OF_CORRUPT_RECORD.key -> "_corrupt_record") {
+      val df = Seq("10,20,ok", "12,x,bad").toDF("line")
+      def parse(schema: String): DataFrame =
+        df.selectExpr(s"from_csv(line, '$schema') AS r").selectExpr("r.*")
+
+      checkAnswer(parse("kwh INT, kwh INT, status STRING"),
+        Seq(Row(10, 20, "ok"), Row(12, null, "bad")))
+      checkAnswer(parse("kwh INT, kwh INT, status STRING, _corrupt_record STRING"),
+        Seq(Row(10, 20, "ok", null), Row(12, null, "bad", "12,x,bad")))
+      checkAnswer(parse("kwh INT, _corrupt_record STRING, kwh INT, status STRING"),
+        Seq(Row(10, null, 20, "ok"), Row(12, "12,x,bad", null, "bad")))
     }
   }
 

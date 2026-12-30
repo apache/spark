@@ -1181,7 +1181,7 @@ case class MapObjects private(
     val lambdaSqlType = UserDefinedType.sqlType(lambdaFunction.dataType)
     val genFunctionValue: String = TypeOps(lambdaSqlType)
         .flatMap(_.rowRepresentationType).getOrElse(lambdaSqlType) match {
-      case StructType(_) => makeCopyIfInstanceOf(classOf[UnsafeRow], genFunction.value)
+      case StructLike(_) => makeCopyIfInstanceOf(classOf[UnsafeRow], genFunction.value)
       case ArrayType(_, _) => makeCopyIfInstanceOf(classOf[UnsafeArrayData], genFunction.value)
       case MapType(_, _, _) => makeCopyIfInstanceOf(classOf[UnsafeMapData], genFunction.value)
       case _ => genFunction.value
@@ -1453,7 +1453,7 @@ case class CatalystToExternalMap private(
       val lambdaSqlType = UserDefinedType.sqlType(lambdaFunction.dataType)
       TypeOps(lambdaSqlType)
         .flatMap(_.rowRepresentationType).getOrElse(lambdaSqlType) match {
-        case StructType(_) => makeCopyIfInstanceOf(classOf[UnsafeRow], genFunction.value)
+        case StructLike(_) => makeCopyIfInstanceOf(classOf[UnsafeRow], genFunction.value)
         case ArrayType(_, _) => makeCopyIfInstanceOf(classOf[UnsafeArrayData], genFunction.value)
         case MapType(_, _, _) => makeCopyIfInstanceOf(classOf[UnsafeMapData], genFunction.value)
         case _ => genFunction.value
@@ -2014,6 +2014,236 @@ case class AssertNotNull(child: Expression, walkedTypePath: Seq[String] = Nil)
 
   override protected def withNewChildInternal(newChild: Expression): AssertNotNull =
     copy(child = newChild)
+}
+
+/**
+ * Checks that a value has no NULL in a nested field, array element or map value that `target`
+ * declares as NOT NULL. It is what [[AssertNotNull]] is for the value itself, which may be NULL
+ * here. The attributes of an OBJECT are nested fields, too. The check does not skip a field that
+ * is also NOT NULL in the type of `child`: that type can be wrong, for example for the result of a
+ * UDF or of a cast from STRING to INTERVAL.
+ *
+ * @param target a type that differs from the one of `child` only in nullability and field names
+ * @param path the name of the value, shown in the error in front of the name of the field
+ * @param nestedNullable whether the nested values of `dataType` are nullable, for a query that can
+ *                       use the type without evaluating this expression. If None, they are if
+ *                       `child` is a cast that fails its type check for the nullability of
+ *                       `target` in the cast's own eval mode, and otherwise if the type of `child`
+ *                       allows a NULL that `target` does not.
+ */
+case class AssertNestedNotNull(
+    child: Expression,
+    target: DataType,
+    path: Seq[String] = Nil,
+    nestedNullable: Option[Boolean] = Some(false))
+  extends UnaryExpression with NonSQLExpression {
+
+  /**
+   * The type of a value that passed the check. Other than nullability, it is the one of the child,
+   * as rules can change that one, for example to apply a default collation.
+   */
+  lazy val checkedType: DataType = AssertNestedNotNull.withNullabilityOf(child.dataType, target)
+
+  override lazy val dataType: DataType = {
+    // The child can be replaced by one that is not resolved yet, e.g. the default of a parameter.
+    if (nestedNullable.getOrElse(child.resolved && !isAssignable)) {
+      checkedType.asNullable
+    } else {
+      checkedType
+    }
+  }
+
+  /** Whether the value could be assigned to `checkedType` without this check. */
+  private def isAssignable: Boolean = child match {
+    case c: Cast => castToCheckedType(c).checkInputDataTypes().isSuccess
+    case c => DataType.equalsIgnoreCompatibleNullability(c.dataType, checkedType)
+  }
+
+  /**
+   * Fixes the type at the end of the analysis. The optimizer can replace the child by one with
+   * another nullability, e.g. an ANSI cast by its value, and the type must not change then, as
+   * other expressions rely on it.
+   */
+  def withFixedType: AssertNestedNotNull =
+    if (nestedNullable.isDefined) this else copy(nestedNullable = Some(dataType != checkedType))
+
+  private def castToCheckedType(c: Cast): Cast = {
+    val cast = c.copy(dataType = checkedType)
+    cast.copyTagsFrom(c)
+    cast
+  }
+
+  // As for `AssertNotNull`, the optimizer must not fail for a value that no row needs.
+  override def foldable: Boolean = false
+  // The NOT NULL fields of `dataType` only hold once the check has run. If the value was not
+  // nullable, neither would such a field be, and `s.a IS NULL` would be replaced by `false`,
+  // without the check. A value that needs no check keeps its nullability, as the stored schema of a
+  // view or a streaming state can depend on it.
+  override lazy val nullable: Boolean = {
+    val unchecked = withoutRedundantCheck
+    (unchecked eq this) || unchecked.nullable
+  }
+  override def nullIntolerant: Boolean = true
+
+  final override val nodePatterns: Seq[TreePattern] = Seq(NULL_CHECK)
+
+  override def flatArguments: Iterator[Any] = Iterator(child)
+
+  @transient private lazy val checkValue: Any => Unit =
+    AssertNestedNotNull.checker(target, path).getOrElse(_ => ())
+
+  /** Throws an error if `value`, which is not NULL, has a NULL that `target` does not allow. */
+  def check(value: Any): Unit = checkValue(value)
+
+  /**
+   * Returns an expression without the check if the type of the value, or the cast that converts it,
+   * rules out such a NULL. Otherwise returns this expression.
+   */
+  def withoutRedundantCheck: Expression = child match {
+    case c if DataType.equalsIgnoreCompatibleNullability(c.dataType, checkedType) => c
+    // `SimplifyCasts` can then remove the cast if it only changes nullability. A TRY_CAST keeps
+    // the check: without it, a failure in a NOT NULL field would make the enclosing value NULL.
+    case c: Cast if !c.isTryCast && Cast.neverAddsNestedNull(c.child.dataType, checkedType) =>
+      val cast = castToCheckedType(c)
+      // An ANSI cast can be stricter, e.g. for a VARIANT field.
+      if (!cast.checkInputDataTypes().isSuccess) {
+        this
+      } else if (dataType == checkedType) {
+        cast
+      } else {
+        // Keep the type, as OBJECT types that differ in nullability do not match in the parent.
+        c
+      }
+    case _ => this
+  }
+
+  override protected def nullSafeEval(value: Any): Any = {
+    check(value)
+    value
+  }
+
+  override protected def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    val self = ctx.addReferenceObj("assertNestedNotNull", this)
+    nullSafeCodeGen(ctx, ev, value => s"""
+      $self.check($value);
+      ${ev.value} = $value;
+    """)
+  }
+
+  override protected def withNewChildInternal(newChild: Expression): AssertNestedNotNull =
+    copy(child = newChild)
+}
+
+object AssertNestedNotNull {
+
+  /**
+   * Assigns a value to `target`, so that only an actual NULL in a nested NOT NULL field fails.
+   *
+   * @param convert converts the value to the given type, which is `target` with nullable fields
+   */
+  def assign(
+      target: DataType,
+      path: Seq[String],
+      nestedNullable: Option[Boolean] = Some(false))(
+      convert: DataType => Expression): Expression = {
+    val nullableTarget = target.asNullable
+    val converted = convert(nullableTarget)
+    if (nullableTarget == target) {
+      converted
+    } else {
+      AssertNestedNotNull(converted, target, path, nestedNullable)
+    }
+  }
+
+  /** Makes all nested values nullable, except for those in an OBJECT or a UDT. */
+  def withNullableFields(dataType: DataType): DataType = dataType match {
+    case StructType(fields) =>
+      StructType(fields.map { f =>
+        f.copy(dataType = withNullableFields(f.dataType), nullable = true)
+      })
+    case ArrayType(elementType, _) =>
+      ArrayType(withNullableFields(elementType), containsNull = true)
+    case MapType(keyType, valueType, _) =>
+      MapType(withNullableFields(keyType), withNullableFields(valueType), valueContainsNull = true)
+    case other => other
+  }
+
+  private def withNullabilityOf(from: DataType, target: DataType): DataType = {
+    def withFieldNullability(
+        fromFields: Array[StructField], targetFields: Array[StructField]): Array[StructField] =
+      fromFields.zip(targetFields).map { case (f, t) =>
+        f.copy(dataType = withNullabilityOf(f.dataType, t.dataType), nullable = t.nullable)
+      }
+    (from, target) match {
+      case (StructType(fromFields), StructType(targetFields)) =>
+        StructType(withFieldNullability(fromFields, targetFields))
+      case (SqlObjectType(fromFields), SqlObjectType(targetFields)) =>
+        SqlObjectType(withFieldNullability(fromFields, targetFields))
+      case (ArrayType(f, _), ArrayType(t, containsNull)) =>
+        ArrayType(withNullabilityOf(f, t), containsNull)
+      case (MapType(fromKey, fromValue, _), MapType(targetKey, targetValue, containsNull)) =>
+        MapType(withNullabilityOf(fromKey, targetKey), withNullabilityOf(fromValue, targetValue),
+          containsNull)
+      case _ => from
+    }
+  }
+
+  /** Returns the check for a value of type `dataType` that is not NULL, if it needs one. */
+  private def checker(dataType: DataType, path: Seq[String]): Option[Any => Unit] = {
+    dataType match {
+      case StructLike(fields) =>
+        val checks = fields.zipWithIndex.flatMap { case (f, i) =>
+          slotChecker(f.dataType, f.nullable, path :+ f.name).map(check => (i, check))
+        }
+        Option.when(checks.nonEmpty) { value =>
+          checks.foreach { case (i, check) => check(value.asInstanceOf[InternalRow], i) }
+        }
+      case ArrayType(elementType, containsNull) =>
+        arrayChecker(elementType, containsNull, path :+ "element").map { check =>
+          value => check(value.asInstanceOf[ArrayData])
+        }
+      case MapType(keyType, valueType, valueContainsNull) =>
+        val checkKeys = arrayChecker(keyType, containsNull = true, path :+ "key")
+        val checkValues = arrayChecker(valueType, valueContainsNull, path :+ "value")
+        Option.when(checkKeys.isDefined || checkValues.isDefined) { value =>
+          val map = value.asInstanceOf[MapData]
+          checkKeys.foreach(_(map.keyArray()))
+          checkValues.foreach(_(map.valueArray()))
+        }
+      case _ => None
+    }
+  }
+
+  private def arrayChecker(
+      elementType: DataType,
+      containsNull: Boolean,
+      path: Seq[String]): Option[ArrayData => Unit] = {
+    slotChecker(elementType, containsNull, path).map { check =>
+      array => (0 until array.numElements()).foreach(check(array, _))
+    }
+  }
+
+  /** Returns the check for a field of a struct or an element of an array, if it needs one. */
+  private def slotChecker(
+      dataType: DataType,
+      nullable: Boolean,
+      path: Seq[String]): Option[(SpecializedGetters, Int) => Unit] = {
+    val nested = checker(dataType, path)
+    // Only these types have a nested check. Choosing the getter here avoids doing it per value.
+    val getNested: (SpecializedGetters, Int) => Any = dataType match {
+      case StructLike(fields) => (container, i) => container.getStruct(i, fields.length)
+      case _: ArrayType => (container, i) => container.getArray(i)
+      case _: MapType => (container, i) => container.getMap(i)
+      case _ => (container, i) => container.get(i, dataType)
+    }
+    Option.when(!nullable || nested.isDefined) { (container, i) =>
+      if (!container.isNullAt(i)) {
+        nested.foreach(_(getNested(container, i)))
+      } else if (!nullable) {
+        throw QueryExecutionErrors.notNullAssertViolation(path.mkString("\n", "\n", "\n"))
+      }
+    }
+  }
 }
 
 /**

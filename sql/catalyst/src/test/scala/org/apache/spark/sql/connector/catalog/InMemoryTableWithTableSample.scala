@@ -29,7 +29,7 @@ import org.apache.spark.sql.connector.join.JoinType
 import org.apache.spark.sql.connector.read.{InputPartition, SampleMethod, Scan, ScanBuilder, SupportsPushDownJoin, SupportsPushDownTableSample, SupportsPushDownV2Filters}
 import org.apache.spark.sql.connector.read.SupportsPushDownJoin.ColumnWithAlias
 import org.apache.spark.sql.connector.write.{LogicalWriteInfo, WriteBuilder}
-import org.apache.spark.sql.internal.connector.SupportsPushDownCatalystFilters
+import org.apache.spark.sql.internal.connector.{InferredFilter, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -396,6 +396,8 @@ class InMemoryTableWithTableSampleAndInferredFilters(
       with SupportsPushDownTableSample
       with SupportsPushDownCatalystFilters {
 
+    private var originalFilters = Seq.empty[Expression]
+
     override def pushTableSample(
         lowerBound: Double,
         upperBound: Double,
@@ -411,12 +413,16 @@ class InMemoryTableWithTableSampleAndInferredFilters(
         sampleMethod: SampleMethod): Boolean =
       inner.pushTableSample(lowerBound, upperBound, withReplacement, seed, sampleMethod)
 
-    override def pushFilters(filters: Seq[Expression]): Seq[Expression] = filters
+    override def pushFilters(filters: Seq[Expression]): Seq[Expression] = {
+      originalFilters = filters
+      filters
+    }
 
     override def pushedFilters: Array[Predicate] = Array.empty
 
-    override def inferredFilters: Seq[Expression] =
+    override def inferredFilters: Seq[InferredFilter] =
       InMemoryTableWithTableSampleAndInferredFilters.parseInferred(properties, tableSchema)
+        .map(InferredFilter(_, originalFilters))
 
     override def build(): Scan = inner.build
   }

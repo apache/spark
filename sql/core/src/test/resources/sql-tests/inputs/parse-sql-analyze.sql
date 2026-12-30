@@ -64,3 +64,55 @@ SELECT parse_sql(
  'ANALYZE',
  relations => array(named_struct('name', 'parse_sql_script_t', 'schema', 'id INT, name STRING')));
 --QUERY-DELIMITER-END
+
+-- A cursor can read a view created after DECLARE. Its question mark belongs to OPEN.
+SET spark.sql.analyzer.singlePassResolver.enabled=false;
+SET spark.sql.scripting.cursorEnabled=true;
+--QUERY-DELIMITER-START
+SELECT parse_sql(
+  'BEGIN
+     DECLARE c CURSOR FOR SELECT a + ? AS n FROM parse_sql_cursor_v;
+     CREATE TEMP VIEW parse_sql_cursor_v AS SELECT 1 AS a;
+     OPEN c USING 2;
+     CLOSE c;
+   END',
+  'ANALYZE');
+--QUERY-DELIMITER-END
+
+-- As during execution, variables without a declared type have nullable nested values.
+--QUERY-DELIMITER-START
+SELECT parse_sql(
+'BEGIN
+   DECLARE v = array(1);
+   FOR r AS SELECT named_struct(''x'', 1) AS s DO
+     SELECT v, s;
+   END FOR;
+ END',
+ 'ANALYZE');
+--QUERY-DELIMITER-END
+
+-- A NULL default cannot fail, so the handler can use the cursor that is declared after it.
+--QUERY-DELIMITER-START
+SELECT parse_sql(
+'BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT NULL;
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END',
+ 'ANALYZE');
+--QUERY-DELIMITER-END
+
+-- This default can fail before the cursor is declared.
+--QUERY-DELIMITER-START
+SELECT parse_sql(
+'BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT named_struct(''a'', CAST(NULL AS INT));
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END',
+ 'ANALYZE');
+--QUERY-DELIMITER-END

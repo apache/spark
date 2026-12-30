@@ -87,6 +87,9 @@ private[spark] class StreamingPythonRunner(
       envVars.put("SPARK_CONNECT_LOCAL_URL", connectUrl)
     }
     envVars.put("SPARK_PYTHON_RUNTIME", "PYTHON_WORKER")
+    // TODO(SPARK-62045): This worker gets no artifact UUID or files root, so the streaming Python
+    //  code it runs, such as the transformWithState pre-init step and Spark Connect foreachBatch,
+    //  does not see the files of the session.
 
     val workerFactory =
       new PythonWorkerFactory(pythonExec, workerModule, envVars.asScala.toMap, false)

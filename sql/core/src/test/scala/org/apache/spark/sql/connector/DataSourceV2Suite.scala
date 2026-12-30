@@ -35,8 +35,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   And => CatalystAnd, AttributeReference, BindReferences, EqualTo => CatalystEqualTo,
   Expression => CatalystExpression, GreaterThan => CatalystGreaterThan,
   GreaterThanOrEqual => CatalystGreaterThanOrEqual, LessThan => CatalystLessThan,
-  LessThanOrEqual => CatalystLessThanOrEqual, Literal => CatalystLiteral,
-  Predicate => CatalystPredicate, ScalarSubquery}
+  LessThanOrEqual => CatalystLessThanOrEqual, Literal => CatalystLiteral, Not => CatalystNot,
+  Or => CatalystOr, Predicate => CatalystPredicate, ScalarSubquery}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate, Filter => LogicalFilter, GlobalLimit, Join, LocalLimit, Project}
@@ -53,18 +53,19 @@ import org.apache.spark.sql.connector.read.SupportsPushDownJoin.ColumnWithAlias
 import org.apache.spark.sql.connector.read.colstats.ColumnStatistics
 import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning, Partitioning, UnknownPartitioning}
 import org.apache.spark.sql.connector.write.{BatchWrite, DataWriter, DataWriterFactory, LogicalWriteInfo, PhysicalWriteInfo, Write, WriteBuilder, WriterCommitMessage}
-import org.apache.spark.sql.execution.{FilterExec, SortExec}
+import org.apache.spark.sql.execution.{FilterExec, LocalTableScanExec, RangeExec, RowDataSourceScanExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.{
-  BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation, PushedDownOperators,
-  V1ScanWrapper, V2ScanPartitioningAndOrdering}
+  BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation, DataSourceV2Strategy,
+  PushedDownOperators, V1ScanWrapper, V2ScanPartitioningAndOrdering}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
 import org.apache.spark.sql.execution.exchange.{Exchange, ShuffleExchangeExec}
+import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.internal.connector.{SimpleTableProvider, SupportsPushDownCatalystFilters}
+import org.apache.spark.sql.internal.connector.{InferredFilter, SimpleTableProvider, SupportsPushDownCatalystFilters}
 import org.apache.spark.sql.sources.{BaseRelation, Filter, GreaterThan, TableScan}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
@@ -1480,6 +1481,150 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     }
   }
 
+  gridTest("Spark post-pushdown adjustments are not evaluated after the scan")(
+      Seq("batch", "batch with V2 predicates", "V1", "local")) { scanKind =>
+    val (source, isScanNode): (String, SparkPlan => Boolean) = scanKind match {
+      case "batch" =>
+        (classOf[AdvancedDataSourceV2WithSparkPostPushdownAdjustments].getName,
+          _.isInstanceOf[BatchScanExec])
+      case "batch with V2 predicates" =>
+        (classOf[V2FilterDataSourceV2WithSparkPostPushdownAdjustments].getName,
+          _.isInstanceOf[BatchScanExec])
+      case "V1" =>
+        (classOf[V1DataSourceV2WithSparkPostPushdownAdjustments].getName,
+          _.isInstanceOf[RowDataSourceScanExec])
+      case "local" =>
+        (classOf[LocalDataSourceV2WithSparkPostPushdownAdjustments].getName,
+          _.isInstanceOf[LocalTableScanExec])
+    }
+    // Without constraint propagation, the plan filters only on the predicates of the query.
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      val df = spark.read.format(source).load()
+      def execFilters(query: DataFrame): Seq[CatalystExpression] = {
+        val plan = query.queryExecution.executedPlan
+        assert(plan.exists(isScanNode), s"expected a $scanKind scan:\n$plan")
+        plan.collect { case filter: FilterExec => filter.condition }
+      }
+
+      // The scan guarantees i > 3. The logical plan keeps it for statistics, see the tests above.
+      val pushed = df.filter($"i" > 3)
+      checkAnswer(pushed, (4 until 10).map(i => Row(i, -i)))
+      assert(pushed.queryExecution.optimizedPlan.exists {
+        case filter: LogicalFilter => hasIGt3(filter.condition)
+        case _ => false
+      })
+      assert(execFilters(pushed).isEmpty,
+        s"i > 3 should not be evaluated after the scan:\n${pushed.queryExecution.executedPlan}")
+
+      // The scan does not guarantee j < -5, so Spark evaluates it, and only it, after the scan.
+      val mixed = df.filter($"i" > 3 && $"j" < -5)
+      checkAnswer(mixed, (6 until 10).map(i => Row(i, -i)))
+      val mixedFilters = execFilters(mixed)
+      assert(mixedFilters.size == 1 && hasJLtNeg5(mixedFilters.head) && !hasIGt3(mixedFilters.head),
+        s"only j < -5 should be evaluated after the scan:\n${mixed.queryExecution.executedPlan}")
+    }
+  }
+
+  test("Spark post-pushdown adjustments leave out no filter that the scan returns") {
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      // The scan evaluates i > 3. It reports j < -5 as pushed too, but returns it for Spark to
+      // evaluate.
+      val query = spark.read
+        .format(classOf[OverlappingFilterDataSourceV2WithSparkPostPushdownAdjustments].getName)
+        .load()
+        .filter($"i" > 3 && $"j" < -5)
+
+      checkAnswer(query, (6 until 10).map(i => Row(i, -i)))
+      val scan = getScanRelation(query)
+      assert(scan.pushedFilters.exists(hasIGt3) && !scan.pushedFilters.exists(hasJLtNeg5))
+      val execFilters = query.queryExecution.executedPlan.collect {
+        case filter: FilterExec => filter.condition
+      }
+      assert(execFilters.size == 1 && hasJLtNeg5(execFilters.head) && !hasIGt3(execFilters.head),
+        s"only j < -5 should be evaluated after the scan:\n${query.queryExecution.executedPlan}")
+    }
+  }
+
+  test("only a filter that equals a fully pushed filter is left out after the scan") {
+    val scan = getScanRelation(spark.read
+      .format(classOf[AdvancedDataSourceV2WithSparkPostPushdownAdjustments].getName)
+      .load()
+      .filter($"i" > 3))
+    val i = scan.output.find(_.name == "i").get
+    val pushed = CatalystGreaterThan(i, CatalystLiteral(3))
+    assert(scan.pushedFilters.exists(_.semanticEquals(pushed)))
+
+    // Filters that a later rule may add above the scan: the pushed filter again, one that the
+    // pushed filter does not imply, and one that it implies without being equal to it.
+    val stricter = CatalystGreaterThan(i, CatalystLiteral(5))
+    val implied = CatalystGreaterThan(i, CatalystLiteral(0))
+    val condition = CatalystAnd(CatalystAnd(pushed, stricter), implied)
+    assert(filtersEvaluatedAfter(scan, condition) == Seq(CatalystAnd(stricter, implied)))
+  }
+
+  test("a fully pushed filter is evaluated after a scan whose statistics reflect it") {
+    val query = spark.read
+      .format(classOf[AdvancedDataSourceV2WithScanStats].getName)
+      .load()
+      .filter($"i" > 3)
+    val scan = getScanRelation(query)
+    val pushed = CatalystGreaterThan(scan.output.find(_.name == "i").get, CatalystLiteral(3))
+    assert(scan.pushedFilters.exists(_.semanticEquals(pushed)))
+    // Spark does not add the filter back above this scan, and evaluates one that a later rule
+    // adds there.
+    assert(!query.queryExecution.optimizedPlan.exists {
+      case filter: LogicalFilter => hasIGt3(filter.condition)
+      case _ => false
+    })
+    assert(filtersEvaluatedAfter(scan, pushed) == Seq(pushed))
+  }
+
+  /** The conditions that `DataSourceV2Strategy` evaluates after `scan` for `condition` above it. */
+  private def filtersEvaluatedAfter(
+      scan: DataSourceV2ScanRelation,
+      condition: CatalystExpression): Seq[CatalystExpression] = {
+    val plans = new DataSourceV2Strategy(spark).apply(LogicalFilter(condition, scan))
+    assert(plans.size == 1, s"expected one physical plan for a Filter above $scan")
+    plans.head.collect { case filter: FilterExec => filter.condition }
+  }
+
+  gridTest("filters that the scan returns as one conjunction are not fully pushed")(
+      Seq("Catalyst", "V1", "V2")) { filterApi =>
+    // The scan evaluates no filter, and returns the filters of the query as one conjunction.
+    val query = spark.read
+      .format(classOf[ConjunctionReturningDataSourceV2].getName)
+      .option(ConjunctionReturningDataSourceV2.FILTER_API, filterApi)
+      .load()
+      .filter($"i" > 3 && $"i" < 9)
+
+    checkAnswer(query, (4 until 9).map(i => Row(i, -i)))
+    val scan = getScanRelation(query)
+    assert(scan.pushedFilters.isEmpty,
+      s"a conjunct of a returned filter is not fully pushed: ${scan.pushedFilters}")
+    val execFilters = query.queryExecution.executedPlan.collect {
+      case filter: FilterExec => filter.condition
+    }
+    assert(execFilters.exists(containsFilter(_, "i > 3")) &&
+      execFilters.exists(containsFilter(_, "i < 9")),
+      s"both filters should be evaluated after the scan:\n${query.queryExecution.executedPlan}")
+  }
+
+  gridTest("filters that the scan returns in a rewritten form are not fully pushed")(
+      Seq("Catalyst", "V1")) { filterApi =>
+    // The scan evaluates no filter. It returns the filters of the query as one filter that is
+    // not their conjunction, and that BooleanSimplification turns back into their conjunction.
+    val query = spark.read
+      .format(classOf[RewritingDataSourceV2].getName)
+      .option(ConjunctionReturningDataSourceV2.FILTER_API, filterApi)
+      .load()
+      .filter($"i" <= 8 && $"j" >= -5)
+
+    checkAnswer(query, (0 to 5).map(i => Row(i, -i)))
+    val scan = getScanRelation(query)
+    assert(scan.pushedFilters.isEmpty,
+      s"no filter is fully pushed when the scan returns a rewritten one: ${scan.pushedFilters}")
+  }
+
   test("pushedFilters are set for fully pushed filters") {
     val df = spark.read.format(classOf[AdvancedDataSourceV2].getName).load()
     // AdvancedDataSourceV2 only supports pushing GreaterThan on column "i".
@@ -1814,8 +1959,104 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     val execFilters = query.queryExecution.executedPlan.collect {
       case filter: FilterExec => filter.condition
     }
-    assert(execFilters.size == 1)
-    assert(execFilters.head.collect { case expr if expr.semanticEquals(pushed) => expr }.size == 1)
+    // The scan guarantees the fully pushed filter, so Spark does not evaluate it after the scan.
+    assert(execFilters.isEmpty)
+  }
+
+  test("inferred filters preserve alternative proofs when inferred predicates repeat") {
+    withSQLConf(SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false") {
+      val query = spark.read
+        .format(classOf[CatalystFilterDataSourceV2].getName)
+        .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+          CatalystFilterScanBuilder.CONSTANT_J_LT_100)
+        .load()
+        .filter($"i" > 2 && $"i" < 8)
+
+      checkAnswer(query, (3 until 8).map(i => Row(i, -i)))
+      val inferred = getScanRelation(query).inferredFilters
+      assert(inferred.size == 2)
+      assert(inferred.forall(filter => containsFilter(filter.child, "j < 100")))
+      assert(inferred.forall(_.originalFilters.size == 1))
+      val originals = inferred.flatMap(_.originalFilters)
+      assert(originals.size == 2)
+      assert(originals.exists(containsFilter(_, "i > 2")))
+      assert(originals.exists(containsFilter(_, "i < 8")))
+    }
+  }
+
+  gridTest("inferred residual OR predicates are estimated only once")(
+      for (optIn <- Seq(false, true); preserveOrder <- Seq(false, true))
+        yield (optIn, preserveOrder)) { case (optIn, preserveOrder) =>
+    withSQLConf(
+        SQLConf.CBO_ENABLED.key -> "true",
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "false",
+        SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
+      val query = spark.read.format(classOf[CatalystFilterDataSourceV2].getName)
+        .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+          CatalystFilterScanBuilder.REPEAT_PUSHED_FILTERS)
+        .option(CatalystFilterScanBuilder.KEEP_RESIDUAL_FILTERS, "true")
+        .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, optIn.toString)
+        .option(CatalystFilterScanBuilder.REPORTED_ROW_COUNT, "1000")
+        .option(CatalystFilterScanBuilder.REPORT_COLUMN_STATS, "true")
+        .load().filter("i < 2 OR i > 7")
+      assert(query.queryExecution.optimizedPlan.stats.rowCount.contains(BigInt(396)))
+      checkAnswer(query, Seq(Row(0, 0), Row(1, -1), Row(8, -8), Row(9, -9)))
+    }
+  }
+
+  gridTest("inferred filters copied out of a lateral scan remain executable")(
+      Seq(false, true)) { adaptive =>
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true",
+        SQLConf.CBO_ENABLED.key -> "false") {
+      withTempView("inferred_lateral_source", "inferred_lateral_outer") {
+        spark.read.format(classOf[CatalystFilterDataSourceV2].getName)
+          .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+            CatalystFilterScanBuilder.NEGATE_I_TO_J)
+          .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+          .load().createOrReplaceTempView("inferred_lateral_source")
+        spark.range(20).selectExpr("CAST(-id AS INT) AS k")
+          .createOrReplaceTempView("inferred_lateral_outer")
+        val query = sql("SELECT o.k, t.i, t.j FROM inferred_lateral_outer o, " +
+          "LATERAL (SELECT * FROM inferred_lateral_source t WHERE t.i > 7 AND t.j = o.k) t")
+        checkAnswer(query, Seq(Row(-8, 8, -8), Row(-9, 9, -9)))
+        val outerFilters = collect(query.queryExecution.executedPlan) {
+          case filter: FilterExec if filter.child.exists(_.isInstanceOf[RangeExec]) &&
+              !filter.child.exists(_.isInstanceOf[BatchScanExec]) => filter.condition
+        }
+        assert(outerFilters.nonEmpty, query.queryExecution.executedPlan)
+        assert(!outerFilters.exists(_.exists(_.isInstanceOf[InferredFilter])))
+      }
+    }
+  }
+
+  gridTest("literal inferred filters prune lateral scans")(Seq(false, true)) { adaptive =>
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive.toString,
+        SQLConf.CONSTRAINT_PROPAGATION_ENABLED.key -> "true",
+        SQLConf.CBO_ENABLED.key -> "false") {
+      withTempView("inferred_lateral_source", "inferred_lateral_outer") {
+        spark.read.format(classOf[CatalystFilterDataSourceV2].getName)
+          .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+            CatalystFilterScanBuilder.NEGATE_I_TO_J)
+          .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+          .load().createOrReplaceTempView("inferred_lateral_source")
+        spark.range(20).selectExpr("CAST(-id AS INT) AS k")
+          .createOrReplaceTempView("inferred_lateral_outer")
+        Seq(
+          "SELECT * FROM inferred_lateral_outer o, LATERAL " +
+            "(SELECT * FROM inferred_lateral_source t WHERE t.i > 7 AND t.j = 3) s",
+          "SELECT * FROM inferred_lateral_outer o, LATERAL " +
+            "(SELECT * FROM inferred_lateral_source t WHERE t.i > 7 AND t.j = o.k) s " +
+            "WHERE o.k = 3").foreach { statement =>
+          val query = sql(statement)
+          checkAnswer(query, Nil)
+          val optimized = query.queryExecution.optimizedPlan
+          assert(!optimized.exists(_.isInstanceOf[DataSourceV2ScanRelation]), optimized)
+        }
+      }
+    }
   }
 
   test("inferred filters use separate estimates only when the scan opts in") {
@@ -1854,9 +2095,64 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
           val execFilters = query.queryExecution.executedPlan.collect {
             case filter: FilterExec => filter.condition
           }
-          assert(execFilters.exists(containsFilter(_, "j < -7")) == !estimateInferred)
+          assert(!execFilters.exists(containsFilter(_, "j < -7")))
         }
       }
+    }
+  }
+
+  gridTest("inferred filters are removed before execution across residual barriers")(
+      for (cbo <- Seq(false, true); preserveOrder <- Seq(false, true))
+        yield (cbo, preserveOrder)) { case (cbo, preserveOrder) =>
+    withSQLConf(
+        SQLConf.CBO_ENABLED.key -> cbo.toString,
+        SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
+      val query = spark.read
+        .format(classOf[CatalystFilterDataSourceV2].getName)
+        .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+          CatalystFilterScanBuilder.NEGATE_I_TO_J)
+        .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+        .option(CatalystFilterScanBuilder.KEEP_RESIDUAL_FILTERS, "true")
+        .load()
+        .filter($"i" > 2)
+        .filter(rand(0) > $"j")
+
+      checkAnswer(query, (3 until 10).map(i => Row(i, -i)))
+      val logicalFilters = query.queryExecution.optimizedPlan.collect {
+        case filter: LogicalFilter => filter.condition
+      }
+      assert(logicalFilters.exists(_.exists(_.isInstanceOf[InferredFilter])))
+      val physicalFilters = query.queryExecution.executedPlan.collect {
+        case filter: FilterExec => filter.condition
+      }
+      assert(physicalFilters.exists(!_.deterministic))
+      assert(!physicalFilters.exists(_.exists(_.isInstanceOf[InferredFilter])))
+      assert(!physicalFilters.exists(containsFilter(_, "j < -2")))
+    }
+  }
+
+  test("inferred filter estimates remain available during join planning") {
+    withSQLConf(
+        SQLConf.CBO_ENABLED.key -> "true",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "1000",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val left = spark.read
+        .format(classOf[CatalystFilterDataSourceV2].getName)
+        .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
+          CatalystFilterScanBuilder.NEGATE_I_TO_J)
+        .option(CatalystFilterScanBuilder.USE_INFERRED_FILTER_ESTIMATION, "false")
+        .option(CatalystFilterScanBuilder.REPORTED_ROW_COUNT, "1000")
+        .option(CatalystFilterScanBuilder.REPORT_COLUMN_STATS, "true")
+        .load()
+        .filter($"i" > 7)
+      assert(left.queryExecution.optimizedPlan.stats.sizeInBytes <= 1000)
+      val query = left.join(spark.range(10000), $"i" === $"id")
+      checkAnswer(query, Seq(Row(8, -8, 8L), Row(9, -9, 9L)))
+      assert(query.queryExecution.executedPlan.exists(_.isInstanceOf[BroadcastHashJoinExec]))
+      assert(!query.queryExecution.executedPlan.exists {
+        case filter: FilterExec => filter.condition.exists(_.isInstanceOf[InferredFilter])
+        case _ => false
+      })
     }
   }
 
@@ -2027,8 +2323,8 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
 
   test("inferred filters are ignored when the Catalyst pushFilters callback did not run") {
     // The builder mixes SupportsPushDownV2Filters and SupportsPushDownCatalystFilters.
-    // PushDownUtils prefers the V2 path, so the Catalyst pushFilters callback never runs and its
-    // Inferred filters must not be collected, even though the source reports a non-empty one.
+    // PushDownUtils prefers the V2 path, so the Catalyst callback and inferred-filter collection
+    // must both be skipped.
     val df = spark.read
       .format(classOf[CatalystAndV2FilterDataSourceV2].getName)
       .option(CatalystFilterScanBuilder.INFERRED_DERIVATION,
@@ -2038,6 +2334,8 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     assert(getScanRelation(df).inferredFilters.isEmpty,
       s"inferred filters must be ignored when the Catalyst callback did not run:\n" +
         df.queryExecution.optimizedPlan)
+    assert(getScanRelation(df).scan
+      .asInstanceOf[CatalystFilterScanBuilder].inferredFilterCalls == 0)
   }
 
   test("inferred filters are ignored when there is no eligible Catalyst filter") {
@@ -2059,6 +2357,8 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
         assert(getScanRelation(query).inferredFilters.isEmpty,
           s"inferred filters must be ignored for a subquery-only filter:\n" +
             query.queryExecution.optimizedPlan)
+        assert(getScanRelation(query).scan
+          .asInstanceOf[CatalystFilterScanBuilder].inferredFilterCalls == 0)
       }
     }
   }
@@ -2073,6 +2373,8 @@ class DataSourceV2Suite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     assert(getScanRelation(query).inferredFilters.isEmpty,
       s"inferred filters must be ignored for a non-deterministic-only filter:\n" +
         query.queryExecution.optimizedPlan)
+    assert(getScanRelation(query).scan
+      .asInstanceOf[CatalystFilterScanBuilder].inferredFilterCalls == 0)
   }
 
   test("SPARK-58207: V2 filter pushdown skips non-deterministic filters") {
@@ -2500,6 +2802,7 @@ class CatalystFilterScanBuilder(options: CaseInsensitiveStringMap) extends Simpl
   private val keepResidualFilters =
     options.getBoolean(CatalystFilterScanBuilder.KEEP_RESIDUAL_FILTERS, false)
   private var requiredSchema = TestingV2Source.schema
+  var inferredFilterCalls: Int = 0
 
   override def readSchema(): StructType = requiredSchema
 
@@ -2516,7 +2819,12 @@ class CatalystFilterScanBuilder(options: CaseInsensitiveStringMap) extends Simpl
     if (keepResidualFilters) filters else Nil
   }
 
-  override def inferredFilters: Seq[CatalystExpression] = deriveInferred(pushedCatalystFilters)
+  override def inferredFilters: Seq[InferredFilter] = {
+    inferredFilterCalls += 1
+    pushedCatalystFilters.flatMap { original =>
+      deriveInferred(Seq(original)).map(InferredFilter(_, Seq(original)))
+    }
+  }
 
   override def pushedFilters: Array[Predicate] = Array.empty
 
@@ -2549,7 +2857,7 @@ class CatalystFilterScanBuilder(options: CaseInsensitiveStringMap) extends Simpl
 
   override def planInputPartitions(): Array[InputPartition] = {
     // This source enforces inferred filters and asks Spark to use them for stats adjustment.
-    val enforcedFilters = pushedCatalystFilters ++ inferredFilters
+    val enforcedFilters = pushedCatalystFilters ++ inferredFilters.map(_.child)
     enforcedFilters.reduceLeftOption(CatalystAnd) match {
       case Some(filter) =>
         val attrs = DataTypeUtils.toAttributes(TestingV2Source.schema)
@@ -2588,10 +2896,7 @@ object CatalystFilterScanBuilder {
   val CONSTANT_J_LT_100: String = "constant-j-lt-100"
   val REPEAT_PUSHED_FILTERS: String = "repeat-pushed-filters"
 
-  // Always reports the same inferred filter (j < 100), regardless of the pushed filters. Rows are
-  // (i, j) with j = -i in [0, 9], so it drops nothing. Used to prove that inferred-filter
-  // collection is gated on the Catalyst pushFilters dispatch and eligibility, not on the
-  // reported inferred filter.
+  // Derives j < 100 from each original. Rows have j = -i for i in [0, 9], so it drops nothing.
   val constantJLt100: Seq[CatalystExpression] => Seq[CatalystExpression] = { _ =>
     Seq(CatalystLessThan(AttributeReference("j", IntegerType)(), CatalystLiteral(100)))
   }
@@ -2734,6 +3039,59 @@ class AdvancedScanBuilderWithSparkPostPushdownAdjustments
   }
 }
 
+/**
+ * The rows of the read schema that pass the pushed filters, for a scan of an
+ * [[AdvancedScanBuilder]] that returns its rows without an [[AdvancedBatch]].
+ */
+trait PushedFilterRows { self: AdvancedScanBuilder =>
+
+  protected def pushedFilterRows: Seq[Seq[Int]] = {
+    val lowerBound = filters.collectFirst { case GreaterThan("i", v: Int) => v }
+    (0 until 10).filter(i => lowerBound.forall(i > _)).map { i =>
+      requiredSchema.fieldNames.toSeq.map {
+        case "i" => i
+        case "j" => -i
+      }
+    }
+  }
+}
+
+/** [[AdvancedDataSourceV2WithSparkPostPushdownAdjustments]] with a scan that falls back to V1. */
+class V1DataSourceV2WithSparkPostPushdownAdjustments extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      new AdvancedScanBuilderWithSparkPostPushdownAdjustments with V1Scan with PushedFilterRows {
+        override def toV1TableScan[T <: BaseRelation with TableScan](context: SQLContext): T = {
+          val scanSchema = readSchema()
+          val scanRows = pushedFilterRows.map(Row.fromSeq)
+          new BaseRelation with TableScan {
+            override def sqlContext: SQLContext = context
+
+            override def schema: StructType = scanSchema
+
+            override def buildScan() = context.sparkContext.makeRDD(scanRows)
+          }.asInstanceOf[T]
+        }
+      }
+    }
+  }
+}
+
+/** [[AdvancedDataSourceV2WithSparkPostPushdownAdjustments]] with a local scan. */
+class LocalDataSourceV2WithSparkPostPushdownAdjustments extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      new AdvancedScanBuilderWithSparkPostPushdownAdjustments with LocalScan
+          with PushedFilterRows {
+        override def rows(): Array[InternalRow] =
+          pushedFilterRows.map(InternalRow.fromSeq).toArray
+      }
+    }
+  }
+}
+
 class AdvancedDataSourceV2WithBestEffortSparkPostPushdownAdjustments extends TestingV2Source {
 
   override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
@@ -2807,6 +3165,26 @@ class AdvancedScanBuilderWithV2Filter extends ScanBuilder
   override def build(): Scan = this
 
   override def toBatch: Batch = new AdvancedBatchWithV2Filter(predicates, requiredSchema)
+}
+
+/**
+ * [[AdvancedDataSourceV2WithV2Filter]] with a scan whose statistics do not reflect its fully
+ * pushed predicates.
+ */
+class V2FilterDataSourceV2WithSparkPostPushdownAdjustments extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      new AdvancedScanBuilderWithV2Filter with SupportsReportStatistics {
+        override def reflectsFullyPushedDownFilters(): Boolean = false
+
+        override def estimateStatistics(): Statistics = new Statistics {
+          override def sizeInBytes(): OptionalLong = OptionalLong.empty()
+          override def numRows(): OptionalLong = OptionalLong.of(10L)
+        }
+      }
+    }
+  }
 }
 
 class AdvancedBatchWithV2Filter(
@@ -2911,6 +3289,116 @@ class OverlappingScanBuilder extends ScanBuilder
   override def toBatch: Batch = new AdvancedBatch(evaluableFilters, requiredSchema)
 }
 
+/** [[OverlappingFilterDataSourceV2]] with a scan that leaves it to Spark to adjust statistics. */
+class OverlappingFilterDataSourceV2WithSparkPostPushdownAdjustments extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      new OverlappingScanBuilder with SupportsReportStatistics {
+        override def reflectsFullyPushedDownFilters(): Boolean = false
+
+        override def estimateStatistics(): Statistics = new Statistics {
+          override def sizeInBytes(): OptionalLong = OptionalLong.empty()
+          override def numRows(): OptionalLong = OptionalLong.of(10L)
+        }
+      }
+    }
+  }
+}
+
+/**
+ * A source that evaluates no filter and returns the filters that it is passed as one conjunction,
+ * with a scan that leaves it to Spark to adjust statistics. The option `filterApi` selects the
+ * interface that the filters are pushed with. `SupportsPushDownV2Filters` asks for a predicate
+ * to be returned as it was passed, which the V2 builder does not follow: Spark must evaluate the
+ * filters after its scan all the same.
+ */
+class ConjunctionReturningDataSourceV2 extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      options.get(ConjunctionReturningDataSourceV2.FILTER_API) match {
+        case "V1" =>
+          new ConjunctionReturningScanBuilder with SupportsPushDownFilters {
+            override def pushFilters(filters: Array[Filter]): Array[Filter] =
+              filters.reduceOption(org.apache.spark.sql.sources.And(_, _)).toArray
+
+            override def pushedFilters(): Array[Filter] = Array.empty
+          }
+        case "V2" =>
+          new ConjunctionReturningScanBuilder with SupportsPushDownV2Filters {
+            override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] =
+              predicates.reduceOption[Predicate] { (left, right) =>
+                new org.apache.spark.sql.connector.expressions.filter.And(left, right)
+              }.toArray
+
+            override def pushedPredicates(): Array[Predicate] = Array.empty
+          }
+        case _ =>
+          new ConjunctionReturningScanBuilder with SupportsPushDownCatalystFilters {
+            override def pushFilters(filters: Seq[CatalystExpression]): Seq[CatalystExpression] =
+              filters.reduceOption(CatalystAnd).toSeq
+
+            override def pushedFilters: Array[Predicate] = Array.empty
+          }
+      }
+    }
+  }
+}
+
+object ConjunctionReturningDataSourceV2 {
+  val FILTER_API: String = "filterApi"
+}
+
+/**
+ * A source that evaluates no filter and returns the filters that it is passed as one filter that
+ * is equivalent to their conjunction without being one: `NOT (NOT f1 OR NOT f2)` for the filters
+ * `f1` and `f2`. Its scan leaves it to Spark to adjust statistics. The option `filterApi` of
+ * [[ConjunctionReturningDataSourceV2]] selects the interface that the filters are pushed with.
+ */
+class RewritingDataSourceV2 extends TestingV2Source {
+
+  override def getTable(options: CaseInsensitiveStringMap): Table = new SimpleBatchTable {
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+      options.get(ConjunctionReturningDataSourceV2.FILTER_API) match {
+        case "V1" =>
+          new ConjunctionReturningScanBuilder with SupportsPushDownFilters {
+            override def pushFilters(filters: Array[Filter]): Array[Filter] = {
+              import org.apache.spark.sql.sources.{Not, Or}
+              filters.map[Filter](Not(_)).reduceOption[Filter](Or(_, _)).map[Filter](Not(_))
+                .toArray
+            }
+
+            override def pushedFilters(): Array[Filter] = Array.empty
+          }
+        case _ =>
+          new ConjunctionReturningScanBuilder with SupportsPushDownCatalystFilters {
+            override def pushFilters(filters: Seq[CatalystExpression]): Seq[CatalystExpression] =
+              filters.map[CatalystExpression](CatalystNot(_)).reduceOption(CatalystOr(_, _))
+                .map(CatalystNot(_)).toSeq
+
+            override def pushedFilters: Array[Predicate] = Array.empty
+          }
+      }
+    }
+  }
+}
+
+/** A scan that reads every row and leaves it to Spark to adjust its statistics. */
+abstract class ConjunctionReturningScanBuilder
+  extends SimpleScanBuilder with SupportsReportStatistics {
+
+  override def reflectsFullyPushedDownFilters(): Boolean = false
+
+  override def estimateStatistics(): Statistics = new Statistics {
+    override def sizeInBytes(): OptionalLong = OptionalLong.empty()
+    override def numRows(): OptionalLong = OptionalLong.of(10L)
+  }
+
+  override def planInputPartitions(): Array[InputPartition] =
+    Array(RangeInputPartition(0, 5), RangeInputPartition(5, 10))
+}
+
 // Data source with a nested (struct) column to test ProjectionOverSchema remapping.
 // Schema: s: struct<a: int, b: int>, i: int
 // Pushes GreaterThan on nested field "s.a".
@@ -3013,10 +3501,12 @@ class NestedCatalystFilterScanBuilder extends ScanBuilder
 
   override def pushedFilters: Array[Predicate] = Array.empty
 
-  override def inferredFilters: Seq[CatalystExpression] = pushedCatalystFilters.collect {
-    case CatalystGreaterThan(a: AttributeReference, CatalystLiteral(n: Int, _))
+  override def inferredFilters: Seq[InferredFilter] = pushedCatalystFilters.collect {
+    case original @ CatalystGreaterThan(a: AttributeReference, CatalystLiteral(n: Int, _))
         if a.name == "i" =>
-      CatalystGreaterThan(AttributeReference("s.a", IntegerType)(), CatalystLiteral(n))
+      InferredFilter(
+        CatalystGreaterThan(AttributeReference("s.a", IntegerType)(), CatalystLiteral(n)),
+        Seq(original))
   }
 
   override def build(): Scan = this

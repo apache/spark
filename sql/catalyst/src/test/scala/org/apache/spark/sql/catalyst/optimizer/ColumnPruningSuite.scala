@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DoubleType, MetadataBuilder, StringType, StructType, TimestampType}
+import org.apache.spark.sql.types.{DoubleType, IntegerType, MetadataBuilder, StringType, StructType, TimestampType}
 
 class ColumnPruningSuite extends PlanTest {
 
@@ -93,6 +93,36 @@ class ColumnPruningSuite extends PlanTest {
     comparePlans(optimized, correctAnswer)
   }
 
+  test("Column pruning for Generate computes the pass-through positions for the pruned child") {
+    // The generator no longer reads `arr`, as after FoldablePropagation, but the pass-through
+    // positions of the Generate still leave `arr` out. The Project reads the whole output.
+    val input = LocalRelation($"arr".array(IntegerType), $"k".int)
+    val generator = Explode(CreateArray(Seq(Literal(1), Literal(2))))
+    val query =
+      input
+        .generate(generator, unrequiredChildIndex = Seq(0), outputNames = "x" :: Nil)
+        .select($"k", $"x")
+        .analyze
+
+    // One pass of the rule prunes `arr` and computes the positions for the pruned child, so the
+    // Generate still passes `k` through. A later pass must not be needed to repair them.
+    val pruned = ColumnPruning(query)
+    val generate = pruned.collectFirst { case g: Generate => g }.get
+    assert(generate.child.output.map(_.name) == Seq("k"))
+    assert(generate.requiredChildOutput.map(_.name) == Seq("k"))
+    assert(pruned.missingInput.isEmpty)
+
+    val optimized = Optimize.execute(query)
+
+    val correctAnswer =
+      input
+        .select($"k")
+        .generate(generator, outputNames = "x" :: Nil)
+        .analyze
+
+    comparePlans(optimized, correctAnswer)
+  }
+
   test("Fill Generate.unrequiredChildIndex if possible") {
     val input = LocalRelation($"b".array(StringType))
 
@@ -134,6 +164,55 @@ class ColumnPruningSuite extends PlanTest {
         .analyze
 
     comparePlans(optimized, correctAnswer)
+  }
+
+  test("SPARK-62702: Nested column aliasing keeps Generate.unrequiredChildIndex " +
+      "on the same columns") {
+    withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      val structType = StructType.fromDDL("x int, y int, z int")
+      // The Project reads the nested fields
+      val query1 =
+        LocalRelation($"s".struct(structType), $"arr".array(IntegerType))
+          .generate(Explode($"arr"), unrequiredChildIndex = Seq(1), outputNames = "explode" :: Nil)
+          .select($"s".getField("x"), $"s".getField("y"), $"explode")
+          .analyze
+      // Only the generator reads the nested fields
+      val query2 =
+        LocalRelation($"s".struct(structType), $"k".long, $"u".int)
+          .generate(Explode(CreateArray(Seq($"s".getField("x"), $"s".getField("y"), $"u"))),
+            outputNames = "explode" :: Nil)
+          .select($"explode", $"k")
+          .analyze
+
+      Seq(
+        query1 -> Seq("arr"),
+        query2 -> Seq("_extract_x", "_extract_y", "u")
+      ).foreach { case (query, unrequiredColumns) =>
+        val optimized = ColumnPruning(query)
+        val g = optimized.collectFirst { case g: Generate => g }.get
+        assert(g.unrequiredChildIndex.map(g.child.output(_).name) === unrequiredColumns)
+        assert(LogicalPlanIntegrity.validateNoDanglingReferences(optimized).isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62702: Keep a child column the generator no longer reads while nested column " +
+      "aliasing rewrites the Generate") {
+    withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> "true") {
+      val elementType = StructType.fromDDL("a int, b int, c int")
+      val input =
+        LocalRelation($"k".long, $"arr1".array(elementType), $"arr2".array(elementType))
+      // The generator no longer reads `arr2`, e.g. after SimplifyConditionals. Pruning it would
+      // change the state schema of a streaming operator below that outputs it.
+      val query =
+        input
+          .generate(Explode($"arr1"), unrequiredChildIndex = Seq(1, 2),
+            outputNames = "explode" :: Nil)
+          .select($"explode".getField("a"), $"explode".getField("b"), $"k")
+          .analyze
+
+      comparePlans(Optimize.execute(query), query)
+    }
   }
 
   test("Nested column pruning for Generate") {

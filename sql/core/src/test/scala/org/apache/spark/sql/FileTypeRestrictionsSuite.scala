@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql
 
+import _root_.test.org.apache.spark.sql.connector.catalog.functions.JavaFileTypeFunction
+
 import org.apache.spark.SparkConf
 import org.apache.spark.api.python.{PythonBroadcast, PythonEvalType, SimplePythonFunction}
 import org.apache.spark.broadcast.Broadcast
@@ -26,19 +28,23 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
 import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, DeduplicateWithinWatermark, LogicalPlan, MapInPandas}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemoryCatalog, TableInfo}
-import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
+import org.apache.spark.sql.connector.catalog.functions.{AggregateFunction, BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.execution.python.{UserDefinedPythonFunction, UserDefinedPythonTableFunction}
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.expressions.{MutableAggregationBuffer, UserDefinedAggregateFunction}
 import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.streaming.{GroupState, GroupStateTimeout, OutputMode, StatefulProcessor, TimeMode, TimerValues, TTLConfig}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, DataType, FileType, IntegerType, LongType, MapType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, FileRef, FileType, IntegerType, LongType, MapType, StringType, StructField, StructType}
 
 /**
  * Tests the rules on where the FILE type can be used: table columns must be FILE EXTERNAL,
  * routines declare a plain FILE, and FILE is not comparable.
  */
 class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
+  import testImplicits._
 
   override protected def sparkConf: SparkConf =
     super.sparkConf.set("spark.sql.catalog.testcat", classOf[InMemoryCatalog].getName)
@@ -187,6 +193,192 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
       sql("INSERT WITH SCHEMA EVOLUTION INTO testcat.t " +
         "SELECT 1 AS id, named_struct('a', 1) AS s, CAST(NULL AS FILE EXTERNAL) AS f")
       assert(spark.table("testcat.t").schema === schema.add("f", FileType.external))
+    }
+  }
+
+  test("a write to a table that accepts any schema cannot carry a FILE without a qualifier") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      Seq(
+        "SELECT 1 AS id, CAST(NULL AS FILE) AS f" -> "[`f`]",
+        "SELECT 1 AS id, named_struct('a', CAST(NULL AS FILE)) AS s" -> "[`s`.`a`]"
+      ).foreach { case (query, colNames) =>
+        val df = sql(query)
+        def checkRejected(body: => Unit): Unit = {
+          checkError(
+            exception = intercept[AnalysisException](body),
+            condition = "FILE_TYPE_UNKNOWN_WRITE",
+            sqlState = Some("42K01"),
+            parameters = Map("colNames" -> colNames))
+        }
+        checkRejected(sql(s"INSERT INTO testcat.t $query"))
+        checkRejected(sql(s"INSERT OVERWRITE testcat.t $query"))
+        checkRejected(sql(s"INSERT INTO testcat.t REPLACE WHERE id = 1 $query"))
+        checkRejected(df.writeTo("testcat.t").append())
+        checkRejected(df.writeTo("testcat.t").overwrite(col("id") === 1))
+        checkRejected(df.writeTo("testcat.t").overwritePartitions())
+        checkRejected(df.write.insertInto("testcat.t"))
+        // The table is not changed.
+        assert(spark.table("testcat.t").schema === new StructType().add("id", IntegerType))
+        assert(spark.table("testcat.t").count() === 0)
+      }
+    }
+  }
+
+  test("a write to a table that accepts any schema checks a FILE it declares as FILE EXTERNAL") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT, f FILE EXTERNAL) " +
+        "TBLPROPERTIES ('accept-any-schema' = 'true')")
+      val query = "SELECT 1 AS id, CAST(NULL AS FILE) AS f"
+      Seq(
+        () => sql(s"INSERT INTO testcat.t $query"),
+        () => sql(query).writeTo("testcat.t").append()
+      ).foreach { write =>
+        checkError(
+          exception = intercept[AnalysisException](write()),
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          sqlState = Some("42K01"),
+          parameters = Map("colNames" -> "[`f`]"))
+      }
+      assert(spark.table("testcat.t").count() === 0)
+    }
+  }
+
+  test("a write to a table that accepts any schema can carry a FILE EXTERNAL") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      sql(s"INSERT INTO testcat.t SELECT 1 AS id, CAST(NULL AS FILE EXTERNAL) AS f")
+      sql(s"INSERT INTO testcat.t SELECT 2 AS id, CAST(NULL AS FILE EXTERNAL) AS f")
+      sql("SELECT 3 AS id, CAST(NULL AS FILE EXTERNAL) AS f").writeTo("testcat.t").append()
+      assert(spark.table("testcat.t").count() === 3)
+    }
+  }
+
+  test("a streaming write to a table that accepts any schema checks its FILE") {
+    def startStream(exprs: Seq[String]): Unit = {
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        input.toDF().selectExpr(exprs: _*)
+          .writeStream
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .toTable("testcat.t")
+          .stop()
+      }
+    }
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      Seq(
+        Seq("value AS id", "CAST(NULL AS FILE) AS f") -> "[`f`]",
+        Seq("value AS id", "named_struct('a', CAST(NULL AS FILE)) AS s") -> "[`s`.`a`]"
+      ).foreach { case (exprs, colNames) =>
+        checkError(
+          exception = intercept[AnalysisException](startStream(exprs)),
+          condition = "FILE_TYPE_UNKNOWN_WRITE",
+          sqlState = Some("42K01"),
+          parameters = Map("colNames" -> colNames))
+      }
+      // The table is not changed.
+      assert(spark.table("testcat.t").schema === new StructType().add("id", IntegerType))
+      assert(spark.table("testcat.t").count() === 0)
+    }
+  }
+
+  test("a streaming write to a table that accepts any schema can carry a FILE EXTERNAL") {
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t (id INT) TBLPROPERTIES ('accept-any-schema' = 'true')")
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        val query = input.toDF().selectExpr("value AS id", "CAST(NULL AS FILE EXTERNAL) AS f")
+          .writeStream
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .toTable("testcat.t")
+        try {
+          input.addData(1, 2)
+          query.processAllAvailable()
+        } finally {
+          query.stop()
+        }
+      }
+      assert(spark.table("testcat.t").count() === 2)
+    }
+  }
+
+  test("a streaming write to a sink that does not accept any schema is not checked") {
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[Int]
+      val query = input.toDF().selectExpr("value AS id", "CAST(NULL AS FILE) AS f")
+        .writeStream
+        .format("memory")
+        .queryName("file_memory_sink")
+        .option("checkpointLocation", checkpointDir.getCanonicalPath)
+        .start()
+      query.stop()
+    }
+  }
+
+  test("a Scala transformWithState cannot group by a FILE") {
+    // A FILE has no defined equality, so, as in GROUP BY, it cannot be a grouping key.
+    val input = MemoryStream[Int]
+    val e = intercept[AnalysisException] {
+      input.toDS()
+        .groupByKey(i => new FileRef(s"s3://bucket/$i", null, null, null, null))(Encoders.FILE)
+        .transformWithState(new FileKeyProcessor, TimeMode.None(), OutputMode.Update())
+    }
+    assert(e.getCondition === "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE")
+  }
+
+  test("mapGroupsWithState and flatMapGroupsWithState cannot group by a FILE") {
+    // Like transformWithState, they keep state per key, and a FILE has no defined equality.
+    val toKey = (i: Int) => new FileRef(s"s3://bucket/$i", null, null, null, null)
+    val countPerKey = (_: FileRef, values: Iterator[Int], state: GroupState[Int]) => {
+      state.update(state.getOption.getOrElse(0) + values.size)
+      state.get
+    }
+    val streaming = MemoryStream[Int].toDS().groupByKey(toKey)(Encoders.FILE)
+    val batch = Seq(1, 2).toDS().groupByKey(toKey)(Encoders.FILE)
+    Seq(
+      () => streaming.mapGroupsWithState(countPerKey),
+      () => streaming.flatMapGroupsWithState(OutputMode.Update(), GroupStateTimeout.NoTimeout()) {
+        (k: FileRef, values: Iterator[Int], state: GroupState[Int]) =>
+          Iterator(countPerKey(k, values, state))
+      },
+      () => batch.mapGroupsWithState(countPerKey)
+    ).foreach { build =>
+      val e = intercept[AnalysisException](build())
+      assert(e.getCondition === "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE")
+    }
+  }
+
+  test("a Scala transformWithState cannot key a map state by a FILE") {
+    // A FILE has no defined equality, so it cannot key a map state either. The processor creates
+    // the map state when the query starts, so the query fails before any state is written.
+    withSQLConf(SQLConf.STATE_STORE_PROVIDER_CLASS.key ->
+        classOf[RocksDBStateStoreProvider].getName) {
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        val e = intercept[Exception] {
+          val query = input.toDS()
+            .groupByKey(identity)
+            .transformWithState(new FileMapKeyProcessor, TimeMode.None(), OutputMode.Update())
+            .writeStream
+            .format("memory")
+            .queryName("file_map_state_key")
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .outputMode("update")
+            .start()
+          try {
+            input.addData(1)
+            query.processAllAvailable()
+          } finally {
+            query.stop()
+          }
+        }
+        val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq
+        assert(causes.exists {
+          case a: AnalysisException => a.getCondition == "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE"
+          case _ => false
+        }, e)
+      }
     }
   }
 
@@ -572,7 +764,10 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
   private def withBothAnalyzers(body: => Unit): Unit =
     Seq("false", "true").foreach { singlePass =>
       withClue(s"single-pass analyzer $singlePass: ") {
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
           body
         }
       }
@@ -863,6 +1058,10 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  private val mapKeyTypes: Seq[DataType] = Seq(
+    MapType(FileType(), IntegerType),
+    ArrayType(MapType(FileType(), IntegerType)))
+
   test("a V2 catalog function declares a plain FILE in its return type") {
     val catalog = spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[InMemoryCatalog]
     val ident = Identifier.of(Array("ns"), "file_fn")
@@ -873,11 +1072,120 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
           analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
         },
         condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
-        parameters = Map("routineName" -> "`file_fn`"))
+        parameters = Map("routineName" -> "`file_fn`"),
+        context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      mapKeyTypes.foreach { returnType =>
+        catalog.createFunction(ident, new FileTypeFunction(returnType))
+        checkError(
+          exception = intercept[AnalysisException] {
+            analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
+          },
+          condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
+          sqlState = Some("42601"),
+          parameters = Map("routineName" -> "`file_fn`"),
+          context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      }
       catalog.createFunction(ident, new FileTypeFunction(FileType()))
       analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
     } finally {
       catalog.dropFunction(ident)
+    }
+  }
+
+  test("SPARK-61303: a V2 catalog function bound through a magic method or an aggregate " +
+    "declares a plain FILE in its return type") {
+    val catalog = spark.sessionState.catalogManager.catalog("testcat").asInstanceOf[InMemoryCatalog]
+    val ident = Identifier.of(Array("ns"), "file_fn")
+    val query = "SELECT testcat.ns.file_fn(id) FROM range(1)"
+    val qualified = Seq(
+      FileType.external,
+      ArrayType(FileType.external),
+      new StructType().add("f", new StructType().add("g", FileType.external)))
+    Seq(true, false).foreach { staticMagic =>
+      qualified.foreach { returnType =>
+        catalog.createFunction(ident, new JavaFileTypeFunction(staticMagic, returnType))
+        try {
+          checkError(
+            exception = intercept[AnalysisException](analyze(query)),
+            condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
+            sqlState = Some("42601"),
+            parameters = Map("routineName" -> "`file_fn`"),
+            context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+        } finally {
+          catalog.dropFunction(ident)
+        }
+      }
+      mapKeyTypes.foreach { returnType =>
+        catalog.createFunction(ident, new JavaFileTypeFunction(staticMagic, returnType))
+        try {
+          checkError(
+            exception = intercept[AnalysisException](analyze(query)),
+            condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
+            sqlState = Some("42601"),
+            parameters = Map("routineName" -> "`file_fn`"),
+            context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+        } finally {
+          catalog.dropFunction(ident)
+        }
+      }
+      // A plain FILE is accepted.
+      Seq(FileType(), ArrayType(FileType())).foreach { returnType =>
+        catalog.createFunction(ident, new JavaFileTypeFunction(staticMagic, returnType))
+        try {
+          analyze(query)
+        } finally {
+          catalog.dropFunction(ident)
+        }
+      }
+    }
+
+    catalog.createFunction(ident, new FileTypeAggregateFunction(FileType.external))
+    try {
+      checkError(
+        exception = intercept[AnalysisException] {
+          analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
+        },
+        condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER",
+        sqlState = Some("42601"),
+        parameters = Map("routineName" -> "`file_fn`"),
+        context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      catalog.createFunction(ident, new FileTypeAggregateFunction(
+        MapType(FileType(), IntegerType)))
+      checkError(
+        exception = intercept[AnalysisException] {
+          analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
+        },
+        condition = "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY",
+        sqlState = Some("42601"),
+        parameters = Map("routineName" -> "`file_fn`"),
+        context = ExpectedContext(fragment = "testcat.ns.file_fn(id)", start = 7, stop = 28))
+      catalog.createFunction(ident, new FileTypeAggregateFunction(FileType()))
+      analyze("SELECT testcat.ns.file_fn(id) FROM range(1)")
+    } finally {
+      catalog.dropFunction(ident)
+    }
+  }
+
+  test("SPARK-61303: a V2 function registered under another name reports the registered name") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      Seq(
+        (classOf[ExternalFileFn], "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER"),
+        (classOf[MapKeyFileFn], "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY")
+      ).foreach { case (clazz, condition) =>
+        Seq(true, false).foreach { isTemp =>
+          val create = if (isTemp) "CREATE TEMPORARY FUNCTION" else "CREATE FUNCTION"
+          val routineName = if (isTemp) "`my_fn`" else "`spark_catalog`.`default`.`my_fn`"
+          withUserDefinedFunction("my_fn" -> isTemp) {
+            sql(s"$create my_fn AS '${clazz.getName}'")
+            checkError(
+              exception = intercept[AnalysisException](sql("SELECT my_fn(id) FROM range(1)")),
+              condition = condition,
+              sqlState = Some("42601"),
+              parameters = Map("routineName" -> routineName),
+              context = ExpectedContext(fragment = "my_fn(id)", start = 7, stop = 15))
+          }
+        }
+      }
     }
   }
 
@@ -943,6 +1251,34 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
   }
 }
 
+/** A processor grouped by a FILE, which analysis rejects; it is never run. */
+class FileKeyProcessor extends StatefulProcessor[FileRef, Int, Int] {
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {}
+
+  override def handleInputRows(
+      key: FileRef,
+      inputRows: Iterator[Int],
+      timerValues: TimerValues): Iterator[Int] = inputRows
+}
+
+/** A processor whose map state is keyed by a FILE, which the processor handle rejects. */
+class FileMapKeyProcessor extends StatefulProcessor[Int, Int, Int] {
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {
+    getHandle.getMapState[FileRef, Int]("files", Encoders.FILE, Encoders.scalaInt, TTLConfig.NONE)
+  }
+
+  override def handleInputRows(
+      key: Int,
+      inputRows: Iterator[Int],
+      timerValues: TimerValues): Iterator[Int] = inputRows
+}
+
+/** A V2 function registered by class name that returns a FILE EXTERNAL. */
+class ExternalFileFn extends JavaFileTypeFunction(true, FileType.external)
+
+/** A V2 function registered by class name that returns a map with a FILE key. */
+class MapKeyFileFn extends JavaFileTypeFunction(false, MapType(FileType(), IntegerType))
+
 /** A V2 scalar function that returns `dataType`; only its return type is used by the tests. */
 private class FileTypeFunction(dataType: DataType) extends UnboundFunction {
   override def name(): String = "file_fn"
@@ -968,3 +1304,19 @@ private class FileTypeUDAF(override val dataType: DataType) extends UserDefinedA
 
 /** A UDAF that returns a FILE EXTERNAL, for registration by class name. */
 private class ExternalFileTypeUDAF extends FileTypeUDAF(FileType.external)
+
+/** A V2 aggregate function that returns `dataType`; only its return type is used by the tests. */
+private class FileTypeAggregateFunction(dataType: DataType) extends UnboundFunction {
+  override def name(): String = "file_fn"
+  override def description(): String = name()
+  override def bind(inputType: StructType): BoundFunction =
+    new AggregateFunction[java.lang.Long, AnyRef] {
+      override def inputTypes(): Array[DataType] = Array(LongType)
+      override def resultType(): DataType = dataType
+      override def name(): String = "file_fn"
+      override def newAggregationState(): java.lang.Long = 0L
+      override def update(state: java.lang.Long, input: InternalRow): java.lang.Long = state
+      override def merge(left: java.lang.Long, right: java.lang.Long): java.lang.Long = left
+      override def produceResult(state: java.lang.Long): AnyRef = null
+    }
+}

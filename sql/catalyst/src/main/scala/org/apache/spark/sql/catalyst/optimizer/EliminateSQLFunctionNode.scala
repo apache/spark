@@ -19,29 +19,36 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{SQLFunctionExpression, SQLFunctionNode, SQLScalarFunction, SQLTableFunction}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 
 /**
  * This rule removes [[SQLScalarFunction]] and [[SQLFunctionNode]] wrapper. They are respected
  * till the end of analysis stage because we want to see which part of an analyzed logical
- * plan is generated from a SQL function and also perform ACL checks.
+ * plan is generated from a SQL function and also perform ACL checks. It also fixes the types of the
+ * values that the calls bind, before other rules change these values.
  */
 object EliminateSQLFunctionNode extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     // Include subqueries when eliminating SQL function expressions otherwise we might miss
     // expressions in subqueries which can be inlined by the rule `OptimizeOneRowRelationSubquery`.
-    plan.transformWithSubqueries {
-      case SQLFunctionNode(_, child) => child
-      case f: SQLTableFunction =>
+    plan.transformWithSubqueries { case p => eliminate(p) }
+  }
+
+  private def eliminate(plan: LogicalPlan): LogicalPlan = plan match {
+    // The traversal continues with the children of the returned plan, so handle the plan itself.
+    case SQLFunctionNode(_, child) => eliminate(child)
+    case f: SQLTableFunction =>
+      throw SparkException.internalError(
+        s"SQL table function plan should be rewritten during analysis: $f")
+    case p => p.transformExpressions {
+      case SQLScalarFunction(_, _, a: AssertNestedNotNull) => a.withFixedType
+      case f: SQLScalarFunction => f.child
+      case a: AssertNestedNotNull => a.withFixedType
+      case f: SQLFunctionExpression =>
         throw SparkException.internalError(
-          s"SQL table function plan should be rewritten during analysis: $f")
-      case p: LogicalPlan => p.transformExpressions {
-        case f: SQLScalarFunction => f.child
-        case f: SQLFunctionExpression =>
-          throw SparkException.internalError(
-            s"SQL function expression should be rewritten during analysis: $f")
-      }
+          s"SQL function expression should be rewritten during analysis: $f")
     }
   }
 }

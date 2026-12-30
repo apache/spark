@@ -40,6 +40,13 @@ public class DataTypes {
   public static final DataType BinaryType = BinaryType$.MODULE$;
 
   /**
+   * Gets the UuidType object.
+   *
+   * @since 4.5.0
+   */
+  public static final DataType UuidType = UuidType$.MODULE$;
+
+  /**
    * Gets the BooleanType object.
    */
   public static final DataType BooleanType = BooleanType$.MODULE$;
@@ -160,6 +167,17 @@ public class DataTypes {
       throw new IllegalArgumentException("elementType should not be null.");
     }
     return new ArrayType(elementType, containsNull);
+  }
+
+  /**
+   * Creates a VectorDataType with the given coordinate type ({@code FloatType} or
+   * {@code DoubleType}) and dimension.
+   * The dimension must be between 1 and 16,384, inclusive.
+   *
+   * @since 4.5.0
+   */
+  public static VectorDataType createVectorType(DataType elementType, int dimension) {
+    return new VectorDataType(elementType, dimension);
   }
 
   /**

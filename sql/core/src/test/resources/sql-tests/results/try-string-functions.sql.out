@@ -281,3 +281,215 @@ select try_to_binary('abc', 'invalidFormat')
 struct<try_to_binary(abc, invalidFormat):binary>
 -- !query output
 NULL
+
+
+-- !query
+select try_to_binary(element_at(array('a'), 5), 'utf-8')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX_IN_ELEMENT_AT",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "1",
+    "indexValue" : "5"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 22,
+    "stopIndex" : 46,
+    "fragment" : "element_at(array('a'), 5)"
+  } ]
+}
+
+
+-- !query
+select try_to_binary(element_at(array('a'), 5))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX_IN_ELEMENT_AT",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "1",
+    "indexValue" : "5"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 22,
+    "stopIndex" : 46,
+    "fragment" : "element_at(array('a'), 5)"
+  } ]
+}
+
+
+-- !query
+select try_to_binary(element_at(array('a'), 5), 'base64')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX_IN_ELEMENT_AT",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "1",
+    "indexValue" : "5"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 22,
+    "stopIndex" : 46,
+    "fragment" : "element_at(array('a'), 5)"
+  } ]
+}
+
+
+-- !query
+select try_to_binary(element_at(array(s), 5), 'base64') from (select string(id) as s from range(1))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX_IN_ELEMENT_AT",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "1",
+    "indexValue" : "5"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 22,
+    "stopIndex" : 44,
+    "fragment" : "element_at(array(s), 5)"
+  } ]
+}
+
+
+-- !query
+select try_to_binary(s, 'base64'), try_to_binary(s, 'hex'), try_to_binary(s, 'invalidFormat')
+from (select string(id) || '!' as s from range(1))
+-- !query schema
+struct<try_to_binary(s, base64):binary,try_to_binary(s, hex):binary,try_to_binary(s, invalidFormat):binary>
+-- !query output
+NULL	NULL	NULL
+
+
+-- !query
+select try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), '0000111122223333', 'GCM')
+-- !query schema
+struct<try_aes_decrypt(unhex(6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210), 0000111122223333, GCM, DEFAULT, ):binary>
+-- !query output
+Spark SQL
+
+
+-- !query
+select try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), '0000111122223334', 'GCM')
+-- !query schema
+struct<try_aes_decrypt(unhex(6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210), 0000111122223334, GCM, DEFAULT, ):binary>
+-- !query output
+NULL
+
+
+-- !query
+select try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), '00001111', 'GCM')
+-- !query schema
+struct<try_aes_decrypt(unhex(6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210), 00001111, GCM, DEFAULT, ):binary>
+-- !query output
+NULL
+
+
+-- !query
+select try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), '0000111122223333', 'XTS')
+-- !query schema
+struct<try_aes_decrypt(unhex(6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210), 0000111122223333, XTS, DEFAULT, ):binary>
+-- !query output
+NULL
+
+
+-- !query
+select try_aes_decrypt(cast(element_at(array('a'), 5) as binary), '0000111122223333')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX_IN_ELEMENT_AT",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "1",
+    "indexValue" : "5"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 29,
+    "stopIndex" : 53,
+    "fragment" : "element_at(array('a'), 5)"
+  } ]
+}
+
+
+-- !query
+select try_aes_decrypt(unhex('6E7CA17BBB468D3084B5744BCA729FB7B2B7BCB8E4472847D02670489D95FA97DBBA7D3210'), element_at(array('0000111122223333'), 5), 'GCM')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX_IN_ELEMENT_AT",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "1",
+    "indexValue" : "5"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 109,
+    "stopIndex" : 148,
+    "fragment" : "element_at(array('0000111122223333'), 5)"
+  } ]
+}
+
+
+-- !query
+select try_aes_decrypt(cast(s as binary), '0000111122223333'), try_aes_decrypt(unhex(s), s)
+from (select string(id) || 'x' as s from range(1))
+-- !query schema
+struct<try_aes_decrypt(CAST(s AS BINARY), 0000111122223333, GCM, DEFAULT, ):binary,try_aes_decrypt(unhex(s), s, GCM, DEFAULT, ):binary>
+-- !query output
+NULL	NULL
+
+
+-- !query
+select try_aes_decrypt(cast(element_at(array(s), 5) as binary), '0000111122223333')
+from (select string(id) as s from range(1))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX_IN_ELEMENT_AT",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "1",
+    "indexValue" : "5"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 29,
+    "stopIndex" : 51,
+    "fragment" : "element_at(array(s), 5)"
+  } ]
+}

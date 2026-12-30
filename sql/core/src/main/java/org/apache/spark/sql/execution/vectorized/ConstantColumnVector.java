@@ -19,6 +19,8 @@ package org.apache.spark.sql.execution.vectorized;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 
+import scala.Option;
+
 import org.apache.spark.sql.catalyst.types.ops.TypeOps$;
 import org.apache.spark.sql.types.*;
 import org.apache.spark.sql.vectorized.ColumnVector;
@@ -64,10 +66,13 @@ public class ConstantColumnVector extends ColumnVector {
     super(type);
     this.numRows = numRows;
 
-    if (TypeOps$.MODULE$.rowRepresentationOrSelf(type) instanceof StructType structType) {
-      this.childData = new ConstantColumnVector[structType.fields().length];
-      for (int i = 0; i < structType.fields().length; i++) {
-        this.childData[i] = new ConstantColumnVector(1, structType.fields()[i].dataType());
+    Option<StructField[]> structFields =
+      StructLike.unapply(TypeOps$.MODULE$.rowRepresentationOrSelf(type));
+    if (structFields.isDefined()) {
+      StructField[] fields = structFields.get();
+      this.childData = new ConstantColumnVector[fields.length];
+      for (int i = 0; i < fields.length; i++) {
+        this.childData[i] = new ConstantColumnVector(1, fields[i].dataType());
       }
     } else if (type instanceof CalendarIntervalType) {
       // Three columns. Months as int. Days as Int. Microseconds as Long.
@@ -282,7 +287,6 @@ public class ConstantColumnVector extends ColumnVector {
   @Override
   public Decimal getDecimal(int rowId, int precision, int scale) {
     // copy and modify from WritableColumnVector
-    if (isNullAt(rowId)) return null;
     if (precision <= Decimal.MAX_INT_DIGITS()) {
       return Decimal.createUnsafe(getInt(rowId), precision, scale);
     } else if (precision <= Decimal.MAX_LONG_DIGITS()) {

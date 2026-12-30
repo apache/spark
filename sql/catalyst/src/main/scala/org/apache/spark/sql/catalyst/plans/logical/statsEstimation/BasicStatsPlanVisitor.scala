@@ -59,9 +59,8 @@ object BasicStatsPlanVisitor extends LogicalPlanVisitor[Statistics] {
       case ScanOperation(projects, filtersStayUp, filtersPushDown,
           scan: DataSourceV2ScanRelation) if scan.shouldEstimateInferredFilters =>
         // Gather residual predicates through filters and deterministic projections, and include the
-        // fully pushed predicates. Estimate this original group and the scan's inferred predicates
-        // separately from the same unadjusted scan statistics. Since the inferred predicates are
-        // implied by the originals, use the smaller row count to avoid counting their effect twice.
+        // fully pushed predicates. Compare each connected group of originals and inferred
+        // predicates from the same input, then compound the estimates of unrelated groups.
         scan.estimateStatsWithFilters(filtersPushDown ++ filtersStayUp).flatMap { stats =>
           if (projects == scan.output) {
             Some(stats)

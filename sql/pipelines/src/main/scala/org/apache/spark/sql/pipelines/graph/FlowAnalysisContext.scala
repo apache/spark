@@ -34,7 +34,7 @@ import org.apache.spark.sql.internal.SQLConf
  * @param spark                The (shared) spark session to be used.
  * @param flowConf             A private [[SQLConf]] holding this flow's per-flow confs. It is
  *                             installed for the analyzing thread via `SQLConf.withExistingConf`
- *                             (see `FlowAnalysis.createFlowFunctionFromLogicalPlan`) so per-flow
+ *                             (see `FlowAnalysis.createFlowFunctionFromPlanBuilder`) so per-flow
  *                             confs stay isolated from concurrently resolving flows and from the
  *                             shared session, without cloning the session.
  * @param externalInputs The names of external inputs that were used to evaluate

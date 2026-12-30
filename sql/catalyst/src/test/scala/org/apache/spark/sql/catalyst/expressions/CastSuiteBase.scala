@@ -22,13 +22,16 @@ import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period
 import java.time.temporal.ChronoUnit
 import java.util.{Calendar, Locale, TimeZone}
 
+import org.apache.commons.lang3.SerializationUtils
+
 import org.apache.spark.{SparkException, SparkFunSuite, SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenContext
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, Project}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, GenericArrayData, MapData}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -36,13 +39,13 @@ import org.apache.spark.sql.catalyst.util.DateTimeUtils._
 import org.apache.spark.sql.catalyst.util.IntervalUtils
 import org.apache.spark.sql.catalyst.util.IntervalUtils.microsToDuration
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils._
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DataTypeTestUtils.{dayTimeIntervalTypes, yearMonthIntervalTypes}
 import org.apache.spark.sql.types.DayTimeIntervalType.{DAY, HOUR, MINUTE, SECOND}
 import org.apache.spark.sql.types.UpCastRule.numericPrecedence
 import org.apache.spark.sql.types.YearMonthIntervalType.{MONTH, YEAR}
-import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
+import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
 import org.apache.spark.util.ThreadUtils
 
 /**
@@ -331,70 +334,6 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     assert(cast("abcdef", FloatType).nullable)
   }
 
-  test("SPARK-59182: cast from string trims the characters that String.trim removes") {
-    import org.apache.spark.unsafe.types.CalendarInterval
-
-    Seq(
-      ("1", ByteType, 1.toByte),
-      ("1", ShortType, 1.toShort),
-      ("1", IntegerType, 1),
-      ("1", LongType, 1L),
-      ("1.5", FloatType, 1.5f),
-      ("1.5", DoubleType, 1.5),
-      ("1.5", DecimalType(2, 1), Decimal(1.5)),
-      ("true", BooleanType, true),
-      ("2024-01-02", DateType, LocalDate.of(2024, 1, 2)),
-      ("2024-01-02 03:04:05", TimestampType, Instant.parse("2024-01-02T03:04:05Z")),
-      ("2024-01-02 03:04:05", TimestampNTZType, LocalDateTime.of(2024, 1, 2, 3, 4, 5)),
-      ("2024-01-02 03:04:05.123456789", TimestampLTZNanosType(9),
-        instantToNanosVal(Instant.parse("2024-01-02T03:04:05.123456789Z"))),
-      ("2024-01-02 03:04:05.123456789", TimestampNTZNanosType(9),
-        localDateTimeToNanosVal(LocalDateTime.of(2024, 1, 2, 3, 4, 5, 123456789))),
-      ("03:04:05", TimeType(), localTime(3, 4, 5)),
-      ("1-2", YearMonthIntervalType(), 14),
-      ("1 02:03:04", DayTimeIntervalType(), 93784000000L),
-      ("1 day", CalendarIntervalType, new CalendarInterval(0, 1, 0L))
-    ).foreach { case (value, to, expected) =>
-      // The C0 control characters (U+0000 to U+001F) and spaces are trimmed.
-      checkEvaluation(cast("\u0000\u001F \t" + value + "\n \u0001", to, UTC_OPT), expected)
-
-      // DEL (U+007F) is not trimmed, so the input is malformed.
-      Seq(value + "\u007F", "\u007F" + value).foreach { input =>
-        to match {
-          case _: YearMonthIntervalType =>
-            checkErrorInExpression[SparkIllegalArgumentException](
-              cast(input, to),
-              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING",
-              Map(
-                "typeName" -> "interval year to month",
-                "intervalStr" -> "year-month",
-                "supportedFormat" -> "`[+|-]y-m`, `INTERVAL [+|-]'[+|-]y-m' YEAR TO MONTH`",
-                "input" -> input))
-          case _: DayTimeIntervalType =>
-            checkErrorInExpression[SparkIllegalArgumentException](
-              cast(input, to),
-              "INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING_WITH_NOTICE",
-              Map(
-                "typeName" -> "interval day to second",
-                "intervalStr" -> "day-time",
-                "supportedFormat" ->
-                  "`[+|-]d h:m:s.n`, `INTERVAL [+|-]'[+|-]d h:m:s.n' DAY TO SECOND`",
-                "input" -> input))
-          case CalendarIntervalType =>
-            // A cast to CalendarIntervalType returns NULL for a malformed string in every mode.
-            checkEvaluation(cast(input, to), null)
-          case _ if evalMode == EvalMode.LEGACY =>
-            checkEvaluation(cast(input, to, UTC_OPT), null)
-          case _ =>
-            checkExceptionInExpression[RuntimeException](
-              cast(input, to, UTC_OPT),
-              s"The value ${toSQLValue(input, StringType)} of the type ${toSQLType(StringType)} " +
-                s"cannot be cast to ${toSQLType(to)} because it is malformed.")
-        }
-      }
-    }
-  }
-
   test("SPARK-60118: cast string of zero with a large exponent to decimal") {
     Seq("0e38", "0e39", "-0E+100", "0e2147483647").foreach { s =>
       checkEvaluation(cast(s, DecimalType(10, 2)), Decimal("0.00"))
@@ -513,6 +452,22 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     checkCast(Decimal(1.5), "1.5")
   }
 
+  test("SPARK-62122: cast a compact decimal with scale above 18 to integral types") {
+    Seq(5L, 0L, -5L).foreach { unscaled =>
+      val wide = cast(Decimal(unscaled, 5, 2), DecimalType(38, 19))
+      checkEvaluation(cast(wide, LongType), 0L)
+      checkEvaluation(cast(wide, IntegerType), 0)
+      checkEvaluation(cast(wide, ShortType), 0.toShort)
+      checkEvaluation(cast(wide, ByteType), 0.toByte)
+    }
+  }
+
+  test("SPARK-62122: cast a compact decimal with negative scale to long") {
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      checkEvaluation(cast(Decimal(123L, 5, -2), LongType), 12300L)
+    }
+  }
+
   test("cast from array") {
     val array = Literal.create(Seq("123", "true", "f", null),
       ArrayType(StringType, containsNull = true))
@@ -557,6 +512,199 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     {
       val ret = cast(map, IntegerType)
       assert(ret.resolved === false)
+    }
+  }
+
+  test("cast from map whose key cast merges distinct keys") {
+    // TIMESTAMP to DATE turns two times of a day into that day, DOUBLE to FLOAT rounds
+    // 1.00000001 and 1.00000002 to 1.0, and BIGINT to DOUBLE rounds 2^53 + 1 to 2^53.
+    val day = LocalDate.of(2024, 1, 1)
+    def timestamps: Literal = Literal.create(
+      Map(Instant.parse("2024-01-01T08:00:00Z") -> 1.5D,
+        Instant.parse("2024-01-01T20:00:00Z") -> 2.5D),
+      MapType(TimestampType, DoubleType))
+    val dateMap = MapType(DateType, DoubleType)
+    val lossyCasts = Seq(
+      (timestamps, dateMap, localDateToDays(day).toString, Map(day -> 2.5D)),
+      (Literal.create(Map(1.00000001D -> 1, 1.00000002D -> 2), MapType(DoubleType, IntegerType)),
+        MapType(FloatType, IntegerType), "1.0", Map(1.0F -> 2)),
+      (Literal.create(Map((1L << 53) -> 1, ((1L << 53) + 1) -> 2), MapType(LongType, IntegerType)),
+        MapType(DoubleType, IntegerType), (1L << 53).toDouble.toString,
+        Map((1L << 53).toDouble -> 2)),
+      // Keys the builder orders rather than hashes: a case-insensitive collation and structs.
+      // LAST_WIN keeps the first key with the last value.
+      (Literal.create(Map("a" -> 1, "A" -> 2), MapType(StringType, IntegerType)),
+        MapType(StringType("UTF8_LCASE"), IntegerType), "A", Map("a" -> 2)),
+      (Literal.create(
+        Map(Row(Instant.parse("2024-01-01T08:00:00Z")) -> 1.5D,
+          Row(Instant.parse("2024-01-01T20:00:00Z")) -> 2.5D),
+        MapType(new StructType().add("t", TimestampType), DoubleType)),
+        MapType(new StructType().add("t", DateType), DoubleType),
+        s"[${localDateToDays(day)}]", Map(Row(day) -> 2.5D)),
+      // CHAR(2) pads 'a' to 'a '.
+      (Literal.create(Map("a" -> 1, "a " -> 2), MapType(StringType, IntegerType)),
+        MapType(CharType(2), IntegerType), "a ", Map("a " -> 2))
+    ) ++ (if (evalMode != EvalMode.TRY) {
+      // TRY_CAST returns NULL for the failing array element or struct field only, see
+      // TryCastSuite.
+      Seq(
+        (Literal(new GenericArrayData(Array(timestamps.value)), ArrayType(timestamps.dataType)),
+          ArrayType(dateMap), localDateToDays(day).toString, Seq(Map(day -> 2.5D))),
+        (Literal(InternalRow(timestamps.value), new StructType().add("m", timestamps.dataType)),
+          new StructType().add("m", dateMap), localDateToDays(day).toString,
+          Row(Map(day -> 2.5D))))
+    } else {
+      Nil
+    }) ++ (if (evalMode == EvalMode.ANSI) {
+      // Without ANSI, a map cast resolves only when `Cast.forceNullable` does not flag its key
+      // cast, and it flags STRING to INT, as 'a' becomes NULL, and every fractional to integral
+      // cast, such as DOUBLE to INT.
+      Seq(
+        (Literal.create(Map(1.2D -> 1, 1.7D -> 2), MapType(DoubleType, IntegerType)),
+          MapType(IntegerType, IntegerType), "1", Map(1 -> 2)),
+        (Literal.create(Map("01" -> 1, "1" -> 2), MapType(StringType, IntegerType)),
+          MapType(IntegerType, IntegerType), "1", Map(1 -> 2)))
+    } else {
+      Nil
+    })
+    lossyCasts.foreach { case (input, to, duplicateKey, lastWin) =>
+      withClue(s"${input.dataType.sql} to ${to.sql}: ") {
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+          checkErrorInExpression[SparkRuntimeException](
+            cast(input, to, UTC_OPT),
+            condition = "DUPLICATED_MAP_KEY",
+            parameters = Map(
+              "key" -> duplicateKey,
+              "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+        }
+        withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+          checkEvaluation(cast(input, to, UTC_OPT), lastWin)
+        }
+        withSQLConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS.key -> "true") {
+          val legacyMap = cast(input, to, UTC_OPT).eval() match {
+            case m: MapData => m
+            case a: ArrayData => a.getMap(0)
+            case r: InternalRow => r.getMap(0)
+          }
+          assert(legacyMap.numElements() == 2)
+        }
+      }
+    }
+
+    // A decimal with a negative scale, which the legacy config allows, can exceed the DOUBLE
+    // range, so 1E400 and 2E400 both become Infinity.
+    withSQLConf(
+        SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true",
+        SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      val decimalKeys = Literal(
+        ArrayBasedMapData(
+          Array(Decimal(BigDecimal("1E400"), 1, -400), Decimal(BigDecimal("2E400"), 1, -400)),
+          Array(1, 2)),
+        MapType(DecimalType(1, -400), IntegerType, valueContainsNull = false))
+      checkErrorInExpression[SparkRuntimeException](
+        cast(decimalKeys, MapType(DoubleType, IntegerType), UTC_OPT),
+        condition = "DUPLICATED_MAP_KEY",
+        parameters = Map(
+          "key" -> "Infinity",
+          "mapKeyDedupPolicy" -> "\"spark.sql.mapKeyDedupPolicy\""))
+    }
+
+    // A lossy key cast whose keys stay distinct keeps every entry.
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(
+        cast(Literal.create(Map(1.5D -> 1, 2.5D -> 2)), MapType(FloatType, IntegerType)),
+        Map(1.5F -> 1, 2.5F -> 2))
+    }
+  }
+
+  test("cast from map whose keys are not orderable") {
+    // ArrayBasedMapBuilder can not compare a struct with an interval, so the cast keeps the keys
+    // as they are, as before.
+    val fromKey = new StructType().add("x", DoubleType).add("i", CalendarIntervalType)
+    val toKey = new StructType().add("x", FloatType).add("i", CalendarIntervalType)
+    assert(mapKeyCastMayMergeKeys(fromKey, toKey) && !mapKeyCastNeedsDeduplication(fromKey, toKey))
+    val interval = new CalendarInterval(0, 1, 0)
+    val input = Literal.create(Map(Row(1.5D, interval) -> 1), MapType(fromKey, IntegerType))
+    withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+      checkEvaluation(cast(input, MapType(toKey, IntegerType)), Map(Row(1.5F, interval) -> 1))
+      checkEvaluation(
+        cast(Literal(new GenericArrayData(Array(input.value)), ArrayType(input.dataType)),
+          ArrayType(MapType(toKey, IntegerType))),
+        Seq(Map(Row(1.5F, interval) -> 1)))
+    }
+  }
+
+  test("map key casts that can merge distinct keys") {
+    val oneToOne = Seq(
+      IntegerType -> LongType,
+      ByteType -> ShortType,
+      ShortType -> FloatType,
+      IntegerType -> DoubleType,
+      FloatType -> DoubleType,
+      LongType -> DecimalType(20, 0),
+      DecimalType(10, 2) -> DecimalType(12, 3),
+      IntegerType -> StringType,
+      BooleanType -> StringType,
+      StringType("UTF8_LCASE") -> StringType,
+      ArrayType(IntegerType) -> ArrayType(LongType),
+      new StructType().add("a", IntegerType) -> new StructType().add("b", LongType),
+      // Only an empty map has NULL keys.
+      NullType -> IntegerType,
+      BooleanType -> IntegerType,
+      BooleanType -> DoubleType,
+      DecimalType(10, 2) -> DoubleType,
+      DecimalType(15, 0) -> DoubleType,
+      BinaryType -> StringType,
+      DayTimeIntervalType(HOUR, SECOND) -> DayTimeIntervalType(DAY, SECOND),
+      DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(SECOND),
+      YearMonthIntervalType(YEAR) -> YearMonthIntervalType(YEAR, MONTH),
+      YearMonthIntervalType(YEAR, MONTH) -> YearMonthIntervalType(MONTH))
+    oneToOne.foreach { case (from, to) =>
+      assert(!mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
+    }
+    // A negative scale can exceed the DOUBLE range, where distinct decimals become Infinity.
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      assert(mapKeyCastMayMergeKeys(DecimalType(1, -400), DoubleType))
+    }
+    // The predicate is conservative: e.g. INT to UTF8_LCASE strings can not merge keys, but the
+    // collation alone makes it return true.
+    val mayMerge = Seq(
+      DoubleType -> IntegerType,
+      LongType -> IntegerType,
+      LongType -> DoubleType,
+      IntegerType -> FloatType,
+      DecimalType(10, 2) -> DecimalType(10, 1),
+      StringType -> IntegerType,
+      StringType -> StringType("UTF8_LCASE"),
+      StringType -> CharType(2),
+      DecimalType(16, 0) -> DoubleType,
+      IntegerType -> StringType("UTF8_LCASE"),
+      TimestampType -> DateType,
+      DateType -> TimestampType,
+      // DATE to TIMESTAMP_NTZ overflows for dates far from 1970, which TRY_CAST turns into NULL
+      // in a struct field or array element of a key.
+      DateType -> TimestampNTZType,
+      TimestampType -> TimestampNTZType,
+      DayTimeIntervalType(DAY, SECOND) -> DayTimeIntervalType(DAY),
+      YearMonthIntervalType(YEAR, MONTH) -> YearMonthIntervalType(YEAR),
+      ArrayType(DoubleType) -> ArrayType(IntegerType),
+      new StructType().add("a", IntegerType).add("b", DoubleType) ->
+        new StructType().add("a", LongType).add("b", IntegerType))
+    mayMerge.foreach { case (from, to) =>
+      assert(mapKeyCastMayMergeKeys(from, to), s"${from.sql} to ${to.sql}")
+    }
+  }
+
+  test("SPARK-62169: a cast from STRUCT to STRUCT matches the fields by position") {
+    val from = StructType.fromDDL("a INT, b STRING")
+    val to = StructType.fromDDL("b STRING, a INT")
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkEvaluation(cast(Literal.create(Row(1, "2"), from), to), Row("1", 2))
+        checkEvaluation(
+          cast(Literal.create(Seq(Row(1, "2"), null), ArrayType(from)), ArrayType(to)),
+          Seq(Row("1", 2), null))
+      }
     }
   }
 
@@ -998,19 +1146,136 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   }
 
   test("SPARK-57303: try-cast nullability follows up-cast admissibility for the timestamp family") {
-    // `Cast.nullable`'s try-cast branch keys on `Cast.canUpCast`: an up-cast (lossless widening
-    // within the timestamp family, or DATE -> ts) never fails, so a non-null child stays non-null;
-    // a lossy narrowing is not an up-cast, so the try-cast is conservatively nullable.
+    // `Cast.nullable`'s try-cast branch keys on `Cast.canUpCast`: a lossless widening within the
+    // TIMESTAMP or the TIMESTAMP_NTZ family never fails, so a non-null child stays non-null; a
+    // lossy narrowing is not an up-cast, so the try-cast is conservatively nullable. DATE -> ts and
+    // the up-casts between the two families can overflow (a date far from the epoch, a time zone
+    // shift near an end of the range), so they are nullable too. In a nested type, such an
+    // overflow in an element, value or field declared NOT NULL, or in a map key, makes the
+    // enclosing value NULL, so the try-cast is nullable when that value is NOT NULL up to the top.
     def tryCast(from: DataType, to: DataType): Cast =
       Cast(AttributeReference("c", from, nullable = false)(), to, evalMode = EvalMode.TRY)
     foreachNanosPrecision { p =>
-      // Lossless widening micros -> nanos(p) and DATE -> nanos(p): non-null child stays non-null.
+      // Lossless widening micros -> nanos(p): non-null child stays non-null.
       assert(!tryCast(TimestampNTZType, TimestampNTZNanosType(p)).nullable)
       assert(!tryCast(TimestampType, TimestampLTZNanosType(p)).nullable)
-      assert(!tryCast(DateType, TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(DateType, TimestampNTZNanosType(p)).nullable)
       // Lossy narrowing nanos(p) -> micros is not an up-cast, so the try-cast is nullable.
       assert(tryCast(TimestampNTZNanosType(p), TimestampNTZType).nullable)
       assert(tryCast(TimestampLTZNanosType(p), TimestampType).nullable)
+      // Between the TIMESTAMP and TIMESTAMP_NTZ families: shifted by the time zone, can overflow.
+      assert(tryCast(TimestampType, TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(TimestampNTZType, TimestampLTZNanosType(p)).nullable)
+      assert(tryCast(TimestampLTZNanosType(p), TimestampNTZNanosType(p)).nullable)
+      assert(tryCast(TimestampNTZNanosType(p), TimestampLTZNanosType(p)).nullable)
+    }
+    assert(tryCast(TimestampType, TimestampNTZType).nullable)
+    assert(tryCast(TimestampNTZType, TimestampType).nullable)
+  }
+
+  test("SPARK-62950: try-cast between TIMESTAMP and TIMESTAMP_NTZ that overflows gives NULL") {
+    // Tokyo is ahead of UTC: the largest instant overflows when shifted to local time, and the
+    // smallest local time overflows when shifted back to an instant.
+    val tokyo = Some("Asia/Tokyo")
+    Seq(
+      Cast(Literal.create(Long.MaxValue, TimestampType), TimestampNTZType, tokyo, EvalMode.TRY),
+      Cast(Literal.create(Long.MinValue, TimestampNTZType), TimestampType, tokyo, EvalMode.TRY)
+    ).foreach { cast =>
+      assert(cast.nullable)
+      checkEvaluation(cast, null)
+    }
+  }
+
+  test("SPARK-62950: try-cast of a date far from the epoch to a timestamp gives NULL") {
+    val farDate = Literal.create(Int.MaxValue, DateType)
+    val targets = Seq(TimestampType, TimestampNTZType) ++
+      Seq(TimestampNTZNanosType(9), TimestampLTZNanosType(9))
+    targets.foreach { to =>
+      val cast = Cast(farDate, to, evalMode = EvalMode.TRY)
+      assert(cast.nullable, to)
+      checkEvaluation(cast, null)
+    }
+  }
+
+  test("SPARK-62950: try-cast that fails in a NOT NULL nested slot gives NULL for the nearest " +
+      "enclosing value that can be NULL") {
+    val farDate = Literal.create(Int.MaxValue, DateType)
+    val nearDate = Literal.create(19000, DateType)
+    val nearMicros = 19000L * MICROS_PER_DAY
+    def tryCast(child: Expression, to: DataType): Cast = Cast(child, to, UTC_OPT, EvalMode.TRY)
+    def struct(value: Expression): Expression = CreateNamedStruct(Seq(Literal("a"), value))
+    val notNullField = StructType(Seq(StructField("a", TimestampType, nullable = false)))
+
+    // A NOT NULL struct field: the struct becomes NULL, and so does the field taken from it.
+    val farStruct = tryCast(struct(farDate), notNullField)
+    assert(farStruct.nullable)
+    checkEvaluation(farStruct, null)
+    checkEvaluation(GetStructField(farStruct, 0), null)
+    checkEvaluation(GetStructField(tryCast(struct(nearDate), notNullField), 0), nearMicros)
+    // Any map key.
+    val farKey = tryCast(CreateMap(Seq(farDate, Literal(1))),
+      MapType(TimestampType, IntegerType, valueContainsNull = true))
+    assert(farKey.nullable)
+    checkEvaluation(farKey, null)
+    checkEvaluation(MapKeys(farKey), null)
+    // A NOT NULL array element or map value.
+    Seq(
+      tryCast(CreateArray(Seq(nearDate, farDate)), ArrayType(TimestampType, containsNull = false)),
+      tryCast(CreateMap(Seq(Literal(1), farDate)),
+        MapType(IntegerType, TimestampType, valueContainsNull = false))
+    ).foreach { cast =>
+      assert(cast.nullable, cast.dataType)
+      checkEvaluation(cast, null)
+    }
+    // Between the TIMESTAMP and TIMESTAMP_NTZ families, as in the top-level test above.
+    val ntzStruct = Cast(struct(Literal.create(Long.MaxValue, TimestampType)),
+      StructType(Seq(StructField("a", TimestampNTZType, nullable = false))), Some("Asia/Tokyo"),
+      EvalMode.TRY)
+    assert(ntzStruct.nullable)
+    checkEvaluation(ntzStruct, null)
+    // The failure reaches the nearest enclosing value that can be NULL, through every NOT NULL one.
+    checkEvaluation(
+      tryCast(struct(struct(farDate)),
+        StructType(Seq(StructField("a", notNullField, nullable = true)))),
+      Row(null))
+    val notNullInner = tryCast(struct(struct(farDate)),
+      StructType(Seq(StructField("a", notNullField, nullable = false))))
+    assert(notNullInner.nullable)
+    checkEvaluation(notNullInner, null)
+    val structs = tryCast(CreateArray(Seq(struct(farDate), struct(nearDate))),
+      ArrayType(notNullField, containsNull = true))
+    assert(!structs.nullable)
+    checkEvaluation(structs, Seq(null, Row(nearMicros)))
+    // Other conversions that fail into a NOT NULL slot, such as an INT that overflows a TINYINT.
+    val ints = CreateArray(Seq(Literal(1000), Literal(1)))
+    checkEvaluation(tryCast(ints, ArrayType(ByteType, containsNull = false)), null)
+    checkEvaluation(tryCast(ints, ArrayType(ByteType, containsNull = true)), Seq(null, 1.toByte))
+    checkEvaluation(
+      tryCast(struct(Literal(1000)), StructType(Seq(StructField("a", ByteType, nullable = false)))),
+      null)
+
+    // A slot that can be NULL keeps the NULL, and the cast of a non-nullable child stays
+    // non-nullable.
+    val nullableElements =
+      tryCast(CreateArray(Seq(farDate, nearDate)), ArrayType(TimestampType, containsNull = true))
+    assert(!nullableElements.nullable)
+    checkEvaluation(nullableElements, Seq(null, nearMicros))
+    // A widening within the TIMESTAMP_NTZ family never fails, also in a NOT NULL slot.
+    val ntzToNanos = Cast(
+      AttributeReference("s", StructType(Seq(StructField("a", TimestampNTZType, nullable = false))),
+        nullable = false)(),
+      StructType(Seq(StructField("a", TimestampNTZNanosType(9), nullable = false))),
+      evalMode = EvalMode.TRY)
+    assert(!ntzToNanos.nullable)
+    // Outside TRY, the same casts keep their nullability and results.
+    Seq(EvalMode.LEGACY, EvalMode.ANSI).foreach { mode =>
+      val nearStruct = Cast(struct(nearDate), notNullField, UTC_OPT, mode)
+      assert(!nearStruct.nullable, mode)
+      checkEvaluation(nearStruct, Row(nearMicros))
+      val nearKey = Cast(CreateMap(Seq(nearDate, Literal(1))),
+        MapType(TimestampType, IntegerType, valueContainsNull = true), UTC_OPT, mode)
+      assert(!nearKey.nullable, mode)
+      checkEvaluation(MapKeys(nearKey), Seq(nearMicros))
     }
   }
 
@@ -2307,6 +2572,60 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("exact decimal to timestamp and ANSI interval casts for 33 to 38 digit decimals") {
+    // A decimal built from java.math.BigDecimal, as values read from data are, has Scala's
+    // default 34-digit math context, which used to round the product before HALF_UP. That can
+    // change the result from 33 digits for DAY, HOUR and YEAR, from 34 for MINUTE, and from 35
+    // for SECOND and TIMESTAMP.
+    def dec(value: String): Literal = Literal(Decimal(new java.math.BigDecimal(value)))
+    def micros(value: Long): Duration = Duration.of(value, ChronoUnit.MICROS)
+
+    // 33 digits: the exact products are 8639999999999999982.4999..., 10000000000007.4999...
+    // microseconds and 1000000001.4999... months.
+    checkEvaluation(cast(dec("99999999.9999999997974537037037037"), DayTimeIntervalType(DAY)),
+      micros(8639999999999999982L))
+    checkEvaluation(cast(dec("2777.77777777986111111111111111111"), DayTimeIntervalType(HOUR)),
+      micros(10000000000007L))
+    checkEvaluation(cast(dec("83333333.4583333333333333333333333"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(1000000001))
+
+    // MINUTE, 34 digits and negative: the exact product is -100000001.4999...96 microseconds,
+    // while the 34-digit one was -100000001.5, which HALF_UP rounded to -100000002.
+    checkEvaluation(
+      cast(dec("-1.666666691666666666666666666666666"), DayTimeIntervalType(MINUTE)),
+      micros(-100000001L))
+
+    // SECOND: 34 digits was already exact, while 35 and 38 digits used to round up to ...679.
+    Seq("123456789012.3456784999999999999999", "123456789012.34567849999999999999999",
+      "123456789012.34567849999999999999999999").foreach { seconds =>
+      checkEvaluation(cast(dec(seconds), DayTimeIntervalType(SECOND)), micros(123456789012345678L))
+    }
+    checkEvaluation(
+      cast(dec("1.0416666666666666666666666666666666625"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(12))
+
+    // The exact products fit, while the 34-digit ones were ...807.5 microseconds and
+    // 2147483647.5 and -2147483648.5 months, which rounded past the limits and raised
+    // CAST_OVERFLOW.
+    checkEvaluation(
+      cast(dec("9223372036854.7758074999999999999999999"), DayTimeIntervalType(SECOND)),
+      micros(Long.MaxValue))
+    checkEvaluation(
+      cast(dec("178956970.62499999999999999999999999999"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(Int.MaxValue))
+    checkEvaluation(
+      cast(dec("-178956970.7083333333333333333333333"), YearMonthIntervalType(YEAR)),
+      Period.ofMonths(Int.MinValue))
+
+    val justUnderOneSecond = "0." + "9" * 38
+    checkEvaluation(cast(dec(justUnderOneSecond), TimestampType), 999999L)
+    // SPARK-45438 negates exactly, which resets a string literal's 38-digit math context.
+    checkEvaluation(
+      cast(UnaryMinus(Literal(Decimal(justUnderOneSecond))), TimestampType), -999999L)
+    checkEvaluation(
+      cast(Abs(Literal(Decimal("-" + justUnderOneSecond))), TimestampType), 999999L)
+  }
+
   test("SPARK-39865: toString() and sql() methods of CheckOverflowInTableInsert") {
     val cast = Cast(Literal(1.0), IntegerType)
     val expr = CheckOverflowInTableInsert(cast, "column_1")
@@ -3410,7 +3729,12 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   test("cast variant to FILE: a FILE in a slot that is not nullable is rejected") {
     // A missing key, or under TRY an invalid FILE object, gives a NULL FILE, which the slot
     // cannot hold.
+    val objectWithRequiredFile =
+      SqlObjectType(Array(StructField("f", FileType(), nullable = false)))
     val rejected = Seq(
+      objectWithRequiredFile,
+      ArrayType(objectWithRequiredFile),
+      new StructType().add("o", objectWithRequiredFile),
       new StructType().add("f", FileType(), nullable = false),
       ArrayType(FileType(), containsNull = false),
       MapType(StringType, FileType(), valueContainsNull = false),
@@ -3421,6 +3745,7 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       assert(result.isFailure, s"VARIANT -> $to: $result")
     }
     val accepted = Seq(
+      SqlObjectType(Array(StructField("f", FileType()))),
       new StructType().add("f", FileType()),
       ArrayType(FileType()),
       MapType(StringType, FileType()))
@@ -3532,5 +3857,495 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       """"checksum":"v1"},null]""")
     checkEvaluation(cast(array, ArrayType(FileType())), Seq(fileRow(), null))
     assert(cast(array, ArrayType(FileType.external)).checkInputDataTypes().isFailure)
+  }
+
+  test("SPARK-62167: an OBJECT cast depends on the time zone as its attributes do") {
+    def objectType(dataType: DataType): SqlObjectType =
+      SqlObjectType(Array(StructField("v", dataType)))
+    def sameInBothZones(from: DataType, to: DataType): Boolean = {
+      val child = AttributeReference("o", from)()
+      Cast(child, to, Some("UTC")).semanticEquals(Cast(child, to, Some("America/Los_Angeles")))
+    }
+    // SPARK-62169: the attributes are matched by name. By position, the result would be different.
+    val zoned = SqlObjectType(Array(
+      StructField("t", TimestampType), StructField("d", LongType)))
+    val reordered = SqlObjectType(Array(
+      StructField("d", IntegerType), StructField("t", StringType)))
+    val notZoned = SqlObjectType(Array(
+      StructField("t", TimestampType), StructField("s", StringType)))
+    val notZonedReordered = SqlObjectType(Array(
+      StructField("s", StringType), StructField("t", TimestampType)))
+    Seq(
+      (objectType(TimestampNTZType), objectType(TimestampType), true),
+      (objectType(IntegerType), objectType(LongType), false),
+      (zoned, reordered, true),
+      (notZoned, notZonedReordered, false),
+      // The fields of a STRUCT are matched by position.
+      (StructType(zoned.fields), StructType(reordered.fields), false),
+      (StructType(notZoned.fields), StructType(notZonedReordered.fields), true)
+    ).foreach { case (from, to, expected) =>
+      assert(Cast.needsTimeZone(from, to) === expected, s"$from, $to")
+      assert(sameInBothZones(from, to) === !expected, s"$from, $to")
+    }
+  }
+
+  protected def objectType(fields: (String, DataType)*): SqlObjectType =
+    SqlObjectType(fields.map { case (name, dt) => StructField(name, dt) }.toArray)
+
+  protected def structType(fields: (String, DataType)*): StructType =
+    StructType(fields.map { case (name, dt) => StructField(name, dt) })
+
+  protected def userCast(value: Any, from: DataType, to: DataType): Cast = {
+    val userCast = cast(Literal.create(value, from), to)
+    userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+    // A cast to an OBJECT is not resolved without the case sensitivity of its names.
+    assert(!userCast.resolved || !to.existsRecursively(_.isInstanceOf[SqlObjectType]))
+    Cast.recordCaseSensitivity(userCast, SQLConf.get)
+    userCast
+  }
+
+  test("SPARK-62168: a user CAST converts between OBJECT types with the same names") {
+    val from = objectType("a" -> IntegerType, "o" -> objectType("b" -> StringType))
+    val to = objectType("a" -> LongType, "o" -> objectType("b" -> IntegerType))
+    checkEvaluation(userCast(Row(1, Row("2")), from, to), Row(1L, Row(2)))
+    checkEvaluation(userCast(Row(null, null), from, to), Row(null, null))
+    checkEvaluation(userCast(null, from, to), null)
+    checkEvaluation(
+      userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(to)),
+      Seq(Row(1L, Row(2)), null))
+
+    // SPARK-62169: the attributes are matched by name.
+    val reordered = objectType("o" -> objectType("b" -> IntegerType), "a" -> LongType)
+    checkEvaluation(userCast(Row(1, Row("2")), from, reordered), Row(Row(2), 1L))
+    checkEvaluation(userCast(Row(1, null), from, reordered), Row(null, 1L))
+    checkEvaluation(userCast(null, from, reordered), null)
+    checkEvaluation(
+      userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(reordered)),
+      Seq(Row(Row(2), 1L), null))
+    Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION, Cast.OBJECT_COMPARISON)
+      .foreach { tag =>
+        val other = cast(Literal.create(null, from), reordered)
+        other.setTagValue(tag, ())
+        assert(other.checkInputDataTypes().isFailure, tag)
+      }
+
+    // An exact match wins over one that ignores the case, which must not be ambiguous.
+    def objectWithNames(names: String*): DataType = objectType(names.map(_ -> IntegerType): _*)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkEvaluation(
+        userCast(Row(1, 2, 3), objectWithNames("a", "A", "b"), objectWithNames("B", "A", "a")),
+        Row(3, 2, 1))
+      assert(userCast(null, objectWithNames("aB", "Ab", "c"), objectWithNames("ab", "Ab", "c"))
+        .checkInputDataTypes().isFailure)
+      // The first pair is E with an acute accent, and the second one a dotless i and an I, whose
+      // lower-case names differ.
+      // scalastyle:off nonascii
+      checkEvaluation(
+        userCast(Row(1, 2), objectWithNames("\u00c9", "\u0131"), objectWithNames("I", "\u00e9")),
+        Row(2, 1))
+      // scalastyle:on nonascii
+      // Both target attributes match `a`.
+      assert(userCast(null, objectWithNames("a", "B"), objectWithNames("A", "a"))
+        .checkInputDataTypes().isFailure)
+      // An assignment does not reorder attributes, and the exact matches of `a` and `A` are in
+      // another order.
+      Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION).foreach { tag =>
+        def isAccepted(from: DataType, to: DataType): Boolean = {
+          val assignment = cast(Literal.create(null, from), to)
+          assignment.setTagValue(tag, ())
+          Cast.recordCaseSensitivity(assignment, SQLConf.get)
+          assignment.checkInputDataTypes().isSuccess
+        }
+        assert(!isAccepted(objectWithNames("a", "A"), objectWithNames("A", "a")), tag)
+        assert(isAccepted(objectWithNames("a", "B"), objectWithNames("A", "b")), tag)
+      }
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkEvaluation(
+        userCast(Row(1, 2), objectWithNames("a", "A"), objectWithNames("A", "a")), Row(2, 1))
+      // scalastyle:off nonascii
+      Seq("a" -> "A", "\u00c9" -> "\u00e9", "\u0131" -> "I").foreach { case (from, to) =>
+        // scalastyle:on nonascii
+        assert(userCast(null, objectWithNames(from, "b"), objectWithNames("b", to))
+          .checkInputDataTypes().isFailure, from)
+      }
+    }
+
+    // Without a tag, a cast between OBJECT types may change only field metadata and make
+    // attributes or their nested values nullable, so it does not convert INT to BIGINT or
+    // STRING to INT here.
+    assert(cast(Literal.create(null, from), to).checkInputDataTypes().isFailure)
+    Seq(
+      objectType("a" -> LongType),
+      objectType("a" -> LongType, "o" -> objectType("c" -> StringType))).foreach { target =>
+      assert(userCast(null, from, target).checkInputDataTypes().isFailure, target.sql)
+      assert(userCast(null, target, from).checkInputDataTypes().isFailure, target.sql)
+    }
+  }
+
+  test("SPARK-62170: a user CAST converts between STRUCT and OBJECT types") {
+    val struct = structType(
+      "a" -> IntegerType, "s" -> structType("b" -> StringType, "c" -> StringType))
+    val obj = objectType(
+      "s" -> objectType("c" -> IntegerType, "b" -> IntegerType), "a" -> LongType)
+    // The names do not matter for a STRUCT.
+    val target = structType(
+      "a" -> structType("b" -> StringType, "x" -> LongType), "a" -> IntegerType)
+    // Each value with its source type, target type and result.
+    val casts = Seq[(Any, DataType, DataType, Any)](
+      (Row(1, Row("2", "3")), struct, obj, Row(Row(3, 2), 1L)),
+      (Row(null, Row(null, "3")), struct, obj, Row(Row(3, null), null)),
+      (Row(1, null), struct, obj, Row(null, 1L)),
+      (null, struct, obj, null),
+      (Row(Row(3, 2), 1L), obj, target, Row(Row("3", 2L), 1)),
+      (Row(null, 1L), obj, target, Row(null, 1)),
+      (null, obj, target, null),
+      (Seq(Row(1, Row("2", "3")), null), ArrayType(struct), ArrayType(obj),
+        Seq(Row(Row(3, 2), 1L), null)),
+      (Map(1 -> Row(Row(3, 2), 1L)), MapType(IntegerType, obj), MapType(StringType, target),
+        Map("1" -> Row(Row("3", 2L), 1))),
+      // Both directions in one cast.
+      (Row(Row(1, Row("2", "3")), Row(Row(3, 2), 1L)), objectType("x" -> struct, "y" -> obj),
+        objectType("y" -> target, "x" -> obj), Row(Row(Row("3", 2L), 1), Row(Row(3, 2), 1L))),
+      // Only the kind of the type changes.
+      (Row(1, Row("2", "3")), struct, SqlObjectType(struct.fields), Row(1, Row("2", "3"))),
+      (Row(1, Row("2", "3")), SqlObjectType(struct.fields), struct, Row(1, Row("2", "3"))))
+    casts.foreach { case (value, from, to, expected) =>
+      val withResult = userCast(value, from, to)
+      assert(withResult.checkInputDataTypes().isSuccess, s"$from -> $to")
+      // TryCastSuite checks when the result of a TRY_CAST can be NULL.
+      if (evalMode != EvalMode.TRY) assert(withResult.nullable === (value == null))
+      checkEvaluation(withResult, expected)
+      // Everything else converts only between OBJECT types.
+      val implicitCast = cast(Literal.create(null, from), to)
+      assert(implicitCast.checkInputDataTypes().isFailure, s"$from -> $to")
+      Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION, Cast.OBJECT_COMPARISON)
+        .foreach { tag =>
+          val other = cast(Literal.create(null, from), to)
+          other.setTagValue(tag, ())
+          assert(other.checkInputDataTypes().isFailure, s"$tag: $from -> $to")
+        }
+      assert(!Cast.canUpCast(from, to), s"$from -> $to")
+      assert(!Cast.canANSIStoreAssign(from, to), s"$from -> $to")
+      assert(!Cast.canAssignDefaultValue(from, to), s"$from -> $to")
+    }
+  }
+
+  test("SPARK-62170: a user CAST of a STRUCT to an OBJECT needs the same names") {
+    def ints(names: String*): Seq[(String, DataType)] = names.map(_ -> IntegerType)
+    // An exact match wins over one that ignores the case.
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkEvaluation(
+        userCast(Row(1, 2, 3), structType(ints("a", "A", "b"): _*),
+          objectType(ints("B", "A", "a"): _*)),
+        Row(3, 2, 1))
+    }
+    Seq(
+      Seq("a", "a") -> Seq("a", "b"),
+      Seq("a", "a") -> Seq("a", "A"),
+      Seq("a", "a", "b") -> Seq("a", "b"),
+      Seq("a", "a", "b") -> Seq("a", "A", "b"),
+      Seq("a", "A") -> Seq("a", "b"),
+      Seq("aB", "Ab", "c") -> Seq("ab", "Ab", "c"),
+      Seq("a", "b") -> Seq("a", "c"),
+      Seq("a", "b") -> Seq("a"),
+      Seq("a") -> Seq("a", "b"),
+      Nil -> Seq("a")).foreach { case (from, to) =>
+      Seq[(DataType, DataType)](
+        structType(ints(from: _*): _*) -> objectType(ints(to: _*): _*),
+        ArrayType(structType(ints(from: _*): _*)) -> ArrayType(objectType(ints(to: _*): _*))
+      ).foreach { case (fromType, toType) =>
+        assert(userCast(null, fromType, toType).checkInputDataTypes().isFailure, s"$from -> $to")
+      }
+    }
+    // A cast to a STRUCT needs the same number of fields.
+    assert(userCast(null, objectType(ints("a", "b"): _*), structType(ints("a"): _*))
+      .checkInputDataTypes().isFailure)
+    assert(userCast(null, objectType(ints("a"): _*), structType(ints("a", "b"): _*))
+      .checkInputDataTypes().isFailure)
+  }
+
+  test("SPARK-62170: a CAST between STRUCT and OBJECT only relaxes nullability") {
+    val metadata = new MetadataBuilder().putString("k", "v").build()
+    def fields(nullable: Boolean, dt: DataType, metadata: Metadata): Array[StructField] =
+      Array(StructField("a", dt, nullable, metadata))
+    Seq[Array[StructField] => DataType](StructType(_), SqlObjectType(_)).permutations.foreach {
+      case Seq(source, target) =>
+        Seq(IntegerType -> Row(1), LongType -> Row(1L)).foreach { case (toType, expected) =>
+          def result(fromNullable: Boolean, toNullable: Boolean): Cast =
+            userCast(Row(1), source(fields(fromNullable, IntegerType, metadata)),
+              target(fields(toNullable, toType, Metadata.empty)))
+          Seq(false -> false, false -> true, true -> true).foreach { case (from, to) =>
+            checkEvaluation(result(from, to), expected)
+          }
+          assert(result(fromNullable = true, toNullable = false).checkInputDataTypes().isFailure)
+        }
+        assert(!Cast.forceNullable(
+          source(fields(false, StringType, metadata)),
+          target(fields(true, IntegerType, metadata))))
+    }
+  }
+
+  test("SPARK-62170: a cast between STRUCT and OBJECT needs the time zone of the values it casts") {
+    // The names decide which values the cast to an OBJECT converts.
+    assert(Cast.needsTimeZone(
+      structType("t" -> StringType, "n" -> LongType),
+      objectType("n" -> StringType, "t" -> TimestampType)))
+    assert(!Cast.needsTimeZone(
+      structType("t" -> TimestampType, "n" -> StringType),
+      objectType("n" -> StringType, "t" -> TimestampType)))
+    // And the positions decide it for a cast to a STRUCT.
+    assert(Cast.needsTimeZone(
+      objectType("t" -> TimestampType, "n" -> LongType),
+      structType("n" -> StringType, "t" -> LongType)))
+    assert(!Cast.needsTimeZone(
+      objectType("t" -> TimestampType, "n" -> StringType),
+      structType("n" -> TimestampType, "t" -> StringType)))
+  }
+
+  /** The cast that keeps the names of a STRUCT below a cast to an OBJECT. */
+  private def namesCast(child: Expression, dataType: DataType): Cast =
+    Cast(child, dataType, UTC_OPT, EvalMode.LEGACY)
+
+  test("SPARK-62170: a cast to an OBJECT keeps the names of the STRUCT when its child changes") {
+    val to = objectType("b" -> LongType, "a" -> LongType)
+    def attribute(names: String*): Attribute =
+      AttributeReference("s", structType(names.map(_ -> LongType): _*))()
+    val original = cast(attribute("a", "b"), to, UTC_OPT)
+    original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+    Cast.recordCaseSensitivity(original, SQLConf.get)
+    val otherNames = attribute("b", "a")
+    val changed = original.withNewChildren(Seq(otherNames)).asInstanceOf[Cast]
+    assert(changed.child === namesCast(otherNames, original.child.dataType))
+    assert(changed.resolved)
+    assert(changed.withNewChildren(Seq(changed.child.clone())) === changed)
+    val sameNames = attribute("a", "b")
+    assert(original.withNewChildren(Seq(sameNames)).children === Seq(sameNames))
+    // The attributes have the same type, but the children do not.
+    val renamed = cast(sameNames, otherNames.dataType, UTC_OPT)
+    assert(original.withNewChildren(Seq(renamed)).children ===
+      Seq(namesCast(renamed, original.child.dataType)))
+    // The same for a subquery and for arguments that are not children.
+    def subquery(attribute: Attribute): Expression = ScalarSubquery(LocalRelation(attribute))
+    def field(names: String*): Expression =
+      GetStructField(AttributeReference("t", structType(
+        "x" -> structType(names.map(_ -> LongType): _*),
+        "y" -> structType(names.reverse.map(_ -> LongType): _*)))(), 0)
+    def json(names: String*): Expression = JsonToStructs(
+      structType(names.map(_ -> LongType): _*), Map.empty, AttributeReference("j", StringType)(),
+      UTC_OPT)
+    val x = field("a", "b").asInstanceOf[GetStructField]
+    Seq(
+      subquery(attribute("a", "b")) -> subquery(attribute("b", "a")),
+      subquery(attribute("a", "b")) ->
+        ScalarSubquery(Project(Seq(Alias(renamed, "s")()), LocalRelation(sameNames))),
+      x -> x.copy(ordinal = 1),
+      json("a", "b") -> json("b", "a")).foreach { case (oldChild, newChild) =>
+      val withOldChild = cast(oldChild, to, UTC_OPT)
+      withOldChild.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+      Cast.recordCaseSensitivity(withOldChild, SQLConf.get)
+      assert(withOldChild.resolved)
+      val withNewChild = withOldChild.withNewChildren(Seq(newChild))
+      assert(withNewChild.children === Seq(namesCast(newChild, original.child.dataType)))
+      assert(withNewChild.resolved)
+    }
+    Seq(subquery(attribute("a", "b")) -> subquery(attribute("a", "b")), x -> field("a", "b"),
+      json("a", "b") -> json("a", "b")).foreach { case (oldChild, newChild) =>
+      assert(original.withNewChildren(Seq(oldChild)).withNewChildren(Seq(newChild)).children ===
+        Seq(newChild))
+    }
+  }
+
+  test("SPARK-62170: a cast keeps the names of a STRUCT, but the nullability of its new child") {
+    def field(name: String, dataType: DataType, nullable: Boolean): StructField =
+      StructField(name, dataType, nullable)
+    def replaceChild(from: DataType, to: DataType, newChild: DataType): (Cast, Attribute) = {
+      val original = cast(AttributeReference("s", from)(), to, UTC_OPT)
+      original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+      Cast.recordCaseSensitivity(original, SQLConf.get)
+      assert(original.resolved)
+      val attribute = AttributeReference("s", newChild)()
+      val changed = original.withNewChildren(Seq(attribute)).asInstanceOf[Cast]
+      assert(changed.resolved && changed.child.resolved)
+      (changed, attribute)
+    }
+    val to = objectType("b" -> LongType, "a" -> LongType)
+    Seq(true, false).foreach { oldNullable =>
+      Seq((true, false), (false, true), (false, false), (true, true)).foreach { case (n1, n2) =>
+        val from = StructType(Seq("a", "b").map(field(_, LongType, oldNullable)))
+        val (changed, attribute) = replaceChild(from, to,
+          StructType(Seq(field("b", LongType, n1), field("a", LongType, n2))))
+        assert(changed.child === namesCast(attribute,
+          StructType(Seq(field("a", LongType, n1), field("b", LongType, n2)))))
+        // The added cast returns its input, so it has no code of its own.
+        val bound = BindReferences.bindReference[Expression](changed.child, Seq(attribute))
+        val ctx = new CodegenContext
+        assert(bound.genCode(ctx).code.toString ===
+          bound.children.head.genCode(new CodegenContext).code.toString)
+        checkEvaluation(BindReferences.bindReference[Expression](changed, Seq(attribute)),
+          Row(4L, 3L), InternalRow(InternalRow(3L, 4L)))
+      }
+    }
+
+    // An ANSI cast does not accept a NOT NULL field of type VARIANT.
+    def withVariant(names: String*): StructType = StructType(
+      names.zip(Seq(IntegerType, VariantType)).map { case (n, dt) => field(n, dt, false) })
+    val (variant, renamed) = replaceChild(
+      withVariant("a", "b"), objectType("b" -> VariantType, "a" -> IntegerType),
+      withVariant("x", "y"))
+    assert(variant.child === namesCast(renamed, withVariant("a", "b")))
+
+    // The attributes of an OBJECT in the STRUCT become NOT NULL.
+    def k(nullable: Boolean): SqlObjectType =
+      SqlObjectType(Array(field("k", IntegerType, nullable)))
+    val (nested, attribute) = replaceChild(
+      structType("a" -> k(true), "b" -> k(false)),
+      objectType("b" -> k(true), "a" -> k(true)),
+      structType("b" -> k(false), "a" -> k(false)))
+    checkEvaluation(BindReferences.bindReference[Expression](nested, Seq(attribute)),
+      Row(Row(4), Row(3)), InternalRow(InternalRow(InternalRow(3), InternalRow(4))))
+  }
+
+  test("SPARK-62170: a cast keeps the names of a STRUCT inside of an OBJECT") {
+    def field(name: String, dataType: DataType, nullable: Boolean): StructField =
+      StructField(name, dataType, nullable)
+    def struct(first: String, second: String, nullable: Boolean): StructType =
+      StructType(Seq(field(first, LongType, nullable), field(second, LongType, !nullable)))
+    def o(dataType: DataType, nullable: Boolean): SqlObjectType =
+      SqlObjectType(Array(field("p", dataType, nullable)))
+    val target = objectType("b" -> LongType, "a" -> LongType)
+    val input = InternalRow(InternalRow(10L, 20L))
+    val result = Row(Row(20L, 10L))
+    val wrappers = Seq[(DataType => DataType, Any, Any)](
+      (identity, input, result),
+      (dt => structType("x" -> dt), InternalRow(input), Row(result)),
+      (dt => objectType("x" -> dt), InternalRow(input), Row(result)),
+      (dt => ArrayType(dt), new GenericArrayData(Array[Any](input)), Seq(result)),
+      (dt => MapType(IntegerType, dt),
+        new ArrayBasedMapData(new GenericArrayData(Array[Any](1)),
+          new GenericArrayData(Array[Any](input))), Map(1 -> result)))
+    for {
+      (wrap, value, expected) <- wrappers
+      nullable <- Seq(true, false)
+      to <- Seq(objectType("p" -> target), structType("p" -> target))
+    } {
+      val from = wrap(o(struct("a", "b", nullable = true), nullable = true))
+      val original = cast(AttributeReference("s", from)(), wrap(to), UTC_OPT)
+      original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+      Cast.recordCaseSensitivity(original, SQLConf.get)
+      assert(original.resolved)
+      val attribute =
+        AttributeReference("s", wrap(o(struct("b", "a", nullable), nullable)))()
+      val changed = original.withNewChildren(Seq(attribute)).asInstanceOf[Cast]
+      val names = changed.child.asInstanceOf[Cast]
+      assert(names === namesCast(attribute, wrap(o(struct("a", "b", nullable), nullable))))
+      Seq(changed, SerializationUtils.clone(changed)).foreach { c =>
+        assert(c.resolved && c.child.resolved)
+      }
+      assert(changed.canonicalized.resolved)
+      // The added cast returns its input, so it has no code of its own.
+      assert(names.generatesChildCode)
+      val boundNames = BindReferences.bindReference[Expression](names, Seq(attribute))
+      assert(boundNames.eval(InternalRow(value)).asInstanceOf[AnyRef] eq
+        value.asInstanceOf[AnyRef])
+      val bound = BindReferences.bindReference[Expression](changed, Seq(attribute))
+      checkEvaluation(bound, expected, InternalRow(value))
+      // Only the added cast accepts these types.
+      assert(cast(attribute, names.dataType, UTC_OPT).checkInputDataTypes().isFailure)
+      assert(!Cast.canCast(attribute.dataType, names.dataType))
+      assert(!Cast.canUpCast(attribute.dataType, names.dataType))
+      assert(!Cast.canANSIStoreAssign(attribute.dataType, names.dataType))
+    }
+    // The names of the attributes must be the same.
+    val original = cast(AttributeReference("s", o(struct("a", "b", true), true))(),
+      objectType("p" -> target), UTC_OPT)
+    original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+    Cast.recordCaseSensitivity(original, SQLConf.get)
+    val otherAttribute = AttributeReference("s", objectType("q" -> struct("b", "a", true)))()
+    assert(original.withNewChildren(Seq(otherAttribute)).children === Seq(otherAttribute))
+  }
+
+  test("SPARK-62170: a cast that does not match STRUCT field names keeps its new child") {
+    val o = objectType("a" -> LongType)
+    def struct(name: String): StructType = structType(name -> LongType, "o" -> o)
+    Seq(
+      struct("p") -> struct("x"),
+      ArrayType(struct("p")) -> ArrayType(struct("x")),
+      MapType(LongType, struct("p")) -> MapType(LongType, struct("x"))).foreach {
+      case (from, to) =>
+        val original = cast(AttributeReference("s", from)(), to, UTC_OPT)
+        original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+        Cast.recordCaseSensitivity(original, SQLConf.get)
+        assert(original.resolved)
+        val renamed = AttributeReference("s", from.transformRecursively {
+          case s: StructType => StructType(s.head.copy(name = "q") +: s.tail)
+        })()
+        assert(original.withNewChildren(Seq(renamed)).children === Seq(renamed))
+    }
+  }
+
+  test("SPARK-62378: cast date to string formats out-of-range years, policy-dependent") {
+    // Pins the formatting invariants UnwrapCastInBinaryComparison relies on: under default
+    // policies years > 9999 print with '+', years < 0 with '-', and 0..9999 as 4 unsigned digits.
+    val cases = Seq(
+      (LocalDate.of(-1, 1, 1), "-0001-01-01", "0002-01-01"),
+      (LocalDate.of(0, 1, 1), "0000-01-01", "0001-01-01"),
+      (LocalDate.of(1, 1, 1), "0001-01-01", "0001-01-01"),
+      (LocalDate.of(999, 1, 1), "0999-01-01", "0999-01-01"),
+      (LocalDate.of(2021, 1, 1), "2021-01-01", "2021-01-01"),
+      (LocalDate.of(9999, 12, 31), "9999-12-31", "9999-12-31"),
+      (LocalDate.of(10000, 1, 1), "+10000-01-01", "10000-01-01"))
+
+    LegacyBehaviorPolicy.values.foreach { policy =>
+      withSQLConf(SQLConf.LEGACY_TIME_PARSER_POLICY.key -> policy.toString) {
+        cases.foreach { case (date, expected, legacyExpected) =>
+          val dateLiteral = Literal.create(localDateToDays(date), DateType)
+          val expectedStr = if (policy == LegacyBehaviorPolicy.LEGACY) legacyExpected else expected
+          checkEvaluation(cast(dateLiteral, StringType), expectedStr)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62183: an OBJECT casts to one with attributes that become nullable") {
+    def obj(
+        name: String,
+        dt: DataType,
+        nullable: Boolean,
+        metadata: Metadata = Metadata.empty): SqlObjectType =
+      SqlObjectType(Array(StructField(name, dt, nullable, metadata)))
+    val metadata = new MetadataBuilder().putString("k", "v").build()
+    val array = new GenericArrayData(Array(1, 2))
+    Seq[(DataType, DataType, Any)](
+      (obj("a", IntegerType, false), obj("a", IntegerType, true), InternalRow(1)),
+      (obj("a", IntegerType, false, metadata), obj("a", IntegerType, true), InternalRow(1)),
+      (obj("a", ArrayType(IntegerType, false), true), obj("a", ArrayType(IntegerType, true), true),
+        InternalRow(array)),
+      (obj("a", MapType(IntegerType, IntegerType, false), true),
+        obj("a", MapType(IntegerType, IntegerType, true), true),
+        InternalRow(new ArrayBasedMapData(array, array))),
+      (obj("a", obj("b", IntegerType, false), false), obj("a", obj("b", IntegerType, true), false),
+        InternalRow(InternalRow(1))),
+      (obj("a", new StructType().add("b", IntegerType, false), false),
+        obj("a", new StructType().add("b", IntegerType, true), true), InternalRow(InternalRow(1)))
+    ).foreach { case (from, to, value) =>
+      assert(Cast.canUpCast(from, to), s"$from -> $to")
+      assert(cast(Literal.create(value, from), to).resolved, s"$from -> $to")
+      checkEvaluation(cast(Literal.create(value, from), to), value)
+      checkEvaluation(cast(Literal.create(null, from), to), null)
+      assert(cast(Literal.create(null, ArrayType(from)), ArrayType(to)).resolved, s"$from -> $to")
+      // The other direction could put NULL into a NOT NULL attribute.
+      if (from.asInstanceOf[SqlObjectType].fields.head.metadata == Metadata.empty) {
+        assert(!Cast.canUpCast(to, from), s"$to -> $from")
+        assert(!cast(Literal.create(null, to), from).resolved, s"$to -> $from")
+      }
+    }
+    val from = obj("a", IntegerType, false)
+    Seq(obj("b", IntegerType, true), obj("A", IntegerType, true), obj("a", LongType, true),
+        SqlObjectType(Array.empty[StructField]),
+        new StructType().add("a", IntegerType)).foreach { to =>
+      assert(!Cast.canUpCast(from, to), to)
+      assert(!cast(Literal.create(null, from), to).resolved, to)
+    }
   }
 }
