@@ -22,7 +22,16 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.EXPR
-import org.apache.spark.sql.catalyst.analysis.{NamedRelation, ResolvedIdentifier, ResolvedNamespace, ResolvedPartitionSpec, ResolvedPersistentView, ResolvedTable, ResolvedTempView}
+import org.apache.spark.sql.catalyst.analysis.{
+  NamedRelation,
+  ResolvedBoundProcedure,
+  ResolvedIdentifier,
+  ResolvedNamespace,
+  ResolvedPartitionSpec,
+  ResolvedPersistentView,
+  ResolvedTable,
+  ResolvedTempView
+}
 import org.apache.spark.sql.catalyst.catalog.CatalogUtils
 import org.apache.spark.sql.catalyst.expressions
 import org.apache.spark.sql.catalyst.expressions.{And, Attribute, AttributeReference, AttributeSet, BloomFilterMightContain, Cast, DynamicPruning, DynamicPruningSubquery, Expression, ExpressionSet, InSet, NamedExpression, Not, Or, PredicateHelper, SubqueryExpression, V2ExpressionUtils}
@@ -34,7 +43,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.SCALAR_SUBQUERY
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, CharVarcharReadNormalization, CharVarcharUtils, GeneratedColumn, IdentityColumn, MetadataColumnHelper, ResolveDefaultColumns, ResolveTableConstraints, V2ExpressionBuilder, WriteDistributionAndOrdering}
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Dependency, DependencyList, Identifier, StagingTableCatalog, SupportsDeleteV2, SupportsNamespaces, SupportsPartitionManagement, SupportsWrite, TableCapability, TableCatalog, TableSummary, TruncatableTable, V1Table, V1View, ViewCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Dependency, DependencyList, Identifier, StagingTableCatalog, SupportsDeleteV2, SupportsNamespaces, SupportsPartitionManagement, SupportsWrite, TableCapability, TableCatalog, TableSummary, TruncatableTable, V1Table, V1View, V2TableUtil, ViewCatalog}
 import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.connector.catalog.index.SupportsIndex
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, FieldReference, GeneralScalarExpression, LiteralValue}
@@ -1044,6 +1053,19 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         userScope,
         systemScope,
         pattern) :: Nil
+
+    case c @ Call(ResolvedBoundProcedure(catalog, ident, procedure), args, _) if c.execute =>
+      CallExec.checkFoldable(procedure, args)
+      val name = V2TableUtil.toQualifiedName(catalog, ident)
+      CallExec(name, procedure, args, new CallExecutionResult) :: Nil
+
+    // An optimizer rule such as `ExtractPythonUDFs` can put an operator under a `Call` to evaluate
+    // an argument, which then reads that operator's output and does not fold. Invoking the
+    // procedure would ignore the operator, so such a `Call` cannot run even if its arguments fold.
+    case c: Call if c.execute =>
+      c.procedure.collectFirst { case ResolvedBoundProcedure(_, _, procedure) => procedure }
+        .foreach(CallExec.checkFoldable(_, c.args))
+      throw SparkException.internalError("Unexpected plan for optimized CALL statement")
 
     case c: Call =>
       ExplainOnlySparkPlan(c) :: Nil

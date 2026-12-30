@@ -269,6 +269,10 @@ object ValidateSubqueryExpression
         plan match {
           case _: Filter | _: SupportsSubquery | _: Join | _: AsOfJoin |
             _: Project | _: Aggregate | _: Window => // Ok
+          // With the legacy config, an uncorrelated EXISTS subquery in a CALL argument is
+          // accepted, as the optimizer rewrites it into a scalar subquery that it can fold.
+          case _: Call if expr.isInstanceOf[Exists] && !expr.isCorrelated &&
+              SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) => // Ok
           case _ =>
             expr.failAnalysis(
               errorClass =
