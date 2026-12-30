@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FUNC_ALIAS
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, ClusterBySpec}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AnyValue, First, Last}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.expressions.variant.{ObjectExtraction, VariantPathParser}
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
 import org.apache.spark.sql.catalyst.plans._
@@ -4275,16 +4276,22 @@ class AstBuilder extends DataTypeAstBuilder
    * Create a [[Cast]] expression.
    */
   override def visitCast(ctx: CastContext): Expression = withOrigin(ctx) {
-    val rawDataType = typedVisit[DataType](ctx.dataType())
+    val rawDataType = typedVisit[DataType](ctx.castTarget.dataType)
     val dataType = CharVarcharUtils.replaceCharVarcharWithStringForCast(rawDataType)
+    val modifier = Option.when(ctx.castTarget.ADD != null)(CastModifier.ADD_FIELDS)
+    if (modifier.isDefined && !dataType.isInstanceOf[SqlObjectType]) {
+      throw QueryParsingErrors.castModifierWithoutObjectError(
+        modifier.get.toString, rawDataType, ctx)
+    }
     ctx.name.getType match {
       case SqlBaseParser.CAST =>
-        val cast = Cast(expression(ctx.expression), dataType)
+        val cast = Cast(expression(ctx.expression), dataType, modifier = modifier)
         cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
         cast
 
       case SqlBaseParser.TRY_CAST =>
-        val cast = Cast(expression(ctx.expression), dataType, evalMode = EvalMode.TRY)
+        val cast = Cast(
+          expression(ctx.expression), dataType, evalMode = EvalMode.TRY, modifier = modifier)
         cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
         cast
     }
@@ -8453,9 +8460,13 @@ class AstBuilder extends DataTypeAstBuilder
     } else {
       val default = visitVariableDefaultExpression(ctx.variableDefaultExpression())
       dataTypeOpt.map { dt =>
-        val cast = Cast(default.child, dt)
-        cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
-        default.copy(child = cast)
+        val value = AssertNestedNotNull.assign(dt, path = Nil) { nullableType =>
+          val cast = Cast(default.child, nullableType)
+          // The analyzer adds the case sensitivity, see `Cast.recordCaseSensitivity`.
+          cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+          cast
+        }
+        default.copy(child = value)
       }.getOrElse(default)
     }
     CreateVariable(
@@ -8467,7 +8478,8 @@ class AstBuilder extends DataTypeAstBuilder
           withOrigin(identifierReference) { UnresolvedIdentifier(parts) })
       }.toSeq,
       defaultExpression,
-      ctx.REPLACE() != null
+      ctx.REPLACE() != null,
+      isTypeInferred = dataTypeOpt.isEmpty
     )
   }
 

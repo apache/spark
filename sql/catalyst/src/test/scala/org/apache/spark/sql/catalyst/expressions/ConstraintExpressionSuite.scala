@@ -73,16 +73,32 @@ class ConstraintExpressionSuite extends SparkFunSuite with ExpressionEvalHelper 
     }
   }
 
+  test("SPARK-63165: qualification of FILE functions in stored expressions") {
+    Seq("to_file", "try_to_file").foreach { name =>
+      Seq("true", "false").foreach { enabled =>
+        withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> enabled) {
+          val expr = CatalystSqlParser.parseExpression(s"$name(path)")
+          val names = StoredExpressionFunctions.qualifyBuiltinFunctions(expr)
+            .collect { case f: UnresolvedFunction => f.nameParts }
+          val expected = if (enabled == "true") Seq("system", "builtin", name) else Seq(name)
+          assert(names == Seq(expected))
+        }
+      }
+    }
+  }
+
   test("SPARK-62157: qualification of OBJECT constructors in stored expressions") {
     def functionNames(text: String): Seq[Seq[String]] =
       StoredExpressionFunctions.qualifyBuiltinFunctions(CatalystSqlParser.parseExpression(text))
         .collect { case f: UnresolvedFunction => f.nameParts }
 
-    val builtin = Seq("system", "builtin", "object")
-    Seq("true" -> builtin, "false" -> Seq("object")).foreach { case (enabled, expected) =>
+    val builtin = Seq("system", "builtin")
+    Seq("true" -> builtin, "false" -> Nil).foreach { case (enabled, qualifier) =>
       withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> enabled) {
-        assert(functionNames("object('a', c)") == Seq(expected))
-        assert(functionNames("object(c AS a)") == Seq(builtin))
+        assert(functionNames("object('a', c)") == Seq(qualifier :+ "object"))
+        assert(functionNames("object(c AS a)") == Seq(builtin :+ "object"))
+        assert(functionNames("object_append(o, 'k', c)") == Seq(qualifier :+ "object_append"))
+        assert(functionNames("object_delete(o, 'k')") == Seq(qualifier :+ "object_delete"))
       }
     }
   }

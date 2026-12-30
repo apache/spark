@@ -86,8 +86,9 @@ object ExtractPythonUDFFromLambda extends Rule[LogicalPlan] {
       // rewritable - has its entire nest rewritten in one action by `rewriteNest`. Handling the
       // nest atomically means a UDF in a nested lambda is never momentarily left as a free-variable
       // `PythonUDF` that downstream could not evaluate (SPARK-48706): the rule either rewrites a
-      // nest completely or leaves it untouched for `CheckAnalysis` to reject. The gate mirrors
-      // `CheckAnalysis` exactly, so analysis accepts precisely what this rewrites.
+      // nest completely or leaves it untouched for `CheckAnalysis` to reject. CheckAnalysis
+      // and ArrowEvalPythonExec handle legacy pandas conversion of UUID arguments. Do not
+      // read that setting here, since changing it must not leave an accepted call unlifted.
       plan.transformUpWithPruning(
         _.containsAllPatterns(PYTHON_UDF, HIGH_ORDER_FUNCTION)) {
         case p =>

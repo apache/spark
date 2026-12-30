@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.PythonUDF.{correctEvalType, isScalarPythonUDF}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression.hasCorrelatedSubquery
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.expressions.variant.CanonicalizeVariant
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, PhysicalOperation}
 import org.apache.spark.sql.catalyst.plans._
@@ -37,9 +38,9 @@ import org.apache.spark.sql.catalyst.trees.{AlwaysProcess, TreeNodeTag}
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.AUTO_GENERATED_ALIAS
+import org.apache.spark.sql.catalyst.util.{AUTO_GENERATED_ALIAS, TypeUtils, UnsafeRowUtils}
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.InferredFilter
 import org.apache.spark.sql.types._
@@ -821,7 +822,7 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
           if (!child.containsPattern(ALIAS)) {
             first = false
             child
-          } else if (protectOutput || (conf.unionIsResolvedWhenDuplicatesPerChildResolved &&
+          } else if (protectOutput || (u.requiresDistinctColumns &&
               hasDuplicateTopAlias(child))) {
             // An enclosing protected branch, or a branch whose top node re-aliases an attribute
             // it also outputs. Keep every alias, so the branch stays identical to its copies in
@@ -839,7 +840,7 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
             // child.
             val branchExcluded = excluded -- u.children.head.outputSet
             val newChild = removeRedundantAliases(child, branchExcluded, protectOutput)
-            if (conf.unionIsResolvedWhenDuplicatesPerChildResolved &&
+            if (u.requiresDistinctColumns &&
                 child.outputSet.size == child.output.size &&
                 newChild.outputSet.size < newChild.output.size) {
               // Stripping repeated an ExprId in the branch output, which would make the `Union`
@@ -1624,10 +1625,14 @@ object PushProjectionThroughUnion extends Rule[LogicalPlan] {
 
   /**
    * If [[SQLConf.UNION_IS_RESOLVED_WHEN_DUPLICATES_PER_CHILD_RESOLVED]] is true, [[Project]] can
-   * only be pushed down if there are no duplicate [[ExprId]]s in the project list.
+   * only be pushed down if there are no duplicate [[ExprId]]s in the project list. If it is false,
+   * this is only so if the new union has a column with an OBJECT, see
+   * [[Union.requiresDistinctColumns]].
    */
   def canPushProjectionThroughUnion(project: Project): Boolean = {
-    !conf.unionIsResolvedWhenDuplicatesPerChildResolved ||
+    def hasObjectColumn: Boolean = project.projectList.exists(
+      _.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+    (!conf.unionIsResolvedWhenDuplicatesPerChildResolved && !hasObjectColumn) ||
     project.outputSet.size == project.projectList.size
   }
 
@@ -3307,9 +3312,11 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
     // 1. All the expressions are part of window partitioning key. The expressions can be compound.
     // 2. Deterministic.
     // 3. Not throwable, if a predicate written before it stays up (see `splitPushable`).
+    // 4. Reads no partition column whose type holds an OBJECT and whose equal values can be
+    //    stored differently (see `pushablePartitionAttrs`).
     case filter @ Filter(condition, w: Window)
       if w.partitionSpec.forall(_.isInstanceOf[AttributeReference]) =>
-      val partitionAttrs = AttributeSet(w.partitionSpec.flatMap(_.references))
+      val partitionAttrs = pushablePartitionAttrs(w)
 
       val (pushDown, stayUp) = splitPushableConjuncts(condition) { cond =>
         cond.deterministic && cond.references.subsetOf(partitionAttrs)
@@ -3374,6 +3381,21 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       pushDownPredicate(filter, u.child, keepThrowableUp = canDropRows(u)) { predicate =>
         u.withNewChildren(Seq(Filter(predicate, u.child)))
       }
+  }
+
+  /**
+   * The columns that a condition may read to be moved below `window`: the partition columns,
+   * except those whose type holds an OBJECT, also as a user-defined type's storage, and also
+   * holds a FLOAT, a DOUBLE or a string with a non-binary collation anywhere in the type. Equal
+   * values of such a column can be stored differently, e.g. with `0.0` and `-0.0`, and a condition
+   * that tells them apart would remove only a part of a partition, which changes the results of
+   * the window functions for the other rows. Columns without an OBJECT, e.g. a DOUBLE, have the
+   * same problem, but conditions on them are moved as in released versions.
+   */
+  private[optimizer] def pushablePartitionAttrs(window: Window): AttributeSet = {
+    AttributeSet(window.partitionSpec.flatMap(_.references).filter { a =>
+      UnsafeRowUtils.equalValuesStoredAlike(a.dataType) || !TypeUtils.hasObjectType(a.dataType)
+    })
   }
 
   def canPushThrough(p: UnaryNode): Boolean = p match {
@@ -3843,7 +3865,7 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
         // inner when the filter rejects nulls. A semi or anti join outputs no lookup column.
         case LeftOuter | LeftSemi | LeftAnti => (Nil, Nil)
         case other =>
-          throw SparkException.internalError(s"Unexpected external lookup join type: $other")
+          throw QueryExecutionErrors.unexpectedExternalLookupJoinTypeError(other)
       }
       val pushed = leftFilterConditions ++ rightFilterConditionsToPush ++ newJoinConditions
       if (pushed.isEmpty) {
@@ -3870,7 +3892,7 @@ object PushPredicateThroughJoin extends Rule[LogicalPlan] with PredicateHelper {
         // fail, as ExprUtils.canEvaluateUnconditionally decides, and otherwise on the joined rows.
         case LeftOuter | LeftAnti => Nil
         case other =>
-          throw SparkException.internalError(s"Unexpected external lookup join type: $other")
+          throw QueryExecutionErrors.unexpectedExternalLookupJoinTypeError(other)
       }
       if (leftJoinConditionsToPush.isEmpty && rightJoinConditions.isEmpty) {
         j
@@ -4144,7 +4166,7 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
     // for the other evaluators on the driver, see LoadFileContent.readsFile.
     case Project(projectList, LocalRelation(output, data, isStreaming, stream))
         if !projectList.exists(hasUnevaluableExpr) &&
-          !projectList.exists(_.containsPattern(LOAD_FILE_CONTENT)) =>
+          !projectList.exists(LoadFileContent.readsFile) =>
       val freshProjectList = projectList.map(
         _.freshCopyIfContainsStatefulExpression().asInstanceOf[NamedExpression])
       val projection = new InterpretedMutableProjection(freshProjectList, output)
@@ -4162,7 +4184,7 @@ object ConvertToLocalRelation extends Rule[LogicalPlan] {
       LocalRelation(output, data.take(limit), isStreaming, stream)
 
     case Filter(condition, LocalRelation(output, data, isStreaming, stream))
-        if !hasUnevaluableExpr(condition) && !condition.containsPattern(LOAD_FILE_CONTENT) =>
+        if !hasUnevaluableExpr(condition) && !LoadFileContent.readsFile(condition) =>
       val freshCondition = condition.freshCopyIfContainsStatefulExpression()
       val predicate = Predicate.create(freshCondition, output)
       predicate.initialize(0)

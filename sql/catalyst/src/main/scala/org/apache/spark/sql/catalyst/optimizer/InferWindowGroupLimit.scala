@@ -72,7 +72,8 @@ import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
  * Elimination requires binary-stable `partitionSpec` keys: `WindowGroupLimitExec` groups by raw
  * `UnsafeRow` bytes, so non-binary-stable keys (e.g. collated strings) still need the kept
  * `Window`/`Filter` to re-merge equal keys. `FLOAT`/`DOUBLE` keys are safe because
- * `NormalizeFloatingNumbers` normalizes `-0.0` and NaNs earlier in the optimizer.
+ * `NormalizeFloatingNumbers` normalizes `-0.0` and NaNs earlier in the optimizer, except inside a
+ * user-defined type (see `UnsafeRowUtils.isBinaryStableWindowKey`).
  */
 object InferWindowGroupLimit extends Rule[LogicalPlan] with PredicateHelper {
 
@@ -229,7 +230,7 @@ object InferWindowGroupLimit extends Rule[LogicalPlan] with PredicateHelper {
           window.windowExpressions.length == 1 &&
           window.hint.isEmpty &&
           rankLikeFunction.isInstanceOf[RowNumber] &&
-          window.partitionSpec.forall(e => UnsafeRowUtils.isBinaryStable(e.dataType)) &&
+          window.partitionSpec.forall(e => UnsafeRowUtils.isBinaryStableWindowKey(e.dataType)) &&
           remainingConjuncts.forall(_.deterministic)
 
         if (canEliminate) {

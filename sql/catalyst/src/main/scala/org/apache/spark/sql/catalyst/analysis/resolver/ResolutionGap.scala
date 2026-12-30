@@ -47,9 +47,6 @@ object ResolutionGap {
       extends ResolutionGap("hidden columns referenced both inside and outside lambda functions")
   case object EnclosingCteReferencesInStarReplacements
       extends ResolutionGap("references to an enclosing CTE from a pipe SET or EVAL assignment")
-  case object CorrelatedPaddingOfSameTypedColumns
-      extends ResolutionGap("CHAR padding of correlated comparisons of columns of the same type " +
-        "whose padding refers to an outer column more than once")
 
   /** An operator that single-pass does not resolve, named by its class. */
   final case class UnsupportedOperator(operatorClass: Class[_])

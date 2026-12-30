@@ -136,7 +136,8 @@ object PushDownLeftSemiAntiJoin extends Rule[LogicalPlan]
     // LeftSemi/LeftAnti over Window
     case join @ Join(w: Window, rightOp, LeftSemiOrAnti(_), _, _)
         if w.partitionSpec.forall(_.isInstanceOf[AttributeReference]) =>
-      val partitionAttrs = AttributeSet(w.partitionSpec.flatMap(_.references)) ++ rightOp.outputSet
+      val partitionAttrs =
+        PushPredicateThroughNonJoin.pushablePartitionAttrs(w) ++ rightOp.outputSet
       pushDownJoin(join, _.references.subsetOf(partitionAttrs), _.reduce(And))
 
     // LeftSemi/LeftAnti over Union. Pushing a stream-stream join down plans one stateful join per

@@ -29,7 +29,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{LocalFileSystem, Path}
 import org.apache.parquet.io.ParquetDecodingException
 
-import org.apache.spark.{SparkException, SparkRuntimeException, SparkUnsupportedOperationException, SparkUpgradeException}
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable, SparkUnsupportedOperationException, SparkUpgradeException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.TestingUDT.{IntervalUDT, NullData, NullUDT}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GreaterThan, Literal}
@@ -37,9 +37,10 @@ import org.apache.spark.sql.catalyst.expressions.IntegralLiteralTestUtils.{negat
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{FileSourceScanLike, SimpleMode}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
-import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FilePartition}
+import org.apache.spark.sql.execution.datasources.{DataSourceUtils, FilePartition, LogicalRelation, VariantMetadata}
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, FileScan}
 import org.apache.spark.sql.execution.datasources.v2.orc.OrcScan
 import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetScan
@@ -1976,6 +1977,117 @@ class FileBasedDataSourceSuite extends SharedSparkSession
                 .option("timestampFormat", "yyyy-MM-dd'T'HH:mm:ss.SSSz").load(path),
               Seq(Row(1, null)),
               outsideSqlConfPropagation = false)
+          }
+        }
+      }
+    }
+  }
+
+  private def hasErrorCondition(e: Throwable, condition: String): Boolean =
+    Iterator.iterate(e)(_.getCause).takeWhile(_ != null).exists {
+      case s: SparkThrowable => s.getCondition == condition
+      case _ => false
+    }
+
+  test("SPARK-63228: ignoreCorruptFiles does not treat a value that a variant cast rejects " +
+      "as file corruption") {
+    val errors = Seq(
+      QueryExecutionErrors.invalidVariantCast("\"x\"", IntegerType),
+      QueryExecutionErrors.duplicateMapKeyFoundError("a"))
+    for {
+      error <- errors
+      e <- Seq(error, new ParquetDecodingException("wrapped", error))
+      skipUpgradeErrors <- Seq(false, true)
+    } {
+      assert(!DataSourceUtils.shouldIgnoreCorruptFileException(e, skipUpgradeErrors), e)
+    }
+    // Variant data that cannot be decoded still counts as corruption.
+    assert(DataSourceUtils.shouldIgnoreCorruptFileException(
+      QueryExecutionErrors.malformedVariant(), skipUpgradeErrors = false))
+  }
+
+  test("SPARK-63228: reading a variant value that a pushed-down cast rejects under " +
+      "ignoreCorruptFiles") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      // One file, in which only the row with id 5 holds a value that cannot be cast to int.
+      spark.range(0, 10, 1, 1)
+        .selectExpr("id", """parse_json(if(id = 5, '{"a":"x"}', '{"a":' || id || '}')) as v""")
+        .write.parquet(path)
+      for {
+        useV1SourceList <- Seq("parquet", "")
+        vectorized <- Seq("true", "false")
+      } {
+        withClue(s"V1 list '$useV1SourceList', vectorized $vectorized: ") {
+          // The reader raises the cast error only when the extraction is pushed into the scan
+          // and the error is not deferred.
+          withSQLConf(
+              SQLConf.USE_V1_SOURCE_LIST.key -> useV1SourceList,
+              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+              SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true",
+              SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false",
+              SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+            val df = spark.read.parquet(path)
+            val e = intercept[Exception] {
+              df.selectExpr("id", "variant_get(v, '$.a', 'int')").collect()
+            }
+            assert(hasErrorCondition(e, "INVALID_VARIANT_CAST"), e)
+            checkAnswer(
+              df.selectExpr("id", "try_variant_get(v, '$.a', 'int')"),
+              (0 until 10).map(i => Row(i.toLong, if (i == 5) null else i)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63228: reading a variant object whose keys a pushed-down cast to a map rejects " +
+      "under ignoreCorruptFiles") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      // One file, in which only the row with id 5 holds an object whose keys are equal under a
+      // case-insensitive collation. The variant is written unshredded, because the parquet-mr
+      // reader fails with MALFORMED_VARIANT on a shredded object whose field names differ only
+      // in case when `spark.sql.caseSensitive` is false.
+      withSQLConf(SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "false") {
+        spark.range(0, 10, 1, 1)
+          .selectExpr(
+            "id", """parse_json(if(id = 5, '{"a":1,"A":2}', '{"a":' || id || '}')) as v""")
+          .write.parquet(path)
+      }
+      val mapType = "map<string collate utf8_lcase, int>"
+      for (vectorized <- Seq("true", "false")) {
+        withClue(s"vectorized $vectorized: ") {
+          // Only the V1 scan evaluates a strict cast to a map that deduplicates its keys, and
+          // only when the cast error is not deferred.
+          withSQLConf(
+              SQLConf.USE_V1_SOURCE_LIST.key -> "parquet",
+              SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized,
+              SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true",
+              SQLConf.PUSH_VARIANT_INTO_SCAN_DEFER_CAST_ERROR.key -> "false",
+              SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION",
+              SQLConf.IGNORE_CORRUPT_FILES.key -> "true") {
+            val df = spark.read.parquet(path)
+            for (expr <- Seq(s"variant_get(v, '$$', '$mapType')", s"cast(v as $mapType)")) {
+              withClue(s"$expr: ") {
+                val strict = df.selectExpr("id", expr)
+                // The scan evaluates the cast: it reads `v` as a struct of the requested fields.
+                assert(strict.queryExecution.optimizedPlan.exists {
+                  case relation: LogicalRelation => relation.output.exists { a =>
+                    a.name == "v" && VariantMetadata.isVariantStruct(a.dataType)
+                  }
+                  case _ => false
+                })
+                val e = intercept[Exception](strict.collect())
+                assert(hasErrorCondition(e, "DUPLICATED_MAP_KEY"), e)
+              }
+            }
+            val allRows = (0 until 10).map { i =>
+              Row(i.toLong, if (i == 5) null else Map("a" -> i))
+            }
+            for (expr <- Seq(s"try_variant_get(v, '$$', '$mapType')", s"try_cast(v as $mapType)")) {
+              checkAnswer(df.selectExpr("id", expr), allRows)
+            }
           }
         }
       }

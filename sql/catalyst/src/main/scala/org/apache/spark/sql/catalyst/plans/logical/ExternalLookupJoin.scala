@@ -17,7 +17,6 @@
 
 package org.apache.spark.sql.catalyst.plans.logical
 
-import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSeq, AttributeSet,
   BinaryComparison, CurrentBatchTimestamp, EqualNullSafe, EqualTo, Expression, ExprId, ExprUtils,
   ExternalUserDefinedFunction, GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual,
@@ -28,6 +27,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{CURRENT_LIKE, EXTERNAL_L
   EXTERNAL_LOOKUP_JOIN, TreePattern}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.read.{ExternalLookupReaderFactory, Scan}
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, CharType, DataType,
   DateType, DecimalType, IntegerType, LongType, ShortType, StringType, TimestampNTZType,
@@ -122,7 +122,7 @@ case class ExternalLookupJoin(
     case Inner => left.output ++ right.output
     case LeftOuter => left.output ++ right.output.map(_.withNullability(true))
     case LeftSemi | LeftAnti => left.output
-    case other => throw SparkException.internalError(s"Unexpected external lookup join type $other")
+    case other => throw QueryExecutionErrors.unexpectedExternalLookupJoinTypeError(other)
   }
 
   // As an ordinary join's: a semi or anti join returns at most its stream rows, and the other join
@@ -419,7 +419,7 @@ case class PreparedExternalLookupJoin(
     case Inner => child.output ++ lookupOutput
     case LeftOuter => child.output ++ lookupOutput.map(_.withNullability(true))
     case LeftSemi | LeftAnti => child.output
-    case other => throw SparkException.internalError(s"Unexpected external lookup join type $other")
+    case other => throw QueryExecutionErrors.unexpectedExternalLookupJoinTypeError(other)
   }
 
   override def references: AttributeSet =
