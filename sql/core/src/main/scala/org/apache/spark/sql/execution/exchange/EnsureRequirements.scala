@@ -188,12 +188,22 @@ case class EnsureRequirements(
       // However this should be sufficient for now since in Spark nodes with multiple children
       // always have exactly 2 children.
 
+      // An empty keyed layout can pair with other children as they stand, but has no
+      // partition to receive shuffled rows. Check each member of a collection separately.
+      def servingMembers(spec: ShuffleSpec): Seq[ShuffleSpec] = {
+        flattenSpec(spec).filter(_.canCreatePartitioning).filter {
+          case keyed: KeyedShuffleSpec if keyed.numPartitions == 0 =>
+            specs.values.forall(keyed.isCompatibleWith)
+          case _ => true
+        }
+      }
+
       // Whether we should consider `spark.sql.shuffle.partitions` and ensure enough parallelism
       // during shuffle. To achieve a good trade-off between parallelism and shuffle cost, we only
       // consider the minimum parallelism iff ALL children need to be re-shuffled.
       //
       // A child needs to be re-shuffled iff either one of below is true:
-      //   1. It can't create partitioning by itself, i.e., `canCreatePartitioning` returns false
+      //   1. None of its members can serve as the layout
       //      (as for the case of `RangePartitioning`), therefore it needs to be re-shuffled
       //      according to other shuffle spec.
       //   2. It already has `ShuffleExchangeLike`, so we can re-use existing shuffle without
@@ -204,15 +214,10 @@ case class EnsureRequirements(
       // while `spark.sql.shuffle.partitions` is 10, we'll only re-shuffle the left side and make it
       // HashPartitioning(6).
       val shouldConsiderMinParallelism = specs.forall(p =>
-        !p._2.canCreatePartitioning || children(p._1).isInstanceOf[ShuffleExchangeLike]
+        servingMembers(p._2).isEmpty || children(p._1).isInstanceOf[ShuffleExchangeLike]
       )
-      // Choose all the specs that can be used to shuffle other children. For a collection only the
-      // members that can serve as the layout count, here and below. Any other member would build a
-      // partitioning its own child is not laid out on.
-      def servingMembers(spec: ShuffleSpec): Seq[ShuffleSpec] =
-        flattenSpec(spec).filter(_.canCreatePartitioning)
       val candidateSpecs = specs.filter { case (index, spec) =>
-        spec.canCreatePartitioning &&
+        servingMembers(spec).nonEmpty &&
           (!shouldConsiderMinParallelism ||
             children(index).outputPartitioning.numPartitions >= conf.defaultNumShufflePartitions)
       }
