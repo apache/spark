@@ -3779,7 +3779,7 @@ object functions {
    * Returns the current time at the start of query evaluation.
    *
    * @param precision
-   *   An integer literal in the range [0..6], indicating how many fractional digits of seconds to
+   *   An integer literal in the range [0..9], indicating how many fractional digits of seconds to
    *   include in the result. A column that evaluates to an integer. Must be a constant.
    * @return
    *   A time. Returns a column that evaluates to a time.
