@@ -329,9 +329,17 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   private[sql] def getRawType(dataType: => DataType, metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map { raw =>
       val dt = dataType
-      val parsed = parseRawType(quoteRawFieldNames(dt, raw))
-      mergeParsedRawType(dt, parsed)
+      mergeParsedRawType(dt, parseRawType(dt, raw))
     }
+  }
+
+  /**
+   * Parses a type string that was stored for a column of type `dataType`, quoting its struct
+   * field names against `dataType`. Unlike `getRawType(dataType, metadata)`, it keeps the leaf
+   * types as the parser reads them.
+   */
+  private[sql] def parseRawType(dataType: DataType, raw: String): DataType = {
+    parseRawType(quoteRawFieldNames(dataType, raw))
   }
 
   /**

@@ -663,7 +663,10 @@ object Union {
     val widest = if (notWidened || !distinct.forall(_.exists(hasVarchar))) {
       None
     } else {
-      widestVarcharType(distinct.flatten, merged.dataType, parsedTypes)
+      // Each declared type is parsed against the type of a child that declares it.
+      val declaredWithTypes = attrs.flatMap(a => getRawTypeString(a.metadata).map(_ -> a.dataType))
+        .distinctBy(_._1)
+      widestVarcharType(declaredWithTypes, merged.dataType, parsedTypes)
     }
     val builder = new MetadataBuilder().withMetadata(first)
       .remove(UNION_FIRST_SELECT_TYPE_METADATA_KEY)
@@ -704,19 +707,20 @@ object Union {
    * reads, such as spark.sql.timestampType, would avoid it.
    */
   private def widestVarcharType(
-      declared: Seq[String],
+      declared: Seq[(String, DataType)],
       outputType: DataType,
       parsedTypes: mutable.Map[String, Option[DataType]]): Option[DataType] = {
-    val plainLengths = declared.collect { case PLAIN_VARCHAR(n) => n.toInt }
+    val plainLengths = declared.collect { case (PLAIN_VARCHAR(n), _) => n.toInt }
     val widest = if (plainLengths.length == declared.length) {
       Some(VarcharType(plainLengths.max))
     } else {
-      val parsed = declared.map { t =>
+      val parsed = declared.map { case (t, dataType) =>
         parsedTypes.getOrElseUpdate(t, try {
-          Some(CharVarcharUtils.parseRawType(t))
+          // catalogString leaves struct field names unquoted, so they are quoted against the
+          // type of the child that declares the type.
+          Some(CharVarcharUtils.parseRawType(dataType, t))
         } catch {
-          // catalogString leaves struct field names unquoted, so names with special characters
-          // (for example `a.b`) cannot be parsed back.
+          // A declared type that does not match the type of its child.
           case _: ParseException => None
         })
       }
