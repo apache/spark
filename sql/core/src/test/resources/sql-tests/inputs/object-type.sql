@@ -437,6 +437,32 @@ SELECT o FROM object_groups GROUP BY o.a;
 -- ASSERT ERROR: a VARIANT attribute cannot be grouped.
 SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o;
 
+-- Set operations widen each attribute. It is nullable if it is nullable on either side.
+SELECT o, typeof(o) FROM (
+  SELECT object('a', 1, 'b', 2L) AS o UNION ALL SELECT object('a', 3L, 'b', NULL)) ORDER BY o;
+SELECT object('a', 1) AS o UNION SELECT object('a', 1L) UNION SELECT object('a', NULL);
+SELECT object('a', v) AS o FROM object_groups INTERSECT SELECT object('a', 1);
+SELECT object('a', 1) AS o INTERSECT ALL SELECT object('a', v) FROM object_groups;
+SELECT object('a', 1) AS o EXCEPT SELECT object('a', nullif(2L, 0L));
+SELECT object('a', v) AS o FROM object_groups EXCEPT ALL SELECT object('a', 1L);
+SELECT array(object('a', 1)) AS l, map('k', object('a', 1)) AS m, named_struct('o', object('a', 1)) AS s
+UNION ALL
+SELECT array(object('a', 2L)), map('k', object('a', NULL)), named_struct('o', object('a', 2L));
+SELECT typeof(o) FROM (SELECT object('A', 1) AS o UNION ALL SELECT object('a', 2L));
+WITH RECURSIVE r(o, n) AS (
+  SELECT object('a', 1), 1 UNION ALL
+  SELECT object('a', IF(o.a IS NULL, 7, NULL)), n + 1 FROM r WHERE n < 4) SELECT o FROM r;
+-- ASSERT ERROR: the names, order and number of the attributes must match.
+SELECT object('a', 1) UNION ALL SELECT object('b', 1);
+SELECT object('a', 1, 'b', 2) INTERSECT SELECT object('b', 2, 'a', 1);
+SELECT object('a', 1) EXCEPT SELECT object('a', 1, 'b', 2);
+-- ASSERT ERROR: an OBJECT is not converted to a STRUCT.
+SELECT object('a', 1) UNION ALL SELECT named_struct('a', 1);
+SET spark.sql.caseSensitive=true;
+-- ASSERT ERROR: the names differ in case.
+SELECT object('A', 1) UNION ALL SELECT object('a', 1);
+SET spark.sql.caseSensitive=false;
+
 -- PARTITION BY has the same groups as GROUP BY.
 SELECT o, v, count(*) OVER (PARTITION BY o), rank() OVER (PARTITION BY o ORDER BY v)
   FROM object_groups;
