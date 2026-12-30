@@ -240,9 +240,7 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
         SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectTailArrow")) {
           sendCollectedRows(collectTail.executeCollect())
         }
-      // With adaptive execution, the root CollectTailExec is wrapped. Running executeCollect on
-      // the wrapper reaches CollectTailExec.executeCollect, the driver-side tail as in classic
-      // Dataset.tail.
+      // AQE wraps the root CollectTailExec; collect it on the driver like the case above.
       case aqe: AdaptiveSparkPlanExec if aqe.inputPlan.isInstanceOf[CollectTailExec] =>
         SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectTailArrow")) {
           sendCollectedRows(aqe.executeCollect())
