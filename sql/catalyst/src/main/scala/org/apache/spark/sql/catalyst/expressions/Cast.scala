@@ -668,10 +668,12 @@ object Cast extends QueryErrorsBase {
    * can be built above the UNION.
    *
    * The names are kept by a cast to the type of the new child with other STRUCT field names, so it
-   * returns its input. It has the tags of a user CAST, as no other cast pairs the fields of a
-   * STRUCT inside of an OBJECT by position. The names of the OBJECT attributes are the same, so
-   * they are compared exactly. It uses the LEGACY mode, which is valid for any such type. An ANSI
-   * cast is not if a VARIANT field is NOT NULL.
+   * returns its input. It has the tags of a user CAST, as a cast without a tag only converts
+   * between OBJECT types whose field names are all the same, also inside of them, while the type
+   * check of a user CAST pairs the attributes of an OBJECT by name and the fields of a STRUCT by
+   * position. The names of the OBJECT attributes are the same, so they are compared exactly. It
+   * uses the LEGACY mode, which is valid for any such type. An ANSI cast is not if a VARIANT field
+   * is NOT NULL.
    */
   private def keepFieldNames(cast: Cast, newChild: Expression): Expression = {
     lazy val dataType = withFieldNames(newChild.dataType, cast.child.dataType)
