@@ -40,10 +40,14 @@ import org.apache.spark.api.python.{PythonFunction, PythonWorker, PythonWorkerFa
 import org.apache.spark.rdd.BlockRDD
 import org.apache.spark.sql.{DataFrame, ForeachWriter, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs, TestPythonUDF}
+import org.apache.spark.sql.catalyst.expressions.{JsonToStructs, Literal, ScalaUDF}
+import org.apache.spark.sql.catalyst.expressions.json.StructsToJsonEvaluator
+import org.apache.spark.sql.catalyst.expressions.objects.Invoke
 import org.apache.spark.sql.catalyst.optimizer.BuildRight
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, PartitionOffset, ReadLimit, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
+import org.apache.spark.sql.execution.GenerateExec
 import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceRDD, LowLatencyClock, LowLatencyReaderFactoryWrap, RealTimeBatchReaderWrap, RealTimeStreamScanExec, SupportsRealTimeBatchRead}
 import org.apache.spark.sql.execution.datasources.v2.python._
@@ -53,11 +57,11 @@ import org.apache.spark.sql.execution.streaming.RealTimeTrigger
 import org.apache.spark.sql.execution.streaming.checkpointing.{CommitLog, OffsetSeqLog}
 import org.apache.spark.sql.execution.streaming.runtime.{AsyncProgressTrackingMicroBatchExecution, StreamingQueryWrapper}
 import org.apache.spark.sql.execution.streaming.state.{FailureInjectionCheckpointFileManager, FailureInjectionFileSystem, RocksDBStateStoreProvider}
-import org.apache.spark.sql.functions.{broadcast, max}
+import org.apache.spark.sql.functions.{broadcast, concat, from_json, lit, max, struct, to_json, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener, StreamingQueryProgress, Trigger}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{ObjectType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.storage.{LogBlockType, PythonWorkerLogBlockId, PythonWorkerLogLine}
 import org.apache.spark.util.{Clock, CollectionAccumulator, ManualClock, SystemClock, UninterruptibleThread, Utils}
@@ -865,40 +869,59 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
             val factory = stream.createReaderFactory()
             val partitions = realTime.planInputPartitions(stream.initialOffset())
             val result = spark.sparkContext.parallelize(partitions.toSeq, 1).map { partition =>
-              val reader = factory.createReader(partition).asInstanceOf[SupportsRealTimeBatchRead]
-              val release = new File(releasePath)
-              val firstBatch = new CountDownLatch(1)
-              val fallback = new Thread(() => {
-                if (!firstBatch.await(10, TimeUnit.SECONDS)) release.createNewFile()
-              })
-              fallback.setDaemon(true)
-              fallback.start()
+              val previousClock = LowLatencyClock.getClock
+              LowLatencyClock.setClock(new ManualClock(0L))
               try {
-                val rows = Vector.newBuilder[Int]
-                val deadline = System.currentTimeMillis() + 1000L
-                (1 to 2).foreach { _ =>
-                  // A 2 ms window can end before its first poll; a skipped window reports
-                  // nothing, so retry it until the deadline.
-                  while (!reader.readNext(deadline)) {
-                    assert(!reader.hasPendingRecords)
-                    assert(reader.completedOffset.isEmpty)
-                    assert(System.currentTimeMillis() < deadline, "No row before the deadline")
+                val reader = factory.createReader(partition).asInstanceOf[SupportsRealTimeBatchRead]
+                val release = new File(releasePath)
+                val firstBatch = new CountDownLatch(1)
+                val fallback = new Thread(() => {
+                  if (!firstBatch.await(10, TimeUnit.SECONDS)) release.createNewFile()
+                })
+                var primaryError: Throwable = null
+                try {
+                  fallback.setDaemon(true)
+                  fallback.start()
+                  val rows = Vector.newBuilder[Int]
+                  val deadline = 1000L
+                  val watchdog = System.nanoTime() + 30.seconds.toNanos
+                  (1 to 2).foreach { _ =>
+                    // A 2 ms window can end before its first poll; a skipped window reports
+                    // nothing. Retry with a real watchdog independent of the admission clock.
+                    while (!reader.readNext(deadline)) {
+                      assert(!reader.hasPendingRecords)
+                      assert(reader.completedOffset.isEmpty)
+                      assert(System.nanoTime() < watchdog, "No row within 30 seconds")
+                    }
+                    rows += reader.get().getInt(0)
                   }
-                  rows += reader.get().getInt(0)
+                  assert(!release.exists(), "Two rows must arrive before releasing the third")
+                  firstBatch.countDown()
+                  release.createNewFile()
+                  while (reader.readNext(deadline)) rows += reader.get().getInt(0)
+                  (rows.result(),
+                    reader.completedOffset.get
+                      .asInstanceOf[PythonStreamingSourcePartitionOffset].json)
+                } catch {
+                  case error: Throwable =>
+                    primaryError = error
+                    throw error
+                } finally {
+                  var cleanupError = primaryError
+                  def cleanup(action: => Unit): Unit = {
+                    try action catch {
+                      case error: Throwable =>
+                        if (cleanupError == null) cleanupError = error
+                        else if (cleanupError ne error) cleanupError.addSuppressed(error)
+                    }
+                  }
+                  cleanup { firstBatch.countDown() }
+                  cleanup { release.createNewFile() }
+                  cleanup { fallback.join(10000) }
+                  cleanup { reader.close() }
+                  if (primaryError == null && cleanupError != null) throw cleanupError
                 }
-                assert(!release.exists(), "Two rows must arrive before releasing the third")
-                firstBatch.countDown()
-                release.createNewFile()
-                while (reader.readNext(deadline)) rows += reader.get().getInt(0)
-                (rows.result(),
-                  reader.completedOffset.get
-                    .asInstanceOf[PythonStreamingSourcePartitionOffset].json)
-              } finally {
-                firstBatch.countDown()
-                release.createNewFile()
-                fallback.join(10000)
-                reader.close()
-              }
+              } finally LowLatencyClock.setClock(previousClock)
             }.collect().head
             assert(result._1 == Vector(1, 2, 3))
             assert(parse(result._2) == parse("""{"partition":0,"offset":3}"""))
@@ -1164,6 +1187,117 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           }
         }
         query.exception.foreach(throw _)
+      }
+    }
+  }
+
+  Seq(
+    ("evaluates a Scala stateless UDF", "udf", Vector("a-2", "a-3", "a-4")),
+    ("round-trips JSON", "json", Vector("a-1", "a-2", "a-3")),
+    ("expands arrays", "explode", Vector("a-1", "a--1", "a-2", "a--2", "a-3", "a--3")))
+    .foreach { case (description, operation, expected) =>
+    test(s"Python real-time source $description") {
+      registerSource()
+      withSQLConf(
+        SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.PYTHON_SOURCE_REAL_TIME_MODE_MAX_BATCH_DELAY.key -> "0ms",
+        SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms",
+        SQLConf.STREAMING_ASYNC_PROGRESS_TRACKING_REAL_TIME_MODE_ENABLED_BY_DEFAULT.key ->
+          "false",
+        SQLConf.STREAMING_STOP_TIMEOUT.key -> "10s") {
+        withTempDir { directory =>
+          val checkpoint = new File(directory, "checkpoint").getCanonicalPath
+          val commits = new CommitLog(spark, new File(checkpoint, "commits").getCanonicalPath)
+          val offsets = new OffsetSeqLog(spark, new File(checkpoint, "offsets").getCanonicalPath)
+          val seen = spark.sparkContext.collectionAccumulator[String]
+          val input = spark.readStream.format(sourceName).option("end", 3)
+            .option("idleAfter", "true").load().selectExpr("'a' AS key", "id AS value")
+          val transformed = operation match {
+            case "udf" =>
+              val increment = udf((value: Int) => value + 1)
+              input.select($"key", increment($"value").as("value"))
+            case "json" =>
+              // Whitespace keeps the optimizer from removing the JSON round-trip.
+              val json = concat(lit(" "), to_json(struct($"key", $"value")))
+              input.select(from_json(json, StructType.fromDDL("key STRING, value INT"))
+                .as("parsed")).select("parsed.*")
+            case "explode" =>
+              input.selectExpr("key", "explode(array(value, -value)) AS value")
+          }
+          val frame = transformed.selectExpr("concat(key, '-', value) AS output")
+          val query = frame.writeStream.outputMode("update").option("mode", "atLeastOnce")
+            .option("checkpointLocation", checkpoint)
+            .foreach(new ForeachWriter[Row] {
+              override def open(partitionId: Long, epochId: Long): Boolean = true
+              override def process(row: Row): Unit = seen.add(row.getString(0))
+              override def close(errorOrNull: Throwable): Unit = {}
+            }).trigger(RealTimeTrigger("1 second")).start()
+          var primaryError: Throwable = null
+          try {
+            eventually(timeout(60.seconds)) {
+              assert(query.exception.isDefined || {
+                assert(seen.value.asScala.toVector.sorted == expected.sorted)
+                val progress = query.lastProgress
+                assert(progress != null)
+                assert(progress.sources.length == 1)
+                val expectedOffset = parse("""{"0":3}""")
+                assert(parse(progress.sources.head.endOffset) == expectedOffset)
+                val committedBatch = commits.getLatest().get._1
+                val committedOffsets = offsets.get(committedBatch).get.offsets
+                assert(committedOffsets.length == 1)
+                assert(committedOffsets.head.exists(o => parse(o.json()) == expectedOffset))
+                true
+              })
+            }
+            query.exception.foreach(throw _)
+            val plan = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
+              .lastExecution.executedPlan
+            info(s"Python $operation plan:\n${plan.treeString}")
+            info(s"Python $operation progress: ${query.lastProgress.json}")
+            val committedBatch = commits.getLatest().get._1
+            info(s"Python $operation committed batch $committedBatch offsets: " +
+              offsets.get(committedBatch).get.offsets.map(_.map(_.json())).mkString(","))
+            info(s"Python $operation rows: ${seen.value.asScala.toVector.sorted}")
+            val scans = plan.collect { case scan: RealTimeStreamScanExec => scan }
+            assert(scans.size == 1, plan.treeString)
+            assert(scans.head.stream.isInstanceOf[PythonMicroBatchStreamBase])
+            val expressions = plan.flatMap(_.expressions)
+            operation match {
+              case "udf" =>
+                assert(expressions.exists(_.exists(_.isInstanceOf[ScalaUDF])), plan.treeString)
+              case "json" =>
+                assert(expressions.exists(_.exists(_.isInstanceOf[JsonToStructs])), plan.treeString)
+                // StructsToJson is replaced with its evaluator before physical planning.
+                assert(expressions.exists(_.exists {
+                  case invoke: Invoke if invoke.functionName == "evaluate" =>
+                    invoke.targetObject match {
+                      case Literal(_: StructsToJsonEvaluator, ObjectType(evaluatorClass)) =>
+                        evaluatorClass == classOf[StructsToJsonEvaluator]
+                      case _ => false
+                    }
+                  case _ => false
+                }), plan.treeString)
+              case "explode" =>
+                assert(plan.exists(_.isInstanceOf[GenerateExec]), plan.treeString)
+            }
+          } catch {
+            case error: Throwable =>
+              primaryError = error
+              throw error
+          } finally {
+            try {
+              query.stop()
+              assert(!query.isActive)
+              assert(spark.streams.get(query.id) == null)
+            } catch {
+              case error: Throwable =>
+                if (primaryError == null) throw error
+                if (primaryError ne error) primaryError.addSuppressed(error)
+            }
+          }
+          query.exception.foreach(throw _)
+        }
       }
     }
   }
@@ -3497,17 +3631,32 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         val function = source.createPythonFunction(
           ds.getOrCreateDataSourceInPython(sourceName, options, Some(schema)).dataSource)
         val positions = spark.sparkContext.parallelize(pairs.toSeq, 1).map { pair =>
-          val reader = new PythonRealTimePartitionReaderFactory(
-            function, schema, 1, 0L, function.envVars.asScala.toMap, None)
-            .createReader(PythonRealTimeInputPartition(0, pair))
-            .asInstanceOf[SupportsRealTimeBatchRead]
+          val previousClock = LowLatencyClock.getClock
+          LowLatencyClock.setClock(new ManualClock(0L))
           try {
-            val start = reader.completedOffset
-            assert(!reader.readNext(LowLatencyClock.getTimeMillis() + 1000L))
-            val end = reader.completedOffset.get
-              .asInstanceOf[PythonStreamingSourcePartitionOffset].json
-            (start, end)
-          } finally reader.close()
+            val reader = new PythonRealTimePartitionReaderFactory(
+              function, schema, 1, 0L, function.envVars.asScala.toMap, None)
+              .createReader(PythonRealTimeInputPartition(0, pair))
+              .asInstanceOf[SupportsRealTimeBatchRead]
+            var primaryError: Throwable = null
+            try {
+              val start = reader.completedOffset
+              assert(!reader.readNext(1000L))
+              val end = reader.completedOffset.get
+                .asInstanceOf[PythonStreamingSourcePartitionOffset].json
+              (start, end)
+            } catch {
+              case error: Throwable =>
+                primaryError = error
+                throw error
+            } finally {
+              try reader.close() catch {
+                case error: Throwable =>
+                  if (primaryError == null) throw error
+                  if (primaryError ne error) primaryError.addSuppressed(error)
+              }
+            }
+          } finally LowLatencyClock.setClock(previousClock)
         }.collect()
         assert(positions.head._1.isEmpty)
         assert(parse(positions.head._2) == parse("""{"partition":0,"offset":null}"""))

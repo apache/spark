@@ -25,7 +25,7 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkException, TaskContext}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs}
 import org.apache.spark.sql.execution.datasources.v2.{LowLatencyClock, RealTimeBatchReaderWrap, SupportsRealTimeBatchRead}
 import org.apache.spark.sql.execution.datasources.v2.python._
@@ -33,7 +33,7 @@ import org.apache.spark.sql.execution.python.PythonDataSourceSuiteBase
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.util.{CollectionAccumulator, ThreadUtils}
+import org.apache.spark.util.{CollectionAccumulator, ManualClock, ThreadUtils, Utils}
 
 class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
   private val sourceName = "PythonFailureSource"
@@ -128,33 +128,39 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
   test("caught poll failures remain terminal on repeated reads and finalization") {
     val (factory, partition) = input("bad")
     val result = spark.sparkContext.parallelize(Seq(partition), 1).map { p =>
-      val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
-      def failure(deadlineMs: Long): SparkException = {
-        try {
-          reader.readNext(deadlineMs)
-          throw new IllegalStateException("Expected the source failure")
-        } catch {
-          case error: SparkException => error
-        }
-      }
+      val previousClock = LowLatencyClock.getClock
+      LowLatencyClock.setClock(new ManualClock(0L))
       try {
-        val first = failure(LowLatencyClock.getTimeMillis() + 1000L)
-        val repeated = failure(LowLatencyClock.getTimeMillis() + 1000L)
-        val expired = failure(Long.MinValue)
-        val finalization = try {
-          reader.stopPolling()
-          throw new IllegalStateException("Expected the source failure during finalization")
-        } catch {
-          case error: SparkException => error
+        val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+        def failure(deadlineMs: Long): SparkException = {
+          try {
+            reader.readNext(deadlineMs)
+            throw new IllegalStateException("Expected the source failure")
+          } catch {
+            case error: SparkException => error
+          }
         }
-        Seq(first, repeated, expired, finalization).foreach { error =>
-          assert(error.getCondition == "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR")
-          assert(error.getMessage.contains("wrong type"))
-          assert(error.getMessage.contains("Traceback"))
-          assert(!error.getMessage.contains("EOF"))
+        Utils.tryWithSafeFinally {
+          val first = failure(1000L)
+          val repeated = failure(1000L)
+          val expired = failure(Long.MinValue)
+          val finalization = try {
+            reader.stopPolling()
+            throw new IllegalStateException("Expected the source failure during finalization")
+          } catch {
+            case error: SparkException => error
+          }
+          Seq(first, repeated, expired, finalization).foreach { error =>
+            assert(error.getCondition == "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR")
+            assert(error.getMessage.contains("wrong type"))
+            assert(error.getMessage.contains("Traceback"))
+            assert(!error.getMessage.contains("EOF"))
+          }
+          (reader.completedOffset, first.getMessage)
+        } {
+          reader.close()
         }
-        (reader.completedOffset, first.getMessage)
-      } finally reader.close()
+      } finally LowLatencyClock.setClock(previousClock)
     }.collect().head
     assert(result._1.isEmpty)
     assert(result._2.contains("wrong type"))
@@ -166,10 +172,16 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
     val (factory, partition) = input("close")
     val failure = intercept[SparkException] {
       spark.sparkContext.parallelize(Seq(partition), 1).map { p =>
-        val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+        val previousClock = LowLatencyClock.getClock
+        LowLatencyClock.setClock(new ManualClock(0L))
         try {
-          while (reader.readNext(LowLatencyClock.getTimeMillis() + 1000L)) {}
-        } finally reader.close()
+          val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+          Utils.tryWithSafeFinally {
+            while (reader.readNext(1000L)) {}
+          } {
+            reader.close()
+          }
+        } finally LowLatencyClock.setClock(previousClock)
         1
       }.collect()
     }
@@ -182,11 +194,16 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
       val (factory, partition) = input("close_timeout", marker.getCanonicalPath)
       val error = intercept[SparkException] {
         spark.sparkContext.parallelize(Seq(partition), 1).map { p =>
-          val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+          val previousClock = LowLatencyClock.getClock
+          LowLatencyClock.setClock(new ManualClock(0L))
           try {
-            val deadline = LowLatencyClock.getTimeMillis() + 1000L
-            while (reader.readNext(deadline)) {}
-          } finally reader.close()
+            val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+            Utils.tryWithSafeFinally {
+              while (reader.readNext(1000L)) {}
+            } {
+              reader.close()
+            }
+          } finally LowLatencyClock.setClock(previousClock)
           1
         }.collect()
       }
@@ -213,7 +230,21 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
         sc.setJobGroup(group, group, interruptOnCancel = false)
         try {
           sc.parallelize(Seq(partition), 1).map { p =>
-            val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+            val previousClock = LowLatencyClock.getClock
+            var reader: SupportsRealTimeBatchRead = null
+            var wrapper: RealTimeBatchReaderWrap = null
+            // Keep the clock installed until the wrapper's pre-completion finalization finishes.
+            TaskContext.get().addTaskCompletionListener[Unit] { _ =>
+              try {
+                Utils.tryWithSafeFinally {
+                  if (wrapper != null) wrapper.close()
+                } {
+                  if (reader != null) reader.close()
+                }
+              } finally LowLatencyClock.setClock(previousClock)
+            }
+            LowLatencyClock.setClock(new ManualClock(0L))
+            reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
             val signaledReader = new SupportsRealTimeBatchRead {
               private var stopped = false
               override def partitionIndex: Int = reader.partitionIndex
@@ -231,8 +262,7 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
               }
               override def close(): Unit = reader.close()
             }
-            val wrapper = new RealTimeBatchReaderWrap(
-              signaledReader, LowLatencyClock.getTimeMillis() + 1000L, reports)
+            wrapper = new RealTimeBatchReaderWrap(signaledReader, 1000L, reports)
             assert(wrapper.next())
             wrapper.get().getInt(0)
           }.collect()
@@ -270,11 +300,22 @@ class PythonRealTimeFailureSuite extends PythonDataSourceSuiteBase {
           sc.setJobGroup(group, group, interruptOnCancel = true)
           try {
             sc.parallelize(Seq(partition), 1).map { p =>
-              val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
-              val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
-              val wrapper = new RealTimeBatchReaderWrap(
-                reader, LowLatencyClock.getTimeMillis() + 1000L, reports)
-              try wrapper.next() finally wrapper.close()
+              val previousClock = LowLatencyClock.getClock
+              LowLatencyClock.setClock(new ManualClock(0L))
+              try {
+                val reader = factory.createReader(p).asInstanceOf[SupportsRealTimeBatchRead]
+                Utils.tryWithSafeFinally {
+                  val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+                  val wrapper = new RealTimeBatchReaderWrap(reader, 1000L, reports)
+                  Utils.tryWithSafeFinally {
+                    wrapper.next()
+                  } {
+                    wrapper.close()
+                  }
+                } {
+                  reader.close()
+                }
+              } finally LowLatencyClock.setClock(previousClock)
             }.collect()
           } finally sc.clearJobGroup()
         }
