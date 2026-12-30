@@ -470,4 +470,54 @@ class PythonArrowOutputSuite extends SparkFunSuite {
       }
     }
   }
+
+  test("SPARK-63465: an OBJECT in the output of mapInArrow matches a declared STRUCT") {
+    def fields(aNullable: Boolean, names: String*): Array[StructField] =
+      names.map(name => StructField(name, LongType, name != "a" || aNullable)).toArray
+    def nested(dt: DataType): Seq[DataType] = Seq(
+      dt,
+      ArrayType(dt),
+      MapType(StringType, dt),
+      new StructType().add("x", dt))
+    def check(declared: DataType, actual: DataType): Unit =
+      PythonArrowOutput.checkMapOutputType("test", declared, actual)
+    def checkMismatch(declared: DataType, actual: DataType): Unit = checkError(
+      exception = intercept[SparkException](check(declared, actual)),
+      condition = "ARROW_TYPE_MISMATCH",
+      parameters = Map(
+        "operation" -> "test",
+        "outputTypes" -> declared.toString,
+        "actualDataTypes" -> actual.toString))
+
+    val nullable = fields(aNullable = true, "a", "b")
+    val notNull = fields(aNullable = false, "a", "b")
+    Seq((nullable, nullable), (nullable, notNull), (notNull, notNull)).foreach {
+      case (declared, actual) =>
+        nested(StructType(declared)).zip(nested(SqlObjectType(actual))).foreach {
+          case (withStruct, withObject) => check(withStruct, withObject)
+        }
+    }
+    // An OBJECT in an OBJECT.
+    check(
+      new StructType().add("x", StructType(nullable)),
+      SqlObjectType(Array(StructField("x", SqlObjectType(notNull)))))
+
+    Seq(
+      nullable -> fields(aNullable = true, "b", "a"),
+      nullable -> fields(aNullable = true, "a"),
+      nullable -> fields(aNullable = true, "a", "b", "c"),
+      notNull -> nullable).foreach { case (declared, actual) =>
+      nested(StructType(declared)).zip(nested(SqlObjectType(actual))).foreach {
+        case (withStruct, withObject) => checkMismatch(withStruct, withObject)
+      }
+    }
+
+    // The rule for a declared OBJECT does not change.
+    nested(SqlObjectType(nullable)).zip(nested(SqlObjectType(notNull))).foreach {
+      case (declared, actual) =>
+        check(declared, declared)
+        checkMismatch(declared, actual)
+    }
+    checkMismatch(SqlObjectType(nullable), StructType(nullable))
+  }
 }

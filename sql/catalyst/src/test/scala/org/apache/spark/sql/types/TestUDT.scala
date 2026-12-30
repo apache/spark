@@ -140,6 +140,8 @@ private[spark] class ExampleObjectUDT extends UserDefinedType[InternalRow] {
   override def sqlType: DataType =
     SqlObjectType(Array(StructField("x", IntegerType), StructField("d", DoubleType)))
 
+  override def pyUDT: String = "pyspark.testing.objects.ExampleObjectUDT"
+
   override def serialize(obj: InternalRow): InternalRow = obj
 
   override def deserialize(datum: Any): InternalRow = datum.asInstanceOf[InternalRow]
