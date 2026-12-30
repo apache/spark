@@ -908,9 +908,13 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
       GetMapValue(lit(map(int)), lit(long)), GetMapValue(Cast(lit(map(int)), map(long)), lit(long)))
     ruleTest(implicitTypeCastsRule,
       GetMapValue(lit(map(long)), lit(int)), GetMapValue(lit(map(long)), Cast(lit(int), long)))
+    // A difference only in nullability needs no cast.
     val nullable = obj(IntegerType, nullable = true)
-    ruleTest(implicitTypeCastsRule, GetMapValue(lit(map(int)), lit(nullable)),
-      GetMapValue(Cast(lit(map(int)), map(nullable)), lit(nullable)))
+    Seq(int -> nullable, nullable -> int).foreach { case (mapKey, key) =>
+      val lookup = GetMapValue(lit(map(mapKey)), lit(key))
+      ruleTest(implicitTypeCastsRule, lookup, lookup)
+      assert(lookup.checkInputDataTypes().isSuccess)
+    }
     // As for the array functions, the common type of INT and FLOAT is FLOAT in ANSI mode, too.
     val float = obj(FloatType)
     ruleTest(implicitTypeCastsRule, GetMapValue(lit(map(int)), lit(float)),
@@ -934,8 +938,6 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
     assert(In(lit(int), Seq(lit(nullableInt))).checkInputDataTypes().isSuccess)
     assert(In(lit(int), Seq(lit(long))).checkInputDataTypes().isFailure)
 
-    // The type of the result of some of these functions comes from the array alone, so a
-    // difference in nullability needs a cast, too.
     Seq[(Expression, Expression) => Expression](
       ArrayContains(_, _), ArrayPosition(_, _), ArrayRemove(_, _), ArrayAppend(_, _),
       ArrayPrepend(_, _), ArrayInsert(_, Literal(1), _, legacyNegativeIndex = false)
@@ -951,8 +953,12 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
         ruleTest(implicitTypeCastsRule,
           f(array(float), lit(integral)), f(array(float), Cast(lit(integral), float)))
       }
-      ruleTest(implicitTypeCastsRule, f(array(int), lit(nullableInt)),
-        f(Cast(array(int), ArrayType(nullableInt, false)), lit(nullableInt)))
+      // A difference only in nullability needs no cast, which would copy the array for each row.
+      Seq(int -> nullableInt, nullableInt -> int).foreach { case (element, value) =>
+        val differs = f(array(element), lit(value))
+        ruleTest(implicitTypeCastsRule, differs, differs)
+        assert(differs.checkInputDataTypes().isSuccess)
+      }
       val mismatch = f(array(int), lit(StructType(int.fields)))
       ruleTest(implicitTypeCastsRule, mismatch, mismatch)
       assert(mismatch.checkInputDataTypes().isFailure)

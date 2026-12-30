@@ -103,7 +103,8 @@ import org.apache.spark.sql.types.{
   TimestampType,
   TimestampTypeExpression,
   TimeType,
-  TypeCollection
+  TypeCollection,
+  UpCastRule
 }
 
 abstract class TypeCoercionHelper {
@@ -877,11 +878,16 @@ abstract class TypeCoercionHelper {
      * Functions such as `array_contains` expect the common type of their arguments. It is the one
      * that [[TypeCoercion]] finds, also in ANSI mode, because these functions compute it that way.
      * For an integral type and FLOAT, it is FLOAT, and not DOUBLE as in [[AnsiTypeCoercion]].
+     *
+     * As for a STRUCT, there is no cast if the argument only lacks NULLs that the expected type
+     * allows, because it would copy a whole array or map for each row. These functions compare
+     * OBJECT values null-safely, and the types of their results allow the NULLs of the other
+     * argument if the result can contain them.
      */
     private def castToExpectedObject(
         e: Expression,
         expected: AbstractDataType): Option[Expression] = expected match {
-      case dt: DataType if hasObject(dt) && !DataType.equalsIgnoreFieldMetadata(e.dataType, dt) &&
+      case dt: DataType if hasObject(dt) && !UpCastRule.onlyWidensNullability(e.dataType, dt) &&
           TypeCoercion.findWiderTypeWithoutStringPromotionForTwo(dt, e.dataType)
             .exists(DataType.equalsIgnoreFieldMetadata(_, dt)) =>
         Some(Cast.toCommonType(e, dt))

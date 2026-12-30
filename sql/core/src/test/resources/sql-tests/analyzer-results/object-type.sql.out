@@ -3190,7 +3190,7 @@ SELECT array_contains(array(object('a', 1)), object('a', 1L)),
   array_append(array(object('a', 1)), object('a', NULL)),
   array_insert(array(object('a', 1)), 1, object('a', 2L))
 -- !query analysis
-Project [array_contains(cast(array(object(a, 1)) as array<object<a:bigint>>), object(a, 1)) AS array_contains(array(object(a, 1)), object(a, 1))#x, array_position(cast(array(object(a, 1)) as array<object<a:bigint>>), object(a, 1)) AS array_position(array(object(a, 1)), object(a, 1))#xL, array_append(cast(array(object(a, 1)) as array<object<a:int>>), cast(object(a, null) as object<a:int>)) AS array_append(array(object(a, 1)), object(a, NULL))#x, array_insert(cast(array(object(a, 1)) as array<object<a:bigint>>), 1, object(a, 2), false) AS array_insert(array(object(a, 1)), 1, object(a, 2))#x]
+Project [array_contains(cast(array(object(a, 1)) as array<object<a:bigint>>), object(a, 1)) AS array_contains(array(object(a, 1)), object(a, 1))#x, array_position(cast(array(object(a, 1)) as array<object<a:bigint>>), object(a, 1)) AS array_position(array(object(a, 1)), object(a, 1))#xL, array_append(array(object(a, 1)), cast(object(a, null) as object<a:int>)) AS array_append(array(object(a, 1)), object(a, NULL))#x, array_insert(cast(array(object(a, 1)) as array<object<a:bigint>>), 1, object(a, 2), false) AS array_insert(array(object(a, 1)), 1, object(a, 2))#x]
 +- OneRowRelation
 
 

@@ -323,6 +323,44 @@ class SqlObjectCommonTypeSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-62177: array and map functions with attributes that differ only in nullability") {
+    // The attribute of `l` is NOT NULL. The one of `r` is NULL in the first row, where `l` has 0.
+    val (l, r) = ("object('a', id)", "object('a', nullif(id, 0L))")
+    val (notNull, nullable) = (a(LongType, nullable = false), a(LongType))
+    def check(expr: String, dataType: DataType, expected: Any*): Unit =
+      checkQuery(s"SELECT $expr FROM range(2)", dataType, expected: _*)
+    Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+      withEachAnalyzer {
+        withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString) {
+          Seq(l -> r, r -> l).foreach { case (x, y) =>
+            check(s"array_contains(array($x), $y)", BooleanType, false, true)
+            check(s"array_position(array($x), $y)", LongType, 0L, 1L)
+            check(s"arrays_overlap(array($x), array($y))", BooleanType, false, true)
+            check(s"size(array_intersect(array($x), array($y)))", IntegerType, 0, 1)
+            check(s"map_contains_key(map($x, 'v'), $y)", BooleanType, false, true)
+            check(s"element_at(map($x, 'v'), $y)", StringType, null, "v")
+            check(s"map($x, 'v')[$y]", StringType, null, "v")
+          }
+          // These return only elements of the first array.
+          val rest = ArrayType(notNull, containsNull = false)
+          check(s"array_remove(array($l), $r)", rest, Seq(Row(0L)), Seq())
+          check(s"array_except(array($l), array($r))", rest, Seq(Row(0L)), Seq())
+          // The results of these can hold the NULL.
+          check(s"array_append(array($l), $r)", ArrayType(nullable),
+            Seq(Row(0L), Row(null)), Seq(Row(1L), Row(1L)))
+          check(s"array_prepend(array($l), $r)", ArrayType(nullable),
+            Seq(Row(null), Row(0L)), Seq(Row(1L), Row(1L)))
+          check(s"array_insert(array($l), 1, $r)", ArrayType(nullable),
+            Seq(Row(null), Row(0L)), Seq(Row(1L), Row(1L)))
+          check(s"array_union(array($l), array($r))", ArrayType(nullable, containsNull = false),
+            Seq(Row(0L), Row(null)), Seq(Row(1L)))
+        }
+      }
+    }
+  }
+
   test("SPARK-62177: array and map functions with an integral attribute and a FLOAT one") {
     withEachAnalyzer {
       // The type of the result is nullable, as an insert after the end of the array adds NULLs.
