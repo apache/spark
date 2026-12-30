@@ -735,6 +735,16 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     )
   }
 
+  test("SPARK-59598: to_json fails on a null map key") {
+    val map = new ArrayBasedMapData(
+      new GenericArrayData(Array[Any](1, null)), new GenericArrayData(Array(10, 20)))
+    val input = Literal.create(map, MapType(IntegerType, IntegerType))
+    Seq("true", "false").foreach { sortKeys =>
+      checkErrorInExpression[SparkRuntimeException](
+        StructsToJson(Map("sortKeys" -> sortKeys), input), "NULL_MAP_KEY")
+    }
+  }
+
   test("to_json - array with maps") {
     val inputSchema = ArrayType(MapType(StringType, IntegerType))
     val input = new GenericArrayData(

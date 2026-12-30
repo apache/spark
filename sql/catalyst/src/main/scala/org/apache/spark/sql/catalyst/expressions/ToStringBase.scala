@@ -147,7 +147,12 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
           val valueArray = map.valueArray()
           val keyToUTF8String = castToString(kt)
           val valueToUTF8String = castToString(vt)
-          builder.append(keyToUTF8String(keyArray.get(0, kt)))
+          // A map read from a file can hold a null key.
+          if (keyArray.isNullAt(0)) {
+            if (nullString.nonEmpty) builder.append(nullString)
+          } else {
+            builder.append(keyToUTF8String(keyArray.get(0, kt)))
+          }
           builder.append(" ->")
           if (valueArray.isNullAt(0)) {
             if (nullString.nonEmpty) builder.append(" " + nullString)
@@ -157,8 +162,13 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
           }
           var i = 1
           while (i < map.numElements()) {
-            builder.append(", ")
-            builder.append(keyToUTF8String(keyArray.get(i, kt)))
+            builder.append(",")
+            if (keyArray.isNullAt(i)) {
+              if (nullString.nonEmpty) builder.append(" " + nullString)
+            } else {
+              builder.append(" ")
+              builder.append(keyToUTF8String(keyArray.get(i, kt)))
+            }
             builder.append(" ->")
             if (valueArray.isNullAt(i)) {
               if (nullString.nonEmpty) builder.append(" " + nullString)
@@ -470,7 +480,12 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
     code"""
        |$buffer.append("$leftBracket");
        |if ($map.numElements() > 0) {
-       |  $buffer.append($keyToStringFunc($getMapFirstKey));
+       |  // A map read from a file can hold a null key.
+       |  if ($map.keyArray().isNullAt(0)) {
+       |    ${appendNull(buffer, isFirstElement = true)}
+       |  } else {
+       |    $buffer.append($keyToStringFunc($getMapFirstKey));
+       |  }
        |  $buffer.append(" ->");
        |  if ($map.valueArray().isNullAt(0)) {
        |    ${appendNull(buffer, isFirstElement = false)}
@@ -479,8 +494,13 @@ trait ToStringBase { self: UnaryExpression with TimeZoneAwareExpression =>
        |    $buffer.append($valueToStringFunc($getMapFirstValue));
        |  }
        |  for (int $loopIndex = 1; $loopIndex < $map.numElements(); $loopIndex++) {
-       |    $buffer.append(", ");
-       |    $buffer.append($keyToStringFunc($getMapKeyArray));
+       |    $buffer.append(",");
+       |    if ($map.keyArray().isNullAt($loopIndex)) {
+       |      ${appendNull(buffer, isFirstElement = false)}
+       |    } else {
+       |      $buffer.append(" ");
+       |      $buffer.append($keyToStringFunc($getMapKeyArray));
+       |    }
        |    $buffer.append(" ->");
        |    if ($map.valueArray().isNullAt($loopIndex)) {
        |      ${appendNull(buffer, isFirstElement = false)}

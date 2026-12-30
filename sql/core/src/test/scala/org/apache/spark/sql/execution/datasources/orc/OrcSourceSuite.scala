@@ -25,7 +25,7 @@ import java.util.Locale
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FileSystem, Path}
-import org.apache.hadoop.hive.ql.exec.vector.TimestampColumnVector
+import org.apache.hadoop.hive.ql.exec.vector.{LongColumnVector, MapColumnVector, TimestampColumnVector}
 import org.apache.logging.log4j.Level
 import org.apache.orc.OrcConf.{COMPRESS, FORCE_POSITIONAL_EVOLUTION}
 import org.apache.orc.OrcFile
@@ -1181,6 +1181,56 @@ abstract class OrcSourceSuite extends OrcSuite with SharedSparkSession {
               checkAnswer(df2, df.collect().toSeq)
             }
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-59598: vectorized reader: map lookup skips a null key") {
+    withTempPath { dir =>
+      val outputFile = new Path(new File(dir, "part-00000.orc").getCanonicalPath)
+      val schema = TypeDescription.fromString("struct<id:bigint,m:map<int,int>>")
+      val writerOptions = OrcFile
+        .writerOptions(spark.sessionState.newHadoopConf())
+        .setSchema(schema)
+      // ORC allows a null map key. Write {null: 10, 1: 20} and {null: 10, 0: 99}.
+      Utils.tryWithResource(OrcFile.createWriter(outputFile, writerOptions)) { writer =>
+        val batch = schema.createRowBatch()
+        val ids = batch.cols(0).asInstanceOf[LongColumnVector]
+        val maps = batch.cols(1).asInstanceOf[MapColumnVector]
+        val keys = maps.keys.asInstanceOf[LongColumnVector]
+        val values = maps.values.asInstanceOf[LongColumnVector]
+        Seq(Seq(None -> 10L, Some(1L) -> 20L), Seq(None -> 10L, Some(0L) -> 99L))
+          .zipWithIndex.foreach { case (entries, row) =>
+            ids.vector(row) = row
+            maps.offsets(row) = maps.childCount
+            maps.lengths(row) = entries.size
+            entries.foreach { case (key, value) =>
+              key match {
+                case Some(k) => keys.vector(maps.childCount) = k
+                case None =>
+                  keys.noNulls = false
+                  keys.isNull(maps.childCount) = true
+              }
+              values.vector(maps.childCount) = value
+              maps.childCount += 1
+            }
+          }
+        batch.size = 2
+        writer.addRowBatch(batch)
+      }
+
+      // The vectorized reader stores 1 in the slot of a null integer key, so a lookup that
+      // read the slot without testing the null bit returned 10 for `m[1]` of row 0.
+      withSQLConf(
+          SQLConf.ORC_VECTORIZED_READER_ENABLED.key -> "true",
+          SQLConf.ORC_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true") {
+        val read = spark.read.orc(dir.getCanonicalPath)
+        // An exchange copies the map before the lookup.
+        Seq(read, read.repartition(2)).foreach { df =>
+          checkAnswer(
+            df.selectExpr("id", "m[0]", "m[1]"),
+            Seq(Row(0L, null, 20), Row(1L, 99, null)))
         }
       }
     }

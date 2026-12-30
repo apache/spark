@@ -22,7 +22,7 @@ import java.util.{Calendar, Locale, TimeZone}
 
 import org.scalatest.exceptions.TestFailedException
 
-import org.apache.spark.{SparkException, SparkFunSuite}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
@@ -329,6 +329,14 @@ class XmlExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(
       StructsToXml(Map.empty, Literal.create(input, inputSchema), UTC_OPT),
       output)
+  }
+
+  test("SPARK-59598: to_xml fails on a null map key") {
+    val schema = new StructType().add("m", MapType(IntegerType, IntegerType))
+    val map = new ArrayBasedMapData(
+      new GenericArrayData(Array[Any](1, null)), new GenericArrayData(Array(10, 20)))
+    checkErrorInExpression[SparkRuntimeException](
+      StructsToXml(Map.empty, Literal.create(InternalRow(map), schema), UTC_OPT), "NULL_MAP_KEY")
   }
 
   test("from_xml missing fields") {

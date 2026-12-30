@@ -21,13 +21,14 @@ import java.nio.ByteBuffer
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.YearUDT
-import org.apache.spark.sql.catalyst.expressions.SpecificInternalRow
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, ElementAt, GetMapValue, Literal, SpecificInternalRow}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.execution.columnar.{ColumnAccessor, ColumnDictionary}
 import org.apache.spark.sql.execution.columnar.compression.ColumnBuilderHelper
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
-import org.apache.spark.sql.vectorized.{ColumnarArray, ColumnarBatch, ColumnVector}
+import org.apache.spark.sql.vectorized.{ColumnarArray, ColumnarBatch, ColumnarMap, ColumnVector}
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String, VariantVal}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -120,6 +121,23 @@ class ColumnVectorSuite extends SparkFunSuite with SQLHelper {
     val array = new ColumnarArray(testVector, 0, 1)
     assert(array.isNullAt(0))
     assert(array.get(0, IntegerType) == null)
+  }
+
+  testVectors("SPARK-59598: interpreted map lookup skips a null key", 2, IntegerType) { keys =>
+    // {null: 10, 0: 99}, with 7 stored in the slot of the null key.
+    keys.putInt(0, 7)
+    keys.putNull(0)
+    keys.putInt(1, 0)
+    withVector(new OnHeapColumnVector(2, IntegerType)) { values =>
+      values.putInt(0, 10)
+      values.putInt(1, 99)
+      val m = BoundReference(0, MapType(IntegerType, IntegerType), nullable = true)
+      val row = InternalRow(new ColumnarMap(keys, values, 0, 2))
+      assert(GetMapValue(m, Literal(0)).eval(row) === 99)
+      assert(ElementAt(m, Literal(0)).eval(row) === 99)
+      assert(GetMapValue(m, Literal(7)).eval(row) === null)
+      assert(ElementAt(m, Literal(7)).eval(row) === null)
+    }
   }
 
   testVectors("SPARK-61500: ColumnarArray.get handles NullType", 1, NullType) { testVector =>

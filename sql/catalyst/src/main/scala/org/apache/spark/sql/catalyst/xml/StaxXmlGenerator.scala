@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.ToStringBase
 import org.apache.spark.sql.catalyst.util.{ArrayData, DateFormatter, DateTimeUtils, MapData, TimeFormatter, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.types._
 import org.apache.spark.types.variant.VariantUtil
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String, VariantVal}
@@ -265,6 +266,10 @@ class StaxXmlGenerator(
     // write attributes first
     Seq(true, false).foreach { writeAttribute =>
       (0 until map.numElements()).foreach { i =>
+        // A map read from a file can hold a null key, which has no element name.
+        if (keyArray.isNullAt(i)) {
+          throw QueryExecutionErrors.nullAsMapKeyNotAllowedError()
+        }
         val key = keyArray.get(i, mapType.keyType).toString
         val isAttribute = key.startsWith(options.attributePrefix) && key != options.valueTag
         if (writeAttribute == isAttribute) {

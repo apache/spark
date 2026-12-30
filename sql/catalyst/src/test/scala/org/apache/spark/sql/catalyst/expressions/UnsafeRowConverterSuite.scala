@@ -759,4 +759,41 @@ class UnsafeRowConverterSuite extends SparkFunSuite with Matchers with Expressio
     val result = unsafeStruct.getInt(0)
     assert(result == 2)
   }
+
+  testBothCodegenAndInterpreted("SPARK-59598: a null map key stays null") {
+    def project(keyType: DataType, keys: Any*): UnsafeMapData = {
+      val map = new ArrayBasedMapData(
+        new GenericArrayData(keys.toArray[Any]),
+        new GenericArrayData(keys.indices.toArray))
+      val projection = UnsafeProjection.create(Array[DataType](MapType(keyType, IntegerType)))
+      projection(InternalRow(map)).getMap(0)
+    }
+
+    Seq[(DataType, Any)](
+      BooleanType -> true,
+      ByteType -> 1.toByte,
+      ShortType -> 1.toShort,
+      IntegerType -> 1,
+      DateType -> 1,
+      LongType -> 1L,
+      FloatType -> 1.0f,
+      DoubleType -> 1.0d,
+      DecimalType(10, 2) -> Decimal(100, 10, 2),
+      DecimalType(38, 2) -> Decimal(BigDecimal(1), 38, 2),
+      StringType -> UTF8String.fromString("a"),
+      BinaryType -> Array[Byte](1),
+      ArrayType(IntegerType) -> new GenericArrayData(Array(1)),
+      new StructType().add("a", IntegerType) -> InternalRow(1)).foreach { case (keyType, key) =>
+      withClue(s"key type: $keyType") {
+        val keys = project(keyType, null, key).keyArray()
+        assert(keys.numElements() === 2)
+        assert(keys.isNullAt(0))
+        assert(!keys.isNullAt(1))
+      }
+    }
+
+    // A map without a null key is written as before.
+    assert(project(IntegerType, 1, 2).keyArray() ===
+      UnsafeArrayData.fromPrimitiveArray(Array(1, 2)))
+  }
 }

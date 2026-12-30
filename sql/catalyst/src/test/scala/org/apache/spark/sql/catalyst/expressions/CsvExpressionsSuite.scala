@@ -22,7 +22,7 @@ import java.util.{Calendar, Locale, TimeZone}
 
 import org.scalatest.exceptions.TestFailedException
 
-import org.apache.spark.{SparkException, SparkFunSuite}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util._
@@ -364,4 +364,13 @@ class CsvExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(structsToCsv.freshCopyIfContainsStatefulExpression() ne structsToCsv)
   }
 
+  test("SPARK-59598: to_csv fails on a null map key") {
+    val schema = new StructType().add("m", MapType(IntegerType, IntegerType))
+    Seq(Array[Any](null, 1), Array[Any](1, null)).foreach { keys =>
+      val map = new ArrayBasedMapData(
+        new GenericArrayData(keys), new GenericArrayData(Array(10, 20)))
+      checkErrorInExpression[SparkRuntimeException](
+        StructsToCsv(Map.empty, Literal.create(InternalRow(map), schema), UTC_OPT), "NULL_MAP_KEY")
+    }
+  }
 }
