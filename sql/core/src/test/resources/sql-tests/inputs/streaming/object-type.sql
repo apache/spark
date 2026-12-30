@@ -115,6 +115,24 @@ SELECT v, a, b, c, d FROM streaming_sql_golden_object_cast_sink ORDER BY v;
 
 DROP TABLE streaming_sql_golden_object_cast_sink;
 
+-- UNION ALL of OBJECT values that differ in nullability and in the type of an attribute.
+DROP TABLE IF EXISTS streaming_sql_golden_object_union_sink;
+CREATE TABLE streaming_sql_golden_object_union_sink (a BIGINT, shape STRING) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_union_flow AS
+INSERT INTO streaming_sql_golden_object_union_sink BY NAME
+SELECT o.a AS a, typeof(o) AS shape FROM (
+  SELECT object('a', coalesce(v, 0)) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source)
+  UNION ALL
+  SELECT object('a', nullif(v * 10L, 20L)) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source));
+
+REFRESH FLOW streaming_sql_golden_object_union_flow;
+SELECT a, shape FROM streaming_sql_golden_object_union_sink ORDER BY a;
+
+DROP TABLE streaming_sql_golden_object_union_sink;
+
 DROP TABLE streaming_sql_golden_object_eq_sink;
 DROP TABLE streaming_sql_golden_object_eqns_sink;
 

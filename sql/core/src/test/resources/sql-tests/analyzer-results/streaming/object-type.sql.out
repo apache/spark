@@ -392,6 +392,63 @@ DropTable false, false
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_union_sink
+-- !query analysis
+DropTable true, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_union_sink
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_union_sink (a BIGINT, shape STRING) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_golden_object_union_sink`, false
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_union_flow AS
+INSERT INTO streaming_sql_golden_object_union_sink BY NAME
+SELECT o.a AS a, typeof(o) AS shape FROM (
+  SELECT object('a', coalesce(v, 0)) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source)
+  UNION ALL
+  SELECT object('a', nullif(v * 10L, 20L)) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source))
+-- !query analysis
+~Project [o#x.a AS a#xL, typeof(o#x) AS shape#x]
++- ~SubqueryAlias __auto_generated_subquery_name
+   +- ~Union false, false
+      :- ~Project [cast(o#x as object<a:bigint>) AS o#x]
+      :  +- ~Project [object(a, coalesce(v#x, 0)) AS o#x]
+      :     +- ~SubqueryAlias spark_catalog.default.streaming_sql_golden_object_enabled_source
+      :        +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_golden_object_enabled_source], [v#x], name=<Unassigned>
+      +- ~Project [object(a, nullif((cast(v#x as bigint) * 10), 20)) AS o#x]
+         +- ~SubqueryAlias spark_catalog.default.streaming_sql_golden_object_enabled_source
+            +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_golden_object_enabled_source], [v#x], name=<Unassigned>
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_union_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT a, shape FROM streaming_sql_golden_object_union_sink ORDER BY a
+-- !query analysis
+Sort [a#xL ASC NULLS FIRST], true
++- Project [a#xL, shape#x]
+   +- SubqueryAlias spark_catalog.default.streaming_sql_golden_object_union_sink
+      +- Relation spark_catalog.default.streaming_sql_golden_object_union_sink[a#xL,shape#x] parquet
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_union_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_union_sink
+
+
+-- !query
 DROP TABLE streaming_sql_golden_object_eq_sink
 -- !query analysis
 DropTable false, false
