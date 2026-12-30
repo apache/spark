@@ -287,6 +287,27 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     )
   }
 
+  private object UnsupportedPythonUDFInLambda {
+    def unapply(expression: Expression): Option[(HigherOrderFunction, PythonUDF)] = {
+      expression match {
+        case hof: HigherOrderFunction if hof.resolved &&
+            hof.functions.exists(_.exists(_.isInstanceOf[PythonUDF])) &&
+            !PythonUDF.hasFreeLambdaVariable(hof) =>
+          val unsupported = if (!conf.pythonUDFInHigherOrderFunctionEnabled ||
+              !PythonUDF.canRewritePythonUDFInLambda(hof)) {
+            val udfs = hof.functions.flatMap(_.collect { case u: PythonUDF => u })
+            Some(udfs.find(!PythonUDF.isElementwiseRewritableUDF(_)).getOrElse(udfs.head))
+          } else if (conf.legacyPandasConversionUDF) {
+            PythonUDF.arrowUDFWithUuidInput(hof.functions)
+          } else {
+            None
+          }
+          unsupported.map(hof -> _)
+        case _ => None
+      }
+    }
+  }
+
   private object ResolvedHigherOrderFunctionWithExternalUDF {
     def unapply(expression: Expression): Option[(HigherOrderFunction, Expression)] = {
       expression match {
@@ -454,6 +475,15 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
     // We transform up and order the rules so as to catch the first possible failure instead
     // of the result of cascading resolution failures.
     plan.foreachUp {
+      // A runnable CALL must be the root of its plan: its columns are known only after it runs,
+      // so an operator above it would be resolved against no columns. A staged CALL, as under
+      // EXPLAIN, does not run and may be nested. `checkSubqueryExpression` rejects a runnable
+      // CALL that is the plan of a subquery expression. With the legacy config
+      // `spark.sql.legacy.runCallDuringAnalysis`, the analysis runs a CALL and replaces it with
+      // its result.
+      case c: Call if (c ne plan) && c.execute && !runsCallDuringAnalysis =>
+        throw QueryCompilationErrors.nestedCallError(c.origin)
+
       case p if p.analyzed => // Skip already analyzed sub-plans
 
       case leaf: LeafNode
@@ -630,19 +660,13 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           // (a UDF in a nested lambda is lifted out one level at a time), and a root's
           // `functions.exists` sees UDFs at every depth, so firing on inner HOFs too would
           // double-report and reject nests the rule actually handles.
-          case hof: HigherOrderFunction
-              if hof.resolved && hof.functions
-                .exists(_.exists(_.isInstanceOf[PythonUDF])) &&
-                !PythonUDF.hasFreeLambdaVariable(hof) &&
-                !(conf.pythonUDFInHigherOrderFunctionEnabled &&
-                  PythonUDF.canRewritePythonUDFInLambda(hof)) =>
-            // Name the offending UDF: the first one of an unsupported eval type if any (e.g. a
-            // pandas UDF), otherwise the first Python UDF in the lambdas.
-            val udfs = hof.functions.flatMap(_.collect { case u: PythonUDF => u })
-            val u = udfs.find(!PythonUDF.isElementwiseRewritableUDF(_)).getOrElse(udfs.head)
-            hof.failAnalysis(
-              errorClass = "UNSUPPORTED_FEATURE.LAMBDA_FUNCTION_WITH_PYTHON_UDF",
-              messageParameters = Map("funcName" -> toSQLExpr(u)))
+          //
+          // When spark.sql.legacy.execution.pythonUDF.pandas.conversion.enabled is on, analysis
+          // also rejects Arrow-optimized UDFs with UUID arguments even though the rule can lift
+          // them. The legacy pandas conversion can turn UUIDs into bytes. ArrowEvalPythonExec
+          // checks the setting again in the configuration it sends to the Python worker.
+          case UnsupportedPythonUDFInLambda(hof, udf) =>
+            throw QueryCompilationErrors.pythonUDFInLambdaError(udf, hof.origin)
 
           case ResolvedHigherOrderFunctionWithExternalUDF(hof, udf) =>
             hof.failAnalysis(
@@ -1192,10 +1216,14 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             }
             // Reject a subquery in an argument: pass the value directly instead. Whether such an
             // argument could be invoked would otherwise depend on the optimizer rewriting it, e.g.
-            // folding a one-row scalar subquery into a literal. `InvokeProcedures` leaves such a
-            // `Call` for this check, so it fails before the procedure runs and also when it would
-            // not run, as for `EXPLAIN CALL`. The checks of the subquery itself run before it.
-            // The legacy config keeps accepting such an argument.
+            // folding a one-row scalar subquery into a literal. A `Call` runs after the analysis,
+            // so this fails before the procedure runs, and also when it would not run, as for
+            // `EXPLAIN CALL`. Under `spark.sql.legacy.runCallDuringAnalysis`, `InvokeProcedures`
+            // runs a CALL during analysis, but leaves a `Call` with such an argument for this
+            // check. The checks of the subquery itself run before it. The legacy config
+            // `spark.sql.legacy.allowSubqueryInCallArguments` keeps accepting such an argument,
+            // which must then fold: the planner checks it before `CallExec` runs, and
+            // `InvokeProcedures` before it invokes the procedure.
             c.procedure match {
               case ResolvedBoundProcedure(_, _, procedure)
                   if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>
@@ -1432,7 +1460,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
    * they were analyzed.
    */
   /**
-   * Checks for disabled FILE and VECTOR types in Python function results, including the rows
+   * Checks for disabled FILE, VECTOR and UUID types in Python function results, including the rows
    * returned by map and grouped functions, the buffer schema of a Python aggregator, and the
    * element schema of a Python UDTF. Check during analysis so the session analyzing the query
    * supplies the settings, regardless of where the function call was built. As in `checkAnalysis0`,
@@ -1453,7 +1481,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       operator.children.foreach(check)
     }
     if (plan.containsAnyPattern(PYTHON_UDF, GENERATOR) &&
-        (!conf.isFileTypeEnabled || !conf.isVectorTypeEnabled)) {
+        (!conf.isFileTypeEnabled || !conf.isVectorTypeEnabled || !conf.isUuidTypeEnabled)) {
       check(plan)
     }
   }
@@ -1488,8 +1516,16 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       plan.failAnalysis("INVALID_SUBQUERY_EXPRESSION.STREAMING_QUERY", Map.empty)
     }
     checkAnalysis0(expr.plan)
+    expr.plan match {
+      case c: Call if c.execute && !runsCallDuringAnalysis =>
+        throw QueryCompilationErrors.nestedCallError(c.origin)
+      case _ =>
+    }
     ValidateSubqueryExpression(plan, expr)
   }
+
+  private def runsCallDuringAnalysis: Boolean =
+    SQLConf.get.getConf(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS)
 
   /**
    * Validate that collected metrics names are unique. The same name cannot be used for metrics

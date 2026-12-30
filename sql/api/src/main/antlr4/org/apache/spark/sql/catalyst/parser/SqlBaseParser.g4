@@ -71,13 +71,6 @@ options { tokenVocab = SqlBaseLexer; }
   public boolean vector_type_enabled = false;
 
   /**
-   * When true, optional references (`x?`) are enabled: the parser gets a
-   * QUESTION_WITH_OPTIONAL_REFERENCES token for a `?` that directly follows a name, see
-   * `AbstractParser.markOptionalReferenceMarkers`.
-   */
-  public boolean optional_references_enabled = false;
-
-  /**
    * Checks if the next token after PIPE can start an operator pipe right side.
    * This disambiguates between bitwise OR (|) in expressions and pipe operator (|) in queries.
    * Used to maintain backwards compatibility when allowing both | and |> as pipe operators.

@@ -75,6 +75,9 @@ private class AggregatedDialect(dialects: List[JdbcDialect])
     if (declined) None else compileExpression(expr)
   }
 
+  override private[jdbc] def parsesSparkCollatedStringTypeNames: Boolean =
+    dialects.exists(_.parsesSparkCollatedStringTypeNames)
+
   override def quoteIdentifier(colName: String): String = {
     dialects.head.quoteIdentifier(colName)
   }

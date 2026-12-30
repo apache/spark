@@ -307,7 +307,7 @@ case class StructsToXml(
     child.dataType match {
       // The XML writer cannot render a UUID value yet: an attribute would get a byte array's JVM
       // identity, so reject UUID anywhere in the input.
-      case dt if dt.existsRecursively(_.isInstanceOf[UuidType]) => DataTypeMismatch(
+      case dt if containsUuid(dt) => DataTypeMismatch(
         errorSubClass = "UNSUPPORTED_INPUT_TYPE",
         messageParameters = Map(
           "functionName" -> toSQLId(prettyName),

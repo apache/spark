@@ -1764,7 +1764,7 @@ object JsonArray {
    */
   def containsUnsupportedJsonType(dt: DataType): Boolean = dt match {
     case _: GeometryType | _: GeographyType => true
-    case st: StructType => st.exists(f => containsUnsupportedJsonType(f.dataType))
+    case StructLike(fields) => fields.exists(f => containsUnsupportedJsonType(f.dataType))
     case at: ArrayType => containsUnsupportedJsonType(at.elementType)
     case mt: MapType => containsUnsupportedJsonType(mt.valueType)
     case udt: UserDefinedType[_] => containsUnsupportedJsonType(udt.sqlType)
@@ -2112,8 +2112,8 @@ object JsonExistsExpressionBuilder extends JsonPathExpressionBuilder {
 }
 
 /**
- * Converts a JSON input string to a [[StructType]], [[ArrayType]], [[MapType]] or [[VariantType]]
- * with the specified schema.
+ * Converts a JSON input string to a [[StructType]], [[SqlObjectType]], [[ArrayType]], [[MapType]]
+ * or [[VariantType]] with the specified schema.
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
@@ -2201,7 +2201,7 @@ case class JsonToStructs(
         "the from_json function")
     }
     nullableSchema match {
-      case _: StructType | _: ArrayType | _: MapType | _: VariantType =>
+      case _: StructType | _: SqlObjectType | _: ArrayType | _: MapType | _: VariantType =>
         val checkResult = ExprUtils.checkJsonSchema(nullableSchema)
         if (checkResult.isFailure) checkResult else super.checkInputDataTypes()
       case _ =>
@@ -2250,7 +2250,8 @@ object JsonToStructs {
 }
 
 /**
- * Converts a [[StructType]], [[ArrayType]] or [[MapType]] to a JSON output string.
+ * Converts a [[StructType]], [[SqlObjectType]], [[ArrayType]], [[MapType]] or [[VariantType]] to a
+ * JSON output string.
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
@@ -2258,7 +2259,7 @@ object JsonToStructs {
   arguments = """
     Arguments:
       * expr - The struct value to convert to a JSON string.
-        An expression that evaluates to a struct, array, map, or variant.
+        An expression that evaluates to a struct, object, array, map, or variant.
       * options - Options controlling how the JSON string is produced.
         An expression that evaluates to a map. Must be a constant.
   """,
@@ -2313,7 +2314,7 @@ case class StructsToJson(
   private lazy val inputSchema = child.dataType
 
   override def checkInputDataTypes(): TypeCheckResult = inputSchema match {
-    case dt @ (_: StructType | _: MapType | _: ArrayType | _: VariantType) =>
+    case dt @ (_: StructType | _: SqlObjectType | _: MapType | _: ArrayType | _: VariantType) =>
       JacksonUtils.verifyType(prettyName, dt)
     case _ =>
       DataTypeMismatch(
@@ -2889,7 +2890,7 @@ object JsonObjectExpr {
    */
   def containsUnsupportedJsonType(dt: DataType): Boolean = dt match {
     case _: GeometryType | _: GeographyType => true
-    case st: StructType => st.exists(f => containsUnsupportedJsonType(f.dataType))
+    case StructLike(fields) => fields.exists(f => containsUnsupportedJsonType(f.dataType))
     case at: ArrayType => containsUnsupportedJsonType(at.elementType)
     case mt: MapType => containsUnsupportedJsonType(mt.valueType)
     case udt: UserDefinedType[_] => containsUnsupportedJsonType(udt.sqlType)

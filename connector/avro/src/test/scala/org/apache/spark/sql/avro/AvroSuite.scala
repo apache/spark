@@ -4199,6 +4199,30 @@ class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
       .sparkConf
       .set(SQLConf.USE_V1_SOURCE_LIST, "")
 
+  test("SPARK-62609: Avro V2 keeps null checks but skips UUID UDT comparisons") {
+    import org.apache.spark.sql.catalyst.expressions.UuidAsStringTestUDT
+    import org.apache.spark.sql.execution.datasources.InMemoryFileIndex
+    import org.apache.spark.sql.util.CaseInsensitiveStringMap
+    import org.apache.spark.sql.v2.avro.AvroScanBuilder
+
+    val schema = new StructType().add("id", new UuidAsStringTestUDT).add("n", IntegerType)
+    val index = new InMemoryFileIndex(spark, Seq.empty, Map.empty, Some(schema))
+    val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    val eq = sources.EqualTo("id", id)
+    val in = sources.In("id", Array[Any](id))
+    val nulls = sources.Or(sources.IsNull("id"), sources.IsNotNull("n"))
+    val mixed = sources.Or(eq, sources.IsNull("n"))
+    for (enabled <- Seq("false", "true")) {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> enabled,
+          SQLConf.AVRO_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+        val options = CaseInsensitiveStringMap.empty()
+        val builder = AvroScanBuilder(spark, index, schema, schema, options)
+        assert(builder.pushDataFilters(Array(eq, in, nulls, mixed)).toSeq == Seq(nulls))
+      }
+    }
+  }
+
   test("SPARK-59108: two positional reads of different columns share one widened scan") {
     // SPARK-57205 withheld SCAN_MERGING from AvroTable under this option, so the two subqueries
     // used to keep their own scans. The table declares it now, they share one, and the values are

@@ -77,11 +77,17 @@ case class KnownVariantCanonicalized(child: Expression) extends TaggingExpressio
  * Holds a `With` through which a row value comparison reads its nondeterministic fields (see
  * `RowValueComparison`): the `With` that replaces an ordering, or the `With` around the equality of
  * a pair of `=` and `<>`. `RewriteWithExpression` leaves every `With` in it where it is, so each of
- * those fields is read at most once, and only when the comparison reaches it. As a node of the
- * expression tree, the mark stays with the `With` through every rule that keeps the comparison,
- * also one that rebuilds the `With` without its tree-node tags. Its SQL is that of the ordering or
- * equality the `With` holds, so that a generated name shows it, with references that show the
- * fields they read (see `usePrettyExpression`).
+ * those fields is read at most once, and only when the comparison reaches it.
+ *
+ * As a node of the expression tree, the mark stays with the `With` through every rule that keeps
+ * the comparison, also one that rebuilds the `With` without its tree-node tags. In a row value
+ * comparison, its SQL is that of the ordering or equality the `With` holds, so that a generated
+ * name shows it, with references that show the fields they read (see `usePrettyExpression`).
+ *
+ * `object_append`, `object_delete` and `object_pick` also use it, to read their input where the
+ * call is evaluated: once per element in a lambda (see `forInput` for which inputs are marked). The
+ * name of such a call comes from `ObjectAppend`, `ObjectDelete` or `ObjectPick`, whose replacement
+ * holds the mark.
  */
 case class RowValueReadInPlace(child: Expression) extends TaggingExpression {
   override def sql: String = child match {
@@ -91,4 +97,27 @@ case class RowValueReadInPlace(child: Expression) extends TaggingExpression {
 
   override protected def withNewChildInternal(newChild: Expression): RowValueReadInPlace =
     copy(child = newChild)
+}
+
+object RowValueReadInPlace {
+  /**
+   * Marks `replacement`, the `With` through which a function reads `input`, if the input must be
+   * read in place. `RewriteWithExpression` moves the definition of an unmarked `With` out of a
+   * lambda, or copies one that reads the variable of the lambda into each reference. Neither is
+   * right for a nondeterministic input. A copy also evaluates a deterministic input once per
+   * reference, unless it is only the variable. Other inputs keep the plan of an unmarked `With`,
+   * also one whose only lambda variables are bound inside it.
+   */
+  def forInput(input: Expression, replacement: Expression): Expression = {
+    def readsEnclosingLambda: Boolean = {
+      val variables = input.collect { case v: NamedLambdaVariable => v.exprId }.toSet
+      variables.nonEmpty && input.references.exists(a => variables.contains(a.exprId))
+    }
+    input match {
+      case _ if !input.deterministic => RowValueReadInPlace(replacement)
+      case _: NamedLambdaVariable => replacement
+      case _ if readsEnclosingLambda => RowValueReadInPlace(replacement)
+      case _ => replacement
+    }
+  }
 }

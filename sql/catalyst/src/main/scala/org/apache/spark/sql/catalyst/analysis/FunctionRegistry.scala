@@ -30,6 +30,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
+import org.apache.spark.sql.catalyst.expressions.fileref.{ToFile, TryToFile}
 import org.apache.spark.sql.catalyst.expressions.ml._
 import org.apache.spark.sql.catalyst.expressions.st._
 import org.apache.spark.sql.catalyst.expressions.variant._
@@ -370,6 +371,18 @@ object FunctionRegistry {
       name.toLowerCase(Locale.ROOT),
       Some(CatalogManager.BUILTIN_NAMESPACE),
       Some(CatalogManager.SYSTEM_CATALOG_NAME))
+
+  /** True if `name` is that of a builtin that needs `spark.sql.objectType.enabled`. */
+  private[sql] def isObjectFunction(name: String): Boolean =
+    objectFunctions.contains(name.toLowerCase(Locale.ROOT))
+
+  private val objectFunctions = Set("object", "object_append", "object_delete", "object_pick")
+
+  /** True if `name` is that of a builtin that needs `spark.sql.fileType.enabled`. */
+  private[sql] def isFileFunction(name: String): Boolean =
+    fileFunctions.contains(name.toLowerCase(Locale.ROOT))
+
+  private val fileFunctions = Set("to_file", "try_to_file")
 
   val FUNC_ALIAS = TreeNodeTag[String]("functionAliasName")
 
@@ -789,6 +802,9 @@ object FunctionRegistry {
     // struct functions
     expression[CreateNamedStruct]("named_struct"),
     expressionBuilder("object", CreateSqlObjectExpressionBuilder),
+    expressionBuilder("object_append", ObjectAppendExpressionBuilder),
+    expressionBuilder("object_delete", ObjectDeleteExpressionBuilder),
+    expressionBuilder("object_pick", ObjectPickExpressionBuilder),
     CreateStruct.registryEntry
   )
 
@@ -941,7 +957,10 @@ object FunctionRegistry {
     castAlias("timestamp", TimestampType),
     castAlias("time", TimeType()),
     castAlias("binary", BinaryType),
-    castAlias("string", StringType)
+    castAlias("string", StringType),
+    // FILE values from paths
+    expression[ToFile]("to_file"),
+    expression[TryToFile]("try_to_file")
   )
 
   private def csvExpressions: Seq[FunctionRegistryEntry] = Seq(

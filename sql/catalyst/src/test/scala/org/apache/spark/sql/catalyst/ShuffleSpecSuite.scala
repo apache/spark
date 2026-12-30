@@ -17,15 +17,17 @@
 
 package org.apache.spark.sql.catalyst
 
+import scala.collection.immutable.BitSet
+
 import org.apache.logging.log4j.Level
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkUnsupportedOperationException}
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Abs, Ascending, Attribute, AttributeReference, BindReferences, DirectShufflePartitionID, Expression, GetStructField, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Ascending, Attribute, AttributeReference, BindReferences, DirectShufflePartitionID, Expression, GetStructField, Literal, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.plans.physical._
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
-import org.apache.spark.sql.connector.catalog.functions.{FlipLowBitFunction, NonScalarBucketFunction, Reducer, ReducibleFunction, ScalarFunction}
+import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, FlipLowBitFunction, NonScalarBucketFunction, Reducer, ReducibleFunction, ScalarFunction}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, IntegerType, LongType, MapType, ShortType, StringType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VarcharType, YearMonthIntervalType}
 
@@ -77,9 +79,19 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
   }
 
   /**
-   * A non-bucket reducible function: it implements only the one-argument overload, which the
-   * `ReducibleFunction` contract assigns to every other function. Local to the suite for the same
-   * reason as `FakeBucket`.
+   * `fn(numBuckets, argument)` as a scan resolves a V2 `bucket` transform, marked as one, see
+   * `TransformExpression.fromBucketTransform`.
+   */
+  private def bucketTransform(
+      fn: BoundFunction,
+      numBuckets: Int,
+      argument: Expression): TransformExpression =
+    TransformExpression(
+      fn, Seq(Literal(numBuckets), argument), BitSet(0), fromBucketTransform = true)
+
+  /**
+   * A non-bucket reducible function: it implements only the one-argument overload, as `days` does.
+   * Local to the suite for the same reason as `FakeBucket`.
    */
   private class FakeDays extends ScalarFunction[java.lang.Long]
       with ReducibleFunction[java.lang.Long, java.lang.Long] {
@@ -94,10 +106,10 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
 
   test("SPARK-62742: a bucket transform has no reducer onto a plain function") {
     val a = $"a".long
-    val bucket = TransformExpression(new FakeBucket, Seq(a), Some(4))
-    val days = TransformExpression(new FakeDays, Seq(a), None)
-    // One side carries a bucket count and the other does not, so the dispatch asks the
-    // one-argument overload of the bucket function, which its contract leaves unimplemented.
+    val bucket = bucketTransform(new FakeBucket, 4, a)
+    val days = TransformExpression(new FakeDays, Seq(a), BitSet.empty)
+    // A bucket against a transform with no parameter is asked the one-argument overload: the
+    // bucket function does not implement it and the other returns null, so there is no reducer.
     assert(!bucket.isCompatible(days))
     assert(!days.isCompatible(bucket))
     assert(bucket.reducers(days).isEmpty)
@@ -106,7 +118,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // The count lives on the transform, so a plain function carrying one is the same class. Both
     // sides then carry a count, and the dispatch asks the bucket overload, which a plain function
     // does not implement. That is also no reducer, not a failed lookup.
-    val counted = TransformExpression(new FakeDays, Seq(a), Some(8))
+    val counted = bucketTransform(new FakeDays, 8, a)
     assert(!bucket.isCompatible(counted))
     assert(!counted.isCompatible(bucket))
     assert(bucket.reducers(counted).isEmpty)
@@ -114,7 +126,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
 
     // The same function on both sides with no count on either side: a lookup in one direction
     // asks the one-argument overload, which the bucket function does not implement.
-    val unbucketed = TransformExpression(new FakeBucket, Seq(a), None)
+    val unbucketed = TransformExpression(new FakeBucket, Seq(a), BitSet.empty)
     assert(unbucketed.reducers(unbucketed).isEmpty)
   }
 
@@ -172,8 +184,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
   test("SPARK-62858: a reducer from one direction does not pair with one that implements none") {
     val a = $"a".long
     val fn = new FinerSideBucket
-    val bucket12 = TransformExpression(fn, Seq(a), Some(12))
-    val bucket8 = TransformExpression(fn, Seq(a), Some(8))
+    val bucket12 = bucketTransform(fn, 12, a)
+    val bucket8 = bucketTransform(fn, 8, a)
     assert(bucket12.reducers(bucket8).isDefined, "test setup: the finer side has a reducer")
     assert(bucket8.reducers(bucket12).isEmpty, "test setup: the coarser side implements none")
     def spec(expression: Expression): KeyedShuffleSpec = KeyedShuffleSpec(
@@ -204,7 +216,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       withSQLConf(
           SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true",
           SQLConf.REQUIRE_ALL_CLUSTER_KEYS_FOR_DISTRIBUTION.key -> "false") {
-        val bucket4 = TransformExpression(fn, Seq(a), Some(4))
+        val bucket4 = bucketTransform(fn, 4, a)
         def specOf(expressions: Expression*): KeyedShuffleSpec = KeyedShuffleSpec(
           KeyedPartitioning(expressions, Seq(InternalRow.fromSeq(expressions.map(_ => 0L)),
             InternalRow.fromSeq(expressions.map(_ => 1L)))),
@@ -214,8 +226,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       }
 
       // The same through the one-argument overload, for functions without a bucket count.
-      val hours = TransformExpression(new FakeHours, Seq(a))
-      val noReducer = TransformExpression(new FakeNoReducer, Seq(a))
+      val hours = TransformExpression(new FakeHours, Seq(a), BitSet.empty)
+      val noReducer = TransformExpression(new FakeNoReducer, Seq(a), BitSet.empty)
       assert(hours.reducers(noReducer).isDefined, "test setup: the hours side has a reducer")
       Seq((hours, noReducer), (noReducer, hours)).foreach { case (left, right) =>
         assert(!left.isCompatible(right), s"$left vs $right")
@@ -224,14 +236,14 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         assert(spec(left).reducersBothWays(spec(right)) == ((None, None)), s"$left vs $right")
       }
       // Positive control for the one-argument overload: `FakeDays` returns `null`.
-      val days = TransformExpression(new FakeDays, Seq(a))
+      val days = TransformExpression(new FakeDays, Seq(a), BitSet.empty)
       assert(hours.isCompatible(days))
       val (hoursReducer, daysReducer) = hours.pairReducers(days)
       assert(hoursReducer.isDefined && daysReducer.isEmpty)
 
       // Positive control for the bucket overload: `FakeBucket(4)` returns `null` onto 8.
-      val bucket8Fake = TransformExpression(new FakeBucket, Seq(a), Some(8))
-      val bucket4Fake = TransformExpression(new FakeBucket, Seq(a), Some(4))
+      val bucket8Fake = bucketTransform(new FakeBucket, 8, a)
+      val bucket4Fake = bucketTransform(new FakeBucket, 4, a)
       assert(bucket8Fake.isCompatible(bucket4Fake))
       assert(bucket4Fake.isCompatible(bucket8Fake))
       val (finer, coarser) = bucket8Fake.pairReducers(bucket4Fake)
@@ -276,7 +288,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // so asking it at all would do that.
     val a = $"a".long
     def bucket(function: ScalarFunction[_], numBuckets: Int = 4): TransformExpression =
-      TransformExpression(function, Seq(a), Some(numBuckets))
+      bucketTransform(function, numBuckets, a)
     val halving = bucket(new HalvingBucket)
     val silent = bucket(new SilentBucket)
     val answersNull = bucket(new NullBucket)
@@ -322,10 +334,55 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     override def resultType(): DataType = reported
   }
 
+  test("SPARK-50593: a layout with no identity of its own is compatible with itself") {
+    // `canonicalName()` keeps its default, a fresh name per call. A transform over a literal key
+    // has no identity of its own, so the pair is compared over the shared key.
+    val fn = new ScalarFunction[java.lang.Long] {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
+      override def resultType(): DataType = LongType
+      override def name(): String = "bucket"
+    }
+    val k = $"k".long
+    val transform = bucketTransform(fn, 8, k).rewriteColumnSlots(_ => Literal(1L))
+    val spec = KeyedShuffleSpec(
+      KeyedPartitioning(Seq(transform), Seq(InternalRow(0L))),
+      ClusteredDistribution(Seq(Literal(1L))))
+    assert(spec.isCompatibleWith(spec))
+  }
+
+  test("SPARK-50593: a transform over a literal offers a reducer its parameters only") {
+    // `bucket(8, id)` rebuilt over `Literal(8)`: values and types are the same, and only the count
+    // is a parameter. Both sides take the shared key as their argument, so the pair is compared
+    // over it, see `KeyedShuffleSpec.readOverSharedKey`.
+    val offered = scala.collection.mutable.ArrayBuffer.empty[(Seq[Any], Seq[Any])]
+    val fn = new FakeBucket {
+      override def reducer(
+          thisParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]],
+          other: ReducibleFunction[_, _],
+          otherParams: Array[org.apache.spark.sql.connector.expressions.Literal[_]])
+          : Reducer[java.lang.Long, java.lang.Long] = {
+        offered += ((thisParams.toSeq.map(_.value), otherParams.toSeq.map(_.value)))
+        null
+      }
+    }
+    val k = $"k".int
+    def spec(transform: TransformExpression, key: Expression): KeyedShuffleSpec =
+      KeyedShuffleSpec(
+        KeyedPartitioning(Seq(transform), Seq(InternalRow(0L))), ClusteredDistribution(Seq(key)))
+    val overLiteral = bucketTransform(fn, 8, k).rewriteColumnSlots(_ => Literal(8))
+    withSQLConf(
+        SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+        SQLConf.V2_BUCKETING_ALLOW_COMPATIBLE_TRANSFORMS.key -> "true") {
+      spec(overLiteral, Literal(8)).reducersBothWays(spec(bucketTransform(fn, 4, k), k))
+    }
+    assert(offered.toSet == Set((Seq(8), Seq(4)), (Seq(4), Seq(8))), offered)
+  }
+
   test("SPARK-62858: a same-function pair is read as it stands when its result types are alike") {
     val a = $"a".long
     def bucket(function: ScalarFunction[_]): TransformExpression =
-      TransformExpression(function, Seq(a), Some(4))
+      bucketTransform(function, 4, a)
     // Result types that differ only in naming and nullability compare alike as partition key types,
     // so the pair is read as it stands. Neither side implements a reducer, so asking the connector
     // would refuse it.
@@ -351,7 +408,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       "result types are alike") {
     val a = $"a".long
     def spec(reported: DataType, key: Any): KeyedShuffleSpec = KeyedShuffleSpec(
-      KeyedPartitioning(Seq(TransformExpression(new SilentBucketOf(reported), Seq(a), Some(4))),
+      KeyedPartitioning(Seq(bucketTransform(new SilentBucketOf(reported), 4, a)),
         Seq(InternalRow(key))),
       ClusteredDistribution(Seq(a)))
     // Without compatible transforms, and under partial clustering, nothing reduces the keys.
@@ -387,7 +444,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
               other: Attribute,
               key: Long => Any): KeyedShuffleSpec = KeyedShuffleSpec(
             KeyedPartitioning(
-              Seq(TransformExpression(new SilentBucketOf(reported), Seq(column), Some(4)), other),
+              Seq(bucketTransform(new SilentBucketOf(reported), 4, column), other),
               Seq(InternalRow(key(0L), 1), InternalRow(key(1L), 2))),
             ClusteredDistribution(Seq(column, other)))
           val longSide = twoPositions(LongType, a, c, identity)
@@ -432,10 +489,10 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val names = scala.collection.mutable.ArrayBuffer.empty[String]
     withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
       (1 to 3).foreach { _ =>
-        val bucket18 = TransformExpression(new DefaultNameBucket, Seq(a), Some(18))
-        val bucket12 = TransformExpression(new DefaultNameBucket, Seq(a), Some(12))
+        val bucket18 = bucketTransform(new DefaultNameBucket, 18, a)
+        val bucket12 = bucketTransform(new DefaultNameBucket, 12, a)
         assert(bucket18.pairReducers(bucket12) == ((None, None)))
-        names += bucket18.functionId.canonicalName
+        names += bucket18.functionId.get.canonicalName
       }
     }
     assert(names.distinct.size == 3, s"test setup: a fresh canonical name per round: $names")
@@ -477,7 +534,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // test uses, since each line is logged once per JVM.
     val a = $"a".long
     def ranked(rank: Int, name: String): TransformExpression =
-      TransformExpression(new RankedFunction(rank, name), Seq(a))
+      TransformExpression(new RankedFunction(rank, name), Seq(a), BitSet.empty)
     val (hours, days, months) =
       (ranked(1, "test.rankedHours"), ranked(2, "test.rankedDays"), ranked(3, "test.rankedMonths"))
     val appender = new LogAppender("an unused reducer of one class under several names")
@@ -485,8 +542,10 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
       assert(hours.pairReducers(days) == ((None, None)))
       assert(days.pairReducers(months) == ((None, None)))
-      val otherHours = TransformExpression(new OtherRankedFunction(1, "test.rankedHours"), Seq(a))
-      val otherDays = TransformExpression(new OtherRankedFunction(2, "test.rankedDays"), Seq(a))
+      val otherHours = TransformExpression(
+        new OtherRankedFunction(1, "test.rankedHours"), Seq(a), BitSet.empty)
+      val otherDays = TransformExpression(
+        new OtherRankedFunction(2, "test.rankedDays"), Seq(a), BitSet.empty)
       assert(otherHours.pairReducers(otherDays) == ((None, None)))
     }
     val lines = appender.loggingEvents.filter(_.getLevel == Level.INFO)
@@ -505,11 +564,11 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // only the classes.
     val a = $"a".long
     val fn = new FinerSideBucket
-    val bucket18 = TransformExpression(fn, Seq(a), Some(18))
-    val bucket12 = TransformExpression(fn, Seq(a), Some(12))
-    val bucket27 = TransformExpression(fn, Seq(a), Some(27))
-    val bucket9 = TransformExpression(fn, Seq(a), Some(9))
-    val bucket24 = TransformExpression(fn, Seq(a), Some(24))
+    val bucket18 = bucketTransform(fn, 18, a)
+    val bucket12 = bucketTransform(fn, 12, a)
+    val bucket27 = bucketTransform(fn, 27, a)
+    val bucket9 = bucketTransform(fn, 9, a)
+    val bucket24 = bucketTransform(fn, 24, a)
     val appender = new LogAppender("a reducer that is not used")
     val logger = TransformExpression.getClass.getName.stripSuffix("$")
     withLogAppender(appender, loggerNames = Seq(logger), level = Some(Level.INFO)) {
@@ -589,8 +648,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val d = $"d".int
     val x = $"x".int
     val y = $"y".int
-    val bucketD = TransformExpression(TestBucketFunction, Seq(d), Some(4))
-    val bucketY = TransformExpression(TestBucketFunction, Seq(y), Some(4))
+    val bucketD = bucketTransform(TestBucketFunction, 4, d)
+    val bucketY = bucketTransform(TestBucketFunction, 4, y)
     // Dropping the identity position leaves `b` uncovered. The reference position covers only `d`.
     val left = KeyedShuffleSpec(
       KeyedPartitioning(Seq(b, bucketD), Seq(InternalRow(1, 0), InternalRow(2, 1))),
@@ -730,7 +789,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val p = $"p".int
     val a = $"a".int
     def bucketOf(e: Expression): TransformExpression =
-      TransformExpression(TestBucketFunction, Seq(e), Some(4))
+      bucketTransform(TestBucketFunction, 4, e)
     // Every cluster key on the left is `a`, so each `bucket(4, a)` position meets all nine right
     // positions. The leading `bucket(4, p)` meets none, which keeps the pair from lining up by
     // index, so the matching is searched for, and all nine `bucket(4, a)` positions pair.
@@ -758,8 +817,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val d = $"d".int
     val x = $"x".int
     val key = a + b
-    val bucketD = TransformExpression(TestBucketFunction, Seq(d), Some(4))
-    val bucketX = TransformExpression(TestBucketFunction, Seq(x), Some(4))
+    val bucketD = bucketTransform(TestBucketFunction, 4, d)
+    val bucketX = bucketTransform(TestBucketFunction, 4, x)
     val clustered = ClusteredDistribution(Seq(key, d))
     // `a + b` is its own cluster key, which `keyPositions` maps to nothing, while `bucket(4, d)`
     // maps through its reference. Deriving the projection from `keyPositions` alone dropped the
@@ -793,7 +852,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // *being* the cluster key.
     val a = $"a".int
     val k = $"k".int
-    val identityKey = TransformExpression(NonScalarBucketFunction, Seq(a), Some(4))
+    val identityKey = bucketTransform(NonScalarBucketFunction, 4, a)
     val spec = KeyedShuffleSpec(
       KeyedPartitioning(Seq(identityKey), Seq(InternalRow(1), InternalRow(2))),
       ClusteredDistribution(Seq(identityKey)))
@@ -817,7 +876,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val b = $"b".int
     val k = $"k".int
     val compositeKey = a + b
-    val bucket4 = TransformExpression(TestBucketFunction, Seq(compositeKey), Some(4))
+    val bucket4 = bucketTransform(TestBucketFunction, 4, compositeKey)
     def spec(transform: TransformExpression): KeyedShuffleSpec = KeyedShuffleSpec(
       KeyedPartitioning(Seq(transform), Seq(InternalRow(0), InternalRow(1))),
       ClusteredDistribution(Seq(compositeKey)))
@@ -829,18 +888,31 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       assert(member.canCreatePartitioning, "the transform-argument form places it")
       assert(member.canEvaluatePartitioning, "the rebuilt transform applies the same function")
       val built = member.createPartitioning(Seq(k)).asInstanceOf[KeyedPartitioning]
-      assert(built.expressions == Seq(bucket4.copy(children = Seq(k))),
+      // The bucket count is a child too, so it has to be kept next to the new argument.
+      assert(built.expressions == Seq(bucketTransform(TestBucketFunction, 4, k)),
         "the same function applied to the other side's key")
+
+      // The column argument, not the first child, gives the type a key is compared with: the
+      // count is an `INT`, so reading it would store a `BIGINT` key as it is (`storedKey`).
+      val longBucket = new FakeBucket
+      val (la, lb, lk) = ($"a".long, $"b".long, $"k".long)
+      val longMember = KeyedShuffleSpec(
+        KeyedPartitioning(Seq(bucketTransform(longBucket, 4, la + lb)),
+          Seq(InternalRow(0L), InternalRow(1L))),
+        ClusteredDistribution(Seq(la + lb)))
+      val longBuilt = longMember.createPartitioning(Seq(lk)).asInstanceOf[KeyedPartitioning]
+      assert(longBuilt.expressions == Seq(bucketTransform(longBucket, 4, lk)),
+        s"a key of the argument's type goes to the function as a value, got $longBuilt")
 
       // The rebuilt transform is evaluated, unlike the identity template's key expression.
       val nonEvaluable =
-        spec(TransformExpression(NonScalarBucketFunction, Seq(compositeKey), Some(4)))
+        spec(bucketTransform(NonScalarBucketFunction, 4, compositeKey))
       assert(nonEvaluable.canCreatePartitioning, "the form still places it")
       assert(!nonEvaluable.canEvaluatePartitioning, "the rebuilt transform is evaluated")
     }
 
     withSQLConf(SQLConf.V2_BUCKETING_ALLOW_KEYS_SUBSET_OF_PARTITION_KEYS.key -> "true") {
-      val bucketX = TransformExpression(TestBucketFunction, Seq($"x".int), Some(4))
+      val bucketX = bucketTransform(TestBucketFunction, 4, $"x".int)
       val withExtra = KeyedPartitioning(Seq(bucket4, bucketX),
         Seq(InternalRow(0, 0), InternalRow(1, 1)))
       val narrowed = withExtra.createShuffleSpec(ClusteredDistribution(Seq(compositeKey)))
@@ -857,7 +929,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
   test("SPARK-62614: a transform template checks the argument type, not its reference type") {
     val a = $"a".int
     val key = a.cast(LongType)
-    val transform = TransformExpression(new FakeBucket, Seq(key), Some(4))
+    val transform = bucketTransform(new FakeBucket, 4, key)
     val layout = KeyedPartitioning(Seq(transform), Seq(InternalRow(1L)))
     withSQLConf(
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
@@ -869,11 +941,49 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       assert(error.getMessageParameters.get("columnType") == "\"BIGINT\"")
       assert(error.getMessageParameters.get("keyType") == "\"INT\"")
 
+      // A key of the argument's type, not of its reference's, goes to the function as a value.
+      val fn = new FakeBucket
+      val castSpec = KeyedShuffleSpec(
+        KeyedPartitioning(Seq(bucketTransform(fn, 4, key)), Seq(InternalRow(1L))),
+        ClusteredDistribution(Seq(key)))
+      val other = $"other".long
+      val built = castSpec.createPartitioning(Seq(other)).asInstanceOf[KeyedPartitioning]
+      assert(built.expressions == Seq(bucketTransform(fn, 4, other)), built)
+
       // Replacing the argument when only `a` is a key would lose the cast.
       val unplaced = KeyedShuffleSpec(layout, ClusteredDistribution(Seq(a)))
       assert(!unplaced.canCreatePartitioning)
       assert(!unplaced.canEvaluatePartitioning)
     }
+  }
+
+  /** A `FakeBucket` that counts the calls of its `canonicalName()`. */
+  private class CountingBucket extends FakeBucket {
+    var canonicalNameCalls = 0
+    override def canonicalName(): String = {
+      canonicalNameCalls += 1
+      super.canonicalName()
+    }
+  }
+
+  test("SPARK-50593: a pair of transforms over bare columns is not read again over the key") {
+    // A pair over two bare columns would read over the shared key as it reads as it is, so it is
+    // not rebuilt over that key, which would ask the function for its canonical name again.
+    val (a, b) = ($"a".long, $"b".long)
+    def canonicalNameCalls(otherNumBuckets: Int): Int = {
+      val fn = new CountingBucket
+      val left = KeyedShuffleSpec(
+        KeyedPartitioning(Seq(bucketTransform(fn, 8, a)), Seq(InternalRow(0L))),
+        ClusteredDistribution(Seq(a)))
+      val right = KeyedShuffleSpec(
+        KeyedPartitioning(Seq(bucketTransform(fn, otherNumBuckets, b)), Seq(InternalRow(0L))),
+        ClusteredDistribution(Seq(b)))
+      left.isCompatibleWith(right)
+      fn.canonicalNameCalls
+    }
+    // A pair that does not compare as it is asks no more often than one that does.
+    assert(canonicalNameCalls(4) == canonicalNameCalls(8),
+      s"${canonicalNameCalls(4)} calls against ${canonicalNameCalls(8)}")
   }
 
   test("SPARK-59671: the specs a side offers are the layouts it reports") {
@@ -1435,8 +1545,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // other child cannot be shuffled onto them. This replaces SPARK-59120's data-type proxy,
     // which both bucket transforms pass, since the reduced keys keep their `IntegerType`.
     val a = $"a".int
-    val bucket12 = TransformExpression(TestBucketFunction, Seq(a), Some(12))
-    val bucket8 = TransformExpression(TestBucketFunction, Seq(a), Some(8))
+    val bucket12 = bucketTransform(TestBucketFunction, 12, a)
+    val bucket8 = bucketTransform(TestBucketFunction, 8, a)
     // `builtWith` types the key row, `declared` is what the partitioning reports, so the two can be
     // made to disagree the way `createPartitioning` does.
     def divergingSpec(
@@ -1496,7 +1606,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       ("inherited produceResult", inheritedBucket, false)
     ).foreach {
       case (name, fn, evaluable) =>
-        val bucket = spec(TransformExpression(fn, Seq(a), Some(4)))
+        val bucket = spec(bucketTransform(fn, 4, a))
         withSQLConf(
             SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
             SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
@@ -1565,7 +1675,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       val name = s"${declared.mkString("(", ", ", ")")} over $columnType"
       val column = AttributeReference("k", columnType)()
       val bucket = spec(
-        TransformExpression(bucketFunction(declared: _*), Seq(column), Some(4)), InternalRow(1))
+        bucketTransform(bucketFunction(declared: _*), 4, column), InternalRow(1))
       // The key is a placeholder: compatibility compares partition keys only when they are unknown.
       val identity = spec(column, InternalRow(1))
       withSQLConf(
@@ -1615,7 +1725,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     ).foreach { case (columnType, declared, evaluable) =>
       val name = s"$columnType against $declared"
       val column = AttributeReference("c", columnType)()
-      val years = spec(TransformExpression(bucketFunction(declared), Seq(column)), InternalRow(1))
+      val years = spec(
+        TransformExpression(bucketFunction(declared), Seq(column), BitSet.empty), InternalRow(1))
       val identity = spec(column, InternalRow(1))
       withSQLConf(
           SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
@@ -1637,7 +1748,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val nonScalar = NonScalarBucketFunction
     val a = $"a".int
     val spec = KeyedShuffleSpec(KeyedPartitioning(
-      Seq(TransformExpression(nonScalar, Seq(a), Some(4))), Seq(InternalRow(1))),
+      Seq(bucketTransform(nonScalar, 4, a)), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(a)))
     withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
       assert(spec.canCreatePartitioning && !spec.canEvaluatePartitioning)
@@ -1661,7 +1772,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     }
     val a = $"a".int
     val spec = KeyedShuffleSpec(KeyedPartitioning(
-      Seq(TransformExpression(function, Seq(a), Some(4))), Seq(InternalRow(1))),
+      Seq(bucketTransform(function, 4, a)), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(a)))
     withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
       assert(spec.canCreatePartitioning && spec.canEvaluatePartitioning)
@@ -1702,7 +1813,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       val k = AttributeReference("k", columnType)()
       val r = AttributeReference("r", keyType)()
       val spec = KeyedShuffleSpec(KeyedPartitioning(
-        Seq(TransformExpression(fn, Seq(k), Some(4))), Seq(InternalRow(1))),
+        Seq(bucketTransform(fn, 4, k)), Seq(InternalRow(1))),
         ClusteredDistribution(Seq(k)))
       withSQLConf(SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
         assert(spec.canCreatePartitioning && spec.canEvaluatePartitioning, s"$columnType")
@@ -1735,7 +1846,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       val k = AttributeReference("k", transformType)()
       val a = AttributeReference("a", identityType)()
       val bucket = KeyedShuffleSpec(KeyedPartitioning(
-        Seq(TransformExpression(structBucket(transformType), Seq(k), Some(4))),
+        Seq(bucketTransform(structBucket(transformType), 4, k)),
         Seq(InternalRow(1))), ClusteredDistribution(Seq(k)))
       val identity = KeyedShuffleSpec(KeyedPartitioning(Seq(a), Seq(InternalRow(InternalRow(5)))),
         ClusteredDistribution(Seq(a)))
@@ -1759,7 +1870,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     def spec(expressions: Expression*): KeyedShuffleSpec = KeyedShuffleSpec(
       KeyedPartitioning(expressions, Seq(InternalRow.fromSeq(expressions.map(_ => 1)))),
       distribution)
-    val bucketA = TransformExpression(TestBucketFunction, Seq(a), Some(4))
+    val bucketA = bucketTransform(TestBucketFunction, 4, a)
 
     withSQLConf(
         SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
@@ -1910,10 +2021,10 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
 
   test("areKeysCompatible: unknown partition keys require the same partition functions") {
     // A stand-in for a connector partition function such as `bucket`.
-    // `TransformExpression.isSameFunction` compares its canonical name and bucket count. An
-    // identity-vs-transform pair also asks whether Spark can evaluate it, so it declares the
-    // bucket count and the value and implements `produceResult`, rather than relying on the
-    // mixin forwarder to the default one.
+    // `TransformExpression.isSameFunction` compares its canonical name and argument shapes,
+    // literal parameters included. An identity-vs-transform pair also asks whether Spark can
+    // evaluate it, so it declares the bucket count and the value and implements `produceResult`,
+    // rather than relying on the mixin forwarder to the default one.
     val bucketFn = new ScalarFunction[Int] {
       override def inputTypes(): Array[DataType] = Array(IntegerType, LongType)
       override def resultType(): DataType = IntegerType
@@ -1923,7 +2034,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         Math.floorMod(input.getLong(1), input.getInt(0).toLong).toInt
     }
     def bucket(numBuckets: Int, expr: Expression): TransformExpression =
-      TransformExpression(bucketFn, Seq(expr), Some(numBuckets))
+      bucketTransform(bucketFn, numBuckets, expr)
 
     val a = $"a".long
     val distribution = ClusteredDistribution(Seq(a))
@@ -1975,7 +2086,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       KeyedShuffleSpec(
         KeyedPartitioning(Seq(expression), Seq(InternalRow(0L), InternalRow(1L))), distribution)
     val identity = spec(a)
-    val flip = spec(TransformExpression(FlipLowBitFunction, Seq(a)))
+    val flip = spec(TransformExpression(FlipLowBitFunction, Seq(a), BitSet.empty))
     assert(identity.partitioning.layout.describesSameKeys(flip.partitioning.layout),
       "test setup: both sides report the same key rows at the same type, so a refusal below can " +
         "only come from the key spaces differing")
@@ -1993,8 +2104,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       // The same for two reducible transforms that differ in their bucket count: a reducer exists,
       // so the pair is admitted for the reduce path, and the two key lists can still coincide.
       val bucketFn = new FakeBucket
-      val bucket8 = TransformExpression(bucketFn, Seq(a), Some(8))
-      val bucket4 = TransformExpression(bucketFn, Seq(a), Some(4))
+      val bucket8 = bucketTransform(bucketFn, 8, a)
+      val bucket4 = bucketTransform(bucketFn, 4, a)
       assert(spec(bucket8).areKeysCompatible(spec(bucket4), allowReduce = true),
         "a reducer reconciles the two bucket counts, so the pair stays admissible")
       assert(!spec(bucket8).isCompatibleWith(spec(bucket4)),
@@ -2052,7 +2163,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
         KeyedPartitioning(Seq(expression), Seq(InternalRow(0L), InternalRow(1L))),
         ClusteredDistribution(expression.references.toSeq))
     def bucket(numBuckets: Int, argument: Expression): TransformExpression =
-      TransformExpression(fn, Seq(argument), Some(numBuckets))
+      bucketTransform(fn, numBuckets, argument)
     def spec(numBuckets: Int, argument: Expression): KeyedShuffleSpec =
       keyed(bucket(numBuckets, argument))
     // Whether the two sides of one reduce, `bucket(8, left)` with `bucket(4, right)`, pair up.
@@ -2127,7 +2238,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // reference two columns. No single cluster key stands for it.
     val a = $"a".long
     val b = $"b".long
-    Seq(a + b, TransformExpression(new FakeBucket, Seq(a + b), Some(4))).foreach { e =>
+    Seq(a + b, bucketTransform(new FakeBucket, 4, a + b)).foreach { e =>
       val twoColumns = KeyedShuffleSpec(
         KeyedPartitioning(Seq(e), Seq(InternalRow(0L), InternalRow(1L))),
         ClusteredDistribution(Seq(a, b)))
@@ -2192,13 +2303,13 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // A transform over the key is not the key, and still needs the shuffle.
     val transformed = KeyedShuffleSpec(
       KeyedPartitioning(
-        Seq(TransformExpression(TestBucketFunction, Seq(key), Some(4))), Seq(InternalRow(1))),
+        Seq(bucketTransform(TestBucketFunction, 4, key)), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(id, key)))
     assert(!transformed.isCompatibleWith(right))
 
     // A transform that *is* the cluster key of its distribution pairs the same way.
-    val bucketA = TransformExpression(TestBucketFunction, Seq(a), Some(4))
-    val bucketB = TransformExpression(TestBucketFunction, Seq(b), Some(4))
+    val bucketA = bucketTransform(TestBucketFunction, 4, a)
+    val bucketB = bucketTransform(TestBucketFunction, 4, b)
     val byBucket = KeyedShuffleSpec(
       KeyedPartitioning(Seq(bucketA), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(bucketA)))
@@ -2210,7 +2321,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // A transform over an argument that is not a bare column does not pair as its own key:
     // `canPairAsItsKey` refuses it. It would pair through the transform's argument when that
     // argument is a cluster key, which this distribution does not name.
-    val overExpression = TransformExpression(TestBucketFunction, Seq(key), Some(4))
+    val overExpression = bucketTransform(TestBucketFunction, 4, key)
     val byOverExpression = KeyedShuffleSpec(
       KeyedPartitioning(Seq(overExpression), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(overExpression)))
@@ -2223,7 +2334,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val x = $"x".int
     val y = $"y".int
     def bucketOf(e: Expression): TransformExpression =
-      TransformExpression(TestBucketFunction, Seq(e), Some(4))
+      bucketTransform(TestBucketFunction, 4, e)
     def specOf(transform: TransformExpression, key: Expression): KeyedShuffleSpec =
       KeyedShuffleSpec(
         KeyedPartitioning(Seq(transform), Seq(InternalRow(1))),
@@ -2253,7 +2364,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // layout it cannot project.
     val c = $"c".int
     val nested = KeyedShuffleSpec(
-      KeyedPartitioning(Seq(TransformExpression(TestBucketFunction, Seq(Abs(b + c)), Some(4))),
+      KeyedPartitioning(Seq(bucketTransform(TestBucketFunction, 4, Abs(b + c))),
         Seq(InternalRow(1))),
       ClusteredDistribution(Seq(b + c)))
     assert(!nested.partitioning.satisfies(nested.distribution))
@@ -2267,8 +2378,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     // are not one key space and pairing them on the function alone loses the row.
     val a = $"a".int
     val b = $"b".int
-    val bucketOfA = TransformExpression(TestBucketFunction, Seq(a), Some(4))
-    val bucketOfB = TransformExpression(TestBucketFunction, Seq(b), Some(4))
+    val bucketOfA = bucketTransform(TestBucketFunction, 4, a)
+    val bucketOfB = bucketTransform(TestBucketFunction, 4, b)
     val byItsKey = KeyedShuffleSpec(
       KeyedPartitioning(Seq(bucketOfA), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(bucketOfA)))
@@ -2306,7 +2417,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       ClusteredDistribution(Seq(key)))
     val bucketOfK = KeyedShuffleSpec(
       KeyedPartitioning(
-        Seq(TransformExpression(TestBucketFunction, Seq(k), Some(4))), Seq(InternalRow(1))),
+        Seq(bucketTransform(TestBucketFunction, 4, k)), Seq(InternalRow(1))),
       ClusteredDistribution(Seq(k)))
     val bareK = KeyedShuffleSpec(
       KeyedPartitioning(Seq(k), Seq(InternalRow(1))),
@@ -2353,7 +2464,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     val a = $"a".long
     val b = $"b".long
     def ownKey(numBuckets: Int, argument: Expression): KeyedShuffleSpec = {
-      val expression = TransformExpression(fn, Seq(argument), Some(numBuckets))
+      val expression = bucketTransform(fn, numBuckets, argument)
       KeyedShuffleSpec(
         KeyedPartitioning(Seq(expression), Seq(InternalRow(0L), InternalRow(1L))),
         ClusteredDistribution(Seq(expression)))
@@ -2460,7 +2571,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     def bucketSpec(numBuckets: Int, hasUnknown: Boolean): KeyedShuffleSpec =
       KeyedShuffleSpec(
         KeyedPartitioning(
-          Seq(TransformExpression(fn, Seq(a), Some(numBuckets))),
+          Seq(bucketTransform(fn, numBuckets, a)),
           Seq(InternalRow(0L), InternalRow(1L)))
           .withLayout(_.copy(unknownKeysOrigin = Option.when(hasUnknown)(HASH_ROUTING))),
         ClusteredDistribution(Seq(a)))
@@ -2694,7 +2805,7 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
       override def resultType(): DataType = named
       override def reduce(value: Int): InternalRow = InternalRow(value)
     }
-    val transform = TransformExpression(TestBucketFunction, Seq($"a".int), Some(4))
+    val transform = bucketTransform(TestBucketFunction, 4, $"a".int)
     val partitioning = KeyedPartitioning(Seq($"a".int), Seq(InternalRow(1), InternalRow(2)))
 
     val (reducedDataTypes, reducedKeys) =

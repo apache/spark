@@ -499,7 +499,22 @@ sealed abstract class FrameLessOffsetWindowFunction
     }
   }
 
-  override def dataType: DataType = input.dataType
+  // The result is a value of `input` or of `default`, so a field, an array element or a map value
+  // in it is nullable if it is nullable in either of them. The types differ if `default` is NULL,
+  // or before it is cast to the type of `input`.
+  // As in `nullable`, `default` counts at every offset, also at offset 0, which never returns it.
+  // There, a nested position can be nullable that never holds a NULL, so the code that reads it
+  // keeps a NULL check. With the type of `input` for offset 0, the type would rely on the window
+  // frames never returning `default` for that offset.
+  @transient private lazy val resultType: DataType = {
+    if (DataType.equalsStructurally(input.dataType, default.dataType, ignoreNullability = true)) {
+      StructType.unionLikeMerge(input.dataType, default.dataType)
+    } else {
+      input.dataType
+    }
+  }
+
+  override def dataType: DataType = resultType
 
   override def inputTypes: Seq[AbstractDataType] =
     Seq(AnyDataType, IntegerType, TypeCollection(input.dataType, NullType))
@@ -1260,16 +1275,8 @@ case class GapFillNeighbors(
     (timeColumn +: valueColumns) ++
       (binWidth +: alignTo +: (rangeStart ++ rangeEnd ++ maxGap).toSeq)
 
-  override def dataType: StructType = {
-    val timeType = timeColumn.dataType
-    val fields = valueColumns.zip(fillMethods).zipWithIndex.flatMap {
-      case ((column, method), columnIndex) =>
-        GapFillNeighbors.valueFields(method, columnIndex, column.dataType, timeType)
-    }
-    // The positions of these fields are named in the companion object.
-    StructType(StructField("next_time", timeType) +:
-      StructField("first", BooleanType, nullable = false) +: fields)
-  }
+  override def dataType: StructType =
+    GapFillNeighbors.structType(timeColumn.dataType, valueColumns.map(_.dataType), fillMethods)
 
   override def nullable: Boolean = false
 
@@ -1313,6 +1320,23 @@ object GapFillNeighbors {
 
   /** The offset of `next_time_k` from the first field of a LINEAR column. */
   val NEXT_TIME_OFFSET: Int = 3
+
+  /**
+   * Returns the type of the [[GapFillNeighbors]] struct of value columns of types `valueTypes`,
+   * which `fillMethods` fill, with times of type `timeType`.
+   */
+  def structType(
+      timeType: DataType,
+      valueTypes: Seq[DataType],
+      fillMethods: Seq[GapFillMethod]): StructType = {
+    val fields = valueTypes.zip(fillMethods).zipWithIndex.flatMap {
+      case ((valueType, method), columnIndex) =>
+        valueFields(method, columnIndex, valueType, timeType)
+    }
+    // The positions of these fields are named in this object.
+    StructType(StructField("next_time", timeType) +:
+      StructField("first", BooleanType, nullable = false) +: fields)
+  }
 
   /**
    * Returns the fields in the [[GapFillNeighbors]] struct of the value column at `columnIndex`,

@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst._
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FunctionBuilder
 import org.apache.spark.sql.catalyst.analysis.TableFunctionRegistry.TableFunctionBuilder
-import org.apache.spark.sql.catalyst.catalog.SQLFunction.{bindingCast, padArgumentsWithDefaults, parseDefault}
+import org.apache.spark.sql.catalyst.catalog.SQLFunction.{bindValue, padArgumentsWithDefaults, parseDefault}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Cast, Expression, ExpressionInfo, LateralSubquery, NamedArgumentExpression, NamedExpression, OuterReference, ScalarSubquery, UpCast}
 import org.apache.spark.sql.catalyst.expressions.NamedLambdaVariable
 import org.apache.spark.sql.catalyst.expressions.UnresolvedNamedLambdaVariable
@@ -197,18 +197,31 @@ class SessionCatalog(
     }
 
   /**
-   * True if `name` is the OBJECT constructor and the type is disabled. Function lookups and
-   * listings then treat the builtin as absent, so that it does not hide a routine of that name that
-   * a user created before the builtin was added. A call that finds no such routine reports the
-   * disabled feature, see `FunctionResolution.checkObjectConstructorEnabled`.
+   * True if `name` is a builtin that needs a disabled type: OBJECT (see
+   * `FunctionRegistry.isObjectFunction`) or FILE (see `FunctionRegistry.isFileFunction`). Function
+   * lookups and listings then treat the builtin as absent, so that it does not hide a routine of
+   * that name that a user created before the builtin was added. A call that finds no such routine
+   * reports the disabled type, see `FunctionResolution.checkTypeBuiltinEnabled`.
    */
-  private[sql] def disabledObjectBuiltin(name: String): Boolean = {
-    name.equalsIgnoreCase("object") && !conf.objectTypeEnabled && isStockBuiltinFunction(name)
+  private[sql] def disabledTypeBuiltin(name: String): Boolean = {
+    val disabled = (FunctionRegistry.isObjectFunction(name) && !conf.objectTypeEnabled) ||
+      (FunctionRegistry.isFileFunction(name) && !conf.isFileTypeEnabled)
+    disabled && isStockBuiltinFunction(name)
+  }
+
+  private[sql] def checkTypeBuiltinEnabled(name: String): Unit = {
+    if (disabledTypeBuiltin(name)) {
+      if (FunctionRegistry.isObjectFunction(name)) {
+        throw DataTypeErrors.objectTypeNotEnabledError()
+      } else {
+        throw QueryCompilationErrors.unsupportedFileTypeError()
+      }
+    }
   }
 
   /** Like the overload for a name, for an identifier that may be that of another function. */
-  private[sql] def disabledObjectBuiltin(ident: FunctionIdentifier): Boolean =
-    disabledObjectBuiltin(ident.funcName) &&
+  private[sql] def disabledTypeBuiltin(ident: FunctionIdentifier): Boolean =
+    disabledTypeBuiltin(ident.funcName) &&
       ident == FunctionRegistry.builtinFunctionIdentifier(ident.funcName)
 
   /**
@@ -1897,7 +1910,7 @@ class SessionCatalog(
           messageParameters = Map(
             "funcName" -> function.name.unquotedString))
       }
-      val args = rearrangeArguments(function.inputParam, input, function.name.toString)
+      val args = rearrangeArguments(function, input)
       val returnType = function.getScalarFuncReturnType
       SQLFunctionExpression(
         function.name.unquotedString, function, args, Some(returnType))
@@ -2018,14 +2031,14 @@ class SessionCatalog(
             }
             // Mark the alias as function input so name resolution can give a parameterless
             // built-in function precedence over a same-named UDF parameter.
-            Alias(bindingCast(outer, param.dataType), param.name)(
+            Alias(bindValue(outer, param.name, param.dataType), param.name)(
               qualifier = qualifier,
               explicitMetadata = Some(funcInputMetadata))
         }
       }.getOrElse(Nil)
 
       val body = if (query.isDefined) ScalarSubquery(query.get) else expression.get
-      val result = Alias(bindingCast(body, returnType), funcName)()
+      val result = Alias(bindValue(body, funcName, returnType), funcName)()
       Project(result :: Nil, Project(inputs, OneRowRelation()))
     }
   }
@@ -2038,7 +2051,7 @@ class SessionCatalog(
       throw UserDefinedFunctionErrors.notATableFunction(function.name.nameParts)
     }
     (input: Seq[Expression]) => {
-      val args = rearrangeArguments(function.inputParam, input, function.name.toString)
+      val args = rearrangeArguments(function, input)
       val returnParam = function.getTableFuncReturnCols
       val output = returnParam.fields.map { param =>
         AttributeReference(param.name, param.dataType, param.nullable)()
@@ -2120,7 +2133,7 @@ class SessionCatalog(
           // its parameter as an outer reference (the param lives in the lateral join's left
           // child), so resolveColumnByName returns None and a parameterless built-in function
           // already wins via the pre-existing "function beats outer reference" precedence.
-          Alias(bindingCast(outer, param.dataType), param.name)(qualifier = qualifier)
+          Alias(bindValue(outer, param.name, param.dataType), param.name)(qualifier = qualifier)
       }
       val inputPlan = Project(inputCast, OneRowRelation())
       LateralJoin(inputPlan, LateralSubquery(query.get), Inner, None)
@@ -2137,7 +2150,8 @@ class SessionCatalog(
     val output = returnParam.fields.zipWithIndex.map { case (param, i) =>
       // Since we cannot get the output of a unresolved logical plan, we need
       // to reference the output column of the lateral join by its position.
-      val child = bindingCast(GetColumnByOrdinal(paramSize + i, param.dataType), param.dataType)
+      val child = bindValue(
+        GetColumnByOrdinal(paramSize + i, param.dataType), param.name, param.dataType)
       Alias(child, param.name)(exprId = outputAttrs(i).exprId)
     }
     SQLFunctionNode(function, SubqueryAlias(funcName, Project(output.toSeq, body)))
@@ -2278,7 +2292,7 @@ class SessionCatalog(
       val funcName = func.funcName
       // Check if function exists in builtin namespace (extensions are stored as builtins)
       val builtinIdent = FunctionRegistry.builtinFunctionIdentifier(funcName)
-      if ((functionRegistry.functionExists(builtinIdent) && !disabledObjectBuiltin(funcName)) ||
+      if ((functionRegistry.functionExists(builtinIdent) && !disabledTypeBuiltin(funcName)) ||
           tableFunctionRegistry.functionExists(builtinIdent)) {
         throw QueryCompilationErrors.functionAlreadyExistsError(func)
       }
@@ -2370,23 +2384,30 @@ class SessionCatalog(
    * Rearranges the arguments of a UDF into positional order.
    */
   private def rearrangeArguments(
-      inputParams: Option[StructType],
-      expressions: Seq[Expression],
-      functionName: String) : Seq[Expression] = {
+      function: SQLFunction,
+      expressions: Seq[Expression]): Seq[Expression] = {
     val firstNamedArgumentExpressionIdx =
       expressions.indexWhere(_.isInstanceOf[NamedArgumentExpression])
     if (firstNamedArgumentExpressionIdx == -1) {
       return expressions
     }
 
+    val inputParams = function.inputParam
+    // The function is not resolved under its own configuration here, unlike where the defaults of a
+    // positional call are bound. An OBJECT default must match its parameter in both.
+    val functionConf = Analyzer.buildSQLFunctionConf(
+      function = function,
+      applySessionOverrides = false,
+      alwaysSetAnsiValue = true)
     val paramNames: Seq[InputParameter] =
       if (inputParams.isDefined) {
         inputParams.get.map {
           p => p.getDefault() match {
             case Some(defaultExpr) =>
               val parsed = StoredSqlText.withStoredText(parseDefault(defaultExpr, parser))
+              parsed.foreach(Cast.recordCaseSensitivity(_, functionConf))
               // This cast is needed to ensure the default value is of the target data type.
-              InputParameter(p.name, Some(bindingCast(parsed, p.dataType)))
+              InputParameter(p.name, Some(bindValue(parsed, p.name, p.dataType, functionConf)))
             case None =>
               InputParameter(p.name)
           }
@@ -2396,7 +2417,7 @@ class SessionCatalog(
       }
 
     NamedParametersSupport.defaultRearrange(
-      FunctionSignature(paramNames), expressions, functionName, SQLConf.get.resolver)
+      FunctionSignature(paramNames), expressions, function.name.toString, SQLConf.get.resolver)
   }
 
   /**
@@ -2425,7 +2446,7 @@ class SessionCatalog(
         val funcName = function.name.funcName
         // Check if function exists in builtin namespace (extensions are stored as builtins)
         val builtinIdent = FunctionRegistry.builtinFunctionIdentifier(funcName)
-        if ((functionRegistry.functionExists(builtinIdent) && !disabledObjectBuiltin(funcName)) ||
+        if ((functionRegistry.functionExists(builtinIdent) && !disabledTypeBuiltin(funcName)) ||
             tableFunctionRegistry.functionExists(builtinIdent)) {
           throw QueryCompilationErrors.functionAlreadyExistsError(function.name)
         }
@@ -2567,11 +2588,11 @@ class SessionCatalog(
                      tableFunctionRegistry.functionExists(tempIdent)
 
       // Check if builtin exists - but ONLY if it's actually a builtin, not a cached persistent
-      val hasBuiltin = (FunctionRegistry.functionSet.contains(builtinIdent) ||
-                        TableFunctionRegistry.functionSet.contains(builtinIdent)) &&
-                       (functionRegistry.functionExists(builtinIdent) ||
-                        tableFunctionRegistry.functionExists(builtinIdent)) &&
-                       !disabledObjectBuiltin(name.funcName)
+      val hasBuiltin = (FunctionRegistry.functionSet.contains(builtinIdent) &&
+                        functionRegistry.functionExists(builtinIdent) &&
+                        !disabledTypeBuiltin(name.funcName)) ||
+                       (TableFunctionRegistry.functionSet.contains(builtinIdent) &&
+                        tableFunctionRegistry.functionExists(builtinIdent))
 
       hasTemp || hasBuiltin
     } else {
@@ -2597,7 +2618,7 @@ class SessionCatalog(
    */
   def isBuiltinFunction(name: String): Boolean = {
     (FunctionRegistry.builtin.functionExists(FunctionIdentifier(name)) &&
-      !disabledObjectBuiltin(name)) ||
+      !disabledTypeBuiltin(name)) ||
       TableFunctionRegistry.builtin.functionExists(FunctionIdentifier(name))
   }
 
@@ -2741,7 +2762,7 @@ class SessionCatalog(
   def lookupFunctionInfoByIdentifier(
       ident: FunctionIdentifier,
       tableFunction: Boolean): Option[ExpressionInfo] = {
-    if (!tableFunction && disabledObjectBuiltin(ident)) return None
+    if (!tableFunction && disabledTypeBuiltin(ident)) return None
     val registry = if (tableFunction) tableFunctionRegistry else functionRegistry
     val result = registry.lookupFunction(ident)
     if (isTempFunctionIdentifier(ident)) {
@@ -2758,7 +2779,7 @@ class SessionCatalog(
   def resolveScalarFunctionByIdentifier(
       ident: FunctionIdentifier,
       arguments: Seq[Expression]): Option[Expression] = {
-    if (!functionRegistry.functionExists(ident) || disabledObjectBuiltin(ident)) {
+    if (!functionRegistry.functionExists(ident) || disabledTypeBuiltin(ident)) {
       None
     } else if (isTempFunctionIdentifier(ident)) {
       synchronized {
@@ -2997,9 +3018,10 @@ class SessionCatalog(
           val function = try {
             loadPersistentScalarFunction(name)
           } catch {
-            case _: NoSuchFunctionException if disabledObjectBuiltin(name.funcName) &&
+            case e: NoSuchFunctionException if disabledTypeBuiltin(name.funcName) &&
                 sessionFunctionKindsInResolutionOrder.contains(Builtin) =>
-              throw DataTypeErrors.objectTypeNotEnabledError()
+              checkTypeBuiltinEnabled(name.funcName)
+              throw e
           }
           function.invoke(children)
         }
@@ -3024,7 +3046,7 @@ class SessionCatalog(
    */
   private def listBuiltinAndTempFunctions(pattern: String): Seq[FunctionIdentifier] = {
     // An extension can register a table function under the identifier of the disabled builtin.
-    val scalarFunctions = functionRegistry.listFunction().filterNot(disabledObjectBuiltin(_))
+    val scalarFunctions = functionRegistry.listFunction().filterNot(disabledTypeBuiltin(_))
     val functions = (scalarFunctions ++ tableFunctionRegistry.listFunction())
       .filter(_.catalog.exists(_.equalsIgnoreCase(CatalogManager.SYSTEM_CATALOG_NAME)))
     val matched = StringUtils.filterPattern(functions.map(_.funcName), pattern).toSet
