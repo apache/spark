@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.expressions.variant.ParseJson
 import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
-import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, DeleteFromTable, ExternalLookupCacheOptions, ExternalLookupJoin, LocalRelation, LogicalPlan, MergeRows, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, DeleteFromTable, ExternalLookupCacheOptions, ExternalLookupJoin, Join, JoinHint, LocalRelation, LogicalPlan, MergeRows, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.catalog.{DefaultCatalogManager, Identifier}
@@ -1057,6 +1057,49 @@ class RewriteWithExpressionSuite extends PlanTest {
       noCache, lookup.output)
     assert(RewriteWithExpression(join) ===
       join.copy(condition = Some(keysEqual && (department >= "A" && department <= "Z"))))
+  }
+
+  // BETWEEN over an expression, which is `With(left + 1)` in the condition below.
+  private def betweenJoin(
+      left: LocalRelation,
+      right: LocalRelation): (Join, Expression, Expression) = {
+    val operand = left.output.head + 1
+    val bound = right.output.head
+    val inlined = operand >= bound && operand <= bound + 10
+    val withCond = With(operand) { case Seq(ref) => ref >= bound && ref <= bound + 10 }
+    (Join(left, right, Inner, Some(withCond), JoinHint.NONE), withCond, inlined)
+  }
+
+  // Whether the rewrite computed the definition in a projection on the left input of the join, and
+  // restored the output of the join above it.
+  private def hoistsBelowJoin(rewritten: LogicalPlan): Boolean = rewritten match {
+    case Project(_, j: Join) => j.left.isInstanceOf[Project]
+    case _ => false
+  }
+
+  test("SPARK-63351: a common expression in a stream-stream join's condition is inlined") {
+    val left = LocalRelation($"a".int).copy(isStreaming = true)
+    val right = LocalRelation($"b".int).copy(isStreaming = true)
+    val (join, _, inlined) = betweenJoin(left, right)
+    // A projection below the join would hide the column that the condition bounds.
+    assert(RewriteWithExpression(join) === join.copy(condition = Some(inlined)))
+    // The setting pins the plan shape of a checkpoint that was written without it.
+    withSQLConf(SQLConf.STREAMING_JOIN_INLINE_COMMON_EXPR.key -> "false") {
+      assert(hoistsBelowJoin(RewriteWithExpression(join)))
+    }
+  }
+
+  test("SPARK-63351: a common expression in a batch join or a stream-static join is hoisted") {
+    val stream = LocalRelation($"a".int).copy(isStreaming = true)
+    val batch = LocalRelation($"b".int)
+    Seq(
+      (LocalRelation($"a".int), batch),
+      (stream, batch),
+      (LocalRelation($"a".int), LocalRelation($"b".int).copy(isStreaming = true))
+    ).foreach { case (l, r) =>
+      val (join, _, _) = betweenJoin(l, r)
+      assert(hoistsBelowJoin(RewriteWithExpression(join)))
+    }
   }
 
   test("SPARK-60338: a With in a Variant canonicalization stays in a filtered aggregate") {

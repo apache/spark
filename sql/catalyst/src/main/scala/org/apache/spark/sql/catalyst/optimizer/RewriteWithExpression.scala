@@ -22,7 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.PhysicalAggregation
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Call, Command, CreateVariable, ExternalLookupJoin, LogicalPlan, MergeRows, PlanHelper, Project, ReplaceData, WriteDelta}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Call, Command, CreateVariable, ExternalLookupJoin, Join, LogicalPlan, MergeRows, PlanHelper, Project, ReplaceData, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, CURRENT_LIKE, WITH_EXPRESSION}
 import org.apache.spark.sql.internal.SQLConf
@@ -113,6 +113,16 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // condition can, such as a Python UDF. The condition is deterministic, as analysis requires
       // of any join condition, so every definition is inlined at its references.
       case j: ExternalLookupJoin =>
+        j.mapExpressions(inlineCommandWiths)
+      // A projection below a stream-stream join would give the join an input column with no
+      // watermark, which hides the watermarked column that the condition bounds: BETWEEN over an
+      // expression of an input's event time, for one, lets the join evict one input's state by
+      // that column and the other input's by none. The condition is deterministic, as analysis
+      // requires of any join condition, so every definition is inlined at its references, as it
+      // was before `With` was used in the condition. The checkpoint pins the setting, as the plan
+      // shape decides the state schema.
+      case j: Join if j.left.isStreaming && j.right.isStreaming &&
+          conf.getConf(SQLConf.STREAMING_JOIN_INLINE_COMMON_EXPR) =>
         j.mapExpressions(inlineCommandWiths)
       case p if p.expressions.exists(_.containsPattern(WITH_EXPRESSION)) =>
         applyInternal(p)
