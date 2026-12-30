@@ -210,14 +210,14 @@ abstract class TypeCoercionHelper {
   }
 
   /**
-   * Whether an implicit cast of `from` to `to` narrows a nanosecond-precision timestamp, also
-   * inside an array, map or struct: a lower-precision timestamp drops sub-microsecond digits and
-   * TIME drops the date part.
+   * Whether an implicit cast of `from` to `to` narrows a timestamp, also inside an array, map or
+   * struct: a lower-precision timestamp drops fractional digits and TIME drops the date part.
    */
-  protected def isNanosNarrowing(from: DataType, to: DataType): Boolean =
-    existsNanosPair(from, to) { (nanos, t) =>
-      t.isInstanceOf[TimeType] || TimestampFamily.fractionalPrecision(nanos).exists(fp =>
-        TimestampFamily.fractionalPrecision(t).exists(_ < fp))
+  protected def isTimestampNarrowing(from: DataType, to: DataType): Boolean =
+    existsTypePair(from, to) { (f, t) =>
+      TimestampFamily.fractionalPrecision(f).exists { fp =>
+        t.isInstanceOf[TimeType] || TimestampFamily.fractionalPrecision(t).exists(_ < fp)
+      }
     }
 
   /**
@@ -228,19 +228,20 @@ abstract class TypeCoercionHelper {
   protected def pickTypeCollectionCast(
       inType: DataType,
       castable: Seq[DataType]): Option[DataType] = {
-    castable.find(dt => !existsNanosPair(inType, dt)((_, t) => t == DateType))
+    castable.find { dt =>
+      !existsTypePair(inType, dt)((f, t) => f.isInstanceOf[AnyTimestampNanoType] && t == DateType)
+    }
   }
 
-  /** Whether `p` holds for some nanos timestamp in `from` and its counterpart in `to`. */
-  private def existsNanosPair(from: DataType, to: DataType)(
+  /** Whether `p` holds for `from` and `to`, or for any pair of their corresponding nested types. */
+  private def existsTypePair(from: DataType, to: DataType)(
       p: (DataType, DataType) => Boolean): Boolean = (from, to) match {
-    case (_: AnyTimestampNanoType, _) => p(from, to)
-    case (ArrayType(f, _), ArrayType(t, _)) => existsNanosPair(f, t)(p)
+    case (ArrayType(f, _), ArrayType(t, _)) => existsTypePair(f, t)(p)
     case (MapType(fk, fv, _), MapType(tk, tv, _)) =>
-      existsNanosPair(fk, tk)(p) || existsNanosPair(fv, tv)(p)
+      existsTypePair(fk, tk)(p) || existsTypePair(fv, tv)(p)
     case (StructType(ff), StructType(tf)) =>
-      ff.zip(tf).exists { case (f, t) => existsNanosPair(f.dataType, t.dataType)(p) }
-    case _ => false
+      ff.zip(tf).exists { case (f, t) => existsTypePair(f.dataType, t.dataType)(p) }
+    case _ => p(from, to)
   }
 
   /**
