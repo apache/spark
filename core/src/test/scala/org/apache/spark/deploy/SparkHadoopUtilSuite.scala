@@ -18,12 +18,16 @@
 package org.apache.spark.deploy
 
 import java.net.InetAddress
+import java.util.concurrent.{CyclicBarrier, TimeUnit}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.{FileSystem, FilterFileSystem}
 
 import org.apache.spark.{SparkConf, SparkFunSuite}
 import org.apache.spark.deploy.SparkHadoopUtil.{SET_TO_DEFAULT_VALUES, SOURCE_SPARK_HADOOP, SOURCE_SPARK_HIVE}
 import org.apache.spark.internal.config.BUFFER_SIZE
+import org.apache.spark.util.Utils
 
 class SparkHadoopUtilSuite extends SparkFunSuite {
 
@@ -151,6 +155,201 @@ class SparkHadoopUtilSuite extends SparkFunSuite {
     assert(target2 == "wwwyyyzzz")
   }
 
+  test("getFSBytesReadOnThreadCallback single-thread fast path and periodic refresh") {
+    val stats = registerFreshFileSystemStatistics("testfastpath")
+    // Seed a non-zero baseline before creating the callback.
+    stats.incrementBytesRead(50L)
+
+    val callback = SparkHadoopUtil.get.getFSBytesReadOnThreadCallback()
+    // Call #1 refreshes and sees baseline delta 0.
+    assert(callback() === 0L)
+
+    stats.incrementBytesRead(100L)
+    assert(callback() === 100L)
+
+    // Register a brand-new FileSystem after call #1: cached through call 4095, picked up at 4096.
+    val delayedStats = registerFreshFileSystemStatistics("testperiodic")
+    delayedStats.incrementBytesRead(300L)
+
+    // Calls 3..4095 use the cached snapshot without observing delayedStats yet.
+    for (_ <- 3 to 4095) {
+      assert(callback() === 100L)
+    }
+    // Call 4096 triggers the periodic refresh and includes delayedStats.
+    assert(callback() === 400L)
+  }
+
+  test("getFSBytesReadOnThreadCallback transitions cleanly from single-thread to multi-thread") {
+    val stats = registerFreshFileSystemStatistics("testtransition")
+    stats.incrementBytesRead(75L)
+
+    val callback = SparkHadoopUtil.get.getFSBytesReadOnThreadCallback()
+
+    // Parent thread reads first via fast path.
+    stats.incrementBytesRead(100L)
+    assert(callback() === 100L)
+
+    // Child thread reads and calls callback; parent's fast-path reading must be preserved.
+    var child1Observed = -1L
+    runInChildThread {
+      stats.incrementBytesRead(250L)
+      child1Observed = callback()
+    }
+    assert(child1Observed === 350L)
+
+    // Parent thread continues reading on multi-threaded path.
+    stats.incrementBytesRead(50L)
+    assert(callback() === 400L)
+
+    // Spawn 4 more child threads to exercise threadIds/threadBytes array growth (> 4 threads).
+    var expected = 400L
+    for (i <- 1 to 4) {
+      val inc = i * 25L
+      expected += inc
+      var observed = -1L
+      runInChildThread {
+        stats.incrementBytesRead(inc)
+        observed = callback()
+      }
+      assert(observed === expected)
+    }
+  }
+
+  test("getFSBytesReadOnThreadCallback when child thread calls before parent thread") {
+    val stats = registerFreshFileSystemStatistics("testchildfirst")
+    stats.incrementBytesRead(500L)
+
+    val callback = SparkHadoopUtil.get.getFSBytesReadOnThreadCallback()
+
+    // Register a new FS after creation; multi-threaded call #1 must pick it up.
+    val delayedStats = registerFreshFileSystemStatistics("testchilddelayed")
+    var childObserved = -1L
+    runInChildThread {
+      stats.incrementBytesRead(300L)
+      delayedStats.incrementBytesRead(40L)
+      childObserved = callback()
+    }
+    assert(childObserved === 340L)
+
+    stats.incrementBytesRead(120L)
+    assert(callback() === 460L)
+  }
+
+  test("getFSBytesReadOnThreadCallback picks up FileSystem registered after callback creation") {
+    val callback = SparkHadoopUtil.get.getFSBytesReadOnThreadCallback()
+    val delayedStats = registerFreshFileSystemStatistics("testdelayedcall1")
+    delayedStats.incrementBytesRead(512L)
+    assert(callback() === 512L)
+  }
+
+  test("refreshFileSystemStatistics immediately exposes FileSystem registered after call 1") {
+    val callback = SparkHadoopUtil.get.getFSBytesReadOnThreadCallback()
+    // Consume call #1 before the new FileSystem is registered (e.g., empty first partition).
+    assert(callback() === 0L)
+
+    val lateStats = registerFreshFileSystemStatistics("testlaterefresh")
+    lateStats.incrementBytesRead(1024L)
+    assert(callback() === 0L)
+
+    SparkHadoopUtil.refreshFileSystemStatistics()
+    assert(callback() === 1024L)
+  }
+
+  test("getFSBytesReadOnThreadCallback concurrent transition preserves all thread reads") {
+    val stats = registerFreshFileSystemStatistics("testconcurrent")
+    for (_ <- 1 to 50) {
+      val callback = SparkHadoopUtil.get.getFSBytesReadOnThreadCallback()
+      val barrier = new CyclicBarrier(2)
+      val parentReads = 50
+      val childReads = 50
+      var childLast = -1L
+
+      val childError = new AtomicReference[Throwable]()
+      val child = new Thread(() => {
+        try {
+          barrier.await(10, TimeUnit.SECONDS)
+          var prev = 0L
+          for (i <- 1 to childReads) {
+            stats.incrementBytesRead(2L)
+            val observed = callback()
+            assert(observed >= prev, s"non-monotonic child observation: $observed < $prev")
+            assert(observed >= i * 2L, s"child missed own reads: $observed < ${i * 2L}")
+            prev = observed
+          }
+          childLast = prev
+        } catch {
+          case t: Throwable => childError.set(t)
+        }
+      })
+      child.start()
+      barrier.await(10, TimeUnit.SECONDS)
+      var parentPrev = 0L
+      for (i <- 1 to parentReads) {
+        stats.incrementBytesRead(3L)
+        val observed = callback()
+        assert(observed >= parentPrev, s"non-monotonic parent observation: $observed < $parentPrev")
+        assert(observed >= i * 3L, s"parent missed own reads: $observed < ${i * 3L}")
+        parentPrev = observed
+      }
+      child.join(10000L)
+      assert(!child.isAlive, "child thread did not finish in time")
+      Option(childError.get()).foreach(throw _)
+
+      // Verify handoff from a third thread without calling callback() again on parent,
+      // so a lost lastBaselineThreadBytes handoff cannot be masked by a trailing parent call.
+      var finalObserved = -1L
+      runInChildThread {
+        finalObserved = callback()
+      }
+      assert(finalObserved === parentReads * 3L + childReads * 2L)
+      assert(childLast <= finalObserved)
+    }
+  }
+
+  private val freshFsCounter = new AtomicInteger(0)
+
+  private def runInChildThread(body: => Unit): Unit = {
+    val error = new AtomicReference[Throwable]()
+    val thread = new Thread(() => {
+      try {
+        body
+      } catch {
+        case t: Throwable => error.set(t)
+      }
+    })
+    thread.start()
+    thread.join(10000L)
+    assert(!thread.isAlive, "child thread did not finish in time")
+    Option(error.get()).foreach(throw _)
+  }
+
+  private def registerFreshFileSystemStatistics(schemePrefix: String): FileSystem.Statistics = {
+    val targetName = classOf[TestBytesReadDelayedFS].getName
+    val resourcePath = targetName.replace('.', '/') + ".class"
+    val classBytes = Utils.tryWithResource(getClass.getClassLoader.getResourceAsStream(
+      resourcePath)) { in =>
+      assert(in != null, s"Missing class resource: $resourcePath")
+      in.readAllBytes()
+    }
+    val loader = new ClassLoader(getClass.getClassLoader) {
+      override def loadClass(name: String, resolve: Boolean): Class[_] = {
+        if (name == targetName) {
+          var cls = findLoadedClass(name)
+          if (cls == null) {
+            cls = defineClass(name, classBytes, 0, classBytes.length)
+          }
+          if (resolve) resolveClass(cls)
+          cls
+        } else {
+          super.loadClass(name, resolve)
+        }
+      }
+    }
+    val fsClass = loader.loadClass(targetName).asSubclass(classOf[FileSystem])
+    val scheme = s"$schemePrefix${freshFsCounter.incrementAndGet()}"
+    FileSystem.getStatistics(scheme, fsClass)
+  }
+
   /**
    * Assert that a hadoop configuration option has the expected value.
    * @param hadoopConf configuration to query
@@ -201,3 +400,5 @@ class SparkHadoopUtilSuite extends SparkFunSuite {
       s"Expected source $key with value $v: and source $origin to contain $expectedSource")
   }
 }
+
+private class TestBytesReadDelayedFS extends FilterFileSystem
