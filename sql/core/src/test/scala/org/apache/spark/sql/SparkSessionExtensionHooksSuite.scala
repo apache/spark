@@ -18,12 +18,17 @@ package org.apache.spark.sql
 
 import java.util.concurrent.ConcurrentLinkedQueue
 
+import org.apache.spark.{MapOutputTrackerMaster, SparkEnv}
 import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, SinglePartition}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.execution.{ColumnarRule, SparkPlan}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEEnablePipelinedShuffle, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{
+  AdaptiveSparkPlanHelper,
+  AQEEnablePipelinedShuffle,
+  ShuffleQueryStageExec}
 import org.apache.spark.sql.execution.exchange._
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.internal.SQLConf
@@ -179,6 +184,7 @@ class SparkSessionExtensionHooksSuite extends PlanTest with LocalSparkSession
   }
 
   test("SPARK-63025: repeated actions recover reused barriers including columnar replacements") {
+    val testTag = TreeNodeTag[String]("spark.test.exchangeTag")
     withExtSession { ext =>
       cutRepartition(ext)
       ext.injectColumnar(_ => new ColumnarRule {
@@ -191,6 +197,9 @@ class SparkSessionExtensionHooksSuite extends PlanTest with LocalSparkSession
       // accidentally find the original exchange and mask a missed barrier.
       ext.injectResultStageOptimizerRule(_ => plan => plan.transformDown {
         case q: ShuffleQueryStageExec => q.newReuseInstance(q.id, q.output)
+        case s: ShuffleExchangeExec if s.pipelined =>
+          s.setTagValue(testTag, "preserved")
+          s
       })
     } { spark =>
       for (custom <- Seq(true, false); cleanup <- Seq(false, true)) {
@@ -202,17 +211,54 @@ class SparkSessionExtensionHooksSuite extends PlanTest with LocalSparkSession
           val df = spark.sql(s"SELECT sum(id) FROM ($repartSql)").toDF("total")
           val plan = df.queryExecution.executedPlan
           def flags: Seq[Boolean] = collect(plan) { case s: ShuffleExchangeExec => s.pipelined }
+          def tags: Seq[Option[String]] = collect(plan) {
+            case s: ShuffleExchangeExec => s.getTagValue(testTag)
+          }
           assert(df.collect().toSeq === Seq(Row(6L)))
           val Seq(stage) = collect(plan) { case q: ShuffleQueryStageExec => q }
           assert(stage.plan.isInstanceOf[ReusedExchangeExec])
           assert(stage.shuffle.isInstanceOf[MyShuffleExchangeExec] === custom)
           assert(stage.shuffle.containsTag(PipelinedExchangePlacementPolicy.barrier))
           assert(flags === Seq(true))
+          assert(tags === Seq(Some("preserved")))
           assert(PipelinedExchangePlacementPolicy.hasOutputs(stage.shuffle) ===
             (!custom && !cleanup))
+          assert(PipelinedExchangePlacementPolicy.hasOutputs(stage) === !cleanup)
           assert(df.collect().toSeq === Seq(Row(6L)))
-          assert(flags === Seq(!custom && !cleanup))
+          assert(flags === Seq(!cleanup))
+          assert(tags === Seq(Some("preserved")))
         }
+      }
+
+      withSQLConf(
+          SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED.key -> "true",
+          SQLConf.CLASSIC_SHUFFLE_DEPENDENCY_FILE_CLEANUP_ENABLED.key -> "false",
+          "spark.test.custom" -> "true") {
+        // Unmaterialized custom stage must report false without forcing dependency initialization.
+        val leaf = spark.range(0, 4, 1, 2).queryExecution.sparkPlan
+        val native = ShuffleExchangeExec(HashPartitioning(leaf.output, 2), leaf)
+        val unmaterialized = ShuffleQueryStageExec(
+          0, MyShuffleExchangeExec(native), native.canonicalized)
+        assert(!PipelinedExchangePlacementPolicy.hasOutputs(unmaterialized))
+        assert(!PipelinedExchangePlacementPolicy.hasOutputs(native))
+
+        // Partial map output loss on a 2-mapper custom stage must fall back and preserve tags.
+        val twoMappers = "SELECT /*+ REPARTITION(2, id) */ id FROM range(0, 4, 1, 2)"
+        val df = spark.sql(s"SELECT sum(id) FROM ($twoMappers)").toDF("total")
+        val plan = df.queryExecution.executedPlan
+        assert(df.collect().toSeq === Seq(Row(6L)))
+        val Seq(stage) = collect(plan) { case q: ShuffleQueryStageExec => q }
+        assert(stage.shuffle.isInstanceOf[MyShuffleExchangeExec])
+        assert(PipelinedExchangePlacementPolicy.hasOutputs(stage))
+        val tracker = SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+        tracker.unregisterMapOutput(
+          stage.shuffle.shuffleId, 0, SparkEnv.get.blockManager.blockManagerId)
+        assert(tracker.getNumAvailableOutputs(stage.shuffle.shuffleId) === 1)
+        assert(!PipelinedExchangePlacementPolicy.hasOutputs(stage))
+        assert(df.collect().toSeq === Seq(Row(6L)))
+        assert(collect(plan) {
+          case s: ShuffleExchangeExec => (s.pipelined, s.getTagValue(testTag))
+        } === Seq((false, Some("preserved"))))
       }
     }
   }

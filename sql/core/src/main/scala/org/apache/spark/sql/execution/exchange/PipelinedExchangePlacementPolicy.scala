@@ -21,6 +21,7 @@ import org.apache.spark.{MapOutputTrackerMaster, SparkEnv}
 import org.apache.spark.annotation.Unstable
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
 import org.apache.spark.sql.execution.exchange.PipelinedShuffleEligibility.Shuffle
 import org.apache.spark.sql.execution.joins.ShuffledJoin
 import org.apache.spark.sql.internal.SQLConf
@@ -61,12 +62,22 @@ private[sql] object PipelinedExchangePlacementPolicy {
 
   val barrier = TreeNodeTag[Unit]("pipelinedShuffleBarrier")
 
+  def hasOutputs(q: ShuffleQueryStageExec): Boolean =
+    if (q.isMaterialized) {
+      q.mapStats.forall { stats =>
+        SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+          .getNumAvailableOutputs(stats.shuffleId) == q.shuffle.numMappers
+      }
+    } else {
+      hasOutputs(q.shuffle)
+    }
+
   def hasOutputs(s: ShuffleExchangeLike): Boolean = s match {
     case e: ShuffleExchangeExec => e.initializedShuffleId.exists { id =>
       SparkEnv.get.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
         .getNumAvailableOutputs(id) == e.numMappers
     }
-    // A custom exchange exposes no non-initializing way to verify retained map outputs.
+    // An unmaterialized custom exchange exposes no non-initializing way to verify map outputs.
     case _ => false
   }
 

@@ -1029,11 +1029,14 @@ case class AdaptiveSparkPlanExec(
           val missing = optimizedPlan.exists {
             case q: ShuffleQueryStageExec =>
               q.shuffle.containsTag(PipelinedExchangePlacementPolicy.barrier) &&
-                !PipelinedExchangePlacementPolicy.hasOutputs(q.shuffle)
+                !PipelinedExchangePlacementPolicy.hasOutputs(q)
             case _ => false
           }
           val nextPlan = if (missing) optimizedPlan.transformDown {
-            case s: ShuffleExchangeExec if s.pipelined => s.copy(pipelined = false)
+            case s: ShuffleExchangeExec if s.pipelined =>
+              val r = s.copy(pipelined = false)
+              r.copyTagsFrom(s)
+              r
           } else optimizedPlan
           val newResultStage = ResultQueryStageExec(currentStageId, nextPlan, resultHandler)
           currentStageId += 1
