@@ -119,7 +119,8 @@ final class DataFrameNaFunctions private[sql](df: DataFrame)
 
     val output = df.queryExecution.analyzed.output
     val projections = output.map { attr =>
-      if (attrs.contains(attr) && (attr.dataType == targetColumnType ||
+      // Not `contains`, which also compares the letter case of the name.
+      if (attrs.exists(_.semanticEquals(attr)) && (attr.dataType == targetColumnType ||
         (attr.dataType.isInstanceOf[NumericType] && targetColumnType == DoubleType))) {
         replaceCol(attr, replacementMap)
       } else {
