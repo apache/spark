@@ -13548,7 +13548,8 @@ object functions {
   }
 
   /**
-   * Creates a TIME from the number of seconds since midnight.
+   * Creates a TIME from the number of seconds since midnight. Fractional seconds are rounded half
+   * up to microseconds.
    *
    * @param e
    *   seconds since midnight (0 to 86399.999999). A column that evaluates to a numeric.
