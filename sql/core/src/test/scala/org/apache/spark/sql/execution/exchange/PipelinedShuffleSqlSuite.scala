@@ -109,7 +109,7 @@ class PipelinedShuffleSqlSuite extends SparkFunSuite
       untagged.execute()
       verify(handle, never()).value
       val tagged = join.copy(right = counted)
-      tagged.setTagValue(DistributedPipelinedShuffle.pipelinedProbe, 2)
+      tagged.setTagValue(DistributedPipelinedShuffle.pipelinedProbe, ())
       tagged.execute()
       verify(handle).value
     }
@@ -2179,17 +2179,49 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
   }
 
   test("SPARK-61296: an ordered limit exchange leaves the plan regular") {
+    val ruleLogger = Seq(classOf[DistributedPipelinedShuffle].getName)
     withCluster(2) { spark =>
+      def assertOrderedLimitSkipped(plan: SparkPlan): Unit = {
+        val logs = new LogAppender("ordered limit skip")
+        logs.setThreshold(Level.DEBUG)
+        var result: SparkPlan = null
+        withLogAppender(logs, loggerNames = ruleLogger, level = Some(Level.DEBUG)) {
+          result = DistributedPipelinedShuffle().apply(plan)
+        }
+        assert(result eq plan)
+        assert(!result.isInstanceOf[PipelinedShuffleResultExec])
+        val exchanges = collect(result) { case s: ShuffleExchangeExec => s }
+        assert(exchanges.nonEmpty && exchanges.forall(!_.pipelined))
+        assert(logs.loggingEvents.exists { e =>
+          e.getLevel == Level.DEBUG &&
+            e.getMessage.getFormattedMessage.contains(
+              "Skipping distributed pipelined shuffle: plan contains an ordered-limit shuffle.")
+        })
+      }
+
       val source = spark.range(0, 20, 1, 2).queryExecution.sparkPlan
       val hashShuffle = ShuffleExchangeExec(HashPartitioning(source.output, 2), source)
-      val plan = ShuffleExchangeExec(SinglePartition, hashShuffle, ORDERED_LIMIT)
+      assertOrderedLimitSkipped(ShuffleExchangeExec(SinglePartition, hashShuffle, ORDERED_LIMIT))
 
-      // The hash-only group check also rejects this plan; the origin guard is defensive.
-      val result = DistributedPipelinedShuffle().apply(plan)
-      assert(result eq plan)
-      assert(!result.isInstanceOf[PipelinedShuffleResultExec])
-      val exchanges = collect(result) { case s: ShuffleExchangeExec => s }
-      assert(exchanges.size == 2 && exchanges.forall(!_.pipelined))
+      def eligibleJoin(): SparkPlan = {
+        withSQLConf(SQLConf.DISTRIBUTED_PIPELINED_SHUFFLE_ENABLED.key -> "false") {
+          spark.sql(
+            """SELECT /*+ BROADCAST(b) */ a.id
+              |FROM (SELECT /*+ REPARTITION(2, id) */ id FROM range(0, 20, 1, 2)) a
+              |JOIN range(0, 4, 1, 2) b ON a.id = b.id""".stripMargin
+          ).queryExecution.executedPlan
+        }
+      }
+      assert(DistributedPipelinedShuffle().apply(eligibleJoin())
+        .isInstanceOf[PipelinedShuffleResultExec])
+
+      assertOrderedLimitSkipped(
+        ShuffleExchangeExec(SinglePartition, eligibleJoin(), ORDERED_LIMIT))
+      val joinWithOrderedBuild = eligibleJoin().transformDown {
+        case b: BroadcastExchangeExec =>
+          b.withNewChildren(Seq(ShuffleExchangeExec(SinglePartition, b.child, ORDERED_LIMIT)))
+      }
+      assertOrderedLimitSkipped(joinWithOrderedBuild)
     }
   }
 

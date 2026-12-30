@@ -162,13 +162,12 @@ case class BroadcastHashJoinExec private(
         }
       }
     } else if (joinType == Inner &&
-        getTagValue(DistributedPipelinedShuffle.pipelinedProbe).isDefined &&
+        containsTag(DistributedPipelinedShuffle.pipelinedProbe) &&
         broadcastRelation.value == EmptyHashedRelation) {
       // The interpreted inner join skips its probe on an empty build. Cut the dependency
       // before submitting tasks so no writer waits for a reader, and no streamed expression
       // runs just to drain the channel. Preserve the partition count for downstream operators.
-      new EmptyRDDWithPartitions(
-        sparkContext, getTagValue(DistributedPipelinedShuffle.pipelinedProbe).get)
+      new EmptyRDDWithPartitions(sparkContext, streamedPlan.outputPartitioning.numPartitions)
     } else {
       streamedPlan.execute().mapPartitions { streamedIter =>
         val hashed = BroadcastHashJoinExec.buildReadOnlyRelation(broadcastRelation)

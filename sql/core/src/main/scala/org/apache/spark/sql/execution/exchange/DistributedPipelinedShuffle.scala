@@ -182,7 +182,7 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
 private[sql] object DistributedPipelinedShuffle {
   val candidate = TreeNodeTag[Int]("batchPipelinedShuffleCandidate")
 
-  val pipelinedProbe = TreeNodeTag[Int]("pipelinedBroadcastProbe")
+  val pipelinedProbe = TreeNodeTag[Unit]("pipelinedBroadcastProbe")
 
   private val aqeWarned = new AtomicBoolean(false)
 
@@ -316,8 +316,8 @@ private[sql] object DistributedPipelinedShuffle {
     // Only the full-input plan needs the empty-build shortcut for a pipelined probe.
     selected.foreach {
       case j: BroadcastHashJoinExec if j.joinType == Inner =>
-        probe(j).filter(_.pipelined).foreach { s =>
-          j.setTagValue(pipelinedProbe, s.outputPartitioning.numPartitions)
+        if (probe(j).exists(_.pipelined)) {
+          j.setTagValue(pipelinedProbe, ())
         }
       case _ =>
     }
