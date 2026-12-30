@@ -103,7 +103,7 @@ object ArrowWriter {
         val keyWriter = createFieldWriter(structVector.getChild(MapVector.KEY_NAME))
         val valueWriter = createFieldWriter(structVector.getChild(MapVector.VALUE_NAME))
         new MapWriter(vector, structVector, keyWriter, valueWriter)
-      case (StructType(_), vector: StructVector) =>
+      case (StructLike(_), vector: StructVector) =>
         val children = (0 until vector.size()).map { ordinal =>
           createFieldWriter(vector.getChildByOrdinal(ordinal))
         }

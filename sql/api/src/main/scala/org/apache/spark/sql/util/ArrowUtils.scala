@@ -185,6 +185,10 @@ private[sql] object ArrowUtils {
   // unrecognized reads as unknown). They are part of the wire format shared with other clients.
   private val fileKey = "file"
   private val fileModeKey = "file_mode"
+  // Marks a struct field as an OBJECT. The value is "true". Unlike the tags of the other types
+  // that map to a struct, it is on the field itself, next to `metadataKey`, as the children are
+  // the attributes of the OBJECT, with their own metadata.
+  private val objectStructKey = "SPARK::object::struct"
   private def toArrowMetaData(metadata: Metadata) = {
     if (metadata != null && !metadata.isEmpty) {
       Map(metadataKey -> metadata.json).asJava
@@ -370,11 +374,15 @@ private[sql] object ArrowUtils {
               largeVarTypes,
               Metadata.empty,
               losslessInternalTypes)).asJava)
-      // OBJECT has no marker in Arrow, so `fromArrowField` reads it back as a STRUCT. Callers that
-      // need the logical type must keep the Spark schema, as the Arrow cache does.
       case StructLike(fields) =>
-        val fieldType =
-          new FieldType(nullable, ArrowType.Struct.INSTANCE, null, toArrowMetaData(metadata))
+        // An OBJECT is a struct with a marker, by which `fromArrowField` recognizes it.
+        val arrowMetadata = dt match {
+          case _: SqlObjectType =>
+            val base = Option(toArrowMetaData(metadata)).map(_.asScala.toMap).getOrElse(Map.empty)
+            (base + (objectStructKey -> "true")).asJava
+          case _ => toArrowMetaData(metadata)
+        }
+        val fieldType = new FieldType(nullable, ArrowType.Struct.INSTANCE, null, arrowMetadata)
         new Field(
           name,
           fieldType,
@@ -738,8 +746,13 @@ private[sql] object ArrowUtils {
       sameFields(left.getFields, right.getFields))
   }
 
+  private def isMarkedAsObject(field: Field): Boolean =
+    field.getMetadata.getOrDefault(objectStructKey, "false") == "true"
+
   def fromArrowField(field: Field): DataType = {
     field.getType match {
+      case arrowType if arrowType != ArrowType.Struct.INSTANCE && isMarkedAsObject(field) =>
+        throw ExecutionErrors.arrowObjectMarkerOnNonStructError(field.getName, arrowType)
       // An IPC reader that has not loaded Arrow's UUID extension exposes the physical
       // fixed-size binary type with the extension tag. Width alone never identifies a UUID.
       case _: ArrowType.FixedSizeBinary if isUuidStorageField(field) => UuidType
@@ -800,11 +813,15 @@ private[sql] object ArrowUtils {
           GeographyType(srid)
         }
       case ArrowType.Struct.INSTANCE =>
-        val fields = field.getChildren().asScala.map { child =>
-          val dt = fromArrowField(child)
-          StructField(child.getName, dt, child.isNullable, fromArrowMetaData(child.getMetadata))
-        }
-        StructType(fields.toArray)
+        val fields = field
+          .getChildren()
+          .asScala
+          .map { child =>
+            val dt = fromArrowField(child)
+            StructField(child.getName, dt, child.isNullable, fromArrowMetaData(child.getMetadata))
+          }
+          .toArray
+        if (isMarkedAsObject(field)) SqlObjectType(fields) else StructType(fields)
       // Recover the exact precision of nanosecond timestamps from the field metadata written by
       // `toPrecisionTaggedArrowField`. Foreign Arrow data (or an out-of-range value) has no usable
       // key, so fall back to the canonical maximum precision via `fromArrowType`.

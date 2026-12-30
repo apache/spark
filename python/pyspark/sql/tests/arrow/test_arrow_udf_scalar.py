@@ -240,6 +240,16 @@ class ScalarArrowUDFTestsMixin:
             result.collect(),
         )
 
+    def test_arrow_udf_input_arrow_array_object(self):
+        # The Arrow type of the input marks the OBJECT values. The declared return type applies.
+        @arrow_udf("array<struct<a: long>>")
+        def identity(col):
+            return col
+
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            df = self.spark.range(1).selectExpr("array(object('a', id)) AS arr")
+            self.assertEqual(df.select(identity("arr").alias("r")).collect(), [Row(r=[Row(a=0)])])
+
     def test_arrow_udf_input_arrow_array_struct(self):
         import pyarrow as pa
 

@@ -1219,6 +1219,74 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     }
   }
 
+  test("SPARK-63465: a LocalRelation with OBJECT values") {
+    def objectType(names: String*): SqlObjectType =
+      SqlObjectType(names.map(StructField(_, IntegerType)).toArray)
+    def schemaOf(dt: DataType): StructType =
+      new StructType().add("o", dt).add("arr", ArrayType(dt))
+    val rows = Seq(
+      InternalRow(
+        InternalRow(1, 2),
+        new GenericArrayData(Array[scala.Any](InternalRow(3, 4), null))),
+      InternalRow(null, null))
+    def relation(uploaded: DataType, requested: Option[DataType]): proto.Relation =
+      createLocalRelationProto(
+        DataTypeUtils.toAttributes(schemaOf(uploaded)),
+        rows,
+        schema = requested.map(schemaOf))
+    def withoutData(requested: DataType): proto.Relation =
+      proto.Relation
+        .newBuilder()
+        .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(schemaOf(requested).json))
+        .build()
+
+    val obj = objectType("a", "b")
+    val struct = StructType(obj.fields)
+    val expectedRows = Seq(Row(Row(1, 2), Seq(Row(3, 4), null)), Row(null, null))
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      // The requested schema applies, whether the data is marked as an OBJECT or not.
+      Seq(
+        (obj, None, obj),
+        (obj, Some(obj), obj),
+        (struct, Some(obj), obj),
+        (obj, Some(struct), struct),
+        (objectType("x", "y"), Some(obj), obj)).foreach { case (uploaded, requested, expected) =>
+        val df = Dataset.ofRows(spark, transform(relation(uploaded, requested)))
+        assert(df.schema === schemaOf(expected))
+        assert(df.collect().toSeq === expectedRows)
+      }
+      assert(transform(withoutData(obj)).schema === schemaOf(obj))
+    }
+
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      Seq(relation(obj, None), relation(struct, Some(obj)), withoutData(obj)).foreach { rel =>
+        checkError(
+          exception = intercept[SparkException](transform(rel)),
+          condition = "FEATURE_NOT_ENABLED",
+          parameters = Map(
+            "featureName" -> "OBJECT type",
+            "configKey" -> SQLConf.OBJECT_TYPE_ENABLED.key,
+            "configValue" -> "true"))
+      }
+    }
+
+    val differInCase = objectType("a", "A")
+    Seq(relation(differInCase, None), withoutData(differInCase)).foreach { rel =>
+      withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+        assert(
+          intercept[AnalysisException](transform(rel)).getCondition ==
+            "OBJECT_DUPLICATE_ATTRIBUTE")
+      }
+      withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "true") {
+        assert(transform(rel).schema === schemaOf(differInCase))
+      }
+    }
+  }
+
   test("a LocalRelation with FILE values needs the FILE type flag") {
     // A FILE at the top level and nested in a struct field, an array element and a map value.
     val file = FileType.external

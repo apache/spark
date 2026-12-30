@@ -165,6 +165,15 @@ private[sql] trait ExecutionErrors extends DataTypeErrorsBase {
       messageParameters = Map("typeName" -> typeName.toString))
   }
 
+  def arrowObjectMarkerOnNonStructError(
+      fieldName: String,
+      arrowType: ArrowType): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "ARROW_OBJECT_MARKER_ON_NON_STRUCT",
+      messageParameters =
+        Map("fieldName" -> toSQLId(Seq(fieldName)), "arrowType" -> arrowType.toString))
+  }
+
   def duplicatedFieldNameInArrowStructError(
       fieldNames: Seq[String]): SparkUnsupportedOperationException = {
     new SparkUnsupportedOperationException(

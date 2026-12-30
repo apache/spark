@@ -204,6 +204,21 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  /**
+   * Checks the OBJECT types in a type that `DataType.fromJson` or `ArrowUtils.fromArrowSchema`
+   * built from user input. Both also restore stored schemas, so unlike the DDL parser they accept
+   * OBJECT when it is disabled, and attribute names that differ only in case.
+   */
+  private[sql] def checkObjectTypes(dataType: DataType, conf: SQLConf): Unit = {
+    dataType.existsRecursively {
+      case o: SqlObjectType =>
+        if (!conf.objectTypeEnabled) throw DataTypeErrors.objectTypeNotEnabledError()
+        o.checkAttributeNames(conf.caseSensitiveAnalysis)
+        false
+      case _ => false
+    }
+  }
+
   private[sql] def failIfVectorTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
     if (!conf.isVectorTypeEnabled && dataType.existsRecursively(_.isInstanceOf[VectorDataType])) {
       failIfFileTypeDisabled(dataType, conf)

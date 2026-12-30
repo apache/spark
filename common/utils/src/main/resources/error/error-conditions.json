@@ -144,6 +144,12 @@
     ],
     "sqlState" : "22003"
   },
+  "ARROW_OBJECT_MARKER_ON_NON_STRUCT" : {
+    "message" : [
+      "The Arrow field <fieldName> is marked as an OBJECT, but its Arrow type is <arrowType> and not a struct."
+    ],
+    "sqlState" : "42K0G"
+  },
   "ARROW_SCHEMA_FIELD_COUNT_MISMATCH" : {
     "message" : [
       "Arrow schema mismatch: encoder has <encoderFieldCount> fields but Arrow data only has <arrowColumnCount> columns."
