@@ -303,8 +303,6 @@ SELECT CAST(object('a', 1) AS OBJECT<b INT>);
 SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
 SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT>);
 SELECT CAST(object('a', true) AS OBJECT<a DATE>);
--- ASSERT ERROR: TRY_CAST between OBJECT types.
-SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>);
 -- Explicit CAST between OBJECT and STRUCT: by position to a STRUCT, and by name to an OBJECT.
 SELECT CAST(object('a', 1) AS STRUCT<a INT>);
 SELECT CAST(object('a', '1', 'b', 2) AS STRUCT<b: INT, x: STRING>) AS s;
@@ -322,10 +320,29 @@ SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT>);
 SELECT CAST(named_struct('a', true) AS OBJECT<a DATE>);
 SELECT CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
 SELECT CAST(object('a', true) AS STRUCT<a: DATE>);
--- ASSERT ERROR: TRY_CAST and implicit casts between OBJECT and STRUCT.
+-- ASSERT ERROR: implicit casts between OBJECT and STRUCT.
+SELECT coalesce(named_struct('a', 1), object('a', 1));
+-- TRY_CAST pairs attributes as CAST does, and a nullable attribute that does not convert is NULL.
+SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT TRY_CAST(object('a', 1) AS STRUCT<a: INT>);
 SELECT TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>);
-SELECT coalesce(named_struct('a', 1), object('a', 1));
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<b INT, a INT>);
+SELECT TRY_CAST(named_struct('a', 'x', 'b', '2') AS OBJECT<b INT, a INT>);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS STRUCT<b: INT, a: INT>) AS s;
+SELECT TRY_CAST(object('o', object('x', 'bad', 'y', '2'), 'l', array(object('z', 'bad')))
+  AS OBJECT<l ARRAY<OBJECT<z INT>>, o STRUCT<p: INT, q: INT>>);
+SELECT TRY_CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<a INT>);
+-- ASSERT: a NOT NULL attribute never is NULL, as in a STRUCT.
+SELECT TRY_CAST(object('a', 1000) AS OBJECT<a TINYINT NOT NULL>),
+  TRY_CAST(named_struct('a', 1000) AS STRUCT<a: TINYINT NOT NULL>) AS s;
+-- ASSERT ERROR: a conversion that can return NULL into a NOT NULL attribute.
+SELECT TRY_CAST(object('a', '1') AS OBJECT<a INT NOT NULL>);
+SELECT TRY_CAST(named_struct('a', '1') AS STRUCT<a: INT NOT NULL>);
+-- ASSERT ERROR: other or repeated names, another number of fields, or no cast of an attribute.
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
+SELECT TRY_CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>);
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
+SELECT TRY_CAST(object('a', true) AS OBJECT<a DATE>);
 
 -- Optimizer nullability changes on one side of an OBJECT equality keep the plan valid.
 SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))
