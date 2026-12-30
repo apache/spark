@@ -153,6 +153,10 @@ object GeneratedColumn {
       relation: DataSourceV2Relation,
       colName: String,
       genExpr: GenerationExpression) {
+    // TODO: A generated column defined before Spark 4.4 on decimals whose common type needs more
+    // than 38 digits may have stored the rounding cast comparison as its modeled expression, so it
+    // keeps computing that comparison. Comparing it exactly needs the expression to be stored
+    // again.
     private lazy val modeledExpression = Option(genExpr.getExpression).flatMap { expression =>
       SQLConf.withExistingConf(StoredExpressionText.fixedConf(SQLConf.get)) {
         V2ExpressionUtils.toCatalyst(expression)

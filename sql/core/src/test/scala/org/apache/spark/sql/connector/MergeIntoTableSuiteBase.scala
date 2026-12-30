@@ -3656,6 +3656,40 @@ abstract class MergeIntoTableSuiteBase extends RowLevelOperationSuiteBase
     }
   }
 
+  test("SPARK-62675: merge with a CHAR comparison on a constant from a WITH RECURSIVE clause") {
+    // MERGE conditions cannot contain subqueries, but the values of its actions can.
+    withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true") {
+      Seq("t.c = (SELECT v FROM k)", "t.c IN ('XX', (SELECT v FROM k))").foreach { cond =>
+        withClue(cond) {
+          createTable("pk INT NOT NULL, c CHAR(5), dep STRING")
+          append("pk INT NOT NULL, c STRING, dep STRING",
+            """{ "pk": 1, "c": "US", "dep": "hr" }
+              |{ "pk": 2, "c": "DE", "dep": "hr" }
+              |{ "pk": 3, "c": "US", "dep": "software" }
+              |""".stripMargin)
+
+          sql(
+            s"""WITH RECURSIVE r(n) AS (
+               |  SELECT 1
+               |  UNION ALL
+               |  SELECT n + 1 FROM r WHERE n < 3
+               |), k AS (SELECT 'US' AS v)
+               |MERGE INTO $tableNameAsString t
+               |USING (SELECT n AS pk FROM r) s
+               |ON t.pk = s.pk
+               |WHEN MATCHED THEN
+               | UPDATE SET dep = CASE WHEN $cond THEN 'x' ELSE t.dep END
+               |""".stripMargin)
+
+          checkAnswer(
+            sql(s"SELECT * FROM $tableNameAsString"),
+            Row(1, "US   ", "x") :: Row(2, "DE   ", "hr") :: Row(3, "US   ", "x") :: Nil)
+          sql(s"DROP TABLE $tableNameAsString")
+        }
+      }
+    }
+  }
+
   gridTest("SPARK-61462, SPARK-62532: delete-only merge comparing mixed-padding CHAR columns")(
       Seq(false, true)) { inScan =>
     createTable("pk INT NOT NULL, c CHAR(3), dep STRING")

@@ -1802,6 +1802,26 @@ object StateStore extends Logging {
     logInfo(log"Closed ${MDC(LogKeys.STATE_STORE_PROVIDER_ID, storeProviderId)}")
   }
 
+  /** Close all the given providers, then throw the first error with the others suppressed. */
+  private def closeProviders(
+      providers: Iterator[(StateStoreProviderId, StateStoreProvider)]): Unit = {
+    var error: Throwable = null
+    providers.foreach { case (id, provider) =>
+      provider.maintenanceLock.writeLock().lock()
+      try {
+        closeProvider(id, provider)
+      } catch {
+        // Also an InterruptedException: the providers are not in loadedProviders anymore, so a
+        // provider skipped here would never be closed.
+        case t: Throwable =>
+          if (error == null) error = t else if (t ne error) error.addSuppressed(t)
+      } finally {
+        provider.maintenanceLock.writeLock().unlock()
+      }
+    }
+    if (error != null) throw error
+  }
+
   /**
    * Remove a provider from loadedProviders by key and close it.
    * WARNING: CAN ONLY BE CALLED FROM MAINTENANCE THREAD!
@@ -1815,9 +1835,13 @@ object StateStore extends Logging {
   }
 
   /** Unload all state store providers: unit test purpose */
-  private[sql] def unloadAll(): Unit = loadedProviders.synchronized {
-    loadedProviders.foreach { case (id, provider) => closeProvider(id, provider) }
-    loadedProviders.clear()
+  private[sql] def unloadAll(): Unit = {
+    val providersToClose = loadedProviders.synchronized {
+      val providers = loadedProviders.toSeq
+      loadedProviders.clear()
+      providers
+    }
+    closeProviders(providersToClose.iterator)
   }
 
   /** Whether a state store provider is loaded or not */
@@ -1867,16 +1891,16 @@ object StateStore extends Logging {
     // acquire maintenanceLock then loadedProviders.synchronized, so holding
     // loadedProviders while awaiting termination would deadlock.
     stopMaintenanceTaskWithoutLock()
-    loadedProviders.synchronized {
-      loadedProviders.foreach { case (id, provider) => closeProvider(id, provider) }
+    val providersToClose = loadedProviders.synchronized {
+      val providers = loadedProviders.toSeq
       loadedProviders.clear()
       _coordRef = null
+      providers
     }
     // Drain after stopping the pool to catch anything queued during shutdown.
-    while (!unloadedProvidersToClose.isEmpty) {
-      val (id, provider, _) = unloadedProvidersToClose.poll()
-      closeProvider(id, provider)
-    }
+    val queuedProviders = Iterator.continually(unloadedProvidersToClose.poll())
+      .takeWhile(_ != null).map { case (id, provider, _) => (id, provider) }
+    closeProviders(providersToClose.iterator ++ queuedProviders)
     logInfo("StateStore stopped")
   }
 

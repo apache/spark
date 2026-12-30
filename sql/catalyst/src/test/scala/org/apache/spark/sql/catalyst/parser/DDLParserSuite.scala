@@ -30,7 +30,7 @@ import org.apache.spark.sql.connector.catalog.TableChange.ColumnPosition.{after,
 import org.apache.spark.sql.connector.expressions.{ApplyTransform, BucketTransform, ClusterByTransform, DaysTransform, FieldReference, HoursTransform, IdentityTransform, LiteralValue, MonthsTransform, Transform, YearsTransform}
 import org.apache.spark.sql.connector.expressions.LogicalExpressions.bucket
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, Decimal, IntegerType, LongType, StringType, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampType, TimeType}
+import org.apache.spark.sql.types.{DataType, Decimal, IntegerType, LongType, SqlObjectType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType, TimestampType, TimeType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.storage.StorageLevelMapper
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
@@ -90,6 +90,35 @@ class DDLParserSuite extends AnalysisTest {
       exception = parseException(sql),
       condition = "PARSE_SYNTAX_ERROR",
       parameters = Map("error" -> "':'", "hint" -> ""))
+  }
+
+  test("SPARK-62155: OBJECT columns in CREATE TABLE") {
+    val sql = "CREATE TABLE my_tab(o OBJECT<a: INT NOT NULL, b STRING>, e OBJECT<>) USING parquet"
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val expectedTableSpec = TableSpec(
+        Seq("my_tab"),
+        Some(Seq(
+          ColumnDefinition("o", SqlObjectType(Array(
+            StructField("a", IntegerType, nullable = false), StructField("b", StringType)))),
+          ColumnDefinition("e", SqlObjectType(Array.empty)))),
+        Seq.empty[Transform],
+        Map.empty[String, String],
+        Some("parquet"),
+        OptionList(Seq.empty),
+        None,
+        None,
+        None)
+      testCreateOrReplaceDdl(sql, expectedTableSpec, expectedIfNotExists = false)
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException](parsePlan(sql)),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "OBJECT type",
+          "configKey" -> "spark.sql.objectType.enabled",
+          "configValue" -> "true"))
+    }
   }
 
   test("SPARK-57164: nanos timestamp types in CREATE TABLE / ALTER TABLE columns") {

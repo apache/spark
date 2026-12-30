@@ -226,8 +226,11 @@ class ArrowCachedBatchSerializer extends SimpleMetricsCachedBatchSerializer {
     // Types not handled by ArrowColumnReader must use the fallback path.
     val needsFallback = selectedSchema.fields.exists { f =>
       f.dataType match {
-        case _: ArrayType | _: StructType | _: MapType => true
+        case _: ArrayType | _: MapType => true
+        case StructLike(_) => true
         case CalendarIntervalType | VariantType | NullType => true
+        // ArrowColumnVector reads UUID storage. The fast binary reader expects VarBinaryVector.
+        case UuidType => true
         case _: UserDefinedType[_] => true
         // Geometry/Geography are represented as an Arrow struct (srid + wkb); the fast-path
         // ArrowColumnReader does not handle them, so route them through the fallback.

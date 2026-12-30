@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern._
+import org.apache.spark.sql.catalyst.util.TypeUtils
 
 
 /**
@@ -296,6 +297,11 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
       case p: BatchEvalPython => p
       case p: ArrowEvalPython => p
 
+      // An UPDATE or a MERGE that is not rewritten as a row-level operation does not run. The
+      // planner rejects it, and it names the table only when the table is the command's child.
+      case u: UpdateTable => u
+      case m: MergeIntoTable => m
+
       // A DELETE that is not rewritten as a row-level operation does not read its table: the
       // planner expects the table as its child, and translates the condition into filters for the
       // data source or rejects the DELETE. A Python UDF left in the condition cannot be translated.
@@ -370,7 +376,7 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
               if (validUdfs.exists(_.evalType != PythonEvalType.SQL_BATCHED_UDF)) {
                 // Use BatchEvalPython if UDT is detected
                 logWarning(log"Arrow optimization disabled due to " +
-                  log"${MDC(REASON, "UDT input or return type")}. " +
+                  log"${MDC(REASON, "UDT or UUID input or return type")}. " +
                   log"Falling back to non-Arrow-optimized UDF execution.")
               }
               BatchEvalPython(validUdfs, child.output, resultAttrs, child, evalCondition)
@@ -449,6 +455,10 @@ object ExtractPythonUDTFs extends Rule[LogicalPlan] {
     case _ => plan.transformUpWithPruning(_.containsPattern(GENERATE)) {
       case g @ Generate(func: PythonUDTF, _, _, _, _, child) => func.evalType match {
         case PythonEvalType.SQL_TABLE_UDF =>
+          BatchEvalPythonUDTF(func, g.requiredChildOutput, g.generatorOutput, child)
+        // The element schema can be inferred by analyze(), after the Python UDTF is created.
+        case PythonEvalType.SQL_ARROW_TABLE_UDF if TypeUtils.containsUuid(func.elementSchema) ||
+            func.children.exists(c => TypeUtils.containsUuid(c.dataType)) =>
           BatchEvalPythonUDTF(func, g.requiredChildOutput, g.generatorOutput, child)
         case PythonEvalType.SQL_ARROW_TABLE_UDF =>
           ArrowEvalPythonUDTF(func, g.requiredChildOutput, g.generatorOutput, child, func.evalType)

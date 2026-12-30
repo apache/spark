@@ -399,6 +399,63 @@ abstract class StateStoreDecoupledMaintenanceSuiteBase[
       "setUnloaded should run after close() even if it throws")
   }
 
+  test("SPARK-62909: StateStore.stop closes every provider even if closing one throws") {
+    val providers = Seq(0, 1).map { i =>
+      StateStoreProviderId(StateStoreId("stopTest", i, 0), UUID.randomUUID) ->
+        new FakeStateStoreProviderTracksCloseThread {
+          override def close(): Unit = throw new RuntimeException(s"close $i failed")
+        }
+    }
+    val loaded = getLoadedProviders()
+    loaded.synchronized { loaded ++= providers }
+
+    val e = intercept[RuntimeException] {
+      StateStore.stop()
+    }
+    assert((e +: e.getSuppressed).map(_.getMessage).toSet ===
+      Set("close 0 failed", "close 1 failed"))
+    assert(providers.forall(_._2.unloaded))
+  }
+
+  test("SPARK-62909: StateStore.stop closes every provider even if closing them is interrupted") {
+    val error = new InterruptedException("close failed")
+    val providers = Seq(0, 1).map { i =>
+      StateStoreProviderId(StateStoreId("stopTest", i, 0), UUID.randomUUID) ->
+        new FakeStateStoreProviderTracksCloseThread {
+          override def close(): Unit = throw error
+        }
+    }
+    val loaded = getLoadedProviders()
+    loaded.synchronized { loaded ++= providers }
+
+    val e = intercept[InterruptedException] {
+      StateStore.stop()
+    }
+    assert(e eq error)
+    assert(providers.forall(_._2.unloaded))
+  }
+
+  test("SPARK-62909: StateStore.unloadAll waits for maintenance before closing a provider") {
+    val id = StateStoreProviderId(StateStoreId("unloadTest", 0, 0), UUID.randomUUID)
+    val provider = new FakeStateStoreProviderTracksCloseThread
+    val loaded = getLoadedProviders()
+    loaded.synchronized { loaded += id -> provider }
+
+    provider.maintenanceLock.readLock().lock()
+    val unloadThread = new Thread(() => StateStore.unloadAll())
+    try {
+      unloadThread.start()
+      eventually(timeout(5.seconds)) {
+        assert(provider.maintenanceLock.hasQueuedThreads)
+      }
+      assert(!provider.unloaded)
+    } finally {
+      provider.maintenanceLock.readLock().unlock()
+    }
+    unloadThread.join(10000)
+    assert(provider.unloaded)
+  }
+
   test("concurrent snapshot and cleanup on same provider " +
       "both succeed") {
     withSparkContext { sc =>

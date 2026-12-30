@@ -50,7 +50,7 @@ import org.apache.spark.sql.execution.datasources.DataSourceStrategy
 import org.apache.spark.sql.execution.datasources.v2.{PushDownUtils, StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetSeqMetadata, OffsetSeqMetadataBase}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{AnyTimestampNanoType, AnyTimeType, ArrayType, BinaryType, BooleanType, DataType, DatetimeType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegralType, MapType, NullType, StringType, StructType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VariantType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{AnyTimestampNanoType, AnyTimeType, ArrayType, BinaryType, BooleanType, DataType, DatetimeType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegralType, MapType, NullType, StringType, StructLike, StructType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VariantType, YearMonthIntervalType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 /**
@@ -141,15 +141,15 @@ private[sql] object StreamingV2ScanPushDown
    * expression, so that the optimizer of a micro-batch, and the check of its plan, may put the
    * value in place of the column: the types whose equal values are the same, the types that no
    * equality compares, as they are not orderable, such as maps and variants, whose columns are
-   * never equal to a value, and the structs, arrays and user-defined types of these. Not the
-   * floating types, as 0.0 is equal to -0.0, nor the strings that a collation finds equal.
+   * never equal to a value, and the structs, objects, arrays and user-defined types of these. Not
+   * the floating types, as 0.0 is equal to -0.0, nor the strings that a collation finds equal.
    */
   private def hasExactEquality(dataType: DataType): Boolean = dataType match {
     case _: IntegralType | _: DecimalType | BooleanType | DateType | TimestampType |
          TimestampNTZType | _: AnyTimestampNanoType | _: TimeType | _: DayTimeIntervalType |
          _: YearMonthIntervalType | BinaryType | NullType => true
     case string: StringType => string.supportsBinaryEquality
-    case struct: StructType => struct.fields.forall(field => hasExactEquality(field.dataType))
+    case StructLike(fields) => fields.forall(field => hasExactEquality(field.dataType))
     case array: ArrayType => hasExactEquality(array.elementType)
     case udt: UserDefinedType[_] => hasExactEquality(udt.sqlType)
     case other => !OrderUtils.isOrderable(other)
@@ -176,14 +176,14 @@ private[sql] object StreamingV2ScanPushDown
   }
 
   // The value of a literal of `dataType` with its floating values as their bits, and its structs,
-  // arrays and maps as sequences, which compare by their values, see `exact`.
+  // objects, arrays and maps as sequences, which compare by their values, see `exact`.
   private def exactValue(value: Any, dataType: DataType): Any = (value, dataType) match {
     case (null, _) => null
     case (double: Double, DoubleType) => java.lang.Double.doubleToLongBits(double)
     case (float: Float, FloatType) => java.lang.Float.floatToIntBits(float)
-    case (row: InternalRow, struct: StructType) =>
-      struct.fields.indices.map { i =>
-        val fieldType = struct(i).dataType
+    case (row: InternalRow, StructLike(fields)) =>
+      fields.indices.map { i =>
+        val fieldType = fields(i).dataType
         if (row.isNullAt(i)) null else exactValue(row.get(i, fieldType), fieldType)
       }
     case (array: ArrayData, ArrayType(elementType, _)) =>

@@ -99,9 +99,23 @@ class RandomDataGeneratorSuite extends SparkFunSuite with SQLHelper {
     colOneType <- atomicTypesWithDataGenerators;
     colTwoType <- atomicTypesWithDataGenerators
   ) {
-    val structType = StructType(StructField("a", colOneType) :: StructField("b", colTwoType) :: Nil)
-    test(s"$structType") {
-      testRandomDataGeneration(structType)
+    val fields = Array(StructField("a", colOneType), StructField("b", colTwoType))
+    Seq(StructType(fields), SqlObjectType(fields)).foreach { structLike =>
+      test(s"$structLike") {
+        testRandomDataGeneration(structLike)
+      }
+    }
+  }
+
+  test("randomRow generates nested STRUCT and OBJECT layouts") {
+    val fields = Array(StructField("i", IntegerType, nullable = false))
+
+    Seq(StructType(fields), SqlObjectType(fields)).foreach { nestedType =>
+      val schema = StructType(Array(StructField("nested", nestedType, nullable = false)))
+      val nested = RandomDataGenerator.randomRow(new Random(33), schema).getStruct(0)
+
+      assert(nested.length === fields.length)
+      assert(!nested.isNullAt(0))
     }
   }
 
