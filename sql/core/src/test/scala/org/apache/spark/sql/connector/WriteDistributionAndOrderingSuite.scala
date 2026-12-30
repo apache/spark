@@ -1103,6 +1103,36 @@ class WriteDistributionAndOrderingSuite extends DistributionAndOrderingSuiteBase
     checkClusteredDistributionAndLocalSortContainsV2Function("overwriteDynamic", Some(10))
   }
 
+  test("SPARK-60783: clustered distribution and local sort by a function that inherits " +
+    "produceResult") {
+    // `bucket` binds to `InheritedBucketFunction`, whose `produceResult` is in its superclass. The
+    // write resolves it as it does `BucketFunction`, rather than keeping a transform it cannot run.
+    catalog.createFunction(Identifier.of(Array.empty, "bucket"), UnboundInheritedBucketFunction)
+    val bucketTransform = BucketTransform(LiteralValue(10, IntegerType), Seq(FieldReference("id")))
+    val tableDistribution = Distributions.clustered(Array(bucketTransform))
+    val tableOrdering = Array[SortOrder](
+      sort(bucketTransform, SortDirection.ASCENDING, NullOrdering.NULLS_FIRST))
+
+    val bucketExpr = ApplyFunctionExpression(InheritedBucketFunction, Seq(Literal(10), attr("id")))
+    val writeOrdering = Seq(
+      catalyst.expressions.SortOrder(
+        bucketExpr,
+        catalyst.expressions.Ascending,
+        catalyst.expressions.NullsFirst,
+        Seq.empty
+      )
+    )
+
+    checkWriteRequirements(
+      tableDistribution,
+      tableOrdering,
+      tableNumPartitions = None,
+      expectedWritePartitioning =
+        clusteredWritePartitioning(Seq(bucketExpr), targetNumPartitions = None, coalesce = false),
+      expectedWriteOrdering = writeOrdering,
+      writeCommand = "append")
+  }
+
   private def checkClusteredDistributionAndLocalSortContainsV2FunctionInVariousCases(
     cmd: String): Unit = {
     Seq(true, false).foreach { distributionStrictlyRequired =>
