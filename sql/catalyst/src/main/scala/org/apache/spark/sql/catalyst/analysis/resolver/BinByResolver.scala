@@ -126,12 +126,12 @@ class BinByResolver(operatorResolver: Resolver, expressionResolver: ExpressionRe
 
     val distributeReplacements =
       AttributeMap(distributeAttributes.zip(scaledDistributeColumns))
-    val childOutput = scopes.current.output.map { attribute =>
-      distributeReplacements.getOrElse(attribute, attribute)
-    }
-
     scopes.overwriteOutputAndExtendHiddenOutput(
-      output = childOutput ++ appendedAttributes,
+      output = BinBy.computeOutput(
+        scopes.current.output,
+        distributeReplacements,
+        appendedAttributes
+      ),
       retainQualifiedAccessOnlyOutput = true
     )
     removeConsumedDistributeInputsFromHiddenOutput(distributeAttributes)
