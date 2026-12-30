@@ -531,8 +531,8 @@ CREATE TEMPORARY FUNCTION object_return_widen()
 SELECT object_return_widen();
 DROP TEMPORARY FUNCTION object_return_widen;
 
--- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, nullable, and STRUCT/OBJECT
--- return assignments are rejected.
+-- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, and STRUCT/OBJECT return
+-- assignments are rejected.
 CREATE TEMPORARY FUNCTION object_return_reordered()
   RETURNS OBJECT<a INT, b STRING> RETURN object('b', 1, 'a', 'x');
 CREATE TEMPORARY FUNCTION object_return_renamed()
@@ -541,12 +541,17 @@ CREATE TEMPORARY FUNCTION object_return_degree()
   RETURNS OBJECT<a INT, b STRING> RETURN object('a', 1);
 CREATE TEMPORARY FUNCTION object_return_incompatible()
   RETURNS OBJECT<a INT> RETURN object('a', array(1));
-CREATE TEMPORARY FUNCTION object_return_nullable()
-  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
 CREATE TEMPORARY FUNCTION object_return_struct()
   RETURNS OBJECT<a INT> RETURN named_struct('a', 1);
 CREATE TEMPORARY FUNCTION struct_return_object()
   RETURNS STRUCT<a: INT> RETURN object('a', 1);
+
+-- A body that can return a NULL in a NOT NULL attribute is accepted.
+CREATE TEMPORARY FUNCTION object_return_nullable()
+  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
+-- ASSERT ERROR: a call fails for an actual NULL in a NOT NULL attribute.
+SELECT object_return_nullable();
+DROP TEMPORARY FUNCTION object_return_nullable;
 
 -- Function arguments and parameter defaults are assigned by the same rule.
 CREATE TEMPORARY FUNCTION object_param(
