@@ -169,9 +169,12 @@ object TableCapabilityCheck extends (LogicalPlan => Unit) {
     plan match {
       case withCTE: WithCTE =>
         walk(withCTE.plan)
-        // A definition that the walk did not reach is not read, as InlineCTE drops it, but lookup
-        // join formation runs before InlineCTE and fails on an ineligible join in it, as the
-        // analysis check of a query does. So its joins are checked here, before the command runs.
+        // A definition that the walk did not reach is not read as a scan: it is unreferenced, and
+        // InlineCTE drops it, or only the lookup side of a lookup join reads it. Lookup join
+        // formation runs before InlineCTE and fails on an ineligible join in either, as the
+        // analysis check of a query does. So their joins are checked here, before the command runs.
+        // The analysis of a SQL or DataFrame command already rejects such a join; this covers a
+        // command whose query was not checked.
         withCTE.cteDefs.filterNot(cteDef => walkedCTEs.contains(cteDef.id)).foreach { cteDef =>
           rejectIneligibleJoins(cteDef.child, cteDefs)
         }

@@ -2434,16 +2434,24 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
             }
           }
         }
-        // A lookup-only WITH clause that the command reads with no join fails as a batch read.
-        checkError(
-          exception = intercept[AnalysisException] {
-            sql(s"WITH d AS (TABLE $EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup) " +
-              "INSERT OVERWRITE TABLE recording_sink SELECT * FROM d")
-          },
-          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
-          sqlState = "0A000",
-          parameters = Map(
-            "tableName" -> "`SimpleExternalLookupTable`", "operation" -> "batch scan"))
+        // A lookup-only WITH clause that the command reads with no join fails as a batch read,
+        // also when only a subquery expression or a second definition reads it.
+        val lookupOnly = s"d AS (TABLE $EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup)"
+        Seq(
+          s"WITH $lookupOnly INSERT OVERWRITE TABLE recording_sink SELECT * FROM d",
+          s"WITH $lookupOnly INSERT OVERWRITE TABLE recording_sink " +
+            "SELECT id, 'x' FROM badge_scans WHERE id IN (SELECT id FROM d)",
+          s"WITH $lookupOnly, e AS (SELECT * FROM d) " +
+            "INSERT OVERWRITE TABLE recording_sink SELECT * FROM e").foreach { command =>
+          withClue(command) {
+            checkError(
+              exception = intercept[AnalysisException](sql(command)),
+              condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+              sqlState = "0A000",
+              parameters = Map(
+                "tableName" -> "`SimpleExternalLookupTable`", "operation" -> "batch scan"))
+          }
+        }
       }
     }
   }
@@ -2452,8 +2460,31 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     withSQLConf(
         s"spark.sql.catalog.$EXTERNAL_LOOKUP_CATALOG_NAME" ->
           classOf[ExternalLookupTestCatalog].getName) {
-      withTempView("badge_scans") {
+      withTempView("badge_scans", "recording_sink") {
         Seq(1).toDF("id").createOrReplaceTempView("badge_scans")
+        sql("CREATE TEMPORARY VIEW recording_sink (id INT, department STRING) " +
+          s"USING ${classOf[RecordingV1WriteSource].getName}")
+        // From SQL, a join with a static left side in an unreferenced definition fails analysis,
+        // for a hinted table and a lookup-only table, as the same join in a query does.
+        Seq(
+          ("dual", "/*+ EXTERNAL_LOOKUP(t) */", "`DualCapabilityExternalLookupTable`"),
+          ("lookup", "", "`SimpleExternalLookupTable`")).foreach { case (table, hint, relation) =>
+          withClue(table) {
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql(s"""
+                  |WITH d AS (
+                  |  SELECT $hint s.id, t.department
+                  |  FROM badge_scans s JOIN $EXTERNAL_LOOKUP_CATALOG_NAME.ns.$table t
+                  |  ON s.id = t.id)
+                  |INSERT OVERWRITE TABLE recording_sink SELECT id, 'x' FROM badge_scans
+                  |""".stripMargin)
+              },
+              condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.STATIC_LEFT_SIDE",
+              sqlState = "0A000",
+              parameters = Map("relation" -> relation))
+          }
+        }
         // The join has a static left side. Lookup join formation fails on it before InlineCTE
         // drops the unreferenced definition, so the command check fails on it first. It is
         // analyzed without the analysis checks, which would reject the join themselves.
@@ -2470,7 +2501,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
           sqlState = "0A000",
           parameters = Map("relation" -> "`DualCapabilityExternalLookupTable`"))
         // An unreferenced definition that reads a lookup-only table with no join is never read,
-        // so the command does not fail on it, as the query does not.
+        // so the command does not fail on it.
         val lookupOnly = spark.sessionState.analyzer.execute(
           spark.sessionState.sqlParser.parsePlan(s"TABLE $EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup"))
         TableCapabilityCheck(SaveIntoDataSourceCommand(
