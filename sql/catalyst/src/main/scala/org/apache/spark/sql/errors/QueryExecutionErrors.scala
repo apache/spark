@@ -3925,4 +3925,52 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       errorClass = s"DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.$errorSubClass",
       messageParameters = Map("table" -> toSQLFreeFormId(table)) ++ messageParameters)
   }
+
+  /**
+   * An external lookup join node with a join type that its formation never produces. The type is
+   * named by `toString`, because `JoinType.sql` throws for some types, such as `ExistenceJoin`.
+   */
+  def unexpectedExternalLookupJoinTypeError(joinType: JoinType): SparkException = {
+    new SparkException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.UNEXPECTED_JOIN_TYPE",
+      messageParameters = Map("joinType" -> joinType.toString),
+      cause = null)
+  }
+
+  /** The null-safe flags of an external lookup join do not match its lookup parameters. */
+  def externalLookupNullSemanticsMismatchError(
+      numParameters: Int,
+      numNullSemantics: Int): SparkException = {
+    new SparkException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.NULL_SEMANTICS_MISMATCH",
+      messageParameters = Map(
+        "numParameters" -> numParameters.toString,
+        "numNullSemantics" -> numNullSemantics.toString),
+      cause = null)
+  }
+
+  /**
+   * The output of an external lookup join, or of one of its batches, read past its end. It is a
+   * NoSuchElementException, as the contract of `Iterator.next()` requires.
+   */
+  def externalLookupJoinOutputExhaustedError(): SparkNoSuchElementException = {
+    new SparkNoSuchElementException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.OUTPUT_EXHAUSTED",
+      messageParameters = Map.empty)
+  }
+
+  /** The empty result cursor of an external lookup join read past its end. */
+  def externalLookupCursorExhaustedError(): SparkNoSuchElementException = {
+    new SparkNoSuchElementException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.CURSOR_EXHAUSTED",
+      messageParameters = Map.empty)
+  }
+
+  /** An external lookup reader used after it was closed. */
+  def externalLookupReaderClosedError(): SparkException = {
+    new SparkException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+      messageParameters = Map.empty,
+      cause = null)
+  }
 }

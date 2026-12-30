@@ -28,8 +28,8 @@ import scala.reflect.{classTag, ClassTag}
 
 import com.google.common.base.Ticker
 
-import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable,
-  SparkUnsupportedOperationException, TaskContext}
+import org.apache.spark.{SparkConf, SparkException, SparkNoSuchElementException,
+  SparkRuntimeException, SparkThrowable, SparkUnsupportedOperationException, TaskContext}
 import org.apache.spark.rdd.DeterministicLevel
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Encoders, Row, SaveMode,
   SQLContext}
@@ -4472,6 +4472,37 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("external lookup reports a read past its output and mismatched null-safe flags") {
+    val lookup = spark.read.format(classOf[SimpleExternalLookupDataSource].getName).load()
+    val left = streamOf(Seq(1).toDF("id"))
+    val join = runStream(left.join(lookup, left("id") === lookup("id"))).lookupJoin
+    val input = CoalesceExec(1,
+      LocalTableScanExec(join.child.output, Seq(InternalRow(1), InternalRow(3)), None))
+    val rdd = join.copy(child = input).execute()
+    val context = TaskContext.empty()
+    TaskContext.setTaskContext(context)
+    try {
+      val rows = rdd.iterator(rdd.partitions.head, context)
+      while (rows.hasNext) rows.next()
+      // As Iterator.next() requires, the error is a NoSuchElementException.
+      checkError(
+        exception = intercept[SparkNoSuchElementException](rows.next()),
+        condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.OUTPUT_EXHAUSTED",
+        sqlState = "XX000",
+        parameters = Map.empty[String, String])
+    } finally {
+      try context.markTaskCompleted(None) finally TaskContext.unset()
+    }
+    // Every lookup parameter needs exactly one null-safe flag.
+    val extraNullSemantics =
+      join.copy(lookupKeyComparisons = join.lookupKeyComparisons :+ join.lookupKeyComparisons.head)
+    checkError(
+      exception = intercept[SparkException](extraNullSemantics.execute()),
+      condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.NULL_SEMANTICS_MISMATCH",
+      sqlState = "XX000",
+      parameters = Map("numParameters" -> "1", "numNullSemantics" -> "2"))
+  }
+
   private def semanticKeyLookup(keyType: String): DataFrame = {
     spark.read
       .format(classOf[SemanticKeyExternalLookupDataSource].getName)
@@ -4887,8 +4918,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         assert(lastReaderEvents === (if (readers == 0) Nil else Seq("metrics", "close")))
         checkError(
           exception = failure.get().asInstanceOf[SparkException],
-          condition = "INTERNAL_ERROR",
-          parameters = Map("message" -> "External lookup reader used after it was closed"))
+          condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+          sqlState = "XX000",
+          parameters = Map.empty[String, String])
       } finally {
         TaskContext.unset()
       }
@@ -4976,8 +5008,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         }
         checkError(
           exception = failure.asInstanceOf[SparkException],
-          condition = "INTERNAL_ERROR",
-          parameters = Map("message" -> "External lookup reader used after it was closed"))
+          condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+          sqlState = "XX000",
+          parameters = Map.empty[String, String])
         // When the call returns, the consumer sees the close and leaves the cursor and the
         // reader's metrics to it: each is closed once, and no call follows.
         assert(
@@ -5261,8 +5294,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       }
       checkError(
         exception = failure.get().asInstanceOf[SparkException],
-        condition = "INTERNAL_ERROR",
-        parameters = Map("message" -> "External lookup reader used after it was closed"))
+        condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+        sqlState = "XX000",
+        parameters = Map.empty[String, String])
       // The request publishes its cursor after the close took the empty slot, so Spark leaves it
       // to the reader's close, as the task-end rule of ExternalLookupReader allows.
       assert(SimpleExternalLookupDataSource.closeEvents.asScala.toSeq === Seq("reader"))
