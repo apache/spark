@@ -128,14 +128,31 @@ object FakeV2SessionCatalog extends TableCatalog with FunctionCatalog with Suppo
  * @param nestedViewDepth The nested depth in the view resolution, this enables us to limit the
  *                        depth of nested views.
  * @param maxNestedViewDepth The maximum allowed depth of nested view resolution.
- * @param relationCache A mapping from (qualified table name, time travel spec, options) to
- *                      resolved relations. This can ensure that the table is resolved only once if
- *                      a table is used multiple times in a query with the same options.
+ * @param relationCache A mapping from (qualified table name, time travel spec, options,
+ *                      CHAR/VARCHAR first-class setting) to resolved relations. This can ensure
+ *                      that the table is resolved only once if a table is used multiple times in a
+ *                      query with the same options and CHAR/VARCHAR typing.
  * @param tableCache A mapping from (catalog, identifier, time travel spec, table-state options) to
  *                   concrete tables. This pins one table state while allowing references to keep
- *                   different read-specific options.
- * @param v2ViewCache A mapping from the relation cache key of a v2 view with CHAR/VARCHAR columns,
- *                    loaded for a batch read, to its `CachedV2View` entry holding the raw stored
+ *                   different read-specific options. A reference under other CHAR/VARCHAR typing
+ *                   than the one the table was loaded under may load the table again, see
+ *                   `tableTypingCache`: a DSv2 relation takes its column types from that load and
+ *                   still reads the pinned table, while a v1 read is built from the metadata of
+ *                   that load.
+ * @param tableTypingCache A mapping from a `tableCache` key and a CHAR/VARCHAR first-class
+ *                         setting to the table whose column types the references under that
+ *                         setting take: a table this query loaded under that setting, which may be
+ *                         the pinned table, or one derived from the pinned table when that already
+ *                         shows the types of that setting. The table is loaded at most once per
+ *                         setting and query.
+ * @param plainStringPins The `tableCache` keys of the pinned tables that may report CHAR/VARCHAR
+ *                        columns as plain STRING: a table pinned while
+ *                        spark.sql.legacy.charVarcharAsString typed CHAR/VARCHAR as STRING, and the
+ *                        table of a CACHE TABLE entry, which may have been made so. A reference
+ *                        under first-class typing loads such a table again, unless this query
+ *                        recorded a load under that typing.
+ * @param v2ViewCache A mapping from the relation cache key of a v2 view, loaded for a batch read,
+ *                    to its `CachedV2View` entry holding the raw stored
  *                    [[CatalogTable]] and the unexpanded view plan built for each typing mode, so
  *                    that a later reference under other CHAR/VARCHAR settings is re-typed without
  *                    loading the view from its catalog again.
@@ -162,6 +179,8 @@ case class AnalysisContext(
     maxNestedViewDepth: Int = -1,
     relationCache: mutable.Map[RelationCacheKey, LogicalPlan] = mutable.Map.empty,
     tableCache: mutable.Map[TableCacheKey, Table] = mutable.Map.empty,
+    tableTypingCache: mutable.Map[(TableCacheKey, Boolean), Table] = mutable.Map.empty,
+    plainStringPins: mutable.Set[TableCacheKey] = mutable.Set.empty,
     v2ViewCache: mutable.Map[RelationCacheKey, CachedV2View] = mutable.Map.empty,
     changelogCache: mutable.Map[ChangelogCacheKey, ChangelogTable] = mutable.Map.empty,
     referredTempViewNames: Seq[Seq[String]] = Seq.empty,
@@ -209,8 +228,11 @@ case class AnalysisContext(
     outerPlan: Option[LogicalPlan] = None,
     // Whether the plan under analysis is the plan of a subquery expression, see `withOuterPlan`.
     // The analysis of the query around the subquery resolves its optional references (`x?`), see
-    // `ResolveOptionalReferences`. The body of a SQL function that the subquery calls is not such
-    // a plan, also when it resolves names against `outerPlan`.
+    // `ResolveOptionalReferences`, and pads its string comparisons, see `ApplyCharTypePadding`.
+    // The single-pass analyzer also sets it while it rewrites the plan of a subquery expression,
+    // see `withSubqueryPlan`, so that both analyzers leave those comparisons to the pass over the
+    // whole query. The body of a SQL function that the subquery calls is not such a plan, also
+    // when it resolves names against `outerPlan`.
     isSubqueryPlan: Boolean = false,
     collation: Option[String] = None,
     // Whether the plan under analysis defines a view, i.e. stores the text of a query that is
@@ -320,6 +342,8 @@ object AnalysisContext {
       maxNestedViewDepth = maxNestedViewDepth,
       relationCache = originContext.relationCache,
       tableCache = originContext.tableCache,
+      tableTypingCache = originContext.tableTypingCache,
+      plainStringPins = originContext.plainStringPins,
       v2ViewCache = originContext.v2ViewCache,
       changelogCache = originContext.changelogCache,
       referredTempViewNames = viewDesc.viewReferredTempViewNames,
@@ -404,6 +428,17 @@ object AnalysisContext {
     val context =
       originContext.copy(isDefault = false, outerPlan = Some(outerPlan), isSubqueryPlan = true)
     set(context)
+    try f finally { set(originContext) }
+  }
+
+  /**
+   * Runs `f` with `isSubqueryPlan` set and every other field kept. Unlike `withOuterPlan`, it does
+   * not change `outerPlan`: the single-pass analyzer uses it to run its post-resolution rules on
+   * the resolved plan of a subquery expression, see `PlanRewriter`.
+   */
+  def withSubqueryPlan[A](f: => A): A = {
+    val originContext = value.get()
+    set(originContext.copy(isSubqueryPlan = true))
     try f finally { set(originContext) }
   }
 
@@ -961,6 +996,9 @@ class Analyzer(
       ExtractGenerator ::
       ResolveGenerate ::
       ResolveFunctions ::
+      // Right after ResolveFunctions, which builds the row value predicates that it replaces, so
+      // that the rules below see the predicates of their fields.
+      ResolveRowValuePredicates ::
       ResolveProcedures ::
       BindProcedures ::
       ResolveTableSpec ::
@@ -1033,8 +1071,10 @@ class Analyzer(
       // resolved column of the null-supplying side of an outer join, so we need to run
       // `UpdateAttributeNullability` to update nullability of the attributes. After updating
       // attribute nullability, `ScalaUDF`s reading them may need null handling as well, so we
-      // should run these two rules repeatedly.
+      // should run these two rules repeatedly. The same goes for references to a CTE
+      // and outer references.
       HandleNullInputsForUDF,
+      UpdateReferenceNullability,
       UpdateAttributeNullability),
     Batch("UDF", Once,
       ResolveEncodersInUDF),
@@ -1172,7 +1212,14 @@ class Analyzer(
         groupByExprs: Seq[Expression],
         aggregationExprs: Seq[NamedExpression],
         child: LogicalPlan): LogicalPlan = {
-      val aggregationExprsNoAlias = aggregationExprs.map(trimNonTopLevelAliases)
+      // A row value comparison or null test of a row the aggregate groups by reads the row from
+      // its grouping expression, which the expansion replaces with its column below, also where
+      // the grouping is resolved only after `ResolveRowValuePredicates` ran.
+      val aggregationExprsNoAlias = aggregationExprs.map { e =>
+        trimNonTopLevelAliases(
+          ResolveRowValuePredicates.readGroupedRows(e, groupByExprs, groupingSets = true)
+            .asInstanceOf[NamedExpression])
+      }
 
       if (groupByExprs.size > GroupingID.dataType.defaultSize * 8) {
         throw QueryCompilationErrors.groupingSizeTooLargeError(GroupingID.dataType.defaultSize * 8)
@@ -1216,9 +1263,12 @@ class Analyzer(
       // and subqueries of UnresolvedHaving so that the rewrite works in most cases.
       // TODO: mark Aggregate as resolved even if it has GROUPING SETS. We can expand it at the end
       //       of the analysis phase.
+      // A row value predicate is built here too: unlike the struct comparison it replaces, it is
+      // a function, which would otherwise resolve only after the aggregate is expanded below,
+      // too late to read a row the aggregate groups by from the grouping expression.
       val colResolved = h.mapExpressions { e =>
-        resolveExpressionByPlanOutput(
-          resolveColWithAgg(e, aggForResolving), aggForResolving, includeLastResort = true)
+        ResolveRowValuePredicates.buildFunctions(resolveExpressionByPlanOutput(
+          resolveColWithAgg(e, aggForResolving), aggForResolving, includeLastResort = true))
       }
       val cond = if (SubqueryExpression.hasSubquery(colResolved.havingCondition)) {
         val fake = Project(Alias(colResolved.havingCondition, "fake")() :: Nil, aggregate.child)
@@ -1230,10 +1280,14 @@ class Analyzer(
       // `ResolveAggregateFunctions` rule if needed.
       if (!cond.resolved) return colResolved
 
+      // A row value comparison or null test of a row the aggregate groups by as a whole reads
+      // the row from its grouping expression (see `ResolveRowValuePredicates`).
+      val readCond =
+        ResolveRowValuePredicates.readGroupedRows(cond, groupByExprs, groupingSets = true)
       // Try resolving the condition of the filter as though it is in the aggregate clause
       val triedColumns = ResolveAggregateFunctions.newColumnIdentitySet()
       val (extraAggExprs, Seq(resolvedHavingCond)) = ResolveAggregateFunctions
-        .resolveExprsWithAggregate(Seq(cond), aggForResolving, triedColumns)
+        .resolveExprsWithAggregate(Seq(readCond), aggForResolving, triedColumns)
       // If a column that the condition marks as tried can be re-resolved, e.g. to a SELECT alias,
       // the type coercion and the extractions done for the input column's type must be redone.
       // Leave such a condition to `ResolveAggregateFunctions`, which goes back to it before type
@@ -1248,9 +1302,9 @@ class Analyzer(
       //   subquery has the outer attributes it references as children.
       if (!keepInputColumnCoercionOnReResolution &&
           triedColumns.asScala.exists(ResolveAggregateFunctions.canReResolve(_, aggForResolving)) &&
-          !cond.exists(e => groupByExprs.exists(_.semanticEquals(e)))) {
+          !readCond.exists(e => groupByExprs.exists(_.semanticEquals(e)))) {
         // Keep the subqueries that the attempt resolved, so that they are not analyzed again.
-        return colResolved.copy(havingCondition = cond)
+        return colResolved.copy(havingCondition = readCond)
       }
 
       // Push the aggregate expressions into the aggregate (if any).
@@ -1931,9 +1985,19 @@ class Analyzer(
       case u @ Union(children, _, _)
           // if there are duplicate output columns, give them unique expr ids
           if (u.allChildrenCompatible &&
-          conf.getConf(SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION)) &&
-          children.exists(c => c.output.map(_.exprId).distinct.length < c.output.length) =>
+          (conf.getConf(SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION) ||
+            // Such a union is only resolved without duplicates, see `requiresDistinctColumns`.
+            (!conf.unionIsResolvedWhenDuplicatesPerChildResolved && u.hasObjectColumn))) &&
+          children.exists(c => c.output.map(_.exprId).distinct.length < c.output.length) &&
+          // Type coercion comes first, also if it only changes the nullability in an OBJECT.
+          !(u.hasObjectColumn && u.needsNullabilityCasts) =>
         DeduplicateUnionChildOutput.deduplicateOutputPerChild(u)
+
+      // The casts give duplicate columns different expr ids, so add them before the parents are
+      // resolved.
+      case s: SetOperation if s.resolved && s.castsDuplicateColumn =>
+        val typeCoercion = if (conf.ansiEnabled) AnsiTypeCoercion else TypeCoercion
+        typeCoercion.WidenSetOperationTypes(s)
 
       // A special case for Generate, because the output of Generate should not be resolved by
       // ResolveReferences. Attributes in the output will be resolved by ResolveGenerate.
@@ -2565,7 +2629,7 @@ class Analyzer(
       val externalFunctionNameSet = new mutable.HashSet[Seq[String]]()
 
       plan.resolveExpressionsWithPruning(_.containsAnyPattern(UNRESOLVED_FUNCTION)) {
-        case f @ UnresolvedFunction(nameParts, _, _, _, _, _, _, _) =>
+        case f @ UnresolvedFunction(nameParts, _, _, _, _, _, _, _, _) =>
           // For builtin/temp functions, we can do a quick check without catalog lookup
           val quickCheck = if (nameParts.size == 1 ||
               FunctionResolution.sessionNamespaceKind(nameParts).isDefined) {
@@ -2578,6 +2642,10 @@ class Analyzer(
             // It's a builtin or temp function - no need for catalog lookup or caching
             f
           } else {
+            // A system builtin cannot be persistent, and the lookup below would reject the
+            // `system` catalog, so report the disabled type first.
+            if (nameParts.size == 3) functionResolution.checkTypeBuiltinEnabled(nameParts)
+
             // Might be a persistent function - compute full name and check cache first
             val CatalogAndIdentifier(catalog, ident) =
               relationResolution.expandIdentifier(nameParts)
@@ -2608,6 +2676,7 @@ class Analyzer(
                   throw QueryCompilationErrors.notAScalarFunctionError(nameParts.mkString("."), f)
 
                 case FunctionType.NotFound =>
+                  functionResolution.checkTypeBuiltinEnabled(nameParts)
                   val searchPath =
                     functionResolution.sqlResolutionPathEntriesForAnalysis.map(_.quoted)
                   throw QueryCompilationErrors.unresolvedRoutineError(
@@ -2745,7 +2814,7 @@ class Analyzer(
         q.transformExpressionsUpWithPruning(
           _.containsAnyPattern(UNRESOLVED_FUNCTION, GENERATOR, UNRESOLVED_JSON_CONSTRUCTOR),
           ruleId) {
-          case u @ UnresolvedFunction(_, arguments, _, _, _, _, _, _)
+          case u @ UnresolvedFunction(_, arguments, _, _, _, _, _, _, _)
               if functionResolution.hasLambdaAndResolvedArguments(arguments) =>
             resolveHigherOrderFunction(u)
 
@@ -2934,6 +3003,29 @@ class Analyzer(
         f(newSubqueryPlan, SubExprUtils.getOuterReferences(newSubqueryPlan))
       } else {
         e.withNewPlan(newSubqueryPlan)
+      }
+    }
+
+    /**
+     * Analyzes the resolved plan of the subquery expression `e` of `operator` once more, as
+     * `resolveSubQuery` analyzes an unresolved one. A plan that references a CTE of a query
+     * around it is analyzed on its own while that reference is unresolved. The query around it
+     * then resolves the reference in place, and a resolved plan is not analyzed again, so the
+     * rules that skip an unresolved operator, e.g. `HandleNullInputsForUDF`, may not have applied
+     * to the operators above the reference. A rule that evaluates such a plan apart from the
+     * query around it, see `EvalSubqueriesForTimeTravel`, finishes it with this method. The plans
+     * of the subquery expressions in `e.plan` are resolved too, so they are not analyzed.
+     */
+    def analyzeResolvedSubquery(
+        e: SubqueryExpression,
+        operator: LogicalPlan): SubqueryExpression = {
+      // The outer plan of a lateral subquery is a Project over the left child, see `apply`.
+      val outer = operator match {
+        case j: LateralJoin => Project(Nil, j.left)
+        case _ => operator
+      }
+      resolveSubQuery(e, outer) { (plan, outerAttrs) =>
+        e.withNewPlan(plan).withNewOuterAttrs(outerAttrs)
       }
     }
 
@@ -4664,7 +4756,7 @@ class Analyzer(
       }
     }
 
-    private def fail(schema: StructType, maxOrdinal: Int): Unit = {
+    private def fail(schema: DataType, maxOrdinal: Int): Unit = {
       throw QueryCompilationErrors.fieldNumberMismatchForDeserializerError(schema, maxOrdinal)
     }
 
@@ -4692,7 +4784,7 @@ class Analyzer(
      * Tuple fields, and throw an exception if they do not match.
      */
     private def validateNestedTupleFields(deserializer: Expression): Unit = {
-      val structChildToOrdinals = deserializer
+      deserializer
         // There are 2 kinds of `GetStructField`:
         //   1. resolved from `UnresolvedExtractValue`, and it will have a `name` property.
         //   2. created when we build deserializer expression for nested tuple, no `name` property.
@@ -4700,14 +4792,19 @@ class Analyzer(
         // `GetStructField` without the name property.
         .collect { case g: GetStructField if g.name.isEmpty => g }
         .groupBy(_.child)
-        .transform((_, v) => v.map(_.ordinal).distinct.sorted)
-
-      structChildToOrdinals.foreach { case (expr, ordinals) =>
-        val schema = expr.dataType.asInstanceOf[StructType]
-        if (ordinals != schema.indices) {
-          fail(schema, ordinals.last)
+        .values
+        .foreach { getFields =>
+          val schema = getFields.head.childSchema
+          val ordinals = getFields.map(_.ordinal).distinct.sorted
+          if (ordinals != schema.indices) {
+            // Name an OBJECT as such. A FILE is reported as a struct, which lists its fields.
+            val reportedType = getFields.head.child.dataType match {
+              case o: SqlObjectType => o
+              case _ => schema
+            }
+            fail(reportedType, ordinals.last)
+          }
         }
-      }
     }
   }
 

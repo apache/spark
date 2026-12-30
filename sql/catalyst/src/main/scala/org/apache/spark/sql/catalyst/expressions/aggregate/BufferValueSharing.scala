@@ -18,7 +18,7 @@
 
 package org.apache.spark.sql.catalyst.expressions.aggregate
 
-import org.apache.spark.sql.catalyst.expressions.{BoundReference, Cast, CreateArray, CreateMap, CreateNamedStruct, Expression, GetStructField}
+import org.apache.spark.sql.catalyst.expressions.{BoundReference, Cast, CreateArray, CreateMap, CreateNamedStruct, CreateSqlObject, Expression, GetStructField}
 import org.apache.spark.sql.types._
 
 /**
@@ -36,13 +36,14 @@ private[sql] object BufferValueSharing {
   /**
    * Whether `child` may return, for more than one row or slot, one object that the aggregate
    * doesn't copy. It doesn't when every part of it whose type can hold such an object is an input
-   * column, a field of one, a cast of one between plain types, or a struct, array or map built
-   * from those, which evaluate each child once per row.
+   * column, a field of one, a cast of one between plain types, or a struct, OBJECT, array or map
+   * built from those, which evaluate each child once per row.
    */
   def mayShareValues(child: Expression): Boolean = !readFromInput(child)
 
   private def readFromInput(e: Expression): Boolean = !mayHoldUncopied(e.dataType) || (e match {
-    case _: CreateNamedStruct | _: CreateArray | _: CreateMap => e.children.forall(readFromInput)
+    case _: CreateNamedStruct | _: CreateSqlObject | _: CreateArray | _: CreateMap =>
+      e.children.forall(readFromInput)
     // A cast between plain types returns the column's own new object or makes a new value. A
     // string read from a row is a view into it, so a cast to binary copies its bytes; only a
     // string that owns its whole array (a literal's) gives that array.
@@ -68,7 +69,7 @@ private[sql] object BufferValueSharing {
     case _: StringType | BooleanType | ByteType | NullType | _: GeometryType | _: GeographyType =>
       false
     case ArrayType(elementType, _) => mayHoldUncopied(elementType)
-    case StructType(fields) => fields.exists(f => mayHoldUncopied(f.dataType))
+    case StructLike(fields) => fields.exists(f => mayHoldUncopied(f.dataType))
     case MapType(keyType, valueType, _) => mayHoldUncopied(keyType) || mayHoldUncopied(valueType)
     case udt: UserDefinedType[_] => mayHoldUncopied(udt.sqlType)
     case _ => true

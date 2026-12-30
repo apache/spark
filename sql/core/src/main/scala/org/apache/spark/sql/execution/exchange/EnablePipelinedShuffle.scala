@@ -43,6 +43,7 @@ import org.apache.spark.sql.execution.SparkPlan
  * id (SinglePartition is the numPartitions == 1 degenerate case).
  *
  * These shapes make the rule leave the whole plan regular:
+ *   - an ordered-limit shuffle: it reads map outputs separately from a blocking shuffle.
  *   - the estimated producer and consumer widths cannot fit local task capacity.
  *   - Dataset.rdd deserialization and cached inputs (the shared eligibility gate): their actual
  *     shuffle readers depend on consumers or cache availability outside this plan.
@@ -91,6 +92,10 @@ object EnablePipelinedShuffle extends Rule[SparkPlan] {
 
     val shuffles = plan.collect { case s: ShuffleExchangeExec => s }
     if (shuffles.isEmpty) return plan
+    if (shuffles.exists(_.shuffleOrigin == ORDERED_LIMIT)) {
+      logDebug("EnablePipelinedShuffle: plan has an ordered-limit shuffle; leaving it regular.")
+      return plan
+    }
 
     // A reused exchange has more than one consumer; a pipelined producer cannot fan out, so
     // leave the whole plan regular rather than produce a rejected job. Check subquery plans

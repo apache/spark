@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PYTHON_UDF, TRANSPILED_PYTHON_UDF,
   TRANSPILED_UDF_PARAMETER, TreePattern}
-import org.apache.spark.sql.catalyst.util.toPrettySQL
+import org.apache.spark.sql.catalyst.util.{toPrettySQL, TypeUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.types._
 import org.apache.spark.util.Utils
@@ -95,13 +95,16 @@ object PythonUDF {
    *     call is invalid regardless of the lift. Named arguments on the non-iterator flavors are
    *     supported: the lift keeps each `NamedArgumentExpression` as a direct child of the lifted
    *     UDF (only its value becomes an aligned array), so the runner still derives the kwargs map;
-   *   - a UDF whose argument or return type involves a UDT: the lift forces an Arrow element-wise
-   *     eval type, which has no UDT fallback (unlike `correctEvalType`'s Arrow -> pickle path), so
-   *     it would fail at runtime instead of at analysis.
+   *   - a UDF whose argument or return type involves a UDT. The lifted Arrow handler cannot
+   *     fall back to pickle as `correctEvalType` does.
+   *   - UUID arguments to scalar pandas UDFs (including iterators). Their handlers convert
+   *     arguments through pandas, which can turn UUIDs into bytes.
    * All keep the previous behavior (an analysis error) rather than being rewritten.
    *
-   * This is shared with `CheckAnalysis` so that the shapes analysis accepts are exactly those the
-   * optimizer rule can rewrite.
+   * This predicate is independent of the session's legacy pandas conversion setting. For
+   * Arrow-optimized UDFs, CheckAnalysis checks that setting at analysis and ArrowEvalPythonExec
+   * checks the value sent to the worker at execution. An intermediate change must not prevent
+   * the optimizer from lifting a call that passed analysis.
    */
   def isElementwiseRewritableUDF(e: Expression): Boolean = e match {
     case udf: PythonUDF =>
@@ -110,8 +113,30 @@ object PythonUDF {
         (supportsNamedArgumentsWhenLifted(udf.evalType) ||
           !udf.children.exists(_.isInstanceOf[NamedArgumentExpression])) &&
         !containsUDT(udf.dataType) &&
-        !udf.children.exists(c => containsUDT(c.dataType))
+        !udf.children.exists { c =>
+          val dt = c.dataType
+          containsUDT(dt) ||
+            (TypeUtils.containsUuid(dt) && isScalarPandasUDF(udf.evalType))
+        }
     case _ => false
+  }
+
+  private def isScalarPandasUDF(evalType: Int): Boolean = {
+    liftedElementwiseEvalType(evalType) match {
+      case PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF |
+           PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF => true
+      case _ => false
+    }
+  }
+
+  /** Find the affected call in a lambda at analysis or in a chain of lifted UDFs at execution. */
+  private[sql] def arrowUDFWithUuidInput(expressions: Seq[Expression]): Option[PythonUDF] = {
+    expressions.iterator.flatMap(_.collectFirst {
+      case udf: PythonUDF
+          if (udf.evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF ||
+            udf.evalType == PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF) &&
+            udf.children.exists(c => TypeUtils.containsUuid(c.dataType)) => udf
+    }).nextOption()
   }
 
   /**
@@ -274,8 +299,10 @@ object PythonUDF {
 
   def correctEvalType(udf: PythonUDF, pythonUDFArrowFallbackOnUDT: Boolean): Int = {
     if (udf.evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF) {
-      if (pythonUDFArrowFallbackOnUDT &&
-        (containsUDT(udf.dataType) || udf.children.exists(expr => containsUDT(expr.dataType)))) {
+      // UUID values require pickle even when the legacy UDT fallback is off.
+      def needsPickle(dt: DataType): Boolean =
+        TypeUtils.containsUuid(dt) || (pythonUDFArrowFallbackOnUDT && containsUDT(dt))
+      if (needsPickle(udf.dataType) || udf.children.exists(expr => needsPickle(expr.dataType))) {
         PythonEvalType.SQL_BATCHED_UDF
       } else {
         PythonEvalType.SQL_ARROW_BATCHED_UDF

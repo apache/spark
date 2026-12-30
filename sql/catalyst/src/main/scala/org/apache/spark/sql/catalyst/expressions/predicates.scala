@@ -515,8 +515,7 @@ case class InSubquery(values: Seq[Expression], query: ListQuery)
           "rightColumns" -> query.childOutputs.map(toSQLExpr(_)).mkString(", ")
         )
       )
-    } else if (!DataType.equalsStructurally(
-      query.dataType, value.dataType, ignoreNullability = true)) {
+    } else if (!Union.areTypesCompatible(query.dataType, value.dataType)) {
 
       val mismatchedColumns = values.zip(query.childOutputs).flatMap {
         case (l, r) if l.dataType != r.dataType =>
@@ -594,8 +593,7 @@ case class In(value: Expression, list: Seq[Expression]) extends Predicate with N
   }
 
   override def checkInputDataTypes(): TypeCheckResult = {
-    val mismatchOpt = list.find(l => !DataType.equalsStructurally(l.dataType, value.dataType,
-      ignoreNullability = true))
+    val mismatchOpt = list.find(l => !Union.areTypesCompatible(l.dataType, value.dataType))
     if (mismatchOpt.isDefined) {
       DataTypeMismatch(
         errorSubClass = "DATA_DIFF_TYPES",
@@ -823,7 +821,7 @@ case class InSet(child: Expression, hset: Set[Any])
     case st: StringType if !st.isUTF8BinaryCollation =>
       new InSet.CollationAwareSet(
         hset.asInstanceOf[Set[UTF8String]], st.collationId).asInstanceOf[Set[Any]]
-    case t: AtomicType if !t.isInstanceOf[BinaryType] => hset
+    case t: AtomicType if TypeUtils.typeWithProperEquals(t) => hset
     case _: NullType => hset
     case _ =>
       // for structs use interpreted ordering to be able to compare UnsafeRows with non-UnsafeRows
@@ -1170,8 +1168,21 @@ abstract class BinaryComparison extends BinaryOperator with Predicate {
   override def inputType: AbstractDataType = AnyDataType
 
   // For value comparison, the struct field name and nullability does not matter.
-  protected override def sameType(left: DataType, right: DataType): Boolean = {
-    DataType.equalsStructurally(left, right, ignoreNullability = true)
+  // For OBJECT, attribute names must match in order, while attribute nullability does not matter,
+  // also when the OBJECT is nested in an ARRAY or STRUCT.
+  protected override def sameType(left: DataType, right: DataType): Boolean = (left, right) match {
+    case (SqlObjectType(lFields), SqlObjectType(rFields)) =>
+      lFields.length == rFields.length &&
+        lFields.zip(rFields).forall { case (l, r) =>
+          l.name == r.name && sameType(l.dataType, r.dataType)
+        }
+    case (ArrayType(lElement, _), ArrayType(rElement, _)) =>
+      sameType(lElement, rElement)
+    case (StructType(lFields), StructType(rFields)) =>
+      lFields.length == rFields.length &&
+        lFields.zip(rFields).forall { case (l, r) => sameType(l.dataType, r.dataType) }
+    case _ =>
+      DataType.equalsStructurally(left, right, ignoreNullability = true)
   }
 
   final override val nodePatterns: Seq[TreePattern] = Seq(BINARY_COMPARISON)

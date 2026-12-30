@@ -15,14 +15,12 @@
  * limitations under the License.
  */
 
-package org.apache.spark.sql.catalyst.plans.logical
+package org.apache.spark.sql.types
 
-/**
- * A logical plan node that requires execution during analysis.
- */
-trait ExecutableDuringAnalysis extends LogicalPlan {
-  /**
-   * Returns the logical plan node that should be used for EXPLAIN.
-   */
-  def stageForExplain(): LogicalPlan
+private[sql] object StructLike {
+  def unapply(dataType: DataType): Option[Array[StructField]] = dataType match {
+    case StructType(fields) => Some(fields)
+    case SqlObjectType(fields) => Some(fields)
+    case _ => None
+  }
 }

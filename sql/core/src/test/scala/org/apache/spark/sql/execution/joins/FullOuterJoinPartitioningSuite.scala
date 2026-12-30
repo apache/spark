@@ -71,14 +71,17 @@ class FullOuterJoinPartitioningSuite
   override def beforeAll(): Unit = {
     super.beforeAll()
     // Nullable keys with NULLs, overlapping key ranges, and duplicate keys on every side.
+    // `nullif` keeps `k2` nullable in ANSI mode too, where `%` over non-nullable inputs is not.
     spark.range(0, 30)
-      .selectExpr("IF(id % 7 = 0, NULL, id % 10) AS k", "id % 3 AS k2", "id AS va")
+      .selectExpr("IF(id % 7 = 0, NULL, id % 10) AS k", "nullif(id % 3, -1) AS k2", "id AS va")
       .createOrReplaceTempView("a")
     spark.range(0, 30)
-      .selectExpr("IF(id % 5 = 0, NULL, id % 10 + 5) AS k", "id % 3 AS k2", "id AS vb")
+      .selectExpr(
+        "IF(id % 5 = 0, NULL, id % 10 + 5) AS k", "nullif(id % 3, -1) AS k2", "id AS vb")
       .createOrReplaceTempView("b")
     spark.range(0, 30)
-      .selectExpr("IF(id % 4 = 0, NULL, id % 10 + 8) AS k", "id % 3 AS k2", "id AS vc")
+      .selectExpr(
+        "IF(id % 4 = 0, NULL, id % 10 + 8) AS k", "nullif(id % 3, -1) AS k2", "id AS vc")
       .createOrReplaceTempView("c")
   }
 

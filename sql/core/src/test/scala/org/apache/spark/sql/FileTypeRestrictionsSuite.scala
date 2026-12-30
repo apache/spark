@@ -31,11 +31,13 @@ import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, InMemo
 import org.apache.spark.sql.connector.catalog.functions.{AggregateFunction, BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.execution.python.{UserDefinedPythonFunction, UserDefinedPythonTableFunction}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.expressions.{MutableAggregationBuffer, UserDefinedAggregateFunction}
 import org.apache.spark.sql.functions.{col, lit, udf}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.streaming.{GroupState, GroupStateTimeout, OutputMode, StatefulProcessor, TimeMode, TimerValues, TTLConfig}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, DataType, FileType, IntegerType, LongType, MapType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, FileRef, FileType, IntegerType, LongType, MapType, StringType, StructField, StructType}
 
 /**
  * Tests the rules on where the FILE type can be used: table columns must be FILE EXTERNAL,
@@ -311,6 +313,72 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
         .option("checkpointLocation", checkpointDir.getCanonicalPath)
         .start()
       query.stop()
+    }
+  }
+
+  test("a Scala transformWithState cannot group by a FILE") {
+    // A FILE has no defined equality, so, as in GROUP BY, it cannot be a grouping key.
+    val input = MemoryStream[Int]
+    val e = intercept[AnalysisException] {
+      input.toDS()
+        .groupByKey(i => new FileRef(s"s3://bucket/$i", null, null, null, null))(Encoders.FILE)
+        .transformWithState(new FileKeyProcessor, TimeMode.None(), OutputMode.Update())
+    }
+    assert(e.getCondition === "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE")
+  }
+
+  test("mapGroupsWithState and flatMapGroupsWithState cannot group by a FILE") {
+    // Like transformWithState, they keep state per key, and a FILE has no defined equality.
+    val toKey = (i: Int) => new FileRef(s"s3://bucket/$i", null, null, null, null)
+    val countPerKey = (_: FileRef, values: Iterator[Int], state: GroupState[Int]) => {
+      state.update(state.getOption.getOrElse(0) + values.size)
+      state.get
+    }
+    val streaming = MemoryStream[Int].toDS().groupByKey(toKey)(Encoders.FILE)
+    val batch = Seq(1, 2).toDS().groupByKey(toKey)(Encoders.FILE)
+    Seq(
+      () => streaming.mapGroupsWithState(countPerKey),
+      () => streaming.flatMapGroupsWithState(OutputMode.Update(), GroupStateTimeout.NoTimeout()) {
+        (k: FileRef, values: Iterator[Int], state: GroupState[Int]) =>
+          Iterator(countPerKey(k, values, state))
+      },
+      () => batch.mapGroupsWithState(countPerKey)
+    ).foreach { build =>
+      val e = intercept[AnalysisException](build())
+      assert(e.getCondition === "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE")
+    }
+  }
+
+  test("a Scala transformWithState cannot key a map state by a FILE") {
+    // A FILE has no defined equality, so it cannot key a map state either. The processor creates
+    // the map state when the query starts, so the query fails before any state is written.
+    withSQLConf(SQLConf.STATE_STORE_PROVIDER_CLASS.key ->
+        classOf[RocksDBStateStoreProvider].getName) {
+      withTempDir { checkpointDir =>
+        val input = MemoryStream[Int]
+        val e = intercept[Exception] {
+          val query = input.toDS()
+            .groupByKey(identity)
+            .transformWithState(new FileMapKeyProcessor, TimeMode.None(), OutputMode.Update())
+            .writeStream
+            .format("memory")
+            .queryName("file_map_state_key")
+            .option("checkpointLocation", checkpointDir.getCanonicalPath)
+            .outputMode("update")
+            .start()
+          try {
+            input.addData(1)
+            query.processAllAvailable()
+          } finally {
+            query.stop()
+          }
+        }
+        val causes = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).toSeq
+        assert(causes.exists {
+          case a: AnalysisException => a.getCondition == "GROUP_EXPRESSION_TYPE_IS_NOT_ORDERABLE"
+          case _ => false
+        }, e)
+      }
     }
   }
 
@@ -1181,6 +1249,28 @@ class FileTypeRestrictionsSuite extends QueryTest with SharedSparkSession {
       mapUdf.builder(child.output), toAttributes(rowSchema), child, isBarrier = false,
       profile = None))
   }
+}
+
+/** A processor grouped by a FILE, which analysis rejects; it is never run. */
+class FileKeyProcessor extends StatefulProcessor[FileRef, Int, Int] {
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {}
+
+  override def handleInputRows(
+      key: FileRef,
+      inputRows: Iterator[Int],
+      timerValues: TimerValues): Iterator[Int] = inputRows
+}
+
+/** A processor whose map state is keyed by a FILE, which the processor handle rejects. */
+class FileMapKeyProcessor extends StatefulProcessor[Int, Int, Int] {
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {
+    getHandle.getMapState[FileRef, Int]("files", Encoders.FILE, Encoders.scalaInt, TTLConfig.NONE)
+  }
+
+  override def handleInputRows(
+      key: Int,
+      inputRows: Iterator[Int],
+      timerValues: TimerValues): Iterator[Int] = inputRows
 }
 
 /** A V2 function registered by class name that returns a FILE EXTERNAL. */
