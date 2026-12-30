@@ -177,6 +177,24 @@ class PostgresDialectSuite extends SparkFunSuite with MockitoSugar {
       Some(s""""id" LIKE 'a%' ESCAPE '\\'"""))
   }
 
+  test("SPARK-63317: AggregatedDialect declines LIKE that PostgresDialect declines") {
+    val custom = new JdbcDialect {
+      override def canHandle(url: String): Boolean = url.startsWith("jdbc:postgresql")
+    }
+    Seq(
+      new AggregatedDialect(List(custom, dialect)),
+      new AggregatedDialect(List(dialect, custom))
+    ).foreach { d =>
+      assert(d.compileExpressionWithColumns(like("STARTS_WITH", "id", "a"), likeColumns).isEmpty,
+        s"dialect=$d")
+      assert(d.compileExpressionWithColumns(like("STARTS_WITH", "t", "a"), likeColumns) ===
+        Some(s""""t" LIKE 'a%' ESCAPE '\\'"""), s"dialect=$d")
+    }
+    assert(new AggregatedDialect(List(custom, NoopDialect))
+      .compileExpressionWithColumns(like("STARTS_WITH", "id", "a"), likeColumns) ===
+      Some(s""""id" LIKE 'a%' ESCAPE '\\'"""))
+  }
+
   test("SPARK-63317: other predicates on a column of a non-character type are pushed down") {
     val eq = new Predicate("=", Array[Expression](
       FieldReference("id"), LiteralValue(UTF8String.fromString("a"), StringType)))

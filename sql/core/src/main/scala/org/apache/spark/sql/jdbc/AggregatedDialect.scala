@@ -19,8 +19,9 @@ package org.apache.spark.sql.jdbc
 
 import java.sql.{Connection, SQLException}
 
+import org.apache.spark.sql.connector.expressions.Expression
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions
-import org.apache.spark.sql.types.{DataType, MetadataBuilder, NumericType}
+import org.apache.spark.sql.types.{DataType, MetadataBuilder, NumericType, StructType}
 
 /**
  * AggregatedDialect can unify multiple dialects into one virtual Dialect.
@@ -57,6 +58,18 @@ private class AggregatedDialect(dialects: List[JdbcDialect])
 
   override def castsDatetimeToNumericLikeSpark: Boolean =
     dialects.exists(_.castsDatetimeToNumericLikeSpark)
+
+  // A dialect may decline an expression for the remote type of a column it refers to, such as
+  // LIKE on a PostgreSQL uuid column. Declining is safe, as Spark then evaluates the expression,
+  // so any dialect that declines because of the columns wins.
+  override private[sql] def compileExpressionWithColumns(
+      expr: Expression,
+      columns: StructType): Option[String] = {
+    val declined = dialects.exists { d =>
+      d.compileExpressionWithColumns(expr, columns).isEmpty && d.compileExpression(expr).isDefined
+    }
+    if (declined) None else compileExpression(expr)
+  }
 
   override def quoteIdentifier(colName: String): String = {
     dialects.head.quoteIdentifier(colName)
