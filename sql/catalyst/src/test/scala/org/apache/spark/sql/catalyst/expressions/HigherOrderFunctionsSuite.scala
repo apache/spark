@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkRuntimeException}
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
@@ -1016,6 +1017,43 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
           (_, _) => Literal.create(null, IntegerType)),
         condition = "COMPARATOR_RETURNS_NULL",
         parameters = Map("firstValue" -> "NULL", "secondValue" -> "'null'")
+      )
+
+      // Elements read from a table are unsafe values (UnsafeRow, UnsafeArrayData and
+      // UnsafeMapData); they should render as their values, not as their toString.
+      def unsafeArrayLiteral(elements: Seq[Any], arrayType: ArrayType): Literal = {
+        val array = Literal.create(elements, arrayType)
+        Literal(UnsafeProjection.create(array).apply(InternalRow.empty).getArray(0), arrayType)
+      }
+
+      val structType = new StructType().add("i", IntegerType).add("s", StringType)
+      checkErrorInExpression[SparkException](
+        expression = arraySort(
+          unsafeArrayLiteral(Seq(Row(1, "a"), Row(2, null)), ArrayType(structType)),
+          (_, _) => Literal.create(null, IntegerType)),
+        condition = "COMPARATOR_RETURNS_NULL",
+        parameters = Map(
+          "firstValue" -> "NAMED_STRUCT('i', 2, 's', CAST(NULL AS STRING))",
+          "secondValue" -> "NAMED_STRUCT('i', 1, 's', 'a')")
+      )
+
+      checkErrorInExpression[SparkException](
+        expression = arraySort(
+          unsafeArrayLiteral(Seq(Seq(1, 2), Seq(3, null)), ArrayType(ArrayType(IntegerType))),
+          (_, _) => Literal.create(null, IntegerType)),
+        condition = "COMPARATOR_RETURNS_NULL",
+        parameters = Map(
+          "firstValue" -> "ARRAY(3, CAST(NULL AS INT))",
+          "secondValue" -> "ARRAY(1, 2)")
+      )
+
+      checkErrorInExpression[SparkException](
+        expression = arraySort(
+          unsafeArrayLiteral(
+            Seq(Map(1 -> "a"), Map(2 -> "b")), ArrayType(MapType(IntegerType, StringType))),
+          (_, _) => Literal.create(null, IntegerType)),
+        condition = "COMPARATOR_RETURNS_NULL",
+        parameters = Map("firstValue" -> "MAP(2, 'b')", "secondValue" -> "MAP(1, 'a')")
       )
     }
   }

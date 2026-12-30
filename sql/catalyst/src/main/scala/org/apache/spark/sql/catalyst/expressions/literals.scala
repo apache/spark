@@ -718,30 +718,29 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
       toDayTimeIntervalString(i, ANSI_STYLE, startField, endField)
     case (i: Int, YearMonthIntervalType(startField, endField)) =>
       toYearMonthIntervalString(i, ANSI_STYLE, startField, endField)
-    case (data: GenericArrayData, arrayType: ArrayType) =>
-      val arrayValues: Array[String] =
-        data.array.map {
+    case (data: ArrayData, arrayType: ArrayType) =>
+      val arrayValues: Seq[String] =
+        data.toSeq[Any](arrayType.elementType).map {
           Literal(_, arrayType.elementType).sql
         }
       s"ARRAY(${arrayValues.mkString(", ")})"
-    case (row: GenericInternalRow, structType: StructType) =>
+    case (row: InternalRow, structType: StructType) =>
       val structNames: Array[String] = structType.fields.map(_.name)
       val structValues: Array[String] =
-        row.values.zip(structType.fields.map(_.dataType)).map { kv =>
+        row.toSeq(structType).zip(structType.fields.map(_.dataType)).map { kv =>
           Literal(kv._1, kv._2).sql
-        }
+        }.toArray
       val structFields: Array[String] =
         structNames.zip(structValues).map {
           kv => s"'${kv._1}', ${kv._2}"
         }
       s"NAMED_STRUCT(${structFields.mkString(", ")})"
-    case (data: ArrayBasedMapData, mapType: MapType) =>
-      val keyData = data.keyArray.asInstanceOf[GenericArrayData]
-      val valueData = data.valueArray.asInstanceOf[GenericArrayData]
-      val keysAndValues: Array[String] =
-        keyData.array.zip(valueData.array).map { kv =>
-          s"${Literal(kv._1, mapType.keyType).sql}, ${Literal(kv._2, mapType.valueType).sql}"
-        }
+    case (data: MapData, mapType: MapType) =>
+      val keysAndValues: Seq[String] =
+        data.keyArray().toSeq[Any](mapType.keyType)
+          .zip(data.valueArray().toSeq[Any](mapType.valueType)).map { kv =>
+            s"${Literal(kv._1, mapType.keyType).sql}, ${Literal(kv._2, mapType.valueType).sql}"
+          }
       s"MAP(${keysAndValues.mkString(", ")})"
     case (v: VariantVal, variantType: VariantType) => s"PARSE_JSON('${v.toJson(timeZoneId)}')"
     // FILE has no literal syntax; render the form of its SQL value, as for display.
