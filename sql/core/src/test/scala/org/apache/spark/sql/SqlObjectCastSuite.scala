@@ -806,7 +806,8 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
 
     Seq("true", "false").foreach { ansi =>
       withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
-        // A conversion that can return NULL does not fill a NOT NULL attribute.
+        // A conversion that can return NULL does not fill a NOT NULL attribute, and no cast
+        // converts BIGINT to DATE.
         Seq(
           "TRY_CAST(%v('a', '1') AS %t<a INT NOT NULL>)",
           "TRY_CAST(%v('o', %v('a', '1')) AS %t<o %t<a INT NOT NULL>>)",
