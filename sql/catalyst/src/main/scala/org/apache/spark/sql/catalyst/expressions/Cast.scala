@@ -593,8 +593,10 @@ object Cast extends QueryErrorsBase {
 
   /**
    * The types `from` and `to` of a cast with a STRUCT for each OBJECT, and with the source fields
-   * in the order of the target. If the names match, the cast is valid if one between these types
-   * is, and a TRY_CAST can return NULL if one between them can.
+   * in the order of the target. If `canCastMatchingObjects` matches the attributes, the cast is
+   * valid if one between these types is, and a TRY_CAST can return NULL if one between them can.
+   * An assignment matches the attributes of an OBJECT only with another OBJECT that has the same
+   * names in the same order.
    */
   private def objectsToStructs(from: DataType, to: DataType): (DataType, DataType) =
     (from, to) match {
