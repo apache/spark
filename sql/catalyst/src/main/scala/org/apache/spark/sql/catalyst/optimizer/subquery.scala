@@ -463,8 +463,9 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
    * hoisted out of, which is an input of the join just built. With
    * `spark.sql.optimizer.decorrelatePredicateSubqueriesInJoinPredicate.enabled` disabled nothing
    * else reaches it: left there, a correlated IN or NOT IN is planned by `PlanSubqueries` as an
-   * in-subquery filter that drops its own hoisted condition, which returns extra rows, and a
-   * correlated EXISTS reaches execution as an unevaluable `Exists` and fails.
+   * in-subquery filter that drops its own hoisted condition, which can return wrong results or
+   * fail at execution, and a correlated EXISTS reaches execution as an unevaluable `Exists` and
+   * fails.
    *
    * Under the default configuration the handling of predicate sub-queries in join conditions also
    * reaches the existence joins this rule builds, since the top-down pass visits them in the
@@ -664,8 +665,10 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
    * compared against it.
    *
    * A collected sub-query is not descended into. One nested below it is reached when it is
-   * rewritten, since the join built for it goes through the routing in turn, and one below a
-   * sub-query left in place is left with it, as everywhere else in this rule.
+   * rewritten, since the join built for it goes through the routing in turn, and this rule's
+   * routing leaves one below a sub-query left in place with it. Where the `case j: Join` arm
+   * later visits that condition, that arm still collects and rewrites it, see
+   * [[carriesCorrelatedSubquery]].
    */
   private def collectExistentialUnits(
       expr: Expression,
@@ -1062,8 +1065,9 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
     // A sub-query left in the join condition loses its own join condition when it is planned
     // there, so a correlated one would silently return a wrong result: reject it instead. The
     // same holds for a correlated sub-query nested below one that is left there, since the
-    // rewrite leaves a declined sub-query whole, children included, and nothing else rewrites it
-    // against the plan that evaluates it: see carriesCorrelatedSubquery. Note that this walks the
+    // rewrite leaves a declined sub-query whole, children included, and, with the
+    // join-condition handling disabled, nothing else rewrites it against the plan that evaluates
+    // it: see carriesCorrelatedSubquery. Note that this walks the
     // whole expression, including the join condition of a sub-query the rewrite declines to
     // descend into, which is deliberate for the same reason.
     //
@@ -1122,6 +1126,11 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
               // existence join, whose condition the handling reaches in the same pass and makes
               // two-valued, even where the plan is never inlined. Kept whole, InSubqueryExec
               // evaluates it three-valued when the plan is not inlined.
+              // A NOT IN that is not kept takes the null-aware rewrite. With a nullable comparison
+              // its condition has no equi key, so its existence join runs as a broadcast
+              // nested-loop join that broadcasts the list whatever its size, including in the plan
+              // of a sub-query that is never inlined. The two cheaper implementations deferred
+              // above isRouted in rewriteCarriedExistentialExprs are deferred here too.
               // TODO(SPARK-59862): when an enclosing query inlines the plan, its join-condition
               // handling rewrites such a kept NOT IN positively under the NOT, as before
               // SPARK-59351.
@@ -1286,10 +1295,17 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
    * A sub-query that is left in the join condition is left whole, since
    * [[rewriteExistentialExprWithAttrs]] does not descend into one it declines, so an existential
    * sub-query below it is left as well. Its own references may make it look routable --
-   * a correlated IN owned by the sub-query plan is -- but nothing reaches it, and planning a
-   * [[ListQuery]] as an in-subquery filter drops the condition
-   * [[PullupCorrelatedPredicates]] hoisted into it. The enclosing sub-query is therefore rejected
-   * for carrying it, rather than the correlation being lost.
+   * a correlated IN owned by the sub-query plan is -- but this rule's routing does not reach it.
+   * Where the `case j: Join` arm does not visit that condition, as with
+   * `spark.sql.optimizer.decorrelatePredicateSubqueriesInJoinPredicate.enabled` disabled, nothing
+   * does, and planning a [[ListQuery]] as an in-subquery filter drops the condition
+   * [[PullupCorrelatedPredicates]] hoisted into it. Where that arm visits it, the arm collects and
+   * rewrites that sub-query, and also collects an enclosing sub-query with outer attributes and,
+   * with `spark.sql.optimizer.optimizeUncorrelatedInSubqueriesInJoinCondition.enabled` set, an
+   * enclosing uncorrelated IN, rejecting one that references both of its join inputs. This rule
+   * rejects the enclosing sub-query for carrying it, rather than the correlation being lost,
+   * except where [[rewriteCarriedExistentialExprs]] leaves, off the sub-query-plan route, a
+   * carried one the enabled arm does not collect, for that arm.
    */
   private def carriesCorrelatedSubquery(e: Expression): Boolean = {
     // Strictly below: `e` itself is classified by hasCorrelatedCondition.

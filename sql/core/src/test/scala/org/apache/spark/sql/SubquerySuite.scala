@@ -4211,10 +4211,13 @@ class SubquerySuite extends SharedSparkSession
 
       // A subquery that stays in the join condition stays there whole, since the rewrite does
       // not descend into one it declines, so a correlated subquery below it is left as well.
-      // Its own references make it look routable, being owned by the subquery plan, but
-      // nothing reaches it and planning a list query as an in-subquery filter drops the
-      // predicate the pull-up hoisted into it. The enclosing subquery is rejected for
-      // carrying it: PostgreSQL and DuckDB return 1 and 3 here, and losing the correlation
+      // Its own references make it look routable, being owned by the subquery plan, but this
+      // rule's routing does not reach it. With the join-condition rewrite disabled nothing does,
+      // and planning a list query as an in-subquery filter drops the predicate the pull-up
+      // hoisted into it. With it enabled that rewrite rewrites it, and under the default
+      // configuration also collects the enclosing uncorrelated IN, which references both of its
+      // join inputs, and rejects it. This rule rejects the enclosing subquery for carrying it
+      // under both settings: PostgreSQL and DuckDB return 1 and 3, and losing the correlation
       // returns 2 as well.
       val carriedCorrelation =
         """
@@ -4472,6 +4475,41 @@ class SubquerySuite extends SharedSparkSession
               |  WHERE a = c1 OR (a + c1) IN (SELECT col1 FROM t3))""".stripMargin,
             Row(1) :: Row(2) :: Nil,
             existenceJoins = 1)
+        }
+      }
+    }
+
+    // The existence join the NOT IN arm builds goes through the router as well, so a correlated
+    // IN carried in its condition is rewritten against the plan that evaluates it, or rejected
+    // where its unknown result is observed, under either setting. For c1 = 9 no row of t4 has
+    // k = 9, and the nested IN is false since no x of t5 equals k = 7, so the NOT IN list is
+    // empty and every row qualifies; losing x = k makes the list hold 9 and returns no rows.
+    withTempView("t1", "t2", "t4", "t5", "t5n") {
+      Seq(1, 2, 3).toDF("a").persist().createOrReplaceTempView("t1")
+      Seq(9).toDF("c1").persist().createOrReplaceTempView("t2")
+      Seq((9, 7)).toDF("col1", "k").persist().createOrReplaceTempView("t4")
+      Seq(9).toDF("x").persist().createOrReplaceTempView("t5")
+      Seq(Some(3), None).toDF("y").persist().createOrReplaceTempView("t5n")
+      withSQLConf(
+          SQLConf.REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN.key -> "true",
+          SQLConf.LEGACY_IN_SUBQUERY_NULLABILITY.key -> "false") {
+        Seq("true", "false").foreach { conf =>
+          withSQLConf(SQLConf.DECORRELATE_PREDICATE_SUBQUERIES_IN_JOIN_CONDITION.key -> conf) {
+            checkAnswer(
+              sql("""SELECT * FROM t1 WHERE EXISTS (
+                    |  SELECT 1 FROM t2 WHERE a = c1 OR c1 NOT IN (
+                    |    SELECT col1 FROM t4
+                    |    WHERE k = c1 OR col1 IN (SELECT x FROM t5 WHERE x = k)))""".stripMargin),
+              Row(1) :: Row(2) :: Row(3) :: Nil)
+            val unknown =
+              """SELECT * FROM t1 WHERE EXISTS (
+                |  SELECT 1 FROM t2 WHERE a = c1 OR c1 NOT IN (
+                |    SELECT col1 FROM t4
+                |    WHERE k = c1 OR ((col1 IN (SELECT y FROM t5n)) <=> false)))""".stripMargin
+            val e = intercept[AnalysisException](sql(unknown).collect())
+            assert(e.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
+              "NESTED_IN_SUBQUERY_WITH_UNKNOWN_RESULT", s"$conf: $unknown")
+          }
         }
       }
     }
