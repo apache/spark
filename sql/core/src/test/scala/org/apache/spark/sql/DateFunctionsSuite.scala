@@ -24,6 +24,7 @@ import java.util.{Locale, TimeZone}
 import java.util.concurrent.TimeUnit
 
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException, SparkUpgradeException}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{CEST, LA}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -90,6 +91,116 @@ class DateFunctionsSuite extends SharedSparkSession {
     // Now alias
     checkAnswer(df1.select(current_timestamp().equalTo(now())), Seq(Row(true), Row(true)))
     checkAnswer(sql("""SELECT CURRENT_TIMESTAMP() = NOW()"""), Row(true))
+  }
+
+  test("INSERT OVERWRITE resolves the target identifier with a single timestamp") {
+    withTable("t1", "t2") {
+      sql("CREATE TABLE t1 USING parquet AS SELECT 0 AS id")
+      sql("CREATE TABLE t2 USING parquet AS SELECT 2 AS id")
+      sql(
+        """INSERT OVERWRITE TABLE IDENTIFIER(
+          |  IF(current_timestamp() = current_timestamp(), 't1', 't2'))
+          |SELECT 1""".stripMargin)
+      checkAnswer(spark.table("t1"), Row(1))
+      checkAnswer(spark.table("t2"), Row(2))
+    }
+  }
+
+  test("PIVOT uses the same timestamp for its key and its input row") {
+    val pivot = sql(
+      """SELECT * FROM (SELECT current_timestamp() AS ts, 1 AS v)
+        |PIVOT (SUM(v) FOR ts IN (current_timestamp() AS p))""".stripMargin)
+    // head() adds a limit and plans the already analyzed pivot in a new QueryExecution.
+    assert(pivot.head() == Row(1L))
+    assert(pivot.collect().toSeq == Seq(Row(1L)))
+  }
+
+  test("a timestamp pivot in a reused view preserves missing keys and duplicate keys") {
+    withTempView("pivot_view") {
+      sql(
+        """SELECT * FROM (SELECT current_timestamp() AS ts)
+          |PIVOT (COUNT(*) FOR ts IN (now() AS a, current_timestamp() AS b,
+          |  now() + INTERVAL 1 SECOND AS missing))""".stripMargin)
+        .createOrReplaceTempView("pivot_view")
+      checkAnswer(sql("SELECT * FROM pivot_view"), Row(1L, 1L, null))
+    }
+  }
+
+  test("a timestamp pivot can use the type of an aggregated column in a key") {
+    checkAnswer(
+      sql(
+        """SELECT * FROM (SELECT current_timestamp() AS ts, 1 AS v)
+          |PIVOT (SUM(v) FOR ts IN (IF(typeof(v) = 'int', now(), NULL) AS p))""".stripMargin),
+      Row(1L))
+  }
+
+  test("a DISTINCT pivot keeps its input for the current timestamp") {
+    val pivot = sql(
+      """SELECT * FROM (SELECT now() AS ts, 'x' AS v)
+        |PIVOT (listagg(DISTINCT v, ',') FOR ts IN (
+        |  now() AS p, now() + INTERVAL 1 SECOND AS missing))""".stripMargin)
+    assert(pivot.head() == Row("x", null))
+  }
+
+  test("range bounds and struct field names use a single timestamp during analysis") {
+    checkAnswer(
+      sql(
+        """SELECT count(*) FROM range(
+          |  unix_micros(current_timestamp()), unix_micros(current_timestamp()))""".stripMargin),
+      Row(0L))
+    checkAnswer(
+      sql(
+        """SELECT named_struct(
+          |  IF(now() = current_timestamp(), 'a', 'b'), 1,
+          |  IF(now() = current_timestamp(), 'b', 'a'), 2).a""".stripMargin),
+      Row(1))
+  }
+
+  test("LIMIT validation sees the negative limit selected by matching timestamps") {
+    val e = intercept[AnalysisException] {
+      sql("SELECT id FROM range(20) LIMIT IF(now() = current_timestamp(), -2, 1) OFFSET 1")
+    }
+    assert(e.getCondition == "INVALID_LIMIT_LIKE_EXPRESSION.IS_NEGATIVE")
+    assert(e.getMessageParameters.get("v") == "-2")
+  }
+
+  test("CREATE TABLE stores the separator selected by matching timestamps") {
+    withSQLConf(SQLConf.LEGACY_EVAL_CURRENT_TIME.key -> "false") {
+      withTable("opts") {
+        sql("CREATE TABLE opts (id INT, v STRING) USING csv " +
+          "OPTIONS ('sep' = IF(current_timestamp() = current_timestamp(), ',', '|'))")
+        val table = spark.sessionState.catalog.getTableMetadata(TableIdentifier("opts"))
+        assert(table.storage.properties("sep") == ",")
+      }
+    }
+  }
+
+  test("analysis and optimization share the instant of the same statement") {
+    // Range evaluates its bounds during analysis, but the projection survives to optimization.
+    val df = sql(
+      """SELECT id = unix_micros(now()) FROM range(
+        |  unix_micros(current_timestamp()), unix_micros(current_timestamp()) + 1)""".stripMargin)
+    assert(df.collect().toSeq == Seq(Row(true)))
+  }
+
+  test("an early clock read leaves views fresh and cached plans reusable") {
+    val text = "SELECT current_timestamp() AS ts FROM range(1) " +
+      "LIMIT IF(now() = current_timestamp(), 1, 0)"
+    withTempView("clock_view") {
+      sql(text).createOrReplaceTempView("clock_view")
+      checkAnswer(sql("SELECT ts = now() FROM clock_view"), Row(true))
+    }
+
+    val cached = sql(text).cache()
+    try {
+      val rows = cached.collect()
+      assert(rows.length == 1)
+      val read = sql(text)
+      assertCached(read)
+      assert(read.collect().toSeq == rows.toSeq)
+    } finally {
+      cached.unpersist()
+    }
   }
 
   val sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)

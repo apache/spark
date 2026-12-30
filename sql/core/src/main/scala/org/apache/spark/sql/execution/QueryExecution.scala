@@ -30,7 +30,7 @@ import org.apache.spark.{SparkContext, SparkException}
 import org.apache.spark.internal.LogKeys.EXTENDED_EXPLAIN_GENERATOR
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, ExtendedExplainGenerator, Row}
-import org.apache.spark.sql.catalyst.{InternalRow, QueryPlanningTracker}
+import org.apache.spark.sql.catalyst.{InternalRow, QueryPlanningTracker, QueryTime}
 import org.apache.spark.sql.catalyst.analysis.{Analyzer, LazyExpression, NameParameterizedQuery, UnsupportedOperationChecker}
 import org.apache.spark.sql.catalyst.expressions.codegen.ByteCodeStats
 import org.apache.spark.sql.catalyst.plans.QueryPlan
@@ -80,6 +80,9 @@ class QueryExecution(
     val analyzerOpt: Option[Analyzer] = None) extends LookupCatalog {
 
   val id: Long = QueryExecution.nextExecutionId
+
+  // INSERT target resolution, analysis and optimization can run in separate phases and threads.
+  private[execution] lazy val queryTime: QueryTime.Handle = QueryTime.create()
 
   // Used by SQLExecution to determine whether to use the existing queryId or generate a new one.
   private[sql] val firstExecution = new AtomicBoolean(true)
@@ -261,6 +264,20 @@ class QueryExecution(
     case _ => "command"
   }
 
+  // Replanning part of this statement shares its instant. Independent statements (including
+  // ones issued by a stored procedure on this thread) get their own QueryExecution and clock.
+  private def nestedExecution(
+      session: SparkSession,
+      plan: LogicalPlan,
+      executionMode: CommandExecutionMode.Value,
+      cleanup: Option[ShuffleCleanupMode]): QueryExecution = {
+    val sharedTime = queryTime
+    new QueryExecution(session, plan, mode = executionMode, shuffleCleanupModeOpt = cleanup,
+        refreshPhaseEnabled = refreshPhaseEnabled, analyzerOpt = Some(analyzer)) {
+      override private[execution] lazy val queryTime: QueryTime.Handle = sharedTime
+    }
+  }
+
   private def eagerlyExecuteCommands(p: LogicalPlan) = {
     def eagerlyExecute(
         p: LogicalPlan,
@@ -271,8 +288,8 @@ class QueryExecution(
       // with the rest of processing of the root plan being just outputting command results,
       // for eagerly executed commands we mark this place as beginning of execution.
       tracker.setReadyForExecution()
-      val (qe, result) = QueryExecution.runCommand(
-        sparkSession, p, name, refreshPhaseEnabled, mode, Some(shuffleCleanupMode), Some(analyzer))
+      val qe = nestedExecution(sparkSession, p, mode, Some(shuffleCleanupMode))
+      val result = QueryExecution.executeCommand(qe, name, _ => ())
       CommandResult(
         qe.analyzed.output,
         qe.commandExecuted,
@@ -437,9 +454,7 @@ class QueryExecution(
     } else {
       val session = sparkSession.cloneSession()
       session.sessionState.conf.setConf(SQLConf.LOCAL_PIPELINED_SHUFFLE_ENABLED, false)
-      new QueryExecution(session, commandExecuted, mode = mode,
-        shuffleCleanupModeOpt = shuffleCleanupModeOpt,
-        refreshPhaseEnabled = refreshPhaseEnabled, analyzerOpt = Some(analyzer))
+      nestedExecution(session, commandExecuted, mode, shuffleCleanupModeOpt)
     }
   }
 
@@ -499,7 +514,7 @@ class QueryExecution(
   protected def executePhase[T](phase: String)(block: => T): T = sparkSession.withActive {
     QueryExecution.withInternalError(s"The Spark SQL phase $phase failed with an internal error.") {
       withQueryExecutionId(sparkSession) {
-        tracker.measurePhase(phase)(block)
+        queryTime.runWith { tracker.measurePhase(phase)(block) }
       }
     }
   }
@@ -1115,12 +1130,18 @@ object QueryExecution {
       shuffleCleanupModeOpt = shuffleCleanupModeOpt,
       refreshPhaseEnabled = refreshPhaseEnabled,
       analyzerOpt = analyzerOpt)
-    val result = QueryExecution.withInternalError(s"Executed $name failed.") {
+    (qe, executeCommand(qe, name, beforeExecution))
+  }
+
+  private def executeCommand(
+      qe: QueryExecution,
+      name: String,
+      beforeExecution: SparkPlan => Unit): Array[InternalRow] = {
+    QueryExecution.withInternalError(s"Executed $name failed.") {
       SQLExecution.withNewExecutionId(qe, Some(name)) {
         beforeExecution(qe.executedPlan)
         qe.executedPlan.executeCollect()
       }
     }
-    (qe, result)
   }
 }
