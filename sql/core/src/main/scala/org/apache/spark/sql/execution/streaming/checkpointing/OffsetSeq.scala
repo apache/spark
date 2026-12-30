@@ -209,6 +209,7 @@ object OffsetSeqMetadata extends Logging {
     STATEFUL_OPERATOR_USE_STRICT_DISTRIBUTION,
     PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN, STREAMING_STATE_STORE_ENCODING_FORMAT,
     CAN_REMOVE_STREAMING_LIMIT,
+    CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT,
     PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN,
     CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE,
     CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION,
@@ -300,6 +301,9 @@ object OffsetSeqMetadata extends Logging {
     STATEFUL_OPERATOR_USE_STRICT_DISTRIBUTION.key -> "false",
     PRUNE_FILTERS_CAN_PRUNE_STREAMING_SUBPLAN.key -> "true",
     CAN_REMOVE_STREAMING_LIMIT.key -> "true",
+    // Spark 4.3 and 4.4 collapsed the aggregations without recording it. For their checkpoints,
+    // MicroBatchExecution adds the value true, which it finds from the state metadata.
+    CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key -> "false",
     PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key -> "true",
     CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key -> "true",
     CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key -> "true",
@@ -383,6 +387,18 @@ object OffsetSeqMetadata extends Logging {
       numPartitions: Int): OffsetSeqMetadataV2 = {
     val conf = metadata.conf.updated(SHUFFLE_PARTITIONS.key, numPartitions.toString)
     metadata.copy(conf = conf)
+  }
+
+  /** Adds whether the streaming sums of grouped counts of the query are collapsed. */
+  private[sql] def withCanCollapseStreamingGroupedSumOfCount(
+      metadata: OffsetSeqMetadataBase,
+      canCollapse: Boolean): OffsetSeqMetadataBase = {
+    val conf = metadata.conf.updated(
+      CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key, canCollapse.toString)
+    metadata match {
+      case v1: OffsetSeqMetadata => v1.copy(conf = conf)
+      case v2: OffsetSeqMetadataV2 => v2.copy(conf = conf)
+    }
   }
 
   /**

@@ -8204,6 +8204,21 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT =
+    buildConf("spark.sql.optimizer.canCollapseStreamingGroupedSumOfCount")
+      .internal()
+      .doc("Allow CollapseGroupedSumOfCount to collapse two streaming Aggregates, of which the " +
+        "upper one sums the counts of the lower one, to one. Each streaming Aggregate is a " +
+        "stateful operator, so the collapsed query can not restart from a checkpoint written " +
+        "with both. The offset log records this flag for each query. A streaming query restarted " +
+        "from a checkpoint written before this flag existed reads it as true if the state " +
+        "metadata of the checkpoint lists the collapsed Aggregate, as for a query first started " +
+        "by Spark 4.3 or 4.4, and as false otherwise.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE =
     buildConf("spark.sql.optimizer.canPushStatefulJoinThroughStreamingAggregate")
       .internal()

@@ -140,4 +140,22 @@ class CollapseGroupedSumOfCountSuite extends PlanTest {
       .analyze
     comparePlans(Optimize.execute(query), query)
   }
+
+  test("SPARK-63329: keep grouped sum of count over a streaming relation if the conf is off") {
+    val streaming = LocalRelation(Seq($"a".int, $"b".int), isStreaming = true)
+    // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+    def query: LogicalPlan = streaming
+      .groupBy($"a", $"b")($"a", $"b", count(Literal(1)).as("cnt"))
+      .groupBy($"a")($"a", sum($"cnt").as("total"))
+      .analyze
+    val collapsed = streaming
+      .select($"a")
+      .groupBy($"a")($"a", sum(Literal(1L)).as("total"))
+      .analyze
+    comparePlans(Optimize.execute(query), collapsed)
+
+    withSQLConf(SQLConf.CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT.key -> "false") {
+      comparePlans(Optimize.execute(query), query)
+    }
+  }
 }

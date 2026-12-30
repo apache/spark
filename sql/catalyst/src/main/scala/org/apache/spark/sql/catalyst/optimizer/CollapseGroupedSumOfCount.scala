@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Collapses a grouped `SUM(COUNT(1))` rollup to a single `SUM(1)` aggregation.
@@ -35,8 +36,14 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
 object CollapseGroupedSumOfCount extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan.transformUpWithPruning(
     _.containsPattern(AGGREGATE), ruleId) {
-    case upper @ Aggregate(_, _, lower: Aggregate, _) =>
+    case upper @ Aggregate(_, _, lower: Aggregate, _) if canCollapse(upper) =>
       collapse(upper, lower).getOrElse(upper)
+  }
+
+  // Each streaming Aggregate is a stateful operator, so collapsing two of them changes the stateful
+  // operators of the query, which must stay the ones that its checkpoint was written with.
+  private def canCollapse(upper: Aggregate): Boolean = {
+    !upper.isStreaming || conf.getConf(SQLConf.CAN_COLLAPSE_STREAMING_GROUPED_SUM_OF_COUNT)
   }
 
   /**
