@@ -1171,6 +1171,16 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
       Complete)
 
     val users = CTERelationDef(Aggregate(Nil, aggExprs("users"), ref(counts)))
+    for (outputMode <- Seq(Complete, Update)) {
+      assertFailOnGlobalWatermarkLimit(
+        s"SPARK-63340: a CTE that aggregates an aggregating CTE in $outputMode mode",
+        WithCTE(ref(users), Seq(counts, users)),
+        outputMode)
+      assertFailOnGlobalWatermarkLimit(
+        s"SPARK-63340: aggregation over a subquery with a CTE in $outputMode mode",
+        Aggregate(Nil, aggExprs("users"), WithCTE(ref(counts), Seq(counts))),
+        outputMode)
+    }
     assertPassOnGlobalWatermarkLimit(
       "SPARK-63340: an unused CTE aggregates a referenced CTE",
       WithCTE(ref(counts), Seq(counts, users)),
