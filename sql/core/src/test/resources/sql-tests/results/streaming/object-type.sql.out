@@ -438,6 +438,64 @@ struct<>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_union_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_union_sink (a BIGINT, shape STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_union_flow AS
+INSERT INTO streaming_sql_golden_object_union_sink BY NAME
+SELECT o.a AS a, typeof(o) AS shape FROM (
+  SELECT object('a', coalesce(v, 0)) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source)
+  UNION ALL
+  SELECT object('a', nullif(v * 10L, 20L)) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_union_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT a, shape FROM streaming_sql_golden_object_union_sink ORDER BY a
+-- !query schema
+struct<a:bigint,shape:string>
+-- !query output
+NULL	object<a:bigint>
+1	object<a:bigint>
+2	object<a:bigint>
+10	object<a:bigint>
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_union_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE streaming_sql_golden_object_eq_sink
 -- !query schema
 struct<>

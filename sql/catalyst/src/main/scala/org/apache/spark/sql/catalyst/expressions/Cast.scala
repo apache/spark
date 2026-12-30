@@ -446,16 +446,17 @@ object Cast extends QueryErrorsBase {
 
   /**
    * A tag to identify an internal OBJECT comparison coercion (SPARK-62160, SPARK-62161): a cast
-   * the analyzer adds, for the operands of a comparison only, between OBJECTs with matching
-   * attribute names, in order, or between ARRAYs and STRUCTs that contain such OBJECTs. Unlike
-   * [[BY_TABLE_INSERTION]] it validates through `canCastForObjectComparison`.
+   * the analyzer adds, for the operands of a comparison and the columns of a set operation
+   * (SPARK-62176), between OBJECTs with matching attribute names, in order, or between ARRAYs,
+   * MAPs and STRUCTs that contain such OBJECTs. Unlike [[BY_TABLE_INSERTION]] it validates through
+   * `canCastForObjectComparison`.
    */
   val OBJECT_COMPARISON = TreeNodeTag[Unit]("object_comparison")
 
   /**
    * Validation for the internal OBJECT comparison coercion (SPARK-62160). Accepts only a cast
    * between OBJECTs whose attribute names match in order, with castable corresponding attribute
-   * types, also when they are nested in ARRAYs and STRUCTs. Names are compared case-insensitively
+   * types, also when they are nested in ARRAYs, MAPs and STRUCTs. Names are compared ignoring case
    * whatever `spark.sql.caseSensitive` is set to: the coercion already matched them with
    * `haveSameNamesInOrder` under the session's setting, and a plan analyzed under one setting, such
    * as a view body, must stay valid when this check runs again under the other.
@@ -477,6 +478,8 @@ object Cast extends QueryErrorsBase {
         canCastFields(f, t) && haveSameNamesInOrder(f, t, caseSensitive = false)
       case (StructType(f), StructType(t)) => canCastFields(f, t)
       case (ArrayType(f, fn), ArrayType(t, tn)) => canCastValue(f, fn, t, tn)
+      case (MapType(fk, fv, fn), MapType(tk, tv, tn)) =>
+        canCastValue(fk, false, tk, false) && canCastValue(fv, fn, tv, tn)
       case _ => canCast(from, to)
     }
   }
