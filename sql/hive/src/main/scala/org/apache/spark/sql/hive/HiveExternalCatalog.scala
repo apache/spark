@@ -38,7 +38,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{DATABASE_NAME, INCOMPATIBLE_TYPES, PROVIDER, SCHEMA, SCHEMA2, TABLE_NAME}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
+import org.apache.spark.sql.catalyst.analysis.{NoSuchFunctionException, TableAlreadyExistsException}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils._
 import org.apache.spark.sql.catalyst.expressions._
@@ -1457,13 +1457,16 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
   }
 
   override def dropFunction(db: String, name: String): Unit = withClient {
-    requireFunctionExists(db, name)
+    // One read answers the existence check; the database is checked only when it is missing.
+    if (client.getFunctionOption(db, name).isEmpty) {
+      requireDbExists(db)
+      throw new NoSuchFunctionException(db = db, func = name)
+    }
     client.dropFunction(db, name)
   }
 
   override def alterFunction(
       db: String, funcDefinition: CatalogFunction): Unit = withClient {
-    requireDbExists(db)
     val functionName = funcDefinition.identifier.funcName.toLowerCase(Locale.ROOT)
     requireFunctionExists(db, functionName)
     val functionIdentifier = funcDefinition.identifier.copy(funcName = functionName)
@@ -1480,8 +1483,10 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
   }
 
   override def getFunction(db: String, funcName: String): CatalogFunction = withClient {
-    requireFunctionExists(db, funcName)
-    client.getFunction(db, funcName)
+    client.getFunctionOption(db, funcName).getOrElse {
+      requireDbExists(db)
+      throw new NoSuchFunctionException(db, funcName)
+    }
   }
 
   override def functionExists(db: String, funcName: String): Boolean = withClient {
@@ -1492,6 +1497,30 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
   override def listFunctions(db: String, pattern: String): Seq[String] = withClient {
     requireDbExists(db)
     client.listFunctions(db, pattern)
+  }
+
+  /**
+   * Lists matching names in the given database, then fetches each matching function to read its
+   * class marker. The Hive client lists names only, so this costs one metastore call per match on
+   * top of the listing. The marker is read in every session: procedures created by other
+   * sessions, which are stored as functions, have to stay hidden from function listings. This
+   * only reads, so the catalog lock is not held across the calls: the database check and the
+   * name listing are one client call, and each function is read in its own. A function dropped
+   * in between is skipped, as it can be by another application sharing the metastore anyway.
+   * Clients and metastores that return full function records for a database and pattern
+   * (`getFunctionsRequest` with `returnNames = false`, Hive 4.1 and later) could avoid the
+   * per-function calls; that is left as a follow-up.
+   */
+  override def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] = {
+    val names = withClient {
+      requireDbExists(db)
+      client.listFunctions(db, pattern)
+    }
+    names.flatMap { name =>
+      withClient {
+        client.getFunctionOption(db, name).map(f => name -> f.className)
+      }
+    }
   }
 
 }
