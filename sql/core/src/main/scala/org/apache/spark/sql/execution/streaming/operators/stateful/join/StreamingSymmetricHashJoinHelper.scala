@@ -33,7 +33,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors.toSQLId
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorStateInfo, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.operators.stateful.WatermarkSupport.watermarkExpression
-import org.apache.spark.sql.execution.streaming.state.{processUnreadOutputOnTaskCompletion, StateStoreCheckpointInfo, StateStoreCoordinatorRef, StateStoreProviderId}
+import org.apache.spark.sql.execution.streaming.state.{StateStoreCheckpointInfo, StateStoreCoordinatorRef, StateStoreProviderId}
 import org.apache.spark.sql.types.TimestampType
 
 
@@ -568,8 +568,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       var rdd2: RDD[B],
       stateInfo: StatefulOperatorStateInfo,
       stateStoreNames: Seq[String],
-      @transient private val storeCoordinator: Option[StateStoreCoordinatorRef],
-      readUnreadOutput: Boolean)
+      @transient private val storeCoordinator: Option[StateStoreCoordinatorRef])
       extends ZippedPartitionsBaseRDD[V](sc, List(rdd1, rdd2)) {
 
     /**
@@ -591,15 +590,7 @@ object StreamingSymmetricHashJoinHelper extends Logging {
       }
 
       val partitionId = partitions(0).index
-      val output =
-        f(partitionId, rdd1.iterator(partitions(0), context), rdd2.iterator(partitions(1), context))
-      if (readUnreadOutput) {
-        // The join commits its state stores when its output is fully read. The operator above it
-        // may not read all of it, so read the rest when the task completes.
-        processUnreadOutputOnTaskCompletion(context, output, () => false)
-      } else {
-        output
-      }
+      f(partitionId, rdd1.iterator(partitions(0), context), rdd2.iterator(partitions(1), context))
     }
 
     override def clearDependencies(): Unit = {
@@ -616,21 +607,15 @@ object StreamingSymmetricHashJoinHelper extends Logging {
      * child RDDs for joining the data in corresponding partitions, while ensuring the tasks'
      * preferred location is based on which executors have the required join state stores already
      * loaded.
-     *
-     * @param readUnreadOutput whether to read the rest of the output when the task completes, so
-     *                         that the state stores are committed even if the operator above does
-     *                         not read all of the output. Only a streaming query needs it.
      */
     def stateStoreAwareZipPartitions[U: ClassTag, V: ClassTag](
         dataRDD2: RDD[U],
         stateInfo: StatefulOperatorStateInfo,
         storeNames: Seq[String],
-        storeCoordinator: StateStoreCoordinatorRef,
-        readUnreadOutput: Boolean
+        storeCoordinator: StateStoreCoordinatorRef
       )(f: (Int, Iterator[T], Iterator[U]) => Iterator[V]): RDD[V] = {
       new StateStoreAwareZipPartitionsRDD(
-        dataRDD.sparkContext, f, dataRDD, dataRDD2, stateInfo, storeNames, Some(storeCoordinator),
-        readUnreadOutput)
+        dataRDD.sparkContext, f, dataRDD, dataRDD2, stateInfo, storeNames, Some(storeCoordinator))
     }
   }
 

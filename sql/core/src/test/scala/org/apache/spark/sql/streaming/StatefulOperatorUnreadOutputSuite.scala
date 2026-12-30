@@ -17,11 +17,12 @@
 
 package org.apache.spark.sql.streaming
 
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch}
 
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.TaskContext
+import org.apache.spark.api.python.PipelinedWriterTestHelper
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -30,20 +31,23 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
 
 /**
- * Tests that a stateful operator commits its state in every micro-batch when the operator above
- * it does not read all of its output. A sort-merge join with a static left side does not read its
+ * Tests that a stateful operator commits its state in every micro-batch when the join above it
+ * does not read all of its output. A sort-merge join with a static left side does not read its
  * right side in a shuffle partition in which the static side has no rows, and a broadcast or
- * shuffled hash join with an empty build side does not read its streamed side.
+ * shuffled hash join with an empty build side does not read its streamed side. The join then
+ * reads the rest of its inputs, as the streaming local limit does.
  */
 class StatefulOperatorUnreadOutputSuite extends StreamTest {
   import testImplicits._
 
   // The static table has one key, so with 5 shuffle partitions at most one partition of the static
   // side has rows. The broadcast threshold is off so that the join is a sort-merge join.
-  private def withSortMergeJoin(f: => Unit): Unit = {
+  private def withSortMergeJoin(codegen: Boolean)(f: => Unit): Unit = {
     withSQLConf(
         SQLConf.SHUFFLE_PARTITIONS.key -> "5",
         SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString,
+        SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true",
         SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
       f
     }
@@ -51,88 +55,8 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
 
   private def static: DataFrame = Seq((1, 100L)).toDF("sk", "sv")
 
-  test("SPARK-63433: streaming aggregation below the right side of a sort-merge join") {
-    withSortMergeJoin {
-      val a = MemoryStream[(Int, Long)]
-      val df = static.join(a.toDF().toDF("k", "v").groupBy("k").count(), $"sk" === $"k")
-      testStream(df, OutputMode.Update)(
-        AddData(a, (1, 1L)),
-        CheckNewAnswer((1, 100L, 1, 1L)),
-        assertJoinIsSortMerge,
-        AddData(a, (1, 2L)),
-        CheckNewAnswer((1, 100L, 1, 2L)),
-        AddData(a, (1, 3L)),
-        CheckNewAnswer((1, 100L, 1, 3L)))
-    }
-  }
-
-  test("SPARK-63433: streaming deduplication below the right side of a sort-merge join") {
-    withSortMergeJoin {
-      val a = MemoryStream[(Int, Long)]
-      val df = static.join(a.toDF().toDF("k", "v").dropDuplicates("k"), $"sk" === $"k")
-      testStream(df)(
-        AddData(a, (1, 1L)),
-        CheckNewAnswer((1, 100L, 1, 1L)),
-        assertJoinIsSortMerge,
-        AddData(a, (1, 2L)),
-        CheckNewAnswer(),
-        AddData(a, (1, 3L)),
-        CheckNewAnswer())
-    }
-  }
-
-  test("SPARK-63433: stream-stream join below the right side of a sort-merge join") {
-    withSortMergeJoin {
-      val a = MemoryStream[(Int, Long)]
-      val b = MemoryStream[(Int, Long)]
-      val streamJoin = a.toDF().toDF("k", "v").join(b.toDF().toDF("k2", "v2"), $"k" === $"k2")
-        .select($"k", $"v", $"v2")
-      val df = static.join(streamJoin, $"sk" === $"k")
-      testStream(df)(
-        AddData(a, (1, 1L)),
-        AddData(b, (1, 10L)),
-        CheckNewAnswer((1, 100L, 1, 1L, 10L)),
-        assertJoinIsSortMerge,
-        AddData(a, (1, 2L)),
-        CheckNewAnswer((1, 100L, 1, 2L, 10L)),
-        AddData(a, (1, 3L)),
-        CheckNewAnswer((1, 100L, 1, 3L, 10L)))
-    }
-  }
-
-  test("SPARK-63433: flatMapGroupsWithState below the right side of a sort-merge join") {
-    withSortMergeJoin {
-      val a = MemoryStream[(Int, Long)]
-      val stateful = a.toDF().toDF("k", "v").as[(Int, Long)].groupByKey(_._1)
-        .flatMapGroupsWithState(OutputMode.Update, GroupStateTimeout.NoTimeout) {
-          (k: Int, rows: Iterator[(Int, Long)], state: GroupState[Int]) =>
-            val count = state.getOption.getOrElse(0) + rows.size
-            state.update(count)
-            Iterator((k, count))
-        }.toDF("k", "count")
-      val df = static.join(stateful, $"sk" === $"k")
-      testStream(df, OutputMode.Update)(
-        AddData(a, (1, 1L)),
-        CheckNewAnswer((1, 100L, 1, 1)),
-        assertJoinIsSortMerge,
-        AddData(a, (1, 2L)),
-        CheckNewAnswer((1, 100L, 1, 2)),
-        AddData(a, (1, 3L)),
-        CheckNewAnswer((1, 100L, 1, 3)))
-    }
-  }
-
-  test("SPARK-63433: a static side on the right of the join is not affected") {
-    withSortMergeJoin {
-      val a = MemoryStream[(Int, Long)]
-      val df = a.toDF().toDF("k", "v").dropDuplicates("k").join(static, $"k" === $"sk")
-      testStream(df)(
-        AddData(a, (1, 1L)),
-        CheckNewAnswer((1, 1L, 1, 100L)),
-        AddData(a, (1, 2L)),
-        CheckNewAnswer())
-    }
-  }
+  private def dedup(ms: MemoryStream[(Int, Long)]): DataFrame =
+    ms.toDF().toDF("k", "v").dropDuplicates("k")
 
   // Runs the query with foreachBatch, adds the data of each element of `batches` in its own
   // micro-batch and returns the rows that `batchAction` returns for each micro-batch.
@@ -159,35 +83,212 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
     out.asScala.toSeq.sortBy(_._1).map(_._2.sortBy(_.toString))
   }
 
-  test("SPARK-63433: a broadcast hash join with an empty static side does not lose the state") {
-    withSQLConf(
-        SQLConf.SHUFFLE_PARTITIONS.key -> "5",
-        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
-      val a = MemoryStream[(Int, Long)]
-      val emptyStatic = spark.range(10).filter($"id" > 100).select($"id".cast("int") as "sk")
-      val df = a.toDF().toDF("k", "v").dropDuplicates("k")
-        .join(broadcast(emptyStatic), $"k" === $"sk")
-      val res = runBatches(df, OutputMode.Append, Seq(
-        () => a.addData((1, 1L)),
-        () => a.addData((2, 2L)),
-        () => a.addData((3, 3L))))(_.collect().toSeq)
-      assert(res.size == 3 && res.flatten.isEmpty)
+  for (codegen <- Seq(true, false)) {
+    val suffix = s"(codegen $codegen)"
+
+    test(s"SPARK-63433: streaming aggregation below the right side of a sort-merge join " +
+        suffix) {
+      withSortMergeJoin(codegen) {
+        val a = MemoryStream[(Int, Long)]
+        val df = static.join(a.toDF().toDF("k", "v").groupBy("k").count(), $"sk" === $"k")
+        testStream(df, OutputMode.Update)(
+          AddData(a, (1, 1L)),
+          CheckNewAnswer((1, 100L, 1, 1L)),
+          assertJoinIsSortMerge,
+          AddData(a, (1, 2L)),
+          CheckNewAnswer((1, 100L, 1, 2L)),
+          AddData(a, (1, 3L)),
+          CheckNewAnswer((1, 100L, 1, 3L)))
+      }
+    }
+
+    test(s"SPARK-63433: streaming deduplication below the right side of a sort-merge join " +
+        suffix) {
+      withSortMergeJoin(codegen) {
+        val a = MemoryStream[(Int, Long)]
+        val df = static.join(dedup(a), $"sk" === $"k")
+        testStream(df)(
+          AddData(a, (1, 1L)),
+          CheckNewAnswer((1, 100L, 1, 1L)),
+          assertJoinIsSortMerge,
+          AddData(a, (1, 2L)),
+          CheckNewAnswer(),
+          AddData(a, (1, 3L)),
+          CheckNewAnswer())
+      }
+    }
+
+    test(s"SPARK-63433: stream-stream join below the right side of a sort-merge join " +
+        suffix) {
+      withSortMergeJoin(codegen) {
+        val a = MemoryStream[(Int, Long)]
+        val b = MemoryStream[(Int, Long)]
+        val streamJoin = a.toDF().toDF("k", "v").join(b.toDF().toDF("k2", "v2"), $"k" === $"k2")
+          .select($"k", $"v", $"v2")
+        val df = static.join(streamJoin, $"sk" === $"k")
+        testStream(df)(
+          AddData(a, (1, 1L)),
+          AddData(b, (1, 10L)),
+          CheckNewAnswer((1, 100L, 1, 1L, 10L)),
+          assertJoinIsSortMerge,
+          AddData(a, (1, 2L)),
+          CheckNewAnswer((1, 100L, 1, 2L, 10L)),
+          AddData(a, (1, 3L)),
+          CheckNewAnswer((1, 100L, 1, 3L, 10L)))
+      }
+    }
+
+    test(s"SPARK-63433: flatMapGroupsWithState below the right side of a sort-merge join " +
+        suffix) {
+      withSortMergeJoin(codegen) {
+        val a = MemoryStream[(Int, Long)]
+        val stateful = a.toDF().toDF("k", "v").as[(Int, Long)].groupByKey(_._1)
+          .flatMapGroupsWithState(OutputMode.Update, GroupStateTimeout.NoTimeout) {
+            (k: Int, rows: Iterator[(Int, Long)], state: GroupState[Int]) =>
+              val count = state.getOption.getOrElse(0) + rows.size
+              state.update(count)
+              Iterator((k, count))
+          }.toDF("k", "count")
+        val df = static.join(stateful, $"sk" === $"k")
+        testStream(df, OutputMode.Update)(
+          AddData(a, (1, 1L)),
+          CheckNewAnswer((1, 100L, 1, 1)),
+          assertJoinIsSortMerge,
+          AddData(a, (1, 2L)),
+          CheckNewAnswer((1, 100L, 1, 2)),
+          AddData(a, (1, 3L)),
+          CheckNewAnswer((1, 100L, 1, 3)))
+      }
+    }
+
+    test(s"SPARK-63433: a session window below the right side of a sort-merge join $suffix") {
+      withSortMergeJoin(codegen) {
+        val a = MemoryStream[(Int, Long)]
+        val sessions = a.toDF().toDF("k", "t")
+          .select($"k", timestamp_seconds($"t") as "ts")
+          .withWatermark("ts", "10 seconds")
+          .groupBy($"k", session_window($"ts", "5 seconds")).count()
+          .select($"k", $"count")
+        val df = static.join(sessions, $"sk" === $"k")
+        // The sessions of the first micro-batch close in the third one, when the watermark has
+        // passed their end. The state of the sessions of every partition must be there by then.
+        val res = runBatches(df, OutputMode.Append, Seq(
+          () => a.addData((1, 1L), (2, 1L), (3, 1L), (4, 1L), (5, 1L)),
+          () => a.addData((6, 100L)),
+          () => a.addData((7, 200L))))(_.collect().toSeq)
+        assert(res.flatten.map(_.getInt(2)) == Seq(1), res.toString)
+      }
+    }
+
+    test(s"SPARK-63433: a static join below the stateful operator under a sort-merge join " +
+        suffix) {
+      // The sort-merge join above a stateful deduplication that reads a sort-merge join of its
+      // own: the first join stops without reading its right side, and the second one frees
+      // the sorters of the operators below it, which the deduplication reads.
+      withSortMergeJoin(codegen) {
+        val a = MemoryStream[(Int, Long)]
+        val dim = (1 to 10).map(i => (i, s"d$i")).toDF("dk", "dv")
+        val inner = a.toDF().toDF("k", "v").join(dim, $"k" === $"dk").dropDuplicates("k")
+        val df = static.join(inner, $"sk" === $"k")
+        val res = runBatches(df, OutputMode.Append, Seq(
+          () => a.addData((1 to 10).map(i => (i, i.toLong)): _*),
+          () => a.addData((1 to 10).map(i => (i, i.toLong)): _*),
+          () => a.addData((1 to 10).map(i => (i, i.toLong)): _*)))(_.collect().toSeq)
+        // Key 1 is the only one in the static table, and it is deduplicated by the first one.
+        assert(res.map(_.size) == Seq(1, 0, 0), res.toString)
+      }
+    }
+
+    test(s"SPARK-63433: a union of deduplications below the right side of a sort-merge join " +
+        suffix) {
+      withSortMergeJoin(codegen) {
+        val a = MemoryStream[(Int, Long)]
+        val b = MemoryStream[(Int, Long)]
+        val df = static.join(dedup(a).union(dedup(b)), $"sk" === $"k")
+        val res = runBatches(df, OutputMode.Append, Seq(
+          () => { a.addData((1, 1L), (2, 2L), (3, 3L)); b.addData((4, 4L), (5, 5L)) },
+          () => { a.addData((1, 1L), (2, 2L), (3, 3L)); b.addData((4, 4L), (5, 5L)) },
+          () => b.addData((1, 6L))))(_.collect().toSeq)
+        // Every key is deduplicated per input by the micro-batch that first has it, so only the
+        // new key 1 of the second input gives a row in the third micro-batch.
+        assert(res.map(_.size) == Seq(1, 0, 1), res.toString)
+      }
     }
   }
 
-  test("SPARK-63433: a shuffled hash join with the static build side does not lose the state") {
-    withSQLConf(
-        SQLConf.SHUFFLE_PARTITIONS.key -> "5",
-        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
-        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+  test("SPARK-63433: a static side on the right of the join is not affected") {
+    withSortMergeJoin(codegen = true) {
       val a = MemoryStream[(Int, Long)]
-      val df = Seq(1).toDF("sk").hint("shuffle_hash")
-        .join(a.toDF().toDF("k", "v").dropDuplicates("k"), $"sk" === $"k")
-      val res = runBatches(df, OutputMode.Append, Seq(
-        () => a.addData((1, 1L), (2, 2L), (3, 3L)),
-        () => a.addData((4, 4L), (5, 5L)),
-        () => a.addData((6, 6L))))(_.collect().toSeq)
-      assert(res.flatten.map(_.getInt(0)) == Seq(1))
+      val df = dedup(a).join(static, $"k" === $"sk")
+      testStream(df)(
+        AddData(a, (1, 1L)),
+        CheckNewAnswer((1, 1L, 1, 100L)),
+        AddData(a, (1, 2L)),
+        CheckNewAnswer())
+    }
+  }
+
+  for (codegen <- Seq(true, false)) {
+    test(s"SPARK-63433: a broadcast hash join with an empty static side does not lose the " +
+        s"state (codegen $codegen)") {
+      withSQLConf(
+          SQLConf.SHUFFLE_PARTITIONS.key -> "5",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+        val a = MemoryStream[(Int, Long)]
+        val emptyStatic = spark.range(10).filter($"id" > 100).select($"id".cast("int") as "sk")
+        val df = dedup(a).join(broadcast(emptyStatic), $"k" === $"sk")
+        val res = runBatches(df, OutputMode.Append, Seq(
+          () => a.addData((1, 1L)),
+          () => a.addData((2, 2L)),
+          () => a.addData((3, 3L))))(_.collect().toSeq)
+        assert(res.size == 3 && res.flatten.isEmpty)
+      }
+    }
+
+    test(s"SPARK-63433: a broadcast left semi join with an empty static side does not lose " +
+        s"the state (codegen $codegen)") {
+      withSQLConf(
+          SQLConf.SHUFFLE_PARTITIONS.key -> "5",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+        val a = MemoryStream[(Int, Long)]
+        val emptyStatic = spark.range(10).filter($"id" > 100).select($"id".cast("int") as "sk")
+        val df = dedup(a).join(broadcast(emptyStatic), $"k" === $"sk", "left_semi")
+        val res = runBatches(df, OutputMode.Append, Seq(
+          () => a.addData((1, 1L)),
+          () => a.addData((2, 2L))))(_.collect().toSeq)
+        assert(res.size == 2 && res.flatten.isEmpty)
+      }
+    }
+
+    test(s"SPARK-63433: a broadcast nested loop left semi join with an empty static side does " +
+        s"not lose the state (codegen $codegen)") {
+      withSQLConf(
+          SQLConf.SHUFFLE_PARTITIONS.key -> "5",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+        val a = MemoryStream[(Int, Long)]
+        val emptyStatic = spark.range(10).filter($"id" > 100).select($"id".cast("int") as "sk")
+        val df = dedup(a).join(broadcast(emptyStatic), lit(true), "left_semi")
+        val res = runBatches(df, OutputMode.Append, Seq(
+          () => a.addData((1, 1L)),
+          () => a.addData((2, 2L))))(_.collect().toSeq)
+        assert(res.size == 2 && res.flatten.isEmpty)
+      }
+    }
+
+    test(s"SPARK-63433: a shuffled hash join with the static build side does not lose the " +
+        s"state (codegen $codegen)") {
+      withSQLConf(
+          SQLConf.SHUFFLE_PARTITIONS.key -> "5",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+        val a = MemoryStream[(Int, Long)]
+        val df = Seq(1).toDF("sk").hint("shuffle_hash").join(dedup(a), $"sk" === $"k")
+        val res = runBatches(df, OutputMode.Append, Seq(
+          () => a.addData((1, 1L), (2, 2L), (3, 3L)),
+          () => a.addData((4, 4L), (5, 5L)),
+          () => a.addData((6, 6L))))(_.collect().toSeq)
+        assert(res.flatten.map(_.getInt(0)) == Seq(1))
+      }
     }
   }
 
@@ -218,74 +319,9 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
     assert(sortMerge.sortBy(_.toString) == run(broadcastJoin = true).sortBy(_.toString))
   }
 
-  test("SPARK-63433: foreachBatch with a partial action then a full action on a codegen " +
-      "aggregate in the same stage") {
-    // The hash aggregate creates its map when its first row is read, so its listener that frees
-    // the map is registered after the listeners of the operators above it. A partial action
-    // leaves the output of the deduplication unread, and the remaining output must be read
-    // before that listener frees the map.
-    val n = 2000
-    withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
-      val input = MemoryStream[(Int, Long)]
-      val agg = input.toDF().toDF("k", "t")
-        .select($"k", timestamp_seconds($"t") as "ts")
-        .withWatermark("ts", "0 seconds")
-        .groupBy(window($"ts", "10 seconds"), $"k").count()
-      val df = agg.dropDuplicates("window", "k")
-      val res = runBatches(df, OutputMode.Append, Seq(
-        () => input.addData((1 to n).map(k => (k, 1L)): _*),
-        () => input.addData((1, 100L)))) { batch =>
-        assert(batch.take(1).length <= 1)
-        batch.collect().toSeq
-      }
-      // The watermark of the second micro-batch closes the windows, which outputs all rows.
-      val rows = res.flatten
-      assert(rows.size == n)
-      assert(rows.map(_.getAs[Int]("k")).sorted == (1 to n))
-      assert(rows.forall(_.getAs[Long]("count") == 1L))
-    }
-  }
-
-  test("SPARK-63433: foreachBatch with a partial action then a full action commits the " +
-      "state once more") {
-    withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
-      val input = MemoryStream[Int]
-      val df = input.toDS().dropDuplicates().map(x => (x, x)).toDF("a", "b")
-      val res = runBatches(df, OutputMode.Append, Seq(
-        () => input.addData(1 to 200), () => input.addData(1 to 200))) { batch =>
-        batch.take(1)
-        batch.collect().toSeq
-      }
-      assert(res.size == 2 && res.head.size == 200 && res(1).isEmpty)
-    }
-  }
-
-  test("SPARK-63433: the upstream operators run before the task is marked as completed") {
-    // The remaining output is read by a task pre-completion listener, while the task is not
-    // completed. The upstream code can check it, as the Python input of a stateful Python
-    // operator does.
-    withSortMergeJoin {
-      val guard = udf { (v: Long) =>
-        if (TaskContext.get().isCompleted()) {
-          throw new IllegalStateException("The upstream ran after the task completed")
-        }
-        v
-      }
-      val a = MemoryStream[(Int, Long)]
-      val stateful = a.toDF().toDF("k", "v").repartition($"k")
-        .select($"k", guard($"v") as "v").dropDuplicates("k")
-      val df = static.join(stateful, $"sk" === $"k")
-      val res = runBatches(df, OutputMode.Append, Seq(
-        () => a.addData((1, 1L), (2, 2L), (3, 3L)),
-        () => a.addData((4, 4L)),
-        () => a.addData((5, 5L))))(_.collect().toSeq)
-      assert(res.flatten.size == 1)
-    }
-  }
-
-  test("SPARK-63433: an error that only the remaining output has fails the micro-batch with " +
+  test("SPARK-63433: an error that only the rest of the input has fails the micro-batch with " +
       "that error") {
-    withSortMergeJoin {
+    withSortMergeJoin(codegen = true) {
       val boom = udf { (v: Long) =>
         if (v < 0) throw new IllegalStateException(s"UDF failure for $v")
         v
@@ -294,8 +330,8 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
       val stateful = a.toDF().toDF("k", "v").repartition($"k")
         .select($"k", boom($"v") as "v").dropDuplicates("k")
       val df = static.join(stateful, $"sk" === $"k")
-      // Keys whose shuffle partition has no static row, so that only the remaining output
-      // reads them.
+      // Keys whose shuffle partition has no static row, so that only the join's reading of the
+      // rest of its input reads them.
       val partitions = (1 to 20).toDF("k").select($"k", pmod(hash($"k"), lit(5)) as "p")
         .collect().map(r => r.getInt(0) -> r.getInt(1)).toMap
       val bad = (2 to 20).filter(k => partitions(k) != partitions(1))
@@ -308,59 +344,109 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
     }
   }
 
-  private def failWithoutFix(commitValidation: Boolean): Exception = {
-    var failure: Option[Exception] = None
-    withSortMergeJoin {
-      withSQLConf(
-          SQLConf.STREAMING_STATEFUL_OPERATOR_READ_REMAINING_OUTPUT.key -> "false",
-          SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> commitValidation.toString) {
-        val a = MemoryStream[(Int, Long)]
-        val df = static.join(a.toDF().toDF("k", "v").dropDuplicates("k"), $"sk" === $"k")
-        failure = Some(intercept[Exception] {
-          runBatches(df, OutputMode.Append, Seq(
-            () => a.addData((1, 1L)), () => a.addData((1, 2L))))(_.collect().toSeq)
-        })
+  // The partial actions of a foreachBatch behave as without this change: the stateful operator
+  // runs as often as the query asks, and the commit validation of the micro-batch decides.
+
+  test("SPARK-63433: a partial action then a full action in foreachBatch commits the state") {
+    withSQLConf(
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true") {
+      val input = MemoryStream[Int]
+      val df = input.toDS().dropDuplicates().map(x => (x, x)).toDF("a", "b")
+      val res = runBatches(df, OutputMode.Append, Seq(
+        () => input.addData(1 to 200), () => input.addData(1 to 200))) { batch =>
+        batch.take(1)
+        batch.collect().toSeq
       }
+      assert(res.size == 2 && res.head.size == 200 && res(1).isEmpty)
     }
-    failure.get
   }
 
-  test("SPARK-63433: with the setting off, the commit validation rejects the micro-batch") {
-    val message = Utils.exceptionString(failWithoutFix(commitValidation = true))
-    assert(message.contains("STATE_STORE_COMMIT_VALIDATION_FAILED"), message)
-    assert(!message.contains("CANNOT_READ_DELTA_FILE_NOT_EXISTS"), message)
-  }
-
-  test("SPARK-63433: with the setting off and no commit validation, the next micro-batch " +
-      "fails to read the delta file") {
-    val message = Utils.exceptionString(failWithoutFix(commitValidation = false))
-    assert(message.contains("CANNOT_READ_DELTA_FILE_NOT_EXISTS"), message)
-    assert(!message.contains("STATE_STORE_COMMIT_VALIDATION_FAILED"), message)
-  }
-
-  test("SPARK-63433: a foreachBatch that only reads part of the batch commits the state of " +
-      "the partitions that it reads, so the commit validation does not reject it") {
-    // With one shuffle partition, the partial action runs the only partition. Without the fix
-    // the commit validation rejects a foreachBatch that does not read all the rows; with it the
-    // partition commits its state. With more partitions that the action does not run, the
-    // commit validation still rejects the micro-batch.
-    def run(readRemainingOutput: Boolean): Seq[Seq[Row]] = {
-      withSQLConf(
-          SQLConf.SHUFFLE_PARTITIONS.key -> "1",
-          SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true",
-          SQLConf.STREAMING_STATEFUL_OPERATOR_READ_REMAINING_OUTPUT.key ->
-            readRemainingOutput.toString) {
-        val input = MemoryStream[Int]
-        val df = input.toDS().dropDuplicates().toDF("a")
-        runBatches(df, OutputMode.Append, Seq(
-          () => input.addData(1 to 10), () => input.addData(1 to 10)))(_.take(1).toSeq)
+  test("SPARK-63433: a union of deduplications under take(1) then collect keeps its rows") {
+    withSQLConf(
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true") {
+      val a = MemoryStream[(Int, Long)]
+      val b = MemoryStream[(Int, Long)]
+      val df = dedup(a).union(dedup(b)).dropDuplicates("k")
+      val res = runBatches(df, OutputMode.Append, Seq(
+        () => a.addData((1 to 6).map(i => (i, i.toLong)): _*),
+        () => b.addData((1 to 6).map(i => (i, i.toLong)): _*))) { batch =>
+        batch.take(1)
+        batch.collect().toSeq
       }
+      assert(res.map(_.size) == Seq(6, 0), res.toString)
     }
-    val res = run(readRemainingOutput = true)
-    // The second micro-batch has no new key, because the first one committed its state.
-    assert(res.size == 2 && res.head.size == 1 && res(1).isEmpty)
-    val e = intercept[Exception](run(readRemainingOutput = false))
-    assert(Utils.exceptionString(e).contains("STATE_STORE_COMMIT_VALIDATION_FAILED"))
+  }
+
+  test("SPARK-63433: a limit that does not run every partition still fails the commit " +
+      "validation") {
+    // A foreachBatch that stops reading the batch early leaves the state of the partitions that
+    // it did not run uncommitted. The commit validation rejects it, and nothing reads the rest.
+    withSQLConf(
+        SQLConf.SHUFFLE_PARTITIONS.key -> "5",
+        SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true",
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val a = MemoryStream[(Int, Long)]
+      val e = intercept[Exception] {
+        runBatches(dedup(a), OutputMode.Append, Seq(
+          () => a.addData((1 to 100).map(i => (i, i.toLong)): _*)))(_.limit(3).collect().toSeq)
+      }
+      assert(Utils.exceptionString(e).contains("STATE_STORE_COMMIT_VALIDATION_FAILED"),
+        Utils.exceptionString(e))
+    }
+  }
+
+  test("SPARK-63433: RDD.pipe over the batch then a count") {
+    // The writer thread of RDD.pipe reads the batch of the partial job on its own thread.
+    withSQLConf(
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val a = MemoryStream[(Int, Long)]
+      val res = runBatches(dedup(a), OutputMode.Append, Seq(
+        () => a.addData((1 to 60000).map(i => (i, i.toLong)): _*),
+        () => a.addData((1 to 60000).map(i => (i, i.toLong)): _*))) { batch =>
+        batch.rdd.pipe("cat").take(3)
+        Seq(Row(batch.count()))
+      }
+      assert(res == Seq(Seq(Row(60000L)), Seq(Row(0L))), res.toString)
+    }
+  }
+
+  test("SPARK-63433: a pipelined writer that computes the stateful partition under a " +
+      "coalesce") {
+    // With the pipelined Python runner, a writer thread computes the stateful partition when it
+    // is under a coalesce, and the task does not read the output of the operator itself.
+    val n = 200000
+    withSQLConf(
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true",
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val input = MemoryStream[(Int, Long)]
+      var batchId = 0
+      val res = runBatches(dedup(input), OutputMode.Append, Seq(
+        () => input.addData((1 to n).map(i => (i, i.toLong))),
+        () => input.addData((1 to n).map(i => (i, i.toLong))))) { batch =>
+        if (batchId == 0) {
+          batch.rdd.coalesce(1).mapPartitions { iter =>
+            val ctx = TaskContext.get()
+            val started = new CountDownLatch(1)
+            PipelinedWriterTestHelper.start(ctx) {
+              while (!Thread.currentThread().isInterrupted && iter.hasNext) {
+                iter.next()
+                started.countDown()
+              }
+            }
+            started.await()
+            Iterator.single(0)
+          }.collect()
+        }
+        batchId += 1
+        Seq(Row(batch.count()))
+      }
+      // The first micro-batch commits through the full count, and the second one has no new key.
+      assert(res == Seq(Seq(Row(n.toLong)), Seq(Row(0L))), res.toString)
+    }
   }
 
   private def assertJoinIsSortMerge: AssertOnQuery = Execute("assert a sort-merge join") { q =>

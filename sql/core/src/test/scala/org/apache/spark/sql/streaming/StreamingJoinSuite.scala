@@ -1060,8 +1060,7 @@ abstract class StreamingInnerJoinBase extends StreamingJoinSuite {
 
       val rdd1 = spark.sparkContext.makeRDD(1 to 10, numPartitions)
       val rdd2 = spark.sparkContext.makeRDD((1 to 10).map(_.toString), numPartitions)
-      val rdd = rdd1.stateStoreAwareZipPartitions(
-        rdd2, stateInfo, storeNames, coordinatorRef, readUnreadOutput = false) {
+      val rdd = rdd1.stateStoreAwareZipPartitions(rdd2, stateInfo, storeNames, coordinatorRef) {
         (_, left, right) => left.zip(right)
       }
       require(rdd.partitions.length === numPartitions)

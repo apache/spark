@@ -111,6 +111,9 @@ case class ShuffledHashJoinExec private (
 
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
+    // A stateful operator below the join commits its state only when its output is read to the
+    // end, which the join does not do when its result is empty without reading its streamed side.
+    val readRemaining = ReadRemainingInput.hasStateStoreWriterInStage(this)
     streamedPlan.execute().zipPartitions(buildPlan.execute()) { (streamIter, buildIter) =>
       // The closure captures this plan node anyway, so the builder is created in the task, as
       // `buildBoundKeys` and `ignoreDuplicatedKey` are transient.
@@ -122,7 +125,7 @@ case class ShuffledHashJoinExec private (
           buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
         case RightOuter if buildSide.equals(BuildRight) =>
           buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
-        case _ => join(streamIter, hashed, numOutputRows)
+        case _ => join(streamIter, hashed, numOutputRows, readRemaining)
       }
     }
   }

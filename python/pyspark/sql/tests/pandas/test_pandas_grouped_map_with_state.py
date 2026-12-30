@@ -141,10 +141,11 @@ class GroupedApplyInPandasWithStateTestsMixin:
             state.update((total_len,))
             yield pd.DataFrame({"key": [key[0]], "countAsString": [str(total_len)]})
 
-        results = []
-
-        def collect_results(batch_df, batch_id):
-            results.append((batch_id, sorted(tuple(row) for row in batch_df.collect())))
+        # The function runs in the server process in Spark Connect, so it asserts the result
+        # itself, and the query fails when an assertion fails.
+        def check_results(batch_df, batch_id):
+            rows = sorted(tuple(row) for row in batch_df.collect())
+            assert rows == [("hello", 100, "hello", str(batch_id + 1))], (batch_id, rows)
 
         input_path = tempfile.mkdtemp()
         for q in self.spark.streams.active:
@@ -164,7 +165,7 @@ class GroupedApplyInPandasWithStateTestsMixin:
             )
             q = (
                 static_df.join(stateful_df, static_df["sk"] == stateful_df["key"])
-                .writeStream.foreachBatch(collect_results)
+                .writeStream.foreachBatch(check_results)
                 .outputMode("update")
                 .start()
             )
@@ -174,17 +175,10 @@ class GroupedApplyInPandasWithStateTestsMixin:
                 write_input("second.txt")
                 q.processAllAvailable()
                 self.assertTrue(q.exception() is None)
+                self.assertEqual(q.lastProgress["batchId"], 1)
             finally:
                 q.stop()
                 shutil.rmtree(input_path, ignore_errors=True)
-
-        self.assertEqual(
-            results,
-            [
-                (0, [("hello", 100, "hello", "1")]),
-                (1, [("hello", 100, "hello", "2")]),
-            ],
-        )
 
     def test_apply_in_pandas_with_state_basic_no_state(self):
         def func(key, pdf_iter, state):

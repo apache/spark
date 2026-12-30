@@ -5120,25 +5120,6 @@ object SQLConf {
       .checkValue(v => Set(1, 2, 3, 4).contains(v), "Valid versions are 1, 2, 3, and 4")
       .createWithDefault(2)
 
-  val STREAMING_STATEFUL_OPERATOR_READ_REMAINING_OUTPUT =
-    buildConf("spark.sql.streaming.statefulOperator.readRemainingOutputOnTaskCompletion")
-      .internal()
-      .doc("When true, a stateful operator of a streaming query that has not committed its " +
-        "state when its task completes successfully reads the rest of its output, so that it " +
-        "processes all its input and commits its state. An operator above it, such as a " +
-        "sort-merge join in a partition in which its other child has no rows, may not read " +
-        "all of the output, and the state of that partition would be missing in the next " +
-        "micro-batch. A `foreachBatch` that runs a partial action such as `take` on the batch " +
-        "DataFrame, and then another action, runs the operator over the whole partition in " +
-        "both jobs when this is true. The commit validation of the micro-batch " +
-        "(spark.sql.streaming.stateStore.commitValidation.enabled) then only rejects the " +
-        "partitions that the partial action did not run: with one shuffle partition, a " +
-        "foreachBatch that only calls take(1) commits its state instead of failing the " +
-        "validation. Set it to false to restore the earlier behavior.")
-      .version("4.5.0")
-      .booleanConf
-      .createWithDefault(true)
-
   val STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION =
     buildConf("spark.sql.streaming.join.legacy.acceptUnsafeWatermarkDirection")
       .internal()
@@ -11734,9 +11715,6 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def streamingNoDataMicroBatchesEnabled: Boolean =
     getConf(STREAMING_NO_DATA_MICRO_BATCHES_ENABLED)
-
-  def statefulOperatorReadRemainingOutput: Boolean =
-    getConf(STREAMING_STATEFUL_OPERATOR_READ_REMAINING_OUTPUT)
 
   def streamingMetricsEnabled: Boolean = getConf(STREAMING_METRICS_ENABLED)
 

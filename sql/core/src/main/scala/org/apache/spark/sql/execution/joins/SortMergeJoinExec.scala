@@ -625,7 +625,18 @@ case class SortMergeJoinExec(
       case _ => outputRow
     }
     val findNextJoinRows = s"$findNextJoinRowsFuncName($streamedInput, $bufferedInput)"
-    val eagerCleanup = TaskResourceCleaner.genCleanupInStage(ctx, this)
+    // A stateful operator below the join commits its state only when its output is read to the
+    // end, so the rest of the inputs is read before the resources of the operators below the join
+    // are released.
+    val readRemaining = if (ReadRemainingInput.hasStateStoreWriterInStage(this)) {
+      s"""
+         |while ($streamedInput.hasNext()) { $streamedInput.next(); }
+         |while ($bufferedInput.hasNext()) { $bufferedInput.next(); }
+       """.stripMargin
+    } else {
+      ""
+    }
+    val eagerCleanup = readRemaining + TaskResourceCleaner.genCleanupInStage(ctx, this)
 
     // For join types with a streamed-only guard, prepend the guard to beforeLoop
     // so the row is emitted before the inner loop.
