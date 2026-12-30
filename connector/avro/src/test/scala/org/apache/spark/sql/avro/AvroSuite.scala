@@ -4142,6 +4142,47 @@ abstract class AvroSuite
     }
   }
 
+  for (timeEnabled <- Seq(false, true)) {
+    test(s"SPARK-63450: infer external Avro time-micros with TIME enabled = $timeEnabled") {
+      withSQLConf(SQLConf.TIME_TYPE_ENABLED.key -> timeEnabled.toString) {
+        withTempDir { dir =>
+          val avroSchema = new Schema.Parser().parse(
+            """
+              |{
+              |  "type": "record", "name": "shop",
+              |  "fields": [
+              |    {"name": "id", "type": "long"},
+              |    {"name": "opens", "type": ["null", {
+              |      "type": "long", "logicalType": "time-micros"
+              |    }]}
+              |  ]
+              |}
+              |""".stripMargin)
+          val micros = 36000123456L
+          val record = new GenericData.Record(avroSchema)
+          record.put("id", 1L)
+          record.put("opens", micros)
+          val datumWriter = new GenericDatumWriter[GenericRecord](avroSchema)
+          Utils.tryWithResource(new DataFileWriter(datumWriter)) { writer =>
+            writer.create(avroSchema, new File(dir, "external.avro"))
+            writer.append(record)
+          }
+
+          val readDf = spark.read.format("avro").load(dir.toString)
+          val expectedType = if (timeEnabled) TimeType(TimeType.MICROS_PRECISION) else LongType
+          val expectedRow = if (timeEnabled) {
+            Row(1L, java.time.LocalTime.of(10, 0, 0, 123456000))
+          } else {
+            Row(1L, micros)
+          }
+          assert(readDf.schema("opens").dataType == expectedType)
+          checkAnswer(readDf, expectedRow)
+          checkAnswer(readDf.select("id"), Row(1L))
+        }
+      }
+    }
+  }
+
   test("SPARK-58814: Avro infers nested CHAR/VARCHAR schema and values") {
     withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
       withTempPath { dir =>
