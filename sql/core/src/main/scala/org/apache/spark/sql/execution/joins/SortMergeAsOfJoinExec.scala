@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGe
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical.AsOfJoin
 import org.apache.spark.sql.catalyst.plans.physical._
-import org.apache.spark.sql.catalyst.util.TypeUtils
+import org.apache.spark.sql.catalyst.util.{TypeUtils, UnsafeRowUtils}
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.types.{AnyTimestampNanoType, BinaryType, BooleanType, DataType,
@@ -87,6 +87,12 @@ case class SortMergeAsOfJoinExec(
     "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
     "spillSize" -> SQLMetrics.createSizeMetric(sparkContext, "spill size"),
     "numAsOfCursorTasks" -> SQLMetrics.createMetric(sparkContext, "number of cursor scan tasks"))
+
+  // As-of joins do not rewrite equi-keys to collation keys. A connector that buckets by
+  // raw bytes can place equal collated keys in different partitions.
+  private[execution] def hasBinaryStableEquiKeys: Boolean =
+    leftKeys.forall(k => UnsafeRowUtils.isBinaryStable(k.dataType)) &&
+      rightKeys.forall(k => UnsafeRowUtils.isBinaryStable(k.dataType))
 
   override def requiredChildDistribution: Seq[Distribution] = {
     if (leftKeys.isEmpty) {
