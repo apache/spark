@@ -10514,6 +10514,23 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_RUN_CALL_DURING_ANALYSIS =
+    buildConf("spark.sql.legacy.runCallDuringAnalysis")
+      .internal()
+      .doc("When true (legacy behavior), the analysis of a CALL statement invokes the procedure " +
+        "and replaces the CALL with its result, so the analysis of the statement runs the " +
+        "procedure, except for EXPLAIN and parse_sql ANALYZE. When false, a CALL runs when the " +
+        "statement executes, once per statement, except that EXECUTE IMMEDIATE ... INTO runs " +
+        "its CALL during analysis, and a Spark Connect SCHEMA or TREE_STRING request runs an " +
+        "unexecuted CALL to report its columns. With either value, EXPLAIN does not run a " +
+        "CALL, except that a Spark Connect EXPLAIN of SQL with references whose root or a " +
+        "reference runs a command or SQL script runs the request with its CALLs, and a SQL " +
+        "script that a Spark Connect EXPLAIN runs runs a CALL that it assigns INTO variables.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val SCALAR_SUBQUERY_ALLOW_GROUP_BY_COLUMN_EQUAL_TO_CONSTANT =
     buildConf("spark.sql.analyzer.scalarSubqueryAllowGroupByColumnEqualToConstant")
       .internal()

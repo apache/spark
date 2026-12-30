@@ -112,7 +112,7 @@ private[sql] object Dataset {
     sparkSession.withActive {
       val qe = sparkSession.sessionState.executePlan(logicalPlan)
       if (!qe.isLazyAnalysis) qe.assertAnalyzed()
-      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.analyzed.schema))
+      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.resultLogicalPlan.schema))
     }
 
   def ofRows(
@@ -123,7 +123,7 @@ private[sql] object Dataset {
       val qe = new QueryExecution(
         sparkSession, logicalPlan, shuffleCleanupModeOpt = Some(shuffleCleanupMode))
       if (!qe.isLazyAnalysis) qe.assertAnalyzed()
-      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.analyzed.schema))
+      new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.resultLogicalPlan.schema))
     }
 
   /** A variant of ofRows that allows passing in a tracker so we can track query parsing time. */
@@ -136,7 +136,7 @@ private[sql] object Dataset {
     val qe = new QueryExecution(
       sparkSession, logicalPlan, tracker, shuffleCleanupModeOpt = Some(shuffleCleanupMode))
     if (!qe.isLazyAnalysis) qe.assertAnalyzed()
-    new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.analyzed.schema))
+    new Dataset[Row](qe, () => RowEncoder.encoderFor(qe.resultLogicalPlan.schema))
   }
 }
 
@@ -283,6 +283,9 @@ class Dataset[T] private[sql](
     }
   }
 
+  // A CALL's result attributes are available only after execution.
+  private[sql] def resolvedPlan: LogicalPlan = queryExecution.resultLogicalPlan
+
   @DeveloperApi @Unstable @transient lazy val encoder: Encoder[T] = encoderGenerator()
 
   /**
@@ -311,13 +314,14 @@ class Dataset[T] private[sql](
 
   private[sql] def resolve(colName: String): NamedExpression = {
     val resolver = sparkSession.sessionState.analyzer.resolver
-    queryExecution.analyzed.resolveQuoted(colName, resolver)
+    resolvedPlan.resolveQuoted(colName, resolver)
       .getOrElse(throw QueryCompilationErrors.unresolvedColumnError(colName, schema.fieldNames))
   }
 
   private[sql] def numericColumns: Seq[Expression] = {
+    val resolver = sparkSession.sessionState.analyzer.resolver
     schema.fields.filter(_.dataType.isInstanceOf[NumericType]).map { n =>
-      queryExecution.analyzed.resolveQuoted(n.name, sparkSession.sessionState.analyzer.resolver).get
+      resolvedPlan.resolveQuoted(n.name, resolver).get
     }.toImmutableArraySeq
   }
 
@@ -538,7 +542,7 @@ class Dataset[T] private[sql](
 
   /** @inheritdoc */
   def schema: StructType = sparkSession.withActive {
-    queryExecution.analyzed.schema
+    resolvedPlan.schema
   }
 
   /** @inheritdoc */
@@ -677,8 +681,8 @@ class Dataset[T] private[sql](
     }
 
     // If left/right have no output set intersection, return the plan.
-    val lanalyzed = this.queryExecution.analyzed
-    val ranalyzed = right.queryExecution.analyzed
+    val lanalyzed = this.resolvedPlan
+    val ranalyzed = right.resolvedPlan
     if (lanalyzed.outputSet.intersect(ranalyzed.outputSet).isEmpty) {
       return analyzedJoinPlan
     }
@@ -957,7 +961,7 @@ class Dataset[T] private[sql](
   /** @inheritdoc */
   def col(colName: String): Column = colName match {
     case "*" =>
-      Column(ResolvedStar(queryExecution.analyzed.output))
+      Column(ResolvedStar(resolvedPlan.output))
     case _ =>
       if (sparkSession.sessionState.conf.supportQuotedRegexColumnName) {
         colRegex(colName)
@@ -968,7 +972,7 @@ class Dataset[T] private[sql](
 
   /** @inheritdoc */
   def metadataColumn(colName: String): Column =
-    Column(queryExecution.analyzed.getMetadataAttributeByName(colName))
+    Column(resolvedPlan.getMetadataAttributeByName(colName))
 
   // Attach the dataset id and column position to the column reference, so that we can detect
   // ambiguous self-join correctly. See the rule `DetectAmbiguousSelfJoin`.
@@ -1511,7 +1515,7 @@ class Dataset[T] private[sql](
   @scala.annotation.varargs
   def drop(colNames: String*): DataFrame = {
     val resolver = sparkSession.sessionState.analyzer.resolver
-    val allColumns = queryExecution.analyzed.output
+    val allColumns = resolvedPlan.output
     val remainingCols = allColumns.filter { attribute =>
       colNames.forall(n => !resolver(attribute.name, n))
     }.map(attribute => Column(attribute))
@@ -1927,13 +1931,13 @@ class Dataset[T] private[sql](
   /** @inheritdoc */
   @DeveloperApi
   def sameSemantics(other: sql.Dataset[T]): Boolean = {
-    queryExecution.analyzed.sameResult(other.queryExecution.analyzed)
+    queryExecution.resultLogicalPlan.sameResult(other.queryExecution.resultLogicalPlan)
   }
 
   /** @inheritdoc */
   @DeveloperApi
   def semanticHash(): Int = {
-    queryExecution.analyzed.semanticHash()
+    queryExecution.resultLogicalPlan.semanticHash()
   }
 
   ////////////////////////////////////////////////////////////////////////////
