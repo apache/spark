@@ -457,7 +457,11 @@ class StreamingSemiJoinOverJoinSuite extends StreamTest {
     // Kept above, the stream-stream semi join drops late rows by the event time of its right
     // input, and the join of r1 and r2 below has no cutoff on it, which the output watermark
     // check of the first micro-batch rejects, where the earlier plan runs.
-    withSQLConf(pinnedConfs: _*) {
+    // One shuffle partition, so that the sort-merge join of the earlier plan has a row of its
+    // static left side in the only partition and reads the stateful join below its right side. With
+    // more partitions, a partition without such a row leaves that join without a commit and the
+    // next micro-batch fails (SPARK-63433).
+    withSQLConf((pinnedConfs :+ (SQLConf.SHUFFLE_PARTITIONS.key -> "1")): _*) {
       val a = MemoryStream[(Int, Long)]
       val r1 = MemoryStream[(Int, Long)]
       val r2 = MemoryStream[Int]
