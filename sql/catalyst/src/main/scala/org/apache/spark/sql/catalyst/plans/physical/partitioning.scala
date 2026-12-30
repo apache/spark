@@ -2075,8 +2075,8 @@ sealed trait ShuffleSpec {
    * stands by a child that pairs with it, or used to create partitionings for the other children.
    * A [[ShuffleSpecCollection]] can when any of its members can. Building the partitioning is
    * [[LeafShuffleSpec.createPartitioning]], and that is always one member's job, so the planner
-   * builds it from a member that can. Shuffling a child onto the layout also needs Spark to
-   * evaluate the partitioning, which is [[LeafShuffleSpec.canEvaluatePartitioning]], not this.
+   * builds it from a member that can. Shuffling a child onto the layout also needs the layout
+   * to be able to receive it, which is [[LeafShuffleSpec.canEvaluatePartitioning]], not this.
    */
   def canCreatePartitioning: Boolean
 
@@ -2106,13 +2106,12 @@ trait LeafShuffleSpec extends ShuffleSpec {
     throw SparkUnsupportedOperationException()
 
   /**
-   * Whether Spark can evaluate the partitioning [[createPartitioning]] builds, to place the rows
-   * of a child shuffled onto this layout. [[canCreatePartitioning]] does not ask it, since a child
-   * that pairs with this layout as it stands evaluates nothing. A caller that shuffles a child onto
-   * this layout has to ask it too. Only a [[KeyedShuffleSpec]] can answer false, and its
-   * [[createPartitioning]] asserts it, so a caller that does not ask fails while planning. A
-   * cogroup child's key the layout cannot place fails while planning too, see
-   * [[createPartitioning]].
+   * Whether this layout can receive the rows of a child shuffled onto it. [[canCreatePartitioning]]
+   * does not ask it, since a child that pairs with this layout as it stands shuffles nothing and
+   * evaluates nothing. A caller that shuffles a child onto this layout has to ask it too. Only a
+   * [[KeyedShuffleSpec]] can answer false, and its [[createPartitioning]] asserts it, so a caller
+   * that does not ask fails while planning. A cogroup child's key the layout cannot place fails
+   * while planning too, see [[createPartitioning]].
    */
   def canEvaluatePartitioning: Boolean = true
 
@@ -3298,17 +3297,23 @@ case class KeyedShuffleSpec(
     partitioning.expressions.indices.filter(i => templates(i).isDefined)
 
   /**
-   * Whether Spark can evaluate what [[createPartitioning]] builds. Only a position a rebuilt
-   * transform produces is evaluated; a position the identity template places takes the other
-   * child's key. A consumer that lays children out on this layout's own expressions, such as
-   * `PushDownShuffleExchangeThroughUnion`, has to ask that itself.
+   * Whether this layout can receive a child shuffled onto it:
+   *  - It has at least one partition. An empty layout can describe a join result and pair with
+   *    another empty layout as it stands, but has no partition to receive shuffled rows.
+   *  - Every position a rebuilt transform produces is evaluable. Only those positions are
+   *    evaluated; a position the identity template places takes the other child's key as it
+   *    stands.
+   *
+   * A consumer that lays children out on this layout's own expressions, such as
+   * `PushDownShuffleExchangeThroughUnion`, has to check those expressions itself.
    */
   override lazy val canEvaluatePartitioning: Boolean =
-    partitioning.expressions.zip(templates).forall {
-      case (_, Some(IdentityTemplate(_))) => true
-      case (e, Some(_)) => canEvaluate(e)
-      case (_, None) => false
-    }
+    partitioning.numPartitions > 0 &&
+      partitioning.expressions.zip(templates).forall {
+        case (_, Some(IdentityTemplate(_))) => true
+        case (e, Some(_)) => canEvaluate(e)
+        case (_, None) => false
+      }
 
   override def createPartitioning(clustering: Seq[Expression]): Partitioning = {
     assert(clustering.size == distribution.clustering.size,
@@ -3342,10 +3347,11 @@ case class KeyedShuffleSpec(
       }
     }
     // The child shuffled onto this layout is placed by evaluating what is built here, which would
-    // fail on an executor. A caller has to ask `canEvaluatePartitioning` first, so a caller that
-    // does not is a bug.
+    // fail on an executor, and needs a partition to receive it. A caller has to ask
+    // `canEvaluatePartitioning` first, so a caller that does not is a bug.
     assert(canEvaluatePartitioning,
-      s"Cannot shuffle a child onto a layout Spark cannot evaluate: ${partitioning.expressions}")
+      "Cannot shuffle a child onto a layout Spark cannot evaluate or that has no partition: " +
+        s"${partitioning.expressions}, ${partitioning.numPartitions} partitions")
     // A join's keys share their types, apart from nullability and field names, so that answers
     // for what is built too. A cogroup that does not coerce its keys, e.g. a Pandas or Arrow
     // cogroup, need not have them (SPARK-60782). Its other key can be stored otherwise than the
