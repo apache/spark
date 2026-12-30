@@ -848,6 +848,42 @@ class ProtobufFunctionsSuite extends SharedSparkSession with ProtobufTestBase
     }
   }
 
+  test("SPARK-63416: to_protobuf preserves timestamp micros and writes non-negative nanos") {
+    val input = Seq(-1500000L, -1L, 1L, 123456L).toDF("micros")
+      .selectExpr("timestamp_micros(micros) AS stmp")
+
+    checkWithFileAndClassName("timeStampMsg") { (name, desc) =>
+      val encoded = input.select(to_protobuf_wrapper(struct($"stmp"), name, desc).as("bytes"))
+      // Spark can read back an invalid Timestamp with negative nanos. Check the wire values too.
+      val parts = encoded.as[Array[Byte]].collect().map { bytes =>
+        val ts = timeStampMsg.parseFrom(bytes).getStmp
+        (ts.getSeconds, ts.getNanos)
+      }
+      assert(parts.sorted.toSeq == Seq(
+        (-2L, 500000000), (-1L, 999999000), (0L, 1000), (0L, 123456000)))
+      checkAnswer(encoded.select(from_protobuf_wrapper($"bytes", name, desc)("stmp")), input)
+    }
+  }
+
+  test("SPARK-63416: to_protobuf preserves interval micros and writes signed nanos") {
+    val input = Seq(
+      Duration.ofSeconds(-1, -500001000),
+      Duration.ofNanos(-1000),
+      Duration.ofNanos(1000),
+      Duration.ofDays(1).plusNanos(123456000)).toDF("duration")
+
+    checkWithFileAndClassName("durationMsg") { (name, desc) =>
+      val encoded = input.select(to_protobuf_wrapper(struct($"duration"), name, desc).as("bytes"))
+      val parts = encoded.as[Array[Byte]].collect().map { bytes =>
+        val duration = durationMsg.parseFrom(bytes).getDuration
+        (duration.getSeconds, duration.getNanos)
+      }
+      assert(parts.sorted.toSeq == Seq(
+        (-1L, -500001000), (0L, -1000), (0L, 1000), (86400L, 123456000)))
+      checkAnswer(encoded.select(from_protobuf_wrapper($"bytes", name, desc)("duration")), input)
+    }
+  }
+
   test("convert.timestamp.duration.to.native=false keeps Timestamp/Duration as struct") {
     // Build a proto payload the normal way (native Timestamp/Duration on the write side),
     // then read it back with the conversion disabled and assert both fields deserialize as
