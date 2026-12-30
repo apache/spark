@@ -17,11 +17,14 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import java.util.LinkedHashMap
+
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.ExprUtils.toSQLExpr
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 
@@ -39,13 +42,27 @@ object PullOutNondeterministic extends Rule[LogicalPlan] {
     // A CALL must keep its procedure as its child, which `Call.bound` and `checkArgTypes` read.
     case c: Call => c
 
+    // CheckAnalysis fails an aggregate function in a grouping expression with GROUP_BY_AGGREGATE,
+    // so leave such a plan to it. Replacing a nondeterministic aggregate function with an
+    // attribute would break the AggregateExpression around it. Deterministic aggregate functions
+    // with outer references are not counted: UpdateOuterReferences can replace them later, so
+    // CheckAnalysis may not see them.
+    case a: Aggregate if a.groupingExpressions.exists(!_.deterministic) &&
+        a.groupingExpressions.exists(_.exists {
+          case ae: AggregateExpression => !ae.deterministic || !SubExprUtils.containsOuter(ae)
+          case _ => false
+        }) => a
+
     case a: Aggregate if a.groupingExpressions.exists(!_.deterministic) =>
-      val nondeterToAttr =
+      val leafToAttr =
         NondeterministicExpressionCollection.getNondeterministicToAttributes(a.groupingExpressions)
-      val newChild = Project(a.child.output ++ nondeterToAttr.values.asScala.toSeq, a.child)
-      val deterministicAggregate = a.transformExpressions { case e =>
-        Option(nondeterToAttr.get(e.canonicalized)).map(_.toAttribute).getOrElse(e)
-      }.copy(child = newChild)
+      val leafPulledOut = if (leafToAttr.isEmpty) a else pullOut(a, leafToAttr)
+      // Collect the subqueries after the leaves are replaced, so that the subqueries read the
+      // pulled-out leaves from the Project below.
+      val subqueryToAttr = NondeterministicExpressionCollection
+        .getNondeterministicSubqueriesToAttributes(leafPulledOut.groupingExpressions)
+      val deterministicAggregate =
+        if (subqueryToAttr.isEmpty) leafPulledOut else pullOut(leafPulledOut, subqueryToAttr)
 
       deterministicAggregate.groupingExpressions.foreach(expr => if (!expr.deterministic) {
         throw SparkException.internalError(
@@ -75,5 +92,18 @@ object PullOutNondeterministic extends Rule[LogicalPlan] {
       }
       val newChild = Project(p.child.output ++ nondeterToAttr.values.asScala.toSeq, p.child)
       Project(p.output, newPlan.withNewChildren(newChild :: Nil))
+  }
+
+  /**
+   * Puts the values of `nondeterToAttr` into a Project below `a`, and replaces their keys in the
+   * expressions of `a` with the attributes.
+   */
+  private def pullOut(
+      a: Aggregate,
+      nondeterToAttr: LinkedHashMap[Expression, NamedExpression]): Aggregate = {
+    val newChild = Project(a.child.output ++ nondeterToAttr.values.asScala.toSeq, a.child)
+    a.transformExpressions { case e =>
+      Option(nondeterToAttr.get(e.canonicalized)).map(_.toAttribute).getOrElse(e)
+    }.copy(child = newChild)
   }
 }
