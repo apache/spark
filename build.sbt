@@ -15,14 +15,23 @@
  * limitations under the License.
  */
 
-package org.apache.spark.sql.catalyst.plans.logical
+val isCI = sys.env.contains("GITHUB_ACTIONS")
 
-/**
- * A logical plan node that requires execution during analysis.
- */
-trait ExecutableDuringAnalysis extends LogicalPlan {
-  /**
-   * Returns the logical plan node that should be used for EXPLAIN.
-   */
-  def stageForExplain(): LogicalPlan
+// Build Scans only: the sbt plugin cannot exclude test tasks from the build cache, and Spark
+// tests read inputs the cache key does not track, so caching stays off rather than risk
+// skipping a failing test.
+ThisBuild / develocityConfiguration ~= { previous =>
+  previous
+    .withProjectId(ProjectId("spark"))
+    .withServer(
+      previous.server
+        .withUrl(url("https://develocity.apache.org")))
+    .withBuildScan(
+      previous.buildScan
+        .withPublishing(Publishing.onlyIf(_.authenticated))
+        .withBackgroundUpload(!isCI))
+    .withBuildCache(
+      previous.buildCache
+        .withLocal(previous.buildCache.local.withEnabled(false))
+        .withRemote(previous.buildCache.remote.withEnabled(false)))
 }

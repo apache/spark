@@ -19,7 +19,7 @@ package org.apache.spark.sql.scripting
 
 import scala.collection.mutable.ListBuffer
 
-import org.apache.spark.{SparkArithmeticException, SparkConf, SparkException}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, SqlScriptingContextManager}
 import org.apache.spark.sql.catalyst.catalog.SQLStoredProcedureVariableDefinition
@@ -5197,6 +5197,123 @@ class SqlScriptingExecutionSuite extends SharedSparkSession {
       Seq(Row(1))     // select 1
     )
     verifySqlScriptResult(sqlScript, expected = expected)
+  }
+
+  test("SPARK-63364: SET keeps a NULL in array elements and map values") {
+    // The type of the variables comes from their defaults, which have no NULL.
+    val script =
+      """
+        |BEGIN
+        |  DECLARE r, r2 = array(1);
+        |  DECLARE m = map('k', 1);
+        |  DECLARE n = array(named_struct('a', map('k', array(1))));
+        |  SET (r, r2) = (SELECT array(CAST(NULL AS INT)), array(2));
+        |  SET m = map('k', CAST(NULL AS INT));
+        |  SET n = array(named_struct('a', map('k', array(CAST(NULL AS INT)))));
+        |  SELECT c, c IS NULL, coalesce(c, -1), r2 FROM (SELECT explode(r) AS c);
+        |  SELECT value, value IS NULL, coalesce(value, -1) FROM (SELECT explode(m));
+        |  SELECT c, c IS NULL, coalesce(c, -1) FROM (SELECT explode(n[0].a['k']) AS c);
+        |  SET r = DEFAULT;
+        |  SELECT r;
+        |END
+        |""".stripMargin
+    verifySqlScriptResult(script, Seq(
+      Seq(Row(null, true, -1, Seq(2))),
+      Seq(Row(null, true, -1)),
+      Seq(Row(null, true, -1)),
+      Seq(Row(Seq(1)))))
+  }
+
+  test("SPARK-63364: a declared type is used as written, whatever the default is") {
+    // The optimizer removes the cast of such a default to the declared type.
+    Seq(
+      ("ARRAY<DOUBLE>", "array(rand())", "array(c)", Seq(1.5D)),
+      ("MAP<STRING, DOUBLE>", "map('k', rand())", "map('k', c)", Map("k" -> 1.5D)),
+      ("STRUCT<a: DOUBLE>", "named_struct('a', rand())", "named_struct('a', c)", Row(1.5D))
+    ).foreach { case (dataType, default, value, expected) =>
+      def script(filter: String): String =
+        s"""
+           |BEGIN
+           |  DECLARE v $dataType = $default;
+           |  SET v = (SELECT $value FROM VALUES (1.5D), (NULL) AS t(c) WHERE $filter);
+           |  SELECT v;
+           |END
+           |""".stripMargin
+      withClue(s"$dataType: ") {
+        verifySqlScriptResult(script("c IS NOT NULL"), Seq(Seq(Row(expected))))
+        val withNull = expected match {
+          case _: Seq[_] => Seq(null)
+          case _: Map[_, _] => Map("k" -> null)
+          case _ => Row(null)
+        }
+        verifySqlScriptResult(script("c IS NULL"), Seq(Seq(Row(withNull))))
+      }
+    }
+  }
+
+  test("SPARK-63364: SET of a FOR variable keeps a NULL in a nested value") {
+    val script =
+      """
+        |BEGIN
+        |  FOR SELECT named_struct('a', 1) AS s, array(1) AS r DO
+        |    SET s = named_struct('a', CAST(NULL AS INT));
+        |    SET r = array(CAST(NULL AS INT));
+        |    SELECT coalesce(s.a, -1), exists(r, x -> x IS NULL);
+        |  END FOR;
+        |END
+        |""".stripMargin
+    verifySqlScriptResult(script, Seq(Seq(Row(-1, true))))
+  }
+
+  test("SPARK-63364: legacy setting that keeps NOT NULL nested values in inferred types") {
+    val declare = "DECLARE v = named_struct('a', 1); %s"
+    val loop = "FOR SELECT named_struct('a', 1) AS v DO %s END FOR;"
+    val arrayAndMap = "DECLARE v = named_struct('r', array(1), 'm', map('k', 1)); %s"
+    val cast = "SELECT CAST(v AS STRUCT<a: INT NOT NULL>);"
+
+    // Each script with the path of the NULL that it assigns.
+    val assignNull = Seq(
+      declare.format("SET v = named_struct('a', CAST(NULL AS INT)); SELECT v.a;") -> "\nv\na\n",
+      loop.format("SET v = named_struct('a', CAST(NULL AS INT)); SELECT v.a;") -> "\nv\na\n",
+      declare.format(
+        "EXECUTE IMMEDIATE 'SELECT named_struct(''a'', CAST(NULL AS INT))' INTO v; " +
+          "SELECT v.a;") -> "\nv\na\n",
+      arrayAndMap.format(
+        "SET v = named_struct('r', array(CAST(NULL AS INT)), 'm', map('k', 1)); " +
+          "SELECT v.r[0];") -> "\nv\nr\nelement\n",
+      arrayAndMap.format(
+        "SET v = named_struct('r', array(1), 'm', map('k', CAST(NULL AS INT))); " +
+          "SELECT v.m['k'];") -> "\nv\nm\nvalue\n")
+
+    withSQLConf(SQLConf.LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE.key -> "true") {
+      Seq(declare, loop).foreach { script =>
+        verifySqlScriptResult(s"BEGIN ${script.format(cast)} END", Seq(Seq(Row(Row(1)))))
+      }
+      assignNull.foreach { case (script, path) =>
+        withClue(s"$script: ") {
+          checkError(
+            exception = intercept[SparkRuntimeException] {
+              runSqlScript(s"BEGIN $script END")
+            },
+            condition = "NOT_NULL_ASSERT_VIOLATION",
+            parameters = Map("walkedTypePath" -> path))
+        }
+      }
+    }
+
+    withSQLConf(SQLConf.LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE.key -> "false") {
+      Seq(declare, loop).foreach { script =>
+        val e = intercept[AnalysisException] {
+          runSqlScript(s"BEGIN ${script.format(cast)} END")
+        }
+        assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", script)
+      }
+      assignNull.foreach { case (script, _) =>
+        withClue(s"$script: ") {
+          verifySqlScriptResult(s"BEGIN $script END", Seq(Seq(Row(null))))
+        }
+      }
+    }
   }
 
   test("Integer literal column in FOR query") {

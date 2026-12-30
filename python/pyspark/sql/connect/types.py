@@ -53,6 +53,7 @@ from pyspark.sql.types import (
     UserDefinedType,
     VarcharType,
     VariantType,
+    VectorDataType,
     YearMonthIntervalType,
 )
 
@@ -197,6 +198,9 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
     elif isinstance(data_type, ArrayType):
         ret.array.element_type.CopyFrom(pyspark_types_to_proto_types(data_type.elementType))
         ret.array.contains_null = data_type.containsNull
+    elif isinstance(data_type, VectorDataType):
+        ret.vector.element_type.CopyFrom(pyspark_types_to_proto_types(data_type.elementType))
+        ret.vector.dimension = data_type.dimension
     elif isinstance(data_type, VariantType):
         ret.variant.CopyFrom(pb2.DataType.Variant())
     elif isinstance(data_type, FileType):
@@ -317,6 +321,19 @@ def proto_schema_to_pyspark_data_type(schema: pb2.DataType) -> DataType:
         return ArrayType(
             proto_schema_to_pyspark_data_type(schema.array.element_type),
             schema.array.contains_null,
+        )
+    elif schema.HasField("vector"):
+        if not schema.vector.HasField("element_type"):
+            raise PySparkValueError(
+                errorClass="ARGUMENT_REQUIRED",
+                messageParameters={
+                    "arg_name": "element_type",
+                    "condition": "decoding a VECTOR type",
+                },
+            )
+        return VectorDataType(
+            proto_schema_to_pyspark_data_type(schema.vector.element_type),
+            schema.vector.dimension,
         )
     elif schema.HasField("struct"):
         fields = []

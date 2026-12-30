@@ -17,15 +17,17 @@
 
 package org.apache.spark.sql.catalyst.expressions
 
+import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql.catalyst.CatalystTypeConverters.{createToCatalystConverter, createToScalaConverter => catalystCreateToScalaConverter, isPrimitive}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
+import org.apache.spark.sql.catalyst.expressions.fileref.FileRefStorageScope
 import org.apache.spark.sql.catalyst.trees.TreePattern.{SCALA_UDF, TreePattern}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, DataType}
-import org.apache.spark.util.Utils
+import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, DataType, FileType}
+import org.apache.spark.util.{SerializableConfiguration, Utils}
 
 /**
  * User-defined function.
@@ -45,6 +47,10 @@ import org.apache.spark.util.Utils
  *                     the input of a primitive parameter can be null.
  * @param udfDeterministic  True if the UDF is deterministic. Deterministic UDF returns same result
  *                          each time it is invoked with a particular input.
+ * @param hadoopConf  The Hadoop configuration of the session, for a UDF whose arguments or result
+ *                    hold a FILE (see [[ScalaUDF.holdsFile]]): the I/O methods of a FileRef that
+ *                    the function calls use it. The analyzer sets it, see the rule
+ *                    `BindFileTypeHadoopConf`.
  */
 case class ScalaUDF(
     function: AnyRef,
@@ -54,7 +60,8 @@ case class ScalaUDF(
     outputEncoder: Option[ExpressionEncoder[_]] = None,
     udfName: Option[String] = None,
     udfNullable: Boolean = true,
-    udfDeterministic: Boolean = true)
+    udfDeterministic: Boolean = true,
+    hadoopConf: Option[Broadcast[SerializableConfiguration]] = None)
   extends Expression with NonSQLExpression with UserDefinedExpression {
 
   override lazy val deterministic: Boolean = udfDeterministic && children.forall(_.deterministic)
@@ -84,7 +91,9 @@ case class ScalaUDF(
   override lazy val canonicalized: Expression = {
     // SPARK-32307: `ExpressionEncoder` can't be canonicalized, and technically we don't
     // need it to identify a `ScalaUDF`.
-    copy(children = children.map(_.canonicalized), inputEncoders = Nil, outputEncoder = None)
+    // The bound Hadoop configuration is left out as for `LoadFileContent`.
+    copy(children = children.map(_.canonicalized), inputEncoders = Nil, outputEncoder = None,
+      hadoopConf = None)
   }
 
   /**
@@ -1184,16 +1193,25 @@ case class ScalaUDF(
     // it directly compiles under Janino but not under the JDK compiler ("unreported
     // exception"). Re-throw via Platform.throwException (no declared `throws`), the same
     // sneaky-throw used elsewhere in codegen, to stay compatible with both backends.
+    // The function is called with the bound Hadoop configuration as the one of the thread.
+    val (enterScope, exitScope) = hadoopConf.map { conf =>
+      val confTerm = ctx.addReferenceObj("hadoopConf", conf, classOf[Broadcast[_]].getName)
+      val scope = FileRefStorageScope.getClass.getName.stripSuffix("$")
+      val previousTerm = ctx.freshName("previousHadoopConf")
+      (s"org.apache.hadoop.conf.Configuration $previousTerm = $scope.enter($confTerm);",
+        s"finally { $scope.exit($previousTerm); }")
+    }.getOrElse(("", ""))
     val callFunc =
       s"""
          |$boxedType $resultTerm = null;
+         |$enterScope
          |try {
          |  $funcInvocation;
          |} catch (Throwable e) {
          |  org.apache.spark.unsafe.Platform.throwException(
          |    QueryExecutionErrors.failedExecuteUserDefinedFunctionError(
          |      $functionNameTerm, $inputTypesTerm, $outputTypeTerm, e));
-         |}
+         |} $exitScope
        """.stripMargin
 
     ev.copy(code =
@@ -1220,7 +1238,10 @@ case class ScalaUDF(
 
   override def eval(input: InternalRow): Any = {
     val result = try {
-      f(input)
+      hadoopConf match {
+        case Some(conf) => FileRefStorageScope.withHadoopConf(conf)(f(input))
+        case None => f(input)
+      }
     } catch {
       case e: Exception =>
         throw QueryExecutionErrors.failedExecuteUserDefinedFunctionError(
@@ -1234,4 +1255,12 @@ case class ScalaUDF(
     copy(children = newChildren)
 
   override def expensive: Boolean = true
+}
+
+object ScalaUDF {
+
+  /** Whether an argument or the result of `udf` holds a FILE, so that it needs `hadoopConf`. */
+  def holdsFile(udf: ScalaUDF): Boolean =
+    (udf.dataType +: udf.children.map(_.dataType))
+      .exists(_.existsRecursively(_.isInstanceOf[FileType]))
 }

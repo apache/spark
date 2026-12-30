@@ -160,6 +160,58 @@ SELECT object_pick(object('a', 1), 'A');
 SET spark.sql.objectType.enabled=false;
 SELECT object_pick(named_struct('a', 1), 'a');
 
+-- OBJECT_DELETE removes attributes and keeps the order of the others.
+SET spark.sql.objectType.enabled=true;
+SET spark.sql.caseSensitive=false;
+SELECT object_delete(object('a', 1, 'b', 'x', 'c', 2.5), 'b');
+SELECT typeof(object_delete(object('a', 1, 'b', 'x', 'c', 2.5), 'b'));
+SELECT object_delete(object('a', 1, 'b', 'x', 'c', 2.5), 'c', 'a');
+SELECT object_delete(object('Camel', 1, 'b', 2), concat('CA', 'mel'));
+SELECT object_delete(object('a', 1, 'n', object('a', 2, 'b', CAST(NULL AS INT))), 'a');
+-- Removing all attributes gives an empty OBJECT, which is not NULL.
+SELECT object_delete(object('a', 1), 'a') AS o, object_delete(object('a', 1), 'a') IS NULL;
+SELECT typeof(object_delete(object('a', 1), 'a'));
+SELECT object_delete(CAST(NULL AS OBJECT<a INT>), 'a');
+SELECT object_delete(CAST(NULL AS OBJECT<a INT, b STRING>), 'b');
+SELECT typeof(object_delete(CAST(NULL AS OBJECT<a INT NOT NULL, b STRING>), 'b'));
+SELECT id, object_delete(IF(id = 1, NULL, object('a', id, 'b', id * 10)), 'a') FROM range(3)
+  ORDER BY id;
+SELECT object_delete(object('a', 1, 'b', 2), 'b').a;
+-- With object_append, an attribute can move to the end or get another type.
+SELECT object_append(object_delete(object('a', 1, 'b', 2), 'a'), 'a', 'x');
+SELECT object_delete(object('a', 1, 'b', 2), 'a') = object_pick(object('a', 1, 'b', 2), 'b');
+-- Attributes that ROLLUP makes nullable.
+SELECT object_delete(object('x', id, 'y', 1), 'y') FROM range(2) GROUP BY ROLLUP(id) ORDER BY id;
+SELECT object_delete(object('n', array(object('x', id)), 'y', 1), 'y') FROM range(2)
+  GROUP BY ROLLUP(id) ORDER BY id;
+
+-- ASSERT ERROR: at least one key is required.
+SELECT object_delete(object('a', 1));
+
+-- ASSERT ERROR: keys must resolve once, be unique, and be nonempty foldable strings.
+SELECT object_delete(object('a', 1), 'missing');
+SELECT object_delete(object('a', 1, 'b', 2), 'a', 'A');
+SELECT object_delete(object('a', 1), k) FROM VALUES ('a') AS t(k);
+SELECT object_delete(object('a', 1), NULL);
+SELECT object_delete(object('a', 1), '');
+SELECT object_delete(object('a', 1), 1);
+-- ASSERT ERROR: a key names a top-level attribute, not a path.
+SELECT object_delete(object('n', object('x', 1)), 'n.x');
+
+-- ASSERT ERROR: the first argument must be OBJECT.
+SELECT object_delete(named_struct('a', 1), 'a');
+SELECT object_delete(NULL, 'a');
+
+SET spark.sql.caseSensitive=true;
+SELECT object_delete(object('A', 1, 'a', 2), 'a');
+SELECT object_delete(object('A', 1, 'a', 2), 'a', 'A');
+-- ASSERT ERROR: differently cased keys do not resolve in case-sensitive mode.
+SELECT object_delete(object('a', 1), 'A');
+
+-- ASSERT ERROR: OBJECT_DELETE is feature gated even when its input is not OBJECT.
+SET spark.sql.objectType.enabled=false;
+SELECT object_delete(named_struct('a', 1), 'a');
+
 -- Equality compares OBJECT values whose attribute names match in order (SPARK-62160).
 SET spark.sql.objectType.enabled=true;
 SET spark.sql.caseSensitive=false;
@@ -205,19 +257,92 @@ SELECT named_struct('a', 1) = named_struct('b', 1);
 SELECT named_struct('a', 1, 'b', 2) = named_struct('b', 2, 'a', 1);
 SELECT named_struct('a', CAST(NULL AS INT)) = named_struct('a', CAST(NULL AS INT));
 
--- ASSERT ERROR: ordering comparisons still reject OBJECT.
+-- Ordering compares the attributes in order, like STRUCT fields (SPARK-62161).
 SELECT object('a', 1) < object('a', 2);
 SELECT object('a', 1) <= object('a', 2);
 SELECT object('a', 1) > object('a', 2);
 SELECT object('a', 1) >= object('a', 2);
 SELECT o FROM (SELECT object('a', 1) AS o) ORDER BY o;
+SELECT object('a', 1, 'b', 'z') < object('A', 2L, 'B', 'a'), object('a', 1) < NULL;
+SELECT object('a', 2) BETWEEN object('a', 1) AND object('a', 3L);
+SELECT IF(id = 0, NULL, object('a', a, 'b', b)) AS o
+  FROM VALUES (1, 2, 'x'), (2, 1, NULL), (0, 0, ''), (3, 1, 'y'), (4, NULL, 'z') AS t(id, a, b)
+  ORDER BY o;
+SELECT IF(id = 0, NULL, object('a', a)) AS o
+  FROM VALUES (1, 2), (0, 0), (2, NULL), (3, 1) AS t(id, a)
+  ORDER BY o DESC NULLS FIRST LIMIT 3;
+SELECT sort_array(l), sort_array(l, false), array_max(l), array_sort(l)
+  FROM (SELECT array(object('a', 2), object('a', 1), object('a', 3)) AS l);
+SELECT greatest(object('a', 1), object('a', 2)), least(object('a', 1), object('a', 2));
+SELECT o, rank() OVER (ORDER BY o) FROM VALUES (object('a', 2)), (object('a', 1)) AS t(o);
+
+-- ASSERT ERROR: ordering has the same rules for attribute names as equality.
+SELECT object('a', 1) < object('b', 2);
+SELECT object('a', 1, 'b', 2) < object('b', 2, 'a', 1);
+SELECT object('a', 1) < named_struct('a', 2);
+
+-- ASSERT ERROR: an OBJECT with an attribute that has no ordering has none either.
+SELECT o FROM (SELECT object('m', map('k', 1)) AS o) ORDER BY o;
+SELECT object('v', parse_json('1')) < object('v', parse_json('2'));
 
 -- A CAST can make attributes nullable.
 SELECT CAST(object('a', 1) AS OBJECT<a INT>) AS o;
 SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT>>) AS l;
--- ASSERT ERROR: explicit CAST between OBJECT types with other differences stays rejected.
+-- Explicit CAST between OBJECT types with the same attribute names in the same order.
 SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>);
+SELECT object('a', '1', 'O', object('b', 2.5)) :: OBJECT<A INT, o OBJECT<b STRING>>;
+SELECT typeof(CAST(array(object('a', 1)) AS ARRAY<OBJECT<a STRING>>));
+-- Explicit CAST between OBJECT types with the same attribute names in another order.
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>);
+SELECT CAST(object('first', 'Ada', 'o', object('x', '3', 'y', CAST(NULL AS STRING)))
+  AS OBJECT<o OBJECT<Y INT, x INT>, first STRING>);
+SELECT CAST(CAST(NULL AS OBJECT<a INT, b INT>) AS OBJECT<b INT, a INT>);
+-- ASSERT ERROR: other names or number of attributes, or no cast of an attribute.
+SELECT CAST(object('a', 1) AS OBJECT<b INT>);
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
+SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT>);
+SELECT CAST(object('a', true) AS OBJECT<a DATE>);
+-- Explicit CAST between OBJECT and STRUCT: by position to a STRUCT, and by name to an OBJECT.
+SELECT CAST(object('a', 1) AS STRUCT<a INT>);
+SELECT CAST(object('a', '1', 'b', 2) AS STRUCT<b: INT, x: STRING>) AS s;
+SELECT CAST(named_struct('a', 1) AS OBJECT<a INT>);
+SELECT CAST(named_struct('a', '1', 'b', 2) AS OBJECT<b STRING, A INT>);
+SELECT CAST(CAST(NULL AS STRUCT<a: INT, b: INT>) AS OBJECT<b INT, a INT>);
+SELECT CAST(object('s', named_struct('x', '3', 'y', CAST(NULL AS STRING)), 'o', object('z', 4))
+  AS OBJECT<o STRUCT<a: STRING>, s OBJECT<y INT, x INT>>);
+SELECT typeof(CAST(array(named_struct('a', 1)) AS ARRAY<OBJECT<a STRING>>)),
+  typeof(CAST(map('k', object('a', 1)) AS MAP<STRING, STRUCT<x: STRING>>));
+-- ASSERT ERROR: other or repeated names, another number of fields, or no cast of a field.
+SELECT CAST(named_struct('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
+SELECT CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>);
+SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT>);
+SELECT CAST(named_struct('a', true) AS OBJECT<a DATE>);
+SELECT CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
+SELECT CAST(object('a', true) AS STRUCT<a: DATE>);
+-- ASSERT ERROR: implicit casts between OBJECT and STRUCT.
+SELECT coalesce(named_struct('a', 1), object('a', 1));
+-- TRY_CAST pairs attributes as CAST does, and a nullable attribute that does not convert is NULL.
+SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>);
+SELECT TRY_CAST(object('a', 1) AS STRUCT<a: INT>);
+SELECT TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<b INT, a INT>);
+SELECT TRY_CAST(named_struct('a', 'x', 'b', '2') AS OBJECT<b INT, a INT>);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS STRUCT<b: INT, a: INT>) AS s;
+SELECT TRY_CAST(object('o', object('x', 'bad', 'y', '2'), 'l', array(object('z', 'bad')))
+  AS OBJECT<l ARRAY<OBJECT<z INT>>, o STRUCT<p: INT, q: INT>>);
+SELECT TRY_CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<a INT>);
+-- ASSERT: a NOT NULL attribute never is NULL, as in a STRUCT.
+SELECT TRY_CAST(object('a', 1000) AS OBJECT<a TINYINT NOT NULL>),
+  TRY_CAST(named_struct('a', 1000) AS STRUCT<a: TINYINT NOT NULL>) AS s;
+-- ASSERT ERROR: a conversion that can return NULL into a NOT NULL attribute.
+SELECT TRY_CAST(object('a', '1') AS OBJECT<a INT NOT NULL>);
+SELECT TRY_CAST(named_struct('a', '1') AS STRUCT<a: INT NOT NULL>);
+-- ASSERT ERROR: other or repeated names, another number of fields, or no cast of an attribute.
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
+SELECT TRY_CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>);
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
+SELECT TRY_CAST(object('a', true) AS OBJECT<a DATE>);
 
 -- Optimizer nullability changes on one side of an OBJECT equality keep the plan valid.
 SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))
@@ -257,16 +382,97 @@ SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
 SELECT o FROM object_groups GROUP BY o.a;
 -- ASSERT ERROR: a VARIANT attribute cannot be grouped.
 SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o;
--- ASSERT ERROR: a window partition is sorted, and OBJECT has no ordering.
-SELECT count(*) OVER (PARTITION BY o) FROM object_groups;
+
+-- Set operations widen each attribute. It is nullable if it is nullable on either side.
+SELECT o, typeof(o) FROM (
+  SELECT object('a', 1, 'b', 2L) AS o UNION ALL SELECT object('a', 3L, 'b', NULL)) ORDER BY o;
+SELECT object('a', 1) AS o UNION SELECT object('a', 1L) UNION SELECT object('a', NULL);
+SELECT object('a', v) AS o FROM object_groups INTERSECT SELECT object('a', 1);
+SELECT object('a', 1) AS o INTERSECT ALL SELECT object('a', v) FROM object_groups;
+SELECT object('a', 1) AS o EXCEPT SELECT object('a', nullif(2L, 0L));
+SELECT object('a', v) AS o FROM object_groups EXCEPT ALL SELECT object('a', 1L);
+SELECT array(object('a', 1)) AS l, map('k', object('a', 1)) AS m, named_struct('o', object('a', 1)) AS s
+UNION ALL
+SELECT array(object('a', 2L)), map('k', object('a', NULL)), named_struct('o', object('a', 2L));
+SELECT typeof(o) FROM (SELECT object('A', 1) AS o UNION ALL SELECT object('a', 2L));
+WITH RECURSIVE r(o, n) AS (
+  SELECT object('a', 1), 1 UNION ALL
+  SELECT object('a', IF(o.a IS NULL, 7, NULL)), n + 1 FROM r WHERE n < 4) SELECT o FROM r;
+-- ASSERT ERROR: the names, order and number of the attributes must match.
+SELECT object('a', 1) UNION ALL SELECT object('b', 1);
+SELECT object('a', 1, 'b', 2) INTERSECT SELECT object('b', 2, 'a', 1);
+SELECT object('a', 1) EXCEPT SELECT object('a', 1, 'b', 2);
+-- ASSERT ERROR: an OBJECT is not converted to a STRUCT.
+SELECT object('a', 1) UNION ALL SELECT named_struct('a', 1);
+SET spark.sql.caseSensitive=true;
+-- ASSERT ERROR: the names differ in case.
+SELECT object('A', 1) UNION ALL SELECT object('a', 1);
+SET spark.sql.caseSensitive=false;
+
+-- Expressions with several values combine them attribute by attribute (SPARK-62177). lag and
+-- lead cast their default to the type of the input apart from nullability, and nullif keeps the
+-- type of its first argument.
+SELECT o, typeof(o) FROM (
+  SELECT IF(v = 1, object('a', v, 'b', 2L), object('a', 3L, 'b', NULL)) AS o FROM object_groups);
+SELECT CASE v WHEN 1 THEN object('a', v) WHEN 2 THEN NULL ELSE object('a', 1.5) END FROM object_groups;
+SELECT coalesce(object('a', 1), object('a', 2L)), nvl(NULL, object('a', NULL)),
+  nullif(object('a', 1), object('a', 1L)), nvl2(NULL, object('a', 1), object('a', 2.5));
+SELECT o, typeof(o) FROM VALUES (object('a', 1)), (object('a', 2L)), (object('a', NULL)), (NULL) AS t(o);
+SELECT array(object('a', 1), object('a', NULL), object('a', 2L)), map(1, object('a', 1), 2, object('a', 2L));
+SELECT map(object('a', 1), 'x', object('a', 2L), 'y');
+SELECT greatest(object('a', 1), object('a', 2L)), least(object('a', 1), object('a', 2L));
+SELECT object('a', v) IN (object('a', 1L), object('a', NULL)) FROM object_groups;
+SELECT object('a', v) IN (SELECT object('a', 1L)) FROM object_groups;
+SELECT lag(object('a', v), 1, object('a', 0L)) OVER (ORDER BY v) FROM object_groups;
+SELECT array_contains(array(object('a', 1)), object('a', 1L)),
+  array_position(array(object('a', 1)), object('a', 1L)),
+  array_append(array(object('a', 1)), object('a', NULL)),
+  array_insert(array(object('a', 1)), 1, object('a', 2L));
+SELECT concat(array(object('a', 1)), array(object('a', 2L))),
+  array_union(array(object('a', 1)), array(object('a', 1L), object('a', NULL))),
+  map_concat(map('k', object('a', 1)), map('l', object('a', 2L)));
+SELECT typeof(coalesce(array(object('a', 1)), array(object('a', 2L)))),
+  typeof(coalesce(named_struct('o', object('a', 1)), named_struct('o', object('a', 2L)))),
+  typeof(coalesce(object('o', object('a', 1)), object('o', object('a', 2L)))),
+  typeof(coalesce(object('A', 1), object('a', 2L)));
+-- count(DISTINCT) over an IF of two OBJECT values.
+SELECT count(DISTINCT IF(id > 1, object('a', id), object('a', 1L))) FROM range(4);
+-- The attribute is NOT NULL in only one of the values, or becomes it when the query is optimized.
+SELECT coalesce(object('a', v), object('a', length(o.s))) FROM object_groups WHERE v > 1;
+SELECT object('a', nullif(id, NULL)) FROM range(2);
+-- ASSERT ERROR: the names, order and number of the attributes must match.
+SELECT coalesce(object('a', 1), object('b', 1));
+SELECT IF(true, object('a', 1, 'b', 2), object('b', 2, 'a', 1));
+SELECT CASE WHEN true THEN object('a', 1) ELSE object('a', 1, 'b', 2) END;
+SELECT * FROM VALUES (object('a', 1)), (object('b', 1)) AS t(o);
+SELECT object('a', 1) IN (object('b', 1));
+SELECT array_append(array(object('a', 1)), object('b', 1));
+-- ASSERT ERROR: an OBJECT is not converted to a STRUCT.
+SELECT array(object('a', 1), named_struct('a', 1));
+SET spark.sql.caseSensitive=true;
+-- ASSERT ERROR: the names differ in case.
+SELECT coalesce(object('A', 1), object('a', 1));
+SET spark.sql.caseSensitive=false;
+
+-- PARTITION BY has the same groups as GROUP BY.
+SELECT o, v, count(*) OVER (PARTITION BY o), rank() OVER (PARTITION BY o ORDER BY v)
+  FROM object_groups;
+SELECT o, v FROM object_groups
+  QUALIFY row_number() OVER (PARTITION BY o ORDER BY v) = 1;
+-- ASSERT ERROR: an attribute that has no ordering cannot be in a partition key.
+SELECT count(*) OVER (PARTITION BY o) FROM (SELECT object('m', map('k', 1)) AS o);
 DROP VIEW object_groups;
 
 -- NULLIF and USING with OBJECT equality.
 SELECT NULLIF(object('a', 1), object('a', 1)), NULLIF(object('a', 1), object('a', 2));
 SELECT o FROM (SELECT object('a', 1) AS o) l JOIN (SELECT object('a', 1L) AS o) r USING (o);
 
--- ASSERT ERROR: OBJECT nested inside ARRAY or STRUCT is not yet comparable for equality.
+-- OBJECT nested inside ARRAY or STRUCT is comparable (SPARK-62161).
 SELECT array(object('a', 1)) = array(object('a', 1));
+SELECT named_struct('o', object('a', 1)) < named_struct('o', object('a', 2));
+SELECT array(object('a', 1)) = array(object('A', 1L));
+-- ASSERT ERROR: attribute names have to match there too.
+SELECT array(object('a', 1)) = array(object('b', 1));
 
 -- ASSERT: to_variant_object converts an OBJECT like a STRUCT, at any depth.
 SELECT to_json(to_variant_object(object(
@@ -299,8 +505,12 @@ SELECT CAST(parse_json('{"a":"bad"}') AS OBJECT<a INT>);
 -- ASSERT ERROR: a missing attribute cannot fill a NOT NULL attribute.
 SELECT CAST(parse_json('{}') AS OBJECT<a INT NOT NULL>);
 
--- ASSERT ERROR: CHAR and VARCHAR attributes are not supported as cast targets yet.
+-- ASSERT: like in a STRUCT, CHAR and VARCHAR attributes of a cast target are STRING attributes.
 SELECT CAST(parse_json('{"c":"ab"}') AS OBJECT<c CHAR(4)>);
+SELECT CAST(object('c', concat('abc', id)) AS OBJECT<c CHAR(2)>),
+  CAST(named_struct('c', concat('abc', id)) AS STRUCT<c: CHAR(2)>) FROM range(1);
+SELECT length(CAST(object('c', concat('abc', id)) AS OBJECT<c VARCHAR(9)>).c),
+  length((array(object('c', concat('abc', id))) :: ARRAY<OBJECT<c CHAR(9)>>)[0].c) FROM range(1);
 
 -- ASSERT ERROR: like a STRUCT, an OBJECT does not cast to VARIANT.
 SELECT CAST(object('a', 1) AS VARIANT);
@@ -371,7 +581,7 @@ SELECT o.s = c
 SELECT arr[0].s = 'a', element_at(arr, 1).s = 'a', coalesce(arr[0], arr[0]).s = 'a'
   FROM (SELECT array(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE))) AS arr);
 
--- ASSERT ERROR: combining whole OBJECT values with different collations reports the operator mismatch.
+-- ASSERT: whole OBJECT values with different collations follow the precedence rules of STRING.
 SELECT coalesce(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)), object('s', 'x'));
 
 -- ASSERT: OBJECT casts to STRING like a STRUCT.
@@ -428,8 +638,8 @@ CREATE TEMPORARY FUNCTION object_return_widen()
 SELECT object_return_widen();
 DROP TEMPORARY FUNCTION object_return_widen;
 
--- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, nullable, and STRUCT/OBJECT
--- return assignments are rejected.
+-- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, and STRUCT/OBJECT return
+-- assignments are rejected.
 CREATE TEMPORARY FUNCTION object_return_reordered()
   RETURNS OBJECT<a INT, b STRING> RETURN object('b', 1, 'a', 'x');
 CREATE TEMPORARY FUNCTION object_return_renamed()
@@ -438,12 +648,17 @@ CREATE TEMPORARY FUNCTION object_return_degree()
   RETURNS OBJECT<a INT, b STRING> RETURN object('a', 1);
 CREATE TEMPORARY FUNCTION object_return_incompatible()
   RETURNS OBJECT<a INT> RETURN object('a', array(1));
-CREATE TEMPORARY FUNCTION object_return_nullable()
-  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
 CREATE TEMPORARY FUNCTION object_return_struct()
   RETURNS OBJECT<a INT> RETURN named_struct('a', 1);
 CREATE TEMPORARY FUNCTION struct_return_object()
   RETURNS STRUCT<a: INT> RETURN object('a', 1);
+
+-- A body that can return a NULL in a NOT NULL attribute is accepted.
+CREATE TEMPORARY FUNCTION object_return_nullable()
+  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
+-- ASSERT ERROR: a call fails for an actual NULL in a NOT NULL attribute.
+SELECT object_return_nullable();
+DROP TEMPORARY FUNCTION object_return_nullable;
 
 -- Function arguments and parameter defaults are assigned by the same rule.
 CREATE TEMPORARY FUNCTION object_param(

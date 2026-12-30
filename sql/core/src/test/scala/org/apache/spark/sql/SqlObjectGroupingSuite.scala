@@ -17,13 +17,18 @@
 
 package org.apache.spark.sql
 
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.CodegenObjectFactoryMode
+import org.apache.spark.sql.catalyst.util.GenericArrayData
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
+import org.apache.spark.sql.execution.window.{WindowExec, WindowGroupLimitExec}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StringType, StructField}
+import org.apache.spark.sql.types._
 
 /** Tests for the operators and functions that compare OBJECT values by hashing them. */
-class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession {
+class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession
+  with AdaptiveSparkPlanHelper {
 
   // The aggregate implementations and evaluation modes that a grouping key can go through.
   private val aggregatePaths: Seq[(String, Seq[(String, String)])] = Seq(
@@ -53,6 +58,23 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession {
     withClue(s"$name: ")(withObjectConf(conf: _*)(f))
   }
 
+  // The codegen modes that a window query runs in.
+  private val windowPaths: Seq[(String, Seq[(String, String)])] = Seq(
+    "whole-stage and expression codegen" -> Seq(
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+      SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString),
+    "no whole-stage or expression codegen" -> Seq(
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+      SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.NO_CODEGEN.toString))
+
+  private def onEachWindowPath(f: => Unit): Unit = {
+    for ((name, conf) <- windowPaths; adaptive <- Seq("true", "false")) {
+      withClue(s"$name, adaptive execution $adaptive: ") {
+        withObjectConf(conf :+ (SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive): _*)(f)
+      }
+    }
+  }
+
   /** Creates a view with the columns `id` and `o`, where `o` is `expr` over `id`. */
   private def withObjects(numRows: Int, expr: String)(f: => Unit): Unit = {
     withTempView("t") {
@@ -71,7 +93,7 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession {
         val grouped = sql("SELECT o, count(*), sum(id) FROM t GROUP BY o")
         checkAnswer(grouped, Seq(Row(Row(0, null), 3, 6), Row(Row(1, "x"), 2, 4), Row(null, 1, 5)))
         assert(grouped.schema.head.dataType === SqlObjectType(Array(
-          StructField("a", IntegerType), StructField("s", StringType))))
+          StructField("a", IntegerType, nullable = false), StructField("s", StringType))))
         checkAnswer(sql("SELECT DISTINCT o FROM t"),
           Seq(Row(Row(0, null)), Row(Row(1, "x")), Row(null)))
         checkAnswer(spark.table("t").select("o").dropDuplicates("o"),
@@ -103,6 +125,146 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession {
     withObjects(4, "object()") {
       onEachPath {
         checkAnswer(sql("SELECT o, count(*) FROM t GROUP BY o"), Row(Row(), 4))
+      }
+    }
+  }
+
+  test("SPARK-62164: PARTITION BY has the same groups as GROUP BY") {
+    val nan1 = java.lang.Double.longBitsToDouble(0x7ff8000000000000L)
+    val nan2 = java.lang.Double.longBitsToDouble(0x7ff8000000000001L)
+    val rows = Seq[(Long, Option[Int], Double, String)](
+      (0, Some(0), 0.0, "a"), (1, Some(0), -0.0, "A"), (2, Some(0), 0.0, "a"),
+      (3, Some(1), nan1, "b"), (4, Some(1), nan2, "B"),
+      (5, None, 1.0, null), (6, None, 1.0, null),
+      (7, Some(9), 9.0, "null"), (8, Some(9), 8.0, "null"))
+    // The first row of the partition of each row
+    val first = Seq(0L, 0L, 0L, 3L, 3L, 5L, 5L, 7L, 7L)
+    val attributes = "'a', a, 'n', object('d', d), 'l', array(s COLLATE UTF8_LCASE), 'e', object()"
+    Seq(
+      s"object($attributes)",
+      s"array(object($attributes))",
+      s"named_struct('o', object($attributes))").foreach { expr =>
+      withTempView("t") {
+        withObjectConf() {
+          spark.createDataFrame(spark.sparkContext.parallelize(rows, 4)).toDF("id", "a", "d", "s")
+            .selectExpr("id", s"IF(s = 'null', NULL, $expr) AS o").createOrReplaceTempView("t")
+        }
+        onEachWindowPath {
+          withSQLConf(SQLConf.SHUFFLE_PARTITIONS.key -> "3",
+              SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false") {
+            val ids = rows.map(_._1)
+            checkAnswer(
+              sql("SELECT id, min(id) OVER (PARTITION BY o), " +
+                "row_number() OVER (PARTITION BY o ORDER BY id), " +
+                "count(*) OVER (PARTITION BY o, id % 2), count(*) OVER (PARTITION BY object()) " +
+                "FROM t"),
+              ids.map { id =>
+                val group = ids.filter(other => first(other.toInt) == first(id.toInt))
+                Row(id, group.min, group.indexOf(id) + 1, group.count(_ % 2 == id % 2), 9)
+              })
+            // The rows of a partition are limited before the shuffle.
+            val top = sql("SELECT id FROM (SELECT id, " +
+              "row_number() OVER (PARTITION BY o ORDER BY id) AS rn FROM t) WHERE rn = 1")
+            checkAnswer(top, first.distinct.map(Row(_)))
+            assert(collect(top.queryExecution.executedPlan) {
+              case limit: WindowGroupLimitExec => limit
+            }.nonEmpty)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62164: aggregates over a window with an OBJECT as key and as value") {
+    withObjects(6, "object('a', id % 2, 'b', object('c', id))") {
+      onEachWindowPath {
+        checkAnswer(
+          sql("SELECT id, min(o) OVER w, max(o) OVER w FROM t " +
+            "WINDOW w AS (PARTITION BY object('a', o.a) ORDER BY o " +
+            "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
+          (0 until 6).map { id =>
+            val start = if (id < 2) id else id - 2
+            Row(id, Row(id % 2, Row(start)), Row(id % 2, Row(id)))
+          })
+      }
+    }
+  }
+
+  test("SPARK-62164: the first row of a partition without a window") {
+    // An IF over 0.0D and -0.0D would not do: the optimizer replaces it with one of the two.
+    withObjects(6, "object('d', -(id % 2) * 0.0D, 's', CAST(id DIV 4 AS STRING))") {
+      onEachWindowPath {
+        checkAnswer(
+          sql("SELECT id FROM t WHERE CAST(o.d AS STRING) = '-0.0'"), Seq(Row(1), Row(3), Row(5)))
+        val first = sql("SELECT id FROM (SELECT id, " +
+          "row_number() OVER (PARTITION BY o ORDER BY id) AS rn FROM t) WHERE rn = 1")
+        checkAnswer(first, Seq(Row(0), Row(4)))
+        // WindowGroupLimitExec alone gives the result, so it must not split a partition.
+        val plan = first.queryExecution.executedPlan
+        assert(collect(plan) { case limit: WindowGroupLimitExec => limit }.nonEmpty)
+        assert(collect(plan) { case window: WindowExec => window }.isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62164: a condition on an OBJECT key does not split a partition") {
+    withTempView("t", "u") {
+      withObjectConf() {
+        spark.range(4).selectExpr("id", "-(id % 2) * 0.0D AS d", "IF(id % 2 = 0, 'a', 'A') AS s")
+          .selectExpr("id", "object('d', d) AS d", "object('s', s COLLATE UTF8_LCASE) AS s")
+          .createOrReplaceTempView("t")
+        spark.range(1).selectExpr("'-0.0' AS d2", "65 AS s2").createOrReplaceTempView("u")
+      }
+      onEachWindowPath {
+        Seq("d" -> "CAST(d.d AS STRING)", "s" -> "ascii(s.s)").foreach { case (key, value) =>
+          val window = s"(SELECT id, $key, count(*) OVER (PARTITION BY $key) AS c FROM t)"
+          val literal = if (key == "d") "'-0.0'" else "65"
+          Seq(
+            s"WHERE $value = $literal" -> Seq(1, 3),
+            s"WHERE $value IN (SELECT ${key}2 FROM u)" -> Seq(1, 3),
+            s"WHERE $value NOT IN (SELECT ${key}2 FROM u)" -> Seq(0, 2),
+            // Unlike the joins that the subqueries become, these are moved by the optimizer.
+            s"LEFT SEMI JOIN u ON $value = ${key}2" -> Seq(1, 3),
+            s"LEFT ANTI JOIN u ON $value = ${key}2" -> Seq(0, 2)).foreach { case (clause, ids) =>
+            withClue(s"$clause: ") {
+              checkAnswer(sql(s"SELECT id, c FROM $window $clause"), ids.map(Row(_, 4)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62164: PARTITION BY a user-defined type that is stored as an OBJECT") {
+    val udt = new ExampleObjectUDT
+    val schema = new StructType()
+      .add("id", IntegerType).add("u", udt).add("l", ArrayType(udt)).add("s", ExampleStructUDT)
+    withTempView("t") {
+      withObjectConf() {
+        val rows = spark.sparkContext.parallelize(Seq(0.0, -0.0, 1.0), 3).zipWithIndex().map {
+          case (d, id) =>
+            val value = InternalRow(1, d)
+            InternalRow(id.toInt, value, new GenericArrayData(Array[Any](value)), value)
+        }
+        spark.internalCreateDataFrame(rows, schema).createOrReplaceTempView("t")
+      }
+      onEachWindowPath {
+        // Without generated code, an array of a user-defined type cannot be sorted.
+        val withCodegen = SQLConf.get.getConf(SQLConf.CODEGEN_FACTORY_MODE) !=
+          CodegenObjectFactoryMode.NO_CODEGEN
+        (Seq("u", "s") ++ Option.when(withCodegen)("l")).foreach { key =>
+          withClue(s"$key: ") {
+            checkAnswer(sql(s"SELECT id, count(*) OVER (PARTITION BY $key) FROM t"),
+              Seq(Row(0, 2), Row(1, 2), Row(2, 1)))
+            // The window is still there: WindowGroupLimitExec compares the bytes of the keys.
+            val first = sql("SELECT id FROM (SELECT id, " +
+              s"row_number() OVER (PARTITION BY $key ORDER BY id) AS rn FROM t) WHERE rn = 1")
+            checkAnswer(first, Seq(Row(0), Row(2)))
+            assert(collect(first.queryExecution.executedPlan) {
+              case window: WindowExec => window
+            }.nonEmpty)
+          }
+        }
       }
     }
   }
@@ -237,13 +399,25 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession {
           Seq(Row(Row(1)), Row(null)))
         checkAnswer(sql("SELECT o FROM t EXCEPT SELECT o FROM t WHERE id >= 4"),
           Seq(Row(Row(0)), Row(Row(2))))
-        // Equal values are in the same partition.
-        checkAnswer(
-          sql("""SELECT o, count(DISTINCT p) FROM
-              |  (SELECT o, spark_partition_id() AS p FROM (SELECT o FROM t DISTRIBUTE BY o))
-              |GROUP BY o""".stripMargin),
-          Seq(Row(Row(0), 1), Row(Row(1), 1), Row(Row(2), 1), Row(null, 1)))
+        // Equal values are in the same partition. Adaptive execution would merge the small
+        // partitions into one.
+        withSQLConf(SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "false") {
+          val partitions =
+            "SELECT o, spark_partition_id() AS p FROM (SELECT o FROM t DISTRIBUTE BY o)"
+          assert(sql(s"SELECT DISTINCT p FROM ($partitions)").count() > 1)
+          checkAnswer(
+            sql(s"SELECT o, count(DISTINCT p) FROM ($partitions) GROUP BY o"),
+            Seq(Row(Row(0), 1), Row(Row(1), 1), Row(Row(2), 1), Row(null, 1)))
+        }
       }
     }
   }
+}
+
+/** A user-defined type whose values are stored as STRUCT values with a DOUBLE. */
+private object ExampleStructUDT extends UserDefinedType[InternalRow] {
+  override def sqlType: DataType = new StructType().add("x", IntegerType).add("d", DoubleType)
+  override def serialize(obj: InternalRow): InternalRow = obj
+  override def deserialize(datum: Any): InternalRow = datum.asInstanceOf[InternalRow]
+  override def userClass: Class[InternalRow] = classOf[InternalRow]
 }

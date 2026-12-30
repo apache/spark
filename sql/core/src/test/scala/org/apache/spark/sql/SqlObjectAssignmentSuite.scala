@@ -17,9 +17,11 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException, SparkUnsupportedOperationException}
+import org.apache.spark.sql.api.java.UDF1
 import org.apache.spark.sql.catalyst.encoders.{ExamplePoint, ExamplePointUDT}
 import org.apache.spark.sql.catalyst.expressions.{ArrayTransform, CodegenObjectFactoryMode, CreateObjectValue, Expression, UnwrapUDT}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.plans.logical.V2WriteCommand
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, DefaultValue, Identifier, InMemoryCatalog, InMemoryRowLevelOperationTableCatalog, TableCatalog, TableInfo}
 import org.apache.spark.sql.functions.udf
@@ -46,6 +48,16 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     assert(e.getCondition === condition, e.getMessage)
   }
 
+  /** Asserts that `f` fails at run time for a NULL in the NOT NULL attribute or field at `path`. */
+  private def assertNullRejected(path: String*)(f: => Unit): Unit = {
+    val e = Iterator.iterate[Throwable](intercept[Exception](f))(_.getCause)
+      .takeWhile(_ != null).toSeq
+    checkError(
+      exception = e.collectFirst { case e: SparkRuntimeException => e }.getOrElse(throw e.head),
+      condition = "NOT_NULL_ASSERT_VIOLATION",
+      parameters = Map("walkedTypePath" -> path.mkString("\n", "\n", "\n")))
+  }
+
   test("SPARK-62167: INSERT assigns OBJECT attributes positionally by name") {
     withObjectAssignmentConf() {
       withTable("testcat.t") {
@@ -55,6 +67,48 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         checkAnswer(
           spark.table("testcat.t"),
           Seq(Row(Row(1L, "exact")), Row(Row(2L, "widened"))))
+      }
+    }
+  }
+
+  test("SPARK-62184: INSERT assigns OBJECT values that differ only in field metadata") {
+    withObjectAssignmentConf() {
+      withTable("testcat.src", "testcat.plain", "testcat.commented") {
+        sql("CREATE TABLE testcat.src (id INT COMMENT 'c', n INT)")
+        sql("INSERT INTO testcat.src VALUES (1, 2)")
+        def columns(o: String): String =
+          s"o $o, l ARRAY<$o>, m MAP<STRING, $o>, s STRUCT<o: $o>"
+        def values(id: String): String = s"object('a', $id) AS o, array(object('a', $id)) AS l, " +
+          s"map('k', object('a', $id)) AS m, named_struct('o', object('a', $id)) AS s"
+        def row(i: Int): Row = Row(Row(i), Seq(Row(i)), Map("k" -> Row(i)), Row(Row(i)))
+        Seq("testcat.plain" -> "OBJECT<a: INT>",
+            "testcat.commented" -> "OBJECT<a: INT COMMENT 'x'>").foreach { case (table, o) =>
+          sql(s"CREATE TABLE $table (${columns(o)})")
+          sql(s"INSERT INTO $table SELECT ${values("id")} FROM testcat.src")
+          sql(s"INSERT INTO $table SELECT ${values("n")} FROM testcat.src")
+          sql(s"INSERT INTO $table BY NAME SELECT ${values("id")} FROM testcat.src")
+          sql(s"SELECT ${values("id")} FROM testcat.src").writeTo(table).append()
+          checkAnswer(spark.table(table), Seq(row(1), row(2), row(1), row(1)))
+          sql(s"INSERT OVERWRITE $table SELECT ${values("id")} FROM testcat.src")
+          checkAnswer(spark.table(table), row(1))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62184: INSERT assigns a CHAR value to a CHAR attribute") {
+    Seq(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key,
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key).foreach { conf =>
+      withObjectAssignmentConf() {
+        withSQLConf(conf -> "true") {
+          withTable("testcat.src", "testcat.t") {
+            sql("CREATE TABLE testcat.src (c CHAR(5) COMMENT 'c')")
+            sql("INSERT INTO testcat.src VALUES ('ab')")
+            sql("CREATE TABLE testcat.t (o OBJECT<c CHAR(5)>)")
+            sql("INSERT INTO testcat.t SELECT object('c', c) FROM testcat.src")
+            checkAnswer(spark.table("testcat.t"), Row(Row("ab   ")))
+          }
+        }
       }
     }
   }
@@ -71,12 +125,14 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
           "object('renamed', 1, 'b', 'x')" -> "UNEXPECTED_COLUMN_NAME",
           "object('a', 1)" -> "STRUCT_MISSING_FIELDS",
           "object('a', array(1), 'b', 'x')" -> "CANNOT_SAFELY_CAST",
-          "object('a', CAST(NULL AS BIGINT), 'b', 'x')" -> "NULLABLE_COLUMN",
           "named_struct('a', 1L, 'b', 'x')" -> "CANNOT_SAFELY_CAST"
         ).foreach { case (value, error) =>
           assertCondition(s"INCOMPATIBLE_DATA_FOR_TABLE.$error") {
             sql(s"INSERT INTO testcat.objects SELECT $value")
           }
+        }
+        assertNullRejected("o", "a") {
+          sql("INSERT INTO testcat.objects SELECT object('a', CAST(NULL AS BIGINT), 'b', 'x')")
         }
 
         assertCondition("INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST") {
@@ -118,8 +174,6 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         checkAnswer(spark.table("testcat.t"), row(3, 3))
       }
 
-      // These never failed, unlike an UPDATE with a WHERE, which puts the old and the new value
-      // into an IF and still fails for OBJECT types that differ in nullability (SPARK-62176).
       withTable("rowcat.ns.t") {
         sql(s"CREATE TABLE rowcat.ns.t $columns")
         sql("INSERT INTO rowcat.ns.t " +
@@ -138,6 +192,13 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         checkAnswer(
           spark.table("rowcat.ns.t"),
           Seq(Row(0L, Row(5L), Seq(Row(0L))), row(1, 1), row(2, 2)))
+        // With a WHERE, the old and the new value are the branches of an IF (SPARK-62177).
+        sql("UPDATE rowcat.ns.t SET o = object('a', 7L), l = array(object('a', 8L)) WHERE id = 1")
+        sql("UPDATE rowcat.ns.t SET o = object('a', nullif(coalesce(id, 0L) + 9L, NULL)) " +
+          "WHERE id = 0")
+        checkAnswer(
+          spark.table("rowcat.ns.t"),
+          Seq(Row(0L, Row(9L), Seq(Row(0L))), Row(1L, Row(7L), Seq(Row(8L))), row(2, 2)))
       }
     }
   }
@@ -201,12 +262,15 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
 
         Seq(
           "nested_array SELECT array(object('renamed', 1))" -> "UNEXPECTED_COLUMN_NAME",
-          "nested_map SELECT map('k', object('a', array(1)))" -> "CANNOT_SAFELY_CAST",
-          "nested_struct SELECT named_struct('o', object('a', CAST(NULL AS INT)))" ->
-            "NULLABLE_COLUMN").foreach { case (insert, error) =>
+          "nested_map SELECT map('k', object('a', array(1)))" -> "CANNOT_SAFELY_CAST"
+        ).foreach { case (insert, error) =>
           assertCondition(s"INCOMPATIBLE_DATA_FOR_TABLE.$error") {
             sql(s"INSERT INTO testcat.$insert")
           }
+        }
+        assertNullRejected("v", "o", "a") {
+          sql("INSERT INTO testcat.nested_struct " +
+            "SELECT named_struct('o', object('a', CAST(NULL AS INT)))")
         }
       }
     }
@@ -375,6 +439,21 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-63364: the attributes of a variable whose type is inferred can be NULL") {
+    withObjectAssignmentConf() {
+      sql("DECLARE OR REPLACE VARIABLE object_var = object('a', 1, 'o', object('b', array(1)))")
+      sql("SET VAR object_var = " +
+        "object('a', CAST(NULL AS INT), 'o', object('b', array(CAST(NULL AS INT))))")
+      checkAnswer(
+        sql("SELECT object_var.a, coalesce(object_var.a, -1), " +
+          "exists(object_var.o.b, x -> x IS NULL)"),
+        Row(null, -1, true))
+      sql("SET VAR object_var = DEFAULT")
+      checkAnswer(sql("SELECT object_var.a"), Row(1))
+      sql("DROP TEMPORARY VARIABLE object_var")
+    }
+  }
+
   test("SPARK-62167: FETCH assigns OBJECT values as SET does") {
     def fetch(variableType: String, value: String): DataFrame = sql(
       s"""BEGIN
@@ -394,15 +473,19 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
       checkAnswer(fetch("OBJECT<a BIGINT, B BIGINT>", "object('A', 1, 'b', 2)"), Row("{1, 2}"))
       checkAnswer(fetch("ARRAY<OBJECT<a BIGINT>>", "array(object('a', 1))"), Row("[{1}]"))
       Seq(
-        "OBJECT<a BIGINT, b BIGINT>" -> "object('b', 1, 'a', 2)",
-        "OBJECT<a BIGINT>" -> "object('zz', 1)",
-        "OBJECT<a BIGINT NOT NULL>" -> "object('a', CAST(NULL AS INT))",
-        "OBJECT<a BIGINT, b BIGINT>" -> "object('a', 1)",
-        "OBJECT<a BIGINT>" -> "named_struct('a', 1)",
-        "STRUCT<a BIGINT>" -> "object('a', 1)").foreach { case (variableType, value) =>
+        // The error suggests an explicit CAST where one works.
+        ("OBJECT<a BIGINT, b BIGINT>", "object('b', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION"),
+        ("OBJECT<a BIGINT>", "object('zz', 1)", "CAST_WITHOUT_SUGGESTION"),
+        ("OBJECT<a BIGINT, b BIGINT>", "object('a', 1)", "CAST_WITHOUT_SUGGESTION"),
+        ("OBJECT<a BIGINT>", "named_struct('a', 1)", "CAST_WITH_FUNC_SUGGESTION"),
+        ("STRUCT<a BIGINT>", "object('a', 1)", "CAST_WITH_FUNC_SUGGESTION")
+      ).foreach { case (variableType, value, error) =>
         withClue(s"$value to $variableType: ") {
-          assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")(fetch(variableType, value))
+          assertCondition(s"DATATYPE_MISMATCH.$error")(fetch(variableType, value))
         }
+      }
+      assertNullRejected("v", "a") {
+        fetch("OBJECT<a BIGINT NOT NULL>", "object('a', CAST(NULL AS INT))")
       }
     }
     withCursors(caseSensitive = true) {
@@ -581,12 +664,13 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
       }
       // The single-pass analyzer resolves SET VARIABLE, but not DECLARE.
       def set(value: String): Unit =
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
           sql(s"SET VARIABLE object_var = $value")
         }
-      def assertRejected(value: String): Unit = withClue(s"$value: ") {
-        assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")(set(value))
-      }
+      def assertRejected(value: String, error: String = "CAST_WITHOUT_SUGGESTION"): Unit =
+        withClue(s"$value: ")(assertCondition(s"DATATYPE_MISMATCH.$error")(set(value)))
       withClue(s"singlePass=$singlePass: ") {
         withObjectAssignmentConf(caseSensitive = false) {
           withVariable("OBJECT<a BIGINT>") {
@@ -595,7 +679,9 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             checkAnswer(df, Row(Row(1L)))
             assert(df.schema.head.dataType === SqlObjectType(Array(StructField("a", LongType))))
           }
-          withVariable("OBJECT<a BIGINT, b BIGINT>")(assertRejected("object('b', 1, 'a', 2)"))
+          withVariable("OBJECT<a BIGINT, b BIGINT>") {
+            assertRejected("object('b', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION")
+          }
         }
         withObjectAssignmentConf(caseSensitive = true) {
           withVariable("OBJECT<a BIGINT>") {
@@ -603,8 +689,12 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             set("object('a', 1)")
             checkAnswer(sql("SELECT object_var"), Row(Row(1L)))
           }
-          withVariable("OBJECT<a INT, A INT>")(assertRejected("object('A', 1, 'a', 2)"))
-          withVariable("OBJECT<a BIGINT, b BIGINT>")(assertRejected("object('b', 1, 'a', 2)"))
+          withVariable("OBJECT<a INT, A INT>") {
+            assertRejected("object('A', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION")
+          }
+          withVariable("OBJECT<a BIGINT, b BIGINT>") {
+            assertRejected("object('b', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION")
+          }
         }
       }
     }
@@ -1048,8 +1138,7 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
 
         Seq(
           "object('b', 1)" -> "UNEXPECTED_COLUMN_NAME",
-          "named_struct('a', 1)" -> "CANNOT_SAFELY_CAST",
-          "object('a', CAST(NULL AS INT))" -> "NULLABLE_COLUMN").foreach { case (value, error) =>
+          "named_struct('a', 1)" -> "CANNOT_SAFELY_CAST").foreach { case (value, error) =>
           assignments(value).foreach { assignment =>
             withClue(s"$assignment: ") {
               assertCondition(s"INCOMPATIBLE_DATA_FOR_TABLE.$error") {
@@ -1061,13 +1150,40 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             }
           }
         }
+        assignments("object('a', CAST(NULL AS INT))")
+          .zip(Seq(Seq("o", "a"), Seq("s", "o", "a"), Seq("a", "element", "a"),
+            Seq("m", "value", "a")))
+          .foreach { case (assignment, path) =>
+            withClue(s"$assignment: ") {
+              assertNullRejected(path: _*)(sql(s"UPDATE rowcat.t SET $assignment"))
+              assertNullRejected(path: _*)(merge(s"WHEN MATCHED THEN UPDATE SET $assignment"))
+            }
+          }
         withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
           assertCondition("INCOMPATIBLE_DATA_FOR_TABLE.UNEXPECTED_COLUMN_NAME") {
             sql("UPDATE rowcat.t SET o = object('A', 7)")
           }
           // A table that Spark does not rewrite.
           withTable("testcat.r") {
-            sql("CREATE TABLE testcat.r (id INT, o OBJECT<a BIGINT>)")
+            sql("CREATE TABLE testcat.r " +
+              "(id INT, o OBJECT<a BIGINT NOT NULL>, s STRUCT<o: OBJECT<a BIGINT NOT NULL>>)")
+            // The analyzer accepts a value that can be NULL, and adds the check for the source
+            // that runs the statement.
+            Seq(
+              "UPDATE testcat.r SET o = object('a', nullif(id, 1))" -> Seq("o"),
+              "UPDATE testcat.r SET s.o = object('a', nullif(id, 1))" -> Seq("s", "o"),
+              "MERGE INTO testcat.r t USING (SELECT 1 AS id) s ON t.id = s.id " +
+                "WHEN MATCHED THEN UPDATE SET o = object('a', nullif(s.id, 1))" -> Seq("o")
+            ).foreach { case (statement, path) =>
+              val parsed = spark.sessionState.sqlParser.parsePlan(statement)
+              val checks = spark.sessionState.executePlan(parsed).analyzed
+                .flatMap(_.expressions).flatMap(_.collect { case a: AssertNestedNotNull => a })
+              assert(checks.map(_.path) === Seq(path), statement)
+              assert(checks.head.target ===
+                SqlObjectType(Array(StructField("a", LongType, nullable = false))))
+              val e = intercept[SparkUnsupportedOperationException](sql(statement))
+              assert(e.getCondition === "UNSUPPORTED_FEATURE.TABLE_OPERATION")
+            }
             assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION") {
               sql("UPDATE testcat.r SET o = object('A', 7)")
             }
@@ -1076,6 +1192,512 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
                 "WHEN MATCHED THEN UPDATE SET o = object('A', 7)")
             }
           }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62181: an assignment rejects only an actual NULL in a NOT NULL attribute") {
+    val notNull = "OBJECT<a BIGINT NOT NULL>"
+    // The type, a value of it, the path of the attribute in it, and the value as a STRING.
+    val types = Seq(
+      (notNull, "object('a', %s)", Seq("a"), "{1}"),
+      (s"OBJECT<o $notNull NOT NULL, l ARRAY<$notNull>>",
+        "object('o', object('a', 1), 'l', array(object('a', %s)))", Seq("l", "element", "a"),
+        "{{1}, [{1}]}"),
+      ("OBJECT<s STRUCT<a: BIGINT NOT NULL>>", "object('s', named_struct('a', %s))",
+        Seq("s", "a"), "{{1}}"),
+      (s"ARRAY<$notNull>", "array(object('a', %s))", Seq("element", "a"), "[{1}]"),
+      (s"MAP<$notNull, STRING>", "map(object('a', %s), 'x')", Seq("key", "a"), "{{1} -> x}"),
+      (s"STRUCT<m: MAP<STRING, $notNull>>", "named_struct('m', map('k', object('a', %s)))",
+        Seq("m", "value", "a"), "{{k -> {1}}}"))
+
+    def variable(assign: String => String)(dataType: String, value: String): DataFrame = {
+      sql(s"DECLARE OR REPLACE VARIABLE v $dataType")
+      sql(assign(value))
+      sql("SELECT CAST(v AS STRING)")
+    }
+    def table(write: String => String)(dataType: String, value: String): DataFrame = {
+      sql(s"CREATE OR REPLACE TABLE rowcat.t (id INT, v $dataType)")
+      sql("INSERT INTO rowcat.t VALUES (1, NULL)")
+      sql(write(value))
+      sql("SELECT CAST(v AS STRING) FROM rowcat.t WHERE v IS NOT NULL")
+    }
+    // How to assign a value, and the name of the assigned value in the error.
+    val assignments = Seq[(String, Option[String], (String, String) => DataFrame)](
+      ("DECLARE", None, (dataType, value) => {
+        sql(s"DECLARE OR REPLACE VARIABLE v $dataType DEFAULT $value")
+        sql("SELECT CAST(v AS STRING)")
+      }),
+      ("SET", Some("v"), variable(value => s"SET VARIABLE v = $value")),
+      ("SET from a query", Some("v"),
+        variable(value => s"SET VARIABLE (v) = (SELECT $value FROM range(1))")),
+      ("EXECUTE IMMEDIATE", Some("v"),
+        variable(value => s"""EXECUTE IMMEDIATE "SELECT $value" INTO v""")),
+      ("FETCH", Some("v"), (dataType, value) => sql(
+        s"""BEGIN
+           |  DECLARE v $dataType;
+           |  DECLARE c CURSOR FOR SELECT $value FROM range(1);
+           |  OPEN c;
+           |  FETCH c INTO v;
+           |  SELECT CAST(v AS STRING);
+           |END
+           |""".stripMargin)),
+      ("function argument", Some("v"), (dataType, value) => {
+        sql(s"CREATE OR REPLACE TEMPORARY FUNCTION f(v $dataType) RETURNS STRING " +
+          "RETURN CAST(v AS STRING)")
+        sql(s"SELECT f($value) FROM range(1)")
+      }),
+      ("function result", Some("f"), (dataType, value) => {
+        sql(s"CREATE OR REPLACE TEMPORARY FUNCTION f() RETURNS $dataType RETURN $value")
+        sql("SELECT CAST(f() AS STRING) FROM range(1)")
+      }),
+      ("table function result", Some("v"), (dataType, value) => {
+        sql("CREATE OR REPLACE TEMPORARY FUNCTION f() " +
+          s"RETURNS TABLE (v $dataType) RETURN SELECT $value FROM range(1)")
+        sql("SELECT CAST(v AS STRING) FROM f()")
+      }),
+      ("INSERT", Some("v"), table(value => s"INSERT INTO rowcat.t SELECT 2, $value FROM range(1)")),
+      ("INSERT BY NAME", Some("v"),
+        table(value => s"INSERT INTO rowcat.t BY NAME SELECT $value AS v, 2 AS id FROM range(1)")),
+      ("UPDATE", Some("v"), table(value => s"UPDATE rowcat.t SET v = $value")),
+      ("UPDATE with a condition", Some("v"),
+        table(value => s"UPDATE rowcat.t SET v = $value WHERE id = 1")),
+      ("MERGE with UPDATE", Some("v"),
+        table(value => "MERGE INTO rowcat.t USING (SELECT id FROM range(1, 2)) s ON t.id = s.id " +
+          s"WHEN MATCHED THEN UPDATE SET v = ${value.replace("rand()", "s.id")}")),
+      ("MERGE with INSERT", Some("v"), table(value =>
+        "MERGE INTO rowcat.t USING (SELECT id FROM range(2, 3)) s ON t.id = s.id " +
+          "WHEN NOT MATCHED THEN INSERT (id, v) " +
+          s"VALUES (s.id, ${value.replace("rand()", "s.id")})")))
+
+    withObjectAssignmentConf() {
+      withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+        withUserDefinedFunction("f" -> true) {
+          withTable("rowcat.t") {
+            for {
+              // The optimizer evaluates the first pair of attributes, but not the second one.
+              (valid, invalid, codegen) <- Seq(
+                ("nullif(1, 2)", "nullif(1, 1)", true),
+                ("IF(rand() < 5, 1, NULL)", "IF(rand() < 5, NULL, 1)", true),
+                ("IF(rand() < 5, 1, NULL)", "IF(rand() < 5, NULL, 1)", false))
+              (name, root, assign) <- assignments
+              (dataType, value, path, expected) <- types
+            } withClue(s"$name of $dataType, valid=$valid, codegen=$codegen: ") {
+              val mode = if (codegen) {
+                CodegenObjectFactoryMode.CODEGEN_ONLY
+              } else {
+                CodegenObjectFactoryMode.NO_CODEGEN
+              }
+              withSQLConf(
+                  SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString,
+                  SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
+                checkAnswer(assign(dataType, value.format(valid)), Row(expected))
+                assertNullRejected(root.toSeq ++ path: _*) {
+                  assign(dataType, value.format(invalid)).collect()
+                }
+              }
+            }
+          }
+        }
+        sql("DROP TEMPORARY VARIABLE v")
+      }
+    }
+  }
+
+  test("SPARK-62181: a conversion that returns NULL for a NOT NULL attribute is rejected") {
+    withObjectAssignmentConf() {
+      withUserDefinedFunction("f" -> true) {
+        withTable("rowcat.t") {
+          for {
+            ansi <- Seq("true", "false")
+            (dataType, value, inTable) <- Seq(
+              ("INTERVAL", "'bad'", false),
+              ("DECIMAL(5, 2)", "CAST('NaN' AS DOUBLE)", true))
+          } withClue(s"ansi=$ansi, $value to $dataType: ") {
+            withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+              val objectType = s"OBJECT<a $dataType NOT NULL>"
+              val objectValue = s"object('a', $value)"
+              assertNullRejected("a") {
+                sql(s"DECLARE OR REPLACE VARIABLE v $objectType DEFAULT $objectValue")
+              }
+              sql(s"DECLARE OR REPLACE VARIABLE v $objectType")
+              assertNullRejected("v", "a")(sql(s"SET VARIABLE v = $objectValue"))
+              sql(s"CREATE OR REPLACE TEMPORARY FUNCTION f(o $objectType) RETURNS STRING " +
+                "RETURN CAST(o AS STRING)")
+              assertNullRejected("o", "a")(sql(s"SELECT f($objectValue)").collect())
+              if (inTable) {
+                sql(s"CREATE OR REPLACE TABLE rowcat.t (id INT, o $objectType NOT NULL)")
+                assertNullRejected("o", "a")(sql(s"INSERT INTO rowcat.t VALUES (1, $objectValue)"))
+                sql("INSERT INTO rowcat.t VALUES (1, object('a', 1))")
+                assertNullRejected("o", "a")(sql(s"UPDATE rowcat.t SET o = $objectValue"))
+              }
+            }
+          }
+          // A user CAST matches the attributes by name. Only by position, no conversion returns
+          // NULL.
+          sql("CREATE OR REPLACE TEMPORARY FUNCTION f(" +
+            "o OBJECT<b DOUBLE NOT NULL, a DECIMAL(10, 0) NOT NULL>) RETURNS STRING " +
+            "RETURN CAST(o AS STRING)")
+          def call(a: String): DataFrame =
+            sql(s"SELECT f(CAST(object('a', IF(id = 0, $a, 0D), 'b', 1) " +
+              "AS OBJECT<b DOUBLE, a DECIMAL(10, 0)>)) FROM range(1)")
+          assertNullRejected("o", "a")(call("double('NaN')").collect())
+          checkAnswer(call("2D"), Row("{1.0, 2}"))
+        }
+      }
+      sql("DROP TEMPORARY VARIABLE v")
+    }
+  }
+
+  test("SPARK-62181: an INSERT into a v1 table rejects a NULL in a NOT NULL attribute") {
+    Seq("ANSI", "STRICT", "LEGACY").foreach { policy =>
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.STORE_ASSIGNMENT_POLICY.key -> policy) {
+        withTable("v1_t") {
+          sql("CREATE TABLE v1_t (o OBJECT<a BIGINT NOT NULL>, l ARRAY<OBJECT<a INT NOT NULL>>) " +
+            s"USING ${classOf[RecordingInsertSource].getName}")
+          def insert(o: String, l: String): Unit = {
+            RecordingInsertSource.rows = Nil
+            sql(s"INSERT INTO v1_t SELECT object('a', $o), array(object('a', $l))")
+          }
+          withClue(s"policy=$policy: ") {
+            insert("nullif(1, 2)", "nullif(2, 1)")
+            assert(RecordingInsertSource.rows === Seq(Row(Row(1L), Seq(Row(2)))))
+            assertNullRejected("o", "a")(insert("nullif(1, 1)", "2"))
+            assertNullRejected("l", "element", "a")(insert("1", "nullif(1, 1)"))
+            if (policy == "LEGACY") {
+              // The cast returns NULL.
+              assertNullRejected("l", "element", "a")(insert("1", "'x'"))
+            }
+            assert(RecordingInsertSource.rows === Nil)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62181: an assignment rejects a NULL that the type of the value rules out") {
+    // A cast of STRING to INTERVAL and a UDF can return NULL for a field declared as NOT NULL.
+    // `b` is only nullable in the type of the value, so that the assignment needs a check.
+    def lie(fieldA: StructField, a: Any): Unit = {
+      val schema = new StructType().add(fieldA).add("b", IntegerType)
+      val function: UDF1[Int, Row] = b => Row(a, b)
+      spark.udf.register("lie", function, schema)
+    }
+    val structType = "STRUCT<a: %s NOT NULL, b: INT%s>"
+    val objectType = "STRUCT<o: OBJECT<a %s NOT NULL>, b: INT%s>"
+    val attribute = StructField("a", IntegerType, nullable = false)
+    // Whether OBJECT is enabled, the declared type, its UDF, and the path of the NULL.
+    val cases = Seq[(Boolean, String, String, () => Unit, Seq[String])](
+      (false, structType, "named_struct('a', 'bad', 'b', nullif(1, %s))",
+        () => lie(attribute, null), Seq("a")),
+      (true, objectType, "named_struct('o', object('a', 'bad'), 'b', nullif(1, %s))",
+        () => lie(StructField("o", SqlObjectType(Array(attribute))), Row(null)), Seq("o", "a")))
+    val source = "FROM VALUES (7) AS t(id)"
+    def setVariable(statement: String => String)(dataType: String, value: String): Unit = {
+      sql(s"DECLARE OR REPLACE VARIABLE v $dataType")
+      sql(statement(value.format("id")))
+    }
+    // How to assign a value, and the name of the assigned value in the error.
+    val assignments = Seq[(String, Seq[String], (String, String) => Unit)](
+      ("DECLARE", Nil, (dataType, value) =>
+        sql(s"DECLARE OR REPLACE VARIABLE v $dataType DEFAULT ${value.format("7")}")),
+      ("SET", Seq("v"), setVariable(value => s"SET VAR (v) = (SELECT $value $source)")),
+      ("EXECUTE IMMEDIATE", Seq("v"),
+        setVariable(value => s"""EXECUTE IMMEDIATE "SELECT $value $source" INTO v""")),
+      ("function argument", Seq("v"), (dataType, value) => {
+        sql(s"CREATE OR REPLACE TEMPORARY FUNCTION f(v $dataType) RETURNS STRING " +
+          "RETURN CAST(v AS STRING)")
+        sql(s"SELECT f(${value.format("id")}) $source").collect()
+      }),
+      ("function result", Seq("f"), (dataType, value) => {
+        sql(s"CREATE OR REPLACE TEMPORARY FUNCTION f(id INT) RETURNS $dataType " +
+          s"RETURN ${value.format("id")}")
+        sql(s"SELECT CAST(f(id) AS STRING) $source").collect()
+      }))
+
+    withUserDefinedFunction("f" -> true, "lie" -> true) {
+      for {
+        (objectEnabled, declared, value, registerUdf, path) <- cases
+        (name, root, assign) <- assignments
+      } withClue(s"$name of $declared: ") {
+        withSQLConf(
+            SQLConf.OBJECT_TYPE_ENABLED.key -> objectEnabled.toString,
+            SQLConf.ANSI_ENABLED.key -> "true") {
+          registerUdf()
+          val cast = s"CAST($value AS ${declared.format("INTERVAL", "")})"
+          assertNullRejected(root ++ path: _*) {
+            assign(declared.format("INTERVAL", " NOT NULL"), cast)
+          }
+          assertNullRejected(root ++ path: _*) {
+            assign(declared.format("INT", " NOT NULL"), "lie(%s)")
+          }
+          if (name == "SET") {
+            // This assigns the result of a scalar subquery.
+            assertNullRejected(root ++ path: _*) {
+              setVariable(value => s"SET VAR v = (SELECT $value $source)")(
+                declared.format("INTERVAL", " NOT NULL"), cast)
+            }
+          }
+        }
+      }
+      sql("DROP TEMPORARY VARIABLE v")
+    }
+  }
+
+  test("SPARK-62181: a LEGACY INSERT of a VARIANT checks the NOT NULL attributes of an OBJECT") {
+    val notNull = "OBJECT<a INT NOT NULL>"
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.STORE_ASSIGNMENT_POLICY.key -> "LEGACY") {
+      def insert(dataType: String, json: String): Row = {
+        RecordingInsertSource.rows = Nil
+        withTable("v1_t") {
+          sql(s"CREATE TABLE v1_t (v $dataType) USING ${classOf[RecordingInsertSource].getName}")
+          sql(s"INSERT INTO v1_t SELECT parse_json('$json')")
+        }
+        RecordingInsertSource.rows.head
+      }
+      Seq(true, false).foreach { allowed =>
+        withClue(s"allowed=$allowed: ") {
+          withSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key ->
+              allowed.toString) {
+            Seq[(String, String, Any, Seq[String])](
+              (notNull, "{\"a\":%s}", Row(1), Seq("a")),
+              (s"ARRAY<$notNull>", "[{\"a\":%s}]", Seq(Row(1)), Seq("element", "a")),
+              (s"MAP<STRING, $notNull>", "{\"k\":{\"a\":%s}}", Map("k" -> Row(1)),
+                Seq("value", "a")),
+              (s"STRUCT<o: $notNull>", "{\"o\":{\"a\":%s}}", Row(Row(1)), Seq("o", "a"))
+            ).foreach { case (dataType, json, expected, path) =>
+              withClue(s"$dataType: ") {
+                assert(insert(dataType, json.format("1")) === Row(expected))
+                assertNullRejected("v" +: path: _*)(insert(dataType, json.format("null")))
+              }
+            }
+            // The fields of a STRUCT are not checked, with and without an OBJECT next to them.
+            val plain = "STRUCT<p: INT NOT NULL>"
+            val mixed = s"STRUCT<p: INT NOT NULL, o: $notNull>"
+            if (allowed) {
+              assert(insert(mixed, "{\"p\":1,\"o\":{\"a\":2}}") === Row(Row(1, Row(2))))
+              assertNullRejected("v", "o", "a")(insert(mixed, "{\"p\":1,\"o\":{}}"))
+              // What a NULL in such a field is stored as is undefined.
+              insert(plain, "{}")
+              assert(insert(mixed, "{\"o\":{\"a\":2}}").getStruct(0).getStruct(1) === Row(2))
+            } else {
+              Seq(plain, mixed).foreach { dataType =>
+                assertCondition("DATATYPE_MISMATCH.CAST_VARIANT_TO_NON_NULLABLE_TARGET") {
+                  insert(dataType, "{\"p\":1,\"o\":{\"a\":2}}")
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62181: other writes check the NOT NULL attributes of an OBJECT") {
+    withObjectAssignmentConf() {
+      val (valid, invalid) = ("object('a', nullif(1, 2))", "object('a', nullif(1, 1))")
+      withTable("testcat.t", "rowcat.e") {
+        // A constraint and a generated column read the attribute.
+        sql("CREATE TABLE testcat.t (id INT, o OBJECT<a BIGINT NOT NULL>, " +
+          "g BIGINT GENERATED ALWAYS AS (o.a + 1), CONSTRAINT c CHECK (o.a < 10))")
+        sql(s"INSERT INTO testcat.t (id, o) VALUES (1, $valid)")
+        assertNullRejected("o", "a")(sql(s"INSERT INTO testcat.t (id, o) VALUES (1, $invalid)"))
+        val e = intercept[SparkRuntimeException] {
+          sql("INSERT INTO testcat.t (id, o) VALUES (1, object('a', 10))")
+        }
+        assert(e.getCondition === "CHECK_CONSTRAINT_VIOLATION")
+        checkAnswer(spark.table("testcat.t"), Row(1, Row(1L), 2L))
+
+        sql("CREATE TABLE rowcat.e (id INT, o OBJECT<a BIGINT NOT NULL>) " +
+          "TBLPROPERTIES ('auto-schema-evolution' = 'true')")
+        def df(o: String): DataFrame = sql(s"SELECT 1 AS id, $o AS o")
+        Seq[String => Unit](
+          df(_).writeTo("rowcat.e").append(),
+          df(_).write.insertInto("rowcat.e"),
+          o => sql(s"INSERT WITH SCHEMA EVOLUTION INTO rowcat.e SELECT 1 AS id, $o AS o, 2 AS x"),
+          o => sql(
+            s"""MERGE WITH SCHEMA EVOLUTION INTO rowcat.e t
+               |USING (SELECT 1 AS id, $o AS o, 2 AS x, 3 AS y) s ON t.id = s.id
+               |WHEN MATCHED THEN UPDATE SET *
+               |WHEN NOT MATCHED THEN INSERT *
+               |""".stripMargin)
+        ).foreach { write =>
+          sql("DELETE FROM rowcat.e")
+          write(valid)
+          assertNullRejected("o", "a")(write(invalid))
+          checkAnswer(sql("SELECT id, o FROM rowcat.e"), Row(1, Row(1L)))
+        }
+        assert(spark.table("rowcat.e").columns === Array("id", "o", "x", "y"))
+      }
+    }
+  }
+
+  test("SPARK-62181: NOT NULL attributes of type CHAR and VARCHAR") {
+    withObjectAssignmentConf() {
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+        withTable("testcat.c") {
+          val dataType = "OBJECT<c CHAR(3) NOT NULL, v VARCHAR(3) NOT NULL>"
+          sql(s"CREATE TABLE testcat.c (o $dataType)")
+          sql(s"DECLARE OR REPLACE VARIABLE o $dataType")
+          Seq("INSERT INTO testcat.c SELECT ", "SET VARIABLE o = ").foreach { assign =>
+            sql(assign + "object('c', nullif('a', 'b'), 'v', 'b')")
+            assertNullRejected("o", "c")(sql(assign + "object('c', nullif('a', 'a'), 'v', 'b')"))
+            assertNullRejected("o", "v")(sql(assign + "object('c', 'a', 'v', nullif('b', 'b'))"))
+            val e = intercept[SparkRuntimeException](sql(assign + "object('c', 'a', 'v', 'abcd')"))
+            assert(e.getCondition === "EXCEED_LIMIT_LENGTH")
+          }
+          checkAnswer(spark.table("testcat.c"), Row(Row("a  ", "b")))
+          checkAnswer(sql("SELECT o"), Row(Row("a  ", "b")))
+          sql("DROP TEMPORARY VARIABLE o")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62181: a declared type stays as written, an inferred type is nullable") {
+    def variableType: DataType = sql("SELECT object_var").schema.head.dataType
+    def field(name: String, dataType: DataType, nullable: Boolean = false): StructField =
+      StructField(name, dataType, nullable)
+    withObjectAssignmentConf() {
+      val declared = SqlObjectType(Array(
+        field("a", IntegerType),
+        field("o", SqlObjectType(Array(field("b", LongType, nullable = true))), nullable = true)))
+      sql("DECLARE OR REPLACE VARIABLE object_var OBJECT<a INT NOT NULL, o OBJECT<b BIGINT>> " +
+        "DEFAULT object('a', 1, 'o', object('b', 2))")
+      assert(variableType === declared)
+      sql("SET VARIABLE object_var = object('a', nullif(1, 2), 'o', NULL)")
+      assert(variableType === declared)
+      checkAnswer(sql("SELECT object_var"), Row(Row(1, null)))
+
+      val default = "object('a', 1, 'l', array(object('b', named_struct('c', 2))))"
+      val inferred = SqlObjectType(Array(
+        field("a", IntegerType),
+        field("l", ArrayType(
+          SqlObjectType(Array(field("b", new StructType().add("c", IntegerType, false)))),
+          containsNull = false))))
+      Seq(true, false).foreach { legacy =>
+        withSQLConf(SQLConf.LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE.key ->
+            legacy.toString) {
+          sql(s"DECLARE OR REPLACE VARIABLE object_var = $default")
+          assert(variableType === (if (legacy) inferred else inferred.asNullable))
+          def set(): Unit = sql("SET VARIABLE object_var = " +
+            "object('a', 1, 'l', array(object('b', named_struct('c', CAST(NULL AS INT)))))")
+          if (legacy) {
+            assertNullRejected("object_var", "l", "element", "b", "c")(set())
+          } else {
+            set()
+            checkAnswer(sql("SELECT object_var.l[0].b.c IS NULL"), Row(true))
+          }
+          sql("SET VARIABLE object_var = DEFAULT")
+          checkAnswer(sql("SELECT object_var"), Row(Row(1, Seq(Row(Row(2))))))
+        }
+      }
+      // An existing variable is still usable when OBJECT types cannot be introduced.
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+        sql("DECLARE OR REPLACE VARIABLE object_copy = object_var")
+        checkAnswer(sql("SELECT object_copy.a"), Row(1))
+      }
+      sql("DROP TEMPORARY VARIABLE object_copy")
+      sql("DROP TEMPORARY VARIABLE object_var")
+    }
+  }
+
+  test("SPARK-62181: SET VARIABLE restores a DEFAULT that can be NULL in a NOT NULL attribute") {
+    withObjectAssignmentConf() {
+      withSessionVariable("object_var") {
+        // The type of the CAST is nullable also after constant folding, unlike that of
+        // object('a', nullif(1, 2)).
+        sql("DECLARE VARIABLE object_var OBJECT<a BIGINT NOT NULL> " +
+          "DEFAULT CAST(object('a', 1) AS OBJECT<a INT>)")
+        Seq(
+          "SET VARIABLE object_var = DEFAULT",
+          "SET VARIABLE (object_var) = (SELECT DEFAULT FROM VALUES (1) AS t(c))").foreach { set =>
+          sql("SET VARIABLE object_var = object('a', 5)")
+          checkAnswer(sql("SELECT object_var.a"), Row(5L))
+          sql(set)
+          checkAnswer(sql("SELECT object_var.a"), Row(1L))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62181: local OBJECT variables of a SQL script") {
+    withObjectAssignmentConf() {
+      checkAnswer(
+        sql(
+          """BEGIN
+            |  DECLARE o OBJECT<a BIGINT NOT NULL, b STRING> DEFAULT object('a', 1, 'b', 'x');
+            |  DECLARE l ARRAY<OBJECT<a BIGINT>>;
+            |  DECLARE m MAP<STRING, OBJECT<v VARIANT>>;
+            |  DECLARE total = object('n', 0);
+            |  SET (o, m) = (SELECT object('A', max(id), 'B', 'q'),
+            |    map('k', object('v', parse_json('{"x":7}'))) FROM range(3));
+            |  FOR SELECT object('a', id) AS r FROM range(1, 4) DO
+            |    SET r = object('a', nullif(r.a, 2));
+            |    SET total = object('n', total.n + coalesce(r.a, 100));
+            |  END FOR;
+            |  FOR SELECT array(object('a', id), NULL) AS r FROM range(1) DO
+            |    SET l = r;
+            |  END FOR;
+            |  EXECUTE IMMEDIATE 'SELECT object(''a'', ? + 1, ''b'', NULL)' INTO o USING o.a;
+            |  SELECT o, l, m['k'].v:x::INT, total.n;
+            |END
+            |""".stripMargin),
+        Row(Row(3L, null), Seq(Row(0L), null), 7, 104))
+      assertNullRejected("o", "a") {
+        sql("BEGIN DECLARE o OBJECT<a INT NOT NULL>; SET o = object('a', nullif(1, 1)); END")
+      }
+    }
+  }
+
+  test("SPARK-62181: FOR variables keep the values of all types in an OBJECT") {
+    withObjectAssignmentConf() {
+      val point = new ExamplePoint(1.0, 2.0)
+      val udtType = SqlObjectType(Array(
+        StructField("p", new ExamplePointUDT), StructField("l", ArrayType(new ExamplePointUDT))))
+      withTempView("source") {
+        spark.createDataFrame(
+          java.util.Arrays.asList(Row(Row(point, Seq(point, null)))),
+          new StructType().add("o", udtType)).createOrReplaceTempView("source")
+        checkAnswer(
+          sql("BEGIN FOR SELECT o FROM source DO SELECT o; END FOR; END"),
+          Row(Row(point, Seq(point, null))))
+      }
+      val query = "SELECT object('d', DATE'2020-01-02', 't', TIMESTAMP'2020-01-02 03:04:05', " +
+        "'n', 1.50BD, 'b', X'0102', 'l', array(object('x', 1), NULL), " +
+        "'m', map('k', object('x', NULL)), 's', named_struct('i', INTERVAL '1' DAY)) AS o"
+      Seq("true", "false").foreach { java8Api =>
+        withSQLConf(SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api) {
+          // Compare as STRING, which does not depend on the Java classes.
+          val expected = sql(s"SELECT CAST(o AS STRING) FROM ($query)").collect().toSeq
+          checkAnswer(
+            sql(s"BEGIN DECLARE r STRING; FOR $query DO SET r = CAST(o AS STRING); END FOR; " +
+              "SELECT r; END"),
+            expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62181: the result of a function keeps its OBJECT type in the optimizer") {
+    withObjectAssignmentConf() {
+      withUserDefinedFunction("f" -> true) {
+        sql("CREATE TEMPORARY FUNCTION f(o OBJECT<a BIGINT NOT NULL>) " +
+          "RETURNS OBJECT<a BIGINT NOT NULL> RETURN o")
+        // `nullif(id, NULL)` is nullable in the analyzed plan, and `id` in the optimized one.
+        Seq("nullif(id, NULL)", "nullif(1L, 2L)").foreach { attribute =>
+          checkAnswer(
+            sql(s"SELECT CASE WHEN id > 0 THEN f(object('a', $attribute)) " +
+              "ELSE f(object('a', nullif(id, 7))) END FROM range(2)"),
+            Seq(Row(Row(0L)), Row(Row(1L))))
+        }
+        // The check runs although the query only needs the type of the attribute.
+        assertNullRejected("o", "a") {
+          sql("SELECT coalesce(f(object('a', nullif(id, 0))), f(object('a', nullif(id, 1)))).a " +
+            "IS NULL FROM range(1)").collect()
         }
       }
     }

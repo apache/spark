@@ -672,7 +672,7 @@ class InMemoryCatalog(
 
   override def getFunction(db: String, funcName: String): CatalogFunction = synchronized {
     requireFunctionExists(db, funcName)
-    catalog(db).functions(funcName)
+    catalog(db).functions.getOrElse(funcName, throw new NoSuchFunctionException(db, funcName))
   }
 
   override def functionExists(db: String, funcName: String): Boolean = synchronized {
@@ -684,5 +684,13 @@ class InMemoryCatalog(
     requireDbExists(db)
     StringUtils.filterPattern(catalog(db).functions.keysIterator.toSeq, pattern)
   }
+
+  override def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] =
+    synchronized {
+      requireDbExists(db)
+      val functions = catalog(db).functions
+      StringUtils.filterPattern(functions.keysIterator.toSeq, pattern)
+        .map(name => name -> functions(name).className)
+    }
 
 }

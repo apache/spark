@@ -36,7 +36,7 @@ import org.apache.spark.sql.connector.catalog.{BufferedRows, CatalogV2Util, Iden
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, WholeStageCodegenExec}
-import org.apache.spark.sql.execution.joins.{BroadcastNestedLoopJoinExec, CartesianProductExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -169,7 +169,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-62160: OBJECT joins use residual equality") {
+  test("SPARK-62163: OBJECT joins use equality keys") {
     withSQLConf(
         SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         SQLConf.ANSI_ENABLED.key -> "true",
@@ -189,7 +189,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
           |""".stripMargin)
         checkAnswer(df, Row(0L, 0L))
         assert(df.queryExecution.executedPlan.collect {
-          case c: CartesianProductExec => c
+          case j: SortMergeJoinExec => j
         }.nonEmpty)
       }
       val nullSafe = sql("""
@@ -217,7 +217,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         |""".stripMargin)
       checkAnswer(anti, Seq.empty[Row])
       assert(anti.queryExecution.executedPlan.collect {
-        case b: BroadcastNestedLoopJoinExec => b
+        case b: BroadcastHashJoinExec if b.isNullAwareAntiJoin => b
       }.nonEmpty)
     }
   }
@@ -7552,6 +7552,31 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62179: object_delete evaluates its input once per row and per lambda element") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val calls = spark.sparkContext.longAccumulator("object_delete_calls")
+      spark.udf.register("counted", udf(() => { calls.add(1); 1 }).asNondeterministic())
+      Seq("CODEGEN_ONLY" -> "true", "NO_CODEGEN" -> "false").foreach { case (mode, wholeStage) =>
+        withSQLConf(
+            SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+          calls.reset()
+          val rows = sql("SELECT object_delete(CASE WHEN counted() > 0 " +
+            "THEN object('a', 1, 'b', 2, 'c', 3) END, 'b') FROM range(5)").collect()
+          assert(rows.toSeq == Seq.fill(5)(Row(Row(1, 3))), mode)
+          assert(calls.value == 5L, mode)
+
+          calls.reset()
+          val elements = sql("SELECT transform(array(1, 2, 3), x -> object_delete(" +
+            "CASE WHEN counted() > 0 THEN object('a', x, 'b', x, 'c', x) END, 'b')) " +
+            "FROM range(5)").collect()
+          assert(elements.toSeq == Seq.fill(5)(Row(Seq(1, 2, 3).map(x => Row(x, x)))), mode)
+          assert(calls.value == 15L, mode)
+        }
+      }
+    }
+  }
+
   test("SPARK-62178: object_pick evaluates a nondeterministic input once per lambda element") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
       val calls = spark.sparkContext.longAccumulator("object_pick_lambda_calls")
@@ -7726,7 +7751,8 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
             Seq[(String, (Int, Int) => Row, Boolean)](
               ("object_pick(o, 'b')", (a: Int, b: Int) => Row(b), false),
               ("object_pick(o, 'b')", (a: Int, b: Int) => Row(b), true),
-              ("object_pick(o, 'b', 'a')", (a: Int, b: Int) => Row(b, a), false)
+              ("object_pick(o, 'b', 'a')", (a: Int, b: Int) => Row(b, a), false),
+              ("object_delete(o, 'a')", (a: Int, b: Int) => Row(b), true)
             ).foreach { case (call, result, withColumn) =>
               Seq(dataset.toDF(), spark.table("testcat.picked")).foreach { df =>
                 withClue(s"$call, nullable=$nullable, schemaPruning=$schemaPruning, " +

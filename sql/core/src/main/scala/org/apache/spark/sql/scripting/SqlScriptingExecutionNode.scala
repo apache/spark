@@ -25,6 +25,7 @@ import scala.annotation.tailrec
 import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.analysis.{NameParameterizedQuery, UnresolvedAttribute, UnresolvedIdentifier}
 import org.apache.spark.sql.catalyst.expressions.{Alias, CreateArray, CreateMap, CreateNamedStruct, EqualTo, Expression, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{CreateVariable, DefaultValueExpression, LogicalPlan, OneRowRelation, Project, SetVariable}
@@ -32,7 +33,7 @@ import org.apache.spark.sql.catalyst.plans.logical.ExceptionHandlerType.Exceptio
 import org.apache.spark.sql.catalyst.trees.{Origin, WithOrigin}
 import org.apache.spark.sql.classic.{DataFrame, Dataset, SparkSession}
 import org.apache.spark.sql.errors.SqlScriptingErrors
-import org.apache.spark.sql.types.{BooleanType, DataType}
+import org.apache.spark.sql.types.{BooleanType, DataType, SqlObjectType}
 
 /**
  * Trait for all SQL scripting execution nodes used during interpretation phase.
@@ -1153,7 +1154,7 @@ class ForStatementExec(
           val row = cachedQueryResult().next()
 
           val variableInitStatements = row.schema.names.toSeq
-            .map { colName => (colName, createExpressionFromValue(row.getAs(colName))) }
+            .map { colName => (colName, createVariableValue(colName, row.getAs(colName))) }
             .flatMap { case (colName, expr) => Seq(
               createDeclareVarExec(colName),
               createSetVarExec(colName, expr)
@@ -1229,6 +1230,18 @@ class ForStatementExec(
       bodyWithVariables.foreach(_.exitScope())
     }
 
+  private def createVariableValue(colName: String, value: Any): Expression = {
+    val dataType = queryColumnNameToDataType(colName)
+    if (dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      // The Row of an OBJECT looks like the one of a STRUCT, so the type is needed.
+      Literal(
+        CatalystTypeConverters.createToCatalystConverter(dataType)(value),
+        CreateVariable.inferredType(dataType))
+    } else {
+      createExpressionFromValue(value)
+    }
+  }
+
   /**
    * Recursively creates a Catalyst expression from Scala value.<br>
    * See https://spark.apache.org/docs/latest/sql-ref-datatypes.html for Spark -> Scala mappings
@@ -1264,7 +1277,8 @@ class ForStatementExec(
     val declareVariable = CreateVariable(
       Seq(UnresolvedIdentifier(Seq(varName))),
       defaultExpression,
-      replace = false
+      replace = false,
+      isTypeInferred = true
     )
     new SingleStatementExec(declareVariable, Origin(), Map.empty, isInternal = true, context)
   }

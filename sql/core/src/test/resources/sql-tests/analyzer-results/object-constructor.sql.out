@@ -375,6 +375,151 @@ Project [object(A, 1, a, 2) AS object(A, 1, a, 2)#x]
 
 
 -- !query
+CREATE TABLE object_char (c CHAR(5) COMMENT 'padded', s STRING) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`object_char`, false
+
+
+-- !query
+INSERT INTO object_char VALUES ('ab', 'x')
+-- !query analysis
+InsertIntoHadoopFsRelationCommand file:[not included in comparison]/{warehouse_dir}/object_char, false, Parquet, [path=file:[not included in comparison]/{warehouse_dir}/object_char], Append, `spark_catalog`.`default`.`object_char`, org.apache.spark.sql.execution.datasources.InMemoryFileIndex(file:[not included in comparison]/{warehouse_dir}/object_char), [c, s]
++- Project [static_invoke(CharVarcharCodegenUtils.charTypeWriteSideCheck(cast(col1#x as string), 5)) AS c#x, col2#x AS s#x]
+   +- LocalRelation [col1#x, col2#x]
+
+
+-- !query
+SELECT count(*) FROM (SELECT object('c', c).c AS d FROM object_char) WHERE d = 'ab'
+-- !query analysis
+Aggregate [count(1) AS count(1)#xL]
++- Filter (d#x = rpad(ab, 5,  ))
+   +- SubqueryAlias __auto_generated_subquery_name
+      +- Project [object(c, c#x).c AS d#x]
+         +- SubqueryAlias spark_catalog.default.object_char
+            +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+               +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
+SELECT count(*) FROM (SELECT named_struct('c', c).c AS d FROM object_char) WHERE d = 'ab'
+-- !query analysis
+Aggregate [count(1) AS count(1)#xL]
++- Filter (d#x = rpad(ab, 5,  ))
+   +- SubqueryAlias __auto_generated_subquery_name
+      +- Project [named_struct(c, c#x).c AS d#x]
+         +- SubqueryAlias spark_catalog.default.object_char
+            +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+               +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
+CREATE TABLE object_char_copy USING parquet AS SELECT object('c', c).c AS d FROM object_char
+-- !query analysis
+CreateDataSourceTableAsSelectCommand `spark_catalog`.`default`.`object_char_copy`, ErrorIfExists, [d]
+   +- Project [object(c, c#x).c AS d#x]
+      +- SubqueryAlias spark_catalog.default.object_char
+         +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
+DESCRIBE object_char_copy
+-- !query analysis
+DescribeTableCommand `spark_catalog`.`default`.`object_char_copy`, false, [col_name#x, data_type#x, comment#x]
++- ResolvedTable V2SessionCatalog(spark_catalog), default.object_char_copy, V1Table(default.object_char_copy), [d#x]
+
+
+-- !query
+DROP TABLE object_char_copy
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.object_char_copy
+
+
+-- !query
+SELECT array(object('c', c), object('c', s)) FROM object_char
+-- !query analysis
+Project [array(object(c, c#x), object(c, s#x)) AS array(object(c, c), object(c, s))#x]
++- SubqueryAlias spark_catalog.default.object_char
+   +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+      +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
+SELECT if(s = 'x', object('s', named_struct('c', c)), object('s', named_struct('c', s)))
+  FROM object_char
+-- !query analysis
+Project [if ((s#x = x)) object(s, named_struct(c, c#x)) else object(s, named_struct(c, s#x)) AS (IF((s = x), object(s, named_struct(c, c)), object(s, named_struct(c, s))))#x]
++- SubqueryAlias spark_catalog.default.object_char
+   +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+      +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
+SELECT object('s', named_struct('c', c)) AS o FROM object_char
+  UNION ALL SELECT object('s', named_struct('c', s)) FROM object_char
+-- !query analysis
+Union false, false
+:- Project [object(s, named_struct(c, c#x)) AS o#x]
+:  +- SubqueryAlias spark_catalog.default.object_char
+:     +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+:        +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
++- Project [object(s, named_struct(c, s#x)) AS object(s, named_struct(c, s))#x]
+   +- SubqueryAlias spark_catalog.default.object_char
+      +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+         +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
+SELECT CASE WHEN s = 'y' THEN object('c', c) WHEN s = 'x' THEN object('c', s) ELSE NULL END,
+  coalesce(NULL, object('c', c), object('c', s)), array(object('c', c), NULL, object('c', s))
+  FROM object_char
+-- !query analysis
+Project [CASE WHEN (s#x = y) THEN object(c, c#x) WHEN (s#x = x) THEN object(c, s#x) ELSE cast(null as object<c:string>) END AS CASE WHEN (s = y) THEN object(c, c) WHEN (s = x) THEN object(c, s) ELSE NULL END#x, coalesce(cast(null as object<c:string>), object(c, c#x), object(c, s#x)) AS coalesce(NULL, object(c, c), object(c, s))#x, array(object(c, c#x), cast(null as object<c:string>), object(c, s#x)) AS array(object(c, c), NULL, object(c, s))#x]
++- SubqueryAlias spark_catalog.default.object_char
+   +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+      +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
+SELECT * FROM (SELECT object('c', c) AS x, object('c', s) AS y, 1 AS p, 2L AS q FROM object_char)
+  UNPIVOT ((o, n) FOR k IN ((x, p), (y, q)))
+-- !query analysis
+Project [k#x, o#x, n#xL]
++- Filter (isnotnull(o#x) OR isnotnull(n#xL))
+   +- Expand [[x_p, cast(x#x as object<c:string>), cast(p#x as bigint)], [y_q, y#x, q#xL]], [k#x, o#x, n#xL]
+      +- SubqueryAlias __auto_generated_subquery_name
+         +- Project [object(c, c#x) AS x#x, object(c, s#x) AS y#x, 1 AS p#x, 2 AS q#xL]
+            +- SubqueryAlias spark_catalog.default.object_char
+               +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+                  +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
+SELECT arrays_overlap(array(object('c', c)), array(object('c', s))) FROM object_char
+-- !query analysis
+Project [arrays_overlap(array(object(c, c#x)), array(object(c, s#x))) AS arrays_overlap(array(object(c, c)), array(object(c, s)))#x]
++- SubqueryAlias spark_catalog.default.object_char
+   +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+      +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
+SELECT array(object('c', c), object('c', 'x')) FROM object_char
+-- !query analysis
+Project [array(object(c, c#x), object(c, x)) AS array(object(c, c), object(c, x))#x]
++- SubqueryAlias spark_catalog.default.object_char
+   +- Project [static_invoke(CharVarcharCodegenUtils.readSidePadding(c#x, 5)) AS c#x, s#x]
+      +- Relation spark_catalog.default.object_char[c#x,s#x] parquet
+
+
+-- !query
+DROP TABLE object_char
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.object_char
+
+
+-- !query
 SET spark.sql.objectType.enabled=false
 -- !query analysis
 SetCommand (spark.sql.objectType.enabled,Some(false))
