@@ -502,6 +502,33 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
       sql("SELECT transform(arr, x -> CAST(x AS OBJECT<b BIGINT, a BIGINT>)) " +
         s"FROM (SELECT array(s) AS arr FROM ${union("true")})"),
       Seq(Row(Seq(Row(1, 0))), Row(Seq(Row(20, 10)))))
+    // The STRUCT is nested in the child of the cast.
+    Seq(
+      "CAST(array(s) AS ARRAY<OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Seq(r))),
+      "CAST(map(1, s) AS MAP<INT, OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Map(1 -> r))),
+      "CAST(struct(s) AS STRUCT<x: OBJECT<b BIGINT, a BIGINT>>)" -> ((r: Row) => Row(Row(r)))
+    ).foreach { case (nested, expected) =>
+      checkAnswer(
+        sql(s"SELECT $nested FROM ${union("true")}"), Seq(Row(1, 0), Row(20, 10)).map(expected))
+    }
+    // The second branch casts a STRUCT that has the names of the first one.
+    Seq("true", "false").foreach { firstFilter =>
+      checkAnswer(
+        sql(s"SELECT $cast FROM (SELECT named_struct('a', id, 'b', id + 1) AS s FROM range(1) " +
+          s"WHERE $firstFilter UNION ALL SELECT CAST(t AS STRUCT<b: BIGINT, a: BIGINT>) FROM " +
+          "(SELECT named_struct('a', id + 10, 'b', id + 20) AS t FROM range(1)))"),
+        (if (firstFilter == "true") Seq(Row(Row(1, 0))) else Nil) :+ Row(Row(20, 10)))
+    }
+    // The optimizer makes `k` NOT NULL before it moves the CAST into the branches.
+    Seq("1" -> "3", "id + 1" -> "id + 3").foreach { case (k1, k3) =>
+      checkAnswer(
+        sql("SELECT CAST(s AS OBJECT<b OBJECT<k BIGINT, j BIGINT>, a OBJECT<k BIGINT, j BIGINT>>)" +
+          s" FROM (SELECT named_struct('a', object('k', IF(1 = 2, NULL, $k1), 'j', id), " +
+          "'b', object('k', 2, 'j', id)) AS s FROM range(1) UNION ALL " +
+          s"SELECT named_struct('b', object('k', IF(1 = 2, NULL, $k3), 'j', id), " +
+          "'a', object('k', 4, 'j', id)) AS s FROM range(1)) WHERE s.b IS NOT NULL"),
+        Seq(Row(Row(Row(2, 0), Row(1, 0))), Row(Row(Row(4, 0), Row(3, 0)))))
+    }
     // Only adaptive execution finds that the first branch is empty.
     withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true") {
       checkAnswer(
@@ -509,6 +536,35 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
           "FROM range(10) GROUP BY id % 5 HAVING count(*) > 2 " +
           "UNION ALL SELECT named_struct('b', id + 10, 'a', id + 20) FROM range(1))"),
         Row(Row(20, 10)))
+    }
+  }
+
+  test("SPARK-62170: a cached CAST to an OBJECT does not fail the queries of other sessions") {
+    val u = "(SELECT CAST('123e4567-e89b-12d3-a456-426614174000' AS UUID) AS u)"
+    Seq(
+      "CAST(IF(CAST(u AS STRING) = 'x', object('a', 1), object('a', 2)) AS OBJECT<a INT>)",
+      "CAST(named_struct('u', CAST(u AS STRING)) AS OBJECT<u STRING>)").foreach { cast =>
+      withClue(s"$cast: ") {
+        spark.catalog.clearCache()
+        withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+          // An attribute with another ID, so that the canonicalization changes the plan.
+          sql(s"SELECT u FROM $u").queryExecution.analyzed
+          val df = sql(s"SELECT $cast AS o FROM $u")
+          val same = sql(s"SELECT $cast AS o FROM $u").queryExecution.analyzed
+          df.cache()
+          try {
+            withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+              checkAnswer(spark.range(1).toDF(), Row(0))
+              val other = spark.newSession()
+              other.conf.set(SQLConf.UUID_TYPE_ENABLED.key, "false")
+              assert(other.range(1).collect().toSeq === Seq(0L))
+              assert(same.sameResult(df.queryExecution.analyzed))
+            }
+          } finally {
+            df.unpersist(blocking = true)
+          }
+        }
+      }
     }
   }
 
