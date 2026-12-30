@@ -173,17 +173,21 @@ class MutableProjectionSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  testBothCodegenAndInterpreted("a STRING value of every collation is copied into the buffer") {
-    val types = Array[DataType](StringType, StringType("UTF8_LCASE"), StringType("UNICODE"))
-    val proj = createMutableProjection(types)
-    val buffer = new SpecificInternalRow(types.toImmutableArraySeq)
-    // The input value points into `bytes`, as a value of an UnsafeRow points into its buffer.
-    val bytes = "abc".getBytes(java.nio.charset.StandardCharsets.UTF_8)
-    val value = UTF8String.fromBytes(bytes)
-    proj.target(buffer)(InternalRow(value, value, value))
-    bytes(0) = 'x'.toByte
-    types.indices.foreach { i =>
-      assert(buffer.getUTF8String(i).toString == "abc", types(i).catalogString)
+  testBothCodegenAndInterpreted("a value of every STRING type is copied into the output row") {
+    // Every collation, CHAR(n) and VARCHAR(n).
+    val types = Array[DataType](StringType, StringType("UTF8_LCASE"), StringType("UNICODE"),
+      CharType(3), VarcharType(3))
+    // Without code generation, both projections write their output row with the same writer.
+    Seq(createMutableProjection(types), SafeProjection.create(types)).foreach { proj =>
+      // The input value points into `bytes`, as a value of an UnsafeRow points into its buffer.
+      val bytes = "abc".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+      val value = UTF8String.fromBytes(bytes)
+      val output = proj(InternalRow.fromSeq(types.toImmutableArraySeq.map(_ => value)))
+      bytes(0) = 'x'.toByte
+      types.indices.foreach { i =>
+        assert(output.getUTF8String(i).toString == "abc",
+          s"${types(i).catalogString} in ${proj.getClass.getName}")
+      }
     }
   }
 

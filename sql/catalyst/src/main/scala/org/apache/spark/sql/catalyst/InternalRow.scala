@@ -211,7 +211,8 @@ object InternalRow {
       (input, v) => input.setDecimal(ordinal, v.asInstanceOf[Decimal], precision)
     case udt: UserDefinedType[_] => getWriter(ordinal, udt.sqlType)
     case NullType => (input, _) => input.setNullAt(ordinal)
-    // Every collation, so that a value pointing into a reused buffer is copied.
+    // Every collation, CHAR(n) and VARCHAR(n), so that a value pointing into a reused buffer is
+    // copied.
     case _: StringType =>
       (input, v) => input.update(ordinal, v.asInstanceOf[UTF8String].copy())
     case _: GeometryType | _: GeographyType =>
