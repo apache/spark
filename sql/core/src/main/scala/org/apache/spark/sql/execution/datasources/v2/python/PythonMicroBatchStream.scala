@@ -218,7 +218,7 @@ class PythonMicroBatchStreamWithAdmissionControl(
       if (readLimitType != "ReadAllAvailable") {
         throw new SparkUnsupportedOperationException(
           errorClass = "STREAMING_REAL_TIME_MODE.READ_LIMIT_NOT_SUPPORTED",
-          messageParameters = Map("sourceName" -> shortName, "readLimit" -> readLimitType))
+          messageParameters = Map("sourceName" -> shortName))
       }
     }
     PythonStreamingSourceReadLimit(readLimitJson)

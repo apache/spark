@@ -70,15 +70,19 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
       if (!seen.add(t)) Seq.empty else Seq(t) ++
         Option(t.getCause).toSeq.flatMap(causes) ++ t.getSuppressed.toSeq.flatMap(causes)
     }
+    val message = "Cannot complete real-time source partition 0 because its consumer left a " +
+      "source row unread. The completed source offset will not be reported."
     val unread = causes(error).collectFirst {
       case e: SparkException
-          if e.getCondition == "STREAMING_REAL_TIME_MODE.UNCONSUMED_SOURCE_ROWS" => e
+          if e.getCondition == "INTERNAL_ERROR" &&
+            e.getMessageParameters.get("message") == message => e
     }
     assert(unread.nonEmpty, error.toString)
     checkError(
       exception = unread.get,
-      condition = "STREAMING_REAL_TIME_MODE.UNCONSUMED_SOURCE_ROWS",
-      parameters = Map("partitionId" -> "0"))
+      condition = "INTERNAL_ERROR",
+      sqlState = Some("XX000"),
+      parameters = Map("message" -> message))
     unread.get
   }
 

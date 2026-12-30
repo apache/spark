@@ -9396,7 +9396,7 @@
       },
       "READ_LIMIT_NOT_SUPPORTED" : {
         "message" : [
-          "The read limit <readLimit> of the data source <sourceName> is not supported. Real-time mode reads all available data, so getDefaultReadLimit() must return ReadAllAvailable."
+          "Data source <sourceName> specifies a per-batch read limit that is not supported for Python data sources in real-time mode."
         ]
       },
       "SINK_NOT_SUPPORTED" : {
@@ -9412,11 +9412,6 @@
       "STATEFUL_OPERATORS_BEFORE_UNION_NOT_SUPPORTED" : {
         "message" : [
           "Streaming queries in real-time mode cannot include stateful operators (e.g. aggregate, deduplicate, transformWithState) before a union. Please restructure your query to apply the union before any stateful operations."
-        ]
-      },
-      "UNCONSUMED_SOURCE_ROWS" : {
-        "message" : [
-          "Cannot complete real-time source partition <partitionId> because its consumer left a source row unread. The completed source offset will not be reported."
         ]
       }
     },

@@ -82,15 +82,19 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       if (!seen.add(t)) Seq.empty else Seq(t) ++
         Option(t.getCause).toSeq.flatMap(causes) ++ t.getSuppressed.toSeq.flatMap(causes)
     }
+    val message = "Cannot complete real-time source partition 0 because its consumer left a " +
+      "source row unread. The completed source offset will not be reported."
     val unread = causes(error).collectFirst {
       case e: SparkException
-          if e.getCondition == "STREAMING_REAL_TIME_MODE.UNCONSUMED_SOURCE_ROWS" => e
+          if e.getCondition == "INTERNAL_ERROR" &&
+            e.getMessageParameters.get("message") == message => e
     }
     assert(unread.nonEmpty, error.toString)
     checkError(
       exception = unread.get,
-      condition = "STREAMING_REAL_TIME_MODE.UNCONSUMED_SOURCE_ROWS",
-      parameters = Map("partitionId" -> "0"))
+      condition = "INTERNAL_ERROR",
+      sqlState = Some("XX000"),
+      parameters = Map("message" -> message))
   }
 
   // LowLatencyClock is global, and a suite that ran earlier in this JVM can leave a manual clock
@@ -2068,7 +2072,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         val error = intercept[SparkException](run())
         if (mode == "footer") {
           assert(error.getMessage.contains("JSON"), error.getMessage)
-          assert(!error.getMessage.contains("UNCONSUMED_SOURCE_ROWS"))
+          assert(!error.getMessage.contains("consumer left a source row unread"))
         } else assertUnconsumed(error)
         assert(reports.value.isEmpty)
       }
@@ -3810,8 +3814,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
   /** Starts a real-time query and checks that it fails at start with the read limit error. */
   private def assertReadLimitRejected(
       options: Map[String, String],
-      checkpoint: String,
-      readLimit: String): Unit = {
+      checkpoint: String): Unit = {
     withSQLConf(SQLConf.STREAMING_REAL_TIME_MODE_MIN_BATCH_DURATION.key -> "1000ms") {
       val seen = spark.sparkContext.collectionAccumulator[java.lang.Integer]
       val query = startAdmissionRealTimeQuery(options, checkpoint, seen)
@@ -3825,7 +3828,10 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         exception = error,
         condition = "STREAMING_REAL_TIME_MODE.READ_LIMIT_NOT_SUPPORTED",
         sqlState = Some("0A000"),
-        parameters = Map("sourceName" -> admissionSourceName, "readLimit" -> readLimit))
+        parameters = Map("sourceName" -> admissionSourceName))
+      assert(error.getMessage.contains(
+        s"Data source $admissionSourceName specifies a per-batch read limit that is not " +
+          "supported for Python data sources in real-time mode."))
       assert(seen.value.isEmpty)
     }
   }
@@ -3856,7 +3862,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         val markers = new File(dir, "markers")
         assert(markers.mkdir())
         assertReadLimitRejected(
-          Map("limit" -> limit, "markerdir" -> markers.getCanonicalPath), checkpoint, readLimit)
+          Map("limit" -> limit, "markerdir" -> markers.getCanonicalPath), checkpoint)
         assert(markers.list().isEmpty, "Python planned or polled before the read limit failed")
         assert(latestBatchIds(checkpoint) == ((None, None)))
       }
@@ -3874,8 +3880,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           "kind" -> "availablenow",
           "limit" -> "maxrows1",
           "markerdir" -> markers.getCanonicalPath),
-        checkpoint,
-        "ReadMaxRows")
+        checkpoint)
       assert(markers.list().isEmpty, "Python planned or polled before the read limit failed")
       assert(latestBatchIds(checkpoint) == ((None, None)))
     }
@@ -3885,7 +3890,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
     registerAdmissionSource()
     withTempDir { dir =>
       assertReadLimitRejected(
-        Map("limit" -> "dynamic"), new File(dir, "cp").getCanonicalPath, "ReadMaxRows")
+        Map("limit" -> "dynamic"), new File(dir, "cp").getCanonicalPath)
     }
   }
 
@@ -3896,7 +3901,7 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
       assertRealTimeQueryCommits(Map.empty, checkpoint)
       val before = latestBatchIds(checkpoint)
       assert(before._2.isDefined)
-      assertReadLimitRejected(Map("limit" -> "maxrows1"), checkpoint, "ReadMaxRows")
+      assertReadLimitRejected(Map("limit" -> "maxrows1"), checkpoint)
       assert(latestBatchIds(checkpoint) == before)
     }
   }
