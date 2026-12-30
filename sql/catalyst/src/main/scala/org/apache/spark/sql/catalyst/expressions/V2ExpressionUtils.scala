@@ -386,40 +386,74 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
    * The method Spark calls for `fn`: the magic method taking `argClasses`, or `produceResult`.
    * The most derived class that declares either decides, and within one class the magic method
    * comes first. So a function whose own class declares one resolves as it did before superclasses
-   * were searched, and a magic method inherited from a public superclass does not take over from
-   * the function's own `produceResult`.
+   * were searched, and a magic method inherited from a superclass does not take over from a
+   * `produceResult` that a class below it declares. Interfaces are not searched, so the default
+   * `produceResult` of `ScalarFunction` does not count.
    *
-   * A method a superclass declares counts only if both it and the superclass are public, since
-   * Spark cannot call it otherwise. For a public instance method of a non-public superclass, javac
-   * adds a bridge to a public subclass, which is then the subclass's own method, so an inherited
-   * magic method of that kind comes before the subclass's own `produceResult`; javac adds no
-   * bridge for a static method.
+   * Spark calls a magic method on, or through, the class that declares it, so one a superclass
+   * declares counts only if both it and the superclass are public. An instance method is called
+   * virtually, so where the most derived one is in a class Spark cannot call through, Spark calls
+   * the nearest public one above it, and the call runs the most derived one. A static method hides
+   * those above it, so where Spark cannot call the most derived one, it calls none. javac adds a
+   * public class a bridge for a public instance method of a non-public superclass, but none for a
+   * final or static one.
    *
-   * Interfaces are not searched, so the default `produceResult` of `ScalarFunction` does not
-   * count. But a Scala class that extends `ScalarFunction` itself gets a public forwarder to that
-   * default, which Java reflection cannot tell from an override. So a Scala function that
-   * implements neither method, and whose class or a superclass of it extends `ScalarFunction`
-   * itself, resolves to the forwarder and fails with `SCALAR_FUNCTION_NOT_COMPATIBLE` when it is
-   * evaluated.
+   * Spark calls `produceResult` through `ScalarFunction`, so the class that declares it need not be
+   * public. A Scala class that extends `ScalarFunction` itself gets a forwarder to the default
+   * `produceResult`, which returns `Object` and which Java reflection cannot tell from an override.
+   * So in a superclass a `produceResult` counts only if one of that signature returns another
+   * type, as an override for a `ScalarFunction[Int]` does next to its bridge. An override there
+   * that returns `Object`, or a type parameter, is not found, as before superclasses were searched.
+   * In the function's own class any counts, so a Scala function that implements neither method but
+   * extends `ScalarFunction` itself resolves to the forwarder, and fails with
+   * `SCALAR_FUNCTION_NOT_COMPATIBLE` when it is evaluated.
    */
   private def findImplementation(
       fn: BoundFunction,
       argClasses: Seq[Class[_]]): Option[Method] = {
     val cls = fn.getClass
-    def declared(c: Class[_], name: String, classes: Seq[Class[_]]): Option[Method] = {
+    val classes = Iterator.iterate[Class[_]](cls)(_.getSuperclass).takeWhile(_ != null).toSeq
+    def declared(c: Class[_], name: String, parameters: Seq[Class[_]]): Option[Method] = {
       try {
-        Some(c.getDeclaredMethod(name, classes: _*))
+        Some(c.getDeclaredMethod(name, parameters: _*))
       } catch {
         case _: NoSuchMethodException =>
           None
       }
     }
-    def usable(c: Class[_], m: Method): Boolean =
+    def magicOf(c: Class[_]): Option[Method] = declared(c, MAGIC_METHOD_NAME, argClasses)
+    def callable(c: Class[_], m: Method): Boolean =
       c == cls || (Modifier.isPublic(m.getModifiers) && Modifier.isPublic(c.getModifiers))
-    Iterator.iterate[Class[_]](cls)(_.getSuperclass).takeWhile(_ != null).flatMap { c =>
-      declared(c, MAGIC_METHOD_NAME, argClasses).filter(usable(c, _))
-        .orElse(declared(c, "produceResult", Seq(classOf[InternalRow])).filter(usable(c, _)))
-    }.nextOption()
+    // All of them: between an override returning `int` and its bridge, neither return type is
+    // more specific, and `getDeclaredMethod` returns the one declared first.
+    def producesResult(c: Class[_]): Boolean = c.getDeclaredMethods.exists { m =>
+      m.getName == "produceResult" &&
+        m.getParameterTypes.sameElements(Seq(classOf[InternalRow])) &&
+        (c == cls || m.getReturnType != classOf[Object])
+    }
+    val magicAt = classes.indexWhere(magicOf(_).isDefined)
+    val magic = if (magicAt < 0) {
+      None
+    } else {
+      val m = magicOf(classes(magicAt)).get
+      if (callable(classes(magicAt), m)) {
+        Some(m)
+      } else if (Modifier.isStatic(m.getModifiers)) {
+        None
+      } else {
+        classes.drop(magicAt + 1).iterator.flatMap { c =>
+          magicOf(c).filter(above => !Modifier.isStatic(above.getModifiers) && callable(c, above))
+        }.nextOption()
+      }
+    }
+    val produceAt = classes.indexWhere(producesResult)
+    if (magic.isDefined && (produceAt < 0 || magicAt <= produceAt)) {
+      magic
+    } else if (produceAt >= 0) {
+      declared(classes(produceAt), "produceResult", Seq(classOf[InternalRow]))
+    } else {
+      None
+    }
   }
 
   def toCatalyst(expr: V2Expression): Option[Expression] = expr match {

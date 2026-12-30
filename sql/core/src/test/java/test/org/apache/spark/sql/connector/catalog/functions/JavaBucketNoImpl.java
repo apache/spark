@@ -27,7 +27,8 @@ import org.apache.spark.sql.types.StructType;
 /**
  * A `bucket` whose bound function implements neither the magic method nor `produceResult`, so
  * Spark finds nothing to call when it resolves the function and cannot evaluate it. It is written
- * in Java because a Scala class gets a forwarder to the default `produceResult`, which Spark finds.
+ * in Java because a Scala class that extends `ScalarFunction` itself gets a forwarder to the
+ * default `produceResult`, which Spark finds in the function's own class.
  */
 public class JavaBucketNoImpl implements UnboundFunction {
   @Override

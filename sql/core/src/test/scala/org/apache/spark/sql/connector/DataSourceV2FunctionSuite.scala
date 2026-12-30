@@ -587,6 +587,63 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
     }
   }
 
+  test("SPARK-60783: produceResult of a non-public superclass comes before a magic method above") {
+    catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
+    // Spark calls produceResult through ScalarFunction, so its class need not be public; the
+    // magic method of the public superclass above it returns string length + 100
+    addFunction(Identifier.of(Array("ns"), "strlen"),
+      new JavaStrLen(new JavaStrLenInheritedPackageDefault))
+    checkStrLen(3)
+  }
+
+  test("SPARK-60783: a static magic method hides those of the superclasses above it") {
+    catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
+    // Java calls the static method of the non-public superclass, which Spark cannot call, so Spark
+    // calls none rather than the one of the public superclass above it
+    addFunction(Identifier.of(Array("ns"), "strlen"),
+      new JavaStrLen(new JavaStrLenHiddenStaticMagic))
+    checkError(
+      exception = intercept[AnalysisException](sql("SELECT testcat.ns.strlen('abc')").collect()),
+      condition = "SCALAR_FUNCTION_NOT_FULLY_IMPLEMENTED",
+      parameters = Map("scalarFunc" -> "`strlen`"),
+      context = ExpectedContext(
+        fragment = "testcat.ns.strlen('abc')",
+        start = 7,
+        stop = 30
+      )
+    )
+  }
+
+  test("SPARK-60783: an instance magic method of a non-public superclass is called through " +
+      "a public one") {
+    catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
+    // the call through the public superclass, whose method returns string length + 100, runs the
+    // final override below it
+    addFunction(Identifier.of(Array("ns"), "strlen"),
+      new JavaStrLen(new JavaStrLenInheritedPackageFinalMagic))
+    checkStrLen(3)
+  }
+
+  test("SPARK-60783: the produceResult forwarder of a Scala superclass does not count") {
+    catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
+    // the magic method of a class above the forwarder is called
+    addFunction(Identifier.of(Array("ns"), "strlen"), StrLen(StrLenKernelMagic))
+    checkStrLen(3)
+    // a function that implements neither method fails analysis, as when only its own class is
+    // searched
+    addFunction(Identifier.of(Array("ns"), "strlen"), StrLen(StrLenInheritedNoImpl))
+    checkError(
+      exception = intercept[AnalysisException](sql("SELECT testcat.ns.strlen('abc')").collect()),
+      condition = "SCALAR_FUNCTION_NOT_FULLY_IMPLEMENTED",
+      parameters = Map("scalarFunc" -> "`strlen_inherited_noimpl`"),
+      context = ExpectedContext(
+        fragment = "testcat.ns.strlen('abc')",
+        start = 7,
+        stop = 30
+      )
+    )
+  }
+
   test("SPARK-35390: scalar function w/ bad input types") {
     catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
     addFunction(Identifier.of(Array("ns"), "strlen"), StrLen(StrLenBadInputTypes))
@@ -1067,6 +1124,32 @@ case object StrLenObjectStaticMagic extends JavaStrLenStaticMagicBase
 // also implements produceResult itself, which takes precedence over the inherited magic method
 case object StrLenObjectStaticMagicWithDefault extends JavaStrLenStaticMagicBase {
   override def produceResult(input: InternalRow): Integer = input.getString(0).length
+}
+
+// not a ScalarFunction: a class whose magic method a function inherits
+class StrLenKernel {
+  def invoke(s: UTF8String): Int = s.numChars()
+}
+
+// extends ScalarFunction itself, so scalac gives it a forwarder to the default produceResult
+abstract class StrLenOverKernel extends StrLenKernel with ScalarFunction[Int] {
+  override def inputTypes(): Array[DataType] = Array(StringType)
+  override def resultType(): DataType = IntegerType
+}
+
+// inherits the magic method of StrLenKernel, which the forwarder in between does not hide
+case object StrLenKernelMagic extends StrLenOverKernel {
+  override def name(): String = "strlen_kernel_magic"
+}
+
+// extends ScalarFunction itself and implements neither method
+abstract class StrLenNoImplBase extends ScalarFunction[Int] {
+  override def inputTypes(): Array[DataType] = Array(StringType)
+  override def resultType(): DataType = IntegerType
+}
+
+case object StrLenInheritedNoImpl extends StrLenNoImplBase {
+  override def name(): String = "strlen_inherited_noimpl"
 }
 
 case object StrLenNoImpl extends ScalarFunction[Int] {

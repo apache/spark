@@ -189,6 +189,56 @@ public class JavaStrLen implements UnboundFunction {
       extends JavaStrLenPackageStaticMagicBase {
   }
 
+  // produceResult in a superclass that is not public, below a public superclass with a magic
+  // method: Spark calls produceResult through ScalarFunction, so it counts, and it comes first.
+  // It is final, so javac adds the public subclass no bridge for it.
+  public abstract static class JavaStrLenMagicPlus100 extends JavaStrLenBase {
+    public int invoke(UTF8String str) {
+      return str.toString().length() + 100;
+    }
+  }
+
+  abstract static class JavaStrLenPackageDefaultOverMagic extends JavaStrLenMagicPlus100 {
+    @Override
+    public final Integer produceResult(InternalRow input) {
+      return input.getString(0).length();
+    }
+  }
+
+  public static class JavaStrLenInheritedPackageDefault
+      extends JavaStrLenPackageDefaultOverMagic {
+  }
+
+  // a static magic method in a superclass that is not public hides the one in the public
+  // superclass above it, as in Java, so Spark calls neither
+  public abstract static class JavaStrLenStaticMagicPlus100 extends JavaStrLenBase {
+    public static int invoke(UTF8String str) {
+      return str.toString().length() + 100;
+    }
+  }
+
+  abstract static class JavaStrLenPackageStaticMagicOverride
+      extends JavaStrLenStaticMagicPlus100 {
+    public static int invoke(UTF8String str) {
+      return str.toString().length();
+    }
+  }
+
+  public static class JavaStrLenHiddenStaticMagic extends JavaStrLenPackageStaticMagicOverride {
+  }
+
+  // a final instance magic method in a superclass that is not public, so javac adds no bridge for
+  // it: Spark calls the method of the public superclass above it, which runs this override
+  abstract static class JavaStrLenPackageFinalMagic extends JavaStrLenMagicPlus100 {
+    @Override
+    public final int invoke(UTF8String str) {
+      return str.toString().length();
+    }
+  }
+
+  public static class JavaStrLenInheritedPackageFinalMagic extends JavaStrLenPackageFinalMagic {
+  }
+
   // a public superclass with a static magic method and no produceResult, for a Scala object
   public abstract static class JavaStrLenStaticMagicBase implements ScalarFunction<Integer> {
     @Override

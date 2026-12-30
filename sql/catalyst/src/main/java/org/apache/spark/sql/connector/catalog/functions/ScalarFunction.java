@@ -90,17 +90,26 @@ import java.util.Map;
  * method by first converting the actual input SQL data types to their corresponding Java types
  * following the mapping defined below, and then checking if there is a matching method, using
  * method name and the Java types. Spark checks the UDF class first and then each of its
- * superclasses in turn; interfaces are not searched. A method declared in a superclass counts only
- * if both the method and the superclass are public; in Scala, {@code protected} and
- * {@code private[x]} members are public in bytecode. The first class that declares a matching
+ * superclasses in turn; interfaces are not searched. The first class that declares a matching
  * magic method or {@link #produceResult(InternalRow)} decides which one Spark calls, the magic
- * method first within one class. So a UDF that implements {@link #produceResult(InternalRow)}
- * itself is not called through a magic method it inherits, unless javac adds that method to the
- * UDF class as a bridge, which it does for a public method of a non-public superclass.
+ * method first within one class.
  * <p>
- * Note that a Scala class that extends this interface itself gets a forwarder to the default
- * {@link #produceResult(InternalRow)}, which Spark cannot tell from an implementation. So a Scala
- * UDF that implements neither method, but whose class or a superclass of it extends this interface
+ * Spark calls a magic method that a superclass declares only if both the method and the
+ * superclass are public; in Scala, {@code protected} and {@code private[x]} members are public in
+ * bytecode. Where the class that declares an instance magic method is not public, Spark calls the
+ * method through the nearest public superclass that declares it too, which runs the override. A
+ * static magic method hides those of its superclasses, so where Spark cannot call it, it calls no
+ * magic method. javac adds to a public class a bridge for each public instance method that it
+ * inherits from a non-public superclass, except final ones, and the bridge is a method of the
+ * public class itself.
+ * <p>
+ * Spark calls {@link #produceResult(InternalRow)} through this interface, so the class that
+ * declares it need not be public. Note that a Scala class that extends this interface itself gets
+ * a forwarder to the default {@link #produceResult(InternalRow)}, which returns {@code Object} and
+ * which Spark cannot tell from an implementation. So in a superclass, Spark counts a
+ * {@link #produceResult(InternalRow)} only if one with that parameter returns a type other than
+ * {@code Object}, as an implementation in a {@code ScalarFunction<Integer>} does. In the UDF class
+ * itself it counts any, so a Scala UDF that implements neither method, but extends this interface
  * itself, passes analysis and fails when it is evaluated.
  * <p>
  * <h2> Handling of nullable primitive arguments </h2>
