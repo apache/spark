@@ -166,6 +166,19 @@ def _wider_numeric(lc: str, rc: str) -> str:
     return "integer"
 
 
+def _repeat_count(text: Column, count: Column) -> Column:
+    """Return the repeat count as an int, or 0 when the result is empty or null anyway.
+
+    Python returns "" for an empty text or a count <= 0, even when the count is outside int32,
+    so the cast is skipped there. A non-empty text with a count above int32 still fails the cast.
+    """
+    return (
+        when(coalesce(length(text), lit(0)) == 0, lit(0))
+        .when(count <= 0, lit(0))
+        .otherwise(count.cast("int"))
+    )
+
+
 class AbstractTranspiler(object):
     """Base class for transpilers. All experimental."""
 
@@ -342,10 +355,6 @@ class CatalystTranspiler(AbstractTranspiler):
         self._nonnull_params: frozenset = frozenset()
         self._null_guard_emitted: bool = False
 
-    # TODO (SPARK-55218): handle implicit-None return bodies like
-    # ``def f(x): x + x`` -- no return statement means return None;
-    # we should lower to lit(None) and optionally warn since it's
-    # likely a mistake.
     def _convert_branch(self, params: List[str], statements: List[ast.stmt], slot: str) -> Column:
         """Lower a single-statement if-body / if-else block.
 
@@ -969,9 +978,9 @@ class CatalystTranspiler(AbstractTranspiler):
                         if _is_numeric_cat(lc) and _is_numeric_cat(rc):
                             return left_col.__mul__(right_col)
                         if lc == "string" and rc in ("integer", "numeric"):
-                            return repeat(left_col, right_col.cast("int"))
+                            return repeat(left_col, _repeat_count(left_col, right_col))
                         if lc in ("integer", "numeric") and rc == "string":
-                            return repeat(right_col, left_col.cast("int"))
+                            return repeat(right_col, _repeat_count(right_col, left_col))
                     case ast.Mod():
                         if _is_numeric_cat(lc) and _is_numeric_cat(rc):
                             # Python's `%` takes the sign of the divisor; Spark's
@@ -1093,6 +1102,11 @@ class CatalystTranspiler(AbstractTranspiler):
         self._nonnull_params = frozenset()
         self._null_guard_emitted = False
         function_body = function_ast.body
+        # A leading docstring has no runtime effect, so drop it when other statements
+        # follow (`"""doc"""` then `pass` or `return ...`). A lone docstring is handled below.
+        match function_body:
+            case [ast.Expr(value=ast.Constant(value=str())), _, *_]:
+                function_body = function_body[1:]
         # Normalize `if <test>: return y\nreturn body` (2-stmt early-return)
         # into a single if/else so null narrowing can apply to the main body.
         match function_body:
@@ -1108,6 +1122,18 @@ class CatalystTranspiler(AbstractTranspiler):
                 "functions with more than one top-level statement are not "
                 "supported by the transpiler"
             )
+        # An implicit-None body that cannot raise (`pass`, a docstring, or a bare
+        # constant) returns None in Python, so lower it to a NULL literal. Any other
+        # expression statement (`x + x`, `1 / x`, a call, a name) can raise at runtime,
+        # and lowering it to NULL would swallow that error, so it stays on the Python path.
+        match function_body[0]:
+            case ast.Pass() | ast.Expr(value=ast.Constant()):
+                function_body = [ast.Return(value=None)]
+            case ast.Expr():
+                raise UnsupportedOperationException(
+                    "a function body with no `return` or `pass` is not supported by the "
+                    "transpiler, falling back to interpreted Python"
+                )
         # Refuse variants whose body category does not MATCH the declared
         # return type's category. Two distinct failure modes hide here:
         #

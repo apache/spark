@@ -99,7 +99,9 @@ class OrderingSuite extends SparkFunSuite with ExpressionEvalHelper {
         .add("f1", FloatType, nullable = true)
         .add("f2", ArrayType(BooleanType, containsNull = true), nullable = true)
     val arrayOfStructType = ArrayType(structType)
-    val complexTypes = ArrayType(IntegerType) :: structType :: arrayOfStructType :: Nil
+    val objectType = SqlObjectType(structType.fields :+ StructField("f3", structType))
+    val complexTypes = ArrayType(IntegerType) :: structType :: arrayOfStructType ::
+      objectType :: ArrayType(objectType) :: Nil
     (DataTypeTestUtils.atomicTypes ++ complexTypes ++ Set(NullType)).foreach { dataType =>
       test(s"GenerateOrdering with $dataType") {
         val rowOrdering = InterpretedOrdering.forSchema(Seq(dataType, dataType))
@@ -142,7 +144,9 @@ class OrderingSuite extends SparkFunSuite with ExpressionEvalHelper {
         .add("f1", FloatType, nullable = true)
         .add("f2", ArrayType(BooleanType, containsNull = true), nullable = true)
     val arrayOfStructType = ArrayType(structType)
-    val complexTypes = ArrayType(IntegerType) :: structType :: arrayOfStructType :: Nil
+    val objectType = SqlObjectType(structType.fields :+ StructField("f3", structType))
+    val complexTypes = ArrayType(IntegerType) :: structType :: arrayOfStructType ::
+      objectType :: ArrayType(objectType) :: Nil
     (DataTypeTestUtils.atomicTypes ++ complexTypes).foreach { dataType =>
       test(s"GenerateOrdering with non-nullable keys: $dataType") {
         val sortOrders =

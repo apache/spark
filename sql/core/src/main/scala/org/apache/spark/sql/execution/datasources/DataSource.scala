@@ -60,7 +60,7 @@ import org.apache.spark.sql.execution.streaming.sources.{RateStreamProvider, Tex
 import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.streaming.OutputMode
-import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, StructField, StructType, UuidType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.{HadoopFSUtils, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
@@ -257,6 +257,12 @@ case class DataSource(
         SourceInfo(name, schema, Nil)
 
       case format: FileFormat =>
+        // Both readStream.table and readStream.schema supply a declared schema here. Reject a
+        // declared UUID when the streaming DataFrame is built, as a batch read does.
+        // ResolveWriteToStream checks the source again at start(), before any offset is written.
+        if (!conf.isUuidTypeEnabled && userSpecifiedSchema.exists(TypeUtils.containsUuid)) {
+          throw QueryCompilationErrors.unsupportedUuidTypeError()
+        }
         val path = caseInsensitiveOptions.getOrElse("path", {
           throw QueryExecutionErrors.dataPathNotSpecifiedError()
         })
@@ -347,7 +353,7 @@ case class DataSource(
         disallowWritingIntervals(schema, fileFormat.toString, forbidAnsiIntervals = false)
         // Like batch writes, check empty schemas only when writing to a path, not to a table.
         if (catalogTable.isEmpty) {
-          DataSource.validateSchema(fileFormat.toString, schema, conf)
+          validateFileSchema(fileFormat, schema)
         }
         val path = makeQualified(new Path(caseInsensitiveOptions.getOrElse("path", {
           throw QueryExecutionErrors.dataPathNotSpecifiedError()
@@ -412,7 +418,19 @@ case class DataSource(
         val basePath = new Path((caseInsensitiveOptions.get("path").toSeq ++ paths).head)
         val fileCatalog = new MetadataLogFileIndex(sparkSession, basePath,
           caseInsensitiveOptions, userSpecifiedSchema)
-        val dataSchema = userSpecifiedSchema.orElse {
+        val partitionSchema = fileCatalog.partitionSchema
+        val dataSchema = userSpecifiedSchema.map { schema =>
+          // A UUID partition belongs in neither the positional ORC file schema nor the file
+          // format's UUID data check. In that case remove all partitions together so they are
+          // appended in directory order. Keep the declared order for other sink reads.
+          def isPartition(field: StructField): Boolean =
+            partitionSchema.exists(p => equality(p.name, field.name))
+          if (schema.exists(f => f.dataType == UuidType && isPartition(f))) {
+            StructType(schema.filterNot(isPartition))
+          } else {
+            schema
+          }
+        }.orElse {
           // Remove "path" option so that it is not added to the paths returned by
           // `fileCatalog.allFiles()`.
           format.inferSchema(
@@ -425,7 +443,7 @@ case class DataSource(
 
         HadoopFsRelation(
           fileCatalog,
-          partitionSchema = fileCatalog.partitionSchema,
+          partitionSchema = partitionSchema,
           dataSchema = dataSchema,
           bucketSpec = None,
           format,
@@ -587,6 +605,24 @@ case class DataSource(
     }
   }
 
+  private def validateFileSchema(format: FileFormat, schema: StructType): Unit = {
+    // A UUID directory value is written as text independently of the file format. Only exclude
+    // declared UUID partitions, so a disabled preview still fails before an overwrite.
+    val fileSchema = if (partitionColumns.nonEmpty && conf.isUuidTypeEnabled) {
+      StructType(schema.filterNot { f =>
+        f.dataType == UuidType && partitionColumns.exists(equality(_, f.name))
+      })
+    } else {
+      schema
+    }
+    if (fileSchema.isEmpty && schema.nonEmpty) {
+      // Report an all-partition write before the format's empty-schema check.
+      PartitioningUtils.validatePartitionColumn(
+        schema, partitionColumns, conf.caseSensitiveAnalysis)
+    }
+    DataSource.validateSchema(format, fileSchema, conf)
+  }
+
   /**
    * Returns a logical plan to write the given [[LogicalPlan]] out to this [[DataSource]].
    */
@@ -602,7 +638,7 @@ case class DataSource(
         SaveIntoDataSourceCommand(data, dataSource, caseInsensitiveOptions, mode)
       case format: FileFormat =>
         disallowWritingIntervals(data.schema, format.toString, forbidAnsiIntervals = false)
-        DataSource.validateSchema(format.toString, data.schema, conf)
+        validateFileSchema(format, data.schema)
         planForWritingFileFormat(format, mode, data)
       case _ => throw SparkException.internalError(
         s"${providingClass.getCanonicalName} does not allow create table as select.")
@@ -930,12 +966,25 @@ object DataSource extends Logging {
   }
 
   /**
-   * Called before writing into a FileFormat based data source to validate whether
-   * the supplied schema is not empty.
+   * Called before writing into a FileFormat based data source to validate that the supplied
+   * schema supports UUID storage where needed and is not empty.
    * @param schema
    * @param conf
    */
   def validateSchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
+    DataSourceUtils.checkUuidWrite(formatName, schema, conf)
+    checkEmptySchema(formatName, schema, conf)
+  }
+
+  private[datasources] def validateSchema(
+      format: FileFormat,
+      schema: StructType,
+      conf: SQLConf): Unit = {
+    DataSourceUtils.checkUuidWrite(format.toString, schema, conf, Some(format.getClass))
+    checkEmptySchema(format.toString, schema, conf)
+  }
+
+  private def checkEmptySchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
     val shouldAllowEmptySchema = conf.getConf(SQLConf.ALLOW_EMPTY_SCHEMAS_FOR_WRITES)
     def hasEmptySchema(schema: StructType): Boolean = {
       schema.isEmpty || schema.exists {

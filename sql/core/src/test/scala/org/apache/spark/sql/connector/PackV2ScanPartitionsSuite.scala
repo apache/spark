@@ -26,7 +26,7 @@ import org.apache.spark.paths.SparkPath
 import org.apache.spark.sql.{DataFrame, DynamicPartitionPruningV2CatalystFilterSuiteAEOff, DynamicPartitionPruningV2CatalystFilterSuiteAEOn, DynamicPartitionPruningV2FilterSuiteAEOff, DynamicPartitionPruningV2FilterSuiteAEOn, DynamicPartitionPruningV2SuiteAEOff, DynamicPartitionPruningV2SuiteAEOn, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight}
-import org.apache.spark.sql.catalyst.plans.physical.{KeyedPartitioning, PartitioningCollection}
+import org.apache.spark.sql.catalyst.plans.physical.{KeyedPartitioning, PartitioningCollection, SinglePartition}
 import org.apache.spark.sql.connector.catalog.Column
 import org.apache.spark.sql.connector.expressions.Expressions.identity
 import org.apache.spark.sql.connector.expressions.Transform
@@ -36,7 +36,7 @@ import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, AQEShuf
 import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.datasources.{FilePartition, PartitionedFile}
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, PackScanPartitionsExec, PackV2ScanPartitions, V2ScanPartitionPacking}
-import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, EnsureRequirements, ShuffleExchangeExec, ValidateRequirements}
+import org.apache.spark.sql.execution.exchange.{BroadcastExchangeLike, EnsureRequirements, ORDERED_LIMIT, ShuffleExchangeExec, ValidateRequirements}
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.functions.{broadcast, max, monotonically_increasing_id, rand}
 import org.apache.spark.sql.internal.SQLConf
@@ -245,6 +245,17 @@ class PackV2ScanPartitionsSuite extends KeyGroupedPartitioningSuiteBase {
         assert(collect(plan) { case s: SortExec => s }.isEmpty, plan.treeString)
         assert(packNodes(plan).size === (if (packing) 1 else 0))
       }
+    }
+  }
+
+  test("SPARK-61296: an ordered limit shuffle does not pack scan partitions") {
+    createSplits(splits = 3)
+    withSQLConf(enabled -> "true", SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      val child = spark.table(s"testcat.ns.$items").queryExecution.sparkPlan
+      val ordered = ShuffleExchangeExec(SinglePartition, child, ORDERED_LIMIT)
+      assert(packNodes(PackV2ScanPartitions(ordered)).isEmpty)
+      val ordinary = ShuffleExchangeExec(SinglePartition, child)
+      assert(packNodes(PackV2ScanPartitions(ordinary)).nonEmpty)
     }
   }
 

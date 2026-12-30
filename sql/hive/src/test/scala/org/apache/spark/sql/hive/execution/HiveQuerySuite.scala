@@ -1672,8 +1672,8 @@ class HiveQuerySuite extends HiveComparisonTest with QueryTest with BeforeAndAft
     withTable("t") {
       // Use transitive=false as it should be good enough to test the Ivy support
       // in Hive ADD JAR
-      sql(s"ADD JAR ivy://org.apache.hive.hcatalog:hive-hcatalog-core:$hiveVersion" +
-        "?transitive=false")
+      sql("ADD JAR " + withAdditionalRemoteRepos(
+        s"ivy://org.apache.hive.hcatalog:hive-hcatalog-core:$hiveVersion?transitive=false"))
       sql(
         """CREATE TABLE t(a string, b string)
           |ROW FORMAT SERDE 'org.apache.hive.hcatalog.data.JsonSerDe'""".stripMargin)

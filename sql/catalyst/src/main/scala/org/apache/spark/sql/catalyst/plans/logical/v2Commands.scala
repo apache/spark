@@ -41,7 +41,7 @@ import org.apache.spark.sql.errors.DataTypeErrors.toSQLType
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructType, UpCastRule}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -163,9 +163,10 @@ trait V2WriteCommand
         val inType = CharVarcharUtils.getRawTypeWithNullability(inAttr).getOrElse(inAttr.dataType)
         val outType =
           CharVarcharUtils.getRawTypeWithNullability(outAttr).getOrElse(outAttr.dataType)
-        // names and types must match, nullability must be compatible
+        // names and types must match, nullability must be compatible, also in an OBJECT, where the
+        // optimizer can make an attribute NOT NULL
         inAttr.name == outAttr.name &&
-          DataType.equalsIgnoreCompatibleNullability(inType, outType) &&
+          UpCastRule.onlyWidensNullability(inType, outType) &&
           (outAttr.nullable || !inAttr.nullable)
     }
   }
@@ -1876,6 +1877,37 @@ case class DropFunction(
 }
 
 /**
+ * The logical plan of CREATE PROCEDURE. Parameter metadata contains mode, default, and comment;
+ * codeLiteral retains the original validated SQL body. Only invoker rights are supported.
+ */
+case class CreateProcedure(
+    child: LogicalPlan,
+    paramText: Option[String],
+    paramSchema: Option[StructType],
+    codeLiteral: Option[String],
+    comment: Option[String],
+    collation: Option[String],
+    isDeterministic: Option[Boolean],
+    language: RoutineLanguage,
+    ignoreIfExists: Boolean,
+    replace: Boolean) extends UnaryCommand {
+  override protected def withNewChildInternal(newChild: LogicalPlan): CreateProcedure =
+    copy(child = newChild)
+}
+
+/**
+ * The logical plan of the DROP PROCEDURE command.
+ *
+ * Note: analysis and execution of stored procedures are not implemented yet.
+ */
+case class DropProcedure(
+    child: LogicalPlan,
+    ifExists: Boolean) extends UnaryCommand {
+  override protected def withNewChildInternal(newChild: LogicalPlan): DropProcedure =
+    copy(child = newChild)
+}
+
+/**
  * The logical plan of the SHOW FUNCTIONS command.
  */
 case class ShowFunctions(
@@ -2437,15 +2469,48 @@ case class TableSpec(
 
 /**
  * The logical plan of the DECLARE [OR REPLACE] TEMPORARY VARIABLE command.
+ *
+ * @param isTypeInferred whether the variable has no declared type, but gets the one of its default
  */
 case class CreateVariable(
     names: Seq[LogicalPlan],
     defaultExpr: DefaultValueExpression,
-    replace: Boolean) extends Command with SupportsSubquery {
+    replace: Boolean,
+    isTypeInferred: Boolean) extends Command with SupportsSubquery {
   override def children: Seq[LogicalPlan] = names
+  override protected def stringArgs: Iterator[Any] = Iterator(names, defaultExpr, replace)
+
+  /**
+   * The type of the variables. A declared type is used as it is.
+   *
+   * The type comes from the analyzed default. The optimizer can remove its cast to the declared
+   * type if that only changes nullability, for example `CAST(array(rand()) AS ARRAY<DOUBLE>)`.
+   */
+  def variableType: DataType = {
+    val dataType = defaultExpr.analyzedChild.getOrElse(defaultExpr.child).dataType
+    if (isTypeInferred) CreateVariable.inferredType(dataType) else dataType
+  }
+
   override def withNewChildrenInternal(newChildren: IndexedSeq[LogicalPlan]): LogicalPlan = {
     assert(newChildren.size == names.size, "Incorrect number of children")
     copy(names = newChildren)
+  }
+}
+
+object CreateVariable {
+  /**
+   * The type of a variable that has no declared type, but gets the one of a value. Unless
+   * spark.sql.legacy.keepNestedNotNullInInferredVariableType is true, all fields, array elements
+   * and map values are nullable: that this value has no NULL there does not mean that a value
+   * assigned later has none. If it is true, the type of the value is kept with its NOT NULL
+   * positions, and assigning a NULL to one of them fails.
+   */
+  def inferredType(valueType: DataType): DataType = {
+    if (SQLConf.get.getConf(SQLConf.LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE)) {
+      valueType
+    } else {
+      valueType.asNullable
+    }
   }
 }
 
@@ -2564,7 +2629,7 @@ case class Call(
 
     args.zip(params).zipWithIndex.collectFirst {
       case ((arg, param), idx)
-          if !DataType.equalsIgnoreCompatibleNullability(arg.dataType, param.dataType) =>
+          if !UpCastRule.onlyWidensNullability(arg.dataType, param.dataType) =>
         DataTypeMismatch(
           errorSubClass = "UNEXPECTED_INPUT_TYPE",
           messageParameters = Map(

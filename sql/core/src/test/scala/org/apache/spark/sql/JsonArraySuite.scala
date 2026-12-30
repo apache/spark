@@ -57,7 +57,9 @@ import org.apache.spark.sql.types.{
   GeometryType,
   IntegerType,
   MapType,
+  SqlObjectType,
   StringType,
+  StructField,
   StructType,
   VarcharType
 }
@@ -1827,16 +1829,26 @@ class JsonArraySuite extends QueryTest with SharedSparkSession {
   test("a spatial-typed element is rejected at analysis") {
     // GEOMETRY / GEOGRAPHY are AtomicTypes that JacksonUtils.verifyType accepts but
     // JacksonGenerator cannot serialize, so JSON_ARRAY rejects them up front, not at runtime.
-    Seq(GeometryType(4326), GeographyType(4326)).foreach { dt =>
-      val expr = JsonArray(
-        Seq(Literal.create(null, dt)), Seq(false), Seq(false),
-        JsonConstructorNullBehavior.Absent, StringType)
-      expr.checkInputDataTypes() match {
-        case DataTypeMismatch(errorSubClass, _) =>
-          assert(errorSubClass == "CANNOT_CONVERT_TO_JSON", s"for $dt")
-        case other => fail(s"expected DataTypeMismatch for $dt, got $other")
+    Seq(
+      GeometryType(4326),
+      GeographyType(4326),
+      SqlObjectType(Array(StructField("g", GeometryType(4326)))),
+      SqlObjectType(Array(StructField("g", GeographyType(4326)))),
+      SqlObjectType(
+        Array(StructField("nested", SqlObjectType(Array(StructField("g", GeometryType(4326))))))))
+      .foreach { dt =>
+        val expr = JsonArray(
+          Seq(Literal.create(null, dt)),
+          Seq(false),
+          Seq(false),
+          JsonConstructorNullBehavior.Absent,
+          StringType)
+        expr.checkInputDataTypes() match {
+          case DataTypeMismatch(errorSubClass, _) =>
+            assert(errorSubClass == "CANNOT_CONVERT_TO_JSON", s"for $dt")
+          case other => fail(s"expected DataTypeMismatch for $dt, got $other")
+        }
       }
-    }
   }
 
   test("a spatial type is accepted when it appears only as a map key") {

@@ -21,12 +21,15 @@ import java.util.UUID
 
 import scala.util.{Random, Try}
 
+import org.apache.avro.{LogicalTypes, Schema, SchemaCompatibility}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.SparkUnsupportedOperationException
+import org.apache.spark.sql.avro.{AvroSerializer, SchemaConverters}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
 import org.apache.spark.sql.execution.streaming.state.StateStoreTestsHelper.newDir
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
@@ -230,6 +233,49 @@ class StateSchemaCompatibilityCheckerSuite extends SharedSparkSession {
     verifySuccess(longKeySchema, longValueSchema, longKeySchema, longValueSchema)
     verifySuccess(
       keySchema65535Bytes, valueSchema65535Bytes, keySchema65535Bytes, valueSchema65535Bytes)
+  }
+
+  test("UUID state uses a distinct Avro fixed type, not bytes or string") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      def schema(dt: DataType): StructType = new StructType()
+        .add("id", dt)
+        .add("ids", ArrayType(dt))
+      val sql = schema(UuidType)
+      val avro = SchemaConverters.toAvroTypeWithDefaults(sql)
+      val parsed = new Schema.Parser().parse(avro.toString)
+      val uuid = parsed.getField("id").schema().getTypes.get(1)
+      assert(uuid.getType === Schema.Type.FIXED)
+      assert(uuid.getFullName === "org.apache.spark.sql.streaming.state.UUID")
+      assert(uuid.getFixedSize === 16)
+      assert(uuid.getLogicalType === LogicalTypes.uuid())
+      assert(parsed === avro)
+      Seq(BinaryType, StringType).foreach { dt =>
+        val other = SchemaConverters.toAvroTypeWithDefaults(schema(dt))
+        Seq((avro, other), (other, avro)).foreach { case (reader, writer) =>
+          assert(SchemaCompatibility.checkReaderWriterCompatibility(reader, writer).getType ===
+            SchemaCompatibility.SchemaCompatibilityType.INCOMPATIBLE)
+        }
+      }
+      // Ordinary Avro inference and writing are independent of the state codec.
+      assert(SchemaConverters.toSqlType(uuid).dataType === BinaryType)
+      val error = intercept[Exception] {
+        new AvroSerializer(sql, avro, nullable = false)
+      }
+      assert(error.getMessage.contains(s"Cannot convert SQL type ${sql.sql} to Avro type"))
+    }
+  }
+
+  test("a FILE in a state schema has the Avro schema of the struct of its fields") {
+    def schema(fileType: DataType): StructType = new StructType()
+      .add("k", IntegerType)
+      .add("f", fileType)
+      .add("s", new StructType().add("g", fileType))
+      .add("a", ArrayType(fileType))
+      .add("m", MapType(StringType, fileType))
+    Seq(FileType(), FileType.external).foreach { fileType =>
+      assert(SchemaConverters.toAvroTypeWithDefaults(schema(fileType)) ===
+        SchemaConverters.toAvroTypeWithDefaults(schema(FileType.asStruct)))
+    }
   }
 
   test("SPARK-35602: checking for compatibility with schema version 1") {
