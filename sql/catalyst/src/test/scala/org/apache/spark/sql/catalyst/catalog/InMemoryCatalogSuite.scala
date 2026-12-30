@@ -22,6 +22,7 @@ import java.nio.file.Files
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.analysis.NoSuchFunctionException
 import org.apache.spark.sql.catalyst.dsl.expressions._
 
 /** Test suite for the [[InMemoryCatalog]]. */
@@ -32,6 +33,17 @@ class InMemoryCatalogSuite extends ExternalCatalogSuite {
     override val tableOutputFormat: String = "org.apache.park.SequenceFileOutputFormat"
     override val defaultProvider: String = "parquet"
     override def newEmptyCatalog(): ExternalCatalog = new InMemoryCatalog
+  }
+
+  test("getFunction reports a missing function after a stale existence response") {
+    withTempDir { dir =>
+      // Simulate an inconsistent existence response to exercise getFunction's missing-entry path.
+      val catalog = new InMemoryCatalog {
+        override def functionExists(db: String, funcName: String): Boolean = true
+      }
+      catalog.createDatabase(CatalogDatabase("db", "", dir.toURI, Map.empty), false)
+      intercept[NoSuchFunctionException] { catalog.getFunction("db", "missing") }
+    }
   }
 
   test("createDatabase throws UNABLE_TO_CREATE_DATABASE_DIRECTORY when mkdirs fails") {

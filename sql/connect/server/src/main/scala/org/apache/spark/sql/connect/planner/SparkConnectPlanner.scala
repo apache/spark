@@ -45,6 +45,7 @@ import org.apache.spark.resource.{ExecutorResourceRequest, ResourceProfile, Task
 import org.apache.spark.sql.{AnalysisException, Column, Encoders, ForeachWriter, Row}
 import org.apache.spark.sql.catalyst.{expressions, AliasIdentifier, FunctionIdentifier, InternalRow, QueryPlanningTracker}
 import org.apache.spark.sql.catalyst.analysis.{ChangelogContextUtils, FunctionRegistry, GlobalTempView, LocalTempView, MultiAlias, NamedStreamingRelation, RelationChanges, UnresolvedAlias, UnresolvedAttribute, UnresolvedDataFrameStar, UnresolvedDeduplicate, UnresolvedDeserializer, UnresolvedExtractValue, UnresolvedFunction, UnresolvedOrdinal, UnresolvedPlanId, UnresolvedRegex, UnresolvedRelation, UnresolvedStar, UnresolvedStarWithColumns, UnresolvedStarWithColumnsRenames, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTranspose}
+import org.apache.spark.sql.catalyst.analysis.CallAnalysis
 import org.apache.spark.sql.catalyst.encoders.{encoderFor, AgnosticEncoder, ExpressionEncoder, RowEncoder}
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{ProductEncoder, RowEncoder => AgnosticRowEncoder, StringEncoder, UnboundRowEncoder}
 import org.apache.spark.sql.catalyst.expressions._
@@ -56,7 +57,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendColumns, Assignment, B
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.types.ops.UuidTypeOps
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.classic.{Catalog, DataFrameWriter, Dataset, MergeIntoWriter, RelationalGroupedDataset, SparkSession, TypedAggUtils, UserDefinedFunctionUtils}
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.connect.client.arrow.ArrowSerializer
@@ -80,6 +82,7 @@ import org.apache.spark.sql.execution.stat.StatFunctions
 import org.apache.spark.sql.execution.streaming.operators.stateful.flatmapgroupswithstate.GroupStateImpl.groupStateTimeoutFromString
 import org.apache.spark.sql.execution.streaming.runtime.StreamingQueryWrapper
 import org.apache.spark.sql.expressions.{Aggregator, ReduceAggregator, SparkUserDefinedFunction, UserDefinedAggregator, UserDefinedFunction}
+import org.apache.spark.sql.pipelines.graph.FlowAnalysis
 import org.apache.spark.sql.streaming.{GroupStateTimeout, OutputMode, StatefulProcessor, StatefulProcessorWithInitialState, StreamingQuery, StreamingQueryListener, StreamingQueryProgress, Trigger}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.{ArrowUtils, CaseInsensitiveStringMap}
@@ -88,13 +91,33 @@ import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 
-class SparkConnectPlanner(
+object SparkConnectPlanner {
+
+  /**
+   * Context for transforming the relation returned by a pipeline flow during its analysis.
+   *
+   * The reads in each transformed relation are resolved with `resolveReads` before transforming
+   * its parent, so transformations that analyze their inputs do so against the pipeline. SQL with
+   * references is parsed as a CTE instead of being executed, and cached remote relations are
+   * transformed to their plans in `cachedRelations` as they were when the flow was defined.
+   */
+  private case class PipelineFlowContext(
+      resolveReads: LogicalPlan => LogicalPlan,
+      cachedRelations: Map[String, LogicalPlan])
+}
+
+class SparkConnectPlanner private (
     val sessionHolder: SessionHolder,
-    val executeHolderOpt: Option[ExecuteHolder] = None)
+    val executeHolderOpt: Option[ExecuteHolder],
+    private val pipelineFlow: Option[SparkConnectPlanner.PipelineFlowContext])
     extends Logging {
 
+  def this(sessionHolder: SessionHolder, executeHolderOpt: Option[ExecuteHolder] = None) = {
+    this(sessionHolder, executeHolderOpt, None)
+  }
+
   def this(executeHolder: ExecuteHolder) = {
-    this(executeHolder.sessionHolder, Some(executeHolder))
+    this(executeHolder.sessionHolder, Some(executeHolder), None)
   }
 
   if (!executeHolderOpt.forall { e => e.sessionHolder == sessionHolder }) {
@@ -144,7 +167,25 @@ class SparkConnectPlanner(
    */
   @DeveloperApi
   def transformRelation(rel: proto.Relation, cachePlan: Boolean): LogicalPlan = {
-    val plan = sessionHolder.usePlanCache(rel, cachePlan) { rel =>
+    relationDepth += 1
+    try transformRelationAtDepth(rel, cachePlan)
+    finally relationDepth -= 1
+  }
+
+  // How many relations are being transformed: 1 while the root relation of a request is, more
+  // while an input of a relation is.
+  private var relationDepth = 0
+
+  /** Transforms the relations of `f` as the root relations of their own requests. */
+  private def asRootRelations[T](f: => T): T = {
+    val outerDepth = relationDepth
+    relationDepth = 0
+    try f
+    finally relationDepth = outerDepth
+  }
+
+  private def transformRelationAtDepth(rel: proto.Relation, cachePlan: Boolean): LogicalPlan = {
+    val transformUncached: proto.Relation => LogicalPlan = { rel =>
       val plan = rel.getRelTypeCase match {
         // DataFrame API
         case proto.Relation.RelTypeCase.SHOW_STRING => transformShowString(rel.getShowString)
@@ -248,6 +289,12 @@ class SparkConnectPlanner(
       }
       plan
     }
+    val plan = pipelineFlow match {
+      // The reads of a pipeline flow's relation are resolved against the pipeline, so its plans
+      // neither come from nor go into the plan cache, which is shared by the session.
+      case Some(flow) => flow.resolveReads(transformUncached(rel))
+      case None => usePlanCacheUnlessCallsStaged(rel, cachePlan)(transformUncached)
+    }
 
     if (executeHolderOpt.isDefined) {
       plan.foreachWithSubqueriesAndPruning(_.containsPattern(TreePattern.COLLECT_METRICS)) {
@@ -265,25 +312,59 @@ class SparkConnectPlanner(
   }
 
   /**
-   * Whether [[transformSqlWithRefs]] builds an unresolved plan instead of executing the SQL. Set
-   * only by [[transformPipelineFlowRelation]].
+   * Under `CallAnalysis.withoutExecution`, as for a Spark Connect EXPLAIN or PERSIST request,
+   * transforming a relation stages a CALL instead of running it. A plan for which a CALL was
+   * staged is not cached, so a later execution of the relation runs the CALL. Other plans are
+   * cached as usual, so the SQL of a relation with references is not executed again. A plan from
+   * the cache may have been transformed without staging, so its CALLs are staged in a copy.
    */
-  private var deferSqlWithRefs = false
+  private def usePlanCacheUnlessCallsStaged(rel: proto.Relation, cachePlan: Boolean)(
+      transform: proto.Relation => LogicalPlan): LogicalPlan = {
+    if (!CallAnalysis.executionSuppressed) {
+      sessionHolder.usePlanCache(rel, cachePlan)(transform)
+    } else {
+      var transformed = false
+      var stagedCall = false
+      val plan = sessionHolder.usePlanCache(rel, cachePlan = false) { rel =>
+        val (plan, staged) = CallAnalysis.trackingStagedCalls(transform(rel))
+        transformed = true
+        stagedCall = staged
+        plan.get
+      }
+      if (!transformed) CallAnalysis.stageCalls(plan)
+      else if (cachePlan && !stagedCall) sessionHolder.usePlanCache(rel, cachePlan)(_ => plan)
+      else plan
+    }
+  }
 
   /**
-   * Transforms the relation that a pipeline flow returns. Unlike [[transformRelation]],
-   * [[transformSqlWithRefs]] does not execute a valid SQL-with-references [[proto.WithRelations]]
-   * during this transformation: it parses the root SQL and binds each reference to its alias as a
-   * CTE relation. The flow analysis then resolves the pipeline datasets that the references read,
-   * and records them as inputs of the flow, as it does for a CTE in the SQL text.
+   * Returns a DataFrame of `input`, the plan of the input of a transformation that builds a
+   * DataFrame to compute its own plan. A CALL there would run as the root of that DataFrame,
+   * though it is nested under the transformation, so it fails with NESTED_CALL instead, as a CALL
+   * under another relation does.
    */
-  private def transformPipelineFlowRelation(rel: proto.Relation): LogicalPlan = {
-    deferSqlWithRefs = true
-    try {
-      transformRelation(rel)
-    } finally {
-      deferSqlWithRefs = false
+  private def inputDataFrame(input: LogicalPlan): Dataset[Row] =
+    CallAnalysis.asNestedInput(Dataset.ofRows(session, input))
+
+  /**
+   * Returns `input`, the plan of the input of a transformation that runs a query over its input,
+   * or caches it, when it is transformed. Fails if a pipeline flow's relation is transformed and
+   * `input` reads a table of the pipeline: while the flow is analyzed, the table is a placeholder
+   * without data, so the query would compute its result, such as the values of a pivot or an
+   * inferred schema, from no data, and a cached input would outlive the analysis.
+   */
+  private def queriedInput(
+      input: LogicalPlan,
+      subCondition: String,
+      parameters: Map[String, String] = Map.empty): LogicalPlan = {
+    if (pipelineFlow.isDefined) {
+      FlowAnalysis.pipelineTableRead(input).foreach { table =>
+        throw new AnalysisException(
+          s"PIPELINE_DATASET_QUERIED_DURING_FLOW_ANALYSIS.$subCondition",
+          parameters + ("datasetIdentifier" -> table.quotedString))
+      }
     }
+    input
   }
 
   private def transformRelationPlugin(extension: ProtoAny): LogicalPlan = {
@@ -364,8 +445,8 @@ class SparkConnectPlanner(
   }
 
   private def transformShowString(rel: proto.ShowString): LogicalPlan = {
-    val showString = Dataset
-      .ofRows(session, transformRelation(rel.getInput))
+    val showString = inputDataFrame(
+      queriedInput(transformRelation(rel.getInput), "QUERY", Map("operation" -> "showString")))
       .showString(rel.getNumRows, rel.getTruncate, rel.getVertical)
     LocalRelation.fromProduct(
       output = AttributeReference("show_string", StringType, false)() :: Nil,
@@ -373,8 +454,8 @@ class SparkConnectPlanner(
   }
 
   private def transformHtmlString(rel: proto.HtmlString): LogicalPlan = {
-    val htmlString = Dataset
-      .ofRows(session, transformRelation(rel.getInput))
+    val htmlString = inputDataFrame(
+      queriedInput(transformRelation(rel.getInput), "QUERY", Map("operation" -> "htmlString")))
       .htmlString(rel.getNumRows, rel.getTruncate)
     LocalRelation.fromProduct(
       output = AttributeReference("html_string", StringType, false)() :: Nil,
@@ -383,7 +464,7 @@ class SparkConnectPlanner(
 
   private def transformSql(sql: proto.SQL): LogicalPlan = {
     val parameterContext = buildParameterContext(sql)
-    parameterContext match {
+    val plan = parameterContext match {
       case Some(ctx) =>
         // Use parsePlanWithParameters for proper position mapping
         parser.parsePlanWithParameters(sql.getQuery, ctx)
@@ -391,6 +472,10 @@ class SparkConnectPlanner(
         // No parameters - use regular parsing
         parser.parsePlan(sql.getQuery)
     }
+    // Under `CallAnalysis.withoutExecution`, a CALL is staged where the SQL is parsed, so that a
+    // transform that analyzes it, as for a reference of a relation with references, accepts a
+    // CALL that is not the root of its plan, as EXPLAIN does.
+    if (CallAnalysis.executionSuppressed) CallAnalysis.stageCalls(plan) else plan
   }
 
   /**
@@ -436,7 +521,7 @@ class SparkConnectPlanner(
     if (!isValidSQLWithRefs(query)) {
       throw InvalidInputErrors.invalidSQLWithReferences(query)
     }
-    if (deferSqlWithRefs) {
+    if (pipelineFlow.isDefined) {
       val cteRelations = query.getReferencesList.asScala.map { ref =>
         val alias = ref.getSubqueryAlias.getAlias
         UnresolvedCTERelation(
@@ -467,7 +552,8 @@ class SparkConnectPlanner(
    */
   private def transformSample(rel: proto.Sample): LogicalPlan = {
     val plan = if (rel.getDeterministicOrder) {
-      val input = Dataset.ofRows(session, transformRelation(rel.getInput))
+      val inputPlan = transformRelation(rel.getInput)
+      val input = inputDataFrame(inputPlan)
 
       // It is possible that the underlying dataframe doesn't guarantee the ordering of rows in its
       // constituent partitions each time a split is materialized which could result in
@@ -480,6 +566,8 @@ class SparkConnectPlanner(
       if (sortOrder.nonEmpty) {
         Sort(sortOrder, global = false, input.logicalPlan)
       } else {
+        // Without an orderable column, the input is cached to make its order deterministic.
+        queriedInput(inputPlan, "SAMPLE_WITHOUT_ORDERABLE_COLUMN")
         input.cache()
         input.logicalPlan
       }
@@ -519,7 +607,7 @@ class SparkConnectPlanner(
       throw InvalidInputErrors.naFillValuesLengthMismatch()
     }
 
-    val dataset = Dataset.ofRows(session, transformRelation(rel.getInput))
+    val dataset = inputDataFrame(transformRelation(rel.getInput))
 
     val cols = rel.getColsList.asScala.toArray
     val values = rel.getValuesList.asScala.toArray
@@ -537,7 +625,7 @@ class SparkConnectPlanner(
   }
 
   private def transformNADrop(rel: proto.NADrop): LogicalPlan = {
-    val dataset = Dataset.ofRows(session, transformRelation(rel.getInput))
+    val dataset = inputDataFrame(transformRelation(rel.getInput))
 
     val cols = rel.getColsList.asScala.toArray
 
@@ -562,43 +650,37 @@ class SparkConnectPlanner(
     }
 
     if (rel.getColsCount == 0) {
-      Dataset
-        .ofRows(session, transformRelation(rel.getInput))
-        .na
+      inputDataFrame(transformRelation(rel.getInput)).na
         .replace("*", replacement.toMap)
         .logicalPlan
     } else {
-      Dataset
-        .ofRows(session, transformRelation(rel.getInput))
-        .na
+      inputDataFrame(transformRelation(rel.getInput)).na
         .replace(rel.getColsList.asScala.toSeq, replacement.toMap)
         .logicalPlan
     }
   }
 
   private def transformStatSummary(rel: proto.StatSummary): LogicalPlan = {
-    Dataset
-      .ofRows(session, transformRelation(rel.getInput))
+    inputDataFrame(transformRelation(rel.getInput))
       .summary(rel.getStatisticsList.asScala.toSeq: _*)
       .logicalPlan
   }
 
   private def transformStatDescribe(rel: proto.StatDescribe): LogicalPlan = {
-    Dataset
-      .ofRows(session, transformRelation(rel.getInput))
+    inputDataFrame(transformRelation(rel.getInput))
       .describe(rel.getColsList.asScala.toSeq: _*)
       .logicalPlan
   }
 
   private def transformStatCov(rel: proto.StatCov): LogicalPlan = {
-    val df = Dataset.ofRows(session, transformRelation(rel.getInput))
+    val df = inputDataFrame(transformRelation(rel.getInput))
     StatFunctions
       .calculateCovImpl(df, Seq(rel.getCol1, rel.getCol2))
       .logicalPlan
   }
 
   private def transformStatCorr(rel: proto.StatCorr): LogicalPlan = {
-    val df = Dataset.ofRows(session, transformRelation(rel.getInput))
+    val df = inputDataFrame(transformRelation(rel.getInput))
     if (rel.hasMethod) {
       StatFunctions
         .calculateCorrImpl(df, Seq(rel.getCol1, rel.getCol2), rel.getMethod)
@@ -613,9 +695,11 @@ class SparkConnectPlanner(
   private def transformStatApproxQuantile(rel: proto.StatApproxQuantile): LogicalPlan = {
     val cols = rel.getColsList.asScala.toArray
     val probabilities = rel.getProbabilitiesList.asScala.map(_.doubleValue()).toArray
-    val approxQuantile = Dataset
-      .ofRows(session, transformRelation(rel.getInput))
-      .stat
+    val approxQuantile = inputDataFrame(
+      queriedInput(
+        transformRelation(rel.getInput),
+        "QUERY",
+        Map("operation" -> "approxQuantile"))).stat
       .approxQuantile(cols, probabilities, rel.getRelativeError)
     LocalRelation.fromProduct(
       output =
@@ -624,16 +708,16 @@ class SparkConnectPlanner(
   }
 
   private def transformStatCrosstab(rel: proto.StatCrosstab): LogicalPlan = {
-    Dataset
-      .ofRows(session, transformRelation(rel.getInput))
-      .stat
+    // A crosstab pivots without values.
+    inputDataFrame(
+      queriedInput(transformRelation(rel.getInput), "QUERY", Map("operation" -> "crosstab"))).stat
       .crosstab(rel.getCol1, rel.getCol2)
       .logicalPlan
   }
 
   private def transformStatFreqItems(rel: proto.StatFreqItems): LogicalPlan = {
     val cols = rel.getColsList.asScala.toSeq
-    val df = Dataset.ofRows(session, transformRelation(rel.getInput))
+    val df = inputDataFrame(transformRelation(rel.getInput))
     if (rel.hasSupport) {
       df.stat.freqItems(cols, rel.getSupport).logicalPlan
     } else {
@@ -650,9 +734,7 @@ class SparkConnectPlanner(
       (stratum, protoFraction.getFraction)
     }
 
-    Dataset
-      .ofRows(session, transformRelation(rel.getInput))
-      .stat
+    inputDataFrame(transformRelation(rel.getInput)).stat
       .sampleBy(
         col = Column(transformExpression(rel.getCol)),
         fractions = fractions.toMap,
@@ -664,8 +746,7 @@ class SparkConnectPlanner(
     val schema = transformDataType(rel.getSchema)
     assertPlan(schema.isInstanceOf[StructType])
 
-    Dataset
-      .ofRows(session, transformRelation(rel.getInput))
+    inputDataFrame(transformRelation(rel.getInput))
       .to(schema.asInstanceOf[StructType])
       .logicalPlan
   }
@@ -744,8 +825,7 @@ class SparkConnectPlanner(
         val cols =
           rel.getGroupingExpressionsList.asScala.toSeq.map(expr =>
             Column(transformExpression(expr)))
-        val group = Dataset
-          .ofRows(session, transformRelation(rel.getInput))
+        val group = inputDataFrame(transformRelation(rel.getInput))
           .groupBy(cols: _*)
 
         pythonUdf.evalType match {
@@ -951,11 +1031,9 @@ class SparkConnectPlanner(
           rel.getOtherGroupingExpressionsList.asScala.toSeq.map(expr =>
             Column(transformExpression(expr)))
 
-        val input = Dataset
-          .ofRows(session, transformRelation(rel.getInput))
+        val input = inputDataFrame(transformRelation(rel.getInput))
           .groupBy(inputCols: _*)
-        val other = Dataset
-          .ofRows(session, transformRelation(rel.getOther))
+        val other = inputDataFrame(transformRelation(rel.getOther))
           .groupBy(otherCols: _*)
 
         val pythonUdf = createUserDefinedPythonFunction(commonUdf)
@@ -1195,8 +1273,7 @@ class SparkConnectPlanner(
 
     val stateSchema = parseSchema(rel.getStateSchema)
 
-    Dataset
-      .ofRows(session, transformRelation(rel.getInput))
+    inputDataFrame(transformRelation(rel.getInput))
       .groupBy(cols: _*)
       .applyInPandasWithState(
         Column(pythonUdf),
@@ -1225,8 +1302,7 @@ class SparkConnectPlanner(
       val initialGroupingCols = rel.getInitialGroupingExpressionsList.asScala.toSeq.map(expr =>
         Column(transformExpression(expr)))
 
-      val initialStateDs = Dataset
-        .ofRows(session, transformRelation(rel.getInitialInput))
+      val initialStateDs = inputDataFrame(transformRelation(rel.getInitialInput))
         .groupBy(initialGroupingCols: _*)
 
       // Explicitly creating UDF on resolved column to avoid ambiguity of analysis on initial state
@@ -1326,9 +1402,9 @@ class SparkConnectPlanner(
   }
 
   private def transformCachedRemoteRelation(rel: proto.CachedRemoteRelation): LogicalPlan = {
-    sessionHolder
-      .getDataFrameOrThrow(rel.getRelationId)
-      .logicalPlan
+    pipelineFlow
+      .flatMap(_.cachedRelations.get(rel.getRelationId))
+      .getOrElse(sessionHolder.getDataFrameOrThrow(rel.getRelationId).logicalPlan)
   }
 
   private def transformWithColumnsRenamed(rel: proto.WithColumnsRenamed): LogicalPlan = {
@@ -1348,8 +1424,7 @@ class SparkConnectPlanner(
     } else {
       try {
         Some(
-          Dataset
-            .ofRows(session, child)
+          inputDataFrame(child)
             .withColumnsRenamed(colNames, newColNames)
             .logicalPlan)
       } catch {
@@ -1385,8 +1460,7 @@ class SparkConnectPlanner(
     } else {
       try {
         Some(
-          Dataset
-            .ofRows(session, child)
+          inputDataFrame(child)
             .withColumns(colNames, exprs.map(expr => Column(expr)), metadata)
             .logicalPlan)
       } catch {
@@ -1415,8 +1489,7 @@ class SparkConnectPlanner(
   }
 
   private def transformWithWatermark(rel: proto.WithWatermark): LogicalPlan = {
-    Dataset
-      .ofRows(session, transformRelation(rel.getInput))
+    inputDataFrame(transformRelation(rel.getInput))
       .withWatermark(rel.getEventTime, rel.getDelayThreshold)
       .logicalPlan
   }
@@ -1452,7 +1525,9 @@ class SparkConnectPlanner(
   }
 
   private def transformTranspose(rel: proto.Transpose): LogicalPlan = {
-    val child = transformRelation(rel.getInput)
+    // The analysis of a transpose collects its input to compute the output columns.
+    val child =
+      queriedInput(transformRelation(rel.getInput), "QUERY", Map("operation" -> "transpose"))
     val indices = rel.getIndexColumnsList.asScala.map(transformExpression).toSeq
 
     UnresolvedTranspose(indices = indices, child = child)
@@ -1743,11 +1818,13 @@ class SparkConnectPlanner(
       throw InvalidInputErrors.inputDataForLocalRelationNoSchema()
     }
 
-    // A FILE in uploaded data or in the requested schema needs the same flag as in a query.
-    if (!session.sessionState.conf.isFileTypeEnabled &&
-      (structType +: schemaOpt.toSeq).exists(_.existsRecursively(_.isInstanceOf[FileType]))) {
-      throw QueryCompilationErrors.unsupportedFileTypeError()
+    // Check both uploaded data and the requested schema before applying any projection.
+    val conf = session.sessionState.conf
+    (structType +: schemaOpt.toSeq).foreach { schema =>
+      TypeUtils.failIfFileTypeDisabled(schema, conf)
+      UuidTypeOps.checkArrowInput(schema, conf)
     }
+    schemaOpt.foreach(TypeUtils.failIfVectorTypeDisabled(_, conf))
 
     val attributes = DataTypeUtils.toAttributes(structType)
     val initialProjection = UnsafeProjection.create(attributes, attributes)
@@ -1766,7 +1843,8 @@ class SparkConnectPlanner(
             logicalPlan = logical.LocalRelation(
               normalizeLocalRelationType(structType).asInstanceOf[StructType]))
           .toDF(normalized.names.toImmutableArraySeq: _*)
-          .to(normalized)
+          // Arrow's time type carries a storage unit but loses Spark's fractional precision.
+          .to(normalized, allowTimePrecisionNarrowing = true)
           .logicalPlan
           .asInstanceOf[Project]
 
@@ -1893,8 +1971,8 @@ class SparkConnectPlanner(
   }
 
   private def transformParse(rel: proto.Parse): LogicalPlan = {
+    val localMap = CaseInsensitiveMap[String](rel.getOptionsMap.asScala.toMap)
     def dataFrameReader = {
-      val localMap = CaseInsensitiveMap[String](rel.getOptionsMap.asScala.toMap)
       val reader = session.read
       if (rel.hasSchema) {
         DataTypeProtoConverter.toCatalystType(rel.getSchema) match {
@@ -1905,9 +1983,21 @@ class SparkConnectPlanner(
       localMap.foreach { case (key, value) => reader.option(key, value) }
       reader
     }
+    lazy val input = if (!rel.hasSchema) {
+      // Without a schema, the schema is inferred from the input.
+      queriedInput(
+        transformRelation(rel.getInput),
+        "PARSE_WITHOUT_SCHEMA",
+        Map("format" -> rel.getFormat.name.stripPrefix("PARSE_FORMAT_")))
+    } else if (rel.getFormat == ParseFormat.PARSE_FORMAT_CSV &&
+      localMap.get("header").exists(_.trim.equalsIgnoreCase("true"))) {
+      // With a header, the header is read from the first line of the input.
+      queriedInput(transformRelation(rel.getInput), "PARSE_CSV_WITH_HEADER")
+    } else {
+      transformRelation(rel.getInput)
+    }
     def ds: Dataset[String] = {
-      val input = transformRelation(rel.getInput)
-      val df = Dataset.ofRows(session, input)
+      val df = inputDataFrame(input)
       val fields = df.schema.fields
       if (fields.length != 1) {
         throw QueryCompilationErrors.dataframeInputNotSingleColumnError(fields.length)
@@ -1918,7 +2008,7 @@ class SparkConnectPlanner(
       df.as(Encoders.STRING)
     }
 
-    rel.getFormat match {
+    val parsed = rel.getFormat match {
       case ParseFormat.PARSE_FORMAT_CSV =>
         dataFrameReader.csv(ds).queryExecution.analyzed
       case ParseFormat.PARSE_FORMAT_JSON =>
@@ -1927,6 +2017,8 @@ class SparkConnectPlanner(
         dataFrameReader.xml(ds).queryExecution.analyzed
       case other => throw InvalidInputErrors.invalidEnum(other)
     }
+    // Parsing wraps the input in an RDD, so the resulting plan no longer contains the input plan.
+    if (pipelineFlow.isDefined) FlowAnalysis.withPipelineTableRead(input, parsed) else parsed
   }
 
   private def transformFilter(rel: proto.Filter): LogicalPlan = {
@@ -2704,8 +2796,8 @@ class SparkConnectPlanner(
   }
 
   private def transformAsOfJoin(rel: proto.AsOfJoin): LogicalPlan = {
-    val left = Dataset.ofRows(session, transformRelation(rel.getLeft))
-    val right = Dataset.ofRows(session, transformRelation(rel.getRight))
+    val left = inputDataFrame(transformRelation(rel.getLeft))
+    val right = inputDataFrame(transformRelation(rel.getRight))
     val leftAsOf = Column(transformExpression(rel.getLeftAsOf))
     val rightAsOf = Column(transformExpression(rel.getRightAsOf))
     val joinType = rel.getJoinType
@@ -2760,8 +2852,8 @@ class SparkConnectPlanner(
     assertPlan(rel.getJoinType.nonEmpty, "NearestByJoin.join_type must be set")
     assertPlan(rel.getMode.nonEmpty, "NearestByJoin.mode must be set")
     assertPlan(rel.getDirection.nonEmpty, "NearestByJoin.direction must be set")
-    val left = Dataset.ofRows(session, transformRelation(rel.getLeft))
-    val right = Dataset.ofRows(session, transformRelation(rel.getRight))
+    val left = inputDataFrame(transformRelation(rel.getLeft))
+    val right = inputDataFrame(transformRelation(rel.getRight))
     val rankingExpression = Column(transformExpression(rel.getRankingExpression))
     left
       .nearestByJoin(
@@ -2825,7 +2917,7 @@ class SparkConnectPlanner(
   }
 
   private def transformDrop(rel: proto.Drop): LogicalPlan = {
-    var output = Dataset.ofRows(session, transformRelation(rel.getInput))
+    var output = inputDataFrame(transformRelation(rel.getInput))
     if (rel.getColumnsCount > 0) {
       val cols = rel.getColumnsList.asScala.toSeq.map(expr => Column(transformExpression(expr)))
       output = output.drop(cols.head, cols.tail: _*)
@@ -2913,7 +3005,9 @@ class SparkConnectPlanner(
           rel.getPivot.getValuesList.asScala.toSeq.map(transformLiteral)
         } else {
           RelationalGroupedDataset
-            .collectPivotValues(Dataset.ofRows(session, logicalPlan), Column(pivotExpr))
+            .collectPivotValues(
+              inputDataFrame(queriedInput(logicalPlan, "PIVOT_WITHOUT_VALUES")),
+              Column(pivotExpr))
             .map(expressions.Literal.apply)
         }
         logical.Pivot(
@@ -3141,11 +3235,21 @@ class SparkConnectPlanner(
   private def handlePipelineCommand(
       command: proto.PipelineCommand,
       responseObserver: StreamObserver[proto.ExecutePlanResponse]): Unit = {
+    // A flow's relation is transformed when the flow is analyzed, after this request completed,
+    // so it is transformed by a planner that is not bound to this request. The flow keeps the
+    // function below, so it refers to the session holder through a local value: referring to the
+    // field would capture this planner, and with it this request, for the lifetime of the flow.
+    val flowSessionHolder = sessionHolder
     val res = PipelinesHandler.handlePipelinesCommand(
       sessionHolder,
       command,
       responseObserver,
-      transformPipelineFlowRelation,
+      (rel, cachedRelations, resolveReads) =>
+        new SparkConnectPlanner(
+          flowSessionHolder,
+          None,
+          Some(SparkConnectPlanner.PipelineFlowContext(resolveReads, cachedRelations)))
+          .transformRelation(rel),
       transformExpression)
     executeHolder.eventsManager.postFinished()
     responseObserver.onNext(
@@ -3383,23 +3487,39 @@ class SparkConnectPlanner(
       throw InvalidInputErrors.invalidSQLWithReferences(query)
     }
 
-    // Eagerly execute commands of the provided SQL string, with given references.
+    // Eagerly execute commands of the provided SQL string, with given references. Under
+    // `CallAnalysis.withoutExecution`, as for EXPLAIN, a command or SQL script there runs as it
+    // does on execution, with its CALLs, and its result is reused like other results.
     val sql = query.getRoot.getSql
-    this.synchronized {
-      try {
-        query.getReferencesList.asScala.foreach { ref =>
-          Dataset
-            .ofRows(session, transformRelation(ref.getSubqueryAlias.getInput))
-            .createOrReplaceTempView(ref.getSubqueryAlias.getAlias)
+    CallAnalysis.stagingUnlessCommandRuns(deferCommands =>
+      this.synchronized {
+        try {
+          // A reference is the root of the DataFrame of its temporary view, so a CALL there runs.
+          // A command that builds the DataFrame is deferred like one of the root, so it runs once.
+          // Registering the view is not a command of the SQL, so it is not deferred.
+          asRootRelations {
+            query.getReferencesList.asScala.foreach { ref =>
+              val reference = deferCommands {
+                Dataset.ofRows(session, transformRelation(ref.getSubqueryAlias.getInput))
+              }
+              CallAnalysis.allowingCommands {
+                reference.createOrReplaceTempView(ref.getSubqueryAlias.getAlias)
+              }
+            }
+          }
+          // A CALL at the root of the SQL of a relation that is the input of another relation is
+          // nested under that relation, so it fails with NESTED_CALL instead of running here.
+          deferCommands {
+            if (relationDepth > 1) CallAnalysis.asNestedInput(executeSQL(sql, tracker))
+            else executeSQL(sql, tracker)
+          }
+        } finally {
+          // drop all temporary views
+          query.getReferencesList.asScala.foreach { ref =>
+            session.catalog.dropTempView(ref.getSubqueryAlias.getAlias)
+          }
         }
-        executeSQL(sql, tracker)
-      } finally {
-        // drop all temporary views
-        query.getReferencesList.asScala.foreach { ref =>
-          session.catalog.dropTempView(ref.getSubqueryAlias.getAlias)
-        }
-      }
-    }
+      })
   }
 
   private def executeSQL(
@@ -4213,9 +4333,18 @@ class SparkConnectPlanner(
   private def handleCheckpointCommand(
       checkpointCommand: CheckpointCommand,
       responseObserver: StreamObserver[proto.ExecutePlanResponse]): Unit = {
+    def dataFrameAlreadyExists(dfId: String): InvalidPlanInput =
+      InvalidPlanInput(
+        "CONNECT_INVALID_PLAN.DATAFRAME_ALREADY_EXISTS",
+        Map("dfId" -> dfId, "sessionId" -> sessionId))
+
     val dfId = if (checkpointCommand.hasRelationId) {
       if (checkpointCommand.getRelationId.isEmpty) {
         throw InvalidPlanInput("CONNECT_INVALID_PLAN.CHECKPOINT_RELATION_ID_EMPTY", Map.empty)
+      }
+      // Reject an ID in use before running the checkpoint, which can be expensive.
+      if (sessionHolder.dataFrameCache.containsKey(checkpointCommand.getRelationId)) {
+        throw dataFrameAlreadyExists(checkpointCommand.getRelationId)
       }
       checkpointCommand.getRelationId
     } else {
@@ -4237,10 +4366,9 @@ class SparkConnectPlanner(
     }
 
     logInfo(log"Caching DataFrame with id ${MDC(DATAFRAME_ID, dfId)}")
+    // Another request can have cached the same ID while the checkpoint was running.
     if (sessionHolder.dataFrameCache.putIfAbsent(dfId, checkpointed) != null) {
-      throw InvalidPlanInput(
-        "CONNECT_INVALID_PLAN.DATAFRAME_ALREADY_EXISTS",
-        Map("dfId" -> dfId, "sessionId" -> sessionId))
+      throw dataFrameAlreadyExists(dfId)
     }
 
     executeHolder.eventsManager.postFinished()

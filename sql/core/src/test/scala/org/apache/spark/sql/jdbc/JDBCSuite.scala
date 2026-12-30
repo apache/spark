@@ -47,6 +47,7 @@ import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression =>
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Sum}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, Predicate}
 import org.apache.spark.sql.execution.{DataSourceScanExec, ExtendedMode, FilterExec, ProjectExec}
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.command.{ExplainCommand, ShowCreateTableCommand}
 import org.apache.spark.sql.execution.datasources.{LogicalRelation, LogicalRelationWithTable}
 import org.apache.spark.sql.execution.datasources.jdbc.{JDBCOptions, JDBCPartition, JDBCRDD, JDBCRelation, JdbcUtils}
@@ -1441,6 +1442,35 @@ class JDBCSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-63225: a CAST to a collated string is not pushed down with Spark's type name") {
+    def compileCast(url: String, to: DataType, from: DataType = StringType): Option[String] =
+      JdbcDialects.get(url).compileExpression(new V2Cast(FieldReference("c"), from, to))
+    val collated = Seq(StringType("UTF8_LCASE"), StringType("UNICODE_CI"))
+    Seq("jdbc:", "jdbc:sqlserver://127.0.0.1/db", "jdbc:postgresql://127.0.0.1/db",
+        "jdbc:mysql://127.0.0.1/db", "jdbc:oracle://127.0.0.1/db", "jdbc:db2://127.0.0.1/db",
+        "jdbc:h2:mem:db").foreach { url =>
+      collated.foreach { to =>
+        assert(compileCast(url, to).isEmpty, s"$url $to")
+      }
+      assert(compileCast(url, StringType).isDefined, url)
+    }
+    assert(compileCast("jdbc:sqlserver://127.0.0.1/db", StringType) ===
+      Some("CAST(\"c\" AS NVARCHAR(MAX))"))
+    val postgres = "jdbc:postgresql://127.0.0.1/db"
+    assert(compileCast(postgres, ArrayType(collated.head), ArrayType(StringType)).isEmpty)
+    assert(compileCast(postgres, ArrayType(StringType), ArrayType(StringType)) ===
+      Some("CAST(\"c\" AS TEXT[])"))
+    val aggregated = new AggregatedDialect(
+      List(JdbcDialects.get("jdbc:databricks://127.0.0.1/db"), NoopDialect))
+    assert(aggregated.compileExpression(
+      new V2Cast(FieldReference("c"), StringType, collated.head)).isDefined)
+    // The remote side of the Databricks dialect is Spark SQL, which parses the type name.
+    collated.foreach { to =>
+      assert(compileCast("jdbc:databricks://127.0.0.1/db", to) ===
+        Some(s"CAST(`c` AS string collate ${to.collationName})"))
+    }
+  }
+
   test("SPARK-58372: fractional to integral cast pushdown is wrapped in the dialect truncating " +
     "function when needed") {
     val cast = new V2Cast(FieldReference("a"), DoubleType, IntegerType)
@@ -2077,7 +2107,7 @@ class JDBCSuite extends SharedSparkSession {
     val ex = intercept[SparkArithmeticException] {
       Decimal(largeInt, p, newScale)
     }
-    assert(ex.getCondition == "NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION")
+    assert(ex.getCondition == "NUMERIC_VALUE_OUT_OF_RANGE.WITH_ROUND_ATTEMPT")
 
     // Legacy config restores 28 integer digits via type mapping
     withSQLConf(SQLConf.LEGACY_ORACLE_NUMBER_MAPPING_ENABLED.key -> "true") {
@@ -3850,6 +3880,78 @@ class JDBCSuite extends SharedSparkSession {
         },
         condition = "HINT_UNSUPPORTED_FOR_JDBC_DIALECT",
         parameters = Map("jdbcDialect" -> dialect.getClass.getSimpleName))
+    }
+  }
+
+  private def withCharRetypeTable(f: => Unit): Unit = {
+    conn.prepareStatement("CREATE TABLE TEST.CHAR_RETYPE (ID INTEGER, C CHAR(5))").executeUpdate()
+    conn.prepareStatement("INSERT INTO TEST.CHAR_RETYPE VALUES (1, 'ab'), (2, 'abcde')")
+      .executeUpdate()
+    conn.commit()
+    try {
+      withTable("jc")(f)
+    } finally {
+      conn.prepareStatement("DROP TABLE TEST.CHAR_RETYPE").executeUpdate()
+      conn.commit()
+    }
+  }
+
+  private def createCharRetypeTable(): Unit = {
+    sql(
+      s"""
+        |CREATE TABLE jc
+        |USING org.apache.spark.sql.jdbc
+        |OPTIONS (url '$urlWithUserAndPass', dbtable 'TEST.CHAR_RETYPE')
+       """.stripMargin.replaceAll("\n", " "))
+  }
+
+  private val charVarcharAsString = Seq(
+    SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+    SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false")
+
+  private def readsCachedData(query: String): Boolean =
+    sql(query).queryExecution.withCachedData.exists(_.isInstanceOf[InMemoryRelation])
+
+  test("SPARK-62940: a V1 JDBC table stored with CHAR as STRING is read after a CHAR/VARCHAR " +
+    "typing change in a session that read it") {
+    withCharRetypeTable {
+      val rows = Seq(Row(1, "ab   "), Row(2, "abcde"))
+      withSQLConf(charVarcharAsString: _*) {
+        createCharRetypeTable()
+        val field =
+          spark.sessionState.catalog.getTableRawMetadata(TableIdentifier("jc")).schema("C")
+        assert(field.dataType === StringType)
+        assert(CharVarcharUtils.getRawType(field.metadata) === Some(CharType(5)))
+        sql("CACHE TABLE jc")
+        checkAnswer(sql("SELECT * FROM jc"), rows)
+      }
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        checkAnswer(sql("SELECT * FROM jc"), rows)
+        sql("REFRESH TABLE jc")
+      }
+    }
+  }
+
+  test("SPARK-62940: a cached V1 JDBC table uses its CACHE TABLE entry again after a " +
+    "CHAR/VARCHAR typing change and back") {
+    withCharRetypeTable {
+      val rows = Seq(Row(1, "ab   "), Row(2, "abcde"))
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        createCharRetypeTable()
+      }
+      withSQLConf(charVarcharAsString: _*) {
+        sql("CACHE TABLE jc")
+        assert(readsCachedData("SELECT * FROM jc"))
+      }
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        val df = sql("SELECT * FROM jc")
+        assert(df.schema("C").dataType === CharType(5))
+        checkAnswer(df, rows)
+      }
+      withSQLConf(charVarcharAsString: _*) {
+        assert(readsCachedData("SELECT * FROM jc"))
+        checkAnswer(sql("SELECT * FROM jc"), rows)
+      }
     }
   }
 

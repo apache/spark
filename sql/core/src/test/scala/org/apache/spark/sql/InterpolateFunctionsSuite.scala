@@ -344,8 +344,8 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
       // Two partitions of 2000 rows with unique times. a has a STRING value every 7 rows. A
       // spilled row is read into a buffer that the next row reuses. b is short on the rows where
       // a has a value and long on the other rows, so on a row where a is NULL, the bytes of b
-      // cover the place where the bytes of a were. The interpreted projection does not copy a
-      // UTF8_LCASE value, so in that mode only the copy in the frame keeps the value for FFILL.
+      // cover the place where the bytes of a were. Each value must survive the next rows, with
+      // and without code generation.
       val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
         "timestamp_seconds(id) AS ts",
         "IF(id % 7 = 0, concat('a', id), NULL) COLLATE UTF8_LCASE AS a",
@@ -526,6 +526,42 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
               |  (TIMESTAMP_NTZ '2026-01-01 00:20:00', 1e308D)
               |  AS t(ts, v)""".stripMargin),
         Seq(Row(-1e308), Row(0.0), Row(1e308)))
+    }
+  }
+
+  test("LINEAR fills the infinite value next to one infinite end, in both sort orders") {
+    withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
+      val infinity = "CAST('Infinity' AS DOUBLE)"
+      // The infinite value at the earlier time, then at the later time.
+      Seq(
+        (infinity, "5.0D", Double.PositiveInfinity, 5.0),
+        ("5.0D", infinity, 5.0, Double.PositiveInfinity)).foreach {
+        case (earlier, later, earlierValue, laterValue) =>
+          Seq("ASC", "DESC").foreach { order =>
+            checkAnswer(
+              sql(s"""SELECT ts, interpolate_linear(v) OVER (ORDER BY ts $order) FROM VALUES
+                     |  (TIMESTAMP_NTZ '2026-01-01 00:00:00', $earlier),
+                     |  (TIMESTAMP_NTZ '2026-01-01 00:10:00', NULL),
+                     |  (TIMESTAMP_NTZ '2026-01-01 00:20:00', $later)
+                     |  AS t(ts, v)""".stripMargin),
+              Seq(Row(ts(0), earlierValue), Row(ts(10), Double.PositiveInfinity),
+                Row(ts(20), laterValue)))
+          }
+      }
+    }
+  }
+
+  test("LINEAR keeps a DOUBLE fill between its ends when they are centuries apart") {
+    withSQLConf(SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> "true") {
+      // The times are more than 2^53 microseconds apart, so one microsecond before the later row
+      // the fraction rounds to 1.0, and the line from 1e20 to 1 would give 0.
+      checkAnswer(
+        sql("""SELECT interpolate_linear(v) OVER (ORDER BY ts) FROM VALUES
+              |  (TIMESTAMP_NTZ '0001-01-01 00:00:00', 1e20D),
+              |  (TIMESTAMP_NTZ '9999-12-30 23:59:59.999999', NULL),
+              |  (TIMESTAMP_NTZ '9999-12-31 00:00:00', 1.0D)
+              |  AS t(ts, v)""".stripMargin),
+        Seq(Row(1e20), Row(1.0), Row(1.0)))
     }
   }
 

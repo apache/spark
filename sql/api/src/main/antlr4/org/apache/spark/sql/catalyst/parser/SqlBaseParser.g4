@@ -66,11 +66,9 @@ options { tokenVocab = SqlBaseLexer; }
   public boolean file_type_enabled = false;
 
   /**
-   * When true, optional references (`x?`) are enabled: the parser gets a
-   * QUESTION_WITH_OPTIONAL_REFERENCES token for a `?` that directly follows a name, see
-   * `AbstractParser.markOptionalReferenceMarkers`.
+   * When true, the parser recognizes VECTOR in SQL type declarations.
    */
-  public boolean optional_references_enabled = false;
+  public boolean vector_type_enabled = false;
 
   /**
    * Checks if the next token after PIPE can start an operator pipe right side.
@@ -603,6 +601,11 @@ statement
         (RETURNS (dataType | TABLE LEFT_PAREN returnParams=colTypeList RIGHT_PAREN))?
         routineCharacteristics
         RETURN (query | expression)                                    #createUserDefinedFunction
+    | CREATE (OR REPLACE)? PROCEDURE (IF errorCapturingNot EXISTS)?
+        identifierReference LEFT_PAREN parameters=procedureParamList? RIGHT_PAREN
+        routineCharacteristics
+        (AS)? body=beginEndCompoundBlock                               #createProcedure
+    | DROP PROCEDURE (IF EXISTS)? identifierReference                  #dropProcedure
     | DROP TEMPORARY? FUNCTION (IF EXISTS)? identifierReference        #dropFunction
     | DECLARE (OR REPLACE)? variable?
         identifierReferences+=identifierReference
@@ -1703,6 +1706,11 @@ functionArgument
     | namedArgumentExpression
     ;
 
+// Kept out of `primaryExpression` so its generated method stays under the JIT size limit.
+functionArgumentOrder
+    : ORDER BY sortItem (COMMA sortItem)*
+    ;
+
 expressionSeq
     : expression (COMMA expression)*
     ;
@@ -1766,6 +1774,7 @@ primaryExpression
     | primaryExpression collateClause                                                      #collate
     | primaryExpression DOUBLE_COLON dataType                                                  #castByColon
     | STRUCT LEFT_PAREN (argument+=namedExpression (COMMA argument+=namedExpression)*)? RIGHT_PAREN #struct
+    | objectConstructorExpression                                                              #objectConstructor
     | FIRST LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                                  #first
     | ANY_VALUE LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                              #any_value
     | LAST LEFT_PAREN expression (IGNORE NULLS)? RIGHT_PAREN                                   #last
@@ -1796,7 +1805,7 @@ primaryExpression
     | LEFT_PAREN namedExpression (COMMA namedExpression)+ RIGHT_PAREN                          #rowConstructor
     | LEFT_PAREN query RIGHT_PAREN                                                             #subqueryExpression
     | functionName LEFT_PAREN (setQuantifier? argument+=functionArgument
-       (COMMA argument+=functionArgument)*)? RIGHT_PAREN
+       (COMMA argument+=functionArgument)* functionArgumentOrder?)? RIGHT_PAREN
        (WITHIN GROUP LEFT_PAREN ORDER BY sortItem (COMMA sortItem)* RIGHT_PAREN)?
        (FILTER LEFT_PAREN WHERE where=booleanExpression RIGHT_PAREN)?
        (nullsOption=(IGNORE | RESPECT) NULLS)? ( OVER windowSpec)?                             #functionCall
@@ -1830,6 +1839,13 @@ primaryExpression
 overlayExpression
     : OVERLAY LEFT_PAREN input=valueExpression PLACING replace=valueExpression
       FROM position=valueExpression (FOR length=valueExpression)? RIGHT_PAREN
+    ;
+
+// Kept out of `primaryExpression` so its generated method stays under the JIT size limit. The form
+// `OBJECT(name, value, ...)` and the empty `OBJECT()` are ordinary function calls.
+objectConstructorExpression
+    : OBJECT LEFT_PAREN values+=expression AS names+=errorCapturingIdentifier
+      (COMMA values+=expression AS names+=errorCapturingIdentifier)* RIGHT_PAREN
     ;
 
 // The behavior selected by a JSON_VALUE `... ON EMPTY` / `... ON ERROR` clause. NULL and ERROR are
@@ -1951,12 +1967,14 @@ jsonPathFirstPart
     : jsonPathIdentifier
     | jsonPathBracketedIdentifier
     | LEFT_BRACKET integerValue RIGHT_BRACKET
+    | LEFT_BRACKET ASTERISK RIGHT_BRACKET
     ;
 
 jsonPathParts
     : DOT jsonPathIdentifier
     | jsonPathBracketedIdentifier
     | LEFT_BRACKET integerValue RIGHT_BRACKET
+    | LEFT_BRACKET ASTERISK RIGHT_BRACKET
     | LEFT_BRACKET identifier RIGHT_BRACKET
     ;
 
@@ -1966,6 +1984,7 @@ literalType
     | TIMESTAMP | TIMESTAMP_LTZ | TIMESTAMP_NTZ
     | INTERVAL
     | BINARY_HEX
+    | UUID
     | unsupportedType=identifier
     ;
 
@@ -2077,6 +2096,7 @@ trivialPrimitiveType
     | BINARY
     | VOID
     | VARIANT
+    | UUID
     ;
 
 withLocalTimeZone
@@ -2097,6 +2117,9 @@ dataType
     : complex=ARRAY (LT dataType GT)?                           #complexDataType
     | complex=MAP (LT dataType COMMA dataType GT)?              #complexDataType
     | complex=STRUCT ((LT complexColTypeList? GT) | NEQ {((SqlBaseLexer) getTokenStream().getTokenSource()).decComplexTypeLevelCounter();})?       #complexDataType
+    | complex=OBJECT ((LT complexColTypeList? GT) | NEQ)        #complexDataType
+    | {vector_type_enabled}? VECTOR LEFT_PAREN dimension=integerValue COMMA
+        elementType=dataType RIGHT_PAREN                        #vectorDataType
     | primitiveType                                             #primitiveDataType
     ;
 
@@ -2234,6 +2257,21 @@ rightsClause
     : SQL SECURITY INVOKER
     | SQL SECURITY DEFINER
    ;
+
+procedureParamList
+    : procedureParam (COMMA procedureParam)*
+    ;
+
+procedureParam
+    : procedureParamMode? paramName=errorCapturingIdentifier dataType
+        (errorCapturingNot NULL)? defaultExpression? commentSpec?
+    ;
+
+procedureParamMode
+    : IN
+    | INOUT
+    | OUT
+    ;
 
 whenClause
     : WHEN condition=expression THEN result=expression
@@ -2681,6 +2719,7 @@ ansiNonReserved
     | INCREMENT
     | INDEX
     | INDEXES
+    | INOUT
     | INPATH
     | INPUT
     | INPUTFORMAT
@@ -2893,12 +2932,14 @@ ansiNonReserved
     | UPDATE
     | UPDATES
     | USE
+    | UUID
     | VALUE
     | VALUES
     | VARCHAR
     | VAR
     | VARIABLE
     | VARIANT
+    | VECTOR
     | VERSION
     | VIEW
     | VIEWS
@@ -3146,6 +3187,7 @@ nonReserved
     | INCREMENT
     | INDEX
     | INDEXES
+    | INOUT
     | INPATH
     | INPUT
     | INPUTFORMAT
@@ -3384,12 +3426,14 @@ nonReserved
     | UPDATES
     | USE
     | USER
+    | UUID
     | VALUE
     | VALUES
     | VARCHAR
     | VAR
     | VARIABLE
     | VARIANT
+    | VECTOR
     | VERSION
     | VIEW
     | VIEWS

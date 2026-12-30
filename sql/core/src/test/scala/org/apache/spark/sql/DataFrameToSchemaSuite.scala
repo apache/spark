@@ -19,6 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
@@ -364,5 +365,89 @@ class DataFrameToSchemaSuite extends SharedSparkSession {
       exception = e,
       condition = "NOT_NULL_CONSTRAINT_VIOLATION.MAP_VALUE",
       parameters = Map("columnPath" -> "`map`"))
+  }
+
+  test("SPARK-62184: OBJECT column with other field metadata and nullability") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      def objectType(dt: DataType, nullable: Boolean, comment: String): SqlObjectType =
+        SqlObjectType(Array(StructField("a", dt, nullable).withComment(comment)))
+      val df = sql("SELECT object('a', 1) AS o, array(object('a', 1)) AS l")
+      val target = objectType(IntegerType, nullable = true, "c")
+      val schema = new StructType()
+        .add("o", target, nullable = false)
+        .add("l", ArrayType(target, containsNull = false), nullable = false)
+      val result = df.to(schema)
+      assert(result.schema == schema)
+      checkAnswer(result, Row(Row(1), Seq(Row(1))))
+      // The new type also applies to a column that has the same attributes but another comment.
+      val other = objectType(IntegerType, nullable = true, "d")
+      checkAnswer(result.select("o").to(new StructType().add("o", other)), Row(Row(1)))
+
+      Seq(
+        result -> objectType(IntegerType, nullable = false, "c"),
+        df -> objectType(LongType, nullable = true, "c"),
+        df -> SqlObjectType(Array(StructField("b", IntegerType)))
+      ).foreach { case (input, rejected) =>
+        val e = intercept[SparkThrowable](input.to(new StructType().add("o", rejected)))
+        assert(e.getCondition == "INVALID_COLUMN_OR_FIELD_DATA_TYPE")
+      }
+    }
+  }
+
+  test("SPARK-62184: OBJECT values in other types, with and without codegen") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", LongType),
+      StructField("n", new StructType().add("x", ArrayType(LongType))).withComment("c")))
+    val schema = new StructType()
+      .add("o", objectType)
+      .add("m", MapType(StringType, objectType))
+      .add("s", new StructType().add("o", objectType))
+    Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+        val df = spark.range(2)
+          .selectExpr("object('a', id, 'n', named_struct('x', array(id))) AS v", "id")
+          .selectExpr("IF(id = 1, NULL, v) AS o", "map('k', v) AS m", "named_struct('o', v) AS s")
+        def value(id: Long): Row = Row(id, Row(Seq(id)))
+        checkAnswer(df.to(schema), Seq(
+          Row(value(0), Map("k" -> value(0)), Row(value(0))),
+          Row(null, Map("k" -> value(1)), Row(value(1)))))
+      }
+    }
+  }
+
+  test("SPARK-62184: OBJECT attributes keep the metadata that the schema does not overwrite") {
+    withTable("t") {
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        sql("CREATE TABLE t(c CHAR(5) COMMENT 'x') USING parquet")
+        sql("INSERT INTO t VALUES ('ab')")
+        val df = sql("SELECT object('c', c) AS o, array(object('n', object('c', c))) AS l FROM t")
+        val attribute = StructField("c", StringType)
+        val objectType = SqlObjectType(Array(attribute))
+        val result = df.to(new StructType()
+          .add("o", SqlObjectType(Array(attribute.withComment("y"))))
+          .add("l", ArrayType(SqlObjectType(Array(StructField("n", objectType))))))
+        assert(result.select("o.c").schema.head.getComment() === Some("y"))
+        // A CHAR is compared with padding, which its metadata tells.
+        checkAnswer(result.selectExpr("o.c AS c").where("c = 'ab'"), Row("ab   "))
+        checkAnswer(result.selectExpr("l[0].n.c AS c").where("c = 'ab'"), Row("ab   "))
+
+        // The attribute is a STRUCT, ARRAY or MAP.
+        val nested = sql("SELECT object('s', named_struct('c', c), " +
+          "'l', array(named_struct('c', c)), 'm', map('k', named_struct('c', c))) AS o FROM t")
+        val struct = new StructType().add(attribute)
+        val nestedResult = nested.to(new StructType().add("o", SqlObjectType(Array(
+          StructField("s", struct),
+          StructField("l", ArrayType(struct)),
+          StructField("m", MapType(StringType, struct))))))
+        Seq("o.s.c", "o.l[0].c", "o.m['k'].c").foreach { field =>
+          val column = nestedResult.selectExpr(s"$field AS c")
+          assert(column.schema.head.getComment() === Some("x"), field)
+          checkAnswer(column.where("c = 'ab'"), Row("ab   "))
+        }
+      }
+    }
   }
 }

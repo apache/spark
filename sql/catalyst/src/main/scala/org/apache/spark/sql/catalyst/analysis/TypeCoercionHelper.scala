@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCoercion.PromoteStrings.conf
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   ArrayJoin,
+  BinaryComparison,
   BinaryOperator,
   CaseWhen,
   Cast,
@@ -88,9 +89,11 @@ import org.apache.spark.sql.types.{
   IntegralType,
   MapType,
   NullType,
+  SqlObjectType,
   StringHelper,
   StringType,
   StringTypeExpression,
+  StructField,
   StructType,
   TimestampFamily,
   TimestampLTZNanosType,
@@ -286,6 +289,9 @@ abstract class TypeCoercionHelper {
           }
         case _ => None
       }
+    // Like a STRUCT, the result has no field metadata.
+    case (_: SqlObjectType, _: SqlObjectType) if DataType.equalsIgnoreFieldMetadata(t1, t2) =>
+      Some(DataType.withoutFieldMetadata(t1))
     case _ => None
   }
 
@@ -451,6 +457,10 @@ abstract class TypeCoercionHelper {
    */
   object InTypeCoercion {
     def apply(expression: Expression): Expression = expression match {
+      // Compare decimals exactly when their common type would round one of them.
+      case DecimalPrecisionTypeCoercion.ExactInSubquery(exact) => exact
+      case DecimalPrecisionTypeCoercion.ExactIn(exact) => exact
+
       // Handle type casting required between value expression and subquery output
       // in IN subquery.
       case i @ InSubquery(lhs, l: ListQuery) if !i.resolved && lhs.length == l.plan.output.length =>
@@ -733,18 +743,23 @@ abstract class TypeCoercionHelper {
    * input types to expected types.
    */
   object ImplicitTypeCoercion {
-    def apply(expression: Expression): Expression = expression match {
+    def apply(expression: Expression): Expression =
+      TryModeCasts(expression, implicitlyCast(expression))
+
+    private def implicitlyCast(expression: Expression): Expression = expression match {
       case b: BinaryOperator if canHandleTypeCoercion(b.left.dataType, b.right.dataType) =>
-        findTightestCommonType(b.left.dataType, b.right.dataType) match {
-          case Some(commonType) if b.inputType.acceptsType(commonType) =>
-            // If the expression accepts the tightest common type, cast to that.
-            val newLeft = if (b.left.dataType == commonType) b.left else Cast(b.left, commonType)
-            val newRight =
-              if (b.right.dataType == commonType) b.right else Cast(b.right, commonType)
-            b.withNewChildren(Seq(newLeft, newRight))
-          case _ =>
-            // If there is no applicable conversion, leave the expression unchanged.
-            b
+        objectComparisonCasts(b).getOrElse {
+          findTightestCommonType(b.left.dataType, b.right.dataType) match {
+            case Some(commonType) if b.inputType.acceptsType(commonType) =>
+              // If the expression accepts the tightest common type, cast to that.
+              val newLeft = if (b.left.dataType == commonType) b.left else Cast(b.left, commonType)
+              val newRight =
+                if (b.right.dataType == commonType) b.right else Cast(b.right, commonType)
+              b.withNewChildren(Seq(newLeft, newRight))
+            case _ =>
+              // If there is no applicable conversion, leave the expression unchanged.
+              b
+          }
         }
 
       case t: TimeBucket =>
@@ -816,6 +831,71 @@ abstract class TypeCoercionHelper {
         udf.copy(children = children)
 
       case other => other
+    }
+
+    /**
+     * OBJECT compatibility in comparisons: `=`, `<=>`, `<`, `<=`, `>` and `>=` compare two OBJECT
+     * values only when their attribute names match in order, after unifying corresponding
+     * attribute types field-wise like STRUCT. The same holds for OBJECTs nested in the ARRAYs and
+     * STRUCTs that are compared. Returns the comparison with both operands cast to the common type,
+     * or None to leave the comparison unchanged (the type check then rejects a name/order
+     * mismatch). The inserted casts carry the [[Cast.OBJECT_COMPARISON]] tag so only this path
+     * validates them.
+     */
+    private def objectComparisonCasts(b: BinaryOperator): Option[Expression] = b match {
+      case _: BinaryComparison if hasObject(b.left.dataType) && hasObject(b.right.dataType) =>
+        objectComparisonType(b.left.dataType, b.right.dataType).map { t =>
+          def cast(e: Expression): Expression = e.dataType match {
+            case `t` => e
+            case _ =>
+              val c = Cast(e, t)
+              c.setTagValue(Cast.OBJECT_COMPARISON, ())
+              c
+          }
+          b.withNewChildren(Seq(cast(b.left), cast(b.right)))
+        }
+      case _ => None
+    }
+
+    private def hasObject(dataType: DataType): Boolean =
+      dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
+
+    /** The common type of two operands with OBJECTs, which may be nested in ARRAYs and STRUCTs. */
+    private def objectComparisonType(left: DataType, right: DataType): Option[DataType] = {
+      def nullable(from: DataType, to: DataType, isNullable: Boolean): Boolean =
+        isNullable || Cast.forceNullable(from, to)
+      def commonFields(
+          left: Array[StructField], right: Array[StructField]): Option[Array[StructField]] = {
+        val resolver = SQLConf.get.resolver
+        if (left.length != right.length ||
+            !left.zip(right).forall { case (l, r) => resolver(l.name, r.name) }) {
+          None
+        } else {
+          val fields = left.zip(right).flatMap { case (l, r) =>
+            objectComparisonType(l.dataType, r.dataType).map { dt =>
+              l.copy(dataType = dt, nullable =
+                nullable(l.dataType, dt, l.nullable) || nullable(r.dataType, dt, r.nullable))
+            }
+          }
+          Option.when(fields.length == left.length)(fields)
+        }
+      }
+      (left, right) match {
+        case (SqlObjectType(l), SqlObjectType(r)) =>
+          // Names that only match by ignoring the case can belong to attributes at other positions.
+          if (Cast.haveSameNamesInOrder(l, r, SQLConf.get.caseSensitiveAnalysis)) {
+            commonFields(l, r).map(SqlObjectType(_))
+          } else {
+            None
+          }
+        case (StructType(l), StructType(r)) if hasObject(left) && hasObject(right) =>
+          commonFields(l, r).map(StructType(_))
+        case (ArrayType(l, lNull), ArrayType(r, rNull)) if hasObject(l) && hasObject(r) =>
+          objectComparisonType(l, r).map { dt =>
+            ArrayType(dt, nullable(l, dt, lNull) || nullable(r, dt, rNull))
+          }
+        case _ => findTightestCommonType(left, right)
+      }
     }
 
     private def canHandleTypeCoercion(leftType: DataType, rightType: DataType): Boolean = {
@@ -899,21 +979,26 @@ abstract class TypeCoercionHelper {
    * children to expected types.
    */
   object DateTimeOperationsTypeCoercion {
-    def apply(expression: Expression): Expression = expression match {
-      case d @ DateAdd(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _) =>
-        d.copy(startDate = Cast(d.startDate, DateType))
-      case d @ DateAdd(StringTypeExpression(), _) => d.copy(startDate = Cast(d.startDate, DateType))
-      case d @ DateSub(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _) =>
-        d.copy(startDate = Cast(d.startDate, DateType))
-      case d @ DateSub(StringTypeExpression(), _) => d.copy(startDate = Cast(d.startDate, DateType))
+    def apply(expression: Expression): Expression =
+      TryModeCasts(expression, coerceDateTimeOperands(expression))
 
-      case s @ SubtractTimestamps(DateTypeExpression(), r, _, _)
+    private def coerceDateTimeOperands(expression: Expression): Expression = expression match {
+      case d @ DateAdd(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>
+        d.copy(startDate = Cast(d.startDate, DateType))
+      case d @ DateAdd(StringTypeExpression(), _, _) =>
+        d.copy(startDate = Cast(d.startDate, DateType))
+      case d @ DateSub(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>
+        d.copy(startDate = Cast(d.startDate, DateType))
+      case d @ DateSub(StringTypeExpression(), _, _) =>
+        d.copy(startDate = Cast(d.startDate, DateType))
+
+      case s @ SubtractTimestamps(DateTypeExpression(), r, _, _, _)
           if isTimestampFamily(r.dataType) =>
         s.copy(left = Cast(s.left, s.right.dataType))
-      case s @ SubtractTimestamps(l, DateTypeExpression(), _, _)
+      case s @ SubtractTimestamps(l, DateTypeExpression(), _, _, _)
           if isTimestampFamily(l.dataType) =>
         s.copy(right = Cast(s.right, s.left.dataType))
-      case s @ SubtractTimestamps(l, r, _, _)
+      case s @ SubtractTimestamps(l, r, _, _, _)
           if isTimestampFamily(l.dataType) && isTimestampFamily(r.dataType) &&
             l.dataType != r.dataType =>
         val commonType = subtractTimestampsCommonType(l.dataType, r.dataType)
@@ -921,7 +1006,7 @@ abstract class TypeCoercionHelper {
         val newRight = castIfNotSameType(s.right, commonType)
         s.copy(left = newLeft, right = newRight)
 
-      case t @ TimestampAddInterval(StringTypeExpression(), _, _) =>
+      case t @ TimestampAddInterval(StringTypeExpression(), _, _, _) =>
         t.copy(start = Cast(t.start, TimestampType))
 
       case other => other
@@ -933,19 +1018,22 @@ abstract class TypeCoercionHelper {
    * children to expected types.
    */
   object AnsiDateTimeOperationsTypeCoercion {
-    def apply(expression: Expression): Expression = expression match {
-      case d @ DateAdd(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _) =>
+    def apply(expression: Expression): Expression =
+      TryModeCasts(expression, coerceDateTimeOperands(expression))
+
+    private def coerceDateTimeOperands(expression: Expression): Expression = expression match {
+      case d @ DateAdd(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>
         d.copy(startDate = Cast(d.startDate, DateType))
-      case d @ DateSub(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _) =>
+      case d @ DateSub(AnyTimestampTypeExpression() | AnyTimestampNanoTypeExpression(), _, _) =>
         d.copy(startDate = Cast(d.startDate, DateType))
 
-      case s @ SubtractTimestamps(DateTypeExpression(), r, _, _)
+      case s @ SubtractTimestamps(DateTypeExpression(), r, _, _, _)
           if isTimestampFamily(r.dataType) =>
         s.copy(left = Cast(s.left, s.right.dataType))
-      case s @ SubtractTimestamps(l, DateTypeExpression(), _, _)
+      case s @ SubtractTimestamps(l, DateTypeExpression(), _, _, _)
           if isTimestampFamily(l.dataType) =>
         s.copy(right = Cast(s.right, s.left.dataType))
-      case s @ SubtractTimestamps(l, r, _, _)
+      case s @ SubtractTimestamps(l, r, _, _, _)
           if isTimestampFamily(l.dataType) && isTimestampFamily(r.dataType) &&
             l.dataType != r.dataType =>
         val commonType = subtractTimestampsCommonType(l.dataType, r.dataType)
