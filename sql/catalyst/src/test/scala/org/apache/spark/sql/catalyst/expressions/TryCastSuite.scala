@@ -411,14 +411,14 @@ class TryCastSuite extends CastWithAnsiOnSuite {
       Seq(Row(1.toByte, 1000) -> null, Row(1.toByte, 2) -> Row(2.toByte, 1)).foreach {
         case (value, expected) =>
           val tryCast = userCast(value, source, overflows)
-          assert(tryCast.resolved)
+          assert(tryCast.checkInputDataTypes().isSuccess)
           assert(tryCast.nullable)
           checkEvaluation(tryCast, expected)
       }
       // By position, the second attribute could overflow.
       val upCast = userCast(
         Row(1.toByte, 1000), source, SqlObjectType(notNull("b" -> IntegerType, "a" -> ByteType)))
-      assert(upCast.resolved)
+      assert(upCast.checkInputDataTypes().isSuccess)
       assert(!upCast.nullable)
       checkEvaluation(upCast, Row(1000, 1.toByte))
     }
