@@ -158,7 +158,8 @@ class StreamingJoinCommonExprSuite extends StateStoreMetricsTest {
             cause = cause.getCause
           }
       }
-      assert(messages.exists(m => m != null && m.contains("STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE")),
+      val errorClass = "STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE"
+      assert(messages.exists(m => m != null && m.contains(errorClass)),
         s"expected the join to be rejected, got $messages")
     }
   }
