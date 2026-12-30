@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.json
 
-import com.fasterxml.jackson.core.{JsonParser, JsonToken}
+import com.fasterxml.jackson.core.{JsonGenerator, JsonParser, JsonToken}
 
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch, TypeCheckSuccess}
@@ -35,6 +35,39 @@ object JacksonUtils extends QueryErrorsBase {
       case null => false
       case x => x != stopOn
     }
+  }
+
+  /**
+   * Copies the parser's current token like `JsonGenerator.copyCurrentEvent`, but writes a number
+   * as its source text. Jackson converts a number with a fraction or an exponent to a double,
+   * which can lose digits and change the notation. Non-numeric numbers such as `NaN` are left to
+   * Jackson, which quotes them to keep the output valid JSON.
+   */
+  def copyCurrentEventWithNumberText(generator: JsonGenerator, parser: JsonParser): Unit = {
+    parser.currentToken match {
+      case JsonToken.VALUE_NUMBER_INT | JsonToken.VALUE_NUMBER_FLOAT if !parser.isNaN =>
+        generator.writeNumber(parser.getText)
+      case _ =>
+        generator.copyCurrentEvent(parser)
+    }
+  }
+
+  /**
+   * Copies the value at the parser's current token, including its children, with
+   * [[copyCurrentEventWithNumberText]], and leaves the parser on the last token of the value.
+   * The current token must not be a field name.
+   */
+  def copyCurrentStructureWithNumberText(generator: JsonGenerator, parser: JsonParser): Unit = {
+    var depth = 0
+    do {
+      val token = parser.currentToken
+      copyCurrentEventWithNumberText(generator, parser)
+      if (token.isStructStart) {
+        depth += 1
+      } else if (token.isStructEnd) {
+        depth -= 1
+      }
+    } while (depth > 0 && parser.nextToken() != null)
   }
 
   def verifyType(name: String, dataType: DataType): TypeCheckResult = {

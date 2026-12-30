@@ -9201,7 +9201,10 @@ object SQLConf {
     buildConf("spark.sql.json.enableExactStringParsing")
       .internal()
       .doc("When set to true, string columns extracted from JSON objects will be extracted " +
-        "exactly as they appear in the input string, with no changes")
+        "exactly as they appear in the input string, with no changes. When the parser has no " +
+        "access to the source bytes, such as in from_json, get_json_object and json_tuple, only " +
+        "the text of numbers is kept, while whitespace and string escapes inside objects and " +
+        "arrays are normalized.")
       .version("4.0.0")
       .booleanConf
       .createWithDefault(true)
