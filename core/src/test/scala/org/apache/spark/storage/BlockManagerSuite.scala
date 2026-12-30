@@ -2453,7 +2453,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
       removedFromMemory = false, removedFromDisk = true)
   }
 
-  test("SPARK-63419: failures in getLocalBytes should release lock") {
+  test("SPARK-63419: failures in doGetLocalBytes release lock") {
     val blockId = RDDBlockId(0, 0)
     val serializerManager = spy[SerializerManager](new SerializerManager(serializer, conf))
     val store = makeBlockManager(1200L, serializerManager = Some(serializerManager))
@@ -2464,12 +2464,30 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     doThrow(new RuntimeException("Serializer error"))
       .when(serializerManager)
       .dataSerializeWithExplicitClassTag(mc.any(), mc.any(), mc.any())
-    intercept[RuntimeException] {
+    val e = intercept[RuntimeException] {
       store.getLocalBytes(blockId)
     }
+    assert(e.getMessage == "Serializer error")
     assert(store.memoryStore.contains(blockId), "failures must not delete the block")
     assert(store.getStatus(blockId).exists(_.isCached))
     assertNoLocks(store, blockId)
+  }
+
+  test("SPARK-63419: failures in doGetLocalBytes called from doPutIterator do not release lock") {
+    val blockId = RDDBlockId(0, 0)
+    val serializerManager = spy[SerializerManager](new SerializerManager(serializer, conf))
+    val store = makeBlockManager(1200L, serializerManager = Some(serializerManager))
+
+    doThrow(new RuntimeException("Serializer error"))
+      .when(serializerManager)
+      .dataSerializeWithExplicitClassTag(mc.any(), mc.any(), mc.any())
+    val e = intercept[RuntimeException] {
+      store.putSingle(blockId, "abc", StorageLevel.MEMORY_ONLY_2)
+    }
+    assert(e.getMessage == "Serializer error")
+    assert(!store.memoryStore.contains(blockId))
+    assertUpdateBlockInfoReportedForRemovingBlock(store, blockId,
+      removedFromMemory = true, removedFromDisk = false)
   }
 
   test("check KryoException when saving blocks into memory and 'Input/output error' is occurred") {
