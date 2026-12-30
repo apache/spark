@@ -17,18 +17,17 @@
 
 package org.apache.spark.sql.execution.command
 
-import org.apache.spark.SparkConf
-import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.ResolvedIdentifier
+import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.sql.{AnalysisException, QueryTest}
+import org.apache.spark.sql.catalyst.{CurrentUserContext, FunctionIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{LanguageSQL, StoredProcedureArg}
-import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog}
+import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.Utils
 
-class SQLStoredProcedureSuite extends SharedSparkSession {
+class SQLStoredProcedureSuite extends QueryTest with SharedSparkSession {
   override protected def sparkConf: SparkConf = super.sparkConf
     .set(StaticSQLConf.CATALOG_IMPLEMENTATION, "in-memory")
     .set(SQLConf.SQL_SCRIPTING_ENABLED.key, "true")
@@ -92,7 +91,7 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
             |END""".stripMargin)
       }
       assert(error.getCondition == "PROCEDURE_NOT_SUPPORTED")
-      // The record is a procedure only while stored procedures are on: it was not dropped.
+      // The procedure was not dropped.
       spark.conf.set(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key, "true")
       assert(catalog.procedureExists(name))
     } finally {
@@ -274,15 +273,18 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
   }
 
   test("CREATE PROCEDURE rejects the defaults that CALL cannot use") {
-    Seq("x INT DEFAULT sum(3)", "x DOUBLE DEFAULT rand()", "x INT DEFAULT (SELECT 1)",
-      "x INT DEFAULT unknown_column").foreach { param =>
-      val e = intercept[AnalysisException] {
-        sql(s"CREATE PROCEDURE bad_default_proc($param) BEGIN SELECT x; END")
+    // The error is the one of the rule that CALL applies, except for a subquery, which CREATE
+    // FUNCTION reports as it does here.
+    Seq("x INT DEFAULT sum(3)" -> "INVALID_DEFAULT_VALUE.NOT_CONSTANT",
+      "x DOUBLE DEFAULT rand()" -> "INVALID_DEFAULT_VALUE.NOT_CONSTANT",
+      "x INT DEFAULT (SELECT 1)" -> "USER_DEFINED_FUNCTIONS.NOT_A_VALID_DEFAULT_EXPRESSION",
+      "x INT DEFAULT unknown_column" -> "INVALID_DEFAULT_VALUE.UNRESOLVED_EXPRESSION")
+      .foreach { case (param, condition) =>
+        val e = intercept[AnalysisException] {
+          sql(s"CREATE PROCEDURE bad_default_proc($param) BEGIN SELECT x; END")
+        }
+        assert(e.getCondition == condition, (param, e.getCondition))
       }
-      assert(Set(
-        "USER_DEFINED_FUNCTIONS.NOT_A_VALID_DEFAULT_EXPRESSION",
-        "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION").contains(e.getCondition), (param, e.getCondition))
-    }
     // Constant defaults keep working.
     try {
       sql("CREATE PROCEDURE good_default_proc(x INT DEFAULT 1 + 2, y STRING DEFAULT 'a') " +
@@ -291,6 +293,81 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
         FunctionIdentifier("good_default_proc", Some("default"))))
     } finally {
       sql("DROP PROCEDURE IF EXISTS good_default_proc")
+    }
+  }
+
+  test("CREATE PROCEDURE accepts a keyword function as the default of a parameter") {
+    try {
+      sql("CREATE PROCEDURE keyword_default_proc(" +
+        "ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP, d DATE DEFAULT CURRENT_DATE, " +
+        "u STRING DEFAULT CURRENT_USER) BEGIN SELECT 1; END")
+      assert(spark.sessionState.catalog.procedureExists(
+        FunctionIdentifier("keyword_default_proc", Some("default"))))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS keyword_default_proc")
+    }
+  }
+
+  test("a NOT NULL parameter cannot have a default that folds to NULL") {
+    Seq("CAST(NULL AS INT)", "NULLIF(1, 1)").foreach { default =>
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"CREATE PROCEDURE not_null_proc(x INT NOT NULL DEFAULT $default) " +
+            "BEGIN SELECT x; END")
+        },
+        condition = "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT",
+        parameters = Map("parameterName" -> "x"))
+      assert(!spark.sessionState.catalog.procedureExists(
+        FunctionIdentifier("not_null_proc", Some("default"))), default)
+    }
+    try {
+      sql("CREATE PROCEDURE not_null_proc(x INT NOT NULL DEFAULT 1, " +
+        "y INT DEFAULT CAST(NULL AS INT)) BEGIN SELECT x; END")
+      assert(spark.sessionState.catalog.procedureExists(
+        FunctionIdentifier("not_null_proc", Some("default"))))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS not_null_proc")
+    }
+  }
+
+  test("the owner of a procedure is the current user of the session") {
+    val saved = CurrentUserContext.CURRENT_USER.get()
+    try {
+      CurrentUserContext.CURRENT_USER.set("procedure_owner_user")
+      sql("CREATE PROCEDURE owner_proc() BEGIN SELECT 1; END")
+      val name = FunctionIdentifier("owner_proc", Some("default"))
+      assert(spark.sessionState.catalog.getProcedure(name).owner
+        .contains("procedure_owner_user"))
+      CurrentUserContext.CURRENT_USER.remove()
+      sql("CREATE OR REPLACE PROCEDURE owner_proc() BEGIN SELECT 1; END")
+      assert(spark.sessionState.catalog.getProcedure(name).owner
+        .contains(Utils.getCurrentUserName()))
+    } finally {
+      CurrentUserContext.CURRENT_USER.set(saved)
+      sql("DROP PROCEDURE IF EXISTS owner_proc")
+    }
+  }
+
+  test("CREATE OR REPLACE PROCEDURE creates a procedure under a name that holds no routine") {
+    val name = FunctionIdentifier("replace_new_proc", Some("default"))
+    try {
+      assert(!spark.sessionState.catalog.procedureExists(name))
+      sql("CREATE OR REPLACE PROCEDURE replace_new_proc() BEGIN SELECT 1; END")
+      assert(spark.sessionState.catalog.procedureExists(name))
+      sql("CREATE OR REPLACE PROCEDURE replace_new_proc() BEGIN SELECT 2; END")
+      assert(spark.sessionState.catalog.getProcedure(name).codeLiteral == "BEGIN SELECT 2; END")
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS replace_new_proc")
+    }
+  }
+
+  test("a procedure name is checked when the statement is analyzed") {
+    Seq("CREATE PROCEDURE spark_catalog.a.b.p() BEGIN SELECT 1; END",
+      "DROP PROCEDURE spark_catalog.a.b.p").foreach { statement =>
+      // The statement is analyzed and not run.
+      assert(intercept[AnalysisException] {
+        spark.sessionState.executePlan(spark.sessionState.sqlParser.parsePlan(statement)).analyzed
+      }.getCondition == "REQUIRES_SINGLE_PART_NAMESPACE", statement)
     }
   }
 
@@ -307,13 +384,12 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
   }
 
   test("blank or missing routine literals are rejected by the command") {
-    val child = ResolvedIdentifier(spark.sessionState.catalogManager.v2SessionCatalog,
-      Identifier.of(Array("default"), "ddl_proc"))
     for (body <- Seq(None, Some("  "))) {
-      assert(intercept[AnalysisException] {
-        CreateProcedureCommand(child, None, None, body, None, None, None,
+      // The grammar always gives a definition, so this is an internal error.
+      assert(intercept[SparkException] {
+        CreateProcedureCommand(ident, None, None, body, None, None, None,
           LanguageSQL, ignoreIfExists = false, replace = false).run(spark)
-      }.getCondition == "PROCEDURE_CREATION_EMPTY_ROUTINE")
+      }.getCondition == "INTERNAL_ERROR")
     }
   }
 
@@ -341,6 +417,24 @@ class SQLStoredProcedureSuite extends SharedSparkSession {
         assert(procedure.properties.get("collation").contains("UTF8_LCASE"))
       } finally {
         sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      }
+    }
+  }
+
+  test("the DEFAULT COLLATION clause wins over the default collation of the schema") {
+    withSQLConf(SQLConf.SCHEMA_LEVEL_COLLATIONS_ENABLED.key -> "true",
+      SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+      sql("CREATE SCHEMA procedure_collation_both DEFAULT COLLATION UTF8_LCASE")
+      try {
+        sql("CREATE PROCEDURE procedure_collation_both.p(a STRING) DEFAULT COLLATION UNICODE " +
+          "BEGIN SELECT 1; END")
+        val procedure = spark.sessionState.catalog.getProcedure(
+          FunctionIdentifier("p", Some("procedure_collation_both")))
+        assert(procedure.inputParam.get.head.dataType.sql.contains("UNICODE"))
+        assert(procedure.properties.get("collation").contains("UNICODE"))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS procedure_collation_both.p")
+        sql("DROP SCHEMA procedure_collation_both")
       }
     }
   }

@@ -3,8 +3,7 @@
 CREATE PROCEDURE p(IN a INT, IN b INT DEFAULT 2)
 COMMENT 'test procedure' BEGIN SELECT a + b; END
 -- !query analysis
-CreateProcedureCommand IN a INT, IN b INT DEFAULT 2, StructType(StructField(a,IntegerType,true),StructField(b,IntegerType,true)), BEGIN SELECT a + b; END, test procedure, LanguageSQL, false, false
-+- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.p
+CreateProcedureCommand spark_catalog.default.p, IN a INT, IN b INT DEFAULT 2, StructType(StructField(a,IntegerType,true),StructField(b,IntegerType,true)), BEGIN SELECT a + b; END, test procedure, LanguageSQL, false, false
 
 
 -- !query
@@ -25,8 +24,7 @@ org.apache.spark.sql.catalyst.analysis.FunctionAlreadyExistsException
 -- !query
 CREATE PROCEDURE IF NOT EXISTS p() BEGIN END
 -- !query analysis
-CreateProcedureCommand BEGIN END, LanguageSQL, true, false
-+- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.p
+CreateProcedureCommand spark_catalog.default.p, BEGIN END, LanguageSQL, true, false
 
 
 -- !query
@@ -60,15 +58,13 @@ org.apache.spark.sql.catalyst.analysis.NoSuchPermanentFunctionException
 -- !query
 CREATE OR REPLACE PROCEDURE p() BEGIN SELECT 2; END
 -- !query analysis
-CreateProcedureCommand BEGIN SELECT 2; END, LanguageSQL, false, true
-+- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.p
+CreateProcedureCommand spark_catalog.default.p, BEGIN SELECT 2; END, LanguageSQL, false, true
 
 
 -- !query
 DROP PROCEDURE p
 -- !query analysis
-DropProcedureCommand false
-+- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.p
+DropProcedureCommand spark_catalog.default.p, false
 
 
 -- !query
@@ -87,8 +83,7 @@ org.apache.spark.sql.AnalysisException
 -- !query
 DROP PROCEDURE IF EXISTS p
 -- !query analysis
-DropProcedureCommand true
-+- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.p
+DropProcedureCommand spark_catalog.default.p, true
 
 
 -- !query
@@ -125,16 +120,11 @@ CREATE PROCEDURE p(a INT DEFAULT missing) BEGIN END
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
-  "sqlState" : "42703",
+  "errorClass" : "INVALID_DEFAULT_VALUE.UNRESOLVED_EXPRESSION",
+  "sqlState" : "42623",
   "messageParameters" : {
-    "objectName" : "`missing`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 7,
-    "fragment" : "missing"
-  } ]
+    "colName" : "`a`",
+    "defaultValue" : "missing",
+    "statement" : "CREATE PROCEDURE"
+  }
 }

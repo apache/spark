@@ -8197,12 +8197,6 @@
     ],
     "sqlState" : "82002"
   },
-  "PROCEDURE_CREATION_EMPTY_ROUTINE" : {
-    "message" : [
-      "CREATE PROCEDURE with an empty routine definition is not allowed."
-    ],
-    "sqlState" : "0A000"
-  },
   "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT" : {
     "message" : [
       "The NOT NULL parameter <parameterName> cannot have a NULL default value."

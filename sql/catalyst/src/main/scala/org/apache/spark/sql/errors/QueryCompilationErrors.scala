@@ -2820,6 +2820,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("plugin" -> plugin.name))
   }
 
+  def unsupportedProcedureCatalogError(plugin: CatalogPlugin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_PROCEDURE_CATALOG",
+      messageParameters = Map("catalog" -> plugin.name))
+  }
+
   def missingCatalogCreateFunctionAbilityError(plugin: CatalogPlugin): Throwable = {
     new AnalysisException(
       errorClass = "MISSING_CATALOG_ABILITY.CREATE_FUNCTION",

@@ -17,7 +17,6 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.V1CommandUtils.supportsV1Command
 import org.apache.spark.sql.catalyst.catalog.{ClusterBySpec, HiveTableRelation}
@@ -382,25 +381,29 @@ class ResolveSessionCatalog(val catalogManager: CatalogManager)
         ResolvedIdentifier(catalog, _), _, _, _, _, _, _, _, _, _, _, _, _) =>
       throw QueryCompilationErrors.missingCatalogCreateFunctionAbilityError(catalog)
 
-    case c: CreateProcedure => c.child match {
-      case ResolvedIdentifier(catalog, _) if isSessionCatalog(catalog) =>
-        CreateProcedureCommand(c.child, c.paramText, c.paramSchema, c.codeLiteral, c.comment,
-          c.collation, c.isDeterministic, c.language, c.ignoreIfExists, c.replace)
-      case ResolvedIdentifier(catalog, _) =>
-        throw new AnalysisException("UNSUPPORTED_PROCEDURE_CATALOG", Map("catalog" -> catalog.name))
-      case _ => c
-    }
+    case c @ CreateProcedure(CreateProcedureInSessionCatalog(ident), _, _, _, _, _, _, _, _, _) =>
+      CreateProcedureCommand(
+        FunctionIdentifier(ident.table, ident.database, ident.catalog),
+        c.paramText, c.paramSchema, c.codeLiteral, c.comment, c.collation, c.isDeterministic,
+        c.language, c.ignoreIfExists, c.replace)
 
-    case d: DropProcedure => d.child match {
-      case ResolvedIdentifier(catalog, _) if isSessionCatalog(catalog) =>
-        DropProcedureCommand(d.child, d.ifExists)
-      case ResolvedIdentifier(catalog, _) =>
-        throw new AnalysisException("UNSUPPORTED_PROCEDURE_CATALOG", Map("catalog" -> catalog.name))
-      case _ => d
-    }
+    case CreateProcedure(ResolvedIdentifier(catalog, _), _, _, _, _, _, _, _, _, _) =>
+      throw QueryCompilationErrors.unsupportedProcedureCatalogError(catalog)
+
+    case DropProcedure(DropProcedureInSessionCatalog(ident), ifExists) =>
+      DropProcedureCommand(FunctionIdentifier(ident.table, ident.database, ident.catalog), ifExists)
+
+    case DropProcedure(ResolvedIdentifier(catalog, _), _) =>
+      throw QueryCompilationErrors.unsupportedProcedureCatalogError(catalog)
   }
 
   private object CreateFunctionInSessionCatalog
     extends ResolvedIdentifierInSessionCatalog("CREATE", "FUNCTION")
+
+  private object CreateProcedureInSessionCatalog
+    extends ResolvedIdentifierInSessionCatalog("CREATE", "PROCEDURE")
+
+  private object DropProcedureInSessionCatalog
+    extends ResolvedIdentifierInSessionCatalog("DROP", "PROCEDURE")
 
 }

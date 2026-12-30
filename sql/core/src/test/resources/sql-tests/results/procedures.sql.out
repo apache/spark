@@ -144,16 +144,11 @@ struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
-  "sqlState" : "42703",
+  "errorClass" : "INVALID_DEFAULT_VALUE.UNRESOLVED_EXPRESSION",
+  "sqlState" : "42623",
   "messageParameters" : {
-    "objectName" : "`missing`"
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 1,
-    "stopIndex" : 7,
-    "fragment" : "missing"
-  } ]
+    "colName" : "`a`",
+    "defaultValue" : "missing",
+    "statement" : "CREATE PROCEDURE"
+  }
 }

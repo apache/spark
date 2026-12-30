@@ -17,28 +17,24 @@
 
 package org.apache.spark.sql.execution.command
 
-import scala.util.control.NonFatal
-
 import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
-import org.apache.spark.sql.catalyst.FunctionIdentifier
-import org.apache.spark.sql.catalyst.analysis.{ResolvedIdentifier, UnresolvedAttribute}
-import org.apache.spark.sql.catalyst.catalog.{LanguageSQL, RoutineLanguage, SessionCatalog, SQLFunction, StoredProcedureDefinition}
-import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_ATTRIBUTE
+import org.apache.spark.sql.catalyst.{CurrentUserContext, FunctionIdentifier}
+import org.apache.spark.sql.catalyst.catalog.{LanguageSQL, RoutineLanguage, SQLFunction, StoredProcedureDefinition}
+import org.apache.spark.sql.catalyst.expressions.{Literal, SubqueryExpression}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.replaceDefaultStringCharAndVarcharTypes
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
 import org.apache.spark.sql.connector.catalog.SupportsNamespaces
-import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.CreateUserDefinedFunctionCommand._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
-import org.apache.spark.util.Utils
 
-/** The DDL command that creates a procedure. */
+/**
+ * The DDL command that creates a procedure. The analyzer settled the name and, when the statement
+ * has no DEFAULT COLLATION clause, the default collation of the schema, as for CREATE FUNCTION.
+ */
 case class CreateProcedureCommand(
-    child: LogicalPlan,
+    name: FunctionIdentifier,
     paramText: Option[String],
     paramSchema: Option[StructType],
     codeLiteral: Option[String],
@@ -47,19 +43,18 @@ case class CreateProcedureCommand(
     isDeterministic: Option[Boolean],
     language: RoutineLanguage,
     ignoreIfExists: Boolean,
-    replace: Boolean) extends UnaryRunnableCommand {
+    replace: Boolean) extends LeafRunnableCommand {
 
   override def run(sparkSession: SparkSession): Seq[Row] = {
     StoredProcedureUtils.checkEnabled(sparkSession)
+    // The grammar requires the BEGIN ... END block, so a statement always has a definition.
     if (codeLiteral.forall(_.trim.isEmpty)) {
-      throw new AnalysisException("PROCEDURE_CREATION_EMPTY_ROUTINE", Map.empty)
+      throw SparkException.internalError("A procedure needs a definition")
     }
     val state = sparkSession.sessionState
     val catalog = state.catalog
-    val name = StoredProcedureUtils.extractFunctionIdentifier(child, catalog, "CREATE PROCEDURE")
-    val defaultCollation = collation.orElse(getNamespaceCollation())
     val finalParamSchema = paramSchema.map { schema =>
-      defaultCollation.map { c =>
+      collation.map { c =>
         replaceDefaultStringCharAndVarcharTypes(schema, c).asInstanceOf[StructType]
       }.getOrElse(schema)
     }
@@ -69,25 +64,22 @@ case class CreateProcedureCommand(
       schema.fields.foreach { field =>
         field.getDefault().foreach { text =>
           val expr = SQLFunction.parseDefault(text, state.sqlParser)
-          def notValid(cause: Option[Throwable]): AnalysisException = new AnalysisException(
-            "USER_DEFINED_FUNCTIONS.NOT_A_VALID_DEFAULT_EXPRESSION",
-            Map("functionName" -> name.funcName, "parameterName" -> field.name),
-            cause)
           if (SubqueryExpression.hasSubquery(expr)) {
-            throw notValid(None)
-          }
-          if (expr.containsPattern(UNRESOLVED_ATTRIBUTE)) {
-            expr.collect { case a: UnresolvedAttribute =>
-              throw QueryCompilationErrors.unresolvedAttributeError(
-                "UNRESOLVED_COLUMN", a.sql, Seq.empty, a.origin)
-            }
+            throw new AnalysisException(
+              "USER_DEFINED_FUNCTIONS.NOT_A_VALID_DEFAULT_EXPRESSION",
+              Map("functionName" -> name.funcName, "parameterName" -> field.name))
           }
           // CALL analyzes the default with this rule, so a default it cannot use, for example a
-          // non-constant one or an aggregate, is rejected here instead of at every call.
-          try {
-            ResolveDefaultColumns.analyze(field.name, field.dataType, text, "CREATE PROCEDURE")
-          } catch {
-            case e: AnalysisException => throw notValid(Some(e))
+          // non-constant one, an aggregate or an unknown column, is rejected here with the error
+          // of the rule instead of at every call.
+          val folded = ResolveDefaultColumns.analyze(
+            field.name, field.dataType, text, "CREATE PROCEDURE")
+          // The parser rejects only the literal NULL as the default of a NOT NULL parameter.
+          if (!field.nullable && folded.isInstanceOf[Literal] &&
+              folded.asInstanceOf[Literal].value == null) {
+            throw new AnalysisException(
+              "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT",
+              Map("parameterName" -> field.name))
           }
         }
       }
@@ -95,7 +87,7 @@ case class CreateProcedureCommand(
     if (language != LanguageSQL) {
       throw SparkException.internalError(s"Unsupported language $language")
     }
-    val properties = defaultCollation.map(SupportsNamespaces.PROP_COLLATION -> _).toMap
+    val properties = collation.map(SupportsNamespaces.PROP_COLLATION -> _).toMap
     val procedure = StoredProcedureDefinition(
       ident = name,
       inputParam = finalParamSchema,
@@ -103,49 +95,37 @@ case class CreateProcedureCommand(
       comment = comment,
       deterministic = isDeterministic,
       properties = properties,
-      owner = Some(Utils.getCurrentUserName()))
+      owner = Some(CurrentUserContext.getCurrentUser))
 
-    if (replace && catalog.procedureExists(name)) {
+    if (replace) {
       assert(!ignoreIfExists)
-      // The old definition stays in place if the new one cannot be stored.
-      catalog.replaceProcedure(procedure)
+      // The session catalog decides whether the procedure exists: it fails with
+      // ROUTINE_NOT_FOUND, before it changes anything, for a name that holds no procedure.
+      // A definition that is too large to store leaves the old one in place. A failure after the
+      // old one was dropped puts it back only on a best-effort basis, as the documentation of
+      // replaceProcedure says, so the name can then hold what another session created, or nothing.
+      try {
+        catalog.replaceProcedure(procedure)
+      } catch {
+        case e: AnalysisException if e.getCondition == "ROUTINE_NOT_FOUND" =>
+          catalog.createProcedure(procedure, ignoreIfExists)
+      }
     } else {
       // SessionCatalog.createProcedure rejects cross-kind name collisions.
       catalog.createProcedure(procedure, ignoreIfExists)
     }
     Seq.empty
   }
-
-  override protected def withNewChildInternal(newChild: LogicalPlan): LogicalPlan =
-    copy(child = newChild)
-
-  private def getNamespaceCollation(): Option[String] = {
-    try {
-      child match {
-        case ResolvedIdentifier(catalog: SupportsNamespaces, identifier) =>
-          Option(catalog.loadNamespaceMetadata(identifier.namespace())
-            .get(SupportsNamespaces.PROP_COLLATION))
-        case _ => None
-      }
-    } catch {
-      case NonFatal(_) => None
-    }
-  }
 }
 
 /** The DDL command that drops a stored procedure. */
-case class DropProcedureCommand(child: LogicalPlan, ifExists: Boolean)
-    extends UnaryRunnableCommand {
+case class DropProcedureCommand(name: FunctionIdentifier, ifExists: Boolean)
+    extends LeafRunnableCommand {
   override def run(sparkSession: SparkSession): Seq[Row] = {
     StoredProcedureUtils.checkEnabled(sparkSession)
-    val catalog = sparkSession.sessionState.catalog
-    val name = StoredProcedureUtils.extractFunctionIdentifier(child, catalog, "DROP PROCEDURE")
-    catalog.dropProcedure(name, ignoreIfNotExists = ifExists)
+    sparkSession.sessionState.catalog.dropProcedure(name, ignoreIfNotExists = ifExists)
     Seq.empty
   }
-
-  override protected def withNewChildInternal(newChild: LogicalPlan): LogicalPlan =
-    copy(child = newChild)
 }
 
 object StoredProcedureUtils {
@@ -159,19 +139,5 @@ object StoredProcedureUtils {
         errorClass = "PROCEDURE_NOT_SUPPORTED",
         messageParameters = Map.empty)
     }
-  }
-
-  def extractFunctionIdentifier(
-      plan: LogicalPlan,
-      sessionCatalog: SessionCatalog,
-      commandName: String): FunctionIdentifier = plan match {
-    case ResolvedIdentifier(catalog, ident) =>
-      if (ident.namespace().length != 1) {
-        throw QueryCompilationErrors.requiresSinglePartNamespaceError(
-          Seq(catalog.name()) ++ ident.namespace() :+ ident.name())
-      }
-      FunctionIdentifier(ident.name(), Some(ident.namespace().head), Some(catalog.name()))
-    case _ =>
-      throw SparkException.internalError(s"Invalid function identifier: ${plan.getClass}")
   }
 }
