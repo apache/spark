@@ -305,46 +305,6 @@ class HadoopFileStorage(hadoopConf: Configuration) extends FileStorageInterface 
     FileMetadata(status.getLen, FileChecksums.fromStatus(status))
   }
 
-  override def writeFile(path: String, overwrite: Boolean)(
-      write: OutputStream => Unit): FileMetadata = {
-    val hadoopPath = new Path(path)
-    val fs = hadoopPath.getFileSystem(hadoopConf)
-    // HDFS and the built-in local file systems check for a conflict at create time. Do not
-    // delete on overwrite or elsewhere: the path might hold an old or competing upload.
-    val createsEagerly = fs.getUri.getScheme == "hdfs" ||
-      fs.getClass == classOf[LocalFileSystem] || fs.getClass == classOf[RawLocalFileSystem]
-    val out = fs.create(hadoopPath, overwrite)
-    var closing = false
-    var closed = false
-    try {
-      write(out)
-      closing = true
-      out.close()
-      closed = true
-      getFileMetadata(path)
-    } catch {
-      case e: Throwable =>
-        if (closed) {
-          // The file is complete, so it cannot be aborted any more. Only a put-if-absent file
-          // that the create checked for is removed; the others stay.
-          if (!overwrite && createsEagerly) {
-            try fs.delete(hadoopPath, false) catch { case NonFatal(_) => }
-          }
-        } else if (out.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) {
-          // Closing can publish an incomplete upload. Aborting discards it instead.
-          try out.abort() catch { case NonFatal(_) => }
-        } else {
-          if (!closing) {
-            try out.close() catch { case NonFatal(_) => }
-          }
-          if (!overwrite && createsEagerly) {
-            try fs.delete(hadoopPath, false) catch { case NonFatal(_) => }
-          }
-        }
-        throw e
-    }
-  }
-
   // The status of `path`, or None only when the lookup finds no file. Other failures must not
   // turn a transient status lookup into a missing file.
   private def statusOf(path: String): Option[FileStatus] = {
