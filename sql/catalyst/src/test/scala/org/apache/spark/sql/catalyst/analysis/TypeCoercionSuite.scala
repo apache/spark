@@ -1940,6 +1940,191 @@ class TypeCoercionSuite extends TypeCoercionSuiteBase {
     assert(unionRelation.children(3).isInstanceOf[Project])
   }
 
+  test("SPARK-62176: WidenSetOperationTypes for OBJECT") {
+    def obj(name: String, dataType: DataType, nullable: Boolean = false): SqlObjectType =
+      SqlObjectType(Array(StructField(name, dataType, nullable)))
+    def relation(dataType: DataType): LocalRelation =
+      LocalRelation(AttributeReference("o", dataType)())
+    def operators(types: DataType*): Seq[LogicalPlan] = {
+      val children = types.map(relation)
+      Union(children) +: (if (types.length > 2) Nil else Seq(
+        Intersect(children.head, children.last, isAll = false),
+        Except(children.head, children.last, isAll = false)))
+    }
+
+    def checkWidened(expected: DataType)(types: DataType*): Unit = {
+      operators(types: _*).foreach { plan =>
+        val widened = widenSetOperationTypes(plan)
+        assert(widened.resolved)
+        assert(widened.output.head.dataType === expected)
+        widened.children.zip(types).foreach { case (child, original) =>
+          assert(child.output.head.dataType === expected)
+          assert(child.isInstanceOf[Project] === (original != expected))
+        }
+        comparePlans(widenSetOperationTypes(widened), widened)
+      }
+    }
+
+    def checkNotWidened(left: DataType, right: DataType): Unit = {
+      operators(left, right).foreach { plan =>
+        val widened = widenSetOperationTypes(plan)
+        assert(!widened.resolved)
+        assert(widened.children.map(_.output.head.dataType) === Seq(left, right))
+      }
+    }
+
+    val int = obj("a", IntegerType)
+    val nullableInt = obj("a", IntegerType, nullable = true)
+    val nullableLong = obj("a", LongType, nullable = true)
+    val wrappers = Seq[DataType => DataType](
+      identity,
+      obj("n", _),
+      ArrayType(_, containsNull = false),
+      MapType(StringType, _, valueContainsNull = false),
+      MapType(_, StringType, valueContainsNull = false),
+      dt => StructType(Array(StructField("n", dt, nullable = false))),
+      dt => obj("n", ArrayType(StructType(Array(StructField("n", dt, nullable = false))))))
+    wrappers.foreach { wrap =>
+      checkWidened(wrap(nullableInt))(wrap(int), wrap(nullableInt))
+      checkWidened(wrap(nullableInt))(wrap(nullableInt), wrap(int))
+      checkWidened(wrap(nullableLong))(wrap(int), wrap(nullableLong))
+      checkWidened(wrap(nullableLong))(wrap(nullableLong), wrap(int))
+      checkWidened(wrap(nullableLong))(wrap(int), wrap(nullableInt), wrap(obj("a", LongType)))
+      checkWidened(wrap(int))(NullType, wrap(int))
+      checkNotWidened(wrap(int), wrap(obj("b", IntegerType)))
+      checkNotWidened(wrap(int), wrap(obj("a", DateType)))
+      checkNotWidened(wrap(int), wrap(StructType(int.fields)))
+    }
+
+    val ab = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", IntegerType)))
+    checkNotWidened(ab, SqlObjectType(ab.fields.reverse))
+    checkNotWidened(ab, int)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkWidened(obj("A", LongType))(obj("A", IntegerType), obj("a", LongType))
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkNotWidened(obj("A", IntegerType), obj("a", LongType))
+    }
+    val upperLower =
+      SqlObjectType(Array(StructField("A", IntegerType), StructField("a", IntegerType)))
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkNotWidened(upperLower, SqlObjectType(upperLower.fields.reverse))
+      }
+    }
+
+    // Field metadata, e.g. a comment, does not need a cast.
+    val comment = new MetadataBuilder().putString("comment", "c").build()
+    val withComment = SqlObjectType(int.fields.map(_.copy(metadata = comment)))
+    val withInt = Union(
+      LocalRelation(AttributeReference("o", withComment)(), AttributeReference("i", IntegerType)()),
+      LocalRelation(AttributeReference("o", int)(), AttributeReference("i", LongType)()))
+    val widened = widenSetOperationTypes(withInt)
+    assert(widened.resolved)
+    assert(widened.expressions.isEmpty && widened.children.last == withInt.children.last)
+    assert(widened.children.head.output.head.dataType === withComment)
+
+    // Other expressions do not convert between OBJECT types.
+    assert(TypeCoercion.findWiderTypeForTwo(int, nullableInt).isEmpty)
+  }
+
+  test("SPARK-62176: WidenSetOperationTypes for STRUCTs with different names around an OBJECT") {
+    def relation(name: String, nullable: Boolean, objectName: String = "a"): LocalRelation = {
+      val objectType = SqlObjectType(Array(StructField(objectName, IntegerType, nullable)))
+      LocalRelation(AttributeReference("s", new StructType().add(name, objectType))())
+    }
+    Seq(true, false).foreach { nullable =>
+      val (left, right) = (relation("x", nullable), relation("y", !nullable))
+      val union = widenSetOperationTypes(Union(left, right))
+      assert(union.resolved)
+      union.children.foreach { child =>
+        assert(child.output.head.dataType === relation("x", true).output.head.dataType)
+      }
+      comparePlans(widenSetOperationTypes(union), union)
+      assert(!widenSetOperationTypes(Intersect(left, right, isAll = false)).resolved)
+      assert(!widenSetOperationTypes(Except(left, right, isAll = false)).resolved)
+      assert(!widenSetOperationTypes(Union(left, relation("y", nullable, "b"))).resolved)
+    }
+    // Without an OBJECT there is no cast.
+    val structs = Union(
+      LocalRelation(AttributeReference("s", new StructType().add("x", IntegerType, false))()),
+      LocalRelation(AttributeReference("s", new StructType().add("y", IntegerType))()))
+    assert(widenSetOperationTypes(structs) eq structs)
+  }
+
+  test("SPARK-62176: a recursive CTE only casts the OBJECT if its nullability differs") {
+    def objectType(nullable: Boolean): DataType =
+      SqlObjectType(Array(StructField("a", IntegerType, nullable)))
+    def loop(anchor: Seq[DataType], recursion: Seq[DataType]): UnionLoop = {
+      def relation(types: Seq[DataType]): LocalRelation =
+        LocalRelation(types.map(AttributeReference("c", _)()))
+      val outputIds = anchor.map(_ => NamedExpression.newExprId)
+      UnionLoop(1, relation(anchor), relation(recursion), outputIds)
+    }
+    Seq(
+      ArrayType(IntegerType, false) -> ArrayType(IntegerType),
+      ArrayType(IntegerType) -> ArrayType(IntegerType, false),
+      new StructType().add("x", IntegerType, false) -> new StructType().add("y", IntegerType)
+    ).foreach { case (anchorType, recursionType) =>
+      val original = loop(
+        Seq(anchorType, objectType(false)), Seq(recursionType, objectType(true)))
+      val widened = widenSetOperationTypes(original).asInstanceOf[UnionLoop]
+      assert(widened.resolved)
+      assert(widened.anchor.output.map(_.dataType) === Seq(anchorType, objectType(true)))
+      assert(widened.anchor.output.head == original.anchor.output.head)
+      assert(widened.recursion === original.recursion)
+    }
+  }
+
+  test("SPARK-62176: the types of a resolved union without an OBJECT are not compared again") {
+    var comparisons = 0
+    class TestType extends DataType {
+      override def defaultSize: Int = 1
+      override private[spark] def asNullable: DataType = this
+      override def equals(other: Any): Boolean = {
+        comparisons += 1
+        other.isInstanceOf[TestType]
+      }
+      override def hashCode(): Int = 1
+    }
+    def relation: LocalRelation = LocalRelation(AttributeReference("t", new TestType)())
+    val union = Union(relation, relation)
+    assert(union.resolved && comparisons === 1)
+    assert(TypeCoercion.WidenSetOperationTypes(union) eq union)
+    assert(comparisons === 1)
+  }
+
+  test("SPARK-62176: compatible types of set operations are not made nullable to compare them") {
+    case object TestType extends DataType {
+      override def defaultSize: Int = 1
+      override private[spark] def asNullable: DataType = throw new UnsupportedOperationException
+    }
+    def relation(nullable: Boolean): LocalRelation =
+      LocalRelation(AttributeReference("s", new StructType().add("x", TestType, nullable))())
+    val (left, right) = (relation(true), relation(false))
+    assert(Union(left, right).resolved)
+    assert(Intersect(left, right, isAll = false).resolved)
+    assert(Except(left, right, isAll = false).resolved)
+  }
+
+  test("SPARK-62176: set operations stay valid if the optimizer makes an attribute NOT NULL") {
+    def relation(wrap: DataType => DataType, nullable: Boolean): LocalRelation = {
+      val objectType = SqlObjectType(Array(StructField("a", IntegerType, nullable)))
+      LocalRelation(AttributeReference("o", wrap(objectType))())
+    }
+    Seq[DataType => DataType](identity, ArrayType(_), dt => SqlObjectType(Array(
+      StructField("n", dt)))).foreach { wrap =>
+      Seq(true, false).foreach { nullable =>
+        val (left, right) = (relation(wrap, nullable), relation(wrap, !nullable))
+        val union = Union(left, right)
+        assert(union.resolved)
+        assert(union.output.head.dataType === relation(wrap, nullable = true).output.head.dataType)
+        assert(Intersect(left, right, isAll = false).resolved)
+        assert(Except(left, right, isAll = false).resolved)
+      }
+    }
+  }
+
   test("Transform Decimal precision/scale for union except and intersect") {
     def checkOutput(logical: LogicalPlan, expectTypes: Seq[DataType]): Unit = {
       logical.output.zip(expectTypes).foreach { case (attr, dt) =>

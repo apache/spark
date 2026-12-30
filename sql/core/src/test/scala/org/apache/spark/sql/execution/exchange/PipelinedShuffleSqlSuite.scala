@@ -48,7 +48,7 @@ import org.apache.spark.shuffle.{
 import org.apache.spark.shuffle.local.pipelined.ChannelShuffleRendezvous
 import org.apache.spark.sql.{Column, DataFrame, Dataset, Row, SparkSession}
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
+import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, SinglePartition}
 import org.apache.spark.sql.classic.{SparkSession => ClassicSparkSession}
 import org.apache.spark.sql.connector.catalog.CatalogPlugin
 import org.apache.spark.sql.connector.catalog.transactions.Transaction
@@ -1870,6 +1870,21 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
         }
         assert(completedScan.inputRDD.getNumPartitions == 4)
       }
+    }
+  }
+
+  test("SPARK-61296: an ordered limit exchange leaves the plan regular") {
+    withCluster(2) { spark =>
+      val source = spark.range(0, 20, 1, 2).queryExecution.sparkPlan
+      val hashShuffle = ShuffleExchangeExec(HashPartitioning(source.output, 2), source)
+      val plan = ShuffleExchangeExec(SinglePartition, hashShuffle, ORDERED_LIMIT)
+
+      // The hash-only group check also rejects this plan; the origin guard is defensive.
+      val result = DistributedPipelinedShuffle().apply(plan)
+      assert(result eq plan)
+      assert(!result.isInstanceOf[PipelinedShuffleResultExec])
+      val exchanges = collect(result) { case s: ShuffleExchangeExec => s }
+      assert(exchanges.size == 2 && exchanges.forall(!_.pipelined))
     }
   }
 

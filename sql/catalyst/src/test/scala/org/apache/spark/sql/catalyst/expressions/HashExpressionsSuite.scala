@@ -945,6 +945,16 @@ class HashExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-62164: a UDT that is stored as an OBJECT hashes as the OBJECT") {
+    val udt = new ExampleObjectUDT
+    val value = InternalRow(1, 2.5d)
+    val udtLiteral = Literal(value, udt)
+    val obj = Literal(value, udt.sqlType)
+    checkEvaluation(Murmur3Hash(Seq(udtLiteral), 42), Murmur3Hash(Seq(obj), 42).eval())
+    checkEvaluation(XxHash64(Seq(udtLiteral), 42), XxHash64(Seq(obj), 42).eval())
+    checkEvaluation(HiveHash(Seq(udtLiteral)), HiveHash(Seq(obj)).eval())
+  }
+
   test("Support TimeType") {
     val time = Literal.create(LocalTime.of(23, 50, 59, 123456000), TimeType())
     checkEvaluation(Murmur3Hash(Seq(time), 10), 545499634)

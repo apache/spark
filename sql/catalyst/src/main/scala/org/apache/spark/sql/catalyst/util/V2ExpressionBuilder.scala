@@ -32,8 +32,8 @@ import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg,
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate => V2Predicate}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, DecimalType,
-  IntegerType, MapType, SqlObjectType, StringType, TimestampNTZNanosType, TimestampNTZType,
-  UuidType}
+  IntegerType, MapType, SqlObjectType, StringType, StructType, TimestampNTZNanosType,
+  TimestampNTZType, UuidType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -240,9 +240,12 @@ class V2ExpressionBuilder(
       None
     // Connectors cannot be assumed to parse UUID text with Spark's grammar.
     case Cast(_, target, _, _) if target.existsRecursively(_ == UuidType) => None
-    // A V2 cast does not keep the tags of `Cast`, without which a cast between OBJECT types is
-    // invalid. A constraint, default or generated column then uses its SQL text instead.
+    // A V2 cast does not keep the tags of `Cast`, without which a cast to an OBJECT, or from an
+    // OBJECT to a STRUCT, is invalid. A constraint, default or generated column then uses its SQL
+    // text instead.
     case Cast(_, target, _, _) if target.existsRecursively(_.isInstanceOf[SqlObjectType]) => None
+    case Cast(child, target, _, _) if target.existsRecursively(_.isInstanceOf[StructType]) &&
+        child.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]) => None
     case Cast(child, dataType, _, evalMode)
         if evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType) =>
       generateExpression(child).map(v => new V2Cast(v, child.dataType, dataType))

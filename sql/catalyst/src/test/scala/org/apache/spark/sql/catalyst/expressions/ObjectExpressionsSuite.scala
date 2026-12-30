@@ -376,6 +376,76 @@ class ObjectExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       "The 0th field 'c0' of input row cannot be null.")
   }
 
+  test("SPARK-63364: AssertNestedNotNull rejects only an actual NULL") {
+    val target = new StructType()
+      .add("i", IntegerType, nullable = false)
+      .add("a", ArrayType(new StructType().add("x", IntegerType, nullable = false)))
+      .add("m", MapType(StringType, ArrayType(IntegerType, containsNull = false)))
+      .add("k", MapType(new StructType().add("x", IntegerType, nullable = false), IntegerType))
+    val nullableTarget = AssertNestedNotNull.withNullableFields(target)
+    assert(nullableTarget == target.asNullable)
+
+    def assertNotNull(value: Expression): Expression = {
+      val result = AssertNestedNotNull.assign(target, Seq("v"))(_ => value)
+      assert(result.dataType == target)
+      result
+    }
+    // The same check for a value in the unsafe format
+    val toUnsafe = UnsafeProjection.create(Array[DataType](nullableTarget))
+    val unsafeValue = BoundReference(0, nullableTarget, nullable = true)
+    Seq(
+      null,
+      Row(1, null, null, null),
+      Row(1, Seq(Row(2), null), Map("k" -> null, "l" -> Seq(3)), Map(Row(4) -> null))
+    ).foreach { value =>
+      val literal = Literal.create(value, nullableTarget)
+      checkEvaluation(assertNotNull(literal), literal.value)
+      checkEvaluation(assertNotNull(unsafeValue), literal.value,
+        toUnsafe(InternalRow(literal.value)))
+    }
+    Seq(
+      Row(null, null, null, null) -> "\nv\ni\n",
+      Row(1, Seq(Row(2), Row(null)), null, null) -> "\nv\na\nelement\nx\n",
+      Row(1, null, Map("k" -> Seq(1, null)), null) -> "\nv\nm\nvalue\nelement\n",
+      Row(1, null, null, Map(Row(null) -> 1)) -> "\nv\nk\nkey\nx\n"
+    ).foreach { case (value, path) =>
+      val literal = Literal.create(value, nullableTarget)
+      checkExceptionInExpression[SparkRuntimeException](assertNotNull(literal), path)
+      checkExceptionInExpression[SparkRuntimeException](
+        assertNotNull(unsafeValue), toUnsafe(InternalRow(literal.value)), path)
+    }
+
+    // Nothing to check
+    val nullable = Literal.create(Row(1), new StructType().add("i", IntegerType))
+    assert(AssertNestedNotNull.assign(nullable.dataType, Nil)(_ => nullable) eq nullable)
+  }
+
+  test("SPARK-62181: AssertNestedNotNull checks the attributes of an OBJECT") {
+    def objectType(dataType: DataType): SqlObjectType =
+      SqlObjectType(Array(StructField("x", dataType, nullable = false)))
+    // Each type has the NOT NULL attribute `x` or field `f` at a different place.
+    val integer = objectType(IntegerType)
+    val struct = new StructType().add("f", IntegerType, nullable = false)
+    Seq[(DataType, Any => Any, String)](
+      (integer, x => Row(x), "x"),
+      (objectType(integer), x => Row(Row(x)), "x\nx"),
+      (objectType(struct), x => Row(Row(x)), "x\nf"),
+      (objectType(ArrayType(integer)), x => Row(Seq(null, Row(x))), "x\nelement\nx"),
+      (ArrayType(integer), x => Seq(Row(x)), "element\nx"),
+      (MapType(integer, StringType), x => Map(Row(x) -> null), "key\nx"),
+      (new StructType().add("m", MapType(StringType, integer)), x => Row(Map("k" -> Row(x))),
+        "m\nvalue\nx")
+    ).foreach { case (target, value, path) =>
+      def assign(value: Any): Expression =
+        AssertNestedNotNull.assign(target, Seq("v"))(Literal.create(value, _))
+      Seq(null, value(1)).foreach { v =>
+        assert(assign(v).dataType == target)
+        checkEvaluation(assign(v), CatalystTypeConverters.createToCatalystConverter(target)(v))
+      }
+      checkExceptionInExpression[SparkRuntimeException](assign(value(null)), s"\nv\n$path\n")
+    }
+  }
+
   test("SPARK-23591: EncodeUsingSerializer should support interpreted execution") {
     val cls = ObjectType(classOf[java.lang.Integer])
     val inputObject = BoundReference(0, cls, nullable = true)

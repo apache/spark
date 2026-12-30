@@ -24,7 +24,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver.DefaultValueFillMode.{FILL, NONE, RECURSE}
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
+import org.apache.spark.sql.catalyst.expressions.objects.{AssertNestedNotNull, AssertNotNull}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -87,17 +87,28 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
     val resolved: Seq[NamedExpression] = {
       outputColumns.zip(expected).map { case (inputColumn, expectedVariable) =>
-        if (DataTypeUtils.sameType(inputColumn.dataType, expectedVariable.dataType)) {
+        val target = expectedVariable.dataType
+        val sameType = DataTypeUtils.sameType(inputColumn.dataType, target)
+        if (sameType && DataType.equalsIgnoreNameAndCompatibleNullability(
+            inputColumn.dataType, target)) {
           inputColumn
         } else {
-          // SET VAR always uses the ANSI store assignment policy
-          val cast = Cast(
-            inputColumn,
-            expectedVariable.dataType,
-            Option(conf.sessionLocalTimeZone),
-            ansiEnabled = true)
-          Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, conf)
-          newAlias(cast, expectedVariable.identifier.name)
+          val name = expectedVariable.identifier.name
+          val value = AssertNestedNotNull.assign(target, Seq(name)) { nullableTarget =>
+            if (sameType) {
+              // Only the check for NULL is needed.
+              inputColumn
+            } else {
+              // SET VAR always uses the ANSI store assignment policy
+              val cast = Cast(
+                inputColumn,
+                nullableTarget,
+                Option(conf.sessionLocalTimeZone),
+                ansiEnabled = true)
+              Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, conf)
+            }
+          }
+          newAlias(value, name)
         }
       }
     }
@@ -277,7 +288,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     }
 
     val canWriteValue = canWrite(
-      tableName, value.dataType, attrTypeWithoutCharVarchar,
+      tableName, value.dataType, withNullableAttributes(attrTypeWithoutCharVarchar),
       byName = true, conf, addError, colPath, ansiStoreAssignmentCastCheck)
 
     if (canWriteValue) {
@@ -288,7 +299,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         case _: SqlObjectType => unwrapUDT(nullCheckedValue, attrTypeWithoutCharVarchar)
         case _ => nullCheckedValue
       }
-      val casted = cast(unwrapped, attrTypeWithoutCharVarchar, conf, colPath.quoted)
+      val casted = castNullChecked(unwrapped, attrTypeWithoutCharVarchar, conf, colPath)
       val exprWithStrLenCheck = if (!attrTypeHasCharVarchar ||
           !CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
         casted
@@ -911,7 +922,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     }
 
     val canWriteExpr = canWrite(
-      tableName, queryExpr.dataType, attrTypeWithoutCharVarchar,
+      tableName, queryExpr.dataType, withNullableAttributes(attrTypeWithoutCharVarchar),
       byName, conf, addError, colPath, ansiStoreAssignmentCastCheck)
 
     if (canWriteExpr) {
@@ -923,7 +934,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
           queryExpr
         } else {
           val udtUnwrapped = unwrapUDT(queryExpr, attrTypeWithoutCharVarchar)
-          val casted = cast(udtUnwrapped, attrTypeWithoutCharVarchar, conf, colPath.quoted)
+          val casted = castNullChecked(udtUnwrapped, attrTypeWithoutCharVarchar, conf, colPath)
           if (!attrTypeHasCharVarchar ||
               !CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
             casted
@@ -1031,6 +1042,35 @@ object TableOutputResolver extends SQLConfHelper with Logging {
   private def fieldType(dataType: DataType, ordinal: Int): DataType = dataType match {
     case StructLike(fields) if ordinal < fields.length => fields(ordinal).dataType
     case _ => NullType
+  }
+
+  /**
+   * The type to compare a value with: only an actual NULL in a NOT NULL attribute of an OBJECT
+   * fails, see `castNullChecked`. What is outside of an OBJECT keeps its nullability.
+   */
+  private def withNullableAttributes(dataType: DataType): DataType =
+    dataType.transformRecursively { case o: SqlObjectType => o.asNullable }
+
+  /**
+   * Casts a value to the type of its column. An OBJECT is cast as one value, and so is a VARIANT
+   * to a type that contains an OBJECT. So this also checks for a NULL in a NOT NULL attribute,
+   * under every store assignment policy, unless the types rule out such a NULL. What is outside of
+   * an OBJECT is not checked here.
+   */
+  private def castNullChecked(
+      expr: Expression,
+      expectedType: DataType,
+      conf: SQLConf,
+      colPath: Seq[String]): Expression = {
+    val direct = cast(expr, expectedType, conf, colPath.quoted)
+    val nullableType = withNullableAttributes(expectedType)
+    if (nullableType == expectedType ||
+        (direct.resolved && Cast.neverAddsNestedNull(expr.dataType, expectedType))) {
+      direct
+    } else {
+      val target = AssertNestedNotNull.withNullableFields(expectedType)
+      AssertNestedNotNull(cast(expr, nullableType, conf, colPath.quoted), target, colPath)
+    }
   }
 
   private def cast(
