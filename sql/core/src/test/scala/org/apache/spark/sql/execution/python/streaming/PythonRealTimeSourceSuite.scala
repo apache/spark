@@ -36,7 +36,7 @@ import org.json4s.jackson.JsonMethods.parse
 import org.mockito.Mockito._
 
 import org.apache.spark.{SparkConf, SparkException, SparkThrowable, SparkUnsupportedOperationException, TaskContext}
-import org.apache.spark.api.python.{PythonFunction, PythonWorker, PythonWorkerFactory, PythonWorkerUtils}
+import org.apache.spark.api.python.{PythonFunction, PythonUtils, PythonWorker, PythonWorkerFactory, PythonWorkerUtils}
 import org.apache.spark.rdd.BlockRDD
 import org.apache.spark.sql.{DataFrame, ForeachWriter, Row}
 import org.apache.spark.sql.IntegratedUDFTestUtils.{createUserDefinedPythonDataSource, shouldTestPandasUDFs, TestPythonUDF}
@@ -195,7 +195,10 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
           |    write_with_length(value.encode("utf-8"), stream)
           |    stream.flush()
           |""".stripMargin)
-      val environment = Map("PYTHONPATH" -> directory.getCanonicalPath,
+      val environment = Map("PYTHONPATH" -> PythonUtils.mergePythonPaths(
+        directory.getCanonicalPath,
+        getWorkspaceFilePath("python").toFile.getCanonicalPath,
+        getWorkspaceFilePath("python", "lib", PythonUtils.PY4J_ZIP_NAME).toFile.getCanonicalPath),
         "SPARK_PYTHON_RUNTIME" -> "PYTHON_WORKER")
       val python = org.apache.spark.sql.IntegratedUDFTestUtils.pythonExec
       Seq(4, 5).foreach { arity =>
