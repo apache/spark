@@ -266,7 +266,10 @@ class PythonWorkerFactorySuite extends SparkFunSuite with SharedSparkContext {
           stream.foreach(records.forward(_, bytes, offset, length))
         }
       }
-      val environment = Map("PYTHONPATH" -> directory.getCanonicalPath,
+      val environment = Map("PYTHONPATH" -> PythonUtils.mergePythonPaths(
+        directory.getCanonicalPath,
+        getWorkspaceFilePath("python").toFile.getCanonicalPath,
+        getWorkspaceFilePath("python", "lib", PythonUtils.PY4J_ZIP_NAME).toFile.getCanonicalPath),
         "SPARK_PYTHON_RUNTIME" -> "PYTHON_WORKER")
       val python = sys.env.getOrElse("PYSPARK_PYTHON", "python3")
       val factory = arity match {
