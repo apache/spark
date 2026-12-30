@@ -137,6 +137,21 @@ SELECT a, shape FROM streaming_sql_golden_object_union_sink ORDER BY a;
 
 DROP TABLE streaming_sql_golden_object_union_sink;
 
+-- The common type of OBJECT values that differ in nullability and in the type of an attribute.
+DROP TABLE IF EXISTS streaming_sql_golden_object_common_sink;
+CREATE TABLE streaming_sql_golden_object_common_sink (a BIGINT, shape STRING) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_common_flow AS
+INSERT INTO streaming_sql_golden_object_common_sink BY NAME
+SELECT o.a AS a, typeof(o) AS shape FROM (
+  SELECT IF(v > 1, object('a', nullif(v * 10L, 20L)), coalesce(object('a', 1), object('a', v))) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source));
+
+REFRESH FLOW streaming_sql_golden_object_common_flow;
+SELECT a, shape FROM streaming_sql_golden_object_common_sink ORDER BY a;
+
+DROP TABLE streaming_sql_golden_object_common_sink;
+
 DROP TABLE streaming_sql_golden_object_eq_sink;
 DROP TABLE streaming_sql_golden_object_eqns_sink;
 

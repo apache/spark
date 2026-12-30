@@ -451,12 +451,24 @@ object Cast extends QueryErrorsBase {
 
   /**
    * A tag to identify an internal OBJECT comparison coercion (SPARK-62160, SPARK-62161): a cast
-   * the analyzer adds, for the operands of a comparison and the columns of a set operation
-   * (SPARK-62176), between OBJECTs with matching attribute names, in order, or between ARRAYs,
-   * MAPs and STRUCTs that contain such OBJECTs. Unlike [[BY_TABLE_INSERTION]] it validates through
-   * `canCastForObjectComparison`.
+   * the analyzer adds, for the operands of a comparison, the columns of a set operation
+   * (SPARK-62176) and other values that need a common type (SPARK-62177), between OBJECTs with
+   * matching attribute names, in order, or between ARRAYs, MAPs and STRUCTs that contain such
+   * OBJECTs. Unlike [[BY_TABLE_INSERTION]] it validates through `canCastForObjectComparison`.
    */
   val OBJECT_COMPARISON = TreeNodeTag[Unit]("object_comparison")
+
+  /** A cast that type coercion adds to give `child` the common type `dataType`. */
+  private[sql] def toCommonType(
+      child: Expression,
+      dataType: DataType,
+      timeZoneId: Option[String] = None): Cast = {
+    val cast = Cast(child, dataType, timeZoneId)
+    if (dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      cast.setTagValue(OBJECT_COMPARISON, ())
+    }
+    cast
+  }
 
   /**
    * Validation for the internal OBJECT comparison coercion (SPARK-62160). Accepts only a cast
@@ -1340,7 +1352,7 @@ object Cast extends QueryErrorsBase {
     // A numeric up-cast holds also from or to a decimal of a negative scale, as a widening between
     // decimals never calls `Decimal.toLong`; a change to a negative scale only checks that
     // `spark.sql.legacy.allowNegativeScaleOfDecimal` is on. So does a decimal to a FLOAT or a
-    // DOUBLE. The other ones do not: `Decimal.toLong` raises for a decimal of a negative scale.
+    // DOUBLE. The other ones are left out conservatively for a decimal of a negative scale.
     isNumericUpCast(from, to) || isDecimalToFloatOrDouble(from, to) ||
       (!negativeScale && (isTimestampToDate(from, to) || isToPlainString(from, to)))
 
@@ -1351,8 +1363,8 @@ object Cast extends QueryErrorsBase {
       to: DataType,
       evalMode: EvalMode.Value,
       negativeScale: Boolean): Boolean = evalMode match {
-    // TRY mode catches the errors of the cast, but not from a string, which runs the LEGACY cast,
-    // and that one raises for a decimal of a negative scale.
+    // TRY mode catches the errors of the cast, but not from a string, which runs the LEGACY cast;
+    // that one is left out conservatively for a decimal of a negative scale.
     case EvalMode.TRY => !negativeScale || !from.isInstanceOf[StringType]
     // A cast of a date to a timestamp is left out also in LEGACY mode, as converting a date far
     // from the epoch to microseconds overflows there.
