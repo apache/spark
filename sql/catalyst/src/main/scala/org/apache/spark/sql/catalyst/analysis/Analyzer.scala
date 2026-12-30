@@ -228,8 +228,11 @@ case class AnalysisContext(
     outerPlan: Option[LogicalPlan] = None,
     // Whether the plan under analysis is the plan of a subquery expression, see `withOuterPlan`.
     // The analysis of the query around the subquery resolves its optional references (`x?`), see
-    // `ResolveOptionalReferences`. The body of a SQL function that the subquery calls is not such
-    // a plan, also when it resolves names against `outerPlan`.
+    // `ResolveOptionalReferences`, and pads its string comparisons, see `ApplyCharTypePadding`.
+    // The single-pass analyzer also sets it while it rewrites the plan of a subquery expression,
+    // see `withSubqueryPlan`, so that both analyzers leave those comparisons to the pass over the
+    // whole query. The body of a SQL function that the subquery calls is not such a plan, also
+    // when it resolves names against `outerPlan`.
     isSubqueryPlan: Boolean = false,
     collation: Option[String] = None,
     // Whether the plan under analysis defines a view, i.e. stores the text of a query that is
@@ -425,6 +428,17 @@ object AnalysisContext {
     val context =
       originContext.copy(isDefault = false, outerPlan = Some(outerPlan), isSubqueryPlan = true)
     set(context)
+    try f finally { set(originContext) }
+  }
+
+  /**
+   * Runs `f` with `isSubqueryPlan` set and every other field kept. Unlike `withOuterPlan`, it does
+   * not change `outerPlan`: the single-pass analyzer uses it to run its post-resolution rules on
+   * the resolved plan of a subquery expression, see `PlanRewriter`.
+   */
+  def withSubqueryPlan[A](f: => A): A = {
+    val originContext = value.get()
+    set(originContext.copy(isSubqueryPlan = true))
     try f finally { set(originContext) }
   }
 
@@ -1057,8 +1071,10 @@ class Analyzer(
       // resolved column of the null-supplying side of an outer join, so we need to run
       // `UpdateAttributeNullability` to update nullability of the attributes. After updating
       // attribute nullability, `ScalaUDF`s reading them may need null handling as well, so we
-      // should run these two rules repeatedly.
+      // should run these two rules repeatedly. The same goes for references to a CTE
+      // and outer references.
       HandleNullInputsForUDF,
+      UpdateReferenceNullability,
       UpdateAttributeNullability),
     Batch("UDF", Once,
       ResolveEncodersInUDF),
@@ -1969,9 +1985,19 @@ class Analyzer(
       case u @ Union(children, _, _)
           // if there are duplicate output columns, give them unique expr ids
           if (u.allChildrenCompatible &&
-          conf.getConf(SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION)) &&
-          children.exists(c => c.output.map(_.exprId).distinct.length < c.output.length) =>
+          (conf.getConf(SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION) ||
+            // Such a union is only resolved without duplicates, see `requiresDistinctColumns`.
+            (!conf.unionIsResolvedWhenDuplicatesPerChildResolved && u.hasObjectColumn))) &&
+          children.exists(c => c.output.map(_.exprId).distinct.length < c.output.length) &&
+          // Type coercion comes first, also if it only changes the nullability in an OBJECT.
+          !(u.hasObjectColumn && u.needsNullabilityCasts) =>
         DeduplicateUnionChildOutput.deduplicateOutputPerChild(u)
+
+      // The casts give duplicate columns different expr ids, so add them before the parents are
+      // resolved.
+      case s: SetOperation if s.resolved && s.castsDuplicateColumn =>
+        val typeCoercion = if (conf.ansiEnabled) AnsiTypeCoercion else TypeCoercion
+        typeCoercion.WidenSetOperationTypes(s)
 
       // A special case for Generate, because the output of Generate should not be resolved by
       // ResolveReferences. Attributes in the output will be resolved by ResolveGenerate.
@@ -2616,6 +2642,10 @@ class Analyzer(
             // It's a builtin or temp function - no need for catalog lookup or caching
             f
           } else {
+            // A system builtin cannot be persistent, and the lookup below would reject the
+            // `system` catalog, so report the disabled type first.
+            if (nameParts.size == 3) functionResolution.checkTypeBuiltinEnabled(nameParts)
+
             // Might be a persistent function - compute full name and check cache first
             val CatalogAndIdentifier(catalog, ident) =
               relationResolution.expandIdentifier(nameParts)
@@ -2646,6 +2676,7 @@ class Analyzer(
                   throw QueryCompilationErrors.notAScalarFunctionError(nameParts.mkString("."), f)
 
                 case FunctionType.NotFound =>
+                  functionResolution.checkTypeBuiltinEnabled(nameParts)
                   val searchPath =
                     functionResolution.sqlResolutionPathEntriesForAnalysis.map(_.quoted)
                   throw QueryCompilationErrors.unresolvedRoutineError(
@@ -4725,7 +4756,7 @@ class Analyzer(
       }
     }
 
-    private def fail(schema: StructType, maxOrdinal: Int): Unit = {
+    private def fail(schema: DataType, maxOrdinal: Int): Unit = {
       throw QueryCompilationErrors.fieldNumberMismatchForDeserializerError(schema, maxOrdinal)
     }
 
@@ -4753,7 +4784,7 @@ class Analyzer(
      * Tuple fields, and throw an exception if they do not match.
      */
     private def validateNestedTupleFields(deserializer: Expression): Unit = {
-      val structChildToOrdinals = deserializer
+      deserializer
         // There are 2 kinds of `GetStructField`:
         //   1. resolved from `UnresolvedExtractValue`, and it will have a `name` property.
         //   2. created when we build deserializer expression for nested tuple, no `name` property.
@@ -4761,14 +4792,19 @@ class Analyzer(
         // `GetStructField` without the name property.
         .collect { case g: GetStructField if g.name.isEmpty => g }
         .groupBy(_.child)
-        .transform((_, v) => v.map(_.ordinal).distinct.sorted)
-
-      structChildToOrdinals.foreach { case (expr, ordinals) =>
-        val schema = expr.dataType.asInstanceOf[StructType]
-        if (ordinals != schema.indices) {
-          fail(schema, ordinals.last)
+        .values
+        .foreach { getFields =>
+          val schema = getFields.head.childSchema
+          val ordinals = getFields.map(_.ordinal).distinct.sorted
+          if (ordinals != schema.indices) {
+            // Name an OBJECT as such. A FILE is reported as a struct, which lists its fields.
+            val reportedType = getFields.head.child.dataType match {
+              case o: SqlObjectType => o
+              case _ => schema
+            }
+            fail(reportedType, ordinals.last)
+          }
         }
-      }
     }
   }
 

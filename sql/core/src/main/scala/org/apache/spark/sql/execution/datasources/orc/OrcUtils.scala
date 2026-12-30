@@ -574,9 +574,20 @@ object OrcUtils extends Logging {
     } else {
       StructType(dataSchema.fields ++ partitionSchema.fields)
     }
+    // The ORC reader also parses the trailing partition fields, even though Spark supplies
+    // their values from the path. Give ORC a binary placeholder for those UUID slots only.
+    val orcSchema = if (partitionSchema.exists(_.dataType == UuidType)) {
+      val partitions = partitionSchema.fields.map {
+        case f if f.dataType == UuidType => f.copy(dataType = BinaryType)
+        case f => f
+      }
+      StructType(readSchema.fields.dropRight(partitions.length) ++ partitions)
+    } else {
+      readSchema
+    }
     // Spark CHAR/VARCHAR in the read schema are Catalyst constraints; ask ORC for STRING.
     val resultSchemaString =
-      OrcUtils.getOrcSchemaString(orcReadSchemaWithoutCharVarchar(readSchema))
+      OrcUtils.getOrcSchemaString(orcReadSchemaWithoutCharVarchar(orcSchema))
     OrcConf.MAPRED_INPUT_SCHEMA.setString(conf, resultSchemaString)
     resultSchemaString
   }

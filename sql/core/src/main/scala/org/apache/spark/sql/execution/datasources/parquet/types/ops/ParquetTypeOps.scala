@@ -292,21 +292,17 @@ private[parquet] object ParquetTypeOps {
       .orNull
 
   /**
-   * Reverse lookup for filter pushdown: given a Parquet field's logical annotation and
-   * primitive type (from the file schema), returns the framework filter ops that owns that
-   * encoding, if any. Used by `ParquetFilters` (via its FrameworkFilterOps extractor) so
-   * framework types participate in predicate pushdown with no per-type changes there.
-   *
-   * Only the primitive name + logical annotation are matched, not the type length. That is
-   * sufficient today because every registered ops is a fixed-width primitive (getTypeLength == 0),
-   * so length carries no information. A future FIXED_LEN_BYTE_ARRAY-backed ops would need length
-   * added to the key to disambiguate widths.
+   * Reverse lookup for the FrameworkFilterOps extractor in `ParquetFilters`. Returns the
+   * registered filter ops whose logical annotation, primitive type and width all match the
+   * Parquet field. Primitives other than FIXED_LEN_BYTE_ARRAY use width 0.
    */
   private[parquet] def filterOpsFor(
       logicalTypeAnnotation: LogicalTypeAnnotation,
-      primitiveTypeName: PrimitiveTypeName): Option[ParquetFilterOps] =
+      primitiveTypeName: PrimitiveTypeName,
+      typeLength: Int): Option[ParquetFilterOps] =
     filterOpsList.find { ops =>
       ops.primitiveTypeName == primitiveTypeName &&
+        ops.typeLength == typeLength &&
         ops.logicalTypeAnnotation == logicalTypeAnnotation
     }
 
@@ -319,5 +315,6 @@ private[parquet] object ParquetTypeOps {
     TimeTypeParquetOps.filterOps,
     TimeTypeParquetOps.filterOpsAdjustedToUtc,
     TimestampNanosParquetOps.ltzFilterOps,
-    TimestampNanosParquetOps.ntzFilterOps)
+    TimestampNanosParquetOps.ntzFilterOps,
+    UuidTypeParquetOps.filterOps)
 }

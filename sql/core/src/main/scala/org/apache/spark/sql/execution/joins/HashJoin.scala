@@ -111,9 +111,11 @@ trait HashJoin extends JoinCodegenSupport {
   }
 
   protected lazy val (buildKeys, streamedKeys) = {
+    // An OBJECT type also compares the nullability of its attributes, and the optimizer can make
+    // an attribute of one side NOT NULL.
     require(leftKeys.length == rightKeys.length &&
-      leftKeys.map(_.dataType)
-        .zip(rightKeys.map(_.dataType))
+      leftKeys.map(_.dataType.asNullable)
+        .zip(rightKeys.map(_.dataType.asNullable))
         .forall(types => DataType.equalsStructurally(types._1, types._2, ignoreNullability = true)),
       "Join keys from two sides should have same length and types")
     buildSide match {

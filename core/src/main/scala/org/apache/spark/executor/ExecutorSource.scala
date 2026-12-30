@@ -147,6 +147,8 @@ class ExecutorSource(
     metricRegistry.counter(MetricRegistry.name("resultSize"))
   val METRIC_DISK_BYTES_SPILLED =
     metricRegistry.counter(MetricRegistry.name("diskBytesSpilled"))
+  val METRIC_DISK_SPILL_WRITE_TIME =
+    metricRegistry.counter(MetricRegistry.name("diskSpillWriteTime"))
   val METRIC_MEMORY_BYTES_SPILLED =
     metricRegistry.counter(MetricRegistry.name("memoryBytesSpilled"))
 }

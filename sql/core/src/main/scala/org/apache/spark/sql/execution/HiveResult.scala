@@ -93,7 +93,11 @@ object HiveResult extends SQLConfHelper {
       case other =>
         val timeFormatters = getTimeFormatters
         val binaryFormatter = getBinaryFormatter
-        val result: Seq[Seq[Any]] = other.executeCollectPublic().map(_.toSeq).toImmutableArraySeq
+        // The rows and the types both come from the root plan: for a command, its
+        // CommandResultExec, which has the command's result columns even when the plan that ran
+        // the command does not list them, as for a CALL.
+        val result: Seq[Seq[Any]] =
+          executedPlan.executeCollectPublic().map(_.toSeq).toImmutableArraySeq
         // We need the types so we can output struct field names
         val types = executedPlan.output.map(_.dataType)
         // Reformat to match hive tab delimited output.
@@ -147,7 +151,7 @@ object HiveResult extends SQLConfHelper {
         toHiveString((key, kType), true, formatters, binaryFormatter) + ":" +
           toHiveString((value, vType), true, formatters, binaryFormatter)
       }.toSeq.sorted.mkString("{", ",", "}")
-    case (struct: Row, StructType(fields)) =>
+    case (struct: Row, StructLike(fields)) =>
       struct.toSeq.zip(fields).map { case (v, t) =>
         s""""${t.name}":${toHiveString((v, t.dataType), true, formatters, binaryFormatter)}"""
       }.mkString("{", ",", "}")

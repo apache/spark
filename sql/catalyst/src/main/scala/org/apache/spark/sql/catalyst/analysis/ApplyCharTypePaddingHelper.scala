@@ -54,8 +54,9 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   WithCTE
 }
 import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY, INSET}
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{CharType, DataType, StringHelper, StringType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -101,6 +102,21 @@ object ApplyCharTypePaddingHelper {
     } else {
       val newPlan = Project(projectList, cleanedRelation())
       newPlan -> relation.output.zip(newPlan.output)
+    }
+  }
+
+  /**
+   * Returns whether string comparisons with CHAR columns also pad a CHAR column to its own length
+   * when the CHAR column or string literal it is compared with is not longer, or `None` if they
+   * are not padded at all. A CHAR column compared with a longer CHAR column or string literal is
+   * padded to that length either way.
+   */
+  private[sql] def stringComparisonPadCharCol(conf: SQLConf): Option[Boolean] = {
+    if (conf.charVarcharAsString && !conf.charVarcharStandardSemantics) {
+      None
+    } else {
+      Some(CharVarcharReadMode.fromConf(conf).isEmpty &&
+        !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
     }
   }
 
@@ -238,6 +254,15 @@ object ApplyCharTypePaddingHelper {
     }
   }
 
+  /**
+   * Pads a string comparison with CHAR columns whose children are resolved. `constantString`
+   * recognizes the constants that a CHAR column is compared with.
+   *
+   * Two columns of the same type compared with each other, or a column value of an IN subquery
+   * and the column of the same type that the subquery returns at its position, are padded only if
+   * `padCharCol` is true and they have different expression IDs: a column compared with itself
+   * needs no padding.
+   */
   private[sql] def singleNodePaddingForStringComparison(
       expression: Expression,
       padCharCol: Boolean,
@@ -292,8 +317,10 @@ object ApplyCharTypePaddingHelper {
       // CHAR column and a STRING column that is not padded at all, split the IN into an OR of
       // INs whose elements are each padded the same way, so that the value is padded for the
       // elements of each IN on its own. `InWithMixedPadding` describes how the list is split, and
-      // the TODO in `inElementPadding` lists the elements that are not padded yet.
-      case i @ inWithMixedPadding(valueCharType, groups) =>
+      // the TODO in `inElementPadding` lists the elements that are not padded yet. The legacy
+      // config skips the split and leaves such an IN to the cases below, as before the split.
+      case i @ inWithMixedPadding(valueCharType, groups)
+          if !SQLConf.get.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST) =>
         val unpaddedIns = groups.map { case (_, group) => i.copy(list = group) }
         val newIns = groups.zip(unpaddedIns).map { case ((padding, _), in) =>
           padding match {

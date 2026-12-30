@@ -527,7 +527,7 @@ class CteScope(
           }
           val ref = UnionLoopRef(
             params.cteId,
-            anchorOutput.map(_.newInstance().withNullability(true)),
+            UnionLoopRef.outputFor(anchorOutput),
             accumulated = false
           )
           Some(

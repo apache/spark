@@ -16,10 +16,10 @@
  */
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.expressions.{Cast, EvalMode, Expression}
-import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
+import org.apache.spark.sql.catalyst.expressions.{Cast, EvalMode, Expression, FileTypeCastUtils}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreeNodeTag}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, FileType, StringType}
+import org.apache.spark.sql.types.FileType
 
 /**
  * Gives a cast of a FILE to BINARY or STRING its meaning, which is to read the bytes of the file.
@@ -34,22 +34,36 @@ import org.apache.spark.sql.types.{BinaryType, FileType, StringType}
  * }}}
  *
  * A read that fails throws, except for the repeatable failures that `TRY_CAST` turns into NULL,
- * whatever the value of `spark.sql.ansi.enabled` is; see [[LoadFileContent]]. The cast to STRING
+ * whatever the value of `spark.sql.ansi.enabled` is; see
+ * [[org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent]]. The cast to STRING
  * then decodes the bytes as a cast of a BINARY does, so it does not check that they are UTF-8.
  *
- * Only a FILE that is the value to cast itself is rewritten. A FILE inside an array, struct or
- * map is not, and the cast of such a value keeps failing.
+ * A FILE at any depth in an array element, a struct field or a map value is read in the same
+ * way when its place in the target type is BINARY or STRING, or when a value that holds it is cast
+ * to STRING. Each read has its own size limit, and a failed TRY_CAST read makes only that element,
+ * field or value NULL. The rewrite is kept only when the rewritten cast passes its type check, so
+ * that a cast that stays invalid reports the value as written, with its FILE type.
  */
 object FileCastCoercion {
 
+  /**
+   * The child of a rewritten cast as the user wrote it, which names the cast, as the rewritten
+   * child holds the reads and, for a nested FILE, the lambda functions and struct rebuilds.
+   */
+  val ORIGINAL_CHILD = TreeNodeTag[Expression]("file_cast_original_child")
+
   def apply(expression: Expression): Expression = expression match {
-    case cast @ Cast(child, _: StringType | BinaryType, _, evalMode)
-        if child.dataType.isInstanceOf[FileType] && isUserSpecified(cast) &&
-          SQLConf.get.isFileTypeEnabled =>
-      val failOnError = evalMode != EvalMode.TRY
-      val rewritten = cast.copy(child = LoadFileContent(child, failOnError))
-      rewritten.copyTagsFrom(cast)
-      rewritten
+    case cast @ Cast(child, target, _, evalMode)
+        if child.resolved && isUserSpecified(cast) && SQLConf.get.isFileTypeEnabled &&
+          child.dataType.existsRecursively(_.isInstanceOf[FileType]) =>
+      CurrentOrigin.withOrigin(cast.origin) {
+        FileTypeCastUtils.rewriteFiles(child, target, evalMode != EvalMode.TRY).map { replacement =>
+          val rewritten = cast.copy(child = replacement)
+          rewritten.copyTagsFrom(cast)
+          rewritten.setTagValue(ORIGINAL_CHILD, child)
+          rewritten
+        }.filter(_.checkInputDataTypes().isSuccess).getOrElse(cast)
+      }
     case other => other
   }
 
@@ -62,12 +76,10 @@ object FileCastCoercion {
  * Applies [[FileCastCoercion]] to the casts whose child has been resolved.
  */
 object FileCastCoercionRule extends TypeCoercionRule {
-  // Only a cast of a resolved FILE is rewritten, so that any other expression costs one failed
-  // type test, as the rule is tried on every expression of every analysis, also when the FILE type
-  // is off.
+  // Only casts containing a resolved FILE can require a rewrite.
   override val transform: PartialFunction[Expression, Expression] = {
     case cast @ Cast(child, _, _, _)
-        if cast.childrenResolved && child.dataType.isInstanceOf[FileType] =>
+        if cast.childrenResolved && child.dataType.existsRecursively(_.isInstanceOf[FileType]) =>
       FileCastCoercion(cast)
   }
 }

@@ -389,6 +389,27 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     ))
   }
 
+  for (vectorized <- Seq(false, true)) {
+    test(s"SPARK-62609: read UUID projections from an Arrow cache, vectorized=$vectorized") {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> "true",
+          SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> vectorized.toString) {
+        val id = "00112233-4455-6677-8899-aabbccddeeff"
+        val df = spark.sql(
+          s"SELECT CAST(s AS UUID) AS id, n FROM VALUES ('$id', 1), (NULL, 2) AS t(s, n)").cache()
+        try {
+          assert(df.count() == 2)
+          checkAnswer(df.selectExpr("CAST(id AS STRING)"), Seq(Row(id), Row(null)))
+          checkAnswer(df.selectExpr("CAST(id AS STRING)", "n"), Seq(Row(id, 1), Row(null, 2)))
+          checkAnswer(df.filter("id IS NULL").select("n"), Row(2))
+          assert(df.filter("id IS NULL").count() == 1)
+        } finally {
+          df.unpersist()
+        }
+      }
+    }
+  }
+
   test("caching with binary type") {
     val df = Seq(
       "hello".getBytes("UTF-8"),
@@ -2403,6 +2424,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     (DoubleType, 1.0),
     (StringType, "x"),
     (BinaryType, Array[Byte](1, 2, 3)),
+    (UuidType, java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")),
     (NullType, null),
     (DateType, Date.valueOf("2020-01-01")),
     (TimestampType, Timestamp.valueOf("2020-01-01 00:00:00")),
@@ -2438,6 +2460,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     case DoubleType => "double"
     case _: StringType => "string"
     case BinaryType => "binary"
+    case UuidType => "uuid"
     case NullType => "null"
     case _: DecimalType => "decimal"
     case DateType => "date"
@@ -2466,7 +2489,7 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
   // force a matching entry in topLevelTypeSamples.
   private val supportedBranchRepresentatives: Seq[DataType] = Seq(
     BooleanType, ByteType, ShortType, IntegerType, LongType, FloatType, DoubleType,
-    StringType, BinaryType, NullType, DecimalType(10, 2), DateType, TimestampType,
+    StringType, BinaryType, UuidType, NullType, DecimalType(10, 2), DateType, TimestampType,
     TimestampNTZType, TimestampNTZNanosType(9), TimestampLTZNanosType(9), TimeType(6),
     YearMonthIntervalType(), DayTimeIntervalType(),
     CalendarIntervalType, ArrayType(IntegerType), StructType(Seq(StructField("a", IntegerType))),
@@ -2506,7 +2529,9 @@ class ArrowCachedBatchSerializerSuite extends QueryTest with SharedSparkSession 
     // coverage test above enforces that every isSupportedByArrow branch appears here), so the
     // claim and the implementation are cross-checked on the same set of types.
     Seq(false, true).foreach { vectorized =>
-      withSQLConf(SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> vectorized.toString) {
+      withSQLConf(
+          SQLConf.CACHE_VECTORIZED_READER_ENABLED.key -> vectorized.toString,
+          SQLConf.UUID_TYPE_ENABLED.key -> "true") {
         topLevelTypeSamples.foreach { case (dt, value) =>
           assert(ArrowUtils.isSupportedByArrow(dt),
             s"test sample type $dt is expected to be claimed supported by isSupportedByArrow")

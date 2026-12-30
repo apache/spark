@@ -393,6 +393,12 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
       cause = null)
   }
 
+  def fileRefStorageUnavailableError(method: String): SparkUnsupportedOperationException = {
+    new SparkUnsupportedOperationException(
+      errorClass = "FILE_TYPE_STORAGE_UNAVAILABLE",
+      messageParameters = Map("method" -> s"FileRef.$method"))
+  }
+
   def checkObjectTypeEnabled(): Unit = {
     if (!SqlApiConf.get.objectTypeEnabled) {
       throw objectTypeNotEnabledError()
@@ -407,6 +413,23 @@ private[sql] object DataTypeErrors extends DataTypeErrorsBase {
         "configKey" -> "spark.sql.objectType.enabled",
         "configValue" -> "true"),
       cause = null)
+  }
+
+  def objectDuplicateAttributeError(attributeName: String, objectType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "OBJECT_DUPLICATE_ATTRIBUTE",
+      messageParameters = Map(
+        "attributeName" -> toSQLId(Seq(attributeName)),
+        "objectType" -> toSQLType(objectType)),
+      origin = CurrentOrigin.get)
+  }
+
+  def objectEmptyAttributeNameError(position: Int, objectType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "OBJECT_EMPTY_ATTRIBUTE_NAME",
+      messageParameters =
+        Map("attributePosition" -> position.toString, "objectType" -> toSQLType(objectType)),
+      origin = CurrentOrigin.get)
   }
 
 }
