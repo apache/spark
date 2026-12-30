@@ -548,9 +548,10 @@ SET VARIABLE object_target = object('b', 'bad', 'a', 1)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"object_target\"",
     "srcType" : "\"OBJECT<b: STRING NOT NULL, a: INT NOT NULL>\"",
     "targetType" : "\"OBJECT<a: BIGINT, b: STRING>\""
@@ -636,9 +637,10 @@ SET VARIABLE object_target = named_struct('a', 1, 'b', 'bad')
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"object_target\"",
     "srcType" : "\"STRUCT<a: INT NOT NULL, b: STRING NOT NULL>\"",
     "targetType" : "\"OBJECT<a: BIGINT, b: STRING>\""
@@ -665,9 +667,10 @@ SET VARIABLE struct_target = object('a', 1)
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"struct_target\"",
     "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
     "targetType" : "\"STRUCT<a: BIGINT>\""
@@ -688,9 +691,10 @@ DECLARE OR REPLACE VARIABLE object_rejected OBJECT<a BIGINT, b STRING>
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"object(b, bad, a, 1)\"",
     "srcType" : "\"OBJECT<b: STRING NOT NULL, a: INT NOT NULL>\"",
     "targetType" : "\"OBJECT<a: BIGINT, b: STRING>\""
@@ -710,9 +714,10 @@ DECLARE OR REPLACE VARIABLE object_rejected OBJECT<a BIGINT> DEFAULT named_struc
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"named_struct(a, 1)\"",
     "srcType" : "\"STRUCT<a: INT NOT NULL>\"",
     "targetType" : "\"OBJECT<a: BIGINT>\""

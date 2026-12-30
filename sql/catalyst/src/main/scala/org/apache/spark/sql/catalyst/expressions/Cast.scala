@@ -504,7 +504,8 @@ object Cast extends QueryErrorsBase {
       to: Array[StructField],
       caseSensitive: Boolean): Option[Array[Int]] = {
     if (from.length != to.length) return None
-    // The names of an OBJECT differ, so the same names in the same order pair by position.
+    // The names of an OBJECT differ, so the same names in the same order pair by position. This is
+    // the common case, and it needs no maps.
     if (from.indices.forall(i => from(i).name == to(i).name)) return Some(from.indices.toArray)
     val exactOrdinals = from.map(_.name).zipWithIndex.toMap
     // The order treats two names as equal exactly when `caseInsensitiveResolution` does. The
@@ -603,6 +604,31 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
+   * The types `from` and `to` of a cast with a STRUCT for each OBJECT, and with the source fields
+   * in the order of the target. If `canCastMatchingObjects` matches the attributes, the cast is
+   * valid if one between these types is, and a TRY_CAST can return NULL if one between them can.
+   * An assignment matches the attributes of an OBJECT only with another OBJECT that has the same
+   * names in the same order.
+   */
+  private def objectsToStructs(from: DataType, to: DataType): (DataType, DataType) =
+    (from, to) match {
+      case CastFields(fields) =>
+        val (fromFields, toFields) = fields.map { case (f, t) =>
+          val (fromType, toType) = objectsToStructs(f.dataType, t.dataType)
+          (f.copy(dataType = fromType), t.copy(dataType = toType))
+        }.unzip
+        (StructType(fromFields), StructType(toFields))
+      case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
+        val (fromElement, toElement) = objectsToStructs(fromType, toType)
+        (ArrayType(fromElement, fn), ArrayType(toElement, tn))
+      case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
+        val (fromKeyType, toKeyType) = objectsToStructs(fromKey, toKey)
+        val (fromValueType, toValueType) = objectsToStructs(fromValue, toValue)
+        (MapType(fromKeyType, fromValueType, fn), MapType(toKeyType, toValueType, tn))
+      case _ => (from, to)
+    }
+
+  /**
    * Whether an assignment to a declared type `to`, or a user CAST to it, accepts a value of type
    * `from`. Both convert an OBJECT to another OBJECT whose attributes have the same names, if a
    * STRUCT with these fields could be cast. An assignment needs them in the same order, too. Only a
@@ -631,7 +657,11 @@ object Cast extends QueryErrorsBase {
       case (ArrayType(fromType, _), ArrayType(toType, _)) => objectsMatch(fromType, toType)
       case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
         objectsMatch(fromKey, toKey) && objectsMatch(fromValue, toValue)
-      case _ => canCast(from, to)
+      // Only a user CAST converts between STRUCT and OBJECT.
+      case (StructLike(_), StructLike(_)) => false
+      // `canCastAsStructs` checks the other types. TRY_CAST has other rules for them inside of a
+      // STRUCT, e.g. for INT to BINARY, so they cannot be checked on their own.
+      case _ => true
     }
 
     def canCastAsStructs: Boolean = {
@@ -640,28 +670,11 @@ object Cast extends QueryErrorsBase {
     }
 
     canCast(from, to) ||
-      (Seq(from, to).exists(_.existsRecursively(_.isInstanceOf[SqlObjectType])) &&
-        objectsMatch(from, to) && canCastAsStructs)
+      (containsObject(from, to) && objectsMatch(from, to) && canCastAsStructs)
   }
 
-  /** The types with a STRUCT for each OBJECT, with the source fields in the order of the target. */
-  private def objectsToStructs(from: DataType, to: DataType): (DataType, DataType) =
-    (from, to) match {
-      case CastFields(fields) =>
-        val (fromFields, toFields) = fields.map { case (f, t) =>
-          val (fromType, toType) = objectsToStructs(f.dataType, t.dataType)
-          (f.copy(dataType = fromType), t.copy(dataType = toType))
-        }.unzip
-        (StructType(fromFields), StructType(toFields))
-      case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
-        val (fromElement, toElement) = objectsToStructs(fromType, toType)
-        (ArrayType(fromElement, fn), ArrayType(toElement, tn))
-      case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
-        val (fromKeyType, toKeyType) = objectsToStructs(fromKey, toKey)
-        val (fromValueType, toValueType) = objectsToStructs(fromValue, toValue)
-        (MapType(fromKeyType, fromValueType, fn), MapType(toKeyType, toValueType, tn))
-      case _ => (from, to)
-    }
+  private def containsObject(from: DataType, to: DataType): Boolean =
+    Seq(from, to).exists(_.existsRecursively(_.isInstanceOf[SqlObjectType]))
 
   /**
    * Returns `newChild`, which replaces the child of `cast`, with the STRUCT field names of the old
@@ -1474,18 +1487,19 @@ object Cast extends QueryErrorsBase {
     }
   }
 
+  private def suggestFunctions(from: DataType, to: DataType, names: String*): DataTypeMismatch =
+    DataTypeMismatch(
+      errorSubClass = "CAST_WITH_FUNC_SUGGESTION",
+      messageParameters = Map(
+        "srcType" -> toSQLType(from),
+        "targetType" -> toSQLType(to),
+        "functionNames" -> names.map(toSQLId).mkString("/")))
+
   def typeCheckFailureMessage(
       from: DataType,
       to: DataType,
       fallbackConf: Option[(String, String)]): DataTypeMismatch = {
-    def withFunSuggest(names: String*): DataTypeMismatch = {
-      DataTypeMismatch(
-        errorSubClass = "CAST_WITH_FUNC_SUGGESTION",
-        messageParameters = Map(
-          "srcType" -> toSQLType(from),
-          "targetType" -> toSQLType(to),
-          "functionNames" -> names.map(toSQLId).mkString("/")))
-    }
+    def withFunSuggest(names: String*): DataTypeMismatch = suggestFunctions(from, to, names: _*)
     (from, to) match {
       case (_: NumericType, TimestampType) =>
         withFunSuggest("TIMESTAMP_SECONDS", "TIMESTAMP_MILLIS", "TIMESTAMP_MICROS")
@@ -1621,40 +1635,70 @@ case class Cast(
     evalMode == EvalMode.TRY
   }
 
-  private def typeCheckFailureInCast: DataTypeMismatch = evalMode match {
-    case _ if child.dataType == VariantType && !Cast.variantFileInNotNullSlot(dataType) &&
-        variant.VariantGet.checkDataType(dataType, allowFileType = true) &&
-        Cast.variantCastTargetRejected(dataType) =>
-      DataTypeMismatch(
-        errorSubClass = "CAST_VARIANT_TO_NON_NULLABLE_TARGET",
-        messageParameters = Map(
-          "srcType" -> toSQLType(child.dataType),
-          "targetType" -> toSQLType(dataType),
-          "config" -> toSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key)))
-    case EvalMode.ANSI =>
-      if (containsTag(Cast.BY_TABLE_INSERTION)) {
-        Cast.typeCheckFailureMessage(child.dataType, dataType,
-          Some(SQLConf.STORE_ASSIGNMENT_POLICY.key ->
-            SQLConf.StoreAssignmentPolicy.LEGACY.toString))
-      } else {
-        // Check if there's a config workaround for this cast failure:
-        // - If canTryCast supports this cast, pass None here and let typeCheckFailureMessage
-        //   suggest try_cast (which is more user-friendly than disabling ANSI mode)
-        // - If canTryCast doesn't support it BUT the cast works in non-ANSI mode,
-        //   suggest disabling ANSI mode as a migration path
-        // - Otherwise, pass None and let typeCheckFailureMessage decide
-        val fallbackConf = if (!Cast.canTryCast(child.dataType, dataType) &&
-            Cast.canCast(child.dataType, dataType)) {
-          Some(SQLConf.ANSI_ENABLED.key -> "false")
+  private def typeCheckFailureInCast: DataTypeMismatch = {
+    lazy val objectCast = suggestedObjectCast
+    evalMode match {
+      case _ if child.dataType == VariantType && !Cast.variantFileInNotNullSlot(dataType) &&
+          variant.VariantGet.checkDataType(dataType, allowFileType = true) &&
+          Cast.variantCastTargetRejected(dataType) =>
+        DataTypeMismatch(
+          errorSubClass = "CAST_VARIANT_TO_NON_NULLABLE_TARGET",
+          messageParameters = Map(
+            "srcType" -> toSQLType(child.dataType),
+            "targetType" -> toSQLType(dataType),
+            "config" -> toSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key)))
+      case _ if objectCast.isDefined =>
+        Cast.suggestFunctions(child.dataType, dataType, objectCast.get)
+      case EvalMode.ANSI =>
+        if (containsTag(Cast.BY_TABLE_INSERTION)) {
+          Cast.typeCheckFailureMessage(child.dataType, dataType,
+            Some(SQLConf.STORE_ASSIGNMENT_POLICY.key ->
+              SQLConf.StoreAssignmentPolicy.LEGACY.toString))
         } else {
-          None
+          // Check if there's a config workaround for this cast failure:
+          // - If canTryCast supports this cast, pass None here and let typeCheckFailureMessage
+          //   suggest try_cast (which is more user-friendly than disabling ANSI mode)
+          // - If canTryCast doesn't support it BUT the cast works in non-ANSI mode,
+          //   suggest disabling ANSI mode as a migration path
+          // - Otherwise, pass None and let typeCheckFailureMessage decide
+          val fallbackConf = if (!Cast.canTryCast(child.dataType, dataType) &&
+              Cast.canCast(child.dataType, dataType)) {
+            Some(SQLConf.ANSI_ENABLED.key -> "false")
+          } else {
+            None
+          }
+          Cast.typeCheckFailureMessage(child.dataType, dataType, fallbackConf)
         }
-        Cast.typeCheckFailureMessage(child.dataType, dataType, fallbackConf)
-      }
-    case EvalMode.TRY =>
-      Cast.typeCheckFailureMessage(child.dataType, dataType, None)
-    case _ => castWithoutSuggestion
+      case EvalMode.TRY =>
+        Cast.typeCheckFailureMessage(child.dataType, dataType, None)
+      case _ => castWithoutSuggestion
+    }
   }
+
+  // The cast to suggest for a cast from or to a type with an OBJECT that is not valid. For an
+  // assignment, e.g. if only the order of the attributes differs, this is a user CAST, which
+  // depends on ANSI mode. If ANSI mode rejects that, or for a user CAST, it is TRY_CAST.
+  private def suggestedObjectCast: Option[String] = {
+    def userCastIsValid(canCast: (DataType, DataType) => Boolean): Boolean =
+      Cast.containsObject(child.dataType, dataType) && Cast.canCastMatchingObjects(
+        child.dataType, dataType, comparesCase, byUser = true, canCast)
+    def tryCast: Option[String] = Option.when(userCastIsValid(Cast.canTryCast))("try_cast")
+    if (containsTag(Cast.BY_TABLE_INSERTION) || containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
+      val canUserCast: (DataType, DataType) => Boolean =
+        if (SQLConf.get.ansiEnabled) Cast.canAnsiCast else Cast.canCast
+      Option.when(userCastIsValid(canUserCast))("cast").orElse(tryCast)
+    } else if (containsTag(Cast.USER_SPECIFIED_CAST) && evalMode == EvalMode.ANSI) {
+      tryCast
+    } else {
+      None
+    }
+  }
+
+  // Whether this cast compares the attribute names of an OBJECT case-sensitively. A cast without
+  // the tag, e.g. of a column default, had its names compared before, or is a user CAST or DECLARE
+  // default that is not resolved yet.
+  private def comparesCase: Boolean =
+    getTagValue(Cast.OBJECT_CASE_SENSITIVE).getOrElse(false)
 
   private[sql] def castWithoutSuggestion: DataTypeMismatch =
     DataTypeMismatch(
@@ -1682,22 +1726,16 @@ case class Cast(
         errorClass = "_LEGACY_ERROR_TEMP_3232",
         messageParameters = Map("other" -> other.toString))
     }
-    // A cast without this tag, e.g. of a column default, had its names compared before, or is a
-    // user CAST or DECLARE default that is not resolved yet.
-    lazy val caseSensitive = getTagValue(Cast.OBJECT_CASE_SENSITIVE).getOrElse(false)
     val canCast = if (containsTag(Cast.BY_TABLE_INSERTION)) {
       Cast.canCastMatchingObjects(
-        child.dataType, dataType, caseSensitive, byUser = false,
+        child.dataType, dataType, comparesCase, byUser = false,
         Cast.canCastForTableInsertion(_, _, canCastFn))
     } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
       Cast.canCastMatchingObjects(
-        child.dataType, dataType, caseSensitive, byUser = false, canCastFn)
-    } else if (containsTag(Cast.USER_SPECIFIED_CAST) && !isTryCast) {
-      // TRY_CAST between STRUCT and OBJECT, or between OBJECT types that differ in more than field
-      // metadata and attributes that become nullable, also nested, is not supported yet
-      // (SPARK-62171).
+        child.dataType, dataType, comparesCase, byUser = false, canCastFn)
+    } else if (containsTag(Cast.USER_SPECIFIED_CAST)) {
       Cast.canCastMatchingObjects(
-        child.dataType, dataType, caseSensitive, byUser = true, canCastFn)
+        child.dataType, dataType, comparesCase, byUser = true, canCastFn)
     } else if (containsTag(Cast.OBJECT_COMPARISON)) {
       Cast.canCastForObjectComparison(child.dataType, dataType)
     } else {
@@ -1710,16 +1748,25 @@ case class Cast(
     }
   }
 
+  // The source and target type that decide whether a TRY_CAST can return NULL. Computed once, as
+  // `nullable` is called often and this visits all nested types.
+  @transient private lazy val tryCastTypes: (DataType, DataType) =
+    if (Cast.containsObject(child.dataType, dataType)) {
+      Cast.objectsToStructs(child.dataType, dataType)
+    } else {
+      (child.dataType, dataType)
+    }
+
   override def nullable: Boolean = if (!isTryCast) {
     child.nullable || Cast.forceNullable(child.dataType, dataType)
   } else {
-    (child.dataType, dataType) match {
+    tryCastTypes match {
       case (_: StringType, BinaryType) => child.nullable
       // An up-cast that can still overflow, and the TRY cast returns NULL for it.
       case (from, to) if Cast.tryUpCastCanOverflow(from, to) => true
-      case _ => child.nullable || !Cast.canUpCast(child.dataType, dataType) ||
-        Cast.mayFailOnDuplicateMapKey(child.dataType, dataType) ||
-        Cast.tryCastMapFailureReachesResult(child.dataType, dataType)
+      case (from, to) => child.nullable || !Cast.canUpCast(from, to) ||
+        Cast.mayFailOnDuplicateMapKey(from, to) ||
+        Cast.tryCastMapFailureReachesResult(from, to)
     }
   }
 
@@ -2487,7 +2534,8 @@ case class Cast(
     })
   }
 
-  // Read once per instance.
+  // Read once per instance, by `castMapAppliesDedupPolicy` for a map cast whose key cast can make
+  // distinct keys equal, and by `castArgs`, which every cast from VARIANT to another type uses.
   private lazy val allowDuplicateMapKeys =
     SQLConf.get.getConf(SQLConf.LEGACY_CAST_MAP_ALLOW_DUPLICATE_KEYS)
 
@@ -2622,11 +2670,12 @@ case class Cast(
     if (!isTryCast || canUseLegacyCastForTryCast || !toNullable) {
       castInternal(from, to)
     } else {
-      // Built once, at the first value. A failure to build it gives NULL, too.
-      lazy val castValue = castInternal(from, to)
+      // Lazy, as this fails for types that do not convert, and the default value of a column is
+      // evaluated without a type check.
+      lazy val castFunc = castInternal(from, to)
       (input: Any) =>
         try {
-          castValue(input)
+          castFunc(input)
         } catch {
           case _: Exception =>
             null

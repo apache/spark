@@ -473,13 +473,15 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
       checkAnswer(fetch("OBJECT<a BIGINT, B BIGINT>", "object('A', 1, 'b', 2)"), Row("{1, 2}"))
       checkAnswer(fetch("ARRAY<OBJECT<a BIGINT>>", "array(object('a', 1))"), Row("[{1}]"))
       Seq(
-        "OBJECT<a BIGINT, b BIGINT>" -> "object('b', 1, 'a', 2)",
-        "OBJECT<a BIGINT>" -> "object('zz', 1)",
-        "OBJECT<a BIGINT, b BIGINT>" -> "object('a', 1)",
-        "OBJECT<a BIGINT>" -> "named_struct('a', 1)",
-        "STRUCT<a BIGINT>" -> "object('a', 1)").foreach { case (variableType, value) =>
+        // The error suggests an explicit CAST where one works.
+        ("OBJECT<a BIGINT, b BIGINT>", "object('b', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION"),
+        ("OBJECT<a BIGINT>", "object('zz', 1)", "CAST_WITHOUT_SUGGESTION"),
+        ("OBJECT<a BIGINT, b BIGINT>", "object('a', 1)", "CAST_WITHOUT_SUGGESTION"),
+        ("OBJECT<a BIGINT>", "named_struct('a', 1)", "CAST_WITH_FUNC_SUGGESTION"),
+        ("STRUCT<a BIGINT>", "object('a', 1)", "CAST_WITH_FUNC_SUGGESTION")
+      ).foreach { case (variableType, value, error) =>
         withClue(s"$value to $variableType: ") {
-          assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")(fetch(variableType, value))
+          assertCondition(s"DATATYPE_MISMATCH.$error")(fetch(variableType, value))
         }
       }
       assertNullRejected("v", "a") {
@@ -667,9 +669,8 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
           sql(s"SET VARIABLE object_var = $value")
         }
-      def assertRejected(value: String): Unit = withClue(s"$value: ") {
-        assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")(set(value))
-      }
+      def assertRejected(value: String, error: String = "CAST_WITHOUT_SUGGESTION"): Unit =
+        withClue(s"$value: ")(assertCondition(s"DATATYPE_MISMATCH.$error")(set(value)))
       withClue(s"singlePass=$singlePass: ") {
         withObjectAssignmentConf(caseSensitive = false) {
           withVariable("OBJECT<a BIGINT>") {
@@ -678,7 +679,9 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             checkAnswer(df, Row(Row(1L)))
             assert(df.schema.head.dataType === SqlObjectType(Array(StructField("a", LongType))))
           }
-          withVariable("OBJECT<a BIGINT, b BIGINT>")(assertRejected("object('b', 1, 'a', 2)"))
+          withVariable("OBJECT<a BIGINT, b BIGINT>") {
+            assertRejected("object('b', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION")
+          }
         }
         withObjectAssignmentConf(caseSensitive = true) {
           withVariable("OBJECT<a BIGINT>") {
@@ -686,8 +689,12 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             set("object('a', 1)")
             checkAnswer(sql("SELECT object_var"), Row(Row(1L)))
           }
-          withVariable("OBJECT<a INT, A INT>")(assertRejected("object('A', 1, 'a', 2)"))
-          withVariable("OBJECT<a BIGINT, b BIGINT>")(assertRejected("object('b', 1, 'a', 2)"))
+          withVariable("OBJECT<a INT, A INT>") {
+            assertRejected("object('A', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION")
+          }
+          withVariable("OBJECT<a BIGINT, b BIGINT>") {
+            assertRejected("object('b', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION")
+          }
         }
       }
     }

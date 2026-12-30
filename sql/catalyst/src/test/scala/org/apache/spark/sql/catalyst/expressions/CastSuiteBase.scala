@@ -3873,13 +3873,13 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
-  private def objectType(fields: (String, DataType)*): SqlObjectType =
+  protected def objectType(fields: (String, DataType)*): SqlObjectType =
     SqlObjectType(fields.map { case (name, dt) => StructField(name, dt) }.toArray)
 
-  private def structType(fields: (String, DataType)*): StructType =
+  protected def structType(fields: (String, DataType)*): StructType =
     StructType(fields.map { case (name, dt) => StructField(name, dt) })
 
-  private def userCast(value: Any, from: DataType, to: DataType): Cast = {
+  protected def userCast(value: Any, from: DataType, to: DataType): Cast = {
     val userCast = cast(Literal.create(value, from), to)
     userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
     // A cast to an OBJECT is not resolved without the case sensitivity of its names.
@@ -3891,72 +3891,67 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
   test("SPARK-62168: a user CAST converts between OBJECT types with the same names") {
     val from = objectType("a" -> IntegerType, "o" -> objectType("b" -> StringType))
     val to = objectType("a" -> LongType, "o" -> objectType("b" -> IntegerType))
-    if (evalMode == EvalMode.TRY) {
-      // TRY_CAST between OBJECT types is not supported yet (SPARK-62171).
-      assert(userCast(null, from, to).checkInputDataTypes().isFailure)
-    } else {
-      checkEvaluation(userCast(Row(1, Row("2")), from, to), Row(1L, Row(2)))
-      checkEvaluation(userCast(Row(null, null), from, to), Row(null, null))
-      checkEvaluation(userCast(null, from, to), null)
-      checkEvaluation(
-        userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(to)),
-        Seq(Row(1L, Row(2)), null))
+    checkEvaluation(userCast(Row(1, Row("2")), from, to), Row(1L, Row(2)))
+    checkEvaluation(userCast(Row(null, null), from, to), Row(null, null))
+    checkEvaluation(userCast(null, from, to), null)
+    checkEvaluation(
+      userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(to)),
+      Seq(Row(1L, Row(2)), null))
 
-      // SPARK-62169: the attributes are matched by name.
-      val reordered = objectType("o" -> objectType("b" -> IntegerType), "a" -> LongType)
-      checkEvaluation(userCast(Row(1, Row("2")), from, reordered), Row(Row(2), 1L))
-      checkEvaluation(userCast(Row(1, null), from, reordered), Row(null, 1L))
-      checkEvaluation(userCast(null, from, reordered), null)
-      checkEvaluation(
-        userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(reordered)),
-        Seq(Row(Row(2), 1L), null))
-      Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION, Cast.OBJECT_COMPARISON)
-        .foreach { tag =>
-          val other = cast(Literal.create(null, from), reordered)
-          other.setTagValue(tag, ())
-          assert(other.checkInputDataTypes().isFailure, tag)
-        }
-
-      // An exact match wins over one that ignores the case, which must not be ambiguous.
-      def objectWithNames(names: String*): DataType = objectType(names.map(_ -> IntegerType): _*)
-      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
-        checkEvaluation(
-          userCast(Row(1, 2, 3), objectWithNames("a", "A", "b"), objectWithNames("B", "A", "a")),
-          Row(3, 2, 1))
-        assert(userCast(null, objectWithNames("aB", "Ab", "c"), objectWithNames("ab", "Ab", "c"))
-          .checkInputDataTypes().isFailure)
-        // The first pair is E with an acute accent, and the second one a dotless i and an I, whose
-        // lower-case names differ.
-        // scalastyle:off nonascii
-        checkEvaluation(
-          userCast(Row(1, 2), objectWithNames("\u00c9", "\u0131"), objectWithNames("I", "\u00e9")),
-          Row(2, 1))
-        // scalastyle:on nonascii
-        // Both target attributes match `a`.
-        assert(userCast(null, objectWithNames("a", "B"), objectWithNames("A", "a"))
-          .checkInputDataTypes().isFailure)
-        // An assignment does not reorder attributes, and the exact matches of `a` and `A` are in
-        // another order.
-        Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION).foreach { tag =>
-          def isAccepted(from: DataType, to: DataType): Boolean = {
-            val assignment = cast(Literal.create(null, from), to)
-            assignment.setTagValue(tag, ())
-            Cast.recordCaseSensitivity(assignment, SQLConf.get)
-            assignment.checkInputDataTypes().isSuccess
-          }
-          assert(!isAccepted(objectWithNames("a", "A"), objectWithNames("A", "a")), tag)
-          assert(isAccepted(objectWithNames("a", "B"), objectWithNames("A", "b")), tag)
-        }
+    // SPARK-62169: the attributes are matched by name.
+    val reordered = objectType("o" -> objectType("b" -> IntegerType), "a" -> LongType)
+    checkEvaluation(userCast(Row(1, Row("2")), from, reordered), Row(Row(2), 1L))
+    checkEvaluation(userCast(Row(1, null), from, reordered), Row(null, 1L))
+    checkEvaluation(userCast(null, from, reordered), null)
+    checkEvaluation(
+      userCast(Seq(Row(1, Row("2")), null), ArrayType(from), ArrayType(reordered)),
+      Seq(Row(Row(2), 1L), null))
+    Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION, Cast.OBJECT_COMPARISON)
+      .foreach { tag =>
+        val other = cast(Literal.create(null, from), reordered)
+        other.setTagValue(tag, ())
+        assert(other.checkInputDataTypes().isFailure, tag)
       }
-      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
-        checkEvaluation(
-          userCast(Row(1, 2), objectWithNames("a", "A"), objectWithNames("A", "a")), Row(2, 1))
-        // scalastyle:off nonascii
-        Seq("a" -> "A", "\u00c9" -> "\u00e9", "\u0131" -> "I").foreach { case (from, to) =>
-          // scalastyle:on nonascii
-          assert(userCast(null, objectWithNames(from, "b"), objectWithNames("b", to))
-            .checkInputDataTypes().isFailure, from)
+
+    // An exact match wins over one that ignores the case, which must not be ambiguous.
+    def objectWithNames(names: String*): DataType = objectType(names.map(_ -> IntegerType): _*)
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkEvaluation(
+        userCast(Row(1, 2, 3), objectWithNames("a", "A", "b"), objectWithNames("B", "A", "a")),
+        Row(3, 2, 1))
+      assert(userCast(null, objectWithNames("aB", "Ab", "c"), objectWithNames("ab", "Ab", "c"))
+        .checkInputDataTypes().isFailure)
+      // The first pair is E with an acute accent, and the second one a dotless i and an I, whose
+      // lower-case names differ.
+      // scalastyle:off nonascii
+      checkEvaluation(
+        userCast(Row(1, 2), objectWithNames("\u00c9", "\u0131"), objectWithNames("I", "\u00e9")),
+        Row(2, 1))
+      // scalastyle:on nonascii
+      // Both target attributes match `a`.
+      assert(userCast(null, objectWithNames("a", "B"), objectWithNames("A", "a"))
+        .checkInputDataTypes().isFailure)
+      // An assignment does not reorder attributes, and the exact matches of `a` and `A` are in
+      // another order.
+      Seq(Cast.BY_VARIABLE_ASSIGNMENT, Cast.BY_TABLE_INSERTION).foreach { tag =>
+        def isAccepted(from: DataType, to: DataType): Boolean = {
+          val assignment = cast(Literal.create(null, from), to)
+          assignment.setTagValue(tag, ())
+          Cast.recordCaseSensitivity(assignment, SQLConf.get)
+          assignment.checkInputDataTypes().isSuccess
         }
+        assert(!isAccepted(objectWithNames("a", "A"), objectWithNames("A", "a")), tag)
+        assert(isAccepted(objectWithNames("a", "B"), objectWithNames("A", "b")), tag)
+      }
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkEvaluation(
+        userCast(Row(1, 2), objectWithNames("a", "A"), objectWithNames("A", "a")), Row(2, 1))
+      // scalastyle:off nonascii
+      Seq("a" -> "A", "\u00c9" -> "\u00e9", "\u0131" -> "I").foreach { case (from, to) =>
+        // scalastyle:on nonascii
+        assert(userCast(null, objectWithNames(from, "b"), objectWithNames("b", to))
+          .checkInputDataTypes().isFailure, from)
       }
     }
 
@@ -4000,15 +3995,11 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       (Row(1, Row("2", "3")), struct, SqlObjectType(struct.fields), Row(1, Row("2", "3"))),
       (Row(1, Row("2", "3")), SqlObjectType(struct.fields), struct, Row(1, Row("2", "3"))))
     casts.foreach { case (value, from, to, expected) =>
-      if (evalMode == EvalMode.TRY) {
-        // TRY_CAST between STRUCT and OBJECT is not supported yet (SPARK-62171).
-        assert(userCast(value, from, to).checkInputDataTypes().isFailure, s"$from -> $to")
-      } else {
-        val withResult = userCast(value, from, to)
-        assert(withResult.checkInputDataTypes().isSuccess, s"$from -> $to")
-        assert(withResult.nullable === (value == null))
-        checkEvaluation(withResult, expected)
-      }
+      val withResult = userCast(value, from, to)
+      assert(withResult.checkInputDataTypes().isSuccess, s"$from -> $to")
+      // TryCastSuite checks when the result of a TRY_CAST can be NULL.
+      if (evalMode != EvalMode.TRY) assert(withResult.nullable === (value == null))
+      checkEvaluation(withResult, expected)
       // Everything else converts only between OBJECT types.
       val implicitCast = cast(Literal.create(null, from), to)
       assert(implicitCast.checkInputDataTypes().isFailure, s"$from -> $to")
@@ -4026,14 +4017,12 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
 
   test("SPARK-62170: a user CAST of a STRUCT to an OBJECT needs the same names") {
     def ints(names: String*): Seq[(String, DataType)] = names.map(_ -> IntegerType)
-    if (evalMode != EvalMode.TRY) {
-      // An exact match wins over one that ignores the case.
-      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
-        checkEvaluation(
-          userCast(Row(1, 2, 3), structType(ints("a", "A", "b"): _*),
-            objectType(ints("B", "A", "a"): _*)),
-          Row(3, 2, 1))
-      }
+    // An exact match wins over one that ignores the case.
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      checkEvaluation(
+        userCast(Row(1, 2, 3), structType(ints("a", "A", "b"): _*),
+          objectType(ints("B", "A", "a"): _*)),
+        Row(3, 2, 1))
     }
     Seq(
       Seq("a", "a") -> Seq("a", "b"),
@@ -4064,22 +4053,20 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     val metadata = new MetadataBuilder().putString("k", "v").build()
     def fields(nullable: Boolean, dt: DataType, metadata: Metadata): Array[StructField] =
       Array(StructField("a", dt, nullable, metadata))
-    if (evalMode != EvalMode.TRY) {
-      Seq[Array[StructField] => DataType](StructType(_), SqlObjectType(_)).permutations.foreach {
-        case Seq(source, target) =>
-          Seq(IntegerType -> Row(1), LongType -> Row(1L)).foreach { case (toType, expected) =>
-            def result(fromNullable: Boolean, toNullable: Boolean): Cast =
-              userCast(Row(1), source(fields(fromNullable, IntegerType, metadata)),
-                target(fields(toNullable, toType, Metadata.empty)))
-            Seq(false -> false, false -> true, true -> true).foreach { case (from, to) =>
-              checkEvaluation(result(from, to), expected)
-            }
-            assert(result(fromNullable = true, toNullable = false).checkInputDataTypes().isFailure)
+    Seq[Array[StructField] => DataType](StructType(_), SqlObjectType(_)).permutations.foreach {
+      case Seq(source, target) =>
+        Seq(IntegerType -> Row(1), LongType -> Row(1L)).foreach { case (toType, expected) =>
+          def result(fromNullable: Boolean, toNullable: Boolean): Cast =
+            userCast(Row(1), source(fields(fromNullable, IntegerType, metadata)),
+              target(fields(toNullable, toType, Metadata.empty)))
+          Seq(false -> false, false -> true, true -> true).foreach { case (from, to) =>
+            checkEvaluation(result(from, to), expected)
           }
-          assert(!Cast.forceNullable(
-            source(fields(false, StringType, metadata)),
-            target(fields(true, IntegerType, metadata))))
-      }
+          assert(result(fromNullable = true, toNullable = false).checkInputDataTypes().isFailure)
+        }
+        assert(!Cast.forceNullable(
+          source(fields(false, StringType, metadata)),
+          target(fields(true, IntegerType, metadata))))
     }
   }
 
@@ -4111,47 +4098,45 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     val original = cast(attribute("a", "b"), to, UTC_OPT)
     original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
     Cast.recordCaseSensitivity(original, SQLConf.get)
-    if (evalMode != EvalMode.TRY) {
-      val otherNames = attribute("b", "a")
-      val changed = original.withNewChildren(Seq(otherNames)).asInstanceOf[Cast]
-      assert(changed.child === namesCast(otherNames, original.child.dataType))
-      assert(changed.resolved)
-      assert(changed.withNewChildren(Seq(changed.child.clone())) === changed)
-      val sameNames = attribute("a", "b")
-      assert(original.withNewChildren(Seq(sameNames)).children === Seq(sameNames))
-      // The attributes have the same type, but the children do not.
-      val renamed = cast(sameNames, otherNames.dataType, UTC_OPT)
-      assert(original.withNewChildren(Seq(renamed)).children ===
-        Seq(namesCast(renamed, original.child.dataType)))
-      // The same for a subquery and for arguments that are not children.
-      def subquery(attribute: Attribute): Expression = ScalarSubquery(LocalRelation(attribute))
-      def field(names: String*): Expression =
-        GetStructField(AttributeReference("t", structType(
-          "x" -> structType(names.map(_ -> LongType): _*),
-          "y" -> structType(names.reverse.map(_ -> LongType): _*)))(), 0)
-      def json(names: String*): Expression = JsonToStructs(
-        structType(names.map(_ -> LongType): _*), Map.empty, AttributeReference("j", StringType)(),
-        UTC_OPT)
-      val x = field("a", "b").asInstanceOf[GetStructField]
-      Seq(
-        subquery(attribute("a", "b")) -> subquery(attribute("b", "a")),
-        subquery(attribute("a", "b")) ->
-          ScalarSubquery(Project(Seq(Alias(renamed, "s")()), LocalRelation(sameNames))),
-        x -> x.copy(ordinal = 1),
-        json("a", "b") -> json("b", "a")).foreach { case (oldChild, newChild) =>
-        val withOldChild = cast(oldChild, to, UTC_OPT)
-        withOldChild.setTagValue(Cast.USER_SPECIFIED_CAST, ())
-        Cast.recordCaseSensitivity(withOldChild, SQLConf.get)
-        assert(withOldChild.resolved)
-        val withNewChild = withOldChild.withNewChildren(Seq(newChild))
-        assert(withNewChild.children === Seq(namesCast(newChild, original.child.dataType)))
-        assert(withNewChild.resolved)
-      }
-      Seq(subquery(attribute("a", "b")) -> subquery(attribute("a", "b")), x -> field("a", "b"),
-        json("a", "b") -> json("a", "b")).foreach { case (oldChild, newChild) =>
-        assert(original.withNewChildren(Seq(oldChild)).withNewChildren(Seq(newChild)).children ===
-          Seq(newChild))
-      }
+    val otherNames = attribute("b", "a")
+    val changed = original.withNewChildren(Seq(otherNames)).asInstanceOf[Cast]
+    assert(changed.child === namesCast(otherNames, original.child.dataType))
+    assert(changed.resolved)
+    assert(changed.withNewChildren(Seq(changed.child.clone())) === changed)
+    val sameNames = attribute("a", "b")
+    assert(original.withNewChildren(Seq(sameNames)).children === Seq(sameNames))
+    // The attributes have the same type, but the children do not.
+    val renamed = cast(sameNames, otherNames.dataType, UTC_OPT)
+    assert(original.withNewChildren(Seq(renamed)).children ===
+      Seq(namesCast(renamed, original.child.dataType)))
+    // The same for a subquery and for arguments that are not children.
+    def subquery(attribute: Attribute): Expression = ScalarSubquery(LocalRelation(attribute))
+    def field(names: String*): Expression =
+      GetStructField(AttributeReference("t", structType(
+        "x" -> structType(names.map(_ -> LongType): _*),
+        "y" -> structType(names.reverse.map(_ -> LongType): _*)))(), 0)
+    def json(names: String*): Expression = JsonToStructs(
+      structType(names.map(_ -> LongType): _*), Map.empty, AttributeReference("j", StringType)(),
+      UTC_OPT)
+    val x = field("a", "b").asInstanceOf[GetStructField]
+    Seq(
+      subquery(attribute("a", "b")) -> subquery(attribute("b", "a")),
+      subquery(attribute("a", "b")) ->
+        ScalarSubquery(Project(Seq(Alias(renamed, "s")()), LocalRelation(sameNames))),
+      x -> x.copy(ordinal = 1),
+      json("a", "b") -> json("b", "a")).foreach { case (oldChild, newChild) =>
+      val withOldChild = cast(oldChild, to, UTC_OPT)
+      withOldChild.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+      Cast.recordCaseSensitivity(withOldChild, SQLConf.get)
+      assert(withOldChild.resolved)
+      val withNewChild = withOldChild.withNewChildren(Seq(newChild))
+      assert(withNewChild.children === Seq(namesCast(newChild, original.child.dataType)))
+      assert(withNewChild.resolved)
+    }
+    Seq(subquery(attribute("a", "b")) -> subquery(attribute("a", "b")), x -> field("a", "b"),
+      json("a", "b") -> json("a", "b")).foreach { case (oldChild, newChild) =>
+      assert(original.withNewChildren(Seq(oldChild)).withNewChildren(Seq(newChild)).children ===
+        Seq(newChild))
     }
   }
 
@@ -4168,124 +4153,118 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       assert(changed.resolved && changed.child.resolved)
       (changed, attribute)
     }
-    if (evalMode != EvalMode.TRY) {
-      val to = objectType("b" -> LongType, "a" -> LongType)
-      Seq(true, false).foreach { oldNullable =>
-        Seq((true, false), (false, true), (false, false), (true, true)).foreach { case (n1, n2) =>
-          val from = StructType(Seq("a", "b").map(field(_, LongType, oldNullable)))
-          val (changed, attribute) = replaceChild(from, to,
-            StructType(Seq(field("b", LongType, n1), field("a", LongType, n2))))
-          assert(changed.child === namesCast(attribute,
-            StructType(Seq(field("a", LongType, n1), field("b", LongType, n2)))))
-          // The added cast returns its input, so it has no code of its own.
-          val bound = BindReferences.bindReference[Expression](changed.child, Seq(attribute))
-          val ctx = new CodegenContext
-          assert(bound.genCode(ctx).code.toString ===
-            bound.children.head.genCode(new CodegenContext).code.toString)
-          checkEvaluation(BindReferences.bindReference[Expression](changed, Seq(attribute)),
-            Row(4L, 3L), InternalRow(InternalRow(3L, 4L)))
-        }
+    val to = objectType("b" -> LongType, "a" -> LongType)
+    Seq(true, false).foreach { oldNullable =>
+      Seq((true, false), (false, true), (false, false), (true, true)).foreach { case (n1, n2) =>
+        val from = StructType(Seq("a", "b").map(field(_, LongType, oldNullable)))
+        val (changed, attribute) = replaceChild(from, to,
+          StructType(Seq(field("b", LongType, n1), field("a", LongType, n2))))
+        assert(changed.child === namesCast(attribute,
+          StructType(Seq(field("a", LongType, n1), field("b", LongType, n2)))))
+        // The added cast returns its input, so it has no code of its own.
+        val bound = BindReferences.bindReference[Expression](changed.child, Seq(attribute))
+        val ctx = new CodegenContext
+        assert(bound.genCode(ctx).code.toString ===
+          bound.children.head.genCode(new CodegenContext).code.toString)
+        checkEvaluation(BindReferences.bindReference[Expression](changed, Seq(attribute)),
+          Row(4L, 3L), InternalRow(InternalRow(3L, 4L)))
       }
-
-      // An ANSI cast does not accept a NOT NULL field of type VARIANT.
-      def withVariant(names: String*): StructType = StructType(
-        names.zip(Seq(IntegerType, VariantType)).map { case (n, dt) => field(n, dt, false) })
-      val (variant, renamed) = replaceChild(
-        withVariant("a", "b"), objectType("b" -> VariantType, "a" -> IntegerType),
-        withVariant("x", "y"))
-      assert(variant.child === namesCast(renamed, withVariant("a", "b")))
-
-      // The attributes of an OBJECT in the STRUCT become NOT NULL.
-      def k(nullable: Boolean): SqlObjectType =
-        SqlObjectType(Array(field("k", IntegerType, nullable)))
-      val (nested, attribute) = replaceChild(
-        structType("a" -> k(true), "b" -> k(false)),
-        objectType("b" -> k(true), "a" -> k(true)),
-        structType("b" -> k(false), "a" -> k(false)))
-      checkEvaluation(BindReferences.bindReference[Expression](nested, Seq(attribute)),
-        Row(Row(4), Row(3)), InternalRow(InternalRow(InternalRow(3), InternalRow(4))))
     }
+
+    // An ANSI cast does not accept a NOT NULL field of type VARIANT.
+    def withVariant(names: String*): StructType = StructType(
+      names.zip(Seq(IntegerType, VariantType)).map { case (n, dt) => field(n, dt, false) })
+    val (variant, renamed) = replaceChild(
+      withVariant("a", "b"), objectType("b" -> VariantType, "a" -> IntegerType),
+      withVariant("x", "y"))
+    assert(variant.child === namesCast(renamed, withVariant("a", "b")))
+
+    // The attributes of an OBJECT in the STRUCT become NOT NULL.
+    def k(nullable: Boolean): SqlObjectType =
+      SqlObjectType(Array(field("k", IntegerType, nullable)))
+    val (nested, attribute) = replaceChild(
+      structType("a" -> k(true), "b" -> k(false)),
+      objectType("b" -> k(true), "a" -> k(true)),
+      structType("b" -> k(false), "a" -> k(false)))
+    checkEvaluation(BindReferences.bindReference[Expression](nested, Seq(attribute)),
+      Row(Row(4), Row(3)), InternalRow(InternalRow(InternalRow(3), InternalRow(4))))
   }
 
   test("SPARK-62170: a cast keeps the names of a STRUCT inside of an OBJECT") {
-    if (evalMode != EvalMode.TRY) {
-      def field(name: String, dataType: DataType, nullable: Boolean): StructField =
-        StructField(name, dataType, nullable)
-      def struct(first: String, second: String, nullable: Boolean): StructType =
-        StructType(Seq(field(first, LongType, nullable), field(second, LongType, !nullable)))
-      def o(dataType: DataType, nullable: Boolean): SqlObjectType =
-        SqlObjectType(Array(field("p", dataType, nullable)))
-      val target = objectType("b" -> LongType, "a" -> LongType)
-      val input = InternalRow(InternalRow(10L, 20L))
-      val result = Row(Row(20L, 10L))
-      val wrappers = Seq[(DataType => DataType, Any, Any)](
-        (identity, input, result),
-        (dt => structType("x" -> dt), InternalRow(input), Row(result)),
-        (dt => objectType("x" -> dt), InternalRow(input), Row(result)),
-        (dt => ArrayType(dt), new GenericArrayData(Array[Any](input)), Seq(result)),
-        (dt => MapType(IntegerType, dt),
-          new ArrayBasedMapData(new GenericArrayData(Array[Any](1)),
-            new GenericArrayData(Array[Any](input))), Map(1 -> result)))
-      for {
-        (wrap, value, expected) <- wrappers
-        nullable <- Seq(true, false)
-        to <- Seq(objectType("p" -> target), structType("p" -> target))
-      } {
-        val from = wrap(o(struct("a", "b", nullable = true), nullable = true))
-        val original = cast(AttributeReference("s", from)(), wrap(to), UTC_OPT)
-        original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
-        Cast.recordCaseSensitivity(original, SQLConf.get)
-        assert(original.resolved)
-        val attribute =
-          AttributeReference("s", wrap(o(struct("b", "a", nullable), nullable)))()
-        val changed = original.withNewChildren(Seq(attribute)).asInstanceOf[Cast]
-        val names = changed.child.asInstanceOf[Cast]
-        assert(names === namesCast(attribute, wrap(o(struct("a", "b", nullable), nullable))))
-        Seq(changed, SerializationUtils.clone(changed)).foreach { c =>
-          assert(c.resolved && c.child.resolved)
-        }
-        assert(changed.canonicalized.resolved)
-        // The added cast returns its input, so it has no code of its own.
-        assert(names.generatesChildCode)
-        val boundNames = BindReferences.bindReference[Expression](names, Seq(attribute))
-        assert(boundNames.eval(InternalRow(value)).asInstanceOf[AnyRef] eq
-          value.asInstanceOf[AnyRef])
-        val bound = BindReferences.bindReference[Expression](changed, Seq(attribute))
-        checkEvaluation(bound, expected, InternalRow(value))
-        // Only the added cast accepts these types.
-        assert(cast(attribute, names.dataType, UTC_OPT).checkInputDataTypes().isFailure)
-        assert(!Cast.canCast(attribute.dataType, names.dataType))
-        assert(!Cast.canUpCast(attribute.dataType, names.dataType))
-        assert(!Cast.canANSIStoreAssign(attribute.dataType, names.dataType))
-      }
-      // The names of the attributes must be the same.
-      val original = cast(AttributeReference("s", o(struct("a", "b", true), true))(),
-        objectType("p" -> target), UTC_OPT)
+    def field(name: String, dataType: DataType, nullable: Boolean): StructField =
+      StructField(name, dataType, nullable)
+    def struct(first: String, second: String, nullable: Boolean): StructType =
+      StructType(Seq(field(first, LongType, nullable), field(second, LongType, !nullable)))
+    def o(dataType: DataType, nullable: Boolean): SqlObjectType =
+      SqlObjectType(Array(field("p", dataType, nullable)))
+    val target = objectType("b" -> LongType, "a" -> LongType)
+    val input = InternalRow(InternalRow(10L, 20L))
+    val result = Row(Row(20L, 10L))
+    val wrappers = Seq[(DataType => DataType, Any, Any)](
+      (identity, input, result),
+      (dt => structType("x" -> dt), InternalRow(input), Row(result)),
+      (dt => objectType("x" -> dt), InternalRow(input), Row(result)),
+      (dt => ArrayType(dt), new GenericArrayData(Array[Any](input)), Seq(result)),
+      (dt => MapType(IntegerType, dt),
+        new ArrayBasedMapData(new GenericArrayData(Array[Any](1)),
+          new GenericArrayData(Array[Any](input))), Map(1 -> result)))
+    for {
+      (wrap, value, expected) <- wrappers
+      nullable <- Seq(true, false)
+      to <- Seq(objectType("p" -> target), structType("p" -> target))
+    } {
+      val from = wrap(o(struct("a", "b", nullable = true), nullable = true))
+      val original = cast(AttributeReference("s", from)(), wrap(to), UTC_OPT)
       original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
       Cast.recordCaseSensitivity(original, SQLConf.get)
-      val otherAttribute = AttributeReference("s", objectType("q" -> struct("b", "a", true)))()
-      assert(original.withNewChildren(Seq(otherAttribute)).children === Seq(otherAttribute))
+      assert(original.resolved)
+      val attribute =
+        AttributeReference("s", wrap(o(struct("b", "a", nullable), nullable)))()
+      val changed = original.withNewChildren(Seq(attribute)).asInstanceOf[Cast]
+      val names = changed.child.asInstanceOf[Cast]
+      assert(names === namesCast(attribute, wrap(o(struct("a", "b", nullable), nullable))))
+      Seq(changed, SerializationUtils.clone(changed)).foreach { c =>
+        assert(c.resolved && c.child.resolved)
+      }
+      assert(changed.canonicalized.resolved)
+      // The added cast returns its input, so it has no code of its own.
+      assert(names.generatesChildCode)
+      val boundNames = BindReferences.bindReference[Expression](names, Seq(attribute))
+      assert(boundNames.eval(InternalRow(value)).asInstanceOf[AnyRef] eq
+        value.asInstanceOf[AnyRef])
+      val bound = BindReferences.bindReference[Expression](changed, Seq(attribute))
+      checkEvaluation(bound, expected, InternalRow(value))
+      // Only the added cast accepts these types.
+      assert(cast(attribute, names.dataType, UTC_OPT).checkInputDataTypes().isFailure)
+      assert(!Cast.canCast(attribute.dataType, names.dataType))
+      assert(!Cast.canUpCast(attribute.dataType, names.dataType))
+      assert(!Cast.canANSIStoreAssign(attribute.dataType, names.dataType))
     }
+    // The names of the attributes must be the same.
+    val original = cast(AttributeReference("s", o(struct("a", "b", true), true))(),
+      objectType("p" -> target), UTC_OPT)
+    original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+    Cast.recordCaseSensitivity(original, SQLConf.get)
+    val otherAttribute = AttributeReference("s", objectType("q" -> struct("b", "a", true)))()
+    assert(original.withNewChildren(Seq(otherAttribute)).children === Seq(otherAttribute))
   }
 
   test("SPARK-62170: a cast that does not match STRUCT field names keeps its new child") {
     val o = objectType("a" -> LongType)
     def struct(name: String): StructType = structType(name -> LongType, "o" -> o)
-    if (evalMode != EvalMode.TRY) {
-      Seq(
-        struct("p") -> struct("x"),
-        ArrayType(struct("p")) -> ArrayType(struct("x")),
-        MapType(LongType, struct("p")) -> MapType(LongType, struct("x"))).foreach {
-        case (from, to) =>
-          val original = cast(AttributeReference("s", from)(), to, UTC_OPT)
-          original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
-          Cast.recordCaseSensitivity(original, SQLConf.get)
-          assert(original.resolved)
-          val renamed = AttributeReference("s", from.transformRecursively {
-            case s: StructType => StructType(s.head.copy(name = "q") +: s.tail)
-          })()
-          assert(original.withNewChildren(Seq(renamed)).children === Seq(renamed))
-      }
+    Seq(
+      struct("p") -> struct("x"),
+      ArrayType(struct("p")) -> ArrayType(struct("x")),
+      MapType(LongType, struct("p")) -> MapType(LongType, struct("x"))).foreach {
+      case (from, to) =>
+        val original = cast(AttributeReference("s", from)(), to, UTC_OPT)
+        original.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+        Cast.recordCaseSensitivity(original, SQLConf.get)
+        assert(original.resolved)
+        val renamed = AttributeReference("s", from.transformRecursively {
+          case s: StructType => StructType(s.head.copy(name = "q") +: s.tail)
+        })()
+        assert(original.withNewChildren(Seq(renamed)).children === Seq(renamed))
     }
   }
 
