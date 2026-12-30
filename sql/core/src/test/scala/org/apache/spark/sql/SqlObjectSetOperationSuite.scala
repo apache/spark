@@ -352,7 +352,7 @@ class SqlObjectSetOperationSuite extends StreamTest {
             }
           }
         }
-        // Only the first column needs a cast.
+        // One column needs a cast: the first in the first case, the third (OBJECT o) in the next.
         checkUnion("o, o", "object('a', v), object('a', w) FROM VALUES (1L, 1L), (NULL, 0L)",
           Seq(a(LongType), a(LongType, nullable = false)),
           Row(Row(0L), Row(0L)), Row(Row(1L), Row(1L)), Row(Row(1L), Row(1L)),
