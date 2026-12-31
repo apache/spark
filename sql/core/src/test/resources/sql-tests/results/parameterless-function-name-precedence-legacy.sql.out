@@ -116,6 +116,71 @@ bigint
 
 
 -- !query
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.analyzer.singlePassResolver.enabledTentatively	false
+
+
+-- !query
+SELECT a FROM (SELECT a, `current_date` FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`))
+ORDER BY current_date, a
+-- !query schema
+struct<a:int>
+-- !query output
+2
+1
+
+
+-- !query
+SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+GROUP BY current_date ORDER BY current_date
+-- !query schema
+struct<count(1):bigint>
+-- !query output
+2
+1
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+GROUP BY a ORDER BY max(current_date)
+-- !query schema
+struct<a:int>
+-- !query output
+2
+1
+
+
+-- !query
+SELECT a FROM VALUES (2), (1) AS t(a) ORDER BY current_date, a
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+GROUP BY a ORDER BY current_date, a
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP VIEW v_user
 -- !query schema
 struct<>

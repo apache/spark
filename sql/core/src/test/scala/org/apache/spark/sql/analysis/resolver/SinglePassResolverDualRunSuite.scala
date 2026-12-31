@@ -29,6 +29,8 @@ import org.apache.spark.sql.catalyst.analysis.resolver.ResolverRunner
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Ascending,
+  AttributeReference,
+  CurrentDate,
   Expression,
   GreaterThan,
   Literal,
@@ -317,6 +319,53 @@ class SinglePassResolverDualRunSuite extends HybridAnalyzerSuiteBase {
       ),
       Row("a")
     )
+  }
+
+  testDualRun("ORDER BY resolves a column below the SELECT list before a literal function") {
+    /** Returns the first sort key of the analyzed plan of `df`. */
+    def firstSortKey(df: DataFrame): Expression =
+      df.queryExecution.analyzed.collectFirst { case s: Sort => s.order.head.child }.get
+
+    def assertSortsByColumn(df: DataFrame): Unit = firstSortKey(df) match {
+      case a: AttributeReference => assert(a.name == "current_date")
+      case other => fail(s"Expected the column `current_date`, got $other")
+    }
+
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      // `current_date` is a column of the subquery that the SELECT list does not return. Both
+      // analyzers sort by it, not by the function `current_date()`.
+      val hiddenColumn = """
+        |SELECT a
+        |FROM (SELECT a, `current_date` FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`))
+        |ORDER BY current_date, a
+        |""".stripMargin
+      checkSinglePassAnswer(sql(hiddenColumn), Seq(Row(2), Row(1)))
+      assertSortsByColumn(sql(hiddenColumn))
+      checkAnswer(sql(hiddenColumn), Seq(Row(2), Row(1)))
+
+      // A grouping column of that name wins too.
+      val groupingColumn = """
+        |SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+        |GROUP BY current_date
+        |ORDER BY current_date
+        |""".stripMargin
+      checkSinglePassAnswer(sql(groupingColumn), Seq(Row(2), Row(1)))
+      assertSortsByColumn(sql(groupingColumn))
+
+      // Without such a column, `current_date` is the function. A column that is not grouped can
+      // not be used here, so the name is the function as well.
+      Seq(
+        "SELECT a FROM VALUES (2), (1) AS t(a) ORDER BY current_date, a",
+        """
+          |SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+          |GROUP BY a
+          |ORDER BY current_date, a
+          |""".stripMargin
+      ).foreach { query =>
+        checkSinglePassAnswer(sql(query), Seq(Row(1), Row(2)))
+        assert(firstSortKey(sql(query)).isInstanceOf[CurrentDate])
+      }
+    }
   }
 
   testDualRun("count(df(\"*\")) resolves the DataFrame star by plan id") {

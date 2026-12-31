@@ -44,5 +44,29 @@ SELECT (SELECT session_user) = current_user() AS function_won FROM t1;
 -- inside grouping analytics. Assert the rule fires structurally via type/error pattern.
 SELECT typeof(grouping__id) FROM v_user GROUP BY current_user GROUPING SETS ((current_user));
 
+-- The ORDER BY cases below pin the fixed-point analyzer. The single-pass resolver already picks
+-- the same names, see SinglePassResolverDualRunSuite.
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false;
+
+-- In ORDER BY, a column below the SELECT list wins over the parameterless function.
+SELECT a FROM (SELECT a, `current_date` FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`))
+ORDER BY current_date, a;
+
+-- In ORDER BY over an aggregate, a grouping column wins over the parameterless function.
+SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+GROUP BY current_date ORDER BY current_date;
+
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+GROUP BY a ORDER BY max(current_date);
+
+-- In ORDER BY, the parameterless function is used if there is no such column, or if the column
+-- can not be used because it is not grouped.
+SELECT a FROM VALUES (2), (1) AS t(a) ORDER BY current_date, a;
+
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+GROUP BY a ORDER BY current_date, a;
+
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively;
+
 DROP VIEW v_user;
 DROP VIEW v_time;
