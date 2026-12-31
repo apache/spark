@@ -193,22 +193,63 @@ class BinBySuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  private def binsWithColumns(columns: String, target: String): String =
+    s"""FROM (SELECT ts, te, $columns FROM VALUES
+       |  (TIMESTAMP_NTZ '2025-01-01 00:00:00', TIMESTAMP_NTZ '2025-01-01 03:00:00', 12D)
+       |  AS input(ts, te, v))
+       |BIN BY (RANGE ts TO te BIN WIDTH INTERVAL 2 HOURS
+       |  DISTRIBUTE UNIFORM ($target))""".stripMargin
+
   test("SPARK-63413: BIN BY keeps the name of each copy of a DISTRIBUTE column") {
     withSQLConf(
         SQLConf.BIN_BY_ENABLED.key -> "true",
         SQLConf.CASE_SENSITIVE.key -> "false",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-      val df = spark.sql(
-        """SELECT * FROM (SELECT ts, te, v, V FROM VALUES
-          |  (TIMESTAMP_NTZ '2024-01-01 00:00:00', TIMESTAMP_NTZ '2024-01-01 02:00:00', 100.0D)
-          |  AS t(ts, te, v))
-          |BIN BY (RANGE ts TO te BIN WIDTH INTERVAL 1 HOUR DISTRIBUTE UNIFORM (v))""".stripMargin)
+      val df = spark.sql(s"SELECT * ${binsWithColumns("v, V", "v")}")
       val expected = Seq("ts", "te", "v", "V", "bin_start", "bin_end", "bin_distribute_ratio")
       assert(df.columns.toSeq == expected)
       val plan = df.queryExecution.executedPlan
       val binBy = plan.collectFirst { case b: BinByExec => b }
         .getOrElse(fail(s"No BinByExec in plan:\n$plan"))
       assert(binBy.output.map(_.name) == expected)
+    }
+  }
+
+  gridTest("SPARK-63413: ORDER BY and HAVING resolve repeated BIN BY columns")(
+      Seq(false, true)) { singlePass =>
+    withSQLConf(
+        SQLConf.BIN_BY_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      // The two bins start at hours 0 and 2 and receive 8.0 and 4.0 respectively.
+      val bins = binsWithColumns("v, V", "v")
+      def hours(query: String): Seq[Int] = spark.sql(query).collect().map(_.getInt(0)).toSeq
+      assert(hours(s"SELECT hour(bin_start) $bins ORDER BY v") == Seq(2, 0))
+      assert(hours(s"SELECT hour(bin_start) $bins GROUP BY bin_start HAVING max(V) = 8") ==
+        Seq(0))
+      // HAVING must prefer the grouping key over the SELECT alias, even through a subquery.
+      assert(hours(s"SELECT min(hour(bin_start)) AS v FROM (SELECT * $bins) b " +
+        "GROUP BY V HAVING v = 8") == Seq(0))
+    }
+  }
+
+  test("SPARK-63413: na.replace updates every copy of a scaled BIN BY column") {
+    withSQLConf(SQLConf.BIN_BY_ENABLED.key -> "true", SQLConf.CASE_SENSITIVE.key -> "false") {
+      val replacement = Map(8.0 -> -1.0)
+      def repeated(target: String): DataFrame =
+        spark.sql(s"SELECT * ${binsWithColumns("v, V", target)}")
+      def pairs(df: DataFrame): Seq[(Double, Double)] =
+        df.collect().map(r => (r.getDouble(2), r.getDouble(3))).toSeq.sorted
+      val expected = Seq((-1.0, -1.0), (4.0, 4.0))
+      assert(pairs(repeated("v").na.replace("v", replacement)) == expected)
+      assert(pairs(repeated("V").na.replace(Seq("V"), replacement)) == expected)
+      assert(pairs(repeated("v").na.replace("*", replacement)) == expected)
+
+      val single = spark.sql(s"SELECT * ${binsWithColumns("v", "V")}")
+      assert(single.na.replace("V", replacement).collect().map(_.getDouble(2)).sorted.toSeq ==
+        Seq(-1.0, 4.0))
     }
   }
 
