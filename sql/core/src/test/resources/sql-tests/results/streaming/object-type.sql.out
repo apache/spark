@@ -618,6 +618,62 @@ struct<>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_star_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_star_sink (a INT, b INT, shape STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_star_flow AS
+INSERT INTO streaming_sql_golden_object_star_sink BY NAME
+SELECT o.*, typeof(o) AS shape
+FROM (
+  SELECT * EXCEPT (o.c)
+  FROM (
+    SELECT object('a', v, 'c', 'x', 'b', v + 1) AS o
+    FROM STREAM(streaming_sql_golden_object_enabled_source)))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_star_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT a, b, shape FROM streaming_sql_golden_object_star_sink ORDER BY a
+-- !query schema
+struct<a:int,b:int,shape:string>
+-- !query output
+1	2	object<a:int,b:int>
+2	3	object<a:int,b:int>
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_star_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE IF EXISTS streaming_sql_golden_object_xml_sink
 -- !query schema
 struct<>
