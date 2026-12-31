@@ -655,7 +655,8 @@ abstract class MetricViewSuite extends QueryTest {
             checkError(
               exception = intercept[AnalysisException] {
                 sql("CREATE VIEW mv_scope_wrapper AS " +
-                  "SELECT key, MEASURE(total) FROM mv_scope_metrics GROUP BY key")
+                  "SELECT key, MEASURE(total) AS total " +
+                  "FROM mv_scope_metrics GROUP BY key")
               },
               condition = "INVALID_TEMP_OBJ_REFERENCE",
               parameters = Map(
