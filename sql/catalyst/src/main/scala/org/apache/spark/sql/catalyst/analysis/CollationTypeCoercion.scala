@@ -367,16 +367,15 @@ object CollationTypeCoercion extends SQLConfHelper {
       }
     }
 
-    val winner = findWinner(allowNonString = true)
-    winner.filter { target =>
-      // If only string constraints would change, let ordinary type coercion perform the widening
-      // in one cast, as it did before the non-string fallback was added.
-      val collationsUnchanged = expressions.forall { expr =>
-        mergeTypes(expr.dataType, target).exists { retargeted =>
-          stringCollations(expr.dataType) == stringCollations(retargeted)
+    findWinner(allowNonString = false).orElse {
+      findWinner(allowNonString = true).filter { target =>
+        // If no collation would change, let ordinary type coercion widen with one cast.
+        !expressions.forall { expr =>
+          mergeTypes(expr.dataType, target).exists { retargeted =>
+            stringCollations(expr.dataType) == stringCollations(retargeted)
+          }
         }
       }
-      !collationsUnchanged || findWinner(allowNonString = false).isDefined
     }
   }
 
@@ -389,6 +388,17 @@ object CollationTypeCoercion extends SQLConfHelper {
       case _ => false
     }
     collations.result()
+  }
+
+  /** Whether two types have the same string leaves in the same positions. */
+  private def sameStringParts(left: DataType, right: DataType): Boolean = (left, right) match {
+    case (l: StringType, r: StringType) => l == r
+    case (ArrayType(l, _), ArrayType(r, _)) => sameStringParts(l, r)
+    case (MapType(lk, lv, _), MapType(rk, rv, _)) =>
+      sameStringParts(lk, rk) && sameStringParts(lv, rv)
+    case (StructLike(l), StructLike(r)) if l.length == r.length =>
+      l.zip(r).forall { case (lf, rf) => sameStringParts(lf.dataType, rf.dataType) }
+    case _ => !hasStringType(left) && !hasStringType(right)
   }
 
   /**
@@ -454,18 +464,20 @@ object CollationTypeCoercion extends SQLConfHelper {
         Some(SqlObjectType(newFields))
 
       case map: CreateMap =>
-        val keyContexts = map.keys.flatMap(findCollationContext)
-        val valueContexts = map.values.flatMap(findCollationContext)
-        if (keyContexts.length + valueContexts.length != map.children.length) {
-          return None
+        // A non-string key or value has no context of its own, but must not discard the context
+        // of the other component.
+        def componentContext(expressions: Seq[Expression], dataType: DataType): Option[DataType] = {
+          val contexts = expressions.map { child =>
+            findCollationContext(child).orElse {
+              Option.when(!hasStringType(child.dataType))(child.dataType)
+            }
+          }
+          if (contexts.exists(_.isEmpty)) None else mergeWinners(dataType, contexts.flatten)
         }
-
-        val keyContextWinner = mergeWinners(map.dataType.keyType, keyContexts)
-        val valueContextWinner = mergeWinners(map.dataType.valueType, valueContexts)
-        if (keyContextWinner.isEmpty || valueContextWinner.isEmpty) {
-          return None
-        }
-        Some(MapType(keyContextWinner.get, valueContextWinner.get))
+        for {
+          key <- componentContext(map.keys, map.dataType.keyType)
+          value <- componentContext(map.values, map.dataType.valueType)
+        } yield MapType(key, value, map.dataType.valueContainsNull)
 
       case _ =>
         val childContexts = expr.children.flatMap(findCollationContext)
@@ -497,13 +509,29 @@ object CollationTypeCoercion extends SQLConfHelper {
       Some(addContextToStringType(collate.dataType, Explicit))
 
     case cast: Cast =>
-      val castStrength = if (hasStringType(cast.child.dataType)) {
-        Implicit
-      } else {
-        Default
+      val isComplex = cast.dataType match {
+        case _: StructType | _: SqlObjectType | _: ArrayType | _: MapType => true
+        case _ => false
       }
-
-      Some(addContextToStringType(cast.dataType, castStrength))
+      val userCast = cast.containsTag(Cast.USER_SPECIFIED_CAST) ||
+        cast.containsTag(Cast.RECOLORED_USER_CAST) || cast.containsTag(Cast.FUNCTION_CAST)
+      val preservedContext = if (isComplex && !userCast &&
+          sameStringParts(cast.child.dataType, cast.dataType)) {
+        // Type coercion can widen a sibling without changing any string. Keep each string's
+        // strength while taking the widened shape and types from the cast's target.
+        findCollationContext(cast.child).flatMap { childContext =>
+          mergeStructurally(cast.dataType, childContext) {
+            case (target: StringType, context: StringTypeWithContext)
+                if target == context.stringType => context
+          }
+        }
+      } else {
+        None
+      }
+      preservedContext.orElse {
+        val castStrength = if (hasStringType(cast.child.dataType)) Implicit else Default
+        Some(addContextToStringType(cast.dataType, castStrength))
+      }
 
     // An explicitly collated target or RETURNING type (even UTF8_BINARY), not the arguments,
     // decides the collation, like a column of that type.

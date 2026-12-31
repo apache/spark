@@ -1083,6 +1083,95 @@ class CollationTypePrecedenceSuite extends SharedSparkSession {
     }
   }
 
+  testFixedPointAndSinglePass("map constructor contexts survive component widening") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.ALLOW_COLLATIONS_IN_MAP_KEYS.key -> "true") {
+        for (keyType <- Seq("INT", "BIGINT")) {
+          val map = "struct(map(1, 'a' COLLATE UTF8_LCASE))"
+          val other = s"CAST(NULL AS STRUCT<col1: MAP<$keyType, STRING>>)"
+          Seq((map, other), (other, map)).foreach { case (left, right) =>
+            Seq("1", "1L").foreach { index =>
+              val value = s"coalesce($left, $right).col1[$index]"
+              Seq(s"$value = 'A'", s"'A' = $value").foreach { comparison =>
+                checkAnswer(sql(s"SELECT $comparison"), Row(true))
+              }
+            }
+          }
+        }
+        for (valueType <- Seq("INT", "BIGINT")) {
+          val map = "struct(map('a' COLLATE UTF8_LCASE, 1))"
+          val other = s"CAST(NULL AS STRUCT<col1: MAP<STRING, $valueType>>)"
+          Seq((map, other), (other, map)).foreach { case (left, right) =>
+            checkAnswer(sql(s"SELECT coalesce($left, $right).col1['A'] = 1L"), Row(true))
+          }
+        }
+      }
+    }
+  }
+
+  testFixedPointAndSinglePass("widening sibling fields preserves collation strength") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        for (number <- Seq("1", "2", "2L")) {
+          val strong = "struct('a' COLLATE UTF8_LCASE, 1)"
+          val weak = s"struct('x', $number)"
+          Seq((strong, weak, true), (weak, strong, false)).foreach {
+            case (left, right, expected) =>
+              val value = s"coalesce($left, $right).col1"
+              Seq(s"$value = c", s"c = $value").foreach { comparison =>
+                checkAnswer(sql(s"SELECT $comparison FROM VALUES ('A') AS t(c)"), Row(expected))
+              }
+              Seq(s"$value = 'A' COLLATE UNICODE", s"'A' COLLATE UNICODE = $value")
+                .foreach(comparison => assertExplicitMismatch(sql(s"SELECT $comparison")))
+          }
+        }
+
+        // The same rule also preserves explicit strength when both fields already have the same
+        // collation and the second field comes from a column with implicit strength.
+        val explicit = "struct('a' COLLATE UTF8_LCASE, 1)"
+        for (number <- Seq("2", "2L")) {
+          val implicitValue = s"named_struct('col1', t.s, 'col2', $number)"
+          Seq((explicit, implicitValue, true), (implicitValue, explicit, false)).foreach {
+            case (left, right, expected) =>
+              val value = s"coalesce($left, $right).col1"
+              val from = "FROM (SELECT 'x' COLLATE UTF8_LCASE s, 'A' c) t"
+              Seq(s"$value = t.c", s"t.c = $value").foreach { comparison =>
+                checkAnswer(sql(s"SELECT $comparison $from"), Row(expected))
+              }
+          }
+        }
+
+        // User-written casts remain collation sources even when only the sibling changes.
+        val userCast = "CAST(struct('a' COLLATE UTF8_LCASE, 1) AS " +
+          "STRUCT<col1: STRING COLLATE UTF8_LCASE, col2: BIGINT>)"
+        Seq(s"$userCast.col1 = c", s"c = $userCast.col1").foreach { comparison =>
+          assertThrowsError(
+            sql(s"SELECT $comparison FROM VALUES ('A') AS t(c)"),
+            "INDETERMINATE_COLLATION_IN_EXPRESSION")
+        }
+        val changedCast = "CAST('a' COLLATE UTF8_LCASE AS STRING COLLATE UTF8_BINARY)"
+        checkAnswer(sql(s"SELECT $changedCast = 'A'"), Row(false))
+        checkAnswer(sql(s"SELECT 'A' = $changedCast"), Row(false))
+      }
+    }
+  }
+
+  testFixedPointAndSinglePass("coercing differing fields inside OBJECT operands") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        val obj = "object('n', 1, 's', 'a' COLLATE UTF8_LCASE)"
+        val other = "CAST(NULL AS OBJECT<n: BIGINT, s: STRING>)"
+        Seq((obj, other), (other, obj)).foreach { case (left, right) =>
+          checkAnswer(sql(s"SELECT $left = $right"), Row(null))
+        }
+      }
+    }
+  }
+
   test("coercing CHAR and VARCHAR fields with differing non-string types") {
     Seq("false", "true").foreach { ansi =>
       withSQLConf(
