@@ -2010,40 +2010,40 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   }
 
   def objectMetadataInvalidValueError(
-      columnName: String,
+      columnName: Seq[String],
       metadataKey: String,
       value: String): Throwable = {
     new AnalysisException(
       errorClass = "INVALID_OBJECT_TYPE_METADATA.INVALID_VALUE",
       messageParameters = Map(
-        "columnName" -> toSQLId(Seq(columnName)),
+        "columnName" -> toSQLId(columnName),
         "metadataKey" -> metadataKey,
         "value" -> value))
   }
 
   def objectMetadataUnresolvedPathError(
-      columnName: String,
+      columnName: Seq[String],
       metadataKey: String,
       path: Seq[String],
       dataType: DataType): Throwable = {
     new AnalysisException(
       errorClass = "INVALID_OBJECT_TYPE_METADATA.UNRESOLVED_PATH",
       messageParameters = Map(
-        "columnName" -> toSQLId(Seq(columnName)),
+        "columnName" -> toSQLId(columnName),
         "metadataKey" -> metadataKey,
         "path" -> toSQLId(path),
         "dataType" -> toSQLType(dataType)))
   }
 
   def objectMetadataPathNotStructError(
-      columnName: String,
+      columnName: Seq[String],
       metadataKey: String,
       path: Seq[String],
       dataType: DataType): Throwable = {
     new AnalysisException(
       errorClass = "INVALID_OBJECT_TYPE_METADATA.NOT_A_STRUCT",
       messageParameters = Map(
-        "columnName" -> toSQLId(Seq(columnName)),
+        "columnName" -> toSQLId(columnName),
         "metadataKey" -> metadataKey,
         "path" -> toSQLId(path),
         "dataType" -> toSQLType(dataType)))

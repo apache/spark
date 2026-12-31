@@ -4025,6 +4025,27 @@ abstract class AvroSuite
     }
   }
 
+  test("SPARK-63483: OBJECT columns of an Avro table") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t", "t2") {
+        sql("CREATE TABLE t (id INT, o OBJECT<a INT, n ARRAY<OBJECT<b STRING>>>) USING avro")
+        sql("INSERT INTO t VALUES " +
+          "(1, object('a', 1, 'n', array(object('b', 'x'), NULL))), (2, NULL)")
+        val rows = Seq(Row(1, Row(1, Seq(Row("x"), null))), Row(2, null))
+        checkAnswer(sql("SELECT * FROM t"), rows)
+        checkAnswer(sql("SELECT o.n[0].b FROM t WHERE o.a = 1"), Row("x"))
+        sql("CREATE TABLE t2 USING avro AS SELECT * FROM t")
+        checkAnswer(sql("SELECT * FROM t2"), rows)
+        assert(spark.table("t2").schema("o").dataType === spark.table("t").schema("o").dataType)
+      }
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        sql("SELECT object('a', 1) AS o").write.format("avro").save(path)
+        checkAnswer(spark.read.schema("o OBJECT<a INT>").format("avro").load(path), Row(Row(1)))
+      }
+    }
+  }
+
   test("SPARK-58814: Avro infers nested CHAR/VARCHAR schema and values") {
     withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
       withTempPath { dir =>

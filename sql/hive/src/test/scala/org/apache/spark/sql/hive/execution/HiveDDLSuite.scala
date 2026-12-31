@@ -3761,6 +3761,37 @@ class HiveDDLSuite
     }
   }
 
+  test("SPARK-63483: Hive views with CHAR and VARCHAR attributes in each schema mode") {
+    Seq("", "WITH SCHEMA BINDING", "WITH SCHEMA COMPENSATION", "WITH SCHEMA TYPE EVOLUTION",
+        "WITH SCHEMA EVOLUTION").foreach { mode =>
+      Seq("true", "false").foreach { preserve =>
+        withClue(s"mode: $mode, preserve: $preserve") {
+          withView("v_object_char") {
+            withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+              withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve) {
+                sql(s"CREATE VIEW v_object_char $mode AS SELECT " +
+                  "CAST(object('c', 'a', 'v', 'b') AS OBJECT<c: CHAR(3), v: VARCHAR(3)>) AS o, " +
+                  "CAST(named_struct('c', 'a', 'v', 'b') " +
+                  "AS STRUCT<c: CHAR(3), v: VARCHAR(3)>) AS s")
+              }
+              // An OBJECT has the same values as a STRUCT.
+              Seq("o", "s").foreach { col =>
+                val query = s"SELECT $col.c, $col.v FROM v_object_char"
+                if (preserve.toBoolean && mode.endsWith("EVOLUTION")) {
+                  // The types of the query are used, and they are not supported in a result.
+                  val e = intercept[AnalysisException](sql(query))
+                  assert(e.getCondition === "UNSUPPORTED_DATA_TYPE_FOR_ENCODER")
+                } else {
+                  checkAnswer(sql(query), Row(if (preserve.toBoolean) "a  " else "a", "b"))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   // The Hive catalog returns only the text of a default. The in-memory catalog also keeps the
   // parsed expression, so it would not parse the text again.
   test("SPARK-62156: column defaults with case-sensitive OBJECT attributes stay usable") {

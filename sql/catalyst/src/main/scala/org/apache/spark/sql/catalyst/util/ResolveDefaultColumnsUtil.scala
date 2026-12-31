@@ -504,14 +504,20 @@ object ResolveDefaultColumns extends QueryErrorsBase
 
   // Both file readers and catalog column conversion decode persisted VARIANT values. A native
   // UUID tag in that data must survive a disabled preview. Never enable it for a declared UUID
-  // column or for the current default used by a new INSERT.
+  // column or for the current default used by a new INSERT. Likewise, the stored value of an
+  // OBJECT column calls `object`, and an existing table stays readable while the type is disabled.
   private def withDefaultColumnConf[T](field: StructField, metadataKey: String)(f: => T): T = {
-    if (metadataKey == EXISTS_DEFAULT_COLUMN_METADATA_KEY && !conf.isUuidTypeEnabled &&
-        field.dataType.existsRecursively(_ == VariantType) &&
-        !TypeUtils.containsUuid(field.dataType) &&
-        field.metadata.getString(metadataKey).contains("CAST(UUID '")) {
+    val isStoredValue = metadataKey == EXISTS_DEFAULT_COLUMN_METADATA_KEY
+    val enableUuid = isStoredValue && !conf.isUuidTypeEnabled &&
+      field.dataType.existsRecursively(_ == VariantType) &&
+      !TypeUtils.containsUuid(field.dataType) &&
+      field.metadata.getString(metadataKey).contains("CAST(UUID '")
+    val enableObject = isStoredValue && !conf.getConf(SQLConf.OBJECT_TYPE_ENABLED) &&
+      field.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
+    if (enableUuid || enableObject) {
       val decodingConf = StoredExpressionText.fixedConf(conf)
-      decodingConf.setConf(SQLConf.UUID_TYPE_ENABLED, true)
+      if (enableUuid) decodingConf.setConf(SQLConf.UUID_TYPE_ENABLED, true)
+      if (enableObject) decodingConf.setConf(SQLConf.OBJECT_TYPE_ENABLED, true)
       SQLConf.withExistingConf(decodingConf)(f)
     } else {
       f

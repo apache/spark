@@ -208,6 +208,12 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
             field.copy(dataType = recur(field.dataType, struct(i).dataType))
           }
         })
+      case (SqlObjectType(fields), SqlObjectType(declaredFields)) =>
+        SqlObjectType(fields.map { field =>
+          declaredFields.find(_.name == field.name).fold(field) { d =>
+            field.copy(dataType = recur(field.dataType, d.dataType))
+          }
+        })
       case (a: ArrayType, d: ArrayType) =>
         a.copy(elementType = recur(a.elementType, d.elementType))
       case (m: MapType, d: MapType) =>
@@ -226,6 +232,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       MapType(replaceCharWithVarchar(kt), replaceCharWithVarchar(vt), nullable)
     case StructType(fields) =>
       StructType(fields.map { field =>
+        field.copy(dataType = replaceCharWithVarchar(field.dataType))
+      })
+    case SqlObjectType(fields) =>
+      SqlObjectType(fields.map { field =>
         field.copy(dataType = replaceCharWithVarchar(field.dataType))
       })
     case c: CharType => VarcharType(c.length, c.collation)
@@ -247,9 +257,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           log"Otherwise, you can set ${MDC(CONFIG, SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key)} " +
           log"to true, so that Spark treat them as string type as same as Spark 3.0 and earlier")
       }
-      // Unlike `replaceCharVarcharWithString`, this also replaces the attributes of an OBJECT. A
-      // table column keeps them, so that a write to it still checks their length.
-      DataType.replaceCharVarcharWithCollationPreservingString(dt)
+      replaceCharVarcharWithStringAlways(dt)
     }
   }
 
@@ -371,14 +379,15 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           case c: CharType if c.toStringType == s => c
           case v: VarcharType if v.toStringType == s => v
         }.getOrElse(s)
-      case StructType(fields) =>
-        lazy val rawFields = rawType.collect { case StructType(fs) => fs }
-        StructType(fields.zipWithIndex.map { case (field, i) =>
+      case StructLike(fields) =>
+        lazy val rawFields = rawType.collect { case StructLike(fs) => fs }
+        val restored = fields.zipWithIndex.map { case (field, i) =>
           val fieldType = restore(field.dataType, getRawType(field.dataType, field.metadata)
             .orElse(rawFields.flatMap(_.lift(i)).filter(_.name == field.name).map(_.dataType)))
           field.copy(dataType = fieldType,
             metadata = field.metadata.withKeyRemoved(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))
-        })
+        }
+        if (dt.isInstanceOf[SqlObjectType]) SqlObjectType(restored) else StructType(restored)
       case a: ArrayType =>
         a.copy(elementType = restore(a.elementType,
           rawType.collect { case r: ArrayType => r.elementType }))
@@ -662,9 +671,9 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           stringArg :: Literal(v.length) :: Nil,
           returnNullable = false)
 
-      case StructType(fields) =>
+      case StructLike(fields) =>
         val inputFields = expr.dataType match {
-          case st: StructType if trustNestedNotNull && st.length == fields.length => Some(st.fields)
+          case StructLike(fs) if trustNestedNotNull && fs.length == fields.length => Some(fs)
           case _ => None
         }
         // The fields of the rebuilt struct are only evaluated where `expr` is not NULL, so a field
@@ -694,7 +703,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           })
           // A struct that is known not to be NULL here needs no NULL guard of its own, which also
           // keeps it a plain named_struct that extracts of its fields fold through.
-          if (knownNotNull) struct else nullSafeRebuiltStruct(expr, struct)
+          val rebuilt = withObjectTypeOf(expr, struct)
+          if (knownNotNull) rebuilt else nullSafeRebuiltStruct(expr, rebuilt)
         }
 
       case ArrayType(et, containsNull) =>
@@ -722,12 +732,20 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
   }
 
+  /** Turns the struct rebuilt from the fields of `expr` into an OBJECT if `expr` is one. */
+  private def withObjectTypeOf(expr: Expression, struct: CreateNamedStruct): Expression = {
+    expr.dataType match {
+      case SqlObjectType(fields) => StructToObject(struct, fields.map(_.metadata).toSeq)
+      case _ => struct
+    }
+  }
+
   /**
-   * Guard a rebuilt named_struct so a NULL input stays NULL. Use CaseWhen rather than If:
+   * Guard a rebuilt struct or OBJECT so a NULL input stays NULL. Use CaseWhen rather than If:
    * CollationTypeCoercion rewrites If (no same-type skip) and can widen VARCHAR collations
    * inside the struct to unbounded STRING. CaseWhen skips that when the branches already match.
    */
-  private def nullSafeRebuiltStruct(expr: Expression, struct: CreateNamedStruct): Expression = {
+  private def nullSafeRebuiltStruct(expr: Expression, struct: Expression): Expression = {
     if (expr.nullable) {
       CaseWhen(Seq((IsNull(expr), Literal(null, struct.dataType))), Some(struct))
     } else {
@@ -766,6 +784,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   private def withNullabilityOf(dt: DataType, like: DataType): DataType = (dt, like) match {
     case (StructType(fields), StructType(likeFields)) if fields.length == likeFields.length =>
       StructType(fields.zip(likeFields).map { case (f, l) =>
+        f.copy(dataType = withNullabilityOf(f.dataType, l.dataType), nullable = l.nullable)
+      })
+    case (SqlObjectType(fields), SqlObjectType(likeFields))
+        if fields.length == likeFields.length =>
+      SqlObjectType(fields.zip(likeFields).map { case (f, l) =>
         f.copy(dataType = withNullabilityOf(f.dataType, l.dataType), nullable = l.nullable)
       })
     case (ArrayType(et, _), ArrayType(likeEt, likeContainsNull)) =>
@@ -901,7 +924,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     (type1, type2) match {
       case (c1: CharType, c2: CharType) =>
         CharType(math.max(c1.length, c2.length), c1.collation)
-      case (StructType(fields1), StructType(fields2)) =>
+      case (StructLike(fields1), StructLike(fields2)) =>
         assert(fields1.length == fields2.length)
         StructType(fields1.zip(fields2).map { case (left, right) =>
           StructField("", typeWithWiderCharLength(left.dataType, right.dataType))
@@ -921,7 +944,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case (c: CharType, t: CharType) if alwaysPad || t.length > c.length =>
         Some(createStringRPad(expr, Literal(t.length)))
 
-      case (StructType(fields), StructType(targets)) =>
+      case (StructLike(fields), StructType(targets)) =>
         assert(fields.length == targets.length)
         var i = 0
         var needPadding = false
@@ -944,7 +967,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           // GetStructField on a NULL struct yields NULL fields, which CreateNamedStruct would
           // turn into a non-NULL struct of NULLs. Guard it the same way the scan-side rewrite
           // in processStringForCharVarchar does.
-          Some(nullSafeRebuiltStruct(expr, struct))
+          Some(nullSafeRebuiltStruct(expr, withObjectTypeOf(expr, struct)))
         } else {
           None
         }

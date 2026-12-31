@@ -216,7 +216,7 @@ object Cast extends QueryErrorsBase {
         }
 
     // Other casts from or to OBJECT types need a tag, see `canCastMatchingObjects`.
-    case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
+    case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.canUpCastObject(from, to)
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
     // A FILE casts to a FILE of unknown mode: the value does not change.
@@ -479,7 +479,7 @@ object Cast extends QueryErrorsBase {
    * as a view body, must stay valid when this check runs again under the other.
    * This is not part of `canCast`, which implicit casts also use and which only accepts OBJECT
    * types that differ in field metadata and in values that become nullable, also nested ones
-   * (`UpCastRule.onlyWidensNullability`).
+   * (`UpCastRule.canUpCastObject`).
    */
   private def canCastForObjectComparison(from: DataType, to: DataType): Boolean = {
     def canCastValue(
@@ -1030,7 +1030,7 @@ object Cast extends QueryErrorsBase {
         }
 
     // Other casts from or to OBJECT types need a tag, see `canCastMatchingObjects`.
-    case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.onlyWidensNullability(from, to)
+    case (from: SqlObjectType, to: SqlObjectType) => UpCastRule.canUpCastObject(from, to)
 
     case (udt1: UserDefinedType[_], udt2: UserDefinedType[_]) if udt2.acceptsType(udt1) => true
     // A FILE casts to a FILE of unknown mode: the value does not change.

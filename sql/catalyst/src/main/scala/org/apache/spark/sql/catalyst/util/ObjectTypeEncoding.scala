@@ -154,14 +154,16 @@ private[sql] object ObjectTypeEncoding {
   /**
    * Returns the schema whose stored form is `schema`. The stored schema defines everything except
    * which STRUCTs are OBJECTs. A path that does not lead to a STRUCT is an error, as a STRUCT that
-   * should be an OBJECT would be matched by position instead of by name.
+   * should be an OBJECT would be matched by position instead of by name. The error names the column
+   * together with `tableName`.
    */
-  def decode(schema: StructType): StructType = StructType(schema.map(decodeColumn))
+  def decode(schema: StructType, tableName: Seq[String] = Nil): StructType =
+    StructType(schema.map(decodeColumn(_, tableName)))
 
-  private def decodeColumn(column: StructField): StructField = {
+  private def decodeColumn(column: StructField, tableName: Seq[String]): StructField = {
     val decoded = if (column.metadata.contains(OBJECTS_METADATA_KEY)) {
       column.copy(
-        dataType = markObjects(column, readPaths(column)),
+        dataType = markObjects(column, tableName, readPaths(column, tableName)),
         metadata = column.metadata.withKeyRemoved(OBJECTS_METADATA_KEY))
     } else {
       column
@@ -170,10 +172,10 @@ private[sql] object ObjectTypeEncoding {
   }
 
   /** Returns the paths of the marker, with the current name of the column as the first segment. */
-  private def readPaths(column: StructField): Seq[Vector[String]] = {
+  private def readPaths(column: StructField, tableName: Seq[String]): Seq[Vector[String]] = {
     val marker = column.metadata.jsonValue \ OBJECTS_METADATA_KEY
     def invalidMarker(): Nothing = throw QueryCompilationErrors.objectMetadataInvalidValueError(
-      column.name, OBJECTS_METADATA_KEY, compact(render(marker)))
+      tableName :+ column.name, OBJECTS_METADATA_KEY, compact(render(marker)))
     marker match {
       case JArray(entries) if entries.nonEmpty => entries.map {
         case JObject(List((PATH_KEY, JArray(segments))))
@@ -186,13 +188,16 @@ private[sql] object ObjectTypeEncoding {
   }
 
   /** Returns the type of `column` with an OBJECT instead of the STRUCT at each of the `paths`. */
-  private def markObjects(column: StructField, paths: Seq[Vector[String]]): DataType = {
+  private def markObjects(
+      column: StructField,
+      tableName: Seq[String],
+      paths: Seq[Vector[String]]): DataType = {
     val pathSet = paths.toSet
     val found = mutable.Set.empty[Vector[String]]
 
     def unresolvedPath(path: Vector[String]): Nothing =
       throw QueryCompilationErrors.objectMetadataUnresolvedPathError(
-        column.name, OBJECTS_METADATA_KEY, path, column.dataType)
+        tableName :+ column.name, OBJECTS_METADATA_KEY, path, column.dataType)
 
     def visit(dataType: DataType, path: Vector[String]): DataType = {
       val isObject = pathSet.contains(path)
@@ -204,7 +209,7 @@ private[sql] object ObjectTypeEncoding {
           if (isObject) SqlObjectType(newFields) else StructType(newFields)
         case _ if isObject =>
           throw QueryCompilationErrors.objectMetadataPathNotStructError(
-            column.name, OBJECTS_METADATA_KEY, path, dataType)
+            tableName :+ column.name, OBJECTS_METADATA_KEY, path, dataType)
         case a: ArrayType => a.copy(elementType = visit(a.elementType, path :+ ELEMENT))
         case m: MapType =>
           m.copy(

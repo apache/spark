@@ -79,7 +79,7 @@ private[sql] object UpCastRule {
         resolvableNullability(f1.nullable, f2.nullable) && canUpCast(f1.dataType, f2.dataType)
       }
 
-    case (_: SqlObjectType, _: SqlObjectType) => onlyWidensNullability(from, to)
+    case (from: SqlObjectType, to: SqlObjectType) => canUpCastObject(from, to)
 
     case (_: DayTimeIntervalType, _: DayTimeIntervalType) => true
     case (_: YearMonthIntervalType, _: YearMonthIntervalType) => true
@@ -95,9 +95,9 @@ private[sql] object UpCastRule {
 
   /**
    * Whether `from` and `to` differ only in field metadata and in nested values that are nullable
-   * in `to` but not in `from`, so that a cast does not change the value. This is the only up-cast
-   * of an OBJECT. A view needs it: its text can give an attribute that is NOT NULL where the type
-   * of the view is nullable.
+   * in `to` but not in `from`, so that a cast does not change the value. A view needs this for an
+   * OBJECT: its text can give an attribute that is NOT NULL where the type of the view is
+   * nullable.
    *
    * `DataType.equalsIgnoreCompatibleNullability` is the same check, except that it accepts two
    * OBJECT types only if they differ in nothing but field metadata, because table writes rely on
@@ -122,6 +122,16 @@ private[sql] object UpCastRule {
       case _ => from == to
     }
   }
+
+  /**
+   * Whether an OBJECT can be up-cast to another one, or cast to it without a tag, see
+   * `Cast.canCastMatchingObjects`. The types can only differ as in `onlyWidensNullability`, or in
+   * STRING attributes that are CHAR or VARCHAR in `from`. A view needs the latter: its text can
+   * give a CHAR where the type of the view, like that of a table column, has a STRING.
+   */
+  def canUpCastObject(from: SqlObjectType, to: SqlObjectType): Boolean =
+    onlyWidensNullability(from, to) ||
+      onlyWidensNullability(DataType.replaceCharVarcharWithCollationPreservingString(from), to)
 
   def legalNumericPrecedence(from: DataType, to: DataType): Boolean = {
     val fromPrecedence = numericPrecedence.indexOf(from)
