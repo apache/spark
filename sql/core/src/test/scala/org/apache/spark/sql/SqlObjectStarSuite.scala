@@ -152,4 +152,12 @@ class SqlObjectStarSuite extends QueryTest with SharedSparkSession {
       checkAnswer(df, Seq(Row(Row(11)), Row(Row(21)), Row(null)))
     }
   }
+
+  test("SPARK-63480: o.* EXCEPT gives a NULL attribute for the total of a ROLLUP") {
+    // `o` and `n` are NOT NULL. Only `n` is rebuilt, so the guard must be on `n`.
+    val source = "(SELECT object('n', object('x', id, 'y', id + 1)) AS o FROM range(1))"
+    onEachAnalyzer(s"SELECT o.* EXCEPT (n.x) FROM $source GROUP BY ROLLUP (o)") { df =>
+      checkAnswer(df, Seq(Row(Row(1)), Row(null)))
+    }
+  }
 }

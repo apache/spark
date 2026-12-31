@@ -827,7 +827,8 @@ case class UnresolvedStarExceptOrReplace(
     //            except). NOTE: this case isn't explicitly listed in the `collect` below since we
     //            'collect' columns which match the cases above and omit ones that fall into this
     //            remaining case.
-    // `insideObject` is whether the columns are read from an OBJECT, at any depth.
+    // `insideObject` is whether this EXCEPT rebuilds an OBJECT that encloses the columns, at any
+    // depth. It is false for the columns that `o.* EXCEPT (n.x)` reads from the OBJECT `o`.
     def filterColumns(
         columns: Seq[NamedExpression],
         excepts: Seq[(NamedExpression, Seq[String])],
@@ -872,8 +873,9 @@ case class UnresolvedStarExceptOrReplace(
           val newCol = col.dataType match {
             case _: SqlObjectType =>
               // A NULL OBJECT stays NULL, also when no attribute is left, as in `object_delete`.
-              // A NOT NULL `col` also gets the guard, as ROLLUP can make it nullable later. Inside
-              // an OBJECT, the guard of that OBJECT covers this case.
+              // A NOT NULL `col` also gets the guard, as ROLLUP can make it nullable later, unless
+              // it is inside an OBJECT that this EXCEPT rebuilds: the outermost rebuilt OBJECT is
+              // always guarded, and its guard covers this case.
               val removed = newExcepts.collect { case (attribute, Nil) => attribute.exprId }.toSet
               val keptMetadata = extractedFields.zip(fields).collect {
                 case (extracted, field) if !removed(extracted.exprId) => field.metadata

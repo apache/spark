@@ -663,6 +663,7 @@ SELECT * EXCEPT (o.missing) FROM object_star;
 SELECT * EXCEPT (o, o.a) FROM object_star;
 SELECT o.a.* FROM object_star;
 SELECT * EXCEPT (o.a) FROM (SELECT array(object('a', 1)) AS o);
+-- ASSERT ERROR: the error for an OBJECT rebuilt by * EXCEPT shows the rebuilt value.
 SELECT upper(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o);
 -- ASSERT ERROR: the rebuilt OBJECT needs the whole `o`, not only the attributes that are left.
 SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY o.b;
