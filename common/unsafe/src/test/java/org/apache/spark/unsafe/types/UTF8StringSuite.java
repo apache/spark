@@ -335,7 +335,8 @@ public class UTF8StringSuite {
 
     assertEquals(fromString("1中文").toString(), fromString("1中文").trimAll().toString());
     assertEquals(fromString("1"), fromString("1\u0003").trimAll());
-    assertEquals(fromString("1"), fromString("1\u007F").trimAll());
+    assertEquals(fromString("1"), fromString("\u0000\u001F 1 \u0001").trimAll());
+    assertEquals(fromString("1"), fromString("\u007F1\u007F").trimAll());
 
     assertEquals(fromString("hello"), fromString("  hello ").trim());
     assertEquals(fromString("hello "), fromString("  hello ").trimLeft());
@@ -363,6 +364,32 @@ public class UTF8StringSuite {
       fromString(stringStartingWithSpace).trimLeft());
     assertEquals(fromString(stringStartingWithSpace),
       fromString(stringStartingWithSpace).trimRight());
+  }
+
+  @Test
+  public void trimAllToString() {
+    Map<String, String> inputToExpectedOutput = Map.of(
+      "", "",
+      " \t\u007F", "",
+      "1", "1",
+      "\u0000\u001F 1 \u0001", "1",
+      "\u007F 1中文\t\u007F", "1中文",
+      "\u007F1 \u007F 2\u007F", "1 \u007F 2");
+    inputToExpectedOutput.forEach((input, expected) -> {
+      byte[] bytes = input.getBytes(StandardCharsets.UTF_8);
+      assertEquals(expected, fromBytes(bytes).trimAllToString());
+
+      byte[] padded = new byte[bytes.length + 2];
+      Arrays.fill(padded, (byte) 'x');
+      System.arraycopy(bytes, 0, padded, 1, bytes.length);
+      assertEquals(expected, fromBytes(padded, 1, bytes.length).trimAllToString());
+
+      long[] words = new long[bytes.length / 8 + 1];
+      Platform.copyMemory(
+        bytes, BYTE_ARRAY_OFFSET, words, Platform.LONG_ARRAY_OFFSET, bytes.length);
+      assertEquals(expected,
+        fromAddress(words, Platform.LONG_ARRAY_OFFSET, bytes.length).trimAllToString());
+    });
   }
 
   @Test
@@ -1284,6 +1311,8 @@ public class UTF8StringSuite {
     inputToExpectedOutput.put("-1", -1);
     inputToExpectedOutput.put("0", 0);
     inputToExpectedOutput.put("11111.1234567", 11111);
+    inputToExpectedOutput.put("\u0000\u001F 1 \u0001", 1);
+    inputToExpectedOutput.put("\u007F1\u007F", 1);
     inputToExpectedOutput.put(String.valueOf(Integer.MAX_VALUE), Integer.MAX_VALUE);
     inputToExpectedOutput.put(String.valueOf(Integer.MIN_VALUE), Integer.MIN_VALUE);
 
@@ -1315,6 +1344,8 @@ public class UTF8StringSuite {
     inputToExpectedOutput.put("-1", -1L);
     inputToExpectedOutput.put("0", 0L);
     inputToExpectedOutput.put("1076753423.12345678901234567890", 1076753423L);
+    inputToExpectedOutput.put("\u0000\u001F 1 \u0001", 1L);
+    inputToExpectedOutput.put("\u007F1\u007F", 1L);
     inputToExpectedOutput.put(String.valueOf(Long.MAX_VALUE), Long.MAX_VALUE);
     inputToExpectedOutput.put(String.valueOf(Long.MIN_VALUE), Long.MIN_VALUE);
 

@@ -477,8 +477,7 @@ object IntervalUtils extends SparkIntervalUtils {
       input: String,
       from: Byte,
       to: Byte): CalendarInterval = {
-    assert(input.length == input.trim.length)
-    val m = dayTimePatternLegacy.pattern.matcher(input)
+    val m = dayTimePatternLegacy.pattern.matcher(UTF8String.fromString(input).trimAllToString())
     require(m.matches, s"Interval string must match day-time format of 'd h:m:s.n': $input, " +
       s"$fallbackNotice")
 

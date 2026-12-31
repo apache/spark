@@ -1036,7 +1036,9 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
   }
 
   /**
-   * Trims whitespace ASCII characters from both ends of this string.
+   * Trims the C0 control characters (U+0000 to U+001F), the space (U+0020) and DEL (U+007F)
+   * from both ends of this string. These are the ASCII characters that
+   * {@link #isWhitespaceOrISOControl} matches.
    *
    * Note that, this method is different from {@link UTF8String#trim()} which removes
    * only spaces(= ASCII 32) from both ends.
@@ -1061,6 +1063,25 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       return this;
     }
     return copyUTF8String(s, e);
+  }
+
+  /**
+   * Returns the same string as {@code trimAll().toString()}, but decodes the trimmed bytes
+   * directly instead of first copying them into a new UTF8String.
+   */
+  public String trimAllToString() {
+    int s = 0;
+    while (s < this.numBytes && isWhitespaceOrISOControl(getByte(s))) s++;
+    int e = this.numBytes;
+    while (e > s && isWhitespaceOrISOControl(getByte(e - 1))) e--;
+    int len = e - s;
+    if (base instanceof byte[] bytes) {
+      int start = (int) (offset - BYTE_ARRAY_OFFSET) + s;
+      return new String(bytes, start, len, StandardCharsets.UTF_8);
+    }
+    byte[] bytes = new byte[len];
+    copyMemory(base, offset + s, bytes, BYTE_ARRAY_OFFSET, len);
+    return new String(bytes, StandardCharsets.UTF_8);
   }
 
   /**

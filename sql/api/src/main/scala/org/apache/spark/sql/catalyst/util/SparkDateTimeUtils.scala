@@ -731,7 +731,8 @@ trait SparkDateTimeUtils {
     var currentSegmentValue = 0
     var currentSegmentDigits = 0
     val bytes = s.getBytes
-    var j = getTrimmedStart(bytes)
+    val trimmedStart = getTrimmedStart(bytes)
+    var j = trimmedStart
     val strEndTrimmed = getTrimmedEnd(j, bytes)
 
     if (j == strEndTrimmed) {
@@ -750,7 +751,7 @@ trait SparkDateTimeUtils {
       val b = bytes(j)
       val parsedValue = b - '0'.toByte
       if (parsedValue < 0 || parsedValue > 9) {
-        if (j == 0 && b == 'T') {
+        if (j == trimmedStart && b == 'T') {
           justTime = true
           i += 3
         } else if (i < 2) {
@@ -1097,8 +1098,9 @@ trait SparkDateTimeUtils {
    */
   def stringToTime(s: UTF8String): Option[Long] = {
     try {
-      // Check for the AM/PM suffix.
-      val trimmed = s.trimRight
+      // Check for the AM/PM suffix. Trim what `parseTimestampString` trims, so that a C0 control
+      // character or DEL after the suffix does not hide it.
+      val trimmed = s.trimAll()
       val numChars = trimmed.numChars()
       var (isAM, isPM, hasSuffix) = (false, false, false)
       if (numChars > 2) {
