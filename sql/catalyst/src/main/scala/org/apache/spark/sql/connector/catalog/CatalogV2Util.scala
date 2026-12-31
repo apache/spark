@@ -902,7 +902,7 @@ private[sql] object CatalogV2Util {
    */
   def restoreObjectTypes(columns: Array[Column]): Array[Column] = columns.map { col =>
     if (hasObjectMarkers(col)) {
-      convertObjectTypes(col, ObjectTypeEncoding.decode(_), ObjectTypeEncoding.restoreTypes)
+      convertObjectTypes(col, ObjectTypeEncoding.decode(_), ObjectTypeEncoding.restoreTypes(_, _))
     } else {
       col
     }
@@ -949,7 +949,7 @@ private[sql] object CatalogV2Util {
     }
   }
 
-  private def hasObjectType(dataType: DataType): Boolean =
+  def hasObjectType(dataType: DataType): Boolean =
     dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
 
   private def hasObjectMarkers(col: Column): Boolean = {

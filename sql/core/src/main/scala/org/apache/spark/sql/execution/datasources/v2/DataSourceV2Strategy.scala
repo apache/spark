@@ -1166,6 +1166,9 @@ private[sql] object DataSourceV2Strategy extends Logging {
       None
     case in: InSubqueryExec if in.values().exists(_.isEmpty) =>
       Some(new AlwaysFalse())
+    // A connector may not know the OBJECT type of the values.
+    case in: InSubqueryExec if CatalogV2Util.hasObjectType(in.child.dataType) =>
+      unsupportedRuntimeFilter(in)
     case in @ InSubqueryExec(PushableColumnAndNestedColumn(name), _, _, _, _, _) =>
       val literals = subqueryValues(in).map(LiteralValue(_, in.child.dataType))
       Some(new Predicate("IN", FieldReference(name) +: literals))

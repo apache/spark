@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{ReadSidePadding, ReadSidePaddingOrCheck}
+import org.apache.spark.sql.connector.catalog.CatalogV2Util
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Avg, Count, CountStar, Max, Min, Sum}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -653,6 +654,13 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     // variant reads, casts to variant/string) that are safe regardless of deferral support.
     if (hasCompanionExtraction && !builder.supportsDeferCastError()) {
       // Set the sentinel like the other early returns, else the leaf is re-visited (double-visit).
+      sHolder.pushedVariants = Some(new VariantInRelation())
+      return originalPlan
+    }
+
+    // An extraction names its target type, and the connector may not know the OBJECT type.
+    if (extractionInfo.exists(e => CatalogV2Util.hasObjectType(e._3.targetType)) &&
+        !CatalogV2Util.acceptsObjectType(sHolder.relation.table, sHolder.relation.catalog)) {
       sHolder.pushedVariants = Some(new VariantInRelation())
       return originalPlan
     }

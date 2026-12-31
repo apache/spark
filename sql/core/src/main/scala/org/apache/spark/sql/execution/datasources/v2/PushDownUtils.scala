@@ -904,11 +904,13 @@ object PushDownUtils extends Logging {
   /**
    * Returns `field`, which a scan reads for `column`, with the OBJECT types of `column`. The scan
    * of a table that has the stored form of the OBJECT type returns a STRUCT, with the same layout.
+   * A scan can report NOT NULL attributes as nullable, so their nullability is that of `column`.
    */
   def restoreObjectTypes(field: StructField, column: Attribute): StructField = {
     if (column.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
       val like = StructType(Seq(StructField(field.name, column.dataType)))
-      val restored = ObjectTypeEncoding.restoreFields(Array(field), like.fields).head
+      val restored = ObjectTypeEncoding.restoreTypes(
+        StructType(Seq(field)), like, likeNullability = true).asInstanceOf[StructType].head
       // The type string for CHAR and VARCHAR has the OBJECT types too.
       val typeString = CharVarcharUtils.getRawTypeString(column.metadata)
       if (typeString.isDefined && CharVarcharUtils.getRawTypeString(field.metadata).isDefined) {

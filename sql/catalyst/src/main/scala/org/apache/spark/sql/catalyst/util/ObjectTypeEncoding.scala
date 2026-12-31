@@ -264,35 +264,61 @@ private[sql] object ObjectTypeEncoding {
   /**
    * Returns `dataType` with a STRUCT replaced by an OBJECT wherever `like` has an OBJECT, and
    * without markers there. Fields are matched by name, so `dataType` can have fewer of them, as
-   * after column pruning.
+   * after column pruning. With `likeNullability`, the attributes of an OBJECT, at any depth, have
+   * the nullability of `like`: two OBJECT types with another nullability are different types.
    */
-  def restoreTypes(dataType: DataType, like: DataType): DataType = (dataType, like) match {
-    case (StructLike(fields), SqlObjectType(likeFields)) =>
-      SqlObjectType(restoreFields(fields, likeFields))
-    case (StructType(fields), StructType(likeFields)) =>
-      StructType(restoreFields(fields, likeFields))
-    case (a: ArrayType, l: ArrayType) =>
-      a.copy(elementType = restoreTypes(a.elementType, l.elementType))
-    case (m: MapType, l: MapType) =>
-      m.copy(
-        keyType = restoreTypes(m.keyType, l.keyType),
-        valueType = restoreTypes(m.valueType, l.valueType))
-    case _ => dataType
+  def restoreTypes(
+      dataType: DataType,
+      like: DataType,
+      likeNullability: Boolean = false): DataType = {
+    restore(dataType, like, likeNullability, inObject = false)
   }
 
-  /** Same as [[restoreTypes]], for the fields of a schema, STRUCT or OBJECT. */
-  def restoreFields(
+  private def restore(
+      dataType: DataType,
+      like: DataType,
+      likeNullability: Boolean,
+      inObject: Boolean): DataType = {
+    def nullability(own: Boolean, other: Boolean): Boolean =
+      if (likeNullability && inObject) other else own
+    (dataType, like) match {
+      case (StructLike(fields), SqlObjectType(likeFields)) =>
+        SqlObjectType(restoreFields(fields, likeFields, likeNullability, inObject = true))
+      case (StructType(fields), StructType(likeFields)) =>
+        StructType(restoreFields(fields, likeFields, likeNullability, inObject))
+      case (a: ArrayType, l: ArrayType) =>
+        ArrayType(
+          restore(a.elementType, l.elementType, likeNullability, inObject),
+          nullability(a.containsNull, l.containsNull))
+      case (m: MapType, l: MapType) =>
+        MapType(
+          restore(m.keyType, l.keyType, likeNullability, inObject),
+          restore(m.valueType, l.valueType, likeNullability, inObject),
+          nullability(m.valueContainsNull, l.valueContainsNull))
+      case _ => dataType
+    }
+  }
+
+  private def restoreFields(
       fields: Array[StructField],
-      likeFields: Array[StructField]): Array[StructField] = {
-    val likeTypes = likeFields.map(f => f.name -> f.dataType).toMap
+      likeFields: Array[StructField],
+      likeNullability: Boolean,
+      inObject: Boolean): Array[StructField] = {
+    val likeByName = likeFields.map(f => f.name -> f).toMap
     fields.map { f =>
       val metadata = if (f.metadata.contains(OBJECTS_METADATA_KEY)) {
         f.metadata.withKeyRemoved(OBJECTS_METADATA_KEY)
       } else {
         f.metadata
       }
-      val dataType = likeTypes.get(f.name).fold(f.dataType)(restoreTypes(f.dataType, _))
-      f.copy(dataType = dataType, metadata = metadata)
+      likeByName.get(f.name) match {
+        case Some(like) =>
+          f.copy(
+            dataType = restore(f.dataType, like.dataType, likeNullability, inObject),
+            nullable = if (likeNullability && inObject) like.nullable else f.nullable,
+            metadata = metadata)
+        case None => f.copy(metadata = metadata)
+      }
     }
   }
 

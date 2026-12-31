@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
@@ -469,6 +470,23 @@ class AutoCdcScd1KeyDriftSuite
         "propertyName" -> AutoCdcAuxiliaryTable.keyColumnNamesProperty
       )
     )
+  }
+
+  test("SPARK-63486: an unchanged OBJECT key has not drifted") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      spark.sql(
+        s"CREATE TABLE $catalog.$namespace.target " +
+        s"(o OBJECT<a INT> NOT NULL, version BIGINT NOT NULL, $scd1MetadataDdl)")
+      val stream = MemoryStream[(Int, Long)]
+      Seq(1L, 2L).foreach { version =>
+        stream.addData((1, version))
+        val source = stream.toDF().toDF("a", "version").selectExpr("object('a', a) AS o", "version")
+        runPipeline(buildPipeline("flow", source, Seq("o")))
+        checkAnswer(
+          spark.sql(s"SELECT o, version FROM $catalog.$namespace.target"),
+          Row(Row(1), version))
+      }
+    }
   }
 
   /**

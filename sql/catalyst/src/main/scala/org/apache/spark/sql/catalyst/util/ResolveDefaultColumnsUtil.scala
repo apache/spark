@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, Optimizer}
 import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, PLAN_EXPRESSION, WITH_EXPRESSION}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.connector.catalog.{CatalogManager, Column, DefaultCatalogManager, DefaultValue, FunctionCatalog, Identifier, TableCatalog, TableCatalogCapability}
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
@@ -432,6 +433,10 @@ object ResolveDefaultColumns extends QueryErrorsBase
     }
   }
 
+  /** Returns `dataType` with a STRUCT for each OBJECT in it that is not an OBJECT in `target`. */
+  private def objectsAsIn(dataType: DataType, target: DataType): DataType =
+    ObjectTypeEncoding.restoreTypes(DataTypeUtils.objectsAsStructs(dataType), target)
+
   /**
    * Returns the result of type coercion from [[analyzed]] to [[dataType]], or throws an error if
    * the expression is not coercible.
@@ -450,6 +455,13 @@ object ResolveDefaultColumns extends QueryErrorsBase
       case _ if Cast.canAssignDefaultValue(analyzed.dataType, supplanted) =>
         val cast = Cast(analyzed, supplanted, Some(conf.sessionLocalTimeZone))
         cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        cast
+      // CREATE TABLE and ALTER TABLE have checked the default with the declared type. A catalog
+      // that does not keep the metadata of columns has a STRUCT for an OBJECT in it since then.
+      case _ if statementType == "INSERT" && Cast.canAssignDefaultValue(
+          objectsAsIn(analyzed.dataType, supplanted), supplanted) =>
+        val cast = Cast(analyzed, supplanted, Some(conf.sessionLocalTimeZone))
+        cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
         cast
       case other =>
         defaultValueFromWiderTypeLiteral(other, supplanted, colName).getOrElse(

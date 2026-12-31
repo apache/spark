@@ -26,7 +26,8 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.Resolver
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Table => CatalogTable, TableCatalog}
+import org.apache.spark.sql.connector.catalog.{Table => CatalogTable, TableCatalog}
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.ColumnsHelper
 import org.apache.spark.sql.pipelines.autocdc.{AutoCdcReservedNames, Scd1BatchProcessor,
   Scd2BatchProcessor, ScdType}
 import org.apache.spark.sql.types.{DataType, LongType, StructField, StructType}
@@ -319,7 +320,7 @@ object AutoCdcAuxiliaryTable {
       targetTableIdentifier: TableIdentifier,
       expectedKeyFields: Seq[StructField],
       resolver: Resolver): Unit = {
-    val existingAuxSchema = CatalogV2Util.v2ColumnsToStructType(existingAuxiliaryTable.columns())
+    val existingAuxSchema = existingAuxiliaryTable.columns().asSchema
     val recordedKeyNames =
       parseRecordedKeyColumnNames(existingAuxiliaryTable, targetTableIdentifier)
     // First validate the existing auxiliary table is internally consistent: every key column name

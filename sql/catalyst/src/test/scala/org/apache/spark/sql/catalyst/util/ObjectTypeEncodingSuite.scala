@@ -528,6 +528,16 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
     assert(restoreTypes(DataTypeUtils.objectsAsStructs(pruned), schema) === pruned)
     assert(restoreTypes(encode(pruned), schema) === pruned)
 
+    // A connector can report everything as nullable. Only an OBJECT needs the nullability of the
+    // table.
+    val notNull = schemaOf(
+      "o OBJECT<a INT NOT NULL, s STRUCT<b: INT NOT NULL>, c INT>, s STRUCT<d: INT NOT NULL>")
+    val nullable = DataTypeUtils.objectsAsStructs(notNull).asNullable
+    assert(restoreTypes(nullable, notNull, likeNullability = true) === schemaOf(
+      "o OBJECT<a INT NOT NULL, s STRUCT<b: INT NOT NULL>, c INT>, s STRUCT<d: INT>"))
+    assert(restoreTypes(nullable, notNull) ===
+      schemaOf("o OBJECT<a INT, s STRUCT<b: INT>, c INT>, s STRUCT<d: INT>"))
+
     // A field that only the read schema has keeps its type.
     val extra = new StructType().add("z", new StructType().add("a", IntegerType))
     assert(restoreTypes(extra, schema) === extra)
