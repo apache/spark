@@ -5780,6 +5780,29 @@
     ],
     "sqlState" : "22003"
   },
+  "INVALID_OBJECT_TYPE_METADATA" : {
+    "message" : [
+      "Cannot restore the OBJECT types of column <columnName>. The metadata <metadataKey> in the stored schema does not match the column."
+    ],
+    "subClass" : {
+      "INVALID_VALUE" : {
+        "message" : [
+          "<value> is not a valid list of paths."
+        ]
+      },
+      "NOT_A_STRUCT" : {
+        "message" : [
+          "The path <path> leads to the type <dataType>, but only a STRUCT can be stored for an OBJECT."
+        ]
+      },
+      "UNRESOLVED_PATH" : {
+        "message" : [
+          "The path <path> does not exist in the stored type <dataType>."
+        ]
+      }
+    },
+    "sqlState" : "XX001"
+  },
   "INVALID_OBSERVED_METRICS" : {
     "message" : [
       "Invalid observed metrics."
