@@ -5482,6 +5482,307 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
+SELECT to_xml(object('a', 1, 'b', 'x'))
+-- !query schema
+struct<to_xml(object(a, 1, b, x)):string>
+-- !query output
+<ROW>
+    <a>1</a>
+    <b>x</b>
+</ROW>
+
+
+-- !query
+SELECT to_xml(object('_id', 7, '_VALUE', 'x'), map('rowTag', 'r'))
+-- !query schema
+struct<to_xml(object(_id, 7, _VALUE, x)):string>
+-- !query output
+<r id="7">x</r>
+
+
+-- !query
+SELECT to_xml(object(
+  'o', object('_id', 1, 'x', 2),
+  'a', array(object('x', 3), object('x', 4)),
+  'm', map('k', object('x', 5)),
+  's', named_struct('o', object('x', 6))), map('rowTag', 'r'))
+-- !query schema
+struct<to_xml(object(o, object(_id, 1, x, 2), a, array(object(x, 3), object(x, 4)), m, map(k, object(x, 5)), s, named_struct(o, object(x, 6)))):string>
+-- !query output
+<r>
+    <o id="1">
+        <x>2</x>
+    </o>
+    <a>
+        <x>3</x>
+    </a>
+    <a>
+        <x>4</x>
+    </a>
+    <m>
+        <k>
+            <x>5</x>
+        </k>
+    </m>
+    <s>
+        <o>
+            <x>6</x>
+        </o>
+    </s>
+</r>
+
+
+-- !query
+SELECT to_xml(object('e', object(), 'n', CAST(NULL AS OBJECT<x INT>)))
+-- !query schema
+struct<to_xml(object(e, object(), n, CAST(NULL AS OBJECT<x: INT>))):string>
+-- !query output
+<ROW>
+    <e/>
+</ROW>
+
+
+-- !query
+SELECT to_xml(object())
+-- !query schema
+struct<to_xml(object()):string>
+-- !query output
+<ROW/>
+
+
+-- !query
+SELECT to_xml(CAST(NULL AS OBJECT<a INT>))
+-- !query schema
+struct<to_xml(CAST(NULL AS OBJECT<a: INT>)):string>
+-- !query output
+NULL
+
+
+-- !query
+SELECT from_xml('<p><b>x</b><a>1</a><c>true</c></p>', 'OBJECT<a INT, b STRING>')
+-- !query schema
+struct<from_xml(<p><b>x</b><a>1</a><c>true</c></p>):object<a:int,b:string>>
+-- !query output
+{"a":1,"b":"x"}
+
+
+-- !query
+SELECT from_xml('<p id="7">x</p>', 'OBJECT<_id INT, _VALUE STRING>')
+-- !query schema
+struct<from_xml(<p id="7">x</p>):object<_id:int,_VALUE:string>>
+-- !query output
+{"_id":7,"_VALUE":"x"}
+
+
+-- !query
+SELECT from_xml('<p><o id="1"><x>2</x></o><s><o><x>3</x></o></s></p>',
+  'OBJECT<o OBJECT<x INT, _id INT>, s STRUCT<o OBJECT<x INT>>>')
+-- !query schema
+struct<from_xml(<p><o id="1"><x>2</x></o><s><o><x>3</x></o></s></p>):object<o:object<x:int,_id:int>,s:struct<o:object<x:int>>>>
+-- !query output
+{"o":{"x":2,"_id":1},"s":{"o":{"x":3}}}
+
+
+-- !query
+SELECT from_xml('<p><o><a>1</a></o></p>', 'o OBJECT<a INT>')
+-- !query schema
+struct<from_xml(<p><o><a>1</a></o></p>):struct<o:object<a:int>>>
+-- !query output
+{"o":{"a":1}}
+
+
+-- !query
+SELECT from_xml('<p><o><a>1</a></o><o><a>2</a></o></p>', 'o ARRAY<OBJECT<a INT>>')
+-- !query schema
+struct<from_xml(<p><o><a>1</a></o><o><a>2</a></o></p>):struct<o:array<object<a:int>>>>
+-- !query output
+{"o":[{"a":1},{"a":2}]}
+
+
+-- !query
+SELECT from_xml('<p><m><k><a>1</a></k></m></p>', 'm MAP<STRING, OBJECT<a INT>>')
+-- !query schema
+struct<from_xml(<p><m><k><a>1</a></k></m></p>):struct<m:map<string,object<a:int>>>>
+-- !query output
+{"m":{"k":{"a":1}}}
+
+
+-- !query
+SELECT from_xml('<p><o/><n>x</n></p>', 'OBJECT<o OBJECT<a INT>, n OBJECT<_VALUE STRING>>')
+-- !query schema
+struct<from_xml(<p><o/><n>x</n></p>):object<o:object<a:int>,n:object<_VALUE:string>>>
+-- !query output
+{"o":{"a":null},"n":{"_VALUE":"x"}}
+
+
+-- !query
+SELECT from_xml('<p><d>31/12/2026</d></p>', 'OBJECT<d DATE>', map('dateFormat', 'dd/MM/yyyy'))
+-- !query schema
+struct<from_xml(<p><d>31/12/2026</d></p>):object<d:date>>
+-- !query output
+{"d":2026-12-31}
+
+
+-- !query
+SELECT from_xml(CAST(NULL AS STRING), 'OBJECT<a INT>')
+-- !query schema
+struct<from_xml(CAST(NULL AS STRING)):object<a:int>>
+-- !query output
+NULL
+
+
+-- !query
+SELECT typeof(from_xml(to_xml(object('a', 1)), 'OBJECT<a INT>'))
+-- !query schema
+struct<typeof(from_xml(to_xml(object(a, 1)))):string>
+-- !query output
+object<a:int>
+
+
+-- !query
+SELECT schema_of_xml('<p><o><a>1</a></o></p>')
+-- !query schema
+struct<schema_of_xml(<p><o><a>1</a></o></p>):string>
+-- !query output
+STRUCT<o: STRUCT<a: BIGINT>>
+
+
+-- !query
+SELECT from_xml('<p><a>1</p>', 'OBJECT<a INT>')
+-- !query schema
+struct<from_xml(<p><a>1</p>):object<a:int>>
+-- !query output
+{"a":null}
+
+
+-- !query
+SELECT from_xml('<p><a>x</a></p>', 'OBJECT<a INT, _corrupt_record STRING>')
+-- !query schema
+struct<from_xml(<p><a>x</a></p>):object<a:int,_corrupt_record:string>>
+-- !query output
+{"a":null,"_corrupt_record":"<p><a>x</a></p>"}
+
+
+-- !query
+SELECT from_xml('<p><a>1</a></p>', 'OBJECT<_corrupt_record STRING, a INT>')
+-- !query schema
+struct<from_xml(<p><a>1</a></p>):object<_corrupt_record:string,a:int>>
+-- !query output
+{"_corrupt_record":null,"a":1}
+
+
+-- !query
+SELECT from_xml('<p><a>1</p>', 'OBJECT<a INT>', map('mode', 'FAILFAST'))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkException
+{
+  "errorClass" : "MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION",
+  "sqlState" : "22023",
+  "messageParameters" : {
+    "badRecord" : "[null]",
+    "failFastMode" : "FAILFAST"
+  }
+}
+
+
+-- !query
+SELECT from_xml('<p/>', 'OBJECT<a INT, _corrupt_record INT>')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_CORRUPT_RECORD_TYPE",
+  "sqlState" : "42804",
+  "messageParameters" : {
+    "actualType" : "\"INT\"",
+    "columnName" : "`_corrupt_record`"
+  }
+}
+
+
+-- !query
+SELECT from_xml('<p/>', 'OBJECT<a INT, A INT>')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "OBJECT_DUPLICATE_ATTRIBUTE",
+  "sqlState" : "42711",
+  "messageParameters" : {
+    "attributeName" : "`A`",
+    "objectType" : "\"OBJECT<a: INT, A: INT>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 47,
+    "fragment" : "from_xml('<p/>', 'OBJECT<a INT, A INT>')"
+  } ]
+}
+
+
+-- !query
+SELECT from_xml('<p/>', 'ARRAY<OBJECT<a INT>>')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.INVALID_XML_SCHEMA",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "schema" : "\"ARRAY<OBJECT<a: INT>>\"",
+    "sqlExpr" : "\"from_xml(<p/>)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 47,
+    "fragment" : "from_xml('<p/>', 'ARRAY<OBJECT<a INT>>')"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.objectType.enabled=false
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.objectType.enabled	false
+
+
+-- !query
+SELECT from_xml('<p><a>1</a></p>', 'OBJECT<a INT>')
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkException
+{
+  "errorClass" : "FEATURE_NOT_ENABLED",
+  "sqlState" : "56038",
+  "messageParameters" : {
+    "configKey" : "spark.sql.objectType.enabled",
+    "configValue" : "true",
+    "featureName" : "OBJECT type"
+  }
+}
+
+
+-- !query
+SET spark.sql.objectType.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.objectType.enabled	true
+
+
+-- !query
 SELECT CAST('{"a":1}' AS OBJECT<a INT>)
 -- !query schema
 struct<>

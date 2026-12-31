@@ -141,7 +141,8 @@ class StaxXmlGenerator(
    */
   def write(row: InternalRow): Unit = {
     schema match {
-      case st: StructType if st.fields.forall(f => options.singleVariantColumn.contains(f.name)) =>
+      case StructLike(fields)
+          if fields.nonEmpty && fields.forall(f => options.singleVariantColumn.contains(f.name)) =>
         // If the top-level field is a StructType with only the single Variant column, we ignore
         // the single variant column layer and directly write the Variant value under the row tag
         writeChildElement(options.rowTag, VariantType, row.getVariant(0))
@@ -239,8 +240,9 @@ class StaxXmlGenerator(
 
     case (mt: MapType, mv: MapData) => writeMapData(mt, mv)
 
-    case (st: StructType, r: InternalRow) =>
-      val (attributes, elements) = st.zip(r.toSeq(st)).partition { case (f, _) =>
+    case (StructLike(fields), r: InternalRow) =>
+      val values = r.toSeq(StructType(fields))
+      val (attributes, elements) = fields.zip(values).partition { case (f, _) =>
         f.name.startsWith(options.attributePrefix) && f.name != options.valueTag
       }
       // We need to write attributes first before the value.

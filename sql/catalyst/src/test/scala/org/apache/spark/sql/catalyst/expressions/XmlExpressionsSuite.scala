@@ -535,4 +535,41 @@ class XmlExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(structsToXml.freshCopyIfContainsStatefulExpression() ne structsToXml)
   }
 
+  test("SPARK-63481: from_xml and to_xml treat an OBJECT as a STRUCT at any depth") {
+    def nested(rowType: Array[StructField] => DataType): DataType = {
+      val leaf = rowType(Array(StructField("_id", IntegerType), StructField("x", IntegerType)))
+      rowType(Array(
+        StructField("_attr", StringType),
+        StructField("r", leaf),
+        StructField("a", ArrayType(leaf)),
+        StructField("m", MapType(StringType, leaf)),
+        StructField("s", StructType(Array(StructField("r", leaf))))))
+    }
+    val structType = nested(StructType(_))
+    val objectType = nested(SqlObjectType(_))
+    val xml =
+      """<ROW attr="y"><r id="1"><x>2</x></r><a><x>3</x></a><a id="4"/>""" +
+        """<m><k><x>5</x></k></m><s><r><x>6</x></r></s></ROW>"""
+    val value = InternalRow(
+      UTF8String.fromString("y"),
+      InternalRow(1, 2),
+      new GenericArrayData(Array[Any](InternalRow(null, 3), InternalRow(4, null))),
+      ArrayBasedMapData(Map(UTF8String.fromString("k") -> InternalRow(null, 5))),
+      InternalRow(InternalRow(null, 6)))
+    Seq(structType, objectType).foreach { dataType =>
+      val parsed = XmlToStructs(dataType, Map.empty, Literal(xml), UTC_OPT)
+      assert(parsed.dataType === dataType)
+      checkEvaluation(parsed, value)
+      // Without indentation, the record ends with a newline.
+      checkEvaluation(
+        StructsToXml(Map("indent" -> ""), Literal.create(value, dataType), UTC_OPT), xml + "\n")
+    }
+  }
+
+  test("SPARK-63481: to_xml writes a STRUCT or an OBJECT without fields") {
+    Seq(StructType(Nil), SqlObjectType(Array.empty[StructField])).foreach { dataType =>
+      checkEvaluation(
+        StructsToXml(Map.empty, Literal.create(InternalRow.empty, dataType), UTC_OPT), "<ROW/>")
+    }
+  }
 }

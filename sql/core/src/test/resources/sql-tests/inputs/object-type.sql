@@ -677,6 +677,49 @@ SELECT from_json('{', 'OBJECT<a INT>', map('mode', 'FAILFAST'));
 -- ASSERT ERROR: the corrupt record column must be a nullable STRING.
 SELECT from_json('{', 'OBJECT<a INT, _corrupt_record INT>');
 
+-- ASSERT: to_xml writes an OBJECT like a STRUCT, at any depth (SPARK-63481).
+SELECT to_xml(object('a', 1, 'b', 'x'));
+SELECT to_xml(object('_id', 7, '_VALUE', 'x'), map('rowTag', 'r'));
+SELECT to_xml(object(
+  'o', object('_id', 1, 'x', 2),
+  'a', array(object('x', 3), object('x', 4)),
+  'm', map('k', object('x', 5)),
+  's', named_struct('o', object('x', 6))), map('rowTag', 'r'));
+SELECT to_xml(object('e', object(), 'n', CAST(NULL AS OBJECT<x INT>)));
+SELECT to_xml(object());
+SELECT to_xml(CAST(NULL AS OBJECT<a INT>));
+
+-- ASSERT: from_xml reads an OBJECT by attribute name, at any depth.
+SELECT from_xml('<p><b>x</b><a>1</a><c>true</c></p>', 'OBJECT<a INT, b STRING>');
+SELECT from_xml('<p id="7">x</p>', 'OBJECT<_id INT, _VALUE STRING>');
+SELECT from_xml('<p><o id="1"><x>2</x></o><s><o><x>3</x></o></s></p>',
+  'OBJECT<o OBJECT<x INT, _id INT>, s STRUCT<o OBJECT<x INT>>>');
+SELECT from_xml('<p><o><a>1</a></o></p>', 'o OBJECT<a INT>');
+SELECT from_xml('<p><o><a>1</a></o><o><a>2</a></o></p>', 'o ARRAY<OBJECT<a INT>>');
+SELECT from_xml('<p><m><k><a>1</a></k></m></p>', 'm MAP<STRING, OBJECT<a INT>>');
+SELECT from_xml('<p><o/><n>x</n></p>', 'OBJECT<o OBJECT<a INT>, n OBJECT<_VALUE STRING>>');
+SELECT from_xml('<p><d>31/12/2026</d></p>', 'OBJECT<d DATE>', map('dateFormat', 'dd/MM/yyyy'));
+SELECT from_xml(CAST(NULL AS STRING), 'OBJECT<a INT>');
+SELECT typeof(from_xml(to_xml(object('a', 1)), 'OBJECT<a INT>'));
+-- ASSERT: the inferred schema stays a STRUCT.
+SELECT schema_of_xml('<p><o><a>1</a></o></p>');
+
+-- ASSERT: malformed input follows the parse mode, and the corrupt record column is filled.
+SELECT from_xml('<p><a>1</p>', 'OBJECT<a INT>');
+SELECT from_xml('<p><a>x</a></p>', 'OBJECT<a INT, _corrupt_record STRING>');
+SELECT from_xml('<p><a>1</a></p>', 'OBJECT<_corrupt_record STRING, a INT>');
+-- ASSERT ERROR: FAILFAST rejects malformed input.
+SELECT from_xml('<p><a>1</p>', 'OBJECT<a INT>', map('mode', 'FAILFAST'));
+-- ASSERT ERROR: the corrupt record column must be a nullable STRING.
+SELECT from_xml('<p/>', 'OBJECT<a INT, _corrupt_record INT>');
+-- ASSERT ERROR: the names differ only in case, or the schema is not a row.
+SELECT from_xml('<p/>', 'OBJECT<a INT, A INT>');
+SELECT from_xml('<p/>', 'ARRAY<OBJECT<a INT>>');
+-- ASSERT ERROR: the type is disabled.
+SET spark.sql.objectType.enabled=false;
+SELECT from_xml('<p><a>1</a></p>', 'OBJECT<a INT>');
+SET spark.sql.objectType.enabled=true;
+
 -- ASSERT ERROR: a STRING does not cast to an OBJECT.
 SELECT CAST('{"a":1}' AS OBJECT<a INT>);
 

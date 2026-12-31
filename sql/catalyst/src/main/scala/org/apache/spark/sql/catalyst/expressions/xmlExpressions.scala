@@ -32,7 +32,8 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
- * Converts an XML input string to a [[StructType]] with the specified schema.
+ * Converts an XML input string to a [[StructType]], [[SqlObjectType]] or [[VariantType]] with the
+ * specified schema.
  * It is assumed that the XML input string constitutes a single record; so the
  * [[rowTag]] option will be not applicable.
  */
@@ -104,7 +105,7 @@ case class XmlToStructs(
       timeZoneId = None)
 
   override def checkInputDataTypes(): TypeCheckResult = nullableSchema match {
-    case _: StructType | _: VariantType =>
+    case _: StructType | _: SqlObjectType | _: VariantType =>
       val checkResult = ExprUtils.checkXmlSchema(nullableSchema)
       if (checkResult.isFailure) checkResult else super.checkInputDataTypes()
     case _ =>
@@ -256,7 +257,7 @@ case class SchemaOfXml(
 }
 
 /**
- * Converts a [[StructType]] to a XML output string.
+ * Converts a [[StructType]], [[SqlObjectType]] or [[VariantType]] to a XML output string.
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
@@ -312,7 +313,7 @@ case class StructsToXml(
         messageParameters = Map(
           "functionName" -> toSQLId(prettyName),
           "dataType" -> toSQLType(dt)))
-      case _: StructType => TypeCheckSuccess
+      case _: StructType | _: SqlObjectType => TypeCheckSuccess
       case _: VariantType => TypeCheckSuccess
       case _ => DataTypeMismatch(
         errorSubClass = "UNEXPECTED_INPUT_TYPE",
