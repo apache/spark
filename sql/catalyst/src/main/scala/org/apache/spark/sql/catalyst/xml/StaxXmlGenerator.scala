@@ -71,6 +71,14 @@ class StaxXmlGenerator(
 
   private val binaryFormatter = ToStringBase.getBinaryFormatter
 
+  // If the top-level field is a STRUCT or an OBJECT with only the single Variant column, we ignore
+  // the single variant column layer and directly write the Variant value under the row tag
+  private val writesSingleVariant: Boolean = schema match {
+    case StructLike(fields) =>
+      fields.nonEmpty && fields.forall(f => options.singleVariantColumn.contains(f.name))
+    case _ => false
+  }
+
   private val gen = {
     // Instantiate the Woodstox factory directly from the shaded Hadoop classes instead of
     // using XMLOutputFactory.newInstance(). The latter resolves an implementation via the
@@ -140,12 +148,10 @@ class StaxXmlGenerator(
    * The row to convert
    */
   def write(row: InternalRow): Unit = {
-    schema match {
-      case st: StructType if st.fields.forall(f => options.singleVariantColumn.contains(f.name)) =>
-        // If the top-level field is a StructType with only the single Variant column, we ignore
-        // the single variant column layer and directly write the Variant value under the row tag
-        writeChildElement(options.rowTag, VariantType, row.getVariant(0))
-      case _ => writeChildElement(options.rowTag, schema, row)
+    if (writesSingleVariant) {
+      writeChildElement(options.rowTag, VariantType, row.getVariant(0))
+    } else {
+      writeChildElement(options.rowTag, schema, row)
     }
     if (indentDisabled) {
       gen.writeCharacters("\n")
@@ -247,6 +253,9 @@ class StaxXmlGenerator(
       (attributes ++ elements).foreach { case (field, value) =>
         writeChild(field.name, field.dataType, value)
       }
+
+    // An OBJECT value has the row layout of a STRUCT with the same fields.
+    case (SqlObjectType(fields), r: InternalRow) => writeElement(StructType(fields), r, options)
 
     case (u: UserDefinedType[_], v) => writeElement(u.sqlType, v, options)
 

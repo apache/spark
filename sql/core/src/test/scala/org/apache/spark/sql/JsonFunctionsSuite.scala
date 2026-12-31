@@ -2281,4 +2281,16 @@ class JsonFunctionsSuite extends SharedSparkSession {
       .collect().head.getString(0)
     assert(inferredSchema.contains("STRING"))
   }
+
+  test("SPARK-63481: CHAR in an OBJECT schema with charVarcharAsString") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+      val df = sql("""SELECT from_json('{"a":"ab"}', 'OBJECT<a CHAR(3)>') AS r""")
+      assert(df.schema.head.dataType === SqlObjectType(Array(StructField("a", StringType))))
+      checkAnswer(df, Row(Row("ab")))
+    }
+  }
 }

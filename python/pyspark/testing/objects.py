@@ -16,7 +16,14 @@
 #
 import datetime
 
-from pyspark.sql.types import ArrayType, DoubleType, UserDefinedType
+from pyspark.sql.types import (
+    ArrayType,
+    DoubleType,
+    IntegerType,
+    StructField,
+    StructType,
+    UserDefinedType,
+)
 
 
 class UTCOffsetTimezone(datetime.tzinfo):
@@ -77,6 +84,31 @@ class ExamplePoint:
 
     def __eq__(self, other):
         return isinstance(other, self.__class__) and other.x == self.x and other.y == self.y
+
+
+class ExampleObjectUDT(UserDefinedType):
+    """
+    User-defined type (UDT) for tuples. The Scala class, which is in the tests of sql/catalyst,
+    stores them as OBJECT values.
+    """
+
+    @classmethod
+    def sqlType(cls):
+        return StructType([StructField("x", IntegerType()), StructField("d", DoubleType())])
+
+    @classmethod
+    def module(cls):
+        return "pyspark.testing.objects"
+
+    @classmethod
+    def scalaUDT(cls):
+        return "org.apache.spark.sql.types.ExampleObjectUDT"
+
+    def serialize(self, obj):
+        return obj
+
+    def deserialize(self, datum):
+        return tuple(datum)
 
 
 class PythonOnlyUDT(UserDefinedType):

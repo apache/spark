@@ -44,10 +44,11 @@ import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, Attribu
   NamedExpression, Rand, SubqueryExpression, UnsafeProjection, Upper}
 import org.apache.spark.sql.catalyst.optimizer.{EliminateOuterJoin, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, QueryPlan}
-import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, ExternalLookupCacheOptions,
-  ExternalLookupFilter, ExternalLookupHint, ExternalLookupHintCacheOptions, ExternalLookupJoin,
-  ExternalLookupProject, ExternalLookupTransform, Filter, Join, JoinHint, LeafNode, LogicalPlan,
-  PreparedExternalLookupJoin, RepartitionByExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Deduplicate,
+  ExternalLookupCacheOptions, ExternalLookupFilter, ExternalLookupHint,
+  ExternalLookupHintCacheOptions, ExternalLookupJoin, ExternalLookupProject,
+  ExternalLookupTransform, Filter, Join, JoinHint, LeafNode, LogicalPlan,
+  PreparedExternalLookupJoin, RepartitionByExpression, Union, WithCTE}
 import org.apache.spark.sql.catalyst.trees.TreePattern.LOOKUP_ONLY_RELATION
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.classic.Dataset
@@ -2387,6 +2388,126 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         parameters = Map(
           "tableName" -> "`SimpleExternalLookupTable`",
           "operation" -> "batch scan"))
+    }
+  }
+
+  test("a command classifies a lookup side that reads a WITH clause as a query does") {
+    withSQLConf(
+        s"spark.sql.catalog.$EXTERNAL_LOOKUP_CATALOG_NAME" ->
+          classOf[ExternalLookupTestCatalog].getName) {
+      def save(query: DataFrame): LogicalPlan = SaveIntoDataSourceCommand(
+        query.queryExecution.analyzed, new RecordingV1WriteSource, Map.empty, SaveMode.Overwrite)
+      // A hinted table that also supports batch reads, and a lookup-only table.
+      def joined(table: String, hint: String, from: String): String =
+        s"""
+          |WITH d AS (TABLE $EXTERNAL_LOOKUP_CATALOG_NAME.ns.$table)
+          |SELECT $hint s.id, d.department
+          |FROM $from s JOIN d ON s.id = d.id
+          |""".stripMargin
+      val tables = Seq(
+        ("dual", "/*+ EXTERNAL_LOOKUP(d) */", "`DualCapabilityExternalLookupTable`"),
+        ("lookup", "", "`SimpleExternalLookupTable`"))
+      withTempView("badge_scans", "recording_sink") {
+        sql("CREATE TEMPORARY VIEW recording_sink (id INT, department STRING) " +
+          s"USING ${classOf[RecordingV1WriteSource].getName}")
+        // With a stream on the left, the join is a lookup join, so the command does not read the
+        // lookup side as a scan, which it would report as LOOKUP_PLAN or as a batch read.
+        streamOf(Seq(1).toDF("id")).createOrReplaceTempView("badge_scans")
+        tables.foreach { case (table, hint, _) =>
+          TableCapabilityCheck(save(sql(joined(table, hint, "badge_scans"))))
+        }
+        // A batch command's query has a static left side, which the command reports with the
+        // reason that the same query reports, also when the WITH clause is lookup-only.
+        Seq(1).toDF("id").createOrReplaceTempView("badge_scans")
+        tables.foreach { case (table, hint, relation) =>
+          val query = joined(table, hint, "badge_scans")
+          Seq[() => Any](
+            () => sql(query).queryExecution.analyzed,
+            () => sql(query.replace(
+              "SELECT ", "INSERT OVERWRITE TABLE recording_sink SELECT "))).foreach { run =>
+            withClue(table) {
+              checkError(
+                exception = intercept[AnalysisException](run()),
+                condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.STATIC_LEFT_SIDE",
+                sqlState = "0A000",
+                parameters = Map("relation" -> relation))
+            }
+          }
+        }
+        // A lookup-only WITH clause that the command reads with no join fails as a batch read,
+        // also when only a subquery expression or a second definition reads it.
+        val lookupOnly = s"d AS (TABLE $EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup)"
+        Seq(
+          s"WITH $lookupOnly INSERT OVERWRITE TABLE recording_sink SELECT * FROM d",
+          s"WITH $lookupOnly INSERT OVERWRITE TABLE recording_sink " +
+            "SELECT id, 'x' FROM badge_scans WHERE id IN (SELECT id FROM d)",
+          s"WITH $lookupOnly, e AS (SELECT * FROM d) " +
+            "INSERT OVERWRITE TABLE recording_sink SELECT * FROM e").foreach { command =>
+          withClue(command) {
+            checkError(
+              exception = intercept[AnalysisException](sql(command)),
+              condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+              sqlState = "0A000",
+              parameters = Map(
+                "tableName" -> "`SimpleExternalLookupTable`", "operation" -> "batch scan"))
+          }
+        }
+      }
+    }
+  }
+
+  test("a command rejects an ineligible lookup join in a WITH clause that it does not read") {
+    withSQLConf(
+        s"spark.sql.catalog.$EXTERNAL_LOOKUP_CATALOG_NAME" ->
+          classOf[ExternalLookupTestCatalog].getName) {
+      withTempView("badge_scans", "recording_sink") {
+        Seq(1).toDF("id").createOrReplaceTempView("badge_scans")
+        sql("CREATE TEMPORARY VIEW recording_sink (id INT, department STRING) " +
+          s"USING ${classOf[RecordingV1WriteSource].getName}")
+        // From SQL, a join with a static left side in an unreferenced definition fails analysis,
+        // for a hinted table and a lookup-only table, as the same join in a query does.
+        Seq(
+          ("dual", "/*+ EXTERNAL_LOOKUP(t) */", "`DualCapabilityExternalLookupTable`"),
+          ("lookup", "", "`SimpleExternalLookupTable`")).foreach { case (table, hint, relation) =>
+          withClue(table) {
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql(s"""
+                  |WITH d AS (
+                  |  SELECT $hint s.id, t.department
+                  |  FROM badge_scans s JOIN $EXTERNAL_LOOKUP_CATALOG_NAME.ns.$table t
+                  |  ON s.id = t.id)
+                  |INSERT OVERWRITE TABLE recording_sink SELECT id, 'x' FROM badge_scans
+                  |""".stripMargin)
+              },
+              condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.STATIC_LEFT_SIDE",
+              sqlState = "0A000",
+              parameters = Map("relation" -> relation))
+          }
+        }
+        // The join has a static left side. Lookup join formation fails on it before InlineCTE
+        // drops the unreferenced definition, so the command check fails on it first. It is
+        // analyzed without the analysis checks, which would reject the join themselves.
+        val join = spark.sessionState.analyzer.execute(spark.sessionState.sqlParser.parsePlan(
+          "SELECT /*+ EXTERNAL_LOOKUP(d) */ s.id, d.department FROM badge_scans s " +
+            s"JOIN $EXTERNAL_LOOKUP_CATALOG_NAME.ns.dual d ON s.id = d.id"))
+        val query = WithCTE(Seq(1).toDF("id").queryExecution.analyzed, Seq(CTERelationDef(join)))
+        checkError(
+          exception = intercept[AnalysisException] {
+            TableCapabilityCheck(SaveIntoDataSourceCommand(
+              query, new RecordingV1WriteSource, Map.empty, SaveMode.Overwrite))
+          },
+          condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.STATIC_LEFT_SIDE",
+          sqlState = "0A000",
+          parameters = Map("relation" -> "`DualCapabilityExternalLookupTable`"))
+        // An unreferenced definition that reads a lookup-only table with no join is never read,
+        // so the command does not fail on it.
+        val lookupOnly = spark.sessionState.analyzer.execute(
+          spark.sessionState.sqlParser.parsePlan(s"TABLE $EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup"))
+        TableCapabilityCheck(SaveIntoDataSourceCommand(
+          WithCTE(Seq(1).toDF("id").queryExecution.analyzed, Seq(CTERelationDef(lookupOnly))),
+          new RecordingV1WriteSource, Map.empty, SaveMode.Overwrite))
+      }
     }
   }
 
@@ -5219,6 +5340,16 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("both analyzers run the external lookup join check") {
+    // The single-pass analyzer runs its own list of checks, so the check must be in both lists.
+    // It does not yet resolve a DataSourceV2Relation or a streaming relation (see
+    // ExplicitlyUnsupportedResolverFeature.OPERATORS), so no lookup join reaches it yet, and this
+    // checks the lists.
+    val analyzer = spark.sessionState.analyzer
+    assert(analyzer.extendedCheckRules.contains(CheckExternalLookupJoin))
+    assert(analyzer.singlePassExtendedResolutionChecks.contains(CheckExternalLookupJoin))
+  }
+
   test("the command check walks each subquery of a command once") {
     // Ten levels of IN subqueries over ordinary tables. A walk of both a node's subqueries and its
     // inner children, which default to them, would visit the innermost plan 1024 times.
@@ -5229,6 +5360,22 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       query.queryExecution.analyzed, new RecordingV1WriteSource, Map.empty, SaveMode.Overwrite)
     InnerChildrenCountingRelation.calls.set(0)
     TableCapabilityCheck(command)
+    assert(InnerChildrenCountingRelation.calls.get() === 1)
+  }
+
+  test("the command check walks a WITH clause once however often it is referenced") {
+    // A WITH clause whose subquery plan is the counting relation, referenced twice. Its
+    // definition is walked where it is referenced, once.
+    val innermost = InnerChildrenCountingRelation(Seq(AttributeReference("v", IntegerType)()))
+    val definition = Seq(1).toDF("v").where(col("v").isin(Dataset.ofRows(spark, innermost)))
+      .queryExecution.analyzed
+    val cteDef = CTERelationDef(definition)
+    def reference: CTERelationRef =
+      CTERelationRef(cteDef.id, _resolved = true, definition.output, isStreaming = false)
+    val query = WithCTE(Union(reference, reference.newInstance()), Seq(cteDef))
+    InnerChildrenCountingRelation.calls.set(0)
+    TableCapabilityCheck(SaveIntoDataSourceCommand(
+      query, new RecordingV1WriteSource, Map.empty, SaveMode.Overwrite))
     assert(InnerChildrenCountingRelation.calls.get() === 1)
   }
 
