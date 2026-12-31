@@ -54,6 +54,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   WithCTE,
   WithWindowDefinition
 }
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2RelationBase
@@ -209,7 +210,7 @@ object ViewResolution {
     val sameDeclared =
       (sameType && stored.isDefined &&
         stored == CharVarcharUtils.getRawTypeString(column.metadata)) ||
-        DataType.equalsIgnoreNullability(
+        DataTypeUtils.equalsIgnoreAllNullability(
           bound, CharVarcharUtils.restoreCharVarcharTypes(column.dataType, column.metadata))
     if (sameDeclared && columnSatisfiesBound(column, bound, queryChild, cteDefs)) {
       return if (sameType) alias.withNewChild(column) else alias
@@ -322,7 +323,7 @@ object ViewResolution {
         idx >= 0 && cteDefs.get(ref.cteId).exists { defPlan =>
           idx < defPlan.output.length && {
             val defAttr = defPlan.output(idx)
-            DataType.equalsIgnoreNullability(expected, restored(defAttr)) &&
+            DataTypeUtils.equalsIgnoreAllNullability(expected, restored(defAttr)) &&
               check(defAttr, expected, defPlan, cteDefs)
           }
         }
@@ -331,7 +332,7 @@ object ViewResolution {
         idx >= 0 && u.children.nonEmpty && u.children.forall { branch =>
           idx < branch.output.length && {
             val branchAttr = branch.output(idx)
-            DataType.equalsIgnoreNullability(expected, restored(branchAttr)) &&
+            DataTypeUtils.equalsIgnoreAllNullability(expected, restored(branchAttr)) &&
               check(branchAttr, expected, branch, cteDefs)
           }
         }
@@ -341,28 +342,29 @@ object ViewResolution {
         p.projectList.find(_.exprId == target.exprId) match {
           case Some(a @ Alias(expr, _)) =>
             a.explicitMetadata.isDefined &&
-              DataType.equalsIgnoreNullability(expected, restored(a.toAttribute)) &&
+              DataTypeUtils.equalsIgnoreAllNullability(expected, restored(a.toAttribute)) &&
               isReadSidePaddingExpr(expr, p.child.outputSet)
           case Some(a: Attribute) =>
             p.child.outputSet.contains(a) &&
-              DataType.equalsIgnoreNullability(expected, restored(a))
+              DataTypeUtils.equalsIgnoreAllNullability(expected, restored(a))
           case _ => false
         }
       case p: Project =>
         p.projectList.find(_.exprId == target.exprId) match {
           case Some(a: Attribute) => check(a, expected, p.child, cteDefs)
           case Some(Alias(inner: Attribute, _)) => check(inner, expected, p.child, cteDefs)
-          case Some(Alias(Cast(inner: Attribute, dt, _, _), _)) if inner.dataType == dt =>
+          case Some(Alias(Cast(inner: Attribute, dt, _, _), _))
+              if DataTypeUtils.equalsIgnoreAllNullability(inner.dataType, dt) =>
             check(inner, expected, p.child, cteDefs)
           case Some(Alias(Cast(Cast(inner, innerTarget, _, _), _, _, _), _))
               if inner.dataType != innerTarget &&
                 CharVarcharUtils.hasCharVarchar(innerTarget) &&
-                DataType.equalsIgnoreNullability(expected, innerTarget) =>
+                DataTypeUtils.equalsIgnoreAllNullability(expected, innerTarget) =>
             true
           case Some(Alias(Cast(inner, innerTarget, _, _), _))
               if inner.dataType != innerTarget &&
                 CharVarcharUtils.hasCharVarchar(innerTarget) &&
-                DataType.equalsIgnoreNullability(expected, innerTarget) =>
+                DataTypeUtils.equalsIgnoreAllNullability(expected, innerTarget) =>
             true
           case Some(Alias(struct: CreateNamedStruct, _)) =>
             valuesSatisfyBound(struct.valExprs, expected, p.child, cteDefs)
@@ -395,7 +397,7 @@ object ViewResolution {
         check(target, expected, u.child, cteDefs)
       case r if isScanRelation(r) =>
         r.output.find(_.exprId == target.exprId).exists { a =>
-          DataType.equalsIgnoreNullability(expected, restored(a))
+          DataTypeUtils.equalsIgnoreAllNullability(expected, restored(a))
         }
       case _ => false
     }
