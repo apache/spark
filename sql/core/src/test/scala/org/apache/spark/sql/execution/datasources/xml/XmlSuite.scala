@@ -3926,6 +3926,67 @@ class XmlSuite
       }
     }
   }
+
+  test("SPARK-63481: read a Dataset of XML strings with an OBJECT inside an OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val inner = SqlObjectType(Array(StructField("x", IntegerType)))
+      val schema = new StructType().add("o", SqlObjectType(Array(StructField("q", inner))))
+      val df = spark.read.schema(schema)
+        .xml(spark.createDataset(Seq("<ROW><o><q><x>1</x></q></o></ROW>"))(Encoders.STRING))
+      checkAnswer(df.select("o.q.x"), Row(1))
+    }
+  }
+
+  test("SPARK-63481: CHAR and VARCHAR in an OBJECT schema with charVarcharAsString") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+      val objectType = SqlObjectType(Array(StructField("a", StringType)))
+
+      val topLevel = sql("SELECT from_xml('<p><a>ab</a></p>', 'OBJECT<a CHAR(3)>') AS r")
+      assert(topLevel.schema.head.dataType === objectType)
+      checkAnswer(topLevel, Row(Row("ab")))
+
+      val nested = sql("SELECT from_xml('<p><o><a>ab</a></o></p>', 'o OBJECT<a CHAR(3)>') AS r")
+      assert(nested.schema.head.dataType === new StructType().add("o", objectType))
+      checkAnswer(nested, Row(Row(Row("ab"))))
+
+      checkAnswer(
+        sql(
+          """SELECT to_json(from_xml(
+            |  '<p><a>abcd</a><b>1</b></p>', 'OBJECT<a VARCHAR(2), b INT>'))""".stripMargin),
+        Row("""{"a":"abcd","b":1}"""))
+
+      val schema = new StructType()
+        .add("o", SqlObjectType(Array(StructField("a", CharType(3)))))
+      val df = spark.read.schema(schema)
+        .xml(spark.createDataset(Seq("<ROW><o><a>ab</a></o></ROW>"))(Encoders.STRING))
+      assert(df.schema === new StructType().add("o", objectType))
+      checkAnswer(df, Row(Row("ab")))
+    }
+  }
+
+  test("SPARK-63481: CHAR in an OBJECT schema without charVarcharAsString") {
+    val fromXml = "from_xml('<p><a>ab</a></p>', 'OBJECT<a CHAR(3)>')"
+    val query = s"SELECT to_json($fromXml)"
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+        checkError(
+          exception = intercept[AnalysisException](sql(query)),
+          condition = "UNSUPPORTED_CHAR_OR_VARCHAR_AS_STRING",
+          parameters = Map.empty[String, String],
+          queryContext = Array(ExpectedContext(fromXml, 15, 63)))
+      }
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+        checkAnswer(sql(query), Row("""{"a":"ab "}"""))
+      }
+    }
+  }
 }
 
 class XmlSuiteWithLegacyParser extends XmlSuite {

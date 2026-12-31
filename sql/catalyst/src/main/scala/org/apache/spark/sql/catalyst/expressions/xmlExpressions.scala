@@ -39,12 +39,12 @@ import org.apache.spark.unsafe.types.UTF8String
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(xmlStr, schema[, options]) - Returns a struct value with the given `xmlStr` and `schema`.",
+  usage = "_FUNC_(xmlStr, schema[, options]) - Returns a struct, object or variant value with the given `xmlStr` and `schema`.",
   arguments = """
     Arguments:
       * xmlStr - A string expression containing a single XML record to parse.
-      * schema - The schema of the output struct, as a DDL-formatted string or a schema
-          expression.
+      * schema - The schema of the output struct, object or variant, as a DDL-formatted string
+          or a schema expression.
       * options - Optional. A map of key-value pairs controlling how the XML is parsed.
   """,
   examples = """
@@ -261,10 +261,10 @@ case class SchemaOfXml(
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(expr[, options]) - Returns a XML string with a given struct value",
+  usage = "_FUNC_(expr[, options]) - Returns a XML string with a given struct, object or variant value",
   arguments = """
     Arguments:
-      * expr - A struct-valued expression to convert to an XML string.
+      * expr - A struct, object or variant expression to convert to an XML string.
       * options - Optional. A map of key-value pairs controlling how the XML is generated.
   """,
   examples = """

@@ -566,6 +566,16 @@ class XmlExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-63481: from_xml and to_xml with an OBJECT inside an OBJECT below the row") {
+    val inner = SqlObjectType(Array(StructField("x", IntegerType)))
+    val dataType = new StructType().add("o", SqlObjectType(Array(StructField("q", inner))))
+    val xml = "<ROW><o><q><x>1</x></q></o></ROW>"
+    val value = InternalRow(InternalRow(InternalRow(1)))
+    checkEvaluation(XmlToStructs(dataType, Map.empty, Literal(xml), UTC_OPT), value)
+    checkEvaluation(
+      StructsToXml(Map("indent" -> ""), Literal.create(value, dataType), UTC_OPT), xml + "\n")
+  }
+
   test("SPARK-63481: to_xml writes a STRUCT or an OBJECT without fields") {
     Seq(StructType(Nil), SqlObjectType(Array.empty[StructField])).foreach { dataType =>
       checkEvaluation(

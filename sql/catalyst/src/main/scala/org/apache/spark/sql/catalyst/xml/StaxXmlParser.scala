@@ -58,9 +58,14 @@ class StaxXmlParser(
     inputSchema: StructType,
     val options: XmlOptions) extends Logging {
 
-  // An OBJECT is parsed as a STRUCT, which has the same rows.
+  // An OBJECT is parsed as a STRUCT, which has the same rows. A schema without an OBJECT is
+  // kept as is: an XML file scan builds a parser for every file.
   private val schema: StructType =
-    DataTypeUtils.objectsAsStructs(inputSchema).asInstanceOf[StructType]
+    if (inputSchema.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      DataTypeUtils.objectsAsStructs(inputSchema).asInstanceOf[StructType]
+    } else {
+      inputSchema
+    }
 
   private lazy val timestampFormatter = TimestampFormatter(
     options.timestampFormatInRead,
