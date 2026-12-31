@@ -752,9 +752,9 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
   }
 
   test("BinBy over two copies of a column is not the same result as over a new column") {
-    // The second pair keeps its aliases, as each name differs from the name of the input. Only
-    // that pair has the same result on master, where RemoveRedundantAliases removes the aliases
-    // of the first pair. The first pair guards against a fix that keeps those aliases.
+    // On master, the ("x", "x2") pair wrongly compares equal: its names differ from the name of
+    // the input, so its aliases stay. The ("value", "value2") pair compares unequal on master,
+    // as RemoveRedundantAliases removes its aliases. It guards against a fix that keeps them.
     Seq(("value", "value2"), ("x", "x2")).foreach { case (copyName, newName) =>
       val twoCopies = Optimize.execute(binByOverTwoCopies(copyName))
       val copyAndNewColumn = Optimize.execute(binByOverCopyAndNewColumn(copyName, newName))

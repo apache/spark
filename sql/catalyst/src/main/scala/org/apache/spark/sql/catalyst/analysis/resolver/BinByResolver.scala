@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis.resolver
 
 import org.apache.spark.sql.catalyst.analysis.BinByResolution
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.{BinBy, LogicalPlan, UnresolvedBinBy}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -40,10 +40,13 @@ class BinByResolver(operatorResolver: Resolver, expressionResolver: ExpressionRe
    *     [[BinByResolution]].
    *  4. Assign unique expression ids to the scaled DISTRIBUTE columns and the appended output
    *     attributes.
-   *  5. Overwrite the current scope's output with the resolved operator's output: each DISTRIBUTE
-   *     input replaced in place by its scaled produced attribute, followed by the appended
-   *     attributes.
-   *  6. Drop the consumed DISTRIBUTE inputs from the scope's hidden output.
+   *  5. Build the operator's `outputColumns` from the child's output: each copy of a DISTRIBUTE
+   *     input becomes an `Alias` of a `BinByScaledColumn` with the expression id of its
+   *     scaled attribute, and any other column passes through.
+   *  6. Overwrite the current scope's output in the same way from the scope's output, which can
+   *     hide columns of the child's output: each copy of a DISTRIBUTE input replaced in place by
+   *     its scaled attribute, followed by the appended attributes.
+   *  7. Drop the consumed DISTRIBUTE inputs from the scope's hidden output.
    *
    * For example, the query:
    *
@@ -66,6 +69,7 @@ class BinByResolver(operatorResolver: Resolver, expressionResolver: ExpressionRe
    *
    * {{{
    *   BinBy 300000000, ts_start#0, ts_end#1, 0, [value#2], [value#6],
+   *     [ts_start#0, ts_end#1, binbyscaledcolumn(value#2) AS value#6],
    *     [bin_start#3, bin_end#4, bin_distribute_ratio#5], None
    *   +- SubqueryAlias t
    *      +- LocalRelation [ts_start#0, ts_end#1, value#2]
@@ -126,10 +130,11 @@ class BinByResolver(operatorResolver: Resolver, expressionResolver: ExpressionRe
       timeZoneId = parameters.timeZoneId
     )
 
-    // The scope can hide columns that the child outputs, so its output is built from its columns.
-    val childOutput = BinBy
-      .buildOutputColumns(scopes.current.output, distributeAttributes, scaledDistributeColumns)
-      .map(_.toAttribute)
+    val distributeReplacements =
+      AttributeMap(distributeAttributes.zip(scaledDistributeColumns))
+    val childOutput = scopes.current.output.map { attribute =>
+      distributeReplacements.getOrElse(attribute, attribute)
+    }
 
     scopes.overwriteOutputAndExtendHiddenOutput(
       output = childOutput ++ appendedAttributes,

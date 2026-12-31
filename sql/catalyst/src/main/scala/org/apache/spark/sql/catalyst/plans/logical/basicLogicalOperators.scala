@@ -2157,10 +2157,13 @@ case class UnresolvedBinBy(
  *                            Produced attributes for the rescaled values, one for each column of
  *                            `distributeColumns` (fresh `ExprId`s, same names/types). The scaled
  *                            entries of `outputColumns` output them.
- * @param outputColumns       The output columns before the appended ones, one for each child
- *                            column at analysis time: a child column that passes through, or an
- *                            [[Alias]] of a [[BinByScaledColumn]] with the `ExprId` of a scaled
- *                            column. The analyzer builds them with [[BinBy.buildOutputColumns]].
+ * @param outputColumns       The output columns before the appended ones: a child column that
+ *                            passes through, or an [[Alias]] of a [[BinByScaledColumn]] with the
+ *                            `ExprId` of a scaled column. The analyzer builds one for each child
+ *                            column with [[BinBy.buildOutputColumns]]. Then
+ *                            `withAddedChildColumns` appends the child columns that the analyzer
+ *                            adds below BinBy, and ColumnPruning removes the pass-through columns
+ *                            that nothing reads. It keeps every scaled column.
  *                            Later rules can give the child columns other `ExprId`s, which only
  *                            changes the references here, so they never change which output
  *                            columns are scaled.
@@ -2200,8 +2203,9 @@ case class BinBy(
       outputColumns.mkString("[", ", ", "]"))
 
   // Each scaled entry of `outputColumns` has the ExprId of a scaled column and reads its
-  // DISTRIBUTE column. `doCanonicalize` keeps this true. A scaled column can have no entry, when
-  // its DISTRIBUTE column is a hidden column of the child, such as the right key of a USING join.
+  // DISTRIBUTE column. `doCanonicalize` keeps this true. A scaled column can have no entry: the
+  // fixed-point analyzer does not output a hidden DISTRIBUTE column of the child, such as the
+  // right key of a USING join.
   assert({
       val inputs = scaledDistributeColumns.map(_.exprId).zip(distributeColumns.map(_.exprId)).toMap
       outputColumns.forall {
