@@ -64,9 +64,15 @@ object DataTypeUtils {
    * Returns `dataType` with every OBJECT in it, at any depth, replaced by a STRUCT of the same
    * fields. Values of both types have the same layout.
    */
-  def objectsAsStructs(dataType: DataType): DataType = dataType.transformRecursively {
-    case SqlObjectType(fields) =>
-      StructType(fields.map(f => f.copy(dataType = objectsAsStructs(f.dataType))))
+  def objectsAsStructs(dataType: DataType): DataType = {
+    if (dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      dataType.transformRecursively {
+        case SqlObjectType(fields) =>
+          StructType(fields.map(f => f.copy(dataType = objectsAsStructs(f.dataType))))
+      }
+    } else {
+      dataType
+    }
   }
 
   /**

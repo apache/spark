@@ -53,6 +53,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   WithCTE,
   WithWindowDefinition
 }
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2RelationBase
@@ -65,7 +66,10 @@ import org.apache.spark.sql.types.{
   MapType,
   MetadataBuilder,
   NullType,
+  SqlObjectType,
   StringType,
+  StructField,
+  StructLike,
   StructType,
   VarcharType
 }
@@ -176,7 +180,7 @@ object ViewResolution {
   }
 
   private def hasNestedCharVarcharMetadata(dt: DataType): Boolean = dt match {
-    case StructType(fields) =>
+    case StructLike(fields) =>
       fields.exists { f =>
         CharVarcharUtils.getRawTypeString(f.metadata).isDefined ||
           hasNestedCharVarcharMetadata(f.dataType)
@@ -208,7 +212,7 @@ object ViewResolution {
     val sameDeclared =
       (sameType && stored.isDefined &&
         stored == CharVarcharUtils.getRawTypeString(column.metadata)) ||
-        DataType.equalsIgnoreNullability(
+        DataTypeUtils.equalsIgnoreAllNullability(
           bound, CharVarcharUtils.restoreCharVarcharTypes(column.dataType, column.metadata))
     if (sameDeclared && columnSatisfiesBound(column, bound, queryChild, cteDefs)) {
       return if (sameType) alias.withNewChild(column) else alias
@@ -227,7 +231,13 @@ object ViewResolution {
     }
     // The inner cast enforces the declared bound; the outer one keeps the view's STRING
     // representation, including field metadata and nullability for complex types.
-    alias.withNewChild(cast.copy(child = cast.copy(dataType = target)))
+    val toTarget = if (target.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      // Its tag allows to cast the STRING attributes of an OBJECT to CHAR or VARCHAR.
+      Cast.toCommonType(cast.child, target, cast.timeZoneId)
+    } else {
+      cast.copy(dataType = target)
+    }
+    alias.withNewChild(cast.copy(child = toTarget))
   }
 
   // Under `WITH SCHEMA BINDING`, `SessionCatalog` emitted `UpCast(col, StringType)` because the
@@ -240,16 +250,22 @@ object ViewResolution {
     case (NullType, _) => true
     case (_: StringType, _: CharType | _: VarcharType) => true
     case (StructType(fromFields), StructType(toFields)) =>
-      fromFields.length == toFields.length &&
-        fromFields.zip(toFields).forall { case (f1, f2) =>
-          (!f1.nullable || f2.nullable) && canUpCastToBound(f1.dataType, f2.dataType)
-        }
+      canUpCastFieldsToBound(fromFields, toFields)
+    case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
+      canUpCastFieldsToBound(fromFields, toFields) &&
+        fromFields.map(_.name).sameElements(toFields.map(_.name))
     case (ArrayType(fromEt, fn), ArrayType(toEt, tn)) =>
       (!fn || tn) && canUpCastToBound(fromEt, toEt)
     case (MapType(fromKt, fromVt, fn), MapType(toKt, toVt, tn)) =>
       (!fn || tn) && canUpCastToBound(fromKt, toKt) && canUpCastToBound(fromVt, toVt)
     case _ => Cast.canUpCast(from, bound)
   }
+
+  private def canUpCastFieldsToBound(
+      from: Array[StructField], bound: Array[StructField]): Boolean =
+    from.length == bound.length && from.zip(bound).forall { case (f1, f2) =>
+      (!f1.nullable || f2.nullable) && canUpCastToBound(f1.dataType, f2.dataType)
+    }
 
   // Drop a fixed v2 view's bound cast only when the underlying column is provably produced with
   // `bound` (from a table scan whose declared type equals `bound` or an inner cast that already

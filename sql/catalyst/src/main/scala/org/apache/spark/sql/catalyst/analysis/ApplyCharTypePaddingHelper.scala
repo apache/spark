@@ -538,8 +538,9 @@ object ApplyCharTypePaddingHelper {
    * pads them: wherever both hold a CHAR type, as top-level columns or as fields or elements of
    * struct and array columns, their CHAR values are padded to the common length. A column of the
    * subquery is padded in a projection over its plan, which keeps the name and the position of
-   * every column. If type coercion casts it in such a projection, it is padded below the cast.
-   * The other values and columns are left as they are.
+   * every column. If type coercion casts it to the common type of values with OBJECTs, and CHAR
+   * and VARCHAR are not first-class types, it is padded below the cast. The other values and
+   * columns are left as they are, such as a STRUCT column without OBJECTs that coercion casts.
    *
    * TODO: A literal value compared with a CHAR column of the subquery is not padded, as a literal
    * value with an IN list of CHAR columns is not. A CHAR column compared with a scalar subquery
@@ -622,7 +623,7 @@ object ApplyCharTypePaddingHelper {
           if valueIsChar && constantString.isCandidate(e) && constantString.unapply(e).isDefined =>
         PaddedLiteral
       case ColumnElement(a) =>
-        CharVarcharUtils.getRawType(a.metadata)
+        CharVarcharUtils.getRawType(a.dataType, a.metadata)
           .filter(_.existsRecursively(_.isInstanceOf[CharType]))
           .map { rawType =>
             PaddedColumn(rawType.transformRecursively {
@@ -657,7 +658,7 @@ object ApplyCharTypePaddingHelper {
       // A list of only constants is padded the same way, so do not parse any raw type for it.
       case ColumnOperand(attr) if in.resolved && !in.list.forall(_.foldable) =>
         // Parse the raw type of the value once, not once per element.
-        CharVarcharUtils.getRawType(attr.metadata).flatMap { valueRawType =>
+        CharVarcharUtils.getRawType(attr.dataType, attr.metadata).flatMap { valueRawType =>
           val valueCharType = Some(valueRawType).collect { case c: CharType => c }
           val valueIsChar = valueCharType.isDefined
           val paddings = in.list.map(inElementPadding(valueIsChar, _, constantString))
