@@ -1429,7 +1429,11 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
 
     def sortedValues(ascending: Boolean): Seq[String] = {
       appStore.taskList(1, 0, 0, values.size, Some(TaskIndexNames.ACCUMULATORS), ascending)
-        .map(_.accumulatorUpdates.head.value)
+        .map { task =>
+          val accumulator = task.accumulatorUpdates.head
+          assert(accumulator.name == "x\u0000")
+          accumulator.value
+        }
     }
     assert(sortedValues(ascending = true) == values.sorted)
     assert(sortedValues(ascending = false) == values.sorted.reverse)
