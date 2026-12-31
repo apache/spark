@@ -19,7 +19,7 @@ package org.apache.spark.scheduler
 
 import java.util.Properties
 import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, FutureTask, LinkedBlockingQueue, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.mutable
 import scala.concurrent.Future
@@ -45,6 +45,7 @@ import org.apache.spark.resource.TestResourceIDs._
 import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcEnv, RpcTimeout}
 import org.apache.spark.scheduler.cluster.{CoarseGrainedSchedulerBackend, ExecutorInfo}
 import org.apache.spark.scheduler.cluster.CoarseGrainedClusterMessages._
+import org.apache.spark.status.api.v1.ThreadStackTrace
 import org.apache.spark.util.{ManualClock, RpcUtils, SerializableBuffer, ThreadUtils, Utils}
 
 class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkContext
@@ -1007,6 +1008,41 @@ class CoarseGrainedSchedulerBackendSuite extends SparkFunSuite with LocalSparkCo
     ThreadUtils.awaitResult(pipelinedJob, 10.seconds)
   }
 
+  test("pipelined slot check: admission follows the backend's capacity flag, not its type") {
+    val conf = new SparkConf()
+      .setMaster(
+        s"coarseclustermanager[${classOf[PipelinedCapacityOptInTestSchedulerBackend].getName}]")
+      .setAppName("pipelined capacity opt-in test")
+      .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_FETCH_FAILURE_ENABLED, true)
+      .set(EXCLUDE_ON_FAILURE_KILL_ENABLED, false)
+      .set(SHUFFLE_SERVICE_ENABLED, false)
+      .set(DYN_ALLOCATION_ENABLED, false)
+    sc = new SparkContext(conf)
+    val backend = sc.schedulerBackend.asInstanceOf[PipelinedCapacityOptInTestSchedulerBackend]
+    val scheduler = backend.taskScheduler
+    val tracker = scheduler.healthTrackerOpt.get
+    scheduler.synchronized {
+      tracker.updateExcludedForFetchFailure("localhost", "1")
+      scheduler.exclusionClock.advance(tracker.EXCLUDE_ON_FAILURE_TIMEOUT_MILLIS + 1)
+      assert(tracker.isExecutorExcluded("1"))
+    }
+
+    // The backend never runs tasks: the test only checks how admission reads capacity.
+    val pipelinedJob = submitDecommissionTestJob(pipelinedDecommissionTestRdd())
+    eventually(timeout(10.seconds)) {
+      assert(backend.pipelinedCapacityReads.get() > 0)
+    }
+    assert(backend.heldSchedulerLockForPipelinedCapacity,
+      "admission must hold the task scheduler lock when it reads capacity")
+    scheduler.synchronized {
+      assert(!tracker.isExecutorExcluded("1"),
+        "admission must expire exclusions before it reads capacity")
+    }
+    pipelinedJob.cancel()
+  }
+
   test("pipelined slot check: expiry restores both a running task and its executor's slot") {
     val conf = new SparkConf()
       .set(PIPELINED_GROUP_SLOT_CHECK_ENABLED, true)
@@ -1541,7 +1577,8 @@ private class CSMockExternalClusterManager extends ExternalClusterManager {
       masterURL: String): TaskScheduler = {
     masterURL match {
       case MOCK_REGEX(backendClassName)
-          if backendClassName == classOf[DecommissionTestSchedulerBackend].getName =>
+          if backendClassName == classOf[DecommissionTestSchedulerBackend].getName ||
+            backendClassName == classOf[PipelinedCapacityOptInTestSchedulerBackend].getName =>
         ts = new DecommissionTestTaskScheduler(sc)
       case _ =>
         ts = mock[TaskSchedulerImpl]
@@ -1559,6 +1596,9 @@ private class CSMockExternalClusterManager extends ExternalClusterManager {
       masterURL: String,
       scheduler: TaskScheduler): SchedulerBackend = {
     (masterURL, scheduler) match {
+      case (MOCK_REGEX(backendClassName), s: DecommissionTestTaskScheduler)
+          if backendClassName == classOf[PipelinedCapacityOptInTestSchedulerBackend].getName =>
+        new PipelinedCapacityOptInTestSchedulerBackend(s)
       case (_, s: DecommissionTestTaskScheduler) =>
         new DecommissionTestSchedulerBackend(s, sc.env.rpcEnv)
       case (MOCK_REGEX(backendClassName), _) =>
@@ -1644,6 +1684,35 @@ private class DecommissionTestSchedulerBackend(
 
   def hasUnknownDecommission(executorId: String): Boolean = synchronized {
     unknownExecutorsPendingDecommission.getIfPresent(executorId) != null
+  }
+}
+
+/**
+ * A backend that is not coarse-grained but leaves excluded executors out of pipelined capacity.
+ * It never runs tasks.
+ */
+private class PipelinedCapacityOptInTestSchedulerBackend(
+    val taskScheduler: DecommissionTestTaskScheduler) extends SchedulerBackend {
+
+  val pipelinedCapacityReads = new AtomicInteger(0)
+  @volatile var heldSchedulerLockForPipelinedCapacity = false
+
+  override def start(): Unit = {}
+  override def stop(): Unit = {}
+  override def reviveOffers(): Unit = {}
+  override def defaultParallelism(): Int = 2
+  override def maxNumConcurrentTasks(rp: ResourceProfile): Int = 2
+  override def getTaskThreadDump(
+      taskId: Long, executorId: String): Option[ThreadStackTrace] = None
+
+  override private[spark] def pipelinedCapacityExcludesFailedExecutors: Boolean = true
+
+  override private[spark] def maxNumConcurrentTasksForPipelinedGroup(
+      rp: ResourceProfile,
+      refreshExclusions: Boolean): Int = {
+    heldSchedulerLockForPipelinedCapacity = Thread.holdsLock(taskScheduler)
+    pipelinedCapacityReads.incrementAndGet()
+    2
   }
 }
 
