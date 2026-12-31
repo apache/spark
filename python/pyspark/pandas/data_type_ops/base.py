@@ -49,6 +49,7 @@ from pyspark.sql.types import (
     MapType,
     NullType,
     NumericType,
+    SqlObjectType,
     StringType,
     StructType,
     TimestampNTZType,
@@ -327,7 +328,7 @@ class DataTypeOps(object, metaclass=ABCMeta):
             return object.__new__(ArrayOps)
         elif isinstance(spark_type, MapType):
             return object.__new__(MapOps)
-        elif isinstance(spark_type, StructType):
+        elif isinstance(spark_type, (StructType, SqlObjectType)):
             return object.__new__(StructOps)
         elif isinstance(spark_type, NullType):
             return object.__new__(NullOps)

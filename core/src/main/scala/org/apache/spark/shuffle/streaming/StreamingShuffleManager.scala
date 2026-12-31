@@ -17,7 +17,14 @@
 
 package org.apache.spark.shuffle.streaming
 
-import org.apache.spark.{ShuffleDependency, SparkException, SparkRuntimeException, TaskContext}
+import org.apache.spark.{
+  ShuffleDependency,
+  SparkEnv,
+  SparkException,
+  SparkRuntimeException,
+  StreamingShuffleOutputTrackerWorker,
+  TaskContext
+}
 import org.apache.spark.internal.Logging
 import org.apache.spark.network.shuffle.streaming.{DataMessage, StreamingShuffleMessage, StreamingShuffleMessageType, TerminationControlMessage}
 import org.apache.spark.shuffle._
@@ -133,9 +140,14 @@ private[spark] class StreamingShuffleManager extends PipelinedShuffleManager wit
   }
 
   override def unregisterShuffle(shuffleId: Int): Boolean = {
-    // No manager-side state to release here: the driver's StreamingShuffleOutputTracker is
-    // unregistered in ContextCleaner.doCleanupShuffle (its state is driver-only), and per-task
-    // writer and reader resources are released via task completion listeners.
+    // ContextCleaner.doCleanupShuffle unregisters StreamingShuffleOutputTrackerMaster on the
+    // driver (and regular shuffles also reach this method via RemoveShuffle), so only evict
+    // executor snapshots on StreamingShuffleOutputTrackerWorker here. Per-task writer and reader
+    // resources are released via task completion listeners.
+    Option(SparkEnv.get).flatMap(_.streamingShuffleOutputTracker).foreach {
+      case worker: StreamingShuffleOutputTrackerWorker => worker.unregisterShuffle(shuffleId)
+      case _ =>
+    }
     true
   }
 

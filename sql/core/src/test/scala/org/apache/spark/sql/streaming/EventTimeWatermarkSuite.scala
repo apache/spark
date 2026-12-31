@@ -27,12 +27,16 @@ import org.scalatest.BeforeAndAfter
 import org.scalatest.matchers.must.Matchers
 import org.scalatest.matchers.should.Matchers._
 
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{AnalysisException, DataFrame, Dataset}
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.AttributeReference
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.UTC
-import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeStats, StateStoreSaveExec, WatermarkSupport}
+import org.apache.spark.sql.execution.LocalTableScanExec
+import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeStats, StateStoreSaveExec, UpdateEventTimeColumnExec, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.runtime._
 import org.apache.spark.sql.execution.streaming.sources.MemorySink
 import org.apache.spark.sql.functions.{count, expr, struct, timestamp_seconds, to_timestamp, when, window}
@@ -40,6 +44,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.OutputMode._
 import org.apache.spark.sql.types.{DateType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.tags.SlowSQLTest
+import org.apache.spark.unsafe.types.CalendarInterval
 import org.apache.spark.util.Utils
 
 @SlowSQLTest
@@ -329,6 +334,29 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
       awaitTermination(),
       CheckNewAnswer()
     )
+  }
+
+  test("SPARK-62184: an OBJECT attribute keeps the watermark of its value") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val inputData = MemoryStream[Int]
+      // Append mode needs the watermark, on a column that is only the attribute.
+      val windowedAggregation = inputData.toDF()
+        .withColumn("eventTime", timestamp_seconds($"value"))
+        .withWatermark("eventTime", "10 seconds")
+        .selectExpr("object('ts', eventTime) AS o")
+        .selectExpr("o.ts AS ts")
+        .groupBy(window($"ts", "5 seconds") as Symbol("window"))
+        .agg(count("*") as Symbol("count"))
+        .select($"window".getField("start").cast("long").as[Long], $"count".as[Long])
+
+      testStream(windowedAggregation)(
+        AddData(inputData, 10, 11, 12, 13, 14, 15),
+        CheckNewAnswer(),
+        AddData(inputData, 25),   // Advance watermark to 15 seconds
+        CheckNewAnswer((10, 5)),
+        assertNumStateRows(2)
+      )
+    }
   }
 
   test("append mode") {
@@ -850,55 +878,93 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
     }
   }
 
-  test("SPARK-62479: an existing query tracks the end of the window after a restart") {
+  test("SPARK-62947: a restarted query keeps the readWindowEnd value of its checkpoint") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
     withTempDir { checkpointDir =>
       val input = MemoryStream[Int]
       val aggregated = countPerWatermarkedWindow(input)
-      // Run as earlier versions do: the watermark stays near 1970, so no window is done.
+      // Run with the old read: the watermark stays near 1970, so no window is done.
       testStream(aggregated)(
         StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
-          additionalConfs = Map(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "false")),
+          additionalConfs = Map(key -> "false")),
         AddData(input, 100001, 100002, 100003),
         CheckNewAnswer(),
         AddData(input, 100025),
         CheckNewAnswer(),
         StopStream)
 
-      // The conf is not in the offset log, so the restarted query reads the window end and
-      // emits the window it kept in state.
+      // The offset log records false, so the restarted query keeps the old read and still
+      // does not emit the window it kept in state.
       testStream(aggregated)(
         StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
-          additionalConfs = Map(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true")),
+          additionalConfs = Map(key -> "true")),
         AddData(input, 100026),
+        CheckNewAnswer(),
+        assertEventStats { e => assert(e.get("watermark").startsWith("1970-")) })
+    }
+
+    withTempDir { checkpointDir =>
+      val input = MemoryStream[Int]
+      val aggregated = countPerWatermarkedWindow(input)
+      testStream(aggregated)(
+        StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+          additionalConfs = Map(key -> "true")),
+        AddData(input, 100001, 100002, 100003),
+        CheckNewAnswer(),
+        StopStream)
+
+      // The offset log records true, so the restarted query keeps reading the window end and
+      // emits the window once the watermark passes it.
+      testStream(aggregated)(
+        StartStream(checkpointLocation = checkpointDir.getCanonicalPath,
+          additionalConfs = Map(key -> "false")),
+        AddData(input, 100025),
         CheckNewAnswer((100000, 3)))
     }
   }
 
+  private def assertReadWindowEndInOffsetLog(expected: String): StreamAction = Execute { q =>
+    val metadata = q.offsetLog.getLatest().get._2.metadataOpt.get
+    assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key).contains(expected))
+  }
+
+  test("SPARK-62947: a new query on a window column reads the window end and records it") {
+    val t = 1700000000
+    withTempDir { checkpoint =>
+      val input = MemoryStream[Int]
+      testStream(countPerWatermarkedWindow(input))(
+        StartStream(checkpointLocation = checkpoint.getCanonicalPath),
+        AddData(input, t + 1, t + 2),
+        CheckNewAnswer(),
+        // The watermark is t + 30 - 10 seconds, past the end of window [t, t + 10).
+        AddData(input, t + 25),
+        CheckNewAnswer((t.toLong, 2L)),
+        assertReadWindowEndInOffsetLog("true"))
+    }
+  }
+
   test("SPARK-62479: the end of a window struct is its first field named end") {
-    def ordinal(fieldNames: String*): Int = WatermarkSupport.windowEndOrdinal(
-      StructType(fieldNames.map(StructField(_, TimestampType))))
-    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "true") {
-      assert(ordinal("start", "end") === 1)
-      assert(ordinal("end", "start") === 0)
-      assert(ordinal("end") === 0)
-      // A struct set as the event time column by transformWithState need not have an end field.
-      assert(ordinal("from", "until") === 1)
-      Seq(DateType, TimestampNTZType, StringType).foreach { endType =>
-        val window = StructType(Seq(
-          StructField("end", endType),
-          StructField("time", TimestampType)))
-        assert(WatermarkSupport.windowEndOrdinal(window) === 1)
-      }
+    def ordinal(readWindowEnd: Boolean, fieldNames: String*): Int =
+      WatermarkSupport.windowEndOrdinal(
+        StructType(fieldNames.map(StructField(_, TimestampType))), readWindowEnd)
+    assert(ordinal(readWindowEnd = true, "start", "end") === 1)
+    assert(ordinal(readWindowEnd = true, "end", "start") === 0)
+    assert(ordinal(readWindowEnd = true, "end") === 0)
+    // A struct set as the event time column by transformWithState need not have an end field.
+    assert(ordinal(readWindowEnd = true, "from", "until") === 1)
+    Seq(DateType, TimestampNTZType, StringType).foreach { endType =>
       val window = StructType(Seq(
-        StructField("time", TimestampType),
-        StructField("other", TimestampType),
-        StructField("end", StringType)))
-      assert(WatermarkSupport.windowEndOrdinal(window) === 1)
+        StructField("end", endType),
+        StructField("time", TimestampType)))
+      assert(WatermarkSupport.windowEndOrdinal(window, readWindowEnd = true) === 1)
     }
-    withSQLConf(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key -> "false") {
-      assert(ordinal("end", "start") === 1)
-      assert(ordinal("start", "end") === 1)
-    }
+    val window = StructType(Seq(
+      StructField("time", TimestampType),
+      StructField("other", TimestampType),
+      StructField("end", StringType)))
+    assert(WatermarkSupport.windowEndOrdinal(window, readWindowEnd = true) === 1)
+    assert(ordinal(readWindowEnd = false, "end", "start") === 1)
+    assert(ordinal(readWindowEnd = false, "start", "end") === 1)
   }
 
   test("SPARK-62479: stateful eviction uses an end-first window struct") {
@@ -953,6 +1019,128 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
         AddData(endOnlyInput, 100020),
         CheckNewAnswer(100020L),
         assertEventStats(min = 100020, max = 100020, avg = 100020, wtrmark = 100000))
+    }
+  }
+
+  test("SPARK-63077: tasks read the window end with the readWindowEnd value of the plan") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    // The end comes first, so the old read takes the start as the event time.
+    val w = AttributeReference("w", StructType(Seq(
+      StructField("end", TimestampType), StructField("start", TimestampType))))()
+    // Window [0, 100) seconds, against a watermark at 50 seconds: only its start is late.
+    val rows = Seq(InternalRow(InternalRow(100 * MICROS_PER_SECOND, 0L)))
+    def run(planValue: Boolean): Unit = {
+      val plan = withSQLConf(key -> planValue.toString) {
+        UpdateEventTimeColumnExec(w, new CalendarInterval(0, 0, 0), Some(50000L),
+          LocalTableScanExec(Seq(w), rows, None))
+      }
+      // The job runs without the conf of the session, and its tasks get the other value.
+      val sc = spark.sparkContext
+      val previous = sc.getLocalProperty(key)
+      sc.setLocalProperty(key, (!planValue).toString)
+      try {
+        plan.execute().count()
+      } finally {
+        sc.setLocalProperty(key, previous)
+      }
+    }
+    // The end is not late.
+    run(planValue = true)
+    // The start is late.
+    checkError(
+      exception = intercept[SparkRuntimeException] {
+        run(planValue = false)
+      },
+      condition = "EMITTING_ROWS_OLDER_THAN_WATERMARK_NOT_ALLOWED",
+      // The old read reports the struct read as a timestamp.
+      parameters = Map("currentWatermark" -> "50000", "emittedRowEventTime" -> "\\d+"),
+      matchPVals = true)
+  }
+
+  test("SPARK-63077: foreachBatch that runs a batch in a job of another session keeps the " +
+      "readWindowEnd value of the query") {
+    val key = SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key
+    val input = MemoryStream[Int]
+    // The end comes first, so the old read takes the start as the event time.
+    val counts = input.toDF()
+      .select(window(timestamp_seconds($"value"), "10 seconds").as("rawWindow"))
+      .select(struct($"rawWindow.end".as("end"), $"rawWindow.start".as("start")).as("w"))
+      .withWatermark("w", "15 seconds")
+      .groupBy($"w")
+      .agg(count("*").as("count"))
+      .select($"w.start".cast("long"), $"count")
+    // A new query records true in its checkpoint, and the tasks of each batch get false.
+    val output = outputOfForeachBatchInAnotherSession(
+        counts, key, queryValue = "true", sessionValue = "false") { query =>
+      Seq(100001, 100002, 100012, 100003, 100022).foreach { time =>
+        input.addData(time)
+        query.processAllAvailable()
+      }
+    }.map(row => (row.getLong(0), row.getLong(1)))
+    // The batch at 100012 moves the watermark to 100005, before the end of window
+    // [100000, 100010), so the row at 100003 is counted, and the batch at 100022 emits it.
+    assert(output === Seq((100000L, 3L)))
+  }
+
+  test("SPARK-63110: aggregation in foreachBatch that runs a batch in a job of another " +
+      "session keeps the allowMultiple value of the query") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val input = MemoryStream[Int]
+    // Two event time columns, which only the legacy mode allows.
+    val counts = input.toDF()
+      .select(timestamp_seconds($"value").as("t"))
+      .withWatermark("t", "10 seconds")
+      .select($"t", $"t".as("t2"))
+      .groupBy($"t", $"t2")
+      .agg(count("*").as("count"))
+      .select($"t".cast("long"), $"count")
+    // The legacy mode for the query, and the other value for the tasks of each batch.
+    val output = outputOfForeachBatchInAnotherSession(
+        counts, key, queryValue = "false", sessionValue = "true") { query =>
+      Seq(100, 100, 200, 300).foreach { t =>
+        input.addData(t)
+        query.processAllAvailable()
+      }
+    }.map(row => (row.getLong(0), row.getLong(1)))
+    // With the value of `spark`, the tasks would fail the query with MULTIPLE_EVENT_TIME_COLUMNS.
+    // The watermark of 190 after the batch at 200 closes the group at 100, and the one of 290
+    // after the batch at 300 closes the group at 200.
+    assert(output === Seq((100L, 2L), (200L, 1L)))
+  }
+
+  test("SPARK-63443: aggregation restarted from a checkpoint written before allowMultiple was " +
+      "read on the driver keeps reading it in tasks") {
+    val key = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE.key
+    val readOnDriverKey = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER.key
+    val input = MemoryStream[Int]
+    // Two event time columns, which only the legacy mode allows.
+    val counts = input.toDF()
+      .select(timestamp_seconds($"value").as("t"))
+      .withWatermark("t", "10 seconds")
+      .select($"t", $"t".as("t2"))
+      .groupBy($"t", $"t2")
+      .agg(count("*").as("count"))
+      .select($"t".cast("long"), $"count")
+    withTempDir { checkpoint =>
+      // The default for the query and the legacy mode in the job of each batch.
+      def run(data: Seq[Int], otherQueryConfs: Seq[(String, String)]): Seq[(Long, Long)] =
+        outputOfForeachBatchInAnotherSession(
+            counts, key, queryValue = "true", sessionValue = "false",
+            otherQueryConfs = otherQueryConfs, checkpointDir = Some(checkpoint)) { query =>
+          data.foreach { t =>
+            input.addData(t)
+            query.processAllAvailable()
+          }
+        }.map(row => (row.getLong(0), row.getLong(1)))
+      // Write the checkpoint as Spark 4.4 does: the tasks take the legacy mode of their job.
+      // The watermark of 91 closes no group.
+      assert(run(Seq(100, 101), Seq(readOnDriverKey -> "false")).isEmpty)
+      // Remove the conf from the offset log, as in a checkpoint written before it existed.
+      removeConfFromOffsetLog(checkpoint, readOnDriverKey, "false")
+      // The restart keeps the legacy mode of the tasks, rather than failing with
+      // MULTIPLE_EVENT_TIME_COLUMNS. The watermark of 190 after the batch at 200 closes the
+      // groups at 100, which has a row from before the restart, and 101.
+      assert(run(Seq(100, 200), Nil).sorted === Seq((100L, 2L), (101L, 1L)))
     }
   }
 

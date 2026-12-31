@@ -56,15 +56,15 @@ object EvaluatePython {
     case ArrayType(elementType, _) => typeCarriesTimestampNanos(elementType)
     case MapType(keyType, valueType, _) =>
       typeCarriesTimestampNanos(keyType) || typeCarriesTimestampNanos(valueType)
-    case StructType(fields) => fields.exists(f => typeCarriesTimestampNanos(f.dataType))
+    case StructLike(fields) => fields.exists(f => typeCarriesTimestampNanos(f.dataType))
     case udt: UserDefinedType[_] => typeCarriesTimestampNanos(udt.sqlType)
     case _ => false
   }
 
   private def needConversionInPythonDefault(dt: DataType): Boolean = dt match {
     case DateType | TimestampType | TimestampNTZType | VariantType | _: DayTimeIntervalType
-         | _: GeometryType | _: GeographyType => true
-    case _: StructType => true
+         | _: GeometryType | _: GeographyType | _: FileType => true
+    case StructLike(_) => true
     case _: UserDefinedType[_] => true
     case ArrayType(elementType, _) => needConversionInPython(elementType)
     case MapType(keyType, valueType, _) =>
@@ -106,6 +106,10 @@ object EvaluatePython {
           i += 1
         }
         new GenericRowWithSchema(values, struct)
+
+      // `toStructType` is always the same object, which `RowPickler` needs for the memoization.
+      case (row: InternalRow, obj: SqlObjectType) =>
+        toJava(row, obj.toStructType, binaryAsBytes, sizeAcc)
 
       case (a: ArrayData, array: ArrayType) =>
         sizeAcc.foreach(_.add(PickledSizeAccumulator.PER_VALUE_OVERHEAD))
@@ -149,6 +153,12 @@ object EvaluatePython {
         sizeAcc.foreach(_.addValue(s.numBytes.toLong))
         s.toString
 
+      // FILE is physically a struct of the FileType fields; reuse the StructType branch so a
+      // Python UDF receives the FILE value as a positional tuple, which FileType.fromInternal
+      // in PySpark reconstructs into a FileRef.
+      case (row: InternalRow, _: FileType) =>
+        toJava(row, FileType.asStruct, binaryAsBytes, sizeAcc)
+
       case (g: BinaryView, gt: GeometryType) =>
         // Geometry payloads can be arbitrarily large; size by the serialized byte length.
         sizeAcc.foreach(_.addValue(g.numBytes.toLong))
@@ -158,12 +168,18 @@ object EvaluatePython {
         sizeAcc.foreach(_.addValue(g.numBytes.toLong))
         STUtils.deserializeGeog(g, gt)
 
-      case (bytes: Array[Byte], BinaryType) =>
-        sizeAcc.foreach(_.addValue(bytes.length.toLong))
-        if (binaryAsBytes) {
-          new BytesWrapper(bytes)
-        } else {
-          bytes
+      case (bytes: Array[Byte], dt) =>
+        dt match {
+          case BinaryType =>
+            sizeAcc.foreach(_.addValue(bytes.length.toLong))
+            if (binaryAsBytes) new BytesWrapper(bytes) else bytes
+          case UuidType =>
+            // UUID map keys must be hashable even when BINARY uses bytearray.
+            sizeAcc.foreach(_.addValue(bytes.length.toLong))
+            new BytesWrapper(bytes)
+          case _ =>
+            sizeAcc.foreach(_.addLeaf(bytes))
+            bytes
         }
 
       case (v: TimestampNanosVal, _: AnyTimestampNanoType) =>
@@ -278,7 +294,7 @@ object EvaluatePython {
             (value: Any) => valueFromJava(value))
       }
 
-    case StructType(fields) =>
+    case StructLike(fields) =>
       val fieldsFromJava = fields.map(f => makeFromJava(f.dataType))
 
       (obj: Any) => nullSafeConvert(obj) {
@@ -302,6 +318,36 @@ object EvaluatePython {
       }
 
     case udt: UserDefinedType[_] => makeFromJava(udt.sqlType)
+
+    // FileType round-trip: Python sends the tuple (uri, offset, size, content_type, checksum,
+    // inline), the same positional form as StructType. Reuse the per-field converter chain.
+    case _: FileType =>
+      val fields = FileType.FIELDS
+      val fieldsFromJava = fields.map(f => makeFromJava(f.dataType))
+
+      (obj: Any) => nullSafeConvert(obj) {
+        case c if c.getClass.isArray =>
+          val array = c.asInstanceOf[Array[_]]
+          if (array.length != fields.length) {
+            throw new SparkIllegalArgumentException(
+              errorClass = "STRUCT_ARRAY_LENGTH_MISMATCH",
+              messageParameters = Map(
+                "expected" -> fields.length.toString,
+                "actual" -> array.length.toString))
+          }
+          val row = new GenericInternalRow(fields.length)
+          var i = 0
+          while (i < fields.length) {
+            row(i) = fieldsFromJava(i)(array(i))
+            i += 1
+          }
+          if (row.isNullAt(FileType.URI_INDEX) && row.isNullAt(FileType.INLINE_INDEX)) {
+            throw new SparkRuntimeException(
+              errorClass = "MALFORMED_FILE_REF.EMPTY_VALUE",
+              messageParameters = Map.empty[String, String])
+          }
+          row
+      }
 
     case VariantType => (obj: Any) => nullSafeConvert(obj) {
       case s: java.util.HashMap[_, _] =>

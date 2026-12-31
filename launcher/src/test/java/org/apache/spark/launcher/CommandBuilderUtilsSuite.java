@@ -76,6 +76,10 @@ public class CommandBuilderUtilsSuite {
     assertEquals(redact("-DsecretKey=my-secret"), "-DsecretKey=*********(redacted)");
     assertEquals(redact("-Dspark.sql.catalog.foo.credential=my-credential"),
       "-Dspark.sql.catalog.foo.credential=*********(redacted)");
+    assertEquals(redact("-Dspark.my.api.key=my-key"), "-Dspark.my.api.key=*********(redacted)");
+    assertEquals(redact("-Dspark.my.api-key=my-key"), "-Dspark.my.api-key=*********(redacted)");
+    assertEquals(redact("-Dspark.my.api_key=my-key"), "-Dspark.my.api_key=*********(redacted)");
+    assertEquals(redact("-Dspark.my.apiKey=my-key"), "-Dspark.my.apiKey=*********(redacted)");
     assertEquals(redactCommandLineArgs(Arrays.asList("-DsecretKey=my-secret")),
       Arrays.asList("-DsecretKey=*********(redacted)"));
   }

@@ -17,7 +17,8 @@
 
 package org.apache.spark.sql.hive
 
-import org.apache.spark.sql.catalyst.catalog.{CatalogTestUtils, ExternalCatalog, SessionCatalogSuite}
+import org.apache.spark.sql.catalyst.FunctionIdentifier
+import org.apache.spark.sql.catalyst.catalog.{CatalogFunction, CatalogTestUtils, ExternalCatalog, SessionCatalogSuite}
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 
 class HiveExternalSessionCatalogSuite extends SessionCatalogSuite with TestHiveSingleton {
@@ -36,5 +37,33 @@ class HiveExternalSessionCatalogSuite extends SessionCatalogSuite with TestHiveS
       "org.apache.hadoop.hive.ql.io.HiveSequenceFileOutputFormat"
     override val defaultProvider: String = "hive"
     override def newEmptyCatalog(): ExternalCatalog = externalCatalog
+  }
+
+  test("Hive function class listing is scoped by database and pattern") {
+    val first = "routine_scope_first"
+    val second = "routine_scope_second"
+    externalCatalog.createDatabase(utils.newDb(first), ignoreIfExists = false)
+    externalCatalog.createDatabase(utils.newDb(second), ignoreIfExists = false)
+    try {
+      externalCatalog.createFunction(first,
+        CatalogFunction(FunctionIdentifier("match_one", Some(first)), "sqlProcedure.", Nil))
+      externalCatalog.createFunction(first,
+        CatalogFunction(FunctionIdentifier("other", Some(first)), "example.Function", Nil))
+      externalCatalog.createFunction(second,
+        CatalogFunction(FunctionIdentifier("match_one", Some(second)), "example.Other", Nil))
+      assert(externalCatalog.listFunctionsWithClass(first, "match*") ==
+        Seq("match_one" -> "sqlProcedure."))
+      assert(externalCatalog.listFunctionsWithClass(second, "match*") ==
+        Seq("match_one" -> "example.Other"))
+      assert(externalCatalog.listFunctionsWithClass(first, "absent*").isEmpty)
+    } finally {
+      Seq(first -> Seq("match_one", "other"), second -> Seq("match_one")).foreach {
+        case (db, names) =>
+          names.foreach { name =>
+            if (externalCatalog.functionExists(db, name)) externalCatalog.dropFunction(db, name)
+          }
+          externalCatalog.dropDatabase(db, ignoreIfNotExists = true, cascade = true)
+      }
+    }
   }
 }

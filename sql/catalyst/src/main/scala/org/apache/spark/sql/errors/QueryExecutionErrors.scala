@@ -108,15 +108,17 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     )
   }
 
-  def invalidInputSyntaxForBooleanError(
+  def invalidInputSyntaxForCastError(
       s: UTF8String,
+      from: DataType,
+      to: DataType,
       context: QueryContext): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "CAST_INVALID_INPUT",
       messageParameters = Map(
         "expression" -> toSQLValue(s, StringType),
-        "sourceType" -> toSQLType(StringType),
-        "targetType" -> toSQLType(BooleanType),
+        "sourceType" -> toSQLType(from),
+        "targetType" -> toSQLType(to),
         "ansiConfig" -> toSQLConf("spark.sql.ansi.enabled")),
       context = getQueryContext(context),
       summary = getSummary(context))
@@ -185,6 +187,265 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "fieldName" -> toSQLId(fieldName)))
   }
 
+  def loadFileContentTooLargeError(path: String, size: Long, maxBytes: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.CONTENT_TOO_LARGE",
+      messageParameters = Map(
+        "path" -> path,
+        "size" -> size.toString,
+        "maxBytes" -> maxBytes.toString))
+  }
+
+  def loadFileContentFailedToReadError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.FAILED_TO_READ_FILE",
+      messageParameters = Map(
+        "path" -> path,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def loadFileContentNotExistsError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def loadFileContentInvalidByteRangeError(
+      path: String,
+      offset: Long,
+      length: Long,
+      fileLength: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.INVALID_BYTE_RANGE",
+      messageParameters = Map(
+        "path" -> path,
+        "offset" -> offset.toString,
+        "length" -> length.toString,
+        "fileLength" -> fileLength.toString))
+  }
+
+  def loadFileContentInvalidFileReferenceError(): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.INVALID_FILE_REFERENCE",
+      messageParameters = Map.empty)
+  }
+
+  def loadFileContentNegativeByteRangeError(offset: Long, size: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.NEGATIVE_BYTE_RANGE",
+      messageParameters = Map("offset" -> offset.toString, "size" -> size.toString))
+  }
+
+  def loadFileContentOffsetWithoutSizeError(offset: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.OFFSET_WITHOUT_SIZE",
+      messageParameters = Map("offset" -> offset.toString))
+  }
+
+  def loadFileContentReadUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.READ_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def loadFileContentShortReadError(
+      path: String,
+      offset: Long,
+      expectedBytes: Long,
+      actualBytes: Long): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "LOAD_FILE_ERROR.SHORT_READ",
+      messageParameters = Map(
+        "path" -> path,
+        "offset" -> offset.toString,
+        "expectedBytes" -> expectedBytes.toString,
+        "actualBytes" -> actualBytes.toString))
+  }
+
+  def createFileContentRequiredError(): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_ILLEGAL_USAGE.CONTENT_REQUIRED",
+      messageParameters = Map.empty)
+  }
+
+  def createFileDestinationRequiredError(): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_ILLEGAL_USAGE.DESTINATION_PATH_REQUIRED",
+      messageParameters = Map.empty)
+  }
+
+  def createFileIfFileExistsModeError(input: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_ILLEGAL_USAGE.IF_FILE_EXISTS_MODE",
+      messageParameters = Map("input" -> input))
+  }
+
+  def createFileFileAlreadyExistsError(path: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_ERROR.FILE_ALREADY_EXISTS",
+      messageParameters = Map("path" -> path))
+  }
+
+  def createFileFailedToWriteFileError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_ERROR.FAILED_TO_WRITE_FILE",
+      messageParameters = Map(
+        "path" -> path,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def fileRefDestinationExistsError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "FILE_TYPE_WRITE_ERROR.DESTINATION_EXISTS",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def fileRefFailedToWriteError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "FILE_TYPE_WRITE_ERROR.FAILED_TO_WRITE_FILE",
+      messageParameters = Map(
+        "path" -> path,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def createFileWriteUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "CREATE_FILE_AUTHORIZATION_ERROR.WRITE_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def fileRefInvalidDestinationPathError(path: String, cause: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "FILE_TYPE_WRITE_ERROR.INVALID_DESTINATION_PATH",
+      messageParameters = Map("path" -> path, "cause" -> cause))
+  }
+
+  def fileRefInvalidLocalFileError(
+      path: String,
+      localFile: String,
+      cause: Throwable = null): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "FILE_TYPE_WRITE_ERROR.INVALID_LOCAL_FILE",
+      messageParameters = Map("path" -> path, "localFile" -> localFile),
+      cause = cause)
+  }
+
+  def fileRefWriteUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "FILE_TYPE_WRITE_ERROR.WRITE_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def copyFileDestinationRequiredError(functionName: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ILLEGAL_USAGE.DESTINATION_PATH_REQUIRED",
+      messageParameters = Map("functionName" -> functionName))
+  }
+
+  def copyFileIfFileExistsModeError(functionName: String, input: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ILLEGAL_USAGE.IF_FILE_EXISTS_MODE",
+      messageParameters = Map("functionName" -> functionName, "input" -> input))
+  }
+
+  def copyFileFileNotExistsError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ERROR.FILE_NOT_EXISTS",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def copyFileFileAlreadyExistsError(path: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ERROR.FILE_ALREADY_EXISTS",
+      messageParameters = Map("path" -> path))
+  }
+
+  def copyFileFailedToCopyError(
+      sourcePath: String,
+      destinationPath: String,
+      cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ERROR.FAILED_TO_COPY_FILE",
+      messageParameters = Map(
+        "sourcePath" -> sourcePath,
+        "destinationPath" -> destinationPath,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def copyFileNoUriError(): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_ERROR.NO_URI",
+      messageParameters = Map.empty)
+  }
+
+  def copyFileReadUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_AUTHORIZATION_ERROR.READ_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def copyFileWriteUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "COPY_FILE_AUTHORIZATION_ERROR.WRITE_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def fileCreatingExpressionNotAllowedError(functionName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "FILE_CREATING_EXPRESSION_NOT_ALLOWED.NOT_DML",
+      messageParameters = Map("functionName" -> functionName),
+      origin = origin)
+  }
+
+  def fileCreatingExpressionJoinInputError(functionName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "FILE_CREATING_EXPRESSION_NOT_ALLOWED.JOIN_INPUT",
+      messageParameters = Map("functionName" -> functionName),
+      origin = origin)
+  }
+
+  def fileCreatingExpressionRangeInputError(functionName: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "FILE_CREATING_EXPRESSION_NOT_ALLOWED.RANGE_PARTITIONED_INPUT",
+      messageParameters = Map("functionName" -> functionName),
+      origin = origin)
+  }
+
+  def toFileNotExistsError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "TO_FILE_ERROR.FILE_NOT_EXISTS",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def toFileFailedToReadError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "TO_FILE_ERROR.FAILED_TO_READ_FILE",
+      messageParameters = Map(
+        "path" -> path,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def toFileReadUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "TO_FILE_AUTHORIZATION_ERROR.READ_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
   def cannotParseDecimalError(): Throwable = {
     new SparkRuntimeException(
       errorClass = "CANNOT_PARSE_DECIMAL",
@@ -246,13 +507,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
   }
 
   def invalidArrayIndexError(
-      index: Int,
+      index: Long,
       numElements: Int,
       context: QueryContext): ArrayIndexOutOfBoundsException = {
     new SparkArrayIndexOutOfBoundsException(
       errorClass = "INVALID_ARRAY_INDEX",
       messageParameters = Map(
-        "indexValue" -> toSQLValue(index, IntegerType),
+        // Render the index as a number whatever its integral type, as for an INT index:
+        // `toSQLValue` would add the `L` suffix of a BIGINT literal.
+        "indexValue" -> index.toString,
         "arraySize" -> toSQLValue(numElements, IntegerType)),
       context = getQueryContext(context),
       summary = getSummary(context))
@@ -1536,7 +1799,7 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       messageParameters = Map(
         "badRecord" -> recordStr,
         "failFastMode" -> FailFastMode.name,
-        "fieldName" -> toSQLId(fieldName),
+        "fieldName" -> toSQLId(Seq(fieldName)),
         "fieldValue" -> toSQLValue(fieldValue, StringType),
         "inputType" -> StringType.toString,
         "targetType" -> dataType.toString))
@@ -2958,6 +3221,21 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "dataType" -> toSQLType(dataType)))
   }
 
+  // A map key whose type contains UUID cannot be written as a JSON object name yet: its value
+  // is a byte array, whose `toString` is the array's JVM identity, so the message names only the
+  // key type and never renders the key.
+  def unsupportedJsonMapKeyTypeError(keyType: DataType): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_MAP_KEY_TYPE",
+      messageParameters = Map("keyType" -> toSQLType(keyType)))
+  }
+
+  def unsupportedJsonValueTypeError(dataType: DataType): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "UNSUPPORTED_JSON_VALUE_TYPE",
+      messageParameters = Map("dataType" -> toSQLType(dataType)))
+  }
+
   /**
    * Restricting CHAR/VARCHAR XML map keys is a parser limitation (SQLSTATE 0A000),
    * but this is a SparkRuntimeException so XML parse modes can handle it: PERMISSIVE
@@ -3993,6 +4271,25 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       summary = "")
   }
 
+  def gapFillOverflowError(context: QueryContext): SparkArithmeticException = {
+    new SparkArithmeticException(
+      errorClass = "GAP_FILL_DATETIME_OVERFLOW",
+      messageParameters = Map.empty,
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
+  def gapFillTooManyRowsError(
+      numRows: Long,
+      limit: Long,
+      context: QueryContext): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "GAP_FILL_TOO_MANY_ROWS",
+      messageParameters = Map("numRows" -> numRows.toString, "limit" -> limit.toString),
+      context = getQueryContext(context),
+      summary = getSummary(context))
+  }
+
   def invalidParseSqlContext(parameter: String, value: String): SparkRuntimeException = {
     new SparkRuntimeException(
       errorClass = "INVALID_PARAMETER_VALUE.PARSE_SQL_CONTEXT",
@@ -4042,6 +4339,54 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
     new SparkRuntimeException(
       errorClass = s"DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.$errorSubClass",
       messageParameters = Map("table" -> toSQLFreeFormId(table)) ++ messageParameters)
+  }
+
+  /**
+   * An external lookup join node with a join type that its formation never produces. The type is
+   * named by `toString`, because `JoinType.sql` throws for some types, such as `ExistenceJoin`.
+   */
+  def unexpectedExternalLookupJoinTypeError(joinType: JoinType): SparkException = {
+    new SparkException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.UNEXPECTED_JOIN_TYPE",
+      messageParameters = Map("joinType" -> joinType.toString),
+      cause = null)
+  }
+
+  /** The null-safe flags of an external lookup join do not match its lookup parameters. */
+  def externalLookupNullSemanticsMismatchError(
+      numParameters: Int,
+      numNullSemantics: Int): SparkException = {
+    new SparkException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.NULL_SEMANTICS_MISMATCH",
+      messageParameters = Map(
+        "numParameters" -> numParameters.toString,
+        "numNullSemantics" -> numNullSemantics.toString),
+      cause = null)
+  }
+
+  /**
+   * The output of an external lookup join, or of one of its batches, read past its end. It is a
+   * NoSuchElementException, as the contract of `Iterator.next()` requires.
+   */
+  def externalLookupJoinOutputExhaustedError(): SparkNoSuchElementException = {
+    new SparkNoSuchElementException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.OUTPUT_EXHAUSTED",
+      messageParameters = Map.empty)
+  }
+
+  /** The empty result cursor of an external lookup join read past its end. */
+  def externalLookupCursorExhaustedError(): SparkNoSuchElementException = {
+    new SparkNoSuchElementException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.CURSOR_EXHAUSTED",
+      messageParameters = Map.empty)
+  }
+
+  /** An external lookup reader used after it was closed. */
+  def externalLookupReaderClosedError(): SparkException = {
+    new SparkException(
+      errorClass = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+      messageParameters = Map.empty,
+      cause = null)
   }
 
   /**

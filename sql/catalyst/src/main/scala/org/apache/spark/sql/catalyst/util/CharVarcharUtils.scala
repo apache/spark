@@ -237,17 +237,19 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * warning message if it has char or varchar types
    */
   def replaceCharVarcharWithStringForCast(dt: DataType): DataType = {
-    // standardSemantics takes precedence over legacy charVarcharAsString.
-    if (SQLConf.get.charVarcharAsString && !SQLConf.get.charVarcharStandardSemantics) {
-      replaceCharVarcharWithString(dt)
-    } else if (hasCharVarchar(dt) && !SQLConf.get.charVarcharFirstClassTypes) {
-      logWarning(log"The Spark cast operator does not support char/varchar type and simply treats" +
-        log" them as string type. Please use string type directly to avoid confusion. Otherwise," +
-        log" you can set ${MDC(CONFIG, SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key)} " +
-        log"to true, so that Spark treat them as string type as same as Spark 3.0 and earlier")
-      replaceCharVarcharWithString(dt)
-    } else {
+    // First-class CHAR/VARCHAR types take precedence over legacy charVarcharAsString.
+    if (SQLConf.get.charVarcharFirstClassTypes || !hasCharVarchar(dt)) {
       dt
+    } else {
+      if (!SQLConf.get.charVarcharAsString) {
+        logWarning(log"The Spark cast operator does not support char/varchar type and simply " +
+          log"treats them as string type. Please use string type directly to avoid confusion. " +
+          log"Otherwise, you can set ${MDC(CONFIG, SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key)} " +
+          log"to true, so that Spark treat them as string type as same as Spark 3.0 and earlier")
+      }
+      // Unlike `replaceCharVarcharWithString`, this also replaces the attributes of an OBJECT. A
+      // table column keeps them, so that a write to it still checks their length.
+      DataType.replaceCharVarcharWithCollationPreservingString(dt)
     }
   }
 
@@ -312,32 +314,41 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * unquoted struct field names that need escaping.
    */
   def getRawType(metadata: Metadata): Option[DataType] = {
-    getRawTypeString(metadata).map(CatalystSqlParser.parseDataType)
+    getRawTypeString(metadata).map(parseRawType)
   }
 
-  // `catalogString` leaves struct field names unquoted (as Hive expects), so use the physical
-  // schema to quote field names before parsing the annotation, and restore physical leaf types
-  // that `parseDataType` drops or re-interprets: TimestampType (which would otherwise follow
-  // `spark.sql.timestampType`) and UserDefinedType.
+  /** Parses a type string that was stored in the metadata of a column. */
+  private[sql] def parseRawType(raw: String): DataType = {
+    StoredSqlText.withColumnType(CatalystSqlParser.parseDataType(raw))
+  }
+
+  // `catalogString` leaves struct field names (as Hive expects) and object field names unquoted,
+  // so use the physical schema to quote field names before parsing the annotation, and restore
+  // physical leaf types that `parseDataType` drops or re-interprets: TimestampType (which would
+  // otherwise follow `spark.sql.timestampType`) and UserDefinedType.
   private[sql] def getRawType(dataType: => DataType, metadata: Metadata): Option[DataType] = {
     getRawTypeString(metadata).map { raw =>
       val dt = dataType
-      val parsed = CatalystSqlParser.parseDataType(quoteRawFieldNames(dt, raw))
+      val parsed = parseRawType(quoteRawFieldNames(dt, raw))
       mergeParsedRawType(dt, parsed)
     }
   }
 
   private def mergeParsedRawType(physical: DataType, parsed: DataType): DataType = {
+    def mergeFields(pFields: Array[StructField], rFields: Array[StructField]) =
+      rFields.zip(pFields).map { case (rf, pf) =>
+        if (rf.name == pf.name) rf.copy(dataType = mergeParsedRawType(pf.dataType, rf.dataType))
+        else rf
+      }
     (physical, parsed) match {
       case (TimestampType, TimestampNTZType) => TimestampType
       case (p: TimestampLTZNanosType, r: TimestampNTZNanosType) if p.precision == r.precision => p
       case (p: UserDefinedType[_], r)
           if DataType.equalsIgnoreNullability(p.sqlType, mergeParsedRawType(p.sqlType, r)) => p
       case (StructType(pFields), StructType(rFields)) if pFields.length == rFields.length =>
-        StructType(rFields.zip(pFields).map { case (rf, pf) =>
-          if (rf.name == pf.name) rf.copy(dataType = mergeParsedRawType(pf.dataType, rf.dataType))
-          else rf
-        })
+        StructType(mergeFields(pFields, rFields))
+      case (SqlObjectType(pFields), SqlObjectType(rFields)) if pFields.length == rFields.length =>
+        SqlObjectType(mergeFields(pFields, rFields))
       case (ArrayType(pEt, _), a @ ArrayType(rEt, _)) =>
         a.copy(elementType = mergeParsedRawType(pEt, rEt))
       case (MapType(pKt, pVt, _), m @ MapType(rKt, rVt, _)) =>
@@ -381,13 +392,70 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     restore(dataType, getRawType(dataType, metadata))
   }
 
-  // Annotations record `catalogString` with unquoted struct field names, e.g. struct<a.b:char(5)>.
-  // Only rewrite an exact catalogString-shaped declaration: the physical schema supplies the field
-  // boundaries, even if a name contains special characters, backticks, or SQL reserved keywords
-  // under `spark.sql.ansi.enforceReservedKeywords`. Already quoted SQL is left alone.
+  // Annotations record `catalogString` with unquoted struct and object field names, e.g.
+  // struct<a.b:char(5)>. Only rewrite an exact catalogString-shaped declaration: the physical
+  // schema supplies the field boundaries, even if a name contains special characters, backticks,
+  // or SQL reserved keywords under `spark.sql.ansi.enforceReservedKeywords`. Already quoted SQL is
+  // left alone.
   private def quoteRawFieldNames(dataType: => DataType, raw: String): String = {
-    if (!raw.contains("struct<")) return raw
-    val dt = dataType
+    if (!raw.contains("struct<") && !raw.contains("object<")) return raw
+    respellRawType(
+      dataType, raw, _.typeName, _.typeName, QuotingUtils.quoteIdentifier, (_, token) => token)
+      .getOrElse(raw)
+  }
+
+  /**
+   * Writes "struct" for each OBJECT in the type string `raw` of a column or field of type
+   * `dataType`, and corrects the string types in it (see `currentStringType`). Returns None if
+   * `raw` does not match the structure of `dataType`, as `respellRawType` checks it. See
+   * [[ObjectTypeEncoding]].
+   */
+  private[util] def replaceObjectInRawType(dataType: DataType, raw: String): Option[String] =
+    respellRawType(
+      dataType, raw, _.typeName, _ => "struct", identity[String], currentStringType)
+
+  /**
+   * The inverse of [[replaceObjectInRawType]]. `dataType` has the OBJECTs. Also accepts a type
+   * string that has them already.
+   */
+  private[util] def restoreObjectInRawType(dataType: DataType, raw: String): Option[String] =
+    respellRawType(
+      dataType, raw, _ => "struct", _.typeName, identity[String], currentStringType)
+      .orElse(respellRawType(
+        dataType, raw, _.typeName, _.typeName, identity[String], currentStringType))
+
+  /**
+   * The type that a type string should have for `dt`, where it now has `token`. A CHAR or VARCHAR
+   * in the type is up to date. A STRING can stand for a CHAR or VARCHAR of the same collation that
+   * only the type string declares.
+   */
+  private def currentStringType(dt: StringType, token: String): String = {
+    def hasSameCollation: Boolean = parseRawType(token) match {
+      case s: StringType => s.collationId == dt.collationId
+      case _ => false
+    }
+    val declaresString = Seq("string", "char(", "varchar(").exists(token.startsWith)
+    // Most strings are up to date, so do not parse the type's own spelling.
+    val keep = token == dt.catalogString ||
+      (!hasCharVarchar(dt) && declaresString && hasSameCollation)
+    if (keep) token else dt.catalogString
+  }
+
+  /**
+   * Rewrites the type string `raw`, which is the `catalogString` of `dt` except for the types at
+   * the positions of STRING, CHAR and VARCHAR: there, any text up to the next ',' or '>' is
+   * accepted, because the string can declare a CHAR or VARCHAR where `dt` has STRING. `from` and
+   * `to` give the name of a STRUCT or OBJECT type in `raw` and in the result, `fieldName` rewrites
+   * the field names, and `stringType` rewrites the text at the positions above. Returns None if
+   * the nesting, the field names or the other types of `raw` do not match `dt`.
+   */
+  private def respellRawType(
+      dt: DataType,
+      raw: String,
+      from: DataType => String,
+      to: DataType => String,
+      fieldName: String => String,
+      stringType: (StringType, String) => String): Option[String] = {
     val result = new java.lang.StringBuilder(raw.length)
     var pos = 0
     def take(token: String, spelling: String): Boolean = {
@@ -398,25 +466,24 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
     def copy(token: String): Boolean = take(token, token)
     def visit(t: DataType): Boolean = t match {
-      case StructType(fields) =>
-        copy("struct<") && fields.indices.forall { i =>
+      case StructLike(fields) =>
+        take(from(t) + "<", to(t) + "<") && fields.indices.forall { i =>
           val field = fields(i)
           (i == 0 || copy(",")) &&
-            take(field.name + ":", QuotingUtils.quoteIdentifier(field.name) + ":") &&
+            take(field.name + ":", fieldName(field.name) + ":") &&
             visit(field.dataType)
         } && copy(">")
       case ArrayType(et, _) => copy("array<") && visit(et) && copy(">")
       case MapType(kt, vt, _) => copy("map<") && visit(kt) && copy(",") && visit(vt) && copy(">")
       case u: UserDefinedType[_] => visit(u.sqlType)
-      case _: StringType =>
-        // The annotation can have CHAR(n) or VARCHAR(n) where the physical type is STRING.
+      case s: StringType =>
         val start = pos
         while (pos < raw.length && raw(pos) != ',' && raw(pos) != '>') pos += 1
-        result.append(raw, start, pos)
+        result.append(stringType(s, raw.substring(start, pos)))
         pos > start
       case other => copy(other.catalogString)
     }
-    if (visit(dt) && pos == raw.length) result.toString else raw
+    if (visit(dt) && pos == raw.length) Some(result.toString) else None
   }
 
   /**
@@ -740,13 +807,16 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     // cleanAttrMetadata, so a second application of the rule finds no raw type and leaves the plan
     // alone. Keying off attr.dataType instead would re-pad an already-padded scan on every pass and
     // break the Once strategy's idempotence check.
+    // The padding keeps the type of `attr`, which the plan above it was resolved against: under
+    // first-class CHAR/VARCHAR typing, a column that the relation keeps as STRING with CHAR/VARCHAR
+    // metadata, such as one whose catalog schema stores it so, is padded as STRING.
     getRawType(attr.dataType, attr.metadata).map { dt =>
       val mode = if (SQLConf.get.charVarcharStandardSemantics) {
         CharVarcharReadMode.Check
       } else {
         CharVarcharReadMode.Padding
       }
-      lazy val firstClassTypes = SQLConf.get.charVarcharFirstClassTypes
+      lazy val firstClassTypes = hasCharVarchar(attr.dataType)
       addPaddingForScan(attr, dt, mode, firstClassTypes, trustsNestedNotNull(SQLConf.get))
     }.getOrElse(attr)
   }

@@ -21,12 +21,13 @@ import java.io._
 import java.nio.charset.StandardCharsets.UTF_8
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.catalyst.analysis.{FunctionRegistry, TempResolvedColumn}
+import org.apache.spark.sql.catalyst.analysis.{FileCastCoercion, FunctionRegistry, TempResolvedColumn}
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.expressions.objects.InvokeLike
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.connector.catalog.MetadataColumn
-import org.apache.spark.sql.types.{MetadataBuilder, NumericType, StringType, StructType}
+import org.apache.spark.sql.types.{MetadataBuilder, NumericType, StringType, StructLike, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.{SparkErrorUtils, SparkStringUtils, Utils}
 
@@ -98,17 +99,43 @@ package object util extends Logging {
       } else {
         PrettyAttribute(sql)
       }
+    // A cast of a value that holds a FILE is named as the same cast of the value as written,
+    // before FileCastCoercion rewrote it to read the files: after the value alone for a cast that
+    // is not user-specified, such as `string(f)`, and otherwise as `Cast.sql` renders it, which
+    // is the value alone for an ARRAY, MAP or STRUCT target.
+    case c: Cast if c.getTagValue(FileCastCoercion.ORIGINAL_CHILD).isDefined =>
+      val original = c.getTagValue(FileCastCoercion.ORIGINAL_CHILD).get
+      val child = usePrettyExpression(
+        trimTempResolvedColumn(original), shouldTrimTempResolvedColumn)
+      if (c.containsTag(Cast.USER_SPECIFIED_CAST)) {
+        PrettyAttribute(c.copy(child = child).sql, c.dataType)
+      } else {
+        PrettyAttribute(child.sql, c.dataType)
+      }
+    // A read of a file is an implementation detail of a cast of a FILE, so that a name shows the
+    // cast as written, such as `upper(CAST(f AS STRING))`. Plans still show the read.
+    case l: LoadFileContent => usePrettyExpression(l.child, shouldTrimTempResolvedColumn)
+    // A reference to a common expression of a `With` shows the expression it stands for. That
+    // expression was saved when the reference was created, outside the plan, so it can still hold
+    // the `TempResolvedColumn`s that the analyzer later removes from the plan.
+    case r: CommonExpressionRef if r.definitionCreatedFrom.isDefined =>
+      usePrettyExpression(
+        trimTempResolvedColumn(r.definitionCreatedFrom.get), shouldTrimTempResolvedColumn)
     case a: Attribute => new PrettyAttribute(a)
     case Literal(s: UTF8String, StringType) => PrettyAttribute(s.toString, StringType)
     case Literal(v, t: NumericType) if v != null => PrettyAttribute(v.toString, t)
     case Literal(null, dataType) => PrettyAttribute("NULL", dataType)
+    // `* EXCEPT` rebuilds an OBJECT with these expressions. A name shows only the rebuilt value.
+    case s: StructToObject =>
+      val rebuilt = s.child.transform { case KnownNotNull(child) => child }
+      PrettyAttribute(usePrettyExpression(rebuilt, shouldTrimTempResolvedColumn).sql, s.dataType)
     case e: GetStructField =>
       e.child.dataType match {
-        case st: StructType =>
-          val name = e.name.getOrElse(st(e.ordinal).name)
+        case StructLike(fields) =>
+          val name = e.name.getOrElse(fields(e.ordinal).name)
           PrettyAttribute(
             usePrettyExpression(e.child, shouldTrimTempResolvedColumn).sql + "." + name,
-            st(e.ordinal).dataType
+            fields(e.ordinal).dataType
           )
         case _ =>
           // Child type was changed by a plan transformation.

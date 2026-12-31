@@ -24,12 +24,12 @@ import org.apache.spark.api.python.{ChainedPythonFunctions, PythonEvalType}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.errors.QueryExecutionErrors
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.{FileSourceScanExec, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.python.EvalPythonExec.ArgumentMetadata
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StructType, UserDefinedType}
-import org.apache.spark.sql.types.DataType.equalsIgnoreCompatibleCollation
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 /**
@@ -93,8 +93,18 @@ case class ArrowEvalPythonExec(
     throw SparkException.internalError(s"Unexpected eval type $evalType")
   }
 
-  private def pythonRunnerConfMap: Map[String, String] =
-    ArrowPythonRunner.getPythonRunnerConfMap(conf)
+  private def pythonRunnerConfMap: Map[String, String] = {
+    // Both evaluator factories must check the exact setting sent to the worker. It may have
+    // changed since analysis, including between actions on the same DataFrame.
+    val runnerConf = ArrowPythonRunner.getPythonRunnerConfMap(conf)
+    if (evalType == PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF &&
+        runnerConf.get(SQLConf.PYTHON_UDF_LEGACY_PANDAS_CONVERSION_ENABLED.key).contains("true")) {
+      PythonUDF.arrowUDFWithUuidInput(udfs).foreach { udf =>
+        throw QueryCompilationErrors.pythonUDFInLambdaError(udf, udf.origin)
+      }
+    }
+    runnerConf
+  }
 
   private[this] val jobArtifactUUID = JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
   private[this] val sessionUUID = {
@@ -263,10 +273,7 @@ class ArrowEvalPythonEvaluatorFactory(
 
     columnarBatchIter.flatMap { batch =>
       val actualDataTypes = (0 until batch.numCols()).map(i => batch.column(i).dataType())
-      if (!equalsIgnoreCompatibleCollation(outputTypes, actualDataTypes)) {
-        throw QueryExecutionErrors.arrowDataTypeMismatchError(
-          "pandas_udf()", outputTypes, actualDataTypes)
-      }
+      PythonArrowOutput.checkOutputTypes("pandas_udf()", outputTypes, actualDataTypes)
       batch.rowIterator.asScala
     }
   }

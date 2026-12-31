@@ -19,6 +19,7 @@ package org.apache.spark.sql.connector
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.expressions.InSubquery
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.tags.DataSourceV2Test
 
@@ -36,6 +37,22 @@ class DeltaBasedDeleteFromTableSuite extends DeleteFromTableSuiteBase {
   }
 
   override def enforceCheckConstraintOnDelete: Boolean = false
+
+  gridTest("SPARK-62532: delta DELETE skips the VARCHAR check in a short-circuited OR")(
+      Seq(false, true)) { inScan =>
+    createTable("pk INT NOT NULL, v VARCHAR(3), dep STRING")
+    withCharReadPadding(inScan) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"""INSERT INTO $tableNameAsString VALUES
+               |(1, 'toolong', 'hr'), (2, 'ab', 'hr'), (3, 'abc  ', 'hr')""".stripMargin)
+      }
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+        sql(s"DELETE FROM $tableNameAsString WHERE pk = 1 OR length(v) = 2")
+      }
+      // Outside standard semantics VARCHAR reads return the stored value.
+      checkAnswer(sql(s"SELECT pk, v FROM $tableNameAsString"), Row(3, "abc  "))
+    }
+  }
 
   test("delete handles metadata columns correctly") {
     createAndInitTable("pk INT NOT NULL, id INT, dep STRING",

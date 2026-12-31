@@ -296,10 +296,14 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
 
       expected = Option(time(18, 12, 15, zid = zid))
       checkStringToTimestamp("18:12:15", expected)
+      checkStringToTimestamp(" T18:12:15", expected)
+      checkStringToTimestamp("\t T18:12:15\r", expected)
+      checkStringToTimestamp("\u007FT18:12:15\u007F", expected)
 
       zoneId = getZoneId("+07:30")
       expected = Option(time(18, 12, 15, 123120, zid = zoneId))
       checkStringToTimestamp("T18:12:15.12312+7:30", expected)
+      checkStringToTimestamp(" T18:12:15.12312+7:30", expected)
       checkStringToTimestamp("T18:12:15.12312 UTC+07:30", expected)
       checkStringToTimestamp("T18:12:15.12312+0730", expected)
 
@@ -330,6 +334,7 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
       checkStringToTimestamp("", None)
       checkStringToTimestamp("    ", None)
       checkStringToTimestamp("+", None)
+      checkStringToTimestamp(" +T18:12:15", None)
       checkStringToTimestamp("T", None)
       checkStringToTimestamp("2015-03-18T", None)
       checkStringToTimestamp("12::", None)
@@ -1743,6 +1748,13 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     checkStringToTime("1:2:3.0 ", Some(localTime(hour = 1, minute = 2, sec = 3)))
     checkStringToTime(" 1:2:3.0", Some(localTime(hour = 1, minute = 2, sec = 3)))
     checkStringToTime(" 1:2:3.0 ", Some(localTime(hour = 1, minute = 2, sec = 3)))
+    // SPARK-52351: Recognize the T prefix at the start of the trimmed input.
+    checkStringToTime("\u007FT1:02:03\u007F", Some(localTime(hour = 1, minute = 2, sec = 3)))
+    checkStringToTime(" T1:02:3.04", Some(localTime(hour = 1, minute = 2, sec = 3, micros = 40000)))
+    checkStringToTime("\t T1:02:3.04\r", Some(localTime(hour = 1, minute = 2, sec = 3,
+      micros = 40000)))
+    checkStringToTime(" T1:02:03 PM", Some(localTime(hour = 13, minute = 2, sec = 3)))
+    checkStringToTime(" +T1:02:03", None)
 
     // Invalid 24-hour format tests (out of range).
     Seq("24:00:00", "25:00:00", "-1:00:00", "23:60:00", "23:00:60", "99:99:99").foreach {
@@ -2339,6 +2351,50 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
       date(2011, 12, 30, 12, 0, 0), apiaOrigin, apia)
     assert(timeBucketFromIndexDTInterval(MICROS_PER_DAY, collapsed - 1, apiaOrigin, apia)
       === timeBucketFromIndexDTInterval(MICROS_PER_DAY, collapsed, apiaOrigin, apia))
+  }
+
+  test("timeBucketAndNextFromTimestampDTInterval") {
+    val la = DateTimeUtils.getZoneId("America/Los_Angeles")
+    val apia = DateTimeUtils.getZoneId("Pacific/Apia")
+    // The bucket and its start are those of timeBucketFromTimestampDTInterval, and the next start
+    // is the start of the next bucket number, across both LA clock changes and the day Apia
+    // skipped, 2011-12-30.
+    def checkNext(bucket: Long, ts: Long, origin: Long, zone: ZoneId): Unit = {
+      val (k, start, next) = timeBucketAndNextFromTimestampDTInterval(bucket, ts, origin, zone)
+      assert((k, start) === timeBucketFromTimestampDTInterval(bucket, ts, origin, zone))
+      assert(next === timeBucketFromIndexDTInterval(bucket, k + 1, origin, zone))
+      assert(start <= ts && ts < next)
+    }
+    Seq(MICROS_PER_DAY, 36 * MICROS_PER_HOUR).foreach { bucket =>
+      Seq(date(2024, 3, 10, 9, 30, 0), date(2024, 11, 3, 8, 30, 0)).foreach { ts =>
+        checkNext(bucket, ts, date(2024, 3, 9, 8, 0, 0), la)
+        checkNext(bucket, ts - 1, date(2024, 3, 9, 8, 0, 0), la)
+      }
+      Seq(date(2011, 12, 29, 12, 0, 0), date(2011, 12, 30, 12, 0, 0), date(2012, 1, 2)).foreach {
+        ts => checkNext(bucket, ts, date(2011, 12, 25, 10, 0, 0), apia)
+      }
+    }
+    // From the origin 2024-11-01 00:00 PDT, the linear estimate for these times in standard
+    // time is bucket 3, which starts after the time, so the search steps down to bucket 2.
+    checkNext(MICROS_PER_DAY, date(2024, 11, 4, 7, 30, 0), date(2024, 11, 1, 7, 0, 0), la)
+    checkNext(36 * MICROS_PER_HOUR, date(2024, 11, 5, 19, 30, 0), date(2024, 11, 1, 7, 0, 0), la)
+    // A time whose next bucket start does not fit in a long fails in both.
+    Seq(la, apia).foreach { zone =>
+      intercept[ArithmeticException] {
+        timeBucketAndNextFromTimestampDTInterval(MICROS_PER_DAY, Long.MaxValue - 1, 0L, zone)
+      }
+      intercept[ArithmeticException] {
+        timeBucketFromTimestampDTInterval(MICROS_PER_DAY, Long.MaxValue - 1, 0L, zone)
+      }
+    }
+    // A bucket under a day is an internal error, since only GAP FILL calls
+    // `timeBucketAndNextFromTimestampDTInterval`, and only with a bucket of a day or more.
+    checkError(
+      exception = intercept[SparkException] {
+        timeBucketAndNextFromTimestampDTInterval(MICROS_PER_HOUR, 0L, 0L, la)
+      },
+      condition = "INTERNAL_ERROR",
+      parameters = Map("message" -> s"A bucket of $MICROS_PER_HOUR microseconds is under a day."))
   }
 
   test("timeBucketYMInterval") {

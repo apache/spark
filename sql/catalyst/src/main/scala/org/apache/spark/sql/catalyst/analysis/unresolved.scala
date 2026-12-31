@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.{toSQLId, toSQLType}
 import org.apache.spark.sql.connector.catalog.TableWritePrivilege
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.types.{DataType, FileType, Metadata, StructType}
+import org.apache.spark.sql.types.{DataType, FileType, Metadata, SqlObjectType, StructLike, StructType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils}
 import org.apache.spark.unsafe.types.CalendarInterval
 import org.apache.spark.util.ArrayImplicits._
@@ -416,6 +416,9 @@ case class UnresolvedGenerator(name: FunctionIdentifier, children: Seq[Expressio
  * call's owner (a relative persistent-catalog candidate stays relative until later resolution
  * qualifies it); later resolution binds to exactly it instead of re-walking the SQL PATH
  * (see [[FunctionResolution.selectRoutedSqlJsonDirectStarOwner]]).
+ *
+ * `isOrderingInArguments` is true if `orderingWithinGroup` comes from an ORDER BY in the argument
+ * list, as in `array_agg(x ORDER BY y)`, instead of from WITHIN GROUP (ORDER BY ...).
  */
 case class UnresolvedFunction(
     nameParts: Seq[String],
@@ -425,7 +428,8 @@ case class UnresolvedFunction(
     ignoreNulls: Option[Boolean] = None,
     orderingWithinGroup: Seq[SortOrder] = Seq.empty,
     isInternal: Boolean = false,
-    boundOwner: Option[Seq[String]] = None)
+    boundOwner: Option[Seq[String]] = None,
+    isOrderingInArguments: Boolean = false)
   extends Expression with Unevaluable {
   import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 
@@ -627,9 +631,9 @@ trait UnresolvedStarBase extends Star with Unevaluable {
       } else {
         attribute.get
       }
-      // This target resolved to an attribute in child. It must be a struct. Expand it.
+      // This target resolved to an attribute in child. It must be a struct or an OBJECT. Expand it.
       normalizedAttribute.dataType match {
-        case s: StructType => s.zipWithIndex.map {
+        case StructLike(fields) => fields.toImmutableArraySeq.zipWithIndex.map {
           case (f, i) =>
             val extract = GetStructField(normalizedAttribute, i)
             Alias(extract, f.name)()
@@ -745,13 +749,13 @@ case class UnresolvedStarExceptOrReplace(
     @scala.annotation.tailrec
     def getRootColumn(expr: Expression, nestedColumn: Seq[String] = Nil)
       : (NamedExpression, Seq[String]) = expr match {
-      // A field of a FILE is read through a GetStructField, but a FILE is not a struct whose
-      // fields can be removed.
-      case GetStructField(fileExpr, _, _) if fileExpr.dataType.isInstanceOf[FileType] =>
+      // A field of a FILE is read through a GetStructField, but a FILE is not a struct whose fields
+      // can be removed.
+      case GetStructField(fieldExpr, _, _) if fieldExpr.dataType.isInstanceOf[FileType] =>
         throw new AnalysisException(
           errorClass = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
           messageParameters = Map(
-            "columnName" -> fileExpr.sql, "dataType" -> toSQLType(fileExpr.dataType)))
+            "columnName" -> fieldExpr.sql, "dataType" -> toSQLType(fieldExpr.dataType)))
       case GetStructField(fieldExpr, _, Some(fieldName)) =>
         getRootColumn(fieldExpr, fieldName +: nestedColumn)
       case e: NamedExpression => e -> nestedColumn
@@ -823,8 +827,12 @@ case class UnresolvedStarExceptOrReplace(
     //            except). NOTE: this case isn't explicitly listed in the `collect` below since we
     //            'collect' columns which match the cases above and omit ones that fall into this
     //            remaining case.
-    def filterColumns(columns: Seq[NamedExpression], excepts: Seq[(NamedExpression, Seq[String])])
-      : Seq[NamedExpression] = {
+    // `insideObject` is whether this EXCEPT rebuilds an OBJECT that encloses the columns, at any
+    // depth. It is false for the columns that `o.* EXCEPT (n.x)` reads from the OBJECT `o`.
+    def filterColumns(
+        columns: Seq[NamedExpression],
+        excepts: Seq[(NamedExpression, Seq[String])],
+        insideObject: Boolean = false): Seq[NamedExpression] = {
       val groupedExcepts = groupByColumn(excepts)
       // map input columns while searching for the except entry corresponding to the current column
       columns.map(col => col -> groupedExcepts.get(col.toAttribute)).collect {
@@ -833,13 +841,16 @@ case class UnresolvedStarExceptOrReplace(
         // found a match but nestedExcepts has remaining excepts - recurse to rewrite the struct
         case (col, Some(nestedExcepts)) if nestedExcepts.forall(_.nonEmpty) =>
           val fields = col.dataType match {
-            case s: StructType => s.fields
+            case StructLike(fields) => fields
             // we shouldn't be here since we EXCEPT_NEXTED_COLUMN_INVALID_TYPE in getRootColumn
             // for this case - just throw internal error
             case _ => throw SparkException.internalError("Invalid column type")
           }
+          val isObject = col.dataType.isInstanceOf[SqlObjectType]
+          // The guard below protects the attributes of an OBJECT, so they keep their NOT NULL.
+          val source = if (isObject) KnownNotNull(col) else col
           val extractedFields = fields.zipWithIndex.map { case (f, i) =>
-            Alias(GetStructField(col, i), f.name)()
+            Alias(GetStructField(source, i), f.name)()
           }
           val newExcepts = nestedExcepts.map { nestedExcept =>
             // INVARIANT: we cannot have duplicate column names in nested columns, thus, this `head`
@@ -849,7 +860,8 @@ case class UnresolvedStarExceptOrReplace(
                   col.toAttribute -> nestedExcept.tail
               }.get
           }
-          val newFields = filterColumns(extractedFields.toImmutableArraySeq, newExcepts)
+          val newFields = filterColumns(
+            extractedFields.toImmutableArraySeq, newExcepts, insideObject || isObject)
           val newStruct = CreateStruct(newFields)
           // Dropping a nested field must not change the nullness of the enclosing struct.
           // CreateStruct is never nullable, so a NULL struct would otherwise be rebuilt as a
@@ -858,10 +870,25 @@ case class UnresolvedStarExceptOrReplace(
           // struct, which carries nothing from the input, so it is produced unconditionally.
           // TODO(SPARK-62637): guard a struct that grouping analytics later makes nullable.
           // TODO(SPARK-62638): let the optimizer see through the guard.
-          val newCol = if (col.nullable && newFields.nonEmpty) {
-            If(IsNull(col), Literal(null, newStruct.dataType), newStruct)
-          } else {
-            newStruct
+          val newCol = col.dataType match {
+            case _: SqlObjectType =>
+              // A NULL OBJECT stays NULL, also when no attribute is left, as in `object_delete`.
+              // A NOT NULL `col` also gets the guard, as ROLLUP can make it nullable later, unless
+              // it is inside an OBJECT that this EXCEPT rebuilds: the outermost rebuilt OBJECT is
+              // always guarded, and its guard covers this case.
+              val removed = newExcepts.collect { case (attribute, Nil) => attribute.exprId }.toSet
+              val keptMetadata = extractedFields.zip(fields).collect {
+                case (extracted, field) if !removed(extracted.exprId) => field.metadata
+              }
+              val guarded = if (insideObject && !col.nullable) {
+                newStruct
+              } else {
+                CaseWhen(Seq(IsNotNull(col) -> newStruct))
+              }
+              StructToObject(guarded, keptMetadata.toImmutableArraySeq)
+            case _ if col.nullable && newFields.nonEmpty =>
+              If(IsNull(col), Literal(null, newStruct.dataType), newStruct)
+            case _ => newStruct
           }
           Alias(newCol, col.name)()
         // if there are multiple nestedExcepts but one is empty we must have overlapping except
@@ -1374,7 +1401,60 @@ case class TempResolvedColumn(
   override protected def withNewChildInternal(newChild: Expression): Expression =
     copy(child = newChild)
   final override val nodePatterns: Seq[TreePattern] = Seq(TEMP_RESOLVED_COLUMN)
+
+  /**
+   * This column as it was created, before type coercion, and the expression hosting it then. Type
+   * coercion casts the expressions around the column for its type, but if
+   * `ResolveAggregateFunctions` marks it as tried, `ResolveReferences` can re-resolve the name to
+   * an expression of another type, e.g. a SELECT alias in HAVING, an outer reference or a session
+   * variable. `ResolveAggregateFunctions` then goes back to that expression, with the same columns
+   * marked as tried, so that type coercion runs again after they are re-resolved. Copies of the
+   * column, e.g. when type coercion changes its child, keep it. It is not a tree node tag, as tags
+   * are also copied to the expression that replaces the column.
+   *
+   * The record is taken when `resolveColWithAgg` creates the column, for `ResolveReferences` or,
+   * for HAVING over grouping sets, `ResolveGroupingAnalytics`, so going back undoes every rewrite
+   * of the expression made after that, not only type coercion. Each rule that can run between the
+   * record and the decision must run again, cheaply, on the expression the analyzer goes back to,
+   * or be handled or named here:
+   *  - A subquery that `ResolveSubquery` resolves after the record is carried into it, so that it
+   *    is not analyzed again, by a rule that runs directly after `ResolveSubquery`, before any
+   *    type coercion rule can cast the subquery for the column's type.
+   *  - Collation type coercion caches the collation context of each node in a tree node tag,
+   *    which copies of the column keep. Going back removes these tags, so the re-resolved name
+   *    gets its own context.
+   *  - `BindParameters` binds parameter markers only once, so nothing is recorded while the
+   *    expression holds one, which happens whenever the analyzer rather than the parser binds
+   *    them, e.g. under `spark.sql.legacy.parameterSubstitution.constantsOnly` or for the
+   *    deferred `OPEN ... USING` arguments of `parse_sql`'s cursor analysis.
+   *  - The record keeps the expression IDs of when it was taken. `DeduplicateRelations` can renew
+   *    them in between, e.g. for a subtree on both sides of a join, so going back takes the
+   *    current IDs from the copies of the columns and from the current expression, also for the
+   *    outer references inside the plans of its subqueries. When an attribute is still not
+   *    current, or the outer references inside a subquery's plan to attributes outside of it
+   *    don't match those of the current expression's subquery, the analyzer keeps the expression
+   *    after type coercion instead.
+   *  - The 'Resolve Optional References' batch replaces an optional reference to a missing column,
+   *    such as `x?`, with a NULL and runs the Resolution batch again. Going back brings the
+   *    reference back, so that batch replaces it again and runs the Resolution batch once more.
+   */
+  @transient private[analysis] var beforeTypeCoercion:
+    Option[TempResolvedColumnBeforeTypeCoercion] = None
+
+  override def copyTagsFrom(other: Expression): Unit = {
+    super.copyTagsFrom(other)
+    other match {
+      case t: TempResolvedColumn if beforeTypeCoercion.isEmpty =>
+        beforeTypeCoercion = t.beforeTypeCoercion
+      case _ =>
+    }
+  }
 }
+
+/** See `TempResolvedColumn.beforeTypeCoercion`. `column` is a node of `host`. */
+private[analysis] case class TempResolvedColumnBeforeTypeCoercion(
+    host: Expression,
+    column: TempResolvedColumn)
 
 /**
  * A place holder expression used in inverse distribution functions,

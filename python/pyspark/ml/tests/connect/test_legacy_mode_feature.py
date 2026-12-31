@@ -38,6 +38,7 @@ if should_test_connect:
     )
 
 
+@unittest.skip("pyspark.ml.connect is deprecated.")
 class FeatureTestsMixin:
     def test_max_abs_scaler(self):
         df1 = self.spark.createDataFrame(

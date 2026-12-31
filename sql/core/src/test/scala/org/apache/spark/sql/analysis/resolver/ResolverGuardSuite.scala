@@ -394,6 +394,33 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase with SqlScriptingTestUti
     }
   }
 
+  test("Row value comparisons") {
+    withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
+      withTable("t") {
+        sql("CREATE TABLE t (a INT, b INT) USING parquet")
+        checkResolverGuard("SELECT * FROM t WHERE (a, b) = (1, 2)")
+        checkResolverGuard("SELECT * FROM t WHERE (a, b) < (1, 2)")
+        checkResolverGuard("SELECT * FROM t WHERE (a, b) IS NULL")
+        // The fixed-point Analyzer reads a row that an aggregate groups by from its grouping
+        // expression, so the expressions an aggregate resolves are left to it.
+        val reason = Some("row value predicate resolved against an aggregate")
+        Seq(
+          "SELECT (a, b) = (1, 2), count(*) FROM t GROUP BY (a, b)",
+          "SELECT (a, b) IS NULL, count(*) FROM t GROUP BY (a, b)",
+          "SELECT count(*) FROM t GROUP BY (a, b) HAVING (a, b) < (1, 2)",
+          "SELECT count(*) FROM t GROUP BY (a, b) ORDER BY (a, b) <> (1, 2)",
+          "SELECT count(*) FROM t GROUP BY (a, b) HAVING count(*) > 0 ORDER BY (a, b) < (1, 2)"
+        ).foreach { query =>
+          checkResolverGuard(query, unsupportedReason = reason)
+        }
+      }
+    }
+    // A call that the parser did not emit for a row value is a non-builtin function.
+    checkResolverGuard(
+      "SELECT row_value_lt(1, 2, 3, 4)",
+      unsupportedReason = Some("non-builtin function"))
+  }
+
   test("UDF in a database with the same name as a built-in function") {
     withDatabase("upper") {
       sql("CREATE DATABASE IF NOT EXISTS upper")

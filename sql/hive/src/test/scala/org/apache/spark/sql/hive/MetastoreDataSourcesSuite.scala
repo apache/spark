@@ -931,13 +931,12 @@ class MetastoreDataSourcesSuite extends QueryTest
           createDF(10, 19).write.mode(SaveMode.Append).format("orc").
             saveAsTable("appendOrcToParquet")
         },
-        condition = "_LEGACY_ERROR_TEMP_1159",
+        condition = "TABLE_FORMAT_MISMATCH",
+        sqlState = "42KD7",
         parameters = Map(
-          "tableName" -> s"$SESSION_CATALOG_NAME.default.appendorctoparquet",
-          "existingProvider" -> "ParquetDataSourceV2",
-          "specifiedProvider" -> "OrcDataSourceV2"
-        )
-      )
+          "tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`appendorctoparquet`",
+          "specifiedFormat" -> "'orc'",
+          "existingFormat" -> "'parquet'"))
     }
 
     withTable("appendParquetToJson") {
@@ -947,13 +946,12 @@ class MetastoreDataSourcesSuite extends QueryTest
           createDF(10, 19).write.mode(SaveMode.Append).format("parquet")
             .saveAsTable("appendParquetToJson")
         },
-        condition = "_LEGACY_ERROR_TEMP_1159",
+        condition = "TABLE_FORMAT_MISMATCH",
+        sqlState = "42KD7",
         parameters = Map(
-          "tableName" -> s"$SESSION_CATALOG_NAME.default.appendparquettojson",
-          "existingProvider" -> "JsonDataSourceV2",
-          "specifiedProvider" -> "ParquetDataSourceV2"
-        )
-      )
+          "tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`appendparquettojson`",
+          "specifiedFormat" -> "'parquet'",
+          "existingFormat" -> "'json'"))
     }
 
     withTable("appendTextToJson") {
@@ -963,14 +961,12 @@ class MetastoreDataSourcesSuite extends QueryTest
           createDF(10, 19).write.mode(SaveMode.Append).format("text")
             .saveAsTable("appendTextToJson")
         },
-        condition = "_LEGACY_ERROR_TEMP_1159",
-        // The format of the existing table can be JsonDataSourceV2 or JsonFileFormat.
+        condition = "TABLE_FORMAT_MISMATCH",
+        sqlState = "42KD7",
         parameters = Map(
-          "tableName" -> s"$SESSION_CATALOG_NAME.default.appendtexttojson",
-          "existingProvider" -> "JsonDataSourceV2",
-          "specifiedProvider" -> "TextDataSourceV2"
-        )
-      )
+          "tableName" -> s"`$SESSION_CATALOG_NAME`.`default`.`appendtexttojson`",
+          "specifiedFormat" -> "'text'",
+          "existingFormat" -> "'json'"))
     }
   }
 
@@ -1238,8 +1234,18 @@ class MetastoreDataSourcesSuite extends QueryTest
           Seq((3, 4)).toDF("i", "k")
             .write.mode("append").saveAsTable("saveAsTable_mismatch_column_names")
         },
-        condition = "_LEGACY_ERROR_TEMP_1162",
-        parameters = Map("col" -> "j", "inputColumns" -> "i, k"))
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map("objectName" -> "`j`", "proposal" -> "`i`, `k`"),
+        sqlState = "42703")
+      // Each input column is suggested as one identifier part, even one with a backtick.
+      checkError(
+        exception = intercept[AnalysisException] {
+          Seq((3, 4)).toDF("i", "k`x")
+            .write.mode("append").saveAsTable("saveAsTable_mismatch_column_names")
+        },
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map("objectName" -> "`j`", "proposal" -> "`i`, `k``x`"),
+        sqlState = "42703")
     }
   }
 
@@ -1251,11 +1257,12 @@ class MetastoreDataSourcesSuite extends QueryTest
           Seq((3, 4, 5)).toDF("i", "j", "k")
             .write.mode("append").saveAsTable("saveAsTable_too_many_columns")
         },
-        condition = "_LEGACY_ERROR_TEMP_1161",
+        condition = "INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS",
+        sqlState = "21S01",
         parameters = Map(
-          "tableName" -> "spark_catalog.default.saveastable_too_many_columns",
-          "existingTableSchema" -> "struct<i:int,j:int>",
-          "querySchema" -> "struct<i:int,j:int,k:int>"))
+          "tableName" -> "`spark_catalog`.`default`.`saveastable_too_many_columns`",
+          "tableColumns" -> "`i`, `j`",
+          "dataColumns" -> "`i`, `j`, `k`"))
     }
   }
 
@@ -1437,11 +1444,12 @@ class MetastoreDataSourcesSuite extends QueryTest
         exception = intercept[AnalysisException] {
           Seq(4).toDF("j").write.mode("append").saveAsTable("saveAsTable_less_columns")
         },
-        condition = "_LEGACY_ERROR_TEMP_1161",
+        condition = "INSERT_COLUMN_ARITY_MISMATCH.NOT_ENOUGH_DATA_COLUMNS",
+        sqlState = "21S01",
         parameters = Map(
-          "tableName" -> "spark_catalog.default.saveastable_less_columns",
-          "existingTableSchema" -> "struct<i:int,j:int>",
-          "querySchema" -> "struct<j:int>"))
+          "tableName" -> "`spark_catalog`.`default`.`saveastable_less_columns`",
+          "tableColumns" -> "`i`, `j`",
+          "dataColumns" -> "`j`"))
     }
   }
 

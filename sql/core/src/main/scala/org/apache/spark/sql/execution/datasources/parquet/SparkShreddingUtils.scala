@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
 import org.apache.spark.sql.catalyst.expressions.variant._
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, ArrayData, DateTimeUtils, GenericArrayData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapBuilder, ArrayBasedMapData, ArrayData, DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution.RowToColumnConverter
 import org.apache.spark.sql.execution.datasources.VariantMetadata
@@ -35,6 +35,7 @@ import org.apache.spark.sql.types._
 import org.apache.spark.types.variant._
 import org.apache.spark.types.variant.VariantUtil.Type
 import org.apache.spark.unsafe.types._
+import org.apache.spark.util.collection.{KVArraySortDataFormat, Sorter}
 
 case class SparkShreddedRow(row: SpecializedGetters) extends ShreddingUtils.ShreddedRow {
   override def isNullAt(ordinal: Int): Boolean = row.isNullAt(ordinal)
@@ -225,7 +226,7 @@ object ParquetVariantReader {
   def apply(schema: VariantSchema, targetType: DataType, castArgs: VariantCastArgs,
             isTopLevelUnshredded: Boolean = false): ParquetVariantReader = targetType match {
     case _ if schema == null => new ParquetVariantReader(schema, targetType, castArgs)
-    case s: StructType => new StructReader(schema, s, castArgs)
+    case StructLike(fields) => new StructReader(schema, targetType, fields, castArgs)
     case a: ArrayType => new ArrayReader(schema, a, castArgs)
     case m@MapType(_: StringType, _, _) => new MapReader(schema, m, castArgs)
     case v: VariantType => new VariantReader(schema, v, castArgs, isTopLevelUnshredded)
@@ -236,25 +237,28 @@ object ParquetVariantReader {
   }
 }
 
-// Read Parquet variant values into a Spark struct type. It reads unshredded fields (fields that are
-// not in the typed object) from the `value`, and reads the shredded fields from the object
-// `typed_value`.
+// Read Parquet variant values into a Spark struct or object type. It reads unshredded fields
+// (fields that are not in the typed object) from the `value`, and reads the shredded fields from
+// the object `typed_value`.
 // `value` must not contain any shredded field according to the shredding spec, but this requirement
 // is not enforced. If `value` does contain a shredded field, no error will occur, and the field in
 // object `typed_value` will be the final result.
 private[this] final class StructReader(
-  schema: VariantSchema, targetType: StructType, castArgs: VariantCastArgs)
+  schema: VariantSchema,
+  targetType: DataType,
+  targetFields: Array[StructField],
+  castArgs: VariantCastArgs)
   extends ParquetVariantReader(schema, targetType, castArgs) {
-  // For each field in `targetType`, store the index of the field with the same name in object
+  // For each field in `targetFields`, store the index of the field with the same name in object
   // `typed_value`, or -1 if it doesn't exist in object `typed_value`.
-  private[this] val fieldInputIndices: Array[Int] = targetType.fields.map { f =>
+  private[this] val fieldInputIndices: Array[Int] = targetFields.map { f =>
     val inputIdx = if (schema.objectSchemaMap != null) schema.objectSchemaMap.get(f.name) else null
     if (inputIdx != null) inputIdx.intValue() else -1
   }
-  // For each field in `targetType`, store the reader from the corresponding field in object
+  // For each field in `targetFields`, store the reader from the corresponding field in object
   // `typed_value`, or null if it doesn't exist in object `typed_value`.
   private[this] val fieldReaders: Array[ParquetVariantReader] =
-    targetType.fields.zip(fieldInputIndices).map { case (f, inputIdx) =>
+    targetFields.zip(fieldInputIndices).map { case (f, inputIdx) =>
       if (inputIdx >= 0) {
         val fieldSchema = schema.objectSchema(inputIdx).schema
         ParquetVariantReader(fieldSchema, f.dataType, castArgs)
@@ -262,7 +266,7 @@ private[this] final class StructReader(
         null
       }
     }
-  // If all fields in `targetType` can be found in object `typed_value`, then the reader doesn't
+  // If all fields in `targetFields` can be found in object `typed_value`, then the reader doesn't
   // need to read from `value`.
   private[this] val needUnshreddedObject: Boolean = fieldInputIndices.exists(_ < 0)
 
@@ -290,8 +294,8 @@ private[this] final class StructReader(
           result.update(i, fieldReaders(i).read(fieldInput, topLevelMetadata))
         }
       } else if (unshreddedObject != null) {
-        val fieldName = targetType.fields(i).name
-        val fieldType = targetType.fields(i).dataType
+        val fieldName = targetFields(i).name
+        val fieldType = targetFields(i).dataType
         val unshreddedField = unshreddedObject.getFieldByKey(fieldName)
         if (unshreddedField != null) {
           result.update(i, VariantGet.cast(unshreddedField, fieldType, castArgs))
@@ -354,6 +358,27 @@ private[this] final class MapReader(
   } else {
     null
   }
+  // A key collation without binary equality can make two field names equal, and the map then
+  // applies `spark.sql.mapKeyDedupPolicy`, see `VariantGet.buildMap`. Its LAST_WIN keeps the first
+  // of the keys, so the fields go in the order of the variant object, sorted by name, as for a
+  // cast after a scan that reads the whole variant. As the scan does not defer a duplicate key
+  // error, `PushVariantIntoScan` does not push a strict cast to such a map when it defers cast
+  // errors.
+  private[this] val sortFields =
+    VariantGet.deduplicatesMapKeys(targetType, castArgs.allowDuplicateMapKeys)
+  // Such a map is built with one builder for every row, as `from` leaves it fresh also when it
+  // fails, and its fields are sorted as an array of name and value pairs.
+  private[this] val mapBuilder = if (sortFields) {
+    new ArrayBasedMapBuilder(targetType.keyType, targetType.valueType)
+  } else {
+    null
+  }
+  private[this] val fieldSorter = if (sortFields) {
+    new Sorter(new KVArraySortDataFormat[UTF8String, AnyRef])
+  } else {
+    null
+  }
+  private[this] val fieldNameOrder: java.util.Comparator[UTF8String] = _.binaryCompare(_)
 
   override def readFromTyped(row: InternalRow, topLevelMetadata: Array[Byte]): Any = {
     if (schema.objectSchema == null) return invalidCast(row, topLevelMetadata)
@@ -394,12 +419,32 @@ private[this] final class MapReader(
       mapLength += 1
       i += 1
     }
-    // Need to shrink the arrays if there are missing shredded fields.
-    if (mapLength < keyArray.length) {
-      keyArray = keyArray.slice(0, mapLength)
-      valueArray = valueArray.slice(0, mapLength)
+    if (sortFields) {
+      val fields = new Array[AnyRef](2 * mapLength)
+      i = 0
+      while (i < mapLength) {
+        fields(2 * i) = keyArray(i)
+        fields(2 * i + 1) = valueArray(i).asInstanceOf[AnyRef]
+        i += 1
+      }
+      fieldSorter.sort(fields, 0, mapLength, fieldNameOrder)
+      val sortedKeys = new Array[UTF8String](mapLength)
+      val sortedValues = new Array[Any](mapLength)
+      i = 0
+      while (i < mapLength) {
+        sortedKeys(i) = fields(2 * i).asInstanceOf[UTF8String]
+        sortedValues(i) = fields(2 * i + 1)
+        i += 1
+      }
+      VariantGet.buildMap(sortedKeys, sortedValues, mapBuilder, castArgs)
+    } else {
+      if (mapLength < keyArray.length) {
+        // Need to shrink the arrays if there are missing shredded fields.
+        keyArray = keyArray.slice(0, mapLength)
+        valueArray = valueArray.slice(0, mapLength)
+      }
+      ArrayBasedMapData(keyArray, valueArray)
     }
-    ArrayBasedMapData(keyArray, valueArray)
   }
 }
 
@@ -779,7 +824,8 @@ case object SparkShreddingUtils {
             val reader = ParquetVariantReader(schema, f.dataType, VariantCastArgs(
               metadata.failOnError,
               Some(metadata.timeZoneId),
-              DateTimeUtils.getZoneId(metadata.timeZoneId)),
+              DateTimeUtils.getZoneId(metadata.timeZoneId),
+              metadata.allowDuplicateMapKeys),
               isTopLevelUnshredded = schemaPath.isEmpty && inputSchema.isUnshredded)
             val castErrorOrdinal = companionIdxByDataName.getOrElse(f.name, -1)
             if (castErrorOrdinal >= 0) {

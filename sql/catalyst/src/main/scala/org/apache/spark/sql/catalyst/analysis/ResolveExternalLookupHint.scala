@@ -43,7 +43,8 @@ import org.apache.spark.util.Utils
  *    with relation names marks each named relation.
  *  - A cache option is a string of the form `key=value`, such as `'cache_ttl=5s'`. It overrides a
  *    `spark.sql.join.externalLookup.cache.*` configuration for the joins that the hint marks. The
- *    marker keeps only the options that the hint sets.
+ *    marker keeps only the options that the hint sets. A `cache_ttl` value without a unit is in
+ *    milliseconds, and one with a unit must be a whole number of milliseconds.
  *
  * When external lookup joins are disabled, the hint is removed with a warning, and its parameters
  * are not checked.
@@ -55,9 +56,6 @@ object ResolveExternalLookupHint extends Rule[LogicalPlan] with QueryErrorsBase 
   private val CACHE_TTL_OPTION = "cache_ttl"
   private val SUPPORTED_OPTIONS =
     Set(CACHE_ENABLED_OPTION, CACHE_MAX_BYTES_OPTION, CACHE_TTL_OPTION)
-  private val POSITIVE_SIZE = "a positive size, such as 64k, 16m, or 1g"
-  private val NON_NEGATIVE_DURATION =
-    "a non-negative duration, such as 500ms, 5s, or 10m; a number without a unit is in milliseconds"
 
   override def apply(plan: LogicalPlan): LogicalPlan =
     plan.resolveOperatorsUpWithPruning(_.containsPattern(UNRESOLVED_HINT), ruleId) {
@@ -93,8 +91,7 @@ object ResolveExternalLookupHint extends Rule[LogicalPlan] with QueryErrorsBase 
       case attr: UnresolvedAttribute =>
         relationNames += attr.nameParts
       case other =>
-        throw QueryCompilationErrors.invalidExternalLookupHintError(
-          "UNSUPPORTED_PARAMETER", Map("parameter" -> toSQLExpr(other)))
+        throw QueryCompilationErrors.externalLookupHintParameterError(toSQLExpr(other))
     }
     if (relationNames.isEmpty) {
       ExternalLookupHint(child, cacheOptions)
@@ -139,8 +136,8 @@ object ResolveExternalLookupHint extends Rule[LogicalPlan] with QueryErrorsBase 
       // As with join strategy hints, a name may be repeated.
       val missing = relationNames.distinct.filterNot(matched.contains)
       if (missing.nonEmpty) {
-        throw QueryCompilationErrors.invalidExternalLookupHintError(
-          "RELATION_NOT_FOUND", Map("relations" -> missing.map(toSQLId).mkString(", ")))
+        throw QueryCompilationErrors.externalLookupHintRelationNotFoundError(
+          missing.map(toSQLId).mkString(", "))
       }
       rewritten
     }
@@ -155,6 +152,10 @@ object ResolveExternalLookupHint extends Rule[LogicalPlan] with QueryErrorsBase 
       throw QueryCompilationErrors.invalidExternalLookupOptionError(option, "INVALID_OPTION_FORMAT")
     }
     val name = option.substring(0, separator).trim.toLowerCase(Locale.ROOT)
+    // A blank name, as in ' =5s', is the wrong form too, as '=5s' is, not an unsupported option.
+    if (name.isEmpty) {
+      throw QueryCompilationErrors.invalidExternalLookupOptionError(option, "INVALID_OPTION_FORMAT")
+    }
     val value = option.substring(separator + 1).trim
     if (!SUPPORTED_OPTIONS.contains(name)) {
       throw QueryCompilationErrors.invalidExternalLookupOptionError(
@@ -171,7 +172,7 @@ object ResolveExternalLookupHint extends Rule[LogicalPlan] with QueryErrorsBase 
         value.toLowerCase(Locale.ROOT) match {
           case "true" => cacheOptions.copy(enabled = Some(true))
           case "false" => cacheOptions.copy(enabled = Some(false))
-          case _ => invalidOptionValue(CACHE_ENABLED_OPTION, "true or false")
+          case _ => invalidOptionValue(CACHE_ENABLED_OPTION, "BOOLEAN")
         }
       case CACHE_MAX_BYTES_OPTION =>
         cacheOptions.copy(maxBytes = Some(parsePositiveSize(CACHE_MAX_BYTES_OPTION, value)))
@@ -181,13 +182,23 @@ object ResolveExternalLookupHint extends Rule[LogicalPlan] with QueryErrorsBase 
     }
   }
 
+  /**
+   * The options that `options` sets, by the names that [[parseOption]] reads, with their values.
+   * ExternalLookupJoinEligibility.overriddenCacheOptions compares them across hints.
+   */
+  private[analysis] def setOptions(options: ExternalLookupHintCacheOptions): Seq[(String, Any)] =
+    Seq(
+      CACHE_ENABLED_OPTION -> options.enabled,
+      CACHE_MAX_BYTES_OPTION -> options.maxBytes,
+      CACHE_TTL_OPTION -> options.ttlMillis).collect { case (name, Some(value)) => name -> value }
+
   private def parsePositiveSize(optionName: String, value: String): Long = {
     val parsed = try {
       Utils.byteStringAsBytes(value)
     } catch {
-      case NonFatal(_) => invalidOptionValue(optionName, POSITIVE_SIZE)
+      case NonFatal(_) => invalidOptionValue(optionName, "SIZE")
     }
-    if (parsed <= 0) invalidOptionValue(optionName, POSITIVE_SIZE)
+    if (parsed <= 0) invalidOptionValue(optionName, "SIZE")
     parsed
   }
 
@@ -195,14 +206,18 @@ object ResolveExternalLookupHint extends Rule[LogicalPlan] with QueryErrorsBase 
     val parsed = try {
       Utils.timeStringAsMs(value)
     } catch {
-      case NonFatal(_) => invalidOptionValue(optionName, NON_NEGATIVE_DURATION)
+      case NonFatal(_) => invalidOptionValue(optionName, "DURATION")
     }
-    if (parsed < 0) invalidOptionValue(optionName, NON_NEGATIVE_DURATION)
+    // timeStringAsMs drops a part below a millisecond, so 250us would read as 0, which turns
+    // expiry off. The spark.sql.join.externalLookup.cache.ttl configuration does the same check.
+    if (parsed < 0 || !SQLConf.isWholeMillis(value)) {
+      invalidOptionValue(optionName, "DURATION")
+    }
     parsed
   }
 
-  private def invalidOptionValue(optionName: String, expected: String): Nothing = {
-    throw QueryCompilationErrors.invalidExternalLookupOptionError(
-      optionName, "INVALID_OPTION_VALUE", Map("expected" -> expected))
+  /** Raises the error for an invalid value of `optionName`, with the subclass `errorSubClass`. */
+  private def invalidOptionValue(optionName: String, errorSubClass: String): Nothing = {
+    throw QueryCompilationErrors.invalidExternalLookupOptionValueError(optionName, errorSubClass)
   }
 }

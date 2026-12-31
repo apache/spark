@@ -18,8 +18,9 @@ package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis._
-import org.apache.spark.sql.catalyst.expressions.{AliasHelper, CommonExpressionDef, EvalHelper, Expression, Generator, LeafExpression, Literal, OuterReference, ScalarSubquery, SubqueryExpression, Unevaluable, WindowExpression, WindowFunction}
+import org.apache.spark.sql.catalyst.expressions.{AliasHelper, Cast, CommonExpressionDef, EvalHelper, Expression, Generator, LeafExpression, Literal, OuterReference, ScalarSubquery, SubqueryExpression, Unevaluable, WindowExpression, WindowFunction}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction}
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.EvalInlineTables
 import org.apache.spark.sql.catalyst.plans.logical.{Expand, LogicalPlan, OneRowRelation}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
@@ -40,7 +41,7 @@ import org.apache.spark.sql.types.{StringHelper, StringType, StructField, Struct
  * an [[Expand]] over a [[OneRowRelation]] instead, with one projection per row.
  */
 object EvaluateUnresolvedInlineTable extends SQLConfHelper
-  with AliasHelper with EvalHelper with CastSupport {
+  with AliasHelper with EvalHelper {
 
   def evaluate(
       plan: UnresolvedInlineTable,
@@ -102,16 +103,18 @@ object EvaluateUnresolvedInlineTable extends SQLConfHelper
   /**
    * Returns whether the expression can be evaluated during the analysis phase: it must be
    * foldable, or contain CURRENT_LIKE expressions, which are replaced by literals at the end of
-   * the analysis phase, but no subqueries, which can only be evaluated when the query runs.
+   * the analysis phase, but no subqueries, which can only be evaluated when the query runs, and
+   * no read of a file, which the tasks do.
    * Inline tables with only such expressions are evaluated during analysis. If
    * [[SQLConf.INLINE_TABLE_NON_FOLDABLE_EXPRESSIONS_ENABLED]] is true, the expressions with
    * CURRENT_LIKE expressions must also be deterministic, because a [[ResolvedInlineTable]] cannot
    * contain nondeterministic expressions.
    */
   private def canEvalDuringAnalysis(e: Expression): Boolean =
-    (e.containsPattern(CURRENT_LIKE) && !SubqueryExpression.hasSubquery(e) &&
-      (e.deterministic || !runtimeEvaluationEnabled)) ||
-      (e.resolved && trimAliases(prepareForEval(e)).foldable)
+    !LoadFileContent.readsFile(e) &&
+      ((e.containsPattern(CURRENT_LIKE) && !SubqueryExpression.hasSubquery(e) &&
+        (e.deterministic || !runtimeEvaluationEnabled)) ||
+        (e.resolved && trimAliases(prepareForEval(e)).foldable))
 
   /**
    * Returns whether the expression is a constant, which is evaluated during the analysis phase
@@ -222,7 +225,7 @@ object EvaluateUnresolvedInlineTable extends SQLConfHelper
         case expr if DataTypeUtils.sameType(expr.dataType, tpe) =>
           expr
         case expr =>
-          cast(expr, tpe)
+          Cast.toCommonType(expr, tpe, Some(conf.sessionLocalTimeZone))
       }
       (StructField(name, tpe, nullable = column.exists(_.nullable)), newColumn)
     }.unzip

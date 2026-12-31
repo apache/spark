@@ -27,13 +27,11 @@ import org.apache.spark.api.python.ChainedPythonFunctions
 import org.apache.spark.internal.config.Python.PYTHON_UDF_PIPELINED_EXECUTION
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.RowToColumnConverter
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.python.EvalPythonExec.ArgumentMetadata
 import org.apache.spark.sql.execution.vectorized.{OnHeapColumnVector, WritableColumnVector}
 import org.apache.spark.sql.types.{DataType, StructField, StructType, UserDefinedType}
-import org.apache.spark.sql.types.DataType.equalsIgnoreCompatibleCollation
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.{CompletionIterator, Utils}
 
@@ -379,10 +377,7 @@ private[python] class ColumnarArrowEvalPythonEvaluatorFactory(
         outputTypes: Seq[DataType]): Unit = {
       val actual = (0 until batch.numCols()).map(
         i => batch.column(i).dataType())
-      if (!equalsIgnoreCompatibleCollation(outputTypes, actual)) {
-        throw QueryExecutionErrors.arrowDataTypeMismatchError(
-          "pandas_udf()", outputTypes, actual)
-      }
+      PythonArrowOutput.checkOutputTypes("pandas_udf()", outputTypes, actual)
     }
   }
 }

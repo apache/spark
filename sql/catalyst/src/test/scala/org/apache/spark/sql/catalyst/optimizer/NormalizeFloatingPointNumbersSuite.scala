@@ -19,11 +19,11 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{ArrayDistinct, ArrayExcept, ArrayIntersect, ArraysOverlap, ArrayUnion, CaseWhen, Cast, EvalMode, If, IsNull, KnownFloatingPointNormalized, Literal, RaiseError}
+import org.apache.spark.sql.catalyst.expressions.{ArrayDistinct, ArrayExcept, ArrayIntersect, ArraysOverlap, ArrayUnion, AttributeReference, CaseWhen, Cast, CreateNamedStruct, CreateObjectValue, CreateSqlObject, EvalMode, GetStructField, If, IsNull, KnownFloatingPointNormalized, Literal, RaiseError}
 import org.apache.spark.sql.catalyst.plans.{LeftAnti, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
-import org.apache.spark.sql.types.DoubleType
+import org.apache.spark.sql.types.{DoubleType, IntegerType, SqlObjectType, StructField, StructType}
 
 class NormalizeFloatingPointNumbersSuite extends PlanTest {
 
@@ -173,6 +173,34 @@ class NormalizeFloatingPointNumbersSuite extends PlanTest {
       .as("nestedExpr").toAttribute
     val normalizedExpr = NormalizeFloatingNumbers.normalize(nestedExpr)
     assert(nestedExpr.dataType == normalizedExpr.dataType)
+  }
+
+  test("SPARK-62162: normalize the attributes of an OBJECT") {
+    val d = AttributeReference("d", DoubleType)()
+    val objectType = SqlObjectType(Array(
+      StructField("d", DoubleType, nullable = false), StructField("i", IntegerType)))
+    Seq(true, false).foreach { nullable =>
+      val o = AttributeReference("o", objectType, nullable)()
+      val normalized = NormalizeFloatingNumbers.normalize(o)
+      assert(normalized.dataType == objectType)
+      assert(normalized.nullable == nullable)
+      assert(normalized.collect { case n: NormalizeNaNAndZero => n.child } ==
+        Seq(GetStructField(o, 0)))
+      assert(NormalizeFloatingNumbers.normalize(normalized) eq normalized)
+    }
+    // The attributes of a constructor are normalized in place, and its type stays the same, also
+    // when normalizing a nullable struct makes the fields of that struct nullable.
+    val s = AttributeReference("s", new StructType().add("d", DoubleType, nullable = false))()
+    val constructor = CreateSqlObject(Seq(Literal("d"), d, Literal("s"), s))
+    val normalized = NormalizeFloatingNumbers.normalize(constructor)
+    assert(normalized == KnownFloatingPointNormalized(CreateObjectValue(
+      CreateNamedStruct(constructor.children.map(NormalizeFloatingNumbers.normalize)),
+      constructor.dataType)))
+    assert(normalized.dataType == constructor.dataType)
+    assert(NormalizeFloatingNumbers.normalize(s).dataType != s.dataType)
+    assert(NormalizeFloatingNumbers.normalize(normalized) eq normalized)
+    assert(NormalizeFloatingNumbers.normalize(CreateObjectValue(
+      CreateNamedStruct(constructor.children), constructor.dataType)) == normalized)
   }
 
   test("SPARK-59602: array set operations are not normalized by a plan rewrite") {

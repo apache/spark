@@ -75,9 +75,10 @@ class StreamingShuffleServerHandler(
       message: ByteBuffer,
       callback: RpcResponseCallback): Unit = {
     var buf: ByteBuf = null
+    var shuffleMessage: StreamingShuffleMessage = null
     try {
       buf = Unpooled.wrappedBuffer(message)
-      val shuffleMessage = StreamingShuffleMessage.decode(buf)
+      shuffleMessage = StreamingShuffleMessage.decode(buf)
 
       shuffleMessage match {
         case creditControlMessage: CreditControlMessage =>
@@ -112,6 +113,9 @@ class StreamingShuffleServerHandler(
           log"shuffle reader, after a message on it failed: ${MDC(LogKeys.ERROR, ex)}")
         client.getChannel.close()
     } finally {
+      if (shuffleMessage != null) {
+        shuffleMessage.release()
+      }
       if (buf != null) {
         buf.release()
       }

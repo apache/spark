@@ -1439,6 +1439,43 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     assert(sortedValues(ascending = false) == values.sorted.reverse)
   }
 
+  test("disk spill write time is aggregated across heartbeats and task completion") {
+    val listener = new AppStatusListener(store, conf, true)
+    val stage = new StageInfo(0, 0, "stage", 3, Nil, Nil, "details",
+      resourceProfileId = ResourceProfile.DEFAULT_RESOURCE_PROFILE_ID)
+    listener.onStageSubmitted(SparkListenerStageSubmitted(stage))
+    val tasks = createTasks(3, Array("1", "2"))
+    val times = Seq(300L, 100L, 200L)
+    tasks.zip(times).foreach { case (task, nanos) =>
+      listener.onTaskStart(SparkListenerTaskStart(0, 0, task))
+      val accum = new AccumulableInfo(1L, Some(InternalAccumulator.DISK_SPILL_WRITE_TIME),
+        Some(nanos / 2), None, true, false, None)
+      listener.onExecutorMetricsUpdate(SparkListenerExecutorMetricsUpdate(
+        task.executorId, Seq((task.taskId, 0, 0, Seq(accum)))))
+      check[TaskDataWrapper](task.taskId) { wrapper =>
+        assert(wrapper.toApi.taskMetrics.get.diskSpillWriteTime === nanos / 2)
+      }
+
+      val metrics = TaskMetrics.empty
+      metrics.incDiskSpillWriteTime(nanos)
+      time += 1
+      task.markFinished(TaskState.FINISHED, time)
+      listener.onTaskEnd(SparkListenerTaskEnd(0, 0, "taskType", Success, task,
+        new ExecutorMetrics, metrics))
+    }
+
+    val data = new AppStatusStore(store).stageAttempt(0, 0, details = true,
+      withSummaries = true, unsortedQuantiles = Array(0.0, 0.5, 1.0))._1
+    assert(data.diskSpillWriteTime === times.sum)
+    tasks.zip(times).foreach { case (task, nanos) =>
+      assert(data.tasks.get(task.taskId).taskMetrics.get.diskSpillWriteTime === nanos)
+    }
+    assert(data.executorSummary.get(tasks.head.executorId).diskSpillWriteTime === 500L)
+    assert(data.executorSummary.get(tasks(1).executorId).diskSpillWriteTime === 100L)
+    assert(data.taskMetricsDistributions.get.diskSpillWriteTime === Seq(100.0, 200.0, 300.0))
+    assert(data.executorMetricsDistributions.get.diskSpillWriteTime === Seq(100.0, 500.0, 500.0))
+  }
+
   test("SPARK-24415: update metrics for tasks that finish late") {
     val listener = new AppStatusListener(store, conf, true)
 

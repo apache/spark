@@ -17,13 +17,14 @@
 
 import itertools
 import os
+import re
 import subprocess
 from argparse import ArgumentTypeError
 from collections.abc import Sequence
+from graphlib import TopologicalSorter
 
 from sparktestsupport import modules
 from sparktestsupport.shellutils import run_cmd
-from sparktestsupport.toposort import toposort_flatten
 
 # -------------------------------------------------------------------------------------------------
 # Functions for traversing module dependency graph
@@ -33,11 +34,11 @@ from sparktestsupport.toposort import toposort_flatten
 def determine_modules_for_files(filenames):
     """
     Given a list of filenames, return the set of modules that contain those files.
-    If a file is not associated with a more specific submodule, then this method will consider that
+    If a file is not explicitly associated with any module, then this method will consider that
     file to belong to the 'root' module.
 
     >>> sorted(x.name for x in determine_modules_for_files(["python/pyspark/a.py", "sql/core/foo"]))
-    ['pyspark-core', 'pyspark-periodic', 'sql']
+    ['lint-python', 'pyspark-core', 'pyspark-periodic', 'sql']
     >>> [x.name for x in determine_modules_for_files(["file_not_matched_by_any_subproject"])]
     ['root']
     >>> [x.name for x in determine_modules_for_files(["python/README.md"])]
@@ -118,9 +119,16 @@ def determine_modules_to_test(changed_modules, deduplicated=True):
     # If we need to run all of the tests, then we should short-circuit and return 'root'
     if modules.root in modules_to_test:
         return [modules.root]
-    return toposort_flatten(
-        {m: set(m.dependencies).intersection(modules_to_test) for m in modules_to_test}, sort=True
+    sorter = TopologicalSorter(
+        {m: set(m.dependencies).intersection(modules_to_test) for m in modules_to_test}
     )
+    sorter.prepare()
+    ordered_modules = []
+    while sorter.is_active():
+        ready = sorted(sorter.get_ready())
+        ordered_modules.extend(ready)
+        sorter.done(*ready)
+    return ordered_modules
 
 
 def parse_test_modules(value: str) -> list[modules.Module]:
@@ -147,6 +155,34 @@ def parse_test_modules(value: str) -> list[modules.Module]:
             f"unrecognized module(s): {unknown_str}. Supported modules: {supported_str}"
         )
     return [by_name[name] for name in names]
+
+
+_MAX_TEST_SHARD = 100
+
+
+def parse_test_shard(value: str) -> str:
+    """
+    Validate and normalize a ``--shard`` value of the form ``i/n`` (1-indexed).
+
+    ``ArgumentTypeError`` is raised unless ``i`` and ``n`` are positive integers
+    without leading zeros and ``1 <= i <= n <= 100``.
+
+    >>> parse_test_shard(" 2/5 ")
+    '2/5'
+    """
+    err = f"invalid shard {value!r}: expected 'i/n' with 1 <= i <= n <= {_MAX_TEST_SHARD}"
+    cleaned = value.strip()
+    match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", cleaned)
+    if not match:
+        raise ArgumentTypeError(err)
+    index_str, total_str = match.group(1), match.group(2)
+    max_digits = len(str(_MAX_TEST_SHARD))
+    if len(index_str) > max_digits or len(total_str) > max_digits:
+        raise ArgumentTypeError(err)
+    index, total = int(index_str), int(total_str)
+    if index > total or total > _MAX_TEST_SHARD:
+        raise ArgumentTypeError(err)
+    return f"{index}/{total}"
 
 
 def determine_shell_script_test_goals(

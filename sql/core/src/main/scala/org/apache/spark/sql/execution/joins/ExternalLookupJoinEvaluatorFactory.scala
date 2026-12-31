@@ -26,8 +26,7 @@ import scala.collection.mutable
 import com.google.common.base.Ticker
 import com.google.common.cache.{Cache, CacheBuilder, Weigher}
 
-import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory, SparkException,
-  SparkIllegalStateException, TaskContext}
+import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory, TaskContext}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression,
   GenericInternalRow, JoinedRow, Predicate, SpecializedGetters, UnsafeProjection, UnsafeRow}
@@ -57,6 +56,9 @@ import org.apache.spark.util.Utils
  * cache enabled, a key whose complete result an earlier request of the same input partition
  * returned is served from the cache, within the cache's bounds; otherwise a key repeated in a
  * later batch is requested again.
+ *
+ * A batch also ends once the copies of its stream rows reach `maxBatchBytes`, with the row that
+ * reaches the limit, so it always has at least one row. It can exceed the limit by that one row.
  *
  * Spark does not trust the connector with the selected lookup predicates: it evaluates
  * `lookupKeyCheck` on every row that the connector returns, against the request row that the row
@@ -92,8 +94,10 @@ class ExternalLookupJoinEvaluatorFactory(
     readerMetrics: ExternalLookupReaderMetrics)
   extends PartitionEvaluatorFactory[InternalRow, InternalRow] {
 
-  require(lookupParameters.length == nullSafeParameters.length,
-    "Every external lookup parameter must define its null semantics")
+  if (lookupParameters.length != nullSafeParameters.length) {
+    throw QueryExecutionErrors.externalLookupNullSemanticsMismatchError(
+      lookupParameters.length, nullSafeParameters.length)
+  }
 
   // Any row that a key returns gives a left semi or left anti join whose residual condition reads
   // no lookup column the same answer, so its cache keeps one row per key, and an empty entry for a
@@ -133,9 +137,7 @@ class ExternalLookupJoinEvaluatorFactory(
     override def next(): InternalRow = {
       tryAdvance()
       if (!batch.hasNext) {
-        throw new SparkIllegalStateException(
-          errorClass = "INTERNAL_ERROR",
-          messageParameters = Map("message" -> "External lookup join exhausted"))
+        throw QueryExecutionErrors.externalLookupJoinOutputExhaustedError()
       }
       batch.next()
     }
@@ -366,7 +368,7 @@ class ExternalLookupJoinEvaluatorFactory(
 
     override def next(): InternalRow = {
       tryFillPending()
-      if (pending.isEmpty) throw new NoSuchElementException("external lookup result")
+      if (pending.isEmpty) throw QueryExecutionErrors.externalLookupJoinOutputExhaustedError()
       val (index, lookupRow) = pending.dequeue()
       joinOutput.project(rows(index), lookupRow)
     }
@@ -441,9 +443,7 @@ class ExternalLookupJoinEvaluatorFactory(
     private def requestedEntry(ordinal: Int): KeyEntry = {
       if (ordinal < 0 || ordinal >= keyEntries.length) {
         throw QueryExecutionErrors.invalidDataSourceExternalLookupError(
-          tableName,
-          "INVALID_INPUT_ORDINAL",
-          Map("ordinal" -> ordinal.toString, "numParameterRows" -> keyEntries.length.toString))
+          tableName, "INVALID_INPUT_ORDINAL", Map("ordinal" -> ordinal.toString))
       }
       keyEntries(ordinal)
     }
@@ -589,8 +589,12 @@ class ExternalLookupJoinEvaluatorFactory(
   /** The cursor of a batch that sends no request, or whose cursor is finished. */
   private object EmptyLookupCursor extends ExternalLookupResultCursor {
     override def next(): Boolean = false
-    override def inputOrdinal(): Int = throw new NoSuchElementException("external lookup result")
-    override def get(): InternalRow = throw new NoSuchElementException("external lookup result")
+    // ExternalLookupResultCursor leaves calls outside its valid window unspecified; this cursor
+    // throws a NoSuchElementException, as Iterator.next() does past the end.
+    override def inputOrdinal(): Int =
+      throw QueryExecutionErrors.externalLookupCursorExhaustedError()
+    override def get(): InternalRow =
+      throw QueryExecutionErrors.externalLookupCursorExhaustedError()
     override def close(): Unit = {}
   }
 
@@ -864,7 +868,7 @@ class ExternalLookupJoinEvaluatorFactory(
 
     /** Fails once the reader is closed, before any further connector call. */
     def ensureOpen(): Unit = if (closed.get()) {
-      throw SparkException.internalError("External lookup reader used after it was closed")
+      throw QueryExecutionErrors.externalLookupReaderClosedError()
     }
 
     def isClosed: Boolean = closed.get()
@@ -958,7 +962,9 @@ private class TaskLookupReaders(customMetrics: Map[String, SQLMetric]) {
         closedMetrics.update(
           metric.name(), closedMetrics.get(metric.name()).fold(metric)(_.mergeWith(metric)))
       }
-      openReaders -= reader
+      // By identity: two readers can be equal and still own separate resources.
+      val index = openReaders.indexWhere(_ eq reader)
+      if (index >= 0) openReaders.remove(index)
     }
     report()
   }
@@ -966,16 +972,24 @@ private class TaskLookupReaders(customMetrics: Map[String, SQLMetric]) {
   /**
    * Sets the connector metrics to the merged values of the task's readers. The readers are called
    * outside the lock, so a close never waits for a metrics read in progress, as in
-   * `DataSourceRDD`.
+   * `DataSourceRDD`. The values of a reader that closed meanwhile are dropped, as `closing` has
+   * kept its final values. They are set under the lock, so a report that read a reader before it
+   * closed cannot overwrite the final values that its close reported.
    */
   def report(): Unit = {
-    val currentValues = synchronized(openReaders.toList).flatMap(_.currentMetricsValues())
-    synchronized(currentValues ++ closedMetrics.values)
-      .groupMapReduce(_.name())(identity)(_.mergeWith(_))
-      .values
-      .foreach { metric =>
-        customMetrics.get(ExternalLookupJoinExec.sourceMetricKey(metric.name()))
-          .foreach(_.set(metric.value()))
-      }
+    val currentValues = synchronized(openReaders.toList).map { reader =>
+      reader -> reader.currentMetricsValues()
+    }
+    synchronized {
+      (currentValues.collect {
+        case (reader, values) if openReaders.exists(_ eq reader) => values
+      }.flatten ++ closedMetrics.values)
+        .groupMapReduce(_.name())(identity)(_.mergeWith(_))
+        .values
+        .foreach { metric =>
+          customMetrics.get(ExternalLookupJoinExec.sourceMetricKey(metric.name()))
+            .foreach(_.set(metric.value()))
+        }
+    }
   }
 }

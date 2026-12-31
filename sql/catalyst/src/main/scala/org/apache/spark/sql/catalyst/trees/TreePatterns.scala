@@ -40,7 +40,9 @@ object TreePattern extends Enumeration  {
   val COALESCE: Value = Value
   val COMMON_EXPR_REF: Value = Value
   val CONCAT: Value = Value
+  val COPY_FILE: Value = Value
   val COUNT: Value = Value
+  val CREATE_FILE: Value = Value
   val CREATE_MAP: Value = Value
   val CREATE_NAMED_STRUCT: Value = Value
   val CURRENT_LIKE: Value = Value
@@ -61,6 +63,7 @@ object TreePattern extends Enumeration  {
   val IF: Value = Value
   val IN: Value = Value
   val IN_SUBQUERY: Value = Value
+  val INFERRED_FILTER: Value = Value
   val INSET: Value = Value
   val INVOKE: Value = Value
   val JSON_TO_STRUCT: Value = Value
@@ -72,6 +75,7 @@ object TreePattern extends Enumeration  {
   val LIKE_FAMLIY: Value = Value
   val LIST_SUBQUERY: Value = Value
   val LITERAL: Value = Value
+  val LOAD_FILE_CONTENT: Value = Value
   val MAP_FROM_ARRAYS: Value = Value
   val MAP_FROM_ENTRIES: Value = Value
   val MAP_OBJECTS: Value = Value
@@ -94,6 +98,8 @@ object TreePattern extends Enumeration  {
   val REGEXP_EXTRACT_FAMILY: Value = Value
   val REGEXP_REPLACE: Value = Value
   val RESOLVED_STAR: Value = Value
+  val RLIKE: Value = Value
+  val ROW_VALUE_PREDICATE: Value = Value
   val RUNTIME_REPLACEABLE: Value = Value
   val SEMI_STRUCTURED_EXTRACT: Value = Value
   val SCALAR_SUBQUERY: Value = Value
@@ -107,6 +113,7 @@ object TreePattern extends Enumeration  {
   val TEMP_RESOLVED_COLUMN: Value = Value
   val TIME_WINDOW: Value = Value
   val TIME_ZONE_AWARE_EXPRESSION: Value = Value
+  val TO_FILE: Value = Value
   val TRANSPILED_PYTHON_UDF: Value = Value
   val TRANSPILED_UDF_PARAMETER: Value = Value
   val TRUE_OR_FALSE_LITERAL: Value = Value
@@ -151,6 +158,7 @@ object TreePattern extends Enumeration  {
   val APPEND_COLUMNS: Value = Value
   val AS_OF_JOIN: Value = Value
   val BIN_BY: Value = Value
+  val CALL: Value = Value
   val COLLECT_METRICS: Value = Value
   val COMMAND: Value = Value
   val CTE: Value = Value

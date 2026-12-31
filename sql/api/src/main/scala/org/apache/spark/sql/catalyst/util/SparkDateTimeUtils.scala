@@ -675,9 +675,11 @@ trait SparkDateTimeUtils {
   }
 
   /**
-   * Trims and parses a given UTF8 timestamp string to the corresponding timestamp segments, time
-   * zone id and whether it is just time without a date. value. The return type is [[Option]] in
-   * order to distinguish between 0L and null. The following formats are allowed:
+   * Parses a UTF8 timestamp string into timestamp segments, an optional time zone ID and a flag
+   * indicating whether the input contains only a time without a date. The parser trims leading
+   * and trailing C0 control characters (U+0000 to U+001F), spaces (U+0020) and DEL (U+007F).
+   *
+   * The following formats are allowed:
    *
    * `[+-]yyyy*` `[+-]yyyy*-[m]m` `[+-]yyyy*-[m]m-[d]d` `[+-]yyyy*-[m]m-[d]d `
    * `[+-]yyyy*-[m]m-[d]d [h]h:[m]m:[s]s.[ms][ms][ms][us][us][us][ns][ns][ns][zone_id]`
@@ -731,13 +733,14 @@ trait SparkDateTimeUtils {
     var currentSegmentValue = 0
     var currentSegmentDigits = 0
     val bytes = s.getBytes
-    var j = getTrimmedStart(bytes)
-    val strEndTrimmed = getTrimmedEnd(j, bytes)
+    val strStartTrimmed = getTrimmedStart(bytes)
+    val strEndTrimmed = getTrimmedEnd(strStartTrimmed, bytes)
 
-    if (j == strEndTrimmed) {
+    if (strStartTrimmed == strEndTrimmed) {
       return (Array.empty, None, false)
     }
 
+    var j = strStartTrimmed
     var digitsMilli = 0
     var nanosWithinMicro = 0
     var justTime = false
@@ -750,7 +753,7 @@ trait SparkDateTimeUtils {
       val b = bytes(j)
       val parsedValue = b - '0'.toByte
       if (parsedValue < 0 || parsedValue > 9) {
-        if (j == 0 && b == 'T') {
+        if (j == strStartTrimmed && b == 'T') {
           justTime = true
           i += 3
         } else if (i < 2) {
@@ -1172,8 +1175,8 @@ trait SparkDateTimeUtils {
   }
 
   /**
-   * Returns the index of the first character in the byte array that is not a C0 control character
-   * (U+0000 to U+001F) or a space, the characters that `String.trim()` removes.
+   * Returns the index of the first non-whitespace and non-ISO control character in the byte
+   * array.
    *
    * @param bytes
    *   The byte array to be processed.
@@ -1183,7 +1186,7 @@ trait SparkDateTimeUtils {
   @inline private def getTrimmedStart(bytes: Array[Byte]) = {
     var start = 0
 
-    while (start < bytes.length && UTF8String.isC0ControlOrSpace(bytes(start))) {
+    while (start < bytes.length && UTF8String.isWhitespaceOrISOControl(bytes(start))) {
       start += 1
     }
 
@@ -1191,8 +1194,7 @@ trait SparkDateTimeUtils {
   }
 
   /**
-   * Returns the index after the last character in the byte array that is not a C0 control
-   * character (U+0000 to U+001F) or a space, the characters that `String.trim()` removes.
+   * Returns the index of the last non-whitespace and non-ISO control character in the byte array.
    *
    * @param start
    *   The starting index for the search.
@@ -1204,7 +1206,7 @@ trait SparkDateTimeUtils {
   @inline private def getTrimmedEnd(start: Int, bytes: Array[Byte]) = {
     var end = bytes.length - 1
 
-    while (end > start && UTF8String.isC0ControlOrSpace(bytes(end))) {
+    while (end > start && UTF8String.isWhitespaceOrISOControl(bytes(end))) {
       end -= 1
     }
 

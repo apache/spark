@@ -27,6 +27,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, DynamicPruning, DynamicPruningExpression, Expression, ExpressionSet, GetStructField, Literal, NamedExpression, PythonUDF, SchemaPruning, SubqueryExpression, V2ExpressionUtils}
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.logical.SampleMethod
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -35,12 +36,13 @@ import org.apache.spark.sql.connector.catalog.Table
 import org.apache.spark.sql.connector.expressions.{IdentityTransform, SortOrder, Transform}
 import org.apache.spark.sql.connector.expressions.filter.{And => V2And, Not => V2Not, Or => V2Or, Predicate}
 import org.apache.spark.sql.connector.read.{HasPartitionKey, InputPartition, SampleMethod => SampleMethodV2, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters, SupportsRuntimeV2Filtering}
+import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.execution.{InSubqueryExec, ScalarSubquery => ExecScalarSubquery}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, DataSourceUtils}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{EvaluatesAllPushedPredicates, PartitionPredicateField, PartitionPredicateImpl, SupportsPushDownCatalystFilters, SupportsRuntimeCatalystFiltering}
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.sql.types.{MetadataBuilder, StructField, StructType}
 import org.apache.spark.util.ArrayImplicits.SparkArrayOps
 import org.apache.spark.util.collection.Utils
 
@@ -689,6 +691,8 @@ object PushDownUtils extends Logging {
       includeSubquery: Boolean = false): Boolean =
     f.deterministic &&
       !f.exists(_.isInstanceOf[PythonUDF]) &&
+      // The tasks read files, not the driver that evaluates a partition filter.
+      !LoadFileContent.readsFileInExpression(f) &&
       (includeSubquery || !SubqueryExpression.hasSubquery(f))
 
   /**
@@ -915,6 +919,8 @@ object PushDownUtils extends Logging {
       schema: StructType,
       relation: DataSourceV2Relation): Seq[AttributeReference] = {
     val nameToAttr = Utils.toMap(relation.output.map(_.name), relation.output)
+    val operationRead = relation.charVarcharReadMode.isDefined &&
+      relation.table.isInstanceOf[RowLevelOperationTable]
     schema.map { field =>
       val orig = nameToAttr(field.name)
       val readField = toOutputField(field, orig, restoreFromMetadata = relation.readPolicy.inScan)
@@ -926,10 +932,17 @@ object PushDownUtils extends Logging {
       // STRING, so the stamp was latent. AnalyzedSchemaProjection keeps
       // cleaned metadata across versioned-table refresh, so a padded
       // relation still arrives unstamped. Do not key off the session conf.
-      val metadata = if (CharVarcharUtils.getRawTypeString(orig.metadata).isEmpty) {
+      val readMetadata = if (CharVarcharUtils.getRawTypeString(orig.metadata).isEmpty) {
         CharVarcharUtils.cleanMetadata(readField.metadata)
       } else {
         readField.metadata
+      }
+      // The write uses the analyzed type and metadata of its target columns, including hidden
+      // metadata columns. A connector may report bare STRING for a declared CHAR.
+      val metadata = if (operationRead && orig.metadata != readMetadata) {
+        new MetadataBuilder().withMetadata(readMetadata).withMetadata(orig.metadata).build()
+      } else {
+        readMetadata
       }
       AttributeReference(readField.name, readField.dataType, readField.nullable, metadata)(
         orig.exprId)

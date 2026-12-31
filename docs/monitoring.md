@@ -910,6 +910,12 @@ A list of the available metrics, with a short description:
     <td>The number of on-disk bytes spilled by this task.</td>
   </tr>
   <tr>
+    <td>diskSpillWriteTime</td>
+    <td>Time in nanoseconds spent writing JVM spill files whose bytes are counted in
+        <code>diskBytesSpilled</code>. This excludes spills reported by Python workers.
+        The History Server reports zero when the event log omits this metric.</td>
+  </tr>
+  <tr>
     <td>peakExecutionMemory</td>
     <td>Peak memory used by internal data structures created during shuffles, aggregations and
         joins. The value of this accumulator should be approximately the sum of the peak sizes
@@ -1504,6 +1510,7 @@ These metrics are exposed by Spark executors.
   - deserializeCpuTime.count
   - deserializeTime.count
   - diskBytesSpilled.count
+  - diskSpillWriteTime.count
   - filesystem.file.largeRead_ops
   - filesystem.file.read_bytes
   - filesystem.file.read_ops

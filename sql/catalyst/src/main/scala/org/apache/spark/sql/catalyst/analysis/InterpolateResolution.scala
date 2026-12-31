@@ -24,9 +24,8 @@ import org.apache.spark.sql.types.{AnyTimestampNanoType, DateType, TimestampNTZT
 /**
  * The checks of an INTERPOLATE window function call, for [[WindowResolution.resolveOrder]]. For
  * `f(v) OVER (PARTITION BY p ORDER BY o)`, the function gets the ORDER BY expression `o`.
- * [[WindowResolution.resolveFrame]] gives the window the frame of the whole partition, as it gives
- * LEAD and LAG their frame. One window frame then fills the NULL values of `v`, together with the
- * other INTERPOLATE calls of the same window.
+ * [[WindowResolution.resolveFrame]] gives the window the frame of the function, as it gives LEAD
+ * and LAG their frame.
  */
 object InterpolateResolution {
 

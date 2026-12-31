@@ -25,7 +25,8 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, TableCatalog, View, ViewCatalog}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.{IdentifierHelper, MultipartIdentifierHelper}
-import org.apache.spark.sql.execution.command.CommandUtils
+import org.apache.spark.sql.execution.command.{CommandUtils, ViewHelper}
+import org.apache.spark.util.ArrayImplicits._
 
 /**
  * Shared bits for the v2 ALTER VIEW ... AS exec. The replacement [[View]] is constructed by
@@ -61,9 +62,13 @@ private[v2] trait V2AlterViewPreparation extends V2ViewPreparation {
   // for a v1-identical decode -- it honors `viewSchemaBindingEnabled` and defaults missing
   // values to SchemaBinding. We feed the typed `View.schemaMode` String in via a
   // single-key map so the decode logic stays in one place.
-  override def viewSchemaMode: ViewSchemaMode =
+  override def viewSchemaMode: ViewSchemaMode = V2AlterViewPreparation.schemaModeOf(existingView)
+}
+
+private[v2] object V2AlterViewPreparation {
+  def schemaModeOf(view: View): ViewSchemaMode =
     CatalogTable.viewSchemaModeFromProperties(
-      Option(existingView.schemaMode)
+      Option(view.schemaMode)
         .map(CatalogTable.VIEW_SCHEMA_MODE -> _)
         .toMap)
 }
@@ -147,7 +152,8 @@ case class AlterV2ViewUnsetPropertiesExec(
  * field changes. When the new mode is EVOLUTION, `queryColumnNames` is also cleared, mirroring
  * v1 `generateViewProperties` -- in EVOLUTION mode the view always uses its current schema as
  * the column source, so leaving stale `queryColumnNames` would produce non-canonical persisted
- * metadata.
+ * metadata. EVOLUTION on a view with a column list is stored as TYPE EVOLUTION and keeps
+ * `queryColumnNames` (see `ViewHelper.schemaModeForAlterView`).
  */
 case class AlterV2ViewSchemaBindingExec(
     catalog: ViewCatalog,
@@ -158,9 +164,15 @@ case class AlterV2ViewSchemaBindingExec(
   override def output: Seq[org.apache.spark.sql.catalyst.expressions.Attribute] = Seq.empty
 
   override protected def run(): Seq[InternalRow] = {
+    val newSchemaMode = ViewHelper.schemaModeForAlterView(
+      viewSchemaMode,
+      V2AlterViewPreparation.schemaModeOf(existingView),
+      existingView.properties.asScala.toMap,
+      Option(existingView.queryColumnNames).map(_.toImmutableArraySeq).getOrElse(Seq.empty),
+      existingView.schema.fieldNames.toImmutableArraySeq)
     val builder = CatalogV2Util.viewInfoBuilderFrom(existingView)
-      .withSchemaMode(viewSchemaMode.toString)
-    if (viewSchemaMode == SchemaEvolution) {
+      .withSchemaMode(newSchemaMode.toString)
+    if (newSchemaMode == SchemaEvolution) {
       builder.withQueryColumnNames(Array.empty[String])
     }
     val info = builder.build()

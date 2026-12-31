@@ -37,7 +37,10 @@ object MimaExcludes {
   lazy val v50excludes: Seq[Problem => Boolean] = v45excludes ++ Seq(
     // [SPARK-62387][R] Remove SparkR
     ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner"),
-    ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner$")
+    ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner$"),
+    // [SPARK-62807][CORE] The internal streaming shuffle writer now takes an ACK wait interval.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleWriter.this")
   )
 
   // Exclude rules for 4.5.x from 4.4.0 (add 4.5-specific filters below as needed).
@@ -74,7 +77,18 @@ object MimaExcludes {
     ProblemFilters.exclude[ReversedMissingMethodProblem](
       "org.apache.spark.sql.TableValuedFunction.variant_explode"),
     ProblemFilters.exclude[ReversedMissingMethodProblem](
-      "org.apache.spark.sql.TableValuedFunction.variant_explode_outer")
+      "org.apache.spark.sql.TableValuedFunction.variant_explode_outer"),
+    // [SPARK-61387][SS] The real-time mode streaming shuffle reader takes its reduce partition.
+    // StreamingShuffleReader is internal: org.apache.spark.shuffle is left out of the API docs.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.this"),
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$3"),
+    ProblemFilters.exclude[IncompatibleResultTypeProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReader.<init>$default$4"),
+    // [SPARK-62779][SS] The internal iterator factory takes a callback to detect zero writers.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleReaderIteratorFactory.create")
   )
 
   // Exclude rules for 4.3.x from 4.2.0 (add 4.3-specific filters below as needed).

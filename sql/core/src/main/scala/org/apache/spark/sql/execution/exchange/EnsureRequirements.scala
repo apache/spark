@@ -29,7 +29,9 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.util.InternalRowComparableWrapper
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution._
-import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, ResultQueryStageExec,
+  ShuffleQueryStageExec, TableCacheQueryStageExec}
+import org.apache.spark.sql.execution.columnar.{InMemoryTableScanExec, InMemoryTableScanLike}
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
@@ -325,9 +327,9 @@ case class EnsureRequirements(
         }
 
         child match {
-          // A CTE-reuse shuffle is immutable: don't rewrite its partitioning in place,
-          // wrap it in a new shuffle so the shared exchange stays canonically equal.
-          case s: ShuffleExchangeExec if !s.isCreatedForSubplanReuse =>
+          // CTE-reuse and ordered-limit shuffles must retain their existing partitioning.
+          case s: ShuffleExchangeExec
+              if !s.isCreatedForSubplanReuse && s.shuffleOrigin != ORDERED_LIMIT =>
             s.copy(outputPartitioning = newPartitioning)
           case gpe: GroupPartitionsExec =>
             // Strip every grouping this rule inserted (they can stack on a re-run): a
@@ -359,8 +361,8 @@ case class EnsureRequirements(
   private def pickCoPartitionTarget(
       children: Seq[SparkPlan],
       specs: Seq[Option[ShuffleSpec]]): Option[CoPartitionTarget] = {
-    // A member of a child serves as the layout when it can create a partitioning, and either Spark
-    // can evaluate that partitioning or no child has to be shuffled onto it: every other
+    // A member of a child serves as the layout when it can create a partitioning, and either it
+    // can receive a child shuffled onto it or no child has to be shuffled onto it: every other
     // co-partitioned child pairs with it as it stands, which evaluates nothing. One that cannot
     // serve does not keep its child from being re-shuffled, so it counts towards neither the
     // parallelism guard nor the ranking below.
@@ -393,7 +395,9 @@ case class EnsureRequirements(
     // keep the shared exchange canonically equal, so keeping its layout is as free as keeping that
     // of a child with no exchange, which is how the AQE plan ranks the same CTE reference.
     def hasReshufflableExchange(child: SparkPlan): Boolean = child match {
-      case s: ShuffleExchangeLike => !s.isCreatedForSubplanReuse
+      // An ordered-limit shuffle must keep its single partition.
+      case s: ShuffleExchangeLike =>
+        !s.isCreatedForSubplanReuse && s.shuffleOrigin != ORDERED_LIMIT
       case _ => false
     }
     // Whether we should consider `spark.sql.shuffle.partitions` and ensure enough parallelism
@@ -929,6 +933,15 @@ case class EnsureRequirements(
               log"'${MDC(LogKeys.JOIN_TYPE, joinType)}'. Skipping partially clustered " +
               log"distribution.")
             replicateRightSide = false
+          } else if (!readsDeterministically(if (replicateLeftSide) rawLeft else rawRight)) {
+            // A replicated side is read again for every copy, so a non-deterministic expression
+            // in it could give each copy different rows, and the rows of one key on the other side
+            // would disagree on their matches.
+            val side = if (replicateLeftSide) "left" else "right"
+            logInfo(log"The ${MDC(LogKeys.JOIN_SIDE, side)}-hand side is picked but is not " +
+              log"deterministic. Skipping partially clustered distribution.")
+            replicateLeftSide = false
+            replicateRightSide = false
           } else {
             // In partially clustered distribution, we should use un-grouped partition values.
             // The child that keeps its splits and the positions projecting its keys both come
@@ -969,9 +982,10 @@ case class EnsureRequirements(
       //
       // Where `applyPartialClustering` holds, exactly one side repeats: `replicateRightSide` is
       // the negation of `replicateLeftSide`, and the branch above is taken only when the side it
-      // picked may replicate for the join type. That split is the whole of the pairing's
-      // soundness: for a key, a partition holding part of it on the spread side holds all of it
-      // on the repeating side, so pairing the two index by index loses no match, and
+      // picked may replicate for the join type and is deterministic, so every copy reads the same
+      // rows. With that, the split is the whole of the pairing's soundness: for a key, a
+      // partition holding part of it on the spread side holds all of it on the repeating side,
+      // so pairing the two index by index loses no match, and
       // `ValidateRequirements` cannot tell such a pair from two sides that split the key between
       // them. Each side stamps why it is left ungrouped (`UngroupingOrigin`), so a reader of the
       // finished plan judges the pair on the layouts it holds; the stamp also decides the node's
@@ -979,8 +993,8 @@ case class EnsureRequirements(
 
       def canSkipIdentityGroup(gpe: GroupPartitionsExec): Boolean = {
         val child = gpe.child
-        // Keep both nodes when a replicate side is chosen, including when the join type declines
-        // it, so a re-run can peel the local sorts and reproduce the choice. This also guards a
+        // Keep both nodes when a replicate side is chosen, including when it is declined, so a
+        // re-run can peel the local sorts and reproduce the choice. This also guards a
         // plan with existing keyed shuffle stages: the planner does not create keyed shuffles when
         // partially clustered distribution is enabled.
         // Shuffle stages report their exchanges' fixed partitioning. Keep the node when any leaf
@@ -1086,6 +1100,26 @@ case class EnsureRequirements(
     leftSpecs.exists(l => rightSpecs.exists(l.isCompatibleWith))
   }
 
+  /**
+   * Whether every run of `plan` computes the same rows. `SparkPlan.deterministic` checks the
+   * expressions and children of each node only, so it does not see the plan a cached scan computes
+   * on a cache miss, whether the scan stands alone or in a table cache stage. A cached plan that
+   * runs adaptively is a leaf too: once final, the scan reports the partitioning of its result
+   * stage, so look into the adaptive plan and into that stage.
+   */
+  private def readsDeterministically(plan: SparkPlan): Boolean = plan match {
+    case scan: InMemoryTableScanExec =>
+      scan.expressions.forall(_.deterministic) &&
+        readsDeterministically(scan.relation.cachedPlan)
+    // Another cache scan hides the plan it caches: assume the worst.
+    case _: InMemoryTableScanLike => false
+    case stage: TableCacheQueryStageExec => readsDeterministically(stage.plan)
+    case adaptive: AdaptiveSparkPlanExec => readsDeterministically(adaptive.executedPlan)
+    case result: ResultQueryStageExec => readsDeterministically(result.plan)
+    case _ =>
+      plan.expressions.forall(_.deterministic) && plan.children.forall(readsDeterministically)
+  }
+
   private def checkShufflePartitionIdPassThroughCompatible(
       left: SparkPlan,
       leftRequired: ClusteredDistribution,
@@ -1159,12 +1193,9 @@ case class EnsureRequirements(
         //
         // `positions` index the layout `g` reports, while `g.child` holds the raw partition
         // expressions, so they are composed rather than replaced. The two index spaces differ
-        // whenever `g` already projects, which happens on two paths. `resolveChild` projects a
-        // co-partitioned child onto its cluster keys before the pairing declines, and the two
-        // derivations disagree about which positions those are. `positionsCoveringClusterKeys`
-        // also keeps an expression that *is* a cluster key, where `KeyedShuffleSpec.keyPositions`
-        // reads an expression's reference. And a re-run reads the positions off a report an
-        // earlier pass already projected.
+        // whenever `g` already projects. `resolveChild` may group on `projectablePositions`
+        // before the shuffle step narrows that report to `templatePositions`. A re-run can
+        // also read a report an earlier pass already projected.
         val composed = g.joinKeyPositions.fold(positions)(old => positions.map(old))
         val newGroupPartitions = GroupPartitionsExec(
           g.child, Some(composed), sortedMergeOrdering = g.sortedMergeOrdering)
@@ -1346,8 +1377,8 @@ case class EnsureRequirements(
    * A [[KeyedPartitioning]] that can satisfy the distribution, and how it gets there.
    *
    * @param satisfiesAsIs whether it satisfies with no [[GroupPartitionsExec]] at all
-   * @param positions the partition expression positions covering a cluster key, which is what a
-   *                  node would project it to
+   * @param positions the partition expression positions `projectablePositions` keeps; a node
+   *                  projects the member onto them
    */
   private case class AdmittedMember(
       partitioning: KeyedPartitioning,
@@ -1362,7 +1393,7 @@ case class EnsureRequirements(
       keyedPartitionings: Seq[KeyedPartitioning],
       distribution: Distribution): Option[KeyedResolution] = {
     // Which members can satisfy the distribution at all, and which of their partition expression
-    // positions cover a cluster key. Nothing here touches a partition key.
+    // positions `projectablePositions` keeps. Nothing here touches a partition key.
     //
     // Both questions are asked, because neither implies the other. `satisfies` is the strict one,
     // and it also enforces `requiredNumPartitions`. `keysMaySatisfy` ignores the count and allows a
@@ -1375,22 +1406,22 @@ case class EnsureRequirements(
     // only for a member this loop then rejects. Every other case short-circuits: a non-grouped one
     // never reaches it through `satisfies0`, a wrong partition count stops before `satisfies0`, and
     // when either `keysSatisfy` or `keysCanSatisfy`'s projection question says yes the `||` above
-    // stops. What is left is a grouped member whose keys match neither way, and the second
-    // derivation there reads a partition key only in the shape where the two position derivations
-    // disagree, an expression that *is* a cluster key while its references are not.
+    // stops. What is left is a grouped member whose keys match neither way. `keysCanSatisfy`
+    // found no positions to project onto, so neither derivation reads a partition key for it.
     //
     // The positions are only computed for a member that can satisfy. For one that cannot, no
     // position would be covered, and an empty set means something else there.
     val admitted = keyedPartitionings.flatMap { k =>
       val satisfies = k.satisfies(distribution)
       if (satisfies || k.keysMaySatisfy(distribution)) {
-        // Every position survives when the distribution names no cluster keys, since then
-        // nothing needs projecting. Keeping a position is only sound because `keysSatisfy`'s
-        // subset branch also requires one reference per expression, so a kept expression is a
-        // function of a single cluster key and coalescing on the projected keys cannot put rows
-        // that share a cluster key on different partitions.
+        // Every position survives when the distribution names no cluster keys, since then nothing
+        // needs projecting. For a clustering, only `projectablePositions` survive: a covering
+        // position that also reads a non-key column, e.g. `bucket(4, x + y)` under a clustering on
+        // `x` and `b`, is dropped. A member admitted without a projection has every expression a
+        // function of the keys, so all its covering positions survive. Coalescing on the projected
+        // keys then cannot put rows sharing a cluster key on different partitions.
         val positions = distribution match {
-          case c: ClusteredDistribution => k.positionsCoveringClusterKeys(c)
+          case c: ClusteredDistribution => k.projectablePositions(c)
           case _ => k.expressions.indices.to(BitSet)
         }
         // A member covering no position is skipped rather than projected onto nothing, which would

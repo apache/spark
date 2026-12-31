@@ -20,6 +20,7 @@ import unittest
 from pyspark.sql.functions import lit, udtf
 from pyspark.sql.tests.test_udtf import (
     BaseUDTFTestsMixin,
+    FileRefUDTFTestsMixin,
     LegacyUDTFArrowTestsMixin,
     UDTFArrowTestsMixin,
 )
@@ -33,7 +34,7 @@ if should_test_connect:
     )
 
 
-class UDTFParityTests(BaseUDTFTestsMixin, ReusedConnectTestCase):
+class UDTFParityTests(BaseUDTFTestsMixin, FileRefUDTFTestsMixin, ReusedConnectTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()

@@ -38,6 +38,7 @@ private[protobuf] object ExecutorStageSummarySerializer {
       .setShuffleWriteRecords(input.shuffleWriteRecords)
       .setMemoryBytesSpilled(input.memoryBytesSpilled)
       .setDiskBytesSpilled(input.diskBytesSpilled)
+      .setDiskSpillWriteTime(input.diskSpillWriteTime)
       .setIsBlacklistedForStage(input.isBlacklistedForStage)
       .setIsExcludedForStage(input.isExcludedForStage)
     input.peakMemoryMetrics.map { m =>
@@ -65,6 +66,7 @@ private[protobuf] object ExecutorStageSummarySerializer {
       shuffleWriteRecords = binary.getShuffleWriteRecords,
       memoryBytesSpilled = binary.getMemoryBytesSpilled,
       diskBytesSpilled = binary.getDiskBytesSpilled,
+      diskSpillWriteTime = binary.getDiskSpillWriteTime,
       isBlacklistedForStage = binary.getIsBlacklistedForStage,
       peakMemoryMetrics = peakMemoryMetrics,
       isExcludedForStage = binary.getIsExcludedForStage)

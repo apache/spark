@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.SqlObjectType
 
 /**
  * The logical node for CTE recursion, that contains a initial (anchor) and a recursion describing
@@ -93,6 +94,22 @@ case class UnionLoopRef(
        |${QueryPlan.generateFieldString("Output", output)}
        |Accumulated: $accumulated
        |""".stripMargin
+  }
+}
+
+object UnionLoopRef {
+  /**
+   * The output of a reference to a loop with the given anchor output. A column can become NULL in
+   * the following iterations, and so can every nested value of a column that contains an OBJECT,
+   * such as its OBJECT attributes, STRUCT fields and ARRAY elements.
+   */
+  def outputFor(anchorOutput: Seq[Attribute]): Seq[Attribute] = anchorOutput.map { attr =>
+    val ref = attr.newInstance().withNullability(true)
+    if (attr.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      ref.withDataType(attr.dataType.asNullable)
+    } else {
+      ref
+    }
   }
 }
 

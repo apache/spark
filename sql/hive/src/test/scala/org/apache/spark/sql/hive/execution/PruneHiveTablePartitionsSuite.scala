@@ -187,6 +187,20 @@ class PruneHiveTablePartitionsSuite extends PrunePartitionSuiteBase with TestHiv
     }
   }
 
+  test("SPARK-62609: Hive fast fallback filters UUID partitions using the Spark schema") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.HIVE_METASTORE_PARTITION_PRUNING_FAST_FALLBACK.key -> "true") {
+      withTable("t") {
+        val id = "00112233-4455-6677-8899-aabbccddeeff"
+        sql("CREATE TABLE t (i BIGINT, p UUID) USING parquet PARTITIONED BY (p)")
+        sql(s"INSERT INTO t SELECT 1L, UUID '$id' UNION ALL SELECT 2L, NULL")
+        checkAnswer(sql(s"SELECT i FROM t WHERE p = UUID '$id'"), Row(1L))
+        checkAnswer(sql("SELECT i FROM t WHERE p IS NULL"), Row(2L))
+      }
+    }
+  }
+
   protected def collectPartitionFiltersFn(): PartialFunction[SparkPlan, Seq[Expression]] = {
     case scan: HiveTableScanExec => scan.partitionPruningPred
   }

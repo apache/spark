@@ -257,6 +257,7 @@ class ArrowWindowPythonEvaluatorFactory(
         }
       )
       val grouping = UnsafeProjection.create(partitionSpec, childOutput)
+      val groupEqualityCheck = createPartitionKeyEquality()
 
       // The queue used to buffer input rows so we can drain it to
       // combine input with output from Python.
@@ -318,7 +319,7 @@ class ArrowWindowPythonEvaluatorFactory(
           // clear last partition
           buffer.clear()
 
-          while (nextRowAvailable && nextGroup == currentGroup) {
+          while (nextRowAvailable && groupEqualityCheck(nextGroup, currentGroup)) {
             buffer.add(nextRow)
             fetchNextRow()
           }

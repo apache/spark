@@ -48,6 +48,7 @@ import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableU
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanLike
 import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters}
 import org.apache.spark.sql.execution.exchange._
+import org.apache.spark.sql.execution.fileref.CheckFileWritesBelowRange
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLAdaptiveSQLMetricUpdates, SQLPlanMetric}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf
@@ -174,6 +175,9 @@ case class AdaptiveSparkPlanExec(
       // partitioning decision, so every rule below and the execution itself read the answer the
       // exchanges above it were planned against.
       new StampUnionDecisions(unionConf),
+      // Rejects file writes in inputs that range sampling or a join would evaluate again. It must
+      // see the exchanges of `EnsureRequirements`, before any job runs.
+      CheckFileWritesBelowRange,
       // This rule must be run after `EnsureRequirements`.
       InsertSortForLimitAndOffset,
       AdjustShuffleExchangePosition,
@@ -1152,8 +1156,7 @@ case class AdaptiveSparkPlanExec(
       }
 
     case i: InMemoryTableScanLike =>
-      // There is no reuse for `InMemoryTableScanLike`, which is different from `Exchange`.
-      // If we hit it the first time, we should always create a new query stage.
+      // Each scan needs its own output and predicates even when it shares the cache build.
       val newStage = newQueryStage(i)
       CreateStageResult(
         newPlan = newStage,
@@ -1242,7 +1245,7 @@ case class AdaptiveSparkPlanExec(
           throw SparkException.internalError(
             "Custom AQE rules cannot transform table scan node to something else.")
         }
-        TableCacheQueryStageExec(currentStageId, newPlan)
+        TableCacheQueryStageExec(currentStageId, newPlan, context)
     }
     currentStageId += 1
     setLogicalLinkForNewQueryStage(queryStage, plan)
@@ -1528,6 +1531,13 @@ case class AdaptiveExecutionContext(session: SparkSession, qe: QueryExecution) {
    */
   val stageCache: TrieMap[SparkPlan, ExchangeQueryStageExec] =
     new TrieMap[SparkPlan, ExchangeQueryStageExec]()
+
+  // A cache build reads the entire base RDD, independent of scan projections and predicates.
+  // Share a single cache build per RDD within the query, even if the cache
+  // cannot be fully populated (e.g. MEMORY_ONLY under memory pressure).
+  // Missing partitions are recomputed on demand by the underlying RDD.
+  // A rebuilt cache gets a new RDD id and therefore a new build job.
+  private[adaptive] val cacheBuilds = new ConcurrentHashMap[Int, Future[Unit]]()
 
   /**
    * Registry of the shared inner [[AdaptiveSparkPlanExec]] for each reused CTE, keyed by `cteId`.

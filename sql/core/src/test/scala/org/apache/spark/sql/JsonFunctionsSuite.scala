@@ -1963,6 +1963,19 @@ class JsonFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62960: from_json with a repeated field name and a corrupt record column") {
+    withSQLConf(SQLConf.COLUMN_NAME_OF_CORRUPT_RECORD.key -> "_corrupt_record") {
+      val df = Seq("""{"kwh": 10, "status": "ok"}""", """{"kwh": "x"}""").toDS()
+      def parse(schema: String): DataFrame =
+        df.selectExpr(s"from_json(value, '$schema') AS r").selectExpr("r.*")
+      // The corrupt record column does not change the values of the other fields.
+      checkAnswer(
+        parse("kwh INT, kwh INT, status STRING, _corrupt_record STRING")
+          .toDF("a", "b", "c", "d").select("a", "b", "c"),
+        parse("kwh INT, kwh INT, status STRING"))
+    }
+  }
+
   test("SPARK-58373: bad json input with json pruning optimization: named_struct") {
     Seq("true", "false").foreach { enabled =>
       withSQLConf(SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> enabled) {
@@ -2267,5 +2280,17 @@ class JsonFunctionsSuite extends SharedSparkSession {
     val inferredSchema = spark.sql("SELECT schema_of_json('{\"time\": \"14:30:45\"}')")
       .collect().head.getString(0)
     assert(inferredSchema.contains("STRING"))
+  }
+
+  test("SPARK-63481: CHAR in an OBJECT schema with charVarcharAsString") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true",
+        SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+      val df = sql("""SELECT from_json('{"a":"ab"}', 'OBJECT<a CHAR(3)>') AS r""")
+      assert(df.schema.head.dataType === SqlObjectType(Array(StructField("a", StringType))))
+      checkAnswer(df, Row(Row("ab")))
+    }
   }
 }

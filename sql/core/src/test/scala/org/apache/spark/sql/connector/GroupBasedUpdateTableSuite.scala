@@ -45,6 +45,22 @@ class GroupBasedUpdateTableSuite extends UpdateTableSuiteBase {
       s"expected repeatable, not row-wise target reads: $scans")
   }
 
+  gridTest("SPARK-62532: group UPDATE checks the old VARCHAR only for copied rows")(
+      Seq(false, true)) { inScan =>
+    createTable("pk INT NOT NULL, v VARCHAR(3), dep STRING")
+    withCharReadPadding(inScan) {
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"INSERT INTO $tableNameAsString VALUES (1, 'toolong', 'hr'), (2, 'abc  ', 'hr')")
+      }
+      withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+        // Already aligned: the rewrite puts the old v in the ELSE branch for copied rows.
+        sql(s"""UPDATE $tableNameAsString
+               |SET pk = pk, v = CAST('ok' AS VARCHAR(3)), dep = dep WHERE pk = 1""".stripMargin)
+      }
+      checkAnswer(sql(s"SELECT pk, v FROM $tableNameAsString"), Seq(Row(1, "ok"), Row(2, "abc")))
+    }
+  }
+
   test("update handles metadata columns correctly") {
     createAndInitTable("pk INT NOT NULL, id INT, dep STRING",
       """{ "pk": 1, "id": 1, "dep": "hr" }

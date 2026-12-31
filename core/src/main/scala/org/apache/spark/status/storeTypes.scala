@@ -108,6 +108,7 @@ private[spark] object TaskIndexNames {
   final val DESER_CPU_TIME = "dct"
   final val DESER_TIME = "des"
   final val DISK_SPILL = "dbs"
+  final val DISK_SPILL_WRITE_TIME = "dswt"
   final val DURATION = "dur"
   final val ERROR = "err"
   final val EXECUTOR = "exe"
@@ -218,6 +219,8 @@ private[spark] class TaskDataWrapper(
     val memoryBytesSpilled: Long,
     @KVIndexParam(value = TaskIndexNames.DISK_SPILL, parent = TaskIndexNames.STAGE)
     val diskBytesSpilled: Long,
+    @KVIndexParam(value = TaskIndexNames.DISK_SPILL_WRITE_TIME, parent = TaskIndexNames.STAGE)
+    val diskSpillWriteTime: Long,
     @KVIndexParam(value = TaskIndexNames.PEAK_MEM, parent = TaskIndexNames.STAGE)
     val peakExecutionMemory: Long,
     @KVIndexParam(value = TaskIndexNames.INPUT_SIZE, parent = TaskIndexNames.STAGE)
@@ -306,6 +309,7 @@ private[spark] class TaskDataWrapper(
         getMetricValue(resultSerializationTime),
         getMetricValue(memoryBytesSpilled),
         getMetricValue(diskBytesSpilled),
+        getMetricValue(diskSpillWriteTime),
         getMetricValue(peakExecutionMemory),
         new InputMetrics(
           getMetricValue(inputBytesRead),
@@ -567,6 +571,7 @@ private[spark] class CachedQuantile(
     val peakExecutionMemory: Double,
     val memoryBytesSpilled: Double,
     val diskBytesSpilled: Double,
+    val diskSpillWriteTime: Double,
 
     val bytesRead: Double,
     val recordsRead: Double,

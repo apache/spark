@@ -322,6 +322,20 @@ abstract class JdbcDialect extends Serializable with Logging {
   }
 
   /**
+   * Returns an optional query to check whether the remote database accepts a pushed-down join.
+   *
+   * Spark runs the query while planning; if it fails, the join runs in Spark instead. The query
+   * must return no rows and make the database plan the join.
+   * @param query The pushed-down join, as a parenthesized and aliased subquery.
+   * @return The query to use for checking the join, or None (the default) to skip validation.
+   */
+  @Since("4.5.0")
+  def getJoinValidationQuery(query: String): Option[String] = None
+
+  /** Whether a pushed join can be safely validated with these JDBC options. */
+  private[sql] def canValidateJoin(options: JDBCOptions): Boolean = true
+
+  /**
    * The SQL query that should be used to truncate a table. Dialects can override this method to
    * return a query that is suitable for a particular database. For PostgreSQL, for instance,
    * a different query is used to prevent "TRUNCATE" affecting other tables.
@@ -482,6 +496,10 @@ abstract class JdbcDialect extends Serializable with Logging {
       "CASE WHEN " + input + " THEN 1 ELSE 0 END"
 
     override def visitLiteral(literal: Literal[_]): String = {
+      // JDBC has no portable UUID literal syntax. Bare UUID text can parse as subtraction.
+      if (literal.dataType().existsRecursively(_ == UuidType)) {
+        return visitUnexpectedExpr(literal)
+      }
       Option(literal.value()).map(v =>
         compileValue(CatalystTypeConverters.convertToScala(v, literal.dataType())).toString)
         .getOrElse(super.visitLiteral(literal))
@@ -501,6 +519,13 @@ abstract class JdbcDialect extends Serializable with Logging {
       val mappedType = getJDBCType(dataType).map(_.databaseTypeDefinition)
       val legacyIntegralCastPushdown = JdbcUtils.legacyIntegralCastPushdown
       val (fromElement, toElement) = elementTypes(exprDataType, dataType)
+      toElement match {
+        // Spark's name for this type, such as `string collate UTF8_LCASE`, is not valid SQL there.
+        case s: StringType if !s.isUTF8BinaryCollation && mappedType.isEmpty &&
+            !parsesSparkCollatedStringTypeNames =>
+          cannotPushCast(exprDataType, dataType, "the dialect has no type for this collation")
+        case _ =>
+      }
       if (!legacyIntegralCastPushdown && fromElement.isInstanceOf[DatetimeType] &&
           toElement.isInstanceOf[NumericType] && !castsDatetimeToNumericLikeSpark) {
         cannotPushCast(exprDataType, dataType, "the dialect doesn't declare that the database " +
@@ -679,6 +704,10 @@ abstract class JdbcDialect extends Serializable with Logging {
    */
   @Since("4.5.0")
   def castsDatetimeToNumericLikeSpark: Boolean = false
+
+  // Whether the database parses Spark's collated string type names, such as
+  // `string collate UTF8_LCASE`. Casts to collated strings that getJDBCType doesn't map use them.
+  private[jdbc] def parsesSparkCollatedStringTypeNames: Boolean = false
 
   /**
    * Returns whether the database supports function.

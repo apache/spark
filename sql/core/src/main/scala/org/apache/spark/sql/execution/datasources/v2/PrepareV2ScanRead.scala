@@ -19,11 +19,15 @@ package org.apache.spark.sql.execution.datasources.v2
 
 import scala.annotation.tailrec
 
-import org.apache.spark.sql.catalyst.expressions.AttributeReference
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap, AttributeReference, AttributeSet, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.catalyst.expressions.codegen.CodeGenerator
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, RowLevelWrite, SubqueryAlias, WriteDelta}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.DATA_SOURCE_V2_NORMALIZED_READ
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode.Padding
+import org.apache.spark.sql.catalyst.util.RowDeltaUtils.UPDATE_OPERATION
+import org.apache.spark.sql.connector.write.RowLevelOperationTable
 import org.apache.spark.sql.types.{AtomicType, BinaryType, StringType, StructType}
 
 /**
@@ -41,9 +45,33 @@ private[sql] class PrepareV2ScanRead(allowDirectRead: () => Boolean) extends Rul
           allowDirectRead())) {
       plan
     } else {
-      plan.transformUpWithSubqueriesAndPruning(_.containsPattern(DATA_SOURCE_V2_NORMALIZED_READ)) {
+      plan.transformDownWithSubqueriesAndPruning(
+        _.containsPattern(DATA_SOURCE_V2_NORMALIZED_READ)) {
+        case write: RowLevelWrite => restoreOperationRead(write)
         case r: DataSourceV2Relation => r.withReadModeAsProjection
       }
+    }
+  }
+
+  // The write's predicates already contain the target's padding expressions, for pushdown and
+  // runtime group selection on stored values. Unlike consumers of the write query, they must
+  // refer to the raw inputs of the restored projection, including in correlated subqueries.
+  private def restoreOperationRead(write: RowLevelWrite): LogicalPlan = {
+    val rawAttrs = Seq.newBuilder[(Attribute, Attribute)]
+    val query = write.query.transformWithPruning(
+      _.containsPattern(DATA_SOURCE_V2_NORMALIZED_READ)) {
+      case r: DataSourceV2Relation if r.table.isInstanceOf[RowLevelOperationTable] =>
+        r.withReadModeAsProjection match {
+          case p @ Project(_, raw: DataSourceV2Relation) =>
+            rawAttrs ++= r.output.zip(raw.output).filter { case (a, b) => a.exprId != b.exprId }
+            p
+          case other => other
+        }
+    }
+    if (query eq write.query) {
+      write
+    } else {
+      write.withNewQuery(query).rewriteAttrs(AttributeMap(rawAttrs.result()))
     }
   }
 
@@ -57,6 +85,7 @@ private[sql] class PrepareV2ScanRead(allowDirectRead: () => Boolean) extends Rul
   // above a simple projection can skip evaluation of its checked columns in whole-stage codegen.
   private def isDirectRead(plan: LogicalPlan): Boolean = unalias(plan) match {
     case r: DataSourceV2Relation => canNormalize(r)
+    case w: WriteDelta if w.condition == TrueLiteral => isWholeRowUpdate(w)
     case p: Project if p.projectList.forall(_.isInstanceOf[AttributeReference]) =>
       unalias(p.child) match {
         case r: DataSourceV2Relation if canNormalize(r) =>
@@ -66,6 +95,25 @@ private[sql] class PrepareV2ScanRead(allowDirectRead: () => Boolean) extends Rul
         case _ => false
       }
     case _ => false
+  }
+
+  // An unconditional delta UPDATE that copies every column in source order only adds a constant
+  // operation tag. It has no predicate to push or assignment that could skip or reorder a read.
+  // Limit this to padding; the connector's actual layout is checked by withConfirmedScanRead.
+  private def isWholeRowUpdate(write: WriteDelta): Boolean = {
+    @tailrec
+    def value(e: Expression): Expression = e match {
+      case a: Alias => value(a.child)
+      case other => other
+    }
+    write.query match {
+      case p @ Project(op +: cols, Filter(TrueLiteral, r: DataSourceV2Relation)) =>
+        r.charVarcharReadMode.contains(Padding) && canNormalize(r) &&
+          value(op) == Literal(UPDATE_OPERATION) && write.references == AttributeSet(p.output) &&
+          cols.size == r.output.size &&
+          cols.zip(r.output).forall { case (col, attr) => value(col).semanticEquals(attr) }
+      case _ => false
+    }
   }
 
   private def canNormalize(r: DataSourceV2Relation): Boolean =

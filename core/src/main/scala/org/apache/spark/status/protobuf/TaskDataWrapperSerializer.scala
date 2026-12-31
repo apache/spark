@@ -43,6 +43,7 @@ private[protobuf] class TaskDataWrapperSerializer extends ProtobufSerDe[TaskData
       .setResultSerializationTime(input.resultSerializationTime)
       .setMemoryBytesSpilled(input.memoryBytesSpilled)
       .setDiskBytesSpilled(input.diskBytesSpilled)
+      .setDiskSpillWriteTime(input.diskSpillWriteTime)
       .setPeakExecutionMemory(input.peakExecutionMemory)
       .setInputBytesRead(input.inputBytesRead)
       .setInputRecordsRead(input.inputRecordsRead)
@@ -110,6 +111,7 @@ private[protobuf] class TaskDataWrapperSerializer extends ProtobufSerDe[TaskData
       resultSerializationTime = binary.getResultSerializationTime,
       memoryBytesSpilled = binary.getMemoryBytesSpilled,
       diskBytesSpilled = binary.getDiskBytesSpilled,
+      diskSpillWriteTime = binary.getDiskSpillWriteTime,
       peakExecutionMemory = binary.getPeakExecutionMemory,
       inputBytesRead = binary.getInputBytesRead,
       inputRecordsRead = binary.getInputRecordsRead,

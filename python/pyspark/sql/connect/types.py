@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import pyspark.sql.connect.proto as pb2
 from pyspark.errors import PySparkAssertionError, PySparkValueError
@@ -42,6 +42,7 @@ from pyspark.sql.types import (
     NullType,
     NumericType,
     ShortType,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -53,6 +54,7 @@ from pyspark.sql.types import (
     UserDefinedType,
     VarcharType,
     VariantType,
+    VectorDataType,
     YearMonthIntervalType,
 )
 
@@ -179,8 +181,9 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
         ret.year_month_interval.end_field = data_type.endField
     elif isinstance(data_type, CalendarIntervalType):
         ret.calendar_interval.CopyFrom(pb2.DataType.CalendarInterval())
-    elif isinstance(data_type, StructType):
-        struct = pb2.DataType.Struct()
+    elif isinstance(data_type, (StructType, SqlObjectType)):
+        struct = ret.object if isinstance(data_type, SqlObjectType) else ret.struct
+        struct.SetInParent()
         for field in data_type.fields:
             struct_field = pb2.DataType.StructField()
             struct_field.name = field.name
@@ -189,7 +192,6 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
             if field.metadata is not None and len(field.metadata) > 0:
                 struct_field.metadata = json.dumps(field.metadata)
             struct.fields.append(struct_field)
-        ret.struct.CopyFrom(struct)
     elif isinstance(data_type, MapType):
         ret.map.key_type.CopyFrom(pyspark_types_to_proto_types(data_type.keyType))
         ret.map.value_type.CopyFrom(pyspark_types_to_proto_types(data_type.valueType))
@@ -197,6 +199,9 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
     elif isinstance(data_type, ArrayType):
         ret.array.element_type.CopyFrom(pyspark_types_to_proto_types(data_type.elementType))
         ret.array.contains_null = data_type.containsNull
+    elif isinstance(data_type, VectorDataType):
+        ret.vector.element_type.CopyFrom(pyspark_types_to_proto_types(data_type.elementType))
+        ret.vector.dimension = data_type.dimension
     elif isinstance(data_type, VariantType):
         ret.variant.CopyFrom(pb2.DataType.Variant())
     elif isinstance(data_type, FileType):
@@ -318,9 +323,23 @@ def proto_schema_to_pyspark_data_type(schema: pb2.DataType) -> DataType:
             proto_schema_to_pyspark_data_type(schema.array.element_type),
             schema.array.contains_null,
         )
-    elif schema.HasField("struct"):
+    elif schema.HasField("vector"):
+        if not schema.vector.HasField("element_type"):
+            raise PySparkValueError(
+                errorClass="ARGUMENT_REQUIRED",
+                messageParameters={
+                    "arg_name": "element_type",
+                    "condition": "decoding a VECTOR type",
+                },
+            )
+        return VectorDataType(
+            proto_schema_to_pyspark_data_type(schema.vector.element_type),
+            schema.vector.dimension,
+        )
+    elif schema.HasField("struct") or schema.HasField("object"):
+        is_object = schema.HasField("object")
         fields = []
-        for f in schema.struct.fields:
+        for f in schema.object.fields if is_object else schema.struct.fields:
             if f.HasField("metadata"):
                 metadata = json.loads(f.metadata)
             else:
@@ -330,7 +349,7 @@ def proto_schema_to_pyspark_data_type(schema: pb2.DataType) -> DataType:
                     f.name, proto_schema_to_pyspark_data_type(f.data_type), f.nullable, metadata
                 )
             )
-        return StructType(fields)
+        return SqlObjectType(fields) if is_object else StructType(fields)
     elif schema.HasField("map"):
         return MapType(
             proto_schema_to_pyspark_data_type(schema.map.key_type),
@@ -424,10 +443,10 @@ def verify_col_name(name: str, schema: StructType) -> bool:
         if len(parts) == 0:
             return True
 
-        _schema: Optional[StructType] = None
-        if isinstance(dt, StructType):
+        _schema: Optional[Union[StructType, SqlObjectType]] = None
+        if isinstance(dt, (StructType, SqlObjectType)):
             _schema = dt
-        elif isinstance(dt, ArrayType) and isinstance(dt.elementType, StructType):
+        elif isinstance(dt, ArrayType) and isinstance(dt.elementType, (StructType, SqlObjectType)):
             _schema = dt.elementType
         else:
             return False
@@ -451,10 +470,10 @@ def verify_numeric_col_name(name: str, schema: StructType) -> bool:
         if len(parts) == 0 and isinstance(dt, NumericType):
             return True
 
-        _schema: Optional[StructType] = None
-        if isinstance(dt, StructType):
+        _schema: Optional[Union[StructType, SqlObjectType]] = None
+        if isinstance(dt, (StructType, SqlObjectType)):
             _schema = dt
-        elif isinstance(dt, ArrayType) and isinstance(dt.elementType, StructType):
+        elif isinstance(dt, ArrayType) and isinstance(dt.elementType, (StructType, SqlObjectType)):
             _schema = dt.elementType
         else:
             return False

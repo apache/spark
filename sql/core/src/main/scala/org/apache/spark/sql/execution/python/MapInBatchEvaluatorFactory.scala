@@ -23,7 +23,6 @@ import org.apache.spark.{PartitionEvaluator, PartitionEvaluatorFactory, TaskCont
 import org.apache.spark.api.python.{ChainedPythonFunctions, PythonEvalType}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
@@ -82,13 +81,8 @@ class MapInBatchEvaluatorFactory(
         if (SQLConf.get.pysparkArrowValidateSchema) {
           // Ensure the schema matches the expected schema, but allowing nullable fields in the
           // output schema to become non-nullable in the actual schema.
-          val actualSchema = batch.column(0).dataType()
-          val isCompatible =
-            DataType.equalsIgnoreCompatibleNullability(from = actualSchema, to = outputSchema)
-          if (!isCompatible) {
-            throw QueryExecutionErrors.arrowDataTypeMismatchError(
-              PythonEvalType.toString(pythonEvalType), Seq(outputSchema), Seq(actualSchema))
-          }
+          PythonArrowOutput.checkMapOutputType(
+            PythonEvalType.toString(pythonEvalType), outputSchema, batch.column(0).dataType())
         }
 
         // Scalar Iterator UDF returns a StructType column in ColumnarBatch, select
