@@ -19,6 +19,7 @@ package org.apache.spark.sql
 
 import org.apache.spark.{SparkConf, SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.optimizer.{PropagateEmptyRelation, PushProjectionThroughUnion}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRowLevelOperationTableCatalog}
@@ -1267,6 +1268,465 @@ class SqlObjectCastSuite extends QueryTest with SharedSparkSession {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
       val e = intercept[SparkException](
         sql("SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT> ADD FIELDS)"))
+      assert(e.getCondition === "FEATURE_NOT_ENABLED")
+    }
+  }
+
+  test("SPARK-62173: RENAME FIELDS matches the attributes of an OBJECT by position") {
+    // Each value with its result, for a STRUCT and an OBJECT `v`.
+    val values = Seq(
+      "CAST(v AS OBJECT<x STRING, y INT> RENAME FIELDS)" -> Row("1", 2),
+      "CAST(v AS OBJECT<b STRING, a INT> RENAME FIELDS)" -> Row("1", 2),
+      "TRY_CAST(v AS OBJECT<b STRING, a INT> RENAME FIELDS)" -> Row("1", 2),
+      "CAST(v AS OBJECT<b BIGINT, a INT> RENAME FIELDS).b" -> 1L,
+      "CAST(v AS OBJECT<b BIGINT, a INT> RENAME FIELDS).a" -> 2,
+      "typeof(CAST(v AS OBJECT<b BIGINT, x INT> RENAME FIELDS))" -> "object<b:bigint,x:int>",
+      "CAST(IF(id = 1, NULL, v) AS OBJECT<b INT, a INT> RENAME FIELDS)" -> null,
+      "CAST(NULL AS OBJECT<a INT> RENAME FIELDS)" -> null,
+      "CAST(object() AS OBJECT<> RENAME FIELDS)" -> Row(),
+      // Only the attribute that gets the value must be able to hold a NULL.
+      "CAST(object('a', id, 'b', nullif(id, 1)) AS OBJECT<b INT NOT NULL, a INT> RENAME FIELDS)" ->
+        Row(1, null),
+      // The attributes are matched by position at each level.
+      "CAST(object('v', v) AS OBJECT<w OBJECT<b INT, c INT>> RENAME FIELDS)" -> Row(Row(1, 2)),
+      "CAST(object('v', v) AS OBJECT<w OBJECT<a INT, b INT>> RENAME FIELDS)" -> Row(Row(1, 2)),
+      "CAST(object('v', v) AS OBJECT<w STRUCT<b: INT, a: INT>> RENAME FIELDS)" -> Row(Row(1, 2)),
+      "CAST(object('v', v) AS OBJECT<w STRUCT<c: INT, c: INT>> RENAME FIELDS)" -> Row(Row(1, 2)),
+      "CAST(object('l', array(v, NULL)) AS OBJECT<k ARRAY<OBJECT<b INT, c INT>>> RENAME FIELDS)" ->
+        Row(Seq(Row(1, 2), null)),
+      "CAST(object('m', map('k', v)) AS OBJECT<n MAP<STRING, OBJECT<b INT, c INT>>> " +
+        "RENAME FIELDS)" -> Row(Map("k" -> Row(1, 2))),
+      "map_entries(CAST(object('m', map(v, 1)) " +
+        "AS OBJECT<n MAP<OBJECT<b INT, c INT>, INT>> RENAME FIELDS).n)" -> Seq(Row(Row(1, 2), 1)),
+      "CAST(object('s', named_struct('f', v)) " +
+        "AS OBJECT<t STRUCT<g: OBJECT<b INT, c INT>>> RENAME FIELDS)" -> Row(Row(Row(1, 2))),
+      // One modifier after the other renames and adds attributes.
+      "CAST(CAST(v AS OBJECT<b INT, a INT> RENAME FIELDS) AS OBJECT<a INT, x INT, b INT> " +
+        "ADD FIELDS)" -> Row(2, null, 1))
+    Seq("named_struct", "object").foreach { value =>
+      checkInAllModes(
+        values, s"(SELECT id, $value('a', CAST(id AS INT), 'b', string(id + 1)) AS v " +
+          "FROM range(1, 2))")
+    }
+    // The names in a STRUCT can also repeat.
+    checkInAllModes(
+      Seq(
+        "CAST(struct(id, 'x') AS OBJECT<a INT, b STRING> RENAME FIELDS)" -> Row(0, "x"),
+        "CAST(named_struct('a', id, 'a', 'x') AS OBJECT<b INT, a STRING> RENAME FIELDS)" ->
+          Row(0, "x"),
+        "TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<b INT, a INT> RENAME FIELDS)" ->
+          Row(null, 2),
+        "TRY_CAST(object('a', id + 1000, 'b', 1) AS OBJECT<b TINYINT NOT NULL, a INT> " +
+          "RENAME FIELDS)" -> null),
+      "range(1)")
+  }
+
+  test("SPARK-62173: RENAME FIELDS reports a failed attribute by the ANSI mode") {
+    val query = "SELECT CAST(object('a', IF(id = 0, 'x', '1'), 'b', 'y') " +
+      "AS OBJECT<b INT, a STRING> RENAME FIELDS) FROM range(2)"
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      val e = intercept[SparkNumberFormatException](sql(query).collect())
+      assert(e.getCondition === "CAST_INVALID_INPUT")
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      checkAnswer(sql(query), Seq(Row(Row(null, "y")), Row(Row(1, "y"))))
+    }
+  }
+
+  test("SPARK-62173: RENAME FIELDS needs the same number of attributes and valid conversions") {
+    def quoted(text: String): String = "\"" + text + "\""
+    Seq("true", "false").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        Seq(
+          ("CAST(object('a', 1, 'b', 2) AS OBJECT<x: INT> RENAME FIELDS)",
+            "OBJECT<a: INT NOT NULL, b: INT NOT NULL>", "OBJECT<x: INT>", 2, 1),
+          ("CAST(named_struct('a', 1) AS OBJECT<a: INT, b: INT> RENAME FIELDS)",
+            "STRUCT<a: INT NOT NULL>", "OBJECT<a: INT, b: INT>", 1, 2),
+          ("CAST(object('l', array(object('a', 1))) AS OBJECT<l: ARRAY<OBJECT<a: INT, b: INT>>> " +
+            "RENAME FIELDS)", "OBJECT<a: INT NOT NULL>", "OBJECT<a: INT, b: INT>", 1, 2)
+        ).foreach { case (cast, from, to, fromNum, toNum) =>
+          Seq(cast, s"TRY_$cast").foreach { text =>
+            checkError(
+              exception = intercept[AnalysisException](sql(s"SELECT $text")),
+              condition = "DATATYPE_MISMATCH.OBJECT_RENAME_DEGREE_MISMATCH",
+              parameters = Map(
+                "sqlExpr" -> quoted(text.replaceAll("'(\\w)'", "$1")),
+                "srcType" -> quoted(from),
+                "targetType" -> quoted(to),
+                "srcNum" -> fromNum.toString,
+                "targetNum" -> toNum.toString),
+              context = ExpectedContext(text, 7, 6 + text.length))
+          }
+        }
+        Seq(
+          "CAST(object('a', array(1)) AS OBJECT<b INT> RENAME FIELDS)",
+          "CAST(object('a', nullif(1, 2)) AS OBJECT<b INT NOT NULL> RENAME FIELDS)",
+          "CAST(object('s', named_struct('a', 1)) AS OBJECT<s STRUCT<a: INT, b: INT>> " +
+            "RENAME FIELDS)",
+          "CAST(parse_json('{}') AS OBJECT<a INT> RENAME FIELDS)",
+          "CAST(1 AS OBJECT<a INT> RENAME FIELDS)").foreach { cast =>
+          assertCastFails(s"SELECT $cast")
+          assertCastFails(s"SELECT TRY_$cast")
+        }
+      }
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // As without the modifier, the error suggests a TRY_CAST if that works.
+      val cast = "CAST(object('a', 1, 'b', 2) AS OBJECT<b BINARY, x INT> RENAME FIELDS)"
+      val e = intercept[AnalysisException](sql(s"SELECT $cast"))
+      assert(e.getCondition === "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION")
+      assert(e.getMessageParameters.get("functionNames") === "`try_cast`")
+      sql(s"SELECT TRY_$cast").collect()
+    }
+  }
+
+  test("SPARK-62173: RENAME FIELDS rejects a nested OBJECT with the names in another order") {
+    // The source, the target with a nested type, the path of this type, and the result if the
+    // nested attributes are renamed in their order and then reordered by name.
+    val casts = Seq(
+      ("object('k', 7, 'l', array(%s))", "OBJECT<key INT, l ARRAY<%s>>", "`l`.`element`",
+        Row(7, Seq(Row(2.5D, 1.5D)))),
+      ("named_struct('k', 7, 'o', %s)", "OBJECT<key INT, p %s>", "`p`", Row(7, Row(2.5D, 1.5D))),
+      ("object('m', map('x', %s))", "OBJECT<n MAP<STRING, %s>>", "`n`.`value`",
+        Row(Map("x" -> Row(2.5D, 1.5D)))),
+      ("object('m', map(%s, 1))", "OBJECT<n MAP<%s, INT>>", "`n`.`key`",
+        Row(Map(Row(2.5D, 1.5D) -> 1))),
+      ("object('s', named_struct('o', %s))", "OBJECT<t STRUCT<p: %s>>", "`t`.`p`",
+        Row(Row(Row(2.5D, 1.5D)))),
+      ("object('s', object('o', %s))", "OBJECT<t OBJECT<p %s>>", "`t`.`p`",
+        Row(Row(Row(2.5D, 1.5D)))))
+    for {
+      (source, target, path, result) <- casts
+      value <- Seq("object", "named_struct")
+      cast <- Seq("CAST", "TRY_CAST")
+      ansi <- Seq("true", "false")
+      singlePass <- Seq(true, false)
+    } withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+      val from = source.format(s"$value('lat', 1.5D, 'lon', 2.5D)")
+      val reordered = target.format("OBJECT<lon DOUBLE, lat DOUBLE>")
+      val query = s"SELECT $cast($from AS $reordered RENAME FIELDS)"
+      val e = intercept[AnalysisException](analyze(query, singlePass))
+      assert(e.getCondition === "DATATYPE_MISMATCH.OBJECT_RENAME_NESTED_REORDER", query)
+      assert(e.getMessageParameters.get("objectPath") === path, query)
+      val kind = if (value == "object") "OBJECT" else "STRUCT"
+      assert(e.getMessageParameters.get("srcType") ===
+        "\"" + kind + "<lat: DOUBLE NOT NULL, lon: DOUBLE NOT NULL>\"")
+      assert(e.getMessageParameters.get("targetType") === "\"OBJECT<lon: DOUBLE, lat: DOUBLE>\"")
+
+      // The error suggests this.
+      val sameOrder = target.format("OBJECT<lat DOUBLE, lon DOUBLE>")
+      checkAnswer(
+        analyze(s"SELECT $cast($cast($from AS $sameOrder RENAME FIELDS) AS $reordered)",
+          singlePass),
+        Row(result))
+    }
+  }
+
+  test("SPARK-62173: the case sensitivity decides if the names of a nested OBJECT are the same") {
+    val query = "SELECT CAST(object('o', object('a', id, 'b', id + 1)) " +
+      "AS OBJECT<o OBJECT<B INT, A INT>> RENAME FIELDS) AS o FROM range(1)"
+    val expected = Row(Row(Row(0, 1)))
+    Seq(true, false).foreach { singlePass =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        checkAnswer(analyze(query, singlePass), expected)
+      }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        val e = intercept[AnalysisException](analyze(query, singlePass))
+        assert(e.getCondition === "DATATYPE_MISMATCH.OBJECT_RENAME_NESTED_REORDER")
+      }
+    }
+    // A stored cast keeps the setting under which it was created.
+    withTempView("tv") {
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(s"CREATE TEMPORARY VIEW tv AS $query")
+      }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        checkAnswer(spark.table("tv"), expected)
+      }
+    }
+  }
+
+  test("SPARK-62173: only a user CAST with RENAME FIELDS renames attributes") {
+    Seq("object", "named_struct").foreach { value =>
+      checkNeedsUserCast(
+        s"$value('a', 1, 'b', 2)", "OBJECT<b INT, c INT>", Row(1, 2), modifier = " RENAME FIELDS")
+    }
+  }
+
+  test("SPARK-62173: a CAST with RENAME FIELDS is not equal to other casts") {
+    val target = "OBJECT<b BIGINT, a BIGINT>"
+    // Both casts are valid, and only the modifier tells them apart.
+    checkAnswer(
+      sql(s"SELECT CAST(o AS $target), CAST(o AS $target RENAME FIELDS), CAST(o AS $target), " +
+        s"CAST(o AS $target) = CAST(o AS $target RENAME FIELDS) " +
+        "FROM (SELECT object('a', id, 'b', id + 1) AS o FROM range(1))"),
+      Row(Row(1L, 0L), Row(0L, 1L), Row(1L, 0L), false))
+    val o = "object('a', id % 2, 'b', 5L)"
+    val renaming = s"CAST($o AS $target RENAME FIELDS)"
+    checkAnswer(
+      sql(s"SELECT $renaming, count(*) FROM range(4) GROUP BY $renaming"),
+      Seq(Row(Row(0L, 5L), 2L), Row(Row(1L, 5L), 2L)))
+    val e = intercept[AnalysisException](
+      sql(s"SELECT CAST($o AS $target), count(*) FROM range(4) GROUP BY $renaming"))
+    assert(e.getCondition === "MISSING_AGGREGATION")
+    assert(sql("SELECT CAST(object('a', id) AS OBJECT<b INT> RENAME FIELDS) FROM range(1)")
+      .columns === Array("CAST(object(a, id) AS OBJECT<b: INT> RENAME FIELDS)"))
+    withTempView("t") {
+      sql(s"CREATE TEMPORARY VIEW t AS SELECT $o AS o FROM range(1)")
+      val byName = s"SELECT CAST(o AS $target) FROM t"
+      sql(byName).cache()
+      try {
+        checkAnswer(sql(s"SELECT CAST(o AS $target RENAME FIELDS) FROM t"), Row(Row(0L, 5L)))
+        checkAnswer(sql(byName), Row(Row(5L, 0L)))
+      } finally {
+        sql(byName).unpersist(blocking = true)
+      }
+    }
+  }
+
+  test("SPARK-62173: the optimizer keeps RENAME FIELDS") {
+    val target = "OBJECT<b STRING, a BIGINT>"
+    val rules = Seq(
+      "ConstantFolding", "SimplifyCasts", "PushFoldableIntoBranches", "NullPropagation",
+      "FoldablePropagation", "ConvertToLocalRelation", "CollapseProject", "PushDownPredicates",
+      "PushProjectionThroughUnion", "InferFiltersFromConstraints", "SimplifyConditionals",
+      "OptimizeIn", "UnwrapCastInBinaryComparison", "SimplifyExtractValueOps",
+      "RemoveNoopOperators").map("org.apache.spark.sql.catalyst.optimizer." + _).mkString(",")
+    Seq(
+      s"SELECT CAST(object('a', 1, 'b', '2') AS $target RENAME FIELDS) AS o" ->
+        Seq(Row(Row("1", 2L))),
+      s"SELECT CAST(IF(id = 0, object('a', 1, 'b', '2'), object('a', 3, 'b', '4')) " +
+        s"AS $target RENAME FIELDS) FROM range(2)" -> Seq(Row(Row("1", 2L)), Row(Row("3", 4L))),
+      s"SELECT o.b FROM (SELECT CAST(object('a', id, 'b', string(id + 1)) " +
+        s"AS $target RENAME FIELDS) AS o FROM range(3)) WHERE o.a = 2" -> Seq(Row("1")),
+      s"SELECT CAST(o AS $target RENAME FIELDS) FROM (SELECT object('a', id, 'b', '5') AS o " +
+        "FROM range(1) UNION ALL SELECT object('a', id + 1, 'b', '6') FROM range(1))" ->
+        Seq(Row(Row("0", 5L)), Row(Row("1", 6L))),
+      // The same names in the same order, so only the other casts change the value.
+      "SELECT CAST(CAST(CAST(o AS OBJECT<a BIGINT, b BIGINT> RENAME FIELDS) " +
+        "AS OBJECT<b BIGINT, a BIGINT> RENAME FIELDS) AS OBJECT<a BIGINT, b BIGINT>) " +
+        "FROM (SELECT object('a', id, 'b', id + 1) AS o FROM range(1))" -> Seq(Row(Row(1L, 0L))),
+      s"SELECT l.id FROM range(3) l JOIN range(3) r ON l.id = r.id AND " +
+        s"CAST(object('a', l.id, 'b', '7') AS $target RENAME FIELDS) = object('b', '2', 'a', 7L)" ->
+        Seq(Row(2L)),
+      s"SELECT id FROM range(3) WHERE CAST(object('a', id, 'b', '7') AS $target RENAME FIELDS).b " +
+        "IN ('1', '2')" -> Seq(Row(1L), Row(2L))
+    ).foreach { case (query, expected) =>
+      checkAnswer(sql(query), expected)
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> rules) {
+        checkAnswer(sql(query), expected)
+      }
+    }
+  }
+
+  test("SPARK-62173: RENAME FIELDS decides on the time zone and on duplicate map keys") {
+    // By name, neither cast converts a value.
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+        withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> mode) {
+          // The view keeps the time zone of its creation.
+          withTempView("v") {
+            withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+              sql(
+                """CREATE TEMPORARY VIEW v AS SELECT unix_seconds(CAST(
+                  |  object('a', '1970-01-01 00:00:00', 'b', timestamp_seconds(id))
+                  |  AS OBJECT<b TIMESTAMP, a STRING> RENAME FIELDS).b) AS s
+                  |FROM range(1)""".stripMargin)
+            }
+            withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+              checkAnswer(spark.table("v"), Row(28800L))
+            }
+          }
+          def query(modifier: String): String =
+            s"""SELECT map_entries(CAST(
+               |  object('m', map(id + 0.2D, 1, id + 0.7D, 2), 'n', map(1, 3))
+               |  AS OBJECT<n MAP<INT, INT>, m MAP<DOUBLE, INT>>$modifier).n)
+               |FROM range(1)""".stripMargin
+          withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "EXCEPTION") {
+            checkAnswer(sql(query("")), Row(Seq(Row(1, 3))))
+            val e = intercept[SparkRuntimeException](sql(query(" RENAME FIELDS")).collect())
+            assert(e.getCondition === "DUPLICATED_MAP_KEY")
+          }
+          withSQLConf(SQLConf.MAP_KEY_DEDUP_POLICY.key -> "LAST_WIN") {
+            checkAnswer(sql(query(" RENAME FIELDS")), Row(Seq(Row(0, 2))))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62173: RENAME FIELDS reads a UNION of STRUCTs with other field names") {
+    def query(filter: String): DataFrame = sql(
+      s"""SELECT CAST(s AS OBJECT<b BIGINT, a INT> RENAME FIELDS) FROM (
+         |  SELECT named_struct('a', id, 'b', id + 1) AS s FROM range(1) WHERE $filter
+         |  UNION ALL SELECT named_struct('b', id + 10, 'x', id + 20) FROM range(1))
+         |""".stripMargin)
+    checkAnswer(query("true"), Seq(Row(Row(0, 1)), Row(Row(10, 20))))
+    checkAnswer(query("false"), Row(Row(10, 20)))
+    // The names of the first branch count, also if those of the other one are in another order.
+    def nestedQuery(filter: String): DataFrame = sql(
+      s"""SELECT CAST(s AS OBJECT<x STRUCT<o: OBJECT<a BIGINT, b INT>>> RENAME FIELDS) FROM (
+         |  SELECT struct(struct(named_struct('a', id, 'b', id + 1))) AS s
+         |  FROM range(1) WHERE $filter
+         |  UNION ALL SELECT struct(struct(named_struct('b', id + 10, 'a', id + 20))) FROM range(1))
+         |""".stripMargin)
+    checkAnswer(nestedQuery("true"), Seq(Row(Row(Row(Row(0, 1)))), Row(Row(Row(Row(10, 20))))))
+    checkAnswer(nestedQuery("false"), Row(Row(Row(Row(10, 20)))))
+    // The STRUCT is in an OBJECT whose names are only reordered. By name, it is paired with the
+    // INT.
+    val rules = Seq(PushProjectionThroughUnion, PropagateEmptyRelation).map(_.ruleName)
+    for {
+      excludedRules <- Seq("", rules.head, rules.mkString(","))
+      (source, target, result) <- Seq[(String, String, Row => Any)](
+        ("s", "OBJECT<x BIGINT, y BIGINT>", identity),
+        ("array(s)", "ARRAY<OBJECT<x BIGINT, y BIGINT>>", Seq(_)),
+        ("map('k', s)", "MAP<STRING, OBJECT<x BIGINT, y BIGINT>>", r => Map("k" -> r)))
+    } withClue(s"excludedRules=$excludedRules, target=$target: ") {
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedRules) {
+        def objectQuery(filter: String): DataFrame = sql(
+          s"""SELECT CAST(object('a', $source, 'b', 1) AS OBJECT<b $target, a INT> RENAME FIELDS)
+             |FROM (
+             |  SELECT named_struct('x', id, 'y', id + 1) AS s FROM range(1) WHERE $filter
+             |  UNION ALL SELECT named_struct('y', id + 10, 'x', id + 20) FROM range(1))
+             |""".stripMargin)
+        val second = Row(Row(result(Row(10, 20)), 1))
+        checkAnswer(objectQuery("true"), Seq(Row(Row(result(Row(0, 1)), 1)), second))
+        checkAnswer(objectQuery("false"), second)
+      }
+    }
+  }
+
+  test("SPARK-62173: RENAME FIELDS to an OBJECT whose generated code is split") {
+    val names = (0 until 150).map(i => s"c$i")
+    val value = names.zipWithIndex.map { case (n, i) => s"'$n', id + $i" }
+      .mkString("object(", ", ", ")")
+    val target = names.reverse.map(n => s"$n STRING").mkString("OBJECT<", ", ", ">")
+    def expected(id: Int): Row = Row(Row.fromSeq(names.indices.map(i => (id + i).toString)))
+    Seq("CODEGEN_ONLY", "NO_CODEGEN").foreach { mode =>
+      withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+          SQLConf.WHOLESTAGE_MAX_NUM_FIELDS.key -> "1000",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> (mode == "CODEGEN_ONLY").toString) {
+        checkAnswer(
+          sql(s"SELECT CAST($value AS $target RENAME FIELDS) FROM range(2)"),
+          Seq(expected(0), expected(1)))
+      }
+    }
+  }
+
+  /**
+   * Analyzes the query with the given analyzer. `checkAnswer` itself does not work with the
+   * single-pass one. In tests, that one also runs by default, if it supports the query.
+   */
+  private def analyze(query: String, singlePass: Boolean): DataFrame = withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+    sql(query)
+  }
+
+  test("SPARK-62173: RENAME FIELDS in both analyzers and in stored code") {
+    val casts = for (value <- Seq("object", "named_struct"); prefix <- Seq("", "TRY_")) yield {
+      s"${prefix}CAST($value('a', id, 'b', id + 1) AS OBJECT<b INT, a INT> RENAME FIELDS)"
+    }
+    val expected = Row(Row(0, 1))
+    casts.foreach { cast =>
+      for (singlePass <- Seq(true, false); caseSensitive <- Seq(true, false)) {
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString) {
+          checkAnswer(analyze(s"SELECT $cast AS o FROM range(1)", singlePass), expected)
+        }
+      }
+      Seq(true, false).foreach { storeAnalyzedPlan =>
+        withSQLConf(SQLConf.STORE_ANALYZED_PLAN_FOR_VIEW.key -> storeAnalyzedPlan.toString) {
+          withTempView("tv") {
+            sql(s"CREATE TEMPORARY VIEW tv AS SELECT $cast AS o FROM range(1)")
+            checkAnswer(spark.table("tv"), expected)
+          }
+        }
+      }
+      withView("v") {
+        withUserDefinedFunction("f" -> false) {
+          sql(s"CREATE VIEW v AS SELECT $cast AS o FROM range(1)")
+          checkAnswer(spark.table("v"), expected)
+          sql(s"CREATE FUNCTION f(id BIGINT) RETURNS OBJECT<b INT, a INT> RETURN $cast")
+          checkAnswer(sql("SELECT f(id) FROM range(1)"), expected)
+        }
+      }
+      withSessionVariable("x") {
+        sql(s"DECLARE x OBJECT<b INT, a INT> DEFAULT ${cast.replace("id", "0")}")
+        checkAnswer(sql("SELECT x"), expected)
+        sql("SET VAR x = NULL")
+        sql("SET VAR x = DEFAULT")
+        checkAnswer(sql("SELECT x"), expected)
+      }
+    }
+    // The names of the target can differ only in case, also if the view is read under the other
+    // setting.
+    val target = "OBJECT<A INT, a INT>"
+    val query = s"SELECT CAST(object('a', id, 'b', id + 1) AS $target RENAME FIELDS) AS o " +
+      "FROM range(1)"
+    withTempView("tv") {
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        sql(s"CREATE TEMPORARY VIEW tv AS $query")
+        checkAnswer(spark.table("tv"), expected)
+      }
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+        checkAnswer(spark.table("tv"), expected)
+        val e = intercept[AnalysisException](sql(query))
+        assert(e.getCondition === "OBJECT_DUPLICATE_ATTRIBUTE")
+      }
+    }
+  }
+
+  test("SPARK-62173: constraints, generated columns and defaults with RENAME FIELDS") {
+    withTable("testcat.t") {
+      sql(
+        """CREATE TABLE testcat.t (
+          |  o OBJECT<a INT, b INT>,
+          |  g OBJECT<b INT, a INT>
+          |    GENERATED ALWAYS AS (CAST(o AS OBJECT<b INT, a INT> RENAME FIELDS)),
+          |  d OBJECT<b INT, a INT>
+          |    DEFAULT TRY_CAST(named_struct('a', '4', 'b', 5)
+          |      AS OBJECT<b INT, a INT> RENAME FIELDS),
+          |  CONSTRAINT c CHECK (
+          |    to_json(CAST(o AS OBJECT<b INT, a INT> RENAME FIELDS)) = '{"b":1,"a":2}'))
+          |""".stripMargin)
+      sql("INSERT INTO testcat.t (o) VALUES (object('a', 1, 'b', 2))")
+      checkAnswer(spark.table("testcat.t"), Row(Row(1, 2), Row(1, 2), Row(4, 5)))
+      val e = intercept[SparkRuntimeException](
+        sql("INSERT INTO testcat.t (o) SELECT object('a', 2, 'b', 1)").collect())
+      assert(e.getCondition === "CHECK_CONSTRAINT_VIOLATION")
+    }
+  }
+
+  test("SPARK-62173: collations in a CAST with RENAME FIELDS") {
+    withView("v") {
+      // The default collation rebuilds the CAST with another type.
+      sql(
+        """CREATE VIEW v DEFAULT COLLATION UTF8_LCASE AS SELECT
+          |  CAST(named_struct('a', 'x', 'b', 'y') AS OBJECT<b STRING, a STRING> RENAME FIELDS)
+          |  AS o""".stripMargin)
+      Seq(true, false).foreach { singlePass =>
+        checkAnswer(
+          analyze("SELECT o.b = 'X', o.a = 'Y', typeof(o) FROM v", singlePass),
+          Row(true, true, "object<b:string collate UTF8_LCASE,a:string collate UTF8_LCASE>"))
+      }
+    }
+  }
+
+  test("SPARK-62173: RENAME FIELDS needs an OBJECT type, and excludes ADD FIELDS") {
+    Seq("STRUCT<a: INT>", "ARRAY<OBJECT<a INT>>", "STRING").foreach { target =>
+      val e = intercept[ParseException](
+        sql(s"SELECT CAST(object('a', 1) AS $target RENAME FIELDS)"))
+      assert(e.getCondition === "INVALID_SQL_SYNTAX.CAST_MODIFIER_WITHOUT_OBJECT")
+    }
+    Seq("ADD FIELDS RENAME FIELDS", "RENAME FIELDS ADD FIELDS").foreach { modifiers =>
+      val e = intercept[ParseException](
+        sql(s"SELECT CAST(object('a', 1) AS OBJECT<b INT> $modifiers)"))
+      assert(e.getCondition === "PARSE_SYNTAX_ERROR")
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val e = intercept[SparkException](
+        sql("SELECT CAST(named_struct('a', 1) AS OBJECT<b INT> RENAME FIELDS)"))
       assert(e.getCondition === "FEATURE_NOT_ENABLED")
     }
   }

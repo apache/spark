@@ -49,6 +49,11 @@ import org.apache.spark.util.Utils
 object CastModifier extends Enumeration {
   /** The attributes that the source does not have are NULL. */
   val ADD_FIELDS = Value("ADD FIELDS")
+  /**
+   * The attributes are matched by position, whatever the names of the source are. A nested OBJECT
+   * must not have the same names in another order.
+   */
+  val RENAME_FIELDS = Value("RENAME FIELDS")
 }
 
 object Cast extends QueryErrorsBase {
@@ -676,6 +681,50 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
+   * The source type of a cast from `from` to `to` with RENAME FIELDS: each STRUCT or OBJECT has the
+   * kind and the field names of its target, so a user CAST by name matches the fields by position.
+   * The values are the same rows. A value that only gets other names then has the type of its
+   * target, so the cast does not copy it. If the numbers of fields differ, the type stays, and the
+   * cast is not valid.
+   */
+  private def renameFields(from: DataType, to: DataType): DataType = (from, to) match {
+    case (StructLike(fromFields), StructLike(toFields)) if fromFields.length == toFields.length =>
+      val fields = fromFields.zip(toFields).map { case (f, t) =>
+        f.copy(name = t.name, dataType = renameFields(f.dataType, t.dataType))
+      }
+      if (to.isInstanceOf[SqlObjectType]) SqlObjectType(fields) else StructType(fields)
+    case (ArrayType(fromType, containsNull), ArrayType(toType, _)) =>
+      ArrayType(renameFields(fromType, toType), containsNull)
+    case (MapType(fromKey, fromValue, containsNull), MapType(toKey, toValue, _)) =>
+      MapType(renameFields(fromKey, toKey), renameFields(fromValue, toValue), containsNull)
+    case _ => from
+  }
+
+  /**
+   * The first OBJECT in `to` for which `p` is true, as its path, the type of its source, and its
+   * own type. As for RENAME FIELDS, the source is found by position. The arguments of `p` are the
+   * path, which is empty for `to` itself, and the fields of the source and of the OBJECT.
+   */
+  private def findRenamedObject(from: DataType, to: DataType, path: Seq[String] = Nil)(
+      p: (Seq[String], Array[StructField], Array[StructField]) => Boolean)
+    : Option[(Seq[String], DataType, DataType)] = {
+    def find(from: DataType, to: DataType, name: String) =
+      findRenamedObject(from, to, path :+ name)(p)
+    (from, to) match {
+      case (StructLike(fromFields), SqlObjectType(toFields)) if p(path, fromFields, toFields) =>
+        Some((path, from, to))
+      case (StructLike(fromFields), StructLike(toFields)) =>
+        fromFields.zip(toFields).flatMap { case (f, t) =>
+          find(f.dataType, t.dataType, t.name)
+        }.headOption
+      case (ArrayType(fromType, _), ArrayType(toType, _)) => find(fromType, toType, "element")
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+        find(fromKey, toKey, "key").orElse(find(fromValue, toValue, "value"))
+      case _ => None
+    }
+  }
+
+  /**
    * Whether an assignment to a declared type `to`, or a user CAST to it, accepts a value of type
    * `from`. Both convert an OBJECT to another OBJECT whose attributes have the same names, if a
    * STRUCT with these fields could be cast. An assignment needs them in the same order, too. Only a
@@ -729,10 +778,11 @@ object Cast extends QueryErrorsBase {
   /**
    * Returns `newChild`, which replaces the child of `cast`, with the STRUCT field names of the old
    * child if the cast matches these names, as only a user CAST of a STRUCT to an OBJECT does, also
-   * a nested one. The branches of a UNION can have STRUCTs with other field names, as only the
-   * names of the first branch count. The optimizer replaces a column of the UNION by the one of a
-   * branch, and the cast must not see its names. This includes STRUCTs inside of an OBJECT, which
-   * can be built above the UNION.
+   * a nested one. With RENAME FIELDS, the STRUCTs that count are those which the cast pairs by
+   * position with an OBJECT, as it checks that a nested one is not reordered. The branches of a
+   * UNION can have STRUCTs with other field names, as only the names of the first branch count. The
+   * optimizer replaces a column of the UNION by the one of a branch, and the cast must not see its
+   * names. This includes STRUCTs inside of an OBJECT, which can be built above the UNION.
    *
    * The names are kept by a cast to the type of the new child with other STRUCT field names, so it
    * returns its input. It has the tags of a user CAST, as a cast without a tag only converts
@@ -748,7 +798,7 @@ object Cast extends QueryErrorsBase {
         // This comes first, as a canonicalized plan must not compute the rest.
         !haveSameShape(cast.child, newChild) &&
         cast.child.resolved && newChild.resolved &&
-        readsFieldNames(cast.child.dataType, cast.dataType) &&
+        readsFieldNames(cast.child.dataType, cast.dataType, cast.renamesFields) &&
         // The types differ in STRUCT field names, and in nothing else but nullability and metadata.
         dataType != newChild.dataType &&
         DataType.equalsIgnoreFieldMetadata(dataType.asNullable, cast.child.dataType.asNullable) &&
@@ -785,15 +835,24 @@ object Cast extends QueryErrorsBase {
     case _ => left == right
   }
 
-  /** Whether a valid cast of `from` to `to` matches the field names of a STRUCT in `from`. */
-  private def readsFieldNames(from: DataType, to: DataType): Boolean = (from, to) match {
-    case (_: StructType, _: SqlObjectType) => true
-    case CastFields(fields) =>
-      fields.exists { case (f, t) => readsFieldNames(f.dataType, t.dataType) }
-    case (ArrayType(fromType, _), ArrayType(toType, _)) => readsFieldNames(fromType, toType)
-    case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
-      readsFieldNames(fromKey, toKey) || readsFieldNames(fromValue, toValue)
-    case _ => false
+  /**
+   * Whether a valid cast of `from` to `to` matches the field names of a STRUCT in `from` with those
+   * of an OBJECT. RENAME FIELDS, for which `byPosition` is true, pairs the attributes of every
+   * OBJECT by position, and reads the names of a nested STRUCT to reject a reordered one.
+   */
+  private def readsFieldNames(from: DataType, to: DataType, byPosition: Boolean): Boolean = {
+    def reads(from: DataType, to: DataType): Boolean = (from, to) match {
+      case (_: StructType, _: SqlObjectType) => true
+      case (StructLike(fromFields), StructLike(toFields)) if byPosition =>
+        fromFields.zip(toFields).exists { case (f, t) => reads(f.dataType, t.dataType) }
+      case CastFields(fields) =>
+        fields.exists { case (f, t) => reads(f.dataType, t.dataType) }
+      case (ArrayType(fromType, _), ArrayType(toType, _)) => reads(fromType, toType)
+      case (MapType(fromKey, fromValue, _), MapType(toKey, toValue, _)) =>
+        reads(fromKey, toKey) || reads(fromValue, toValue)
+      case _ => false
+    }
+    reads(from, to)
   }
 
   /**
@@ -1367,6 +1426,10 @@ object Cast extends QueryErrorsBase {
    * to INTERVAL returns NULL for a string that is not an interval, and a cast of DOUBLE to DECIMAL
    * returns NULL for NaN. The cast can still be invalid, in ANSI mode or because the attribute
    * names of an OBJECT, which this does not compare, do not match.
+   *
+   * The attributes of an OBJECT are paired by name if they can be. RENAME FIELDS pairs them by
+   * position, so to decide this for an existing cast, use the method of the cast, which passes the
+   * type of its child as the cast pairs the attributes.
    */
   private[catalyst] def neverAddsNestedNull(from: DataType, to: DataType): Boolean = {
     val (fromType, toType) = objectsToStructs(from, to)
@@ -1600,7 +1663,8 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Leaves out the modifier, which few rules need. A rule that rebuilds a cast that it matched must
-   * use `copy` to keep the modifier.
+   * use `copy` to keep the modifier. Without RENAME FIELDS, a cast can be valid and return the
+   * attributes in another order.
    */
   def unapply(cast: Cast): Some[(Expression, DataType, Option[String], EvalMode.Value)] =
     Some((cast.child, cast.dataType, cast.timeZoneId, cast.evalMode))
@@ -1673,8 +1737,7 @@ case class Cast(
   }
 
   override def contextIndependentFoldable: Boolean = {
-    child.contextIndependentFoldable && !Cast.needsTimeZone(child.dataType, dataType) &&
-      specialDatetimeValue.isEmpty
+    child.contextIndependentFoldable && !needsTimeZone && specialDatetimeValue.isEmpty
   }
 
   /**
@@ -1695,6 +1758,8 @@ case class Cast(
 
   private def typeCheckFailureInCast: DataTypeMismatch = {
     lazy val objectFailure = notNullAddedField
+      .orElse(renameDegreeMismatch)
+      .orElse(renameNestedReorder)
       .orElse(suggestedObjectCast.map(Cast.suggestFunctions(child.dataType, dataType, _)))
     evalMode match {
       case _ if child.dataType == VariantType && !Cast.variantFileInNotNullSlot(dataType) &&
@@ -1739,7 +1804,7 @@ case class Cast(
   private def suggestedObjectCast: Option[String] = {
     def userCastIsValid(canCast: (DataType, DataType) => Boolean): Boolean =
       Cast.containsObject(child.dataType, dataType) && Cast.canCastMatchingObjects(
-        child.dataType, dataType, comparesCase, byUser = true, canCast, addsFields)
+        childType, dataType, comparesCase, byUser = true, canCast, addsFields)
     def tryCast: Option[String] = Option.when(userCastIsValid(Cast.canTryCast))("try_cast")
     if (containsTag(Cast.BY_TABLE_INSERTION) || containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
       val canUserCast: (DataType, DataType) => Boolean =
@@ -1770,6 +1835,50 @@ case class Cast(
           "srcType" -> toSQLType(child.dataType),
           "targetType" -> toSQLType(dataType),
           "attributeName" -> toSQLId(path)))
+    }
+
+  private def renamesFields: Boolean = modifier.contains(CastModifier.RENAME_FIELDS)
+
+  // The type of the child, as RENAME FIELDS sees it. Everything that depends on how the attributes
+  // are matched must use this type.
+  private def childType: DataType =
+    if (renamesFields) Cast.renameFields(child.dataType, dataType) else child.dataType
+
+  /**
+   * Whether this cast, with the type `to` instead, never returns a NULL in a nested NOT NULL field.
+   * `to` must have the same attributes as the type of this cast. See `Cast.neverAddsNestedNull`.
+   */
+  private[catalyst] def neverAddsNestedNull(to: DataType): Boolean =
+    Cast.neverAddsNestedNull(childType, to)
+
+  private def renameDegreeMismatch: Option[DataTypeMismatch] =
+    Option.when(renamesFields) {
+      Cast.findRenamedObject(child.dataType, dataType) { (_, from, to) => from.length != to.length }
+    }.flatten.map { case (_, from @ StructLike(fromFields), to @ StructLike(toFields)) =>
+      DataTypeMismatch(
+        errorSubClass = "OBJECT_RENAME_DEGREE_MISMATCH",
+        messageParameters = Map(
+          "srcType" -> toSQLType(from),
+          "targetType" -> toSQLType(to),
+          "srcNum" -> fromFields.length.toString,
+          "targetNum" -> toFields.length.toString))
+    }
+
+  // The names in a nested OBJECT that are only reordered could be meant by position or by name. At
+  // the top level, the modifier says that it is by position.
+  private def renameNestedReorder: Option[DataTypeMismatch] =
+    Option.when(renamesFields) {
+      Cast.findRenamedObject(child.dataType, dataType) { (path, from, to) =>
+        path.nonEmpty &&
+          Cast.attributeOrdinals(from, to, comparesCase).exists(!Cast.inSameOrder(_))
+      }
+    }.flatten.map { case (path, from, to) =>
+      DataTypeMismatch(
+        errorSubClass = "OBJECT_RENAME_NESTED_REORDER",
+        messageParameters = Map(
+          "srcType" -> toSQLType(from),
+          "targetType" -> toSQLType(to),
+          "objectPath" -> toSQLId(path)))
     }
 
   // A modifier needs an OBJECT as the target, and an OBJECT, a STRUCT or a NULL as the source.
@@ -1815,8 +1924,8 @@ case class Cast(
       Cast.canCastMatchingObjects(
         child.dataType, dataType, comparesCase, byUser = false, canCastFn)
     } else if (containsTag(Cast.USER_SPECIFIED_CAST)) {
-      Cast.canCastMatchingObjects(
-        child.dataType, dataType, comparesCase, byUser = true, canCastFn, addsFields)
+      renameNestedReorder.isEmpty && Cast.canCastMatchingObjects(
+        childType, dataType, comparesCase, byUser = true, canCastFn, addsFields)
     } else if (containsTag(Cast.OBJECT_COMPARISON)) {
       Cast.canCastForObjectComparison(child.dataType, dataType)
     } else {
@@ -1833,7 +1942,7 @@ case class Cast(
   // `nullable` is called often and this visits all nested types.
   @transient private lazy val tryCastTypes: (DataType, DataType) =
     if (Cast.containsObject(child.dataType, dataType)) {
-      Cast.objectsToStructs(child.dataType, dataType)
+      Cast.objectsToStructs(childType, dataType)
     } else {
       (child.dataType, dataType)
     }
@@ -1916,7 +2025,7 @@ case class Cast(
     zoneId,
     allowDuplicateMapKeys)
 
-  def needsTimeZone: Boolean = Cast.needsTimeZone(child.dataType, dataType)
+  def needsTimeZone: Boolean = Cast.needsTimeZone(childType, dataType)
 
   // [[func]] assumes the input is no longer null because eval already does the null check.
   @inline protected[this] def buildCast[T](a: Any, func: T => Any): Any = func(a.asInstanceOf[T])
@@ -2798,7 +2907,7 @@ case class Cast(
     }
   }
 
-  protected[this] lazy val cast: Any => Any = cast(child.dataType, dataType, toNullable = true)
+  protected[this] lazy val cast: Any => Any = cast(childType, dataType, toNullable = true)
 
   protected override def nullSafeEval(input: Any): Any = cast(input)
 
@@ -2814,11 +2923,11 @@ case class Cast(
 
   /** Whether `genCode` generates the child's code as this cast's, the cast changing nothing. */
   private[catalyst] def generatesChildCode: Boolean =
-    Cast.returnsInput(child.dataType, dataType)
+    Cast.returnsInput(childType, dataType)
 
   override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
     val eval = child.genCode(ctx)
-    val nullSafeCast = nullSafeCastFunction(child.dataType, dataType, ctx)
+    val nullSafeCast = nullSafeCastFunction(childType, dataType, ctx)
 
     ev.copy(code = eval.code + castCode(ctx, eval.value, eval.isNull, ev.value, ev.isNull,
       dataType, nullSafeCast, resultNullable = true))
