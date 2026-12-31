@@ -798,12 +798,13 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Returns `newChild`, which replaces the child of `cast`, with the STRUCT field names of the old
-   * child if the cast matches these names, as only a user CAST of a STRUCT to an OBJECT does, also
-   * a nested one. With RENAME FIELDS, the STRUCTs that count are those which the cast pairs by
-   * position with an OBJECT, as it checks that a nested one is not reordered. The branches of a
-   * UNION can have STRUCTs with other field names, as only the names of the first branch count. The
-   * optimizer replaces a column of the UNION by the one of a branch, and the cast must not see its
-   * names. This includes STRUCTs inside of an OBJECT, which can be built above the UNION.
+   * child if the cast matches these names, as only a user CAST or the cast of a view's column from
+   * a STRUCT to an OBJECT does, also a nested one. With RENAME FIELDS, the STRUCTs that count are
+   * those which the cast pairs by position with an OBJECT, as it checks that a nested one is not
+   * reordered. The branches of a UNION can have STRUCTs with other field names, as only the names
+   * of the first branch count. The optimizer replaces a column of the UNION by the one of a branch,
+   * and the cast must not see its names. This includes STRUCTs inside of an OBJECT, which can be
+   * built above the UNION.
    *
    * The names are kept by a cast to the type of the new child with other STRUCT field names, so it
    * returns its input. It has the tags of a user CAST, as a cast without a tag only converts

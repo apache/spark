@@ -66,6 +66,7 @@ import org.apache.spark.sql.types.{
   MetadataBuilder,
   NullType,
   StringType,
+  StructLike,
   StructType,
   VarcharType
 }
@@ -176,7 +177,7 @@ object ViewResolution {
   }
 
   private def hasNestedCharVarcharMetadata(dt: DataType): Boolean = dt match {
-    case StructType(fields) =>
+    case StructLike(fields) =>
       fields.exists { f =>
         CharVarcharUtils.getRawTypeString(f.metadata).isDefined ||
           hasNestedCharVarcharMetadata(f.dataType)
@@ -227,7 +228,12 @@ object ViewResolution {
     }
     // The inner cast enforces the declared bound; the outer one keeps the view's STRING
     // representation, including field metadata and nullability for complex types.
-    alias.withNewChild(cast.copy(child = cast.copy(dataType = target)))
+    val toTarget = cast.copy(dataType = target)
+    val toStored = cast.copy(child = toTarget)
+    // The tags decide whether a cast from or to an OBJECT is valid.
+    toTarget.copyTagsFrom(cast)
+    toStored.copyTagsFrom(cast)
+    alias.withNewChild(toStored)
   }
 
   // Under `WITH SCHEMA BINDING`, `SessionCatalog` emitted `UpCast(col, StringType)` because the
@@ -239,7 +245,8 @@ object ViewResolution {
   private def canUpCastToBound(from: DataType, bound: DataType): Boolean = (from, bound) match {
     case (NullType, _) => true
     case (_: StringType, _: CharType | _: VarcharType) => true
-    case (StructType(fromFields), StructType(toFields)) =>
+    // The `UpCast` to the type with STRING has already compared the attribute names of an OBJECT.
+    case (StructLike(fromFields), StructLike(toFields)) =>
       fromFields.length == toFields.length &&
         fromFields.zip(toFields).forall { case (f1, f2) =>
           (!f1.nullable || f2.nullable) && canUpCastToBound(f1.dataType, f2.dataType)

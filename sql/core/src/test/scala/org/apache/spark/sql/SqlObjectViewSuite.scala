@@ -17,9 +17,8 @@
 
 package org.apache.spark.sql
 
-import java.util.Locale
-
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.sql.connector.catalog.InMemoryRelationCatalog
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{SharedSparkSession, SQLTestUtils}
 
@@ -32,7 +31,7 @@ trait SqlObjectViewSuiteBase extends QueryTest with SQLTestUtils {
   private def columns(name: String): Seq[(String, String)] =
     sql(s"DESCRIBE TABLE $name").collect().map(r => r.getString(0) -> r.getString(1)).toSeq
 
-  private def withBothAnalyzers(f: => Unit): Unit = Seq("true", "false").foreach { singlePass =>
+  protected def withBothAnalyzers(f: => Unit): Unit = Seq("true", "false").foreach { singlePass =>
     withSQLConf(
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass,
       SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
@@ -99,6 +98,11 @@ trait SqlObjectViewSuiteBase extends QueryTest with SQLTestUtils {
           // Its description does not analyze the query.
           assert(columns("created") === Seq("o" -> "object<a:int>"))
         }
+        // Only a value that the session sets takes precedence over the one that the view stores.
+        spark.conf.unset(SQLConf.OBJECT_TYPE_ENABLED.key)
+        withBothAnalyzers(assert(sql("SELECT o FROM created").collect() === Array(Row(Row(1)))))
+        val e = intercept[SparkException](sql("SELECT object('a', 1)"))
+        assert(e.getCondition === "FEATURE_NOT_ENABLED")
       }
     }
   }
@@ -123,7 +127,7 @@ trait SqlObjectViewSuiteBase extends QueryTest with SQLTestUtils {
     ("object<a:int>", Row(1), Some(rejectedByBinding), Some(rejectedByCast)),
     ("object<a:int,b:string,c:int>", Row(1, "2", 3),
       Some(rejectedByBinding), Some(rejectedByCast)),
-    // Only an explicit CAST converts between STRUCT and OBJECT.
+    // Only SCHEMA COMPENSATION converts between STRUCT and OBJECT, like an explicit CAST.
     ("struct<a:int,b:string>", Row(1, "2"), Some(rejectedByBinding), None),
     ("struct<x:int,y:string>", Row(1, "2"), Some(rejectedByBinding), Some(rejectedByCast)))
 
@@ -164,10 +168,8 @@ trait SqlObjectViewSuiteBase extends QueryTest with SQLTestUtils {
                       assert(df.collect() === Array(Row(value, Seq(value))))
                   }
                 }
-                // Reading a view that evolves stores the new types. It ignores the case of names.
-                if (newType.toLowerCase(Locale.ROOT) == newType) {
-                  assert(columns("v") === Seq("o" -> viewType, "l" -> s"array<$viewType>"))
-                }
+                // Reading a view that evolves stores the new types.
+                assert(columns("v") === Seq("o" -> viewType, "l" -> s"array<$viewType>"))
               }
             }
           }
@@ -176,22 +178,79 @@ trait SqlObjectViewSuiteBase extends QueryTest with SQLTestUtils {
     }
   }
 
+  test("SPARK-63484: a view with a STRUCT over a column that is an OBJECT now") {
+    withObjectType() {
+      withTable("t") {
+        withView("compensation", "binding") {
+          sql("CREATE TABLE t (s STRUCT<a: INT, b: INT>) USING parquet")
+          sql("CREATE VIEW compensation AS SELECT s FROM t")
+          sql("CREATE VIEW binding WITH SCHEMA BINDING AS SELECT s FROM t")
+          Seq("OBJECT<b: INT, a: INT>" -> "object", "STRUCT<b: INT, a: INT>" -> "named_struct")
+            .foreach { case (newType, function) =>
+              sql("DROP TABLE t")
+              sql(s"CREATE TABLE t (s $newType) USING parquet")
+              sql(s"INSERT INTO t VALUES ($function('b', 2, 'a', 1))")
+              withBothAnalyzers {
+                // By position, like an explicit CAST to a STRUCT.
+                val df = sql("SELECT s FROM compensation")
+                assert(df.schema("s").dataType.simpleString === "struct<a:int,b:int>")
+                assert(df.collect() === Array(Row(Row(2, 1))), newType)
+                if (function == "object") {
+                  val e = intercept[AnalysisException](sql("SELECT s FROM binding"))
+                  assert(e.getCondition === rejectedByBinding)
+                } else {
+                  assert(sql("SELECT s FROM binding").collect() === Array(Row(Row(2, 1))))
+                }
+              }
+            }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63484: the OBJECT dimension of a metric view accepts an up-cast") {
+    withObjectType() {
+      withTable("t") {
+        withView("mv") {
+          sql("CREATE TABLE t (o OBJECT<a: INT>) USING parquet")
+          sql("""CREATE VIEW mv WITH METRICS LANGUAGE YAML AS $$
+                |version: 0.1
+                |source: t
+                |dimensions:
+                |  - name: o
+                |    expr: o
+                |measures:
+                |  - name: c
+                |    expr: count(1)
+                |$$""".stripMargin)
+          sql("DROP TABLE t")
+          sql("CREATE TABLE t (o OBJECT<a: SMALLINT>) USING parquet")
+          sql("INSERT INTO t VALUES (object('a', 1S))")
+          val df = sql("SELECT o, measure(c) FROM mv GROUP BY o")
+          assert(df.schema("o").dataType.simpleString === "object<a:int>")
+          checkAnswer(df, Row(Row(1), 1))
+        }
+      }
+    }
+  }
+
   test("SPARK-63484: a view matches OBJECT attributes with the case sensitivity it stores") {
     withObjectType() {
-      Seq(true, false).foreach { caseSensitive =>
+      for (caseSensitive <- Seq(true, false); mode <- Seq("BINDING", "COMPENSATION")) {
         withTable("t") {
           withView("v") {
             withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString) {
               sql("CREATE TABLE t (o OBJECT<a INT>) USING parquet")
-              sql("CREATE VIEW v AS SELECT o FROM t")
+              sql(s"CREATE VIEW v WITH SCHEMA $mode AS SELECT o FROM t")
             }
             sql("DROP TABLE t")
-            sql("CREATE TABLE t (o OBJECT<A BIGINT>) USING parquet")
-            sql("INSERT INTO t VALUES (object('A', 1L))")
+            sql("CREATE TABLE t (o OBJECT<A SMALLINT>) USING parquet")
+            sql("INSERT INTO t VALUES (object('A', 1S))")
             withSQLConf(SQLConf.CASE_SENSITIVE.key -> (!caseSensitive).toString) {
               if (caseSensitive) {
                 val e = intercept[AnalysisException](sql("SELECT * FROM v"))
-                assert(e.getCondition === rejectedByCast)
+                assert(e.getCondition ===
+                  (if (mode == "BINDING") rejectedByBinding else rejectedByCast))
               } else {
                 checkAnswer(sql("SELECT o.a FROM v"), Row(1))
               }
@@ -222,4 +281,57 @@ trait SqlObjectViewSuiteBase extends QueryTest with SQLTestUtils {
   }
 }
 
-class SqlObjectViewSuite extends SqlObjectViewSuiteBase with SharedSparkSession
+class SqlObjectViewSuite extends SqlObjectViewSuiteBase with SharedSparkSession {
+
+  test("SPARK-63484: a v2 view casts CHAR attributes of an OBJECT as those of a STRUCT") {
+    val catalog = "test_view_catalog"
+    withSQLConf(
+      SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+      s"spark.sql.catalog.$catalog" -> classOf[InMemoryRelationCatalog].getName) {
+      // The new types of the attributes a and n, the value of a, and the results of the two views
+      // in each schema mode: the values, or the condition of the error.
+      val changes = Seq(
+        ("CHAR(3)", "INT", "ab", Right("ab "), Right("ab ")),
+        ("CHAR(3)", "SMALLINT", "ab", Right("ab "), Right("ab ")),
+        ("CHAR(5)", "INT", "ab", Right("ab "), Right("ab ")),
+        ("CHAR(5)", "INT", "abcd", Left("EXCEED_LIMIT_LENGTH"), Left("EXCEED_LIMIT_LENGTH")),
+        ("INT", "INT", "12", Left("CANNOT_UP_CAST_DATATYPE"), Right("12 ")))
+      for {
+        (kind, function) <- Seq("STRUCT" -> "named_struct", "OBJECT" -> "object")
+        (mode, isBinding) <- Seq("BINDING" -> true, "COMPENSATION" -> false)
+        (typeA, typeN, value, binding, compensation) <- changes
+      } withClue(s"$kind, $mode, $typeA, $typeN, $value: ") {
+        withTable("t") {
+          def createTable(typeA: String, typeN: String): Unit =
+            sql(s"CREATE TABLE t (o $kind<a: $typeA, n: $typeN>, a $typeA, n $typeN) USING parquet")
+          // One view reads the column, and the other one builds the value from two columns.
+          val queries = Seq("SELECT o FROM t", s"SELECT $function('a', a, 'n', n) AS o FROM t")
+          val views = queries.indices.map(i => s"$catalog.ns.v$i")
+          try {
+            createTable("CHAR(3)", "INT")
+            views.zip(queries).foreach { case (view, query) =>
+              sql(s"CREATE VIEW $view WITH SCHEMA $mode AS $query")
+            }
+            sql("DROP TABLE t")
+            createTable(typeA, typeN)
+            val typed = if (typeA == "INT") value else s"'$value'"
+            sql(s"INSERT INTO t VALUES ($function('a', $typed, 'n', 1Y), $typed, 1Y)")
+            views.foreach { view =>
+              withBothAnalyzers {
+                val result = try {
+                  Right(sql(s"SELECT o FROM $view").collect().toSeq)
+                } catch {
+                  case e: SparkThrowable => Left(e.getCondition)
+                }
+                val expected = if (isBinding) binding else compensation
+                assert(result === expected.map(a => Seq(Row(Row(a, 1)))), view)
+              }
+            }
+          } finally {
+            views.foreach(view => sql(s"DROP VIEW IF EXISTS $view"))
+          }
+        }
+      }
+    }
+  }
+}

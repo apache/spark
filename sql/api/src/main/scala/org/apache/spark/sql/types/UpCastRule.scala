@@ -95,9 +95,9 @@ private[sql] object UpCastRule {
 
   /**
    * Whether `from` and `to` differ only in field metadata and in nested values that are nullable
-   * in `to` but not in `from`, so that a cast does not change the value. A view needs this for an
-   * OBJECT: its text can give an attribute that is NOT NULL where the type of the view is
-   * nullable.
+   * in `to` but not in `from`, so that a cast does not change the value. For example, the query
+   * of a view can give an OBJECT with a NOT NULL attribute that is nullable in the type of the
+   * view.
    *
    * `DataType.equalsIgnoreCompatibleNullability` is the same check, except that it accepts two
    * OBJECT types only if they differ in nothing but field metadata, because table writes rely on
@@ -126,7 +126,7 @@ private[sql] object UpCastRule {
   /**
    * Whether an OBJECT can be up-cast to another one, or cast to it without a tag, see
    * `Cast.canCastMatchingObjects`. The types can only differ as in `onlyWidensNullability`, or in
-   * STRING attributes that are CHAR or VARCHAR in `from`. A view needs the latter: its text can
+   * STRING attributes that are CHAR or VARCHAR in `from`. For example, the query of a view can
    * give a CHAR where the type of the view, like that of a table column, has a STRING.
    */
   def canUpCastObject(from: SqlObjectType, to: SqlObjectType): Boolean =
