@@ -60,6 +60,7 @@ private[protobuf] class StageDataWrapperSerializer extends ProtobufSerDe[StageDa
       .setResultSerializationTime(stageData.resultSerializationTime)
       .setMemoryBytesSpilled(stageData.memoryBytesSpilled)
       .setDiskBytesSpilled(stageData.diskBytesSpilled)
+      .setDiskSpillWriteTime(stageData.diskSpillWriteTime)
       .setPeakExecutionMemory(stageData.peakExecutionMemory)
       .setInputBytes(stageData.inputBytes)
       .setInputRecords(stageData.inputRecords)
@@ -190,6 +191,7 @@ private[protobuf] class StageDataWrapperSerializer extends ProtobufSerDe[StageDa
       .setResultSerializationTime(tm.resultSerializationTime)
       .setMemoryBytesSpilled(tm.memoryBytesSpilled)
       .setDiskBytesSpilled(tm.diskBytesSpilled)
+      .setDiskSpillWriteTime(tm.diskSpillWriteTime)
       .setPeakExecutionMemory(tm.peakExecutionMemory)
       .setInputMetrics(serializeInputMetrics(tm.inputMetrics))
       .setOutputMetrics(serializeOutputMetrics(tm.outputMetrics))
@@ -279,6 +281,7 @@ private[protobuf] class StageDataWrapperSerializer extends ProtobufSerDe[StageDa
     tmd.peakExecutionMemory.foreach(pem => builder.addPeakExecutionMemory(pem))
     tmd.memoryBytesSpilled.foreach(mbs => builder.addMemoryBytesSpilled(mbs))
     tmd.diskBytesSpilled.foreach(dbs => builder.addDiskBytesSpilled(dbs))
+    tmd.diskSpillWriteTime.foreach(t => builder.addDiskSpillWriteTime(t))
     builder
       .setInputMetrics(serializeInputMetricDistributions(tmd.inputMetrics))
       .setOutputMetrics(serializeOutputMetricDistributions(tmd.outputMetrics))
@@ -362,6 +365,7 @@ private[protobuf] class StageDataWrapperSerializer extends ProtobufSerDe[StageDa
     emd.shuffleWriteRecords.foreach(swr => builder.addShuffleWriteRecords(swr))
     emd.memoryBytesSpilled.foreach(mbs => builder.addMemoryBytesSpilled(mbs))
     emd.diskBytesSpilled.foreach(dbs => builder.addDiskBytesSpilled(dbs))
+    emd.diskSpillWriteTime.foreach(t => builder.addDiskSpillWriteTime(t))
     builder.setPeakMemoryMetrics(serializeExecutorPeakMetricsDistributions(emd.peakMemoryMetrics))
     builder.build()
   }
@@ -439,6 +443,7 @@ private[protobuf] class StageDataWrapperSerializer extends ProtobufSerDe[StageDa
       resultSerializationTime = binary.getResultSerializationTime,
       memoryBytesSpilled = binary.getMemoryBytesSpilled,
       diskBytesSpilled = binary.getDiskBytesSpilled,
+      diskSpillWriteTime = binary.getDiskSpillWriteTime,
       peakExecutionMemory = binary.getPeakExecutionMemory,
       inputBytes = binary.getInputBytes,
       inputRecords = binary.getInputRecords,
@@ -516,6 +521,7 @@ private[protobuf] class StageDataWrapperSerializer extends ProtobufSerDe[StageDa
       peakExecutionMemory = binary.getPeakExecutionMemoryList.asScala.map(_.toDouble).toIndexedSeq,
       memoryBytesSpilled = binary.getMemoryBytesSpilledList.asScala.map(_.toDouble).toIndexedSeq,
       diskBytesSpilled = binary.getDiskBytesSpilledList.asScala.map(_.toDouble).toIndexedSeq,
+      diskSpillWriteTime = binary.getDiskSpillWriteTimeList.asScala.map(_.toDouble).toIndexedSeq,
       inputMetrics = deserializeInputMetricDistributions(binary.getInputMetrics),
       outputMetrics = deserializeOutputMetricDistributions(binary.getOutputMetrics),
       shuffleReadMetrics = deserializeShuffleReadMetricDistributions(binary.getShuffleReadMetrics),
@@ -609,6 +615,7 @@ private[protobuf] class StageDataWrapperSerializer extends ProtobufSerDe[StageDa
       shuffleWriteRecords = binary.getShuffleWriteRecordsList.asScala.map(_.toDouble).toIndexedSeq,
       memoryBytesSpilled = binary.getMemoryBytesSpilledList.asScala.map(_.toDouble).toIndexedSeq,
       diskBytesSpilled = binary.getDiskBytesSpilledList.asScala.map(_.toDouble).toIndexedSeq,
+      diskSpillWriteTime = binary.getDiskSpillWriteTimeList.asScala.map(_.toDouble).toIndexedSeq,
       peakMemoryMetrics = deserializeExecutorPeakMetricsDistributions(binary.getPeakMemoryMetrics)
     )
   }
@@ -662,6 +669,7 @@ private[protobuf] class StageDataWrapperSerializer extends ProtobufSerDe[StageDa
       binary.getResultSerializationTime,
       binary.getMemoryBytesSpilled,
       binary.getDiskBytesSpilled,
+      binary.getDiskSpillWriteTime,
       binary.getPeakExecutionMemory,
       deserializeInputMetrics(binary.getInputMetrics),
       deserializeOutputMetrics(binary.getOutputMetrics),
