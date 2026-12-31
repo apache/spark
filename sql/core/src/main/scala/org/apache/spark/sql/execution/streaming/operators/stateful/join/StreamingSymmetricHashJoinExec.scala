@@ -250,6 +250,9 @@ case class StreamingSymmetricHashJoinExec(
       SessionState.newHadoopConf(sparkContext.hadoopConfiguration, conf))
   // The confs below are read when the plan is built on the driver. The joiners in tasks use
   // these values, as a job that runs them need not have the confs of the query.
+  // Unlike WatermarkSupport, the join keeps no read of allowMultiple in tasks for checkpoints
+  // written before Spark 4.5: with true on the driver, the eviction rules already reject two
+  // event time columns there, so another value in a task could only fail the query.
   private val allowMultipleStatefulOperators =
     conf.getConf(SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE)
   private val skipNullEqualityKeys = conf.getConf(SQLConf.STREAMING_JOIN_SKIP_NULL_EQUALITY_KEYS)
