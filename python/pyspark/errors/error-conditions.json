@@ -803,6 +803,18 @@
       "Only allows <arg_name> to be a path without scheme, and Spark Driver should use the default scheme to determine the destination file system."
     ]
   },
+  "OBJECT_DUPLICATE_ATTRIBUTE": {
+    "message": [
+      "Duplicate attribute name `<attributeName>` in <objectType>. OBJECT attribute names must be unique."
+    ],
+    "sqlState": "42711"
+  },
+  "OBJECT_EMPTY_ATTRIBUTE_NAME": {
+    "message": [
+      "The attribute at position <attributePosition> in <objectType> has an empty name. OBJECT attribute names must not be empty."
+    ],
+    "sqlState": "42602"
+  },
   "ONLY_ALLOWED_FOR_SINGLE_COLUMN": {
     "message": [
       "Argument `<arg_name>` can only be provided for a single column."

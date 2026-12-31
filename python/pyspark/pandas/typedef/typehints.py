@@ -303,6 +303,7 @@ def spark_type_to_pandas_dtype(
             types.ArrayType,
             types.MapType,
             types.StructType,
+            types.SqlObjectType,
             types.UserDefinedType,
         ),
     ):

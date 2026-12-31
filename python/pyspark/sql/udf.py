@@ -30,6 +30,7 @@ from pyspark.sql.pandas.types import to_arrow_type
 from pyspark.sql.pandas.utils import require_minimum_pandas_version, require_minimum_pyarrow_version
 from pyspark.sql.types import (
     DataType,
+    SqlObjectType,
     StringType,
     StructType,
     UuidType,
@@ -500,7 +501,7 @@ class UserDefinedFunction:
         elif evalType == PythonEvalType.SQL_GROUPED_AGG_PANDAS_UDF:
             try:
                 # StructType is not yet allowed as a return type, explicitly check here to fail fast
-                if isinstance(returnType, StructType):
+                if isinstance(returnType, (StructType, SqlObjectType)):
                     raise PySparkNotImplementedError(
                         errorClass="NOT_IMPLEMENTED",
                         messageParameters={

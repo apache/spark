@@ -139,6 +139,7 @@ from pyspark.sql.types import (
     NullType,
     NumericType,
     Row,
+    SqlObjectType,
     StructType,
     TimestampType,
 )
@@ -7507,7 +7508,7 @@ class Series(Frame, IndexOpsMixin, Generic[T]):
         return pser.to_string(name=self.name, dtype=self.dtype)  # type: ignore[call-overload]
 
     def __dir__(self) -> Iterable[str_type]:
-        if not isinstance(self.spark.data_type, StructType):
+        if not isinstance(self.spark.data_type, (StructType, SqlObjectType)):
             fields = []
         else:
             fields = [f for f in self.spark.data_type.fieldNames() if " " not in f]

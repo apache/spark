@@ -1460,11 +1460,11 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
    * they were analyzed.
    */
   /**
-   * Checks for disabled FILE, VECTOR and UUID types in Python function results, including the rows
-   * returned by map and grouped functions, the buffer schema of a Python aggregator, and the
-   * element schema of a Python UDTF. Check during analysis so the session analyzing the query
-   * supplies the settings, regardless of where the function call was built. As in `checkAnalysis0`,
-   * skip already analyzed sub-plans.
+   * Checks for disabled FILE, VECTOR, UUID and OBJECT types, and for repeated attribute names of an
+   * OBJECT, in Python function results, including the rows returned by map and grouped functions,
+   * the buffer schema of a Python aggregator, and the element schema of a Python UDTF. Check during
+   * analysis so the session analyzing the query supplies the settings, regardless of where the
+   * function call was built. As in `checkAnalysis0`, skip already analyzed sub-plans.
    */
   private def checkPythonFunctionTypes(plan: LogicalPlan): Unit = {
     val conf = SQLConf.get
@@ -1480,8 +1480,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
       })
       operator.children.foreach(check)
     }
-    if (plan.containsAnyPattern(PYTHON_UDF, GENERATOR) &&
-        (!conf.isFileTypeEnabled || !conf.isVectorTypeEnabled || !conf.isUuidTypeEnabled)) {
+    if (plan.containsAnyPattern(PYTHON_UDF, GENERATOR)) {
       check(plan)
     }
   }
