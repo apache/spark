@@ -1261,8 +1261,12 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
     // Set some secret keys
     val secretKeys = Seq(
       "spark.executorEnv.HADOOP_CREDSTORE_PASSWORD",
+      "spark.executorEnv.OPENAI_API_KEY",
       "spark.hadoop.fs.s3.awsAccessKeyId",
       "spark.hadoop.fs.s3a.access.key",
+      "spark.my.api.key",
+      "spark.my.api-key",
+      "spark.my.apiKey",
       "spark.my.password",
       "spark.my.sECreT",
       "spark.sql.catalog.mycatalog.credential")
