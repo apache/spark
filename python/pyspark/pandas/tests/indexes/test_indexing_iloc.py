@@ -91,6 +91,31 @@ class IndexingILocMixin:
         self.assert_eq((psser + 1).iloc[:1], (pser + 1).iloc[:1])
         self.assert_eq((psser + 1).iloc[:-1], (pser + 1).iloc[:-1])
 
+    def test_iloc_negative_scalar_row_selection(self):
+        pdf = self.pdf
+        psdf = ps.from_pandas(pdf)
+
+        for row in [-1, -len(pdf)]:
+            with self.subTest(row=row, selection="Series scalar"):
+                self.assert_eq(psdf.a.iloc[row], pdf.a.iloc[row])
+            with self.subTest(row=row, selection="DataFrame row"):
+                self.assert_eq(psdf.iloc[row], pdf.iloc[row])
+            with self.subTest(row=row, selection="DataFrame scalar"):
+                self.assert_eq(psdf.iloc[row, 0], pdf.iloc[row, 0])
+
+    def test_iloc_negative_scalar_row_assignment(self):
+        for row in [-1, -len(self.pdf)]:
+            for selection, obj, key in [
+                ("Series scalar", self.pdf.a, row),
+                ("DataFrame row", self.pdf, row),
+                ("DataFrame scalar", self.pdf, (row, 0)),
+            ]:
+                with self.subTest(row=row, selection=selection):
+                    psobj = ps.from_pandas(obj)
+                    obj.iloc[key] = -10
+                    psobj.iloc[key] = -10
+                    self.assert_eq(psobj, obj)
+
     def test_iloc_slice_rows_sel(self):
         pdf = pd.DataFrame({"A": [1, 2] * 5, "B": [3, 4] * 5, "C": [5, 6] * 5})
         psdf = ps.from_pandas(pdf)

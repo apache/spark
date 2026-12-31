@@ -1723,6 +1723,8 @@ class iLocIndexer(LocIndexerLike):
     ) -> Tuple[Optional[PySparkColumn], Optional[int], Optional[int]]:
         if isinstance(rows_sel, int):
             sdf = self._internal.spark_frame
+            if rows_sel < 0:
+                rows_sel += sdf.count()
             return (sdf[self._sequence_col] == rows_sel), None, 0
         elif isinstance(rows_sel, tuple):
             raise SparkPandasIndexingError("Too many indexers")
