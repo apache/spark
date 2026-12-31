@@ -925,21 +925,26 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   /**
    * The type whose CHAR lengths both types are padded to, or `NullType`, also nested, where there
    * is nothing to pad. This includes types that cannot be compared: `CheckAnalysis` rejects them
-   * later, and the error names what the user wrote. The names of the fields do not matter.
+   * later, and unless only nested types differ, the error names what the user wrote. The result is
+   * combined with the type of the next value of an IN list, so an OBJECT has to stay an OBJECT
+   * with the same names.
    */
   private def typeWithWiderCharLength(type1: DataType, type2: DataType): DataType = {
-    def widerFields(fields1: Array[StructField], fields2: Array[StructField]): StructType =
-      StructType(fields1.zip(fields2).map { case (left, right) =>
-        StructField("", typeWithWiderCharLength(left.dataType, right.dataType))
-      })
+    def widerFields(
+        fields1: Array[StructField],
+        fields2: Array[StructField]): Array[StructField] = {
+      fields1.zip(fields2).map { case (left, right) =>
+        StructField(left.name, typeWithWiderCharLength(left.dataType, right.dataType))
+      }
+    }
     (type1, type2) match {
       case (c1: CharType, c2: CharType) =>
         CharType(math.max(c1.length, c2.length), c1.collation)
       case (StructType(fields1), StructType(fields2)) if fields1.length == fields2.length =>
-        widerFields(fields1, fields2)
+        StructType(widerFields(fields1, fields2))
       case (SqlObjectType(fields1), SqlObjectType(fields2))
           if Cast.haveSameNamesInOrder(fields1, fields2, SQLConf.get.caseSensitiveAnalysis) =>
-        widerFields(fields1, fields2)
+        SqlObjectType(widerFields(fields1, fields2))
       case (ArrayType(et1, _), ArrayType(et2, _)) =>
         ArrayType(typeWithWiderCharLength(et1, et2))
       case _ => NullType
@@ -955,7 +960,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case (c: CharType, t: CharType) if alwaysPad || t.length > c.length =>
         Some(createStringRPad(expr, Literal(t.length)))
 
-      case (StructLike(fields), StructType(targets)) =>
+      case (StructLike(fields), StructLike(targets)) =>
         assert(fields.length == targets.length)
         var i = 0
         var needPadding = false

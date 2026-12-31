@@ -339,6 +339,34 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
     }
   }
 
+  test("SPARK-63483: IN pads the CHAR attributes of all its columns") {
+    withObjectType() {
+      rowTypes.foreach { case (rowType, create) =>
+        withClue(rowType) {
+          withTable("t") {
+            def column(name: String, length: Int): String =
+              s"$name $rowType<c: CHAR($length)>, ${name}l ARRAY<$rowType<c: CHAR($length)>>, " +
+                s"${name}n $rowType<i: $rowType<c: CHAR($length)>>"
+            def values(c: String): String =
+              s"$create('c', '$c'), array($create('c', '$c')), $create('i', $create('c', '$c'))"
+            sql(s"CREATE TABLE t (${column("o", 3)}, ${column("p", 5)}, ${column("q", 4)}) " +
+              "USING parquet")
+            sql(s"INSERT INTO t VALUES (${values("a")}, ${values("a")}, ${values("b")})")
+            Seq("", "l", "n").foreach { suffix =>
+              val Seq(o, p, q) = Seq("o", "p", "q").map(_ + suffix)
+              // The matching column comes first or last, and is longer or shorter.
+              checkAnswer(
+                sql(s"SELECT $o IN ($p, $q), $o IN ($q, $p), $p IN ($q, $o), $q IN ($o, $p) " +
+                  "FROM t"),
+                Row(true, true, true, false))
+              checkAnswer(sql(s"SELECT count(*) FROM t WHERE $o IN ($p, $q)"), Row(1))
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-63483: the error for OBJECT columns that cannot be compared") {
     withObjectType() {
       withTable("t") {

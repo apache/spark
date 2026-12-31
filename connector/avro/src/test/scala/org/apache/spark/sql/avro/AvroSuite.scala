@@ -4038,6 +4038,26 @@ abstract class AvroSuite
     }
   }
 
+  test("SPARK-63483: an Avro union as an OBJECT") {
+    val avroSchema =
+      """{"type": "record", "name": "r", "fields": [
+        |  {"name": "u", "type": ["null", "int", "string"]}]}""".stripMargin
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq("STRUCT<member0: INT, member1: STRING>", "OBJECT<member0 INT, member1 STRING>").foreach {
+        rowType =>
+          withTempPath { dir =>
+            val path = dir.getCanonicalPath
+            sql(s"SELECT CAST(col1 AS $rowType) AS u FROM VALUES " +
+              "(named_struct('member0', 1, 'member1', CAST(NULL AS STRING))), " +
+              "(named_struct('member0', NULL, 'member1', 'x')), (NULL)")
+              .write.format("avro").option("avroSchema", avroSchema).save(path)
+            val df = spark.read.schema(s"u $rowType").format("avro").load(path)
+            checkAnswer(df, Seq(Row(Row(1, null)), Row(Row(null, "x")), Row(null)))
+          }
+      }
+    }
+  }
+
   test("SPARK-63483: OBJECT columns of an Avro table") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
       withTable("t", "t2") {
