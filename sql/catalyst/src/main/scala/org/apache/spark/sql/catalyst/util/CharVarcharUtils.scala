@@ -988,6 +988,13 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
       case (StructLike(fields), StructLike(targets)) =>
         assert(fields.length == targets.length)
+        // The raw type does not record NOT NULL. The fields of the rebuilt struct are only
+        // evaluated where `expr` is not NULL, so a field that its type declares NOT NULL is not
+        // NULL there.
+        val knownNotNull = expr.dataType match {
+          case StructLike(fs) if fs.length == fields.length => fs.map(!_.nullable)
+          case _ => Array.fill(fields.length)(false)
+        }
         var i = 0
         var needPadding = false
         val createStructExprs = mutable.ArrayBuffer.empty[Expression]
@@ -1000,7 +1007,9 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           // otherwise the padding computed for earlier fields would be discarded.
           needPadding |= padded.isDefined
           createStructExprs += Literal(field.name)
-          createStructExprs += padded.getOrElse(fieldExpr)
+          val value = padded.getOrElse(fieldExpr)
+          createStructExprs +=
+            (if (knownNotNull(i) && value.nullable) KnownNotNull(value) else value)
           i += 1
         }
         if (needPadding) {
@@ -1015,7 +1024,13 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         }
 
       case (ArrayType(et, containsNull), ArrayType(target, _)) =>
-        val param = NamedLambdaVariable("x", replaceCharVarcharWithString(et), containsNull)
+        val elementType = replaceCharVarcharWithString(et)
+        // As above, the nullability comes from the type of `expr`.
+        val param = expr.dataType match {
+          case ArrayType(inputType, inputContainsNull) =>
+            NamedLambdaVariable("x", withNullabilityOf(elementType, inputType), inputContainsNull)
+          case _ => NamedLambdaVariable("x", elementType, containsNull)
+        }
         padCharToTargetLength(param, et, target, alwaysPad).map { padded =>
           val func = LambdaFunction(padded, Seq(param))
           ArrayTransform(expr, func)

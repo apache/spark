@@ -155,6 +155,10 @@ case class OrcFileFormat() extends FileFormat
     val ignoreCorruptFiles =
       new OrcOptions(options, getSqlConf(sparkSession)).ignoreCorruptFiles
 
+    // The rows of the reader have STRUCT values for OBJECTs.
+    val dataSchemaWithStructs = OrcFileFormat.objectsAsStructs(dataSchema)
+    val requiredSchemaWithStructs = OrcFileFormat.objectsAsStructs(requiredSchema)
+
     (file: PartitionedFile) => {
       val conf = broadcastedHadoopConf.value.value
 
@@ -189,8 +193,8 @@ case class OrcFileFormat() extends FileFormat
         // Unwraps `OrcStruct`s to `UnsafeRow`s
         OrcFileFormat.unwrapOrcStructs(
           conf,
-          OrcFileFormat.objectsAsStructs(dataSchema),
-          OrcFileFormat.objectsAsStructs(requiredSchema),
+          dataSchemaWithStructs,
+          requiredSchemaWithStructs,
           Some(orcRecordReader.getObjectInspector.asInstanceOf[StructObjectInspector]),
           recordsIterator)
       }
