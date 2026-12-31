@@ -27,6 +27,7 @@ import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.execution.{BinByExec, FilterExec, InputAdapter, ProjectExec, RangeExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.functions.{col, expr, lit}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -238,6 +239,56 @@ class BinBySuite extends QueryTest with SharedSparkSession {
         val df = metrics.select($"ts_start", $"ts_end", value, value.as("value"))
           .binBy($"ts_start", $"ts_end", expr("INTERVAL '5' MINUTE"), Array(value))
         assert(thirdAndFourthColumn(df) == Seq(Seq(50.0, 100.0), Seq(50.0, 100.0)))
+      }
+    }
+  }
+
+  // A MATERIALIZED CTE that is read twice. The optimizer copies its body with new exprIds for the
+  // second read, so the copies of a column in the input of BIN BY must keep one exprId.
+  private def readTwice(input: String): String =
+    s"""WITH b AS MATERIALIZED (
+       |  SELECT * FROM $input
+       |  BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
+       |    DISTRIBUTE UNIFORM (value)))
+       |SELECT * FROM b UNION ALL SELECT * FROM b""".stripMargin
+
+  test("BIN BY scales every copy of a DISTRIBUTE column in a CTE that is read twice") {
+    withSQLConf(
+        SQLConf.BIN_BY_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        // So that ConvertToLocalRelation folds the input into one LocalRelation.
+        SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> "") {
+      withTempView("metrics") {
+        sql("""CREATE TEMP VIEW metrics AS SELECT * FROM VALUES
+          |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D)
+          |  AS t(ts_start, ts_end, value)""".stripMargin)
+        val df = sql(readTwice("(SELECT ts_start, ts_end, value, VALUE FROM metrics)"))
+        assert(thirdAndFourthColumn(df) == Seq.fill(4)(Seq(50.0, 50.0)))
+      }
+    }
+  }
+
+  test("BIN BY scales every copy of a DISTRIBUTE column of a cached input") {
+    withSQLConf(
+        SQLConf.BIN_BY_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      withMetricsTable {
+        withTempView("cached_metrics") {
+          val cached = sql("SELECT ts_start, ts_end, value, VALUE FROM metrics")
+          cached.createOrReplaceTempView("cached_metrics")
+          cached.cache()
+          try {
+            val df = sql(readTwice("cached_metrics"))
+            assert(df.queryExecution.withCachedData.collectFirst {
+              case r: InMemoryRelation => r
+            }.isDefined)
+            assert(thirdAndFourthColumn(df) == Seq.fill(4)(Seq(50.0, 50.0)))
+          } finally {
+            cached.unpersist(blocking = true)
+          }
+        }
       }
     }
   }
