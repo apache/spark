@@ -29,7 +29,7 @@ from array import array
 from contextlib import ExitStack, contextmanager, nullcontext
 from unittest.mock import patch
 
-from pyspark.errors import PySparkNotImplementedError
+from pyspark.errors import PySparkNotImplementedError, PySparkRuntimeError
 from pyspark.serializers import SpecialLengths, read_int, write_int, write_long, write_with_length
 from pyspark.sql.datasource import (
     DataSource,
@@ -554,6 +554,90 @@ class RealTimeSourceTests(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     self._poll_window(helper, self.Clock(), 100)
                 self.assertFalse(helper.polled)
+
+    def test_poll_tuple_arity_error_names_callback_and_length_without_values(self):
+        for length in (1, 3):
+            sentinels = tuple(f"private-poll-element-{i}" for i in range(length))
+            reader = self.Reader([sentinels])
+            helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+            with self.subTest(length=length), self.assertRaises(worker.PySparkTypeError) as error:
+                helper.poll(100)
+            self.assertEqual(error.exception.getCondition(), "DATA_SOURCE_TYPE_MISMATCH")
+            parameters = error.exception.getMessageParameters()
+            self.assertEqual(parameters["expected"], "an (iterator, offset) tuple")
+            for sentinel in sentinels:
+                self.assertNotIn(
+                    sentinel, str(error.exception), "Poll tuple values must stay private"
+                )
+                self.assertNotIn(sentinel, json.dumps(parameters))
+            self.assertIn("poll()", parameters["actual"])
+            self.assertIn(f"length {length}", parameters["actual"])
+            self.assertFalse(helper.polled)
+            self.assertIsNone(helper.offset)
+
+    def test_poll_non_tuple_and_records_type_errors_keep_existing_parameters(self):
+        for result, expected, actual in (
+            (None, "an (iterator, offset) tuple", "NoneType"),
+            (["private-list-element"], "an (iterator, offset) tuple", "list"),
+            ((["private-record-element"], "private-offset"), "an iterator of records", "list"),
+        ):
+            with self.subTest(actual=actual, expected=expected):
+                helper = _RealTimePartitionReader(self.Reader([result]), InputPartition(0), 0)
+                with self.assertRaises(worker.PySparkTypeError) as error:
+                    helper.poll(100)
+                baseline = worker.PySparkTypeError(
+                    errorClass="DATA_SOURCE_TYPE_MISMATCH",
+                    messageParameters={"expected": expected, "actual": actual},
+                )
+                self.assertEqual(
+                    error.exception.getMessageParameters(), baseline.getMessageParameters()
+                )
+                self.assertEqual(str(error.exception), str(baseline))
+        records = iter([(1,)])
+        helper = _RealTimePartitionReader(self.Reader([(records, 7)]), InputPartition(0), 0)
+        result = helper.poll(100)
+        self.assertIs(result[0], records)
+        self.assertEqual(result[1], 7)
+
+    def test_poll_schema_mismatch_names_poll_and_preserves_column_counts(self):
+        reader = self.Reader([(iter([(1, 2)]), 9)])
+        helper = _RealTimePartitionReader(reader, InputPartition(0), 0)
+        request, response = io.BytesIO(), io.BytesIO()
+        write_long(1000, request)
+        request.seek(0)
+        with self.assertRaises(PySparkRuntimeError) as error:
+            poll_func(
+                helper,
+                DataSource({}),
+                StructType([StructField("id", LongType())]),
+                1,
+                request,
+                response,
+            )
+        self.assertEqual(error.exception.getCondition(), "DATA_SOURCE_RETURN_SCHEMA_MISMATCH")
+        parameters = error.exception.getMessageParameters()
+        self.assertEqual(parameters["method"], "poll")
+        self.assertEqual(parameters["expected"], "1")
+        self.assertEqual(parameters["actual"], "2")
+        self.assertNotIn("'read'", str(error.exception))
+        self.assertIsNone(helper.offset)
+
+    def test_cached_simple_mbm_schema_mismatch_keeps_read_label(self):
+        from pyspark.errors import PySparkRuntimeError
+
+        with self.assertRaises(PySparkRuntimeError) as error:
+            worker.send_batch_func(
+                iter([(1, 2)]),
+                io.BytesIO(),
+                StructType([StructField("id", LongType())]),
+                1,
+                DataSource({}),
+            )
+        self.assertEqual(error.exception.getCondition(), "DATA_SOURCE_RETURN_SCHEMA_MISMATCH")
+        self.assertEqual(
+            error.exception.getMessageParameters(),
+            {"method": "read", "expected": "1", "actual": "2"},
+        )
 
     def test_overrunning_poll_is_drained_and_ends_admissions(self):
         # P-W11.

@@ -328,7 +328,9 @@ def poll_func(
     batches = (
         batch
         for _, run in groupby(records, lambda record: isinstance(record, pa.RecordBatch))
-        for batch in records_to_arrow_batches(run, max_arrow_batch_size, schema, data_source)
+        for batch in records_to_arrow_batches(
+            run, max_arrow_batch_size, schema, data_source, method="poll"
+        )
     )
     first_batch = next(batches, None)
     if first_batch is None:

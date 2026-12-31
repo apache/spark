@@ -44,12 +44,17 @@ class _RealTimePartitionReader:
 
     def poll(self, timeout_ms: float) -> Tuple[Iterator[Tuple], Any]:
         result = self.reader.poll(timeout_ms / 1000.0)
-        if not isinstance(result, tuple) or len(result) != 2:
+        tuple_length = len(result) if isinstance(result, tuple) else None
+        if tuple_length != 2:
             raise PySparkTypeError(
                 errorClass="DATA_SOURCE_TYPE_MISMATCH",
                 messageParameters={
                     "expected": "an (iterator, offset) tuple",
-                    "actual": type(result).__name__,
+                    "actual": (
+                        f"a tuple of length {tuple_length} returned by poll()"
+                        if tuple_length is not None
+                        else type(result).__name__
+                    ),
                 },
             )
         records, offset = result
