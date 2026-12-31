@@ -2024,28 +2024,28 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
   def objectMetadataUnresolvedPathError(
       columnName: Seq[String],
       metadataKey: String,
-      path: Seq[String],
+      path: String,
       dataType: DataType): Throwable = {
     new AnalysisException(
       errorClass = "INVALID_OBJECT_TYPE_METADATA.UNRESOLVED_PATH",
       messageParameters = Map(
         "columnName" -> toSQLId(columnName),
         "metadataKey" -> metadataKey,
-        "path" -> toSQLId(path),
+        "path" -> quoteByDefault(path),
         "dataType" -> toSQLType(dataType)))
   }
 
   def objectMetadataPathNotStructError(
       columnName: Seq[String],
       metadataKey: String,
-      path: Seq[String],
+      path: String,
       dataType: DataType): Throwable = {
     new AnalysisException(
       errorClass = "INVALID_OBJECT_TYPE_METADATA.NOT_A_STRUCT",
       messageParameters = Map(
         "columnName" -> toSQLId(columnName),
         "metadataKey" -> metadataKey,
-        "path" -> toSQLId(path),
+        "path" -> quoteByDefault(path),
         "dataType" -> toSQLType(dataType)))
   }
 

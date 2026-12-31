@@ -58,7 +58,7 @@ class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingl
         val table = catalog.getRawTable("default", "t")
         val key = HiveExternalCatalog.DATASOURCE_SCHEMA
         val json = CatalogTable.readLargeTableProp(table.properties, key).get
-        val changed = json.replace("""{"path":["o"]}""", """{"path":["o","b"]}""")
+        val changed = json.replace(""""__OBJECTS":[""]""", """"__OBJECTS":["element"]""")
         assert(changed != json)
         def withSchema(json: String): CatalogTable = table.copy(
           properties = table.properties.filterNot(_._1.startsWith(key)) + (key -> json))
@@ -72,7 +72,7 @@ class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingl
             parameters = Map(
               "columnName" -> "`default`.`t`.`o`",
               "metadataKey" -> "__OBJECTS",
-              "path" -> "`o`.`b`",
+              "path" -> "\"element\"",
               "dataType" -> "\"STRUCT<a: INT>\""))
         } finally {
           catalog.client.alterTable(withSchema(json))
