@@ -111,7 +111,7 @@ public class CtrTransportCipher implements TransportCipher {
   }
 
   @VisibleForTesting
-  static class EncryptionHandler extends ChannelOutboundHandlerAdapter {
+  static class EncryptionHandler extends TransportEncryptionHandler {
     private final ByteArrayWritableChannel byteEncChannel;
     private final CryptoOutputStream cos;
     private final ByteArrayWritableChannel byteRawChannel;
