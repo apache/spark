@@ -24,7 +24,8 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.TaskContext
 import org.apache.spark.api.python.PipelinedWriterTestHelper
 import org.apache.spark.sql.{DataFrame, Row}
-import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.{LocalTableScanExec, SparkPlan}
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateExec
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryWrapper}
@@ -40,8 +41,10 @@ import org.apache.spark.util.Utils
  * reads the rest of its inputs, as the streaming local limit does.
  *
  * Only the sort-merge cases with generated code, and the hash and nested-loop cases with the
- * interpreted join, fail without the change. The others, such as the interpreted sort-merge join,
- * which reads both inputs when it starts, check that the answers stay as they were.
+ * interpreted join, fail without the change. The others check that the answers stay as they
+ * were. The interpreted sort-merge join, for example, reads one row of each input when it
+ * starts, and the sort below the join, which a stateful operator needs, reads the whole output
+ * of that operator.
  */
 class StatefulOperatorUnreadOutputSuite extends StreamTest {
   import testImplicits._
@@ -462,8 +465,8 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
   // A join does not read the input of its other side that master does not read, when the
   // stateful operator is on the side that it reads: the other input has a user function that
   // fails if it is evaluated.
-  // The interpreted sort-merge join reads both inputs when it starts, and a generated shuffled
-  // hash join builds the other side, so they read the static input before and are not listed.
+  // The interpreted sort-merge join reads the static input too, through the sort below it, and a
+  // generated shuffled hash join builds the other side, so they read the static input before.
   for ((hint, codegen) <- Seq(("merge", true), ("shuffle_hash", false))) {
     test(s"SPARK-63433: a $hint join does not read a static input that it skipped before " +
         s"(codegen $codegen)") {
@@ -528,6 +531,63 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
         left.createOrReplaceTempView("stream63433")
         spark.range(4L).select(when($"id" > 10L, $"id").as("sk"))
           .createOrReplaceTempView("static63433")
+        spark.sql("select k from stream63433 where k not in (select sk from static63433)")
+      }, {
+        case j: BroadcastHashJoinExec => j.isNullAwareAntiJoin
+        case _ => false
+      })
+    }
+  }
+
+  test("SPARK-63433: a generated sort-merge join does not read a static input in a partition " +
+      "that its stateful input has no rows in") {
+    withSortMergeJoin(codegen = true) {
+      val a = MemoryStream[(Int, Long)]
+      val staticRows = (1 to 1000).map(i => (i, i.toLong)).toDF("sk", "sv")
+      val df = dedup(a).join(staticRows, $"k" === $"sk")
+      val dir = Utils.createTempDir()
+      val query = df.writeStream.format("noop")
+        .option("checkpointLocation", dir.getCanonicalPath).start()
+      try {
+        // The same key in each micro-batch, so that the stateful input has no row after the first.
+        Seq(1, 2, 3).foreach { _ =>
+          a.addData((1, 1L))
+          query.processAllAvailable()
+        }
+        val plan = query.asInstanceOf[StreamingQueryWrapper].streamingQuery
+          .lastExecution.executedPlan
+        val staticReads = plan.collect {
+          case e: ShuffleExchangeExec if e.child.exists(_.isInstanceOf[LocalTableScanExec]) =>
+            e.metrics("recordsRead").value
+        }
+        assert(staticReads == Seq(0L), plan.toString)
+      } finally {
+        query.stop()
+      }
+    }
+  }
+
+  test("SPARK-63433: a generated sort-merge join over a static partition with only null keys " +
+      "does not lose the state") {
+    withSortMergeJoin(codegen = true) {
+      val a = MemoryStream[(Int, Long)]
+      val staticRows = Seq[(Option[Int], Long)]((None, 1L), (None, 2L), (Some(1), 3L))
+        .toDF("sk", "sv")
+      val df = staticRows.join(dedup(a), $"sk" === $"k")
+      val res = runBatches(df, OutputMode.Append, Seq(
+        () => a.addData((1 to 30).map(i => (i, i.toLong)): _*),
+        () => a.addData((1 to 30).map(i => (i, i.toLong)): _*),
+        () => a.addData((31, 1L))))(_.collect().toSeq)
+      assert(res.flatten.size == 1, res.toString)
+    }
+  }
+
+  test("SPARK-63433: an interpreted null-aware anti join with a null key on the static side " +
+      "does not lose the state") {
+    withTempView("stream63433", "static63433") {
+      checkAntiJoinCommitsState({ left =>
+        left.createOrReplaceTempView("stream63433")
+        Seq(Some(1), None).toDF("sk").createOrReplaceTempView("static63433")
         spark.sql("select k from stream63433 where k not in (select sk from static63433)")
       }, {
         case j: BroadcastHashJoinExec => j.isNullAwareAntiJoin
