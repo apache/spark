@@ -164,7 +164,7 @@ import org.apache.spark.sql.types.DataType
  * The rule operates on unresolved plans and transforms [[MetricViewPlaceholder]] nodes
  * into resolved logical plans that can be further optimized and executed.
  */
-case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
+case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] with AliasHelper {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (!plan.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
       return plan
@@ -241,7 +241,7 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
                     resolved.copyTagsFrom(f)
                     resolved
                 }
-                analyzed match {
+                inlineWindows(analyzed) match {
                   case a: Aggregate =>
                     // Grouping expressions belong to the reader, including their function context.
                     a.copy(
@@ -346,6 +346,30 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
       }
     }
     (dimensions.toSeq, measures.toSeq)
+  }
+
+  /**
+   * Folds the operators that window extraction puts above a measure aggregate back into its
+   * expressions, so that the reading query extracts the windows after substituting the measures.
+   * Returns any other plan unchanged.
+   */
+  private def inlineWindows(plan: LogicalPlan): LogicalPlan = {
+    def inline(a: Aggregate, exprs: Seq[NamedExpression]): Seq[NamedExpression] = {
+      val aliases = getAliasMap(a.aggregateExpressions)
+      exprs.map(replaceAliasButKeepName(_, aliases))
+    }
+    plan match {
+      case Project(projectList, child) => inlineWindows(child) match {
+        case a: Aggregate => a.copy(aggregateExpressions = inline(a, projectList))
+        case _ => plan
+      }
+      case w: Window => inlineWindows(w.child) match {
+        case a: Aggregate => a.copy(aggregateExpressions =
+          a.aggregateExpressions ++ inline(a, w.windowExpressions))
+        case _ => plan
+      }
+      case other => other
+    }
   }
 
   private def transformAggregateWithMeasures(

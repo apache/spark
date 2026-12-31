@@ -593,7 +593,7 @@ abstract class MetricViewSuite extends QueryTest {
       SQLConf.CASE_SENSITIVE.key -> "false",
       SQLConf.ANSI_ENABLED.key -> "true") {
       withTable("mv_scope_source") {
-        withView("mv_scope_metrics") {
+        withView("mv_scope_metrics", "mv_scope_wrapper") {
           sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
             "(1L, 10L), (2L, 20L) AS t(k, mv_scope_missing)")
           val dimension = if (scenario == "dimension") "mv_scope_missing" else "k"
@@ -602,15 +602,22 @@ abstract class MetricViewSuite extends QueryTest {
             "0.1", AssetSource("mv_scope_source"), None, Seq(
               Column("key", DimensionExpression(dimension), 0),
               Column("total", MeasureExpression(measure), 1))))
+          sql("CREATE VIEW mv_scope_wrapper AS " +
+            "SELECT key, MEASURE(total) AS total FROM mv_scope_metrics GROUP BY key")
           sql("DROP TABLE mv_scope_source")
           sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
             "(1L, 10L), (2L, 20L) AS t(k, other_v)")
           sql("DECLARE VARIABLE mv_scope_missing BIGINT DEFAULT 7")
           try {
+            val outer = "VALUES (1L), (2L) AS o(mv_scope_missing)"
+            val read = "SELECT MEASURE(total) AS total FROM mv_scope_metrics"
             Seq(
-              "SELECT MEASURE(total) FROM mv_scope_metrics",
-              "SELECT o.mv_scope_missing, (SELECT MEASURE(total) FROM mv_scope_metrics) " +
-                "FROM VALUES (1L), (2L) AS o(mv_scope_missing)").foreach { query =>
+              read,
+              "SELECT * FROM mv_scope_wrapper",
+              s"SELECT o.mv_scope_missing, ($read) FROM $outer",
+              s"SELECT * FROM $outer, LATERAL ($read)",
+              s"SELECT * FROM $outer WHERE EXISTS ($read)",
+              s"SELECT * FROM $outer WHERE o.mv_scope_missing IN ($read)").foreach { query =>
               val e = intercept[AnalysisException](sql(query).collect())
               assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
               assert(e.getMessageParameters.get("objectName") == "`mv_scope_missing`")
@@ -851,6 +858,79 @@ abstract class MetricViewSuite extends QueryTest {
               sql("SELECT MEASURE(total) FROM mv_scope_metrics"),
               sql("SELECT TIMESTAMP '2020-01-01 00:00:00'"))
           }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: definition functions resolve in the enclosing view's namespace")(
+    Seq("dimension", "measure")) { scenario =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withDatabase("mv_scope_db1", "mv_scope_db2") {
+        Seq("mv_scope_db1" -> 100, "mv_scope_db2" -> 200).foreach { case (db, increment) =>
+          sql(s"CREATE DATABASE $db")
+          sql(s"CREATE FUNCTION $db.mv_scope_add(x BIGINT) RETURNS BIGINT RETURN x + $increment")
+        }
+        sql("CREATE TABLE mv_scope_db1.source USING parquet AS " +
+          "SELECT * FROM VALUES (1L, 10L), (2L, 20L) AS t(k, v)")
+        val dimension = if (scenario == "dimension") "mv_scope_add(k)" else "k"
+        val measure = if (scenario == "measure") "mv_scope_add(sum(v))" else "sum(v)"
+        try {
+          sql("USE mv_scope_db1")
+          createMetricView("metrics", MetricView("0.1", AssetSource("source"), None, Seq(
+            Column("key", DimensionExpression(dimension), 0),
+            Column("total", MeasureExpression(measure), 1))))
+          sql("CREATE VIEW wrapper AS " +
+            "SELECT key, MEASURE(total) AS total FROM metrics GROUP BY key")
+          sql("USE mv_scope_db2")
+          val expected = if (scenario == "dimension") {
+            Seq(Row(101L, 10L), Row(102L, 20L))
+          } else {
+            Seq(Row(1L, 110L), Row(2L, 120L))
+          }
+          checkAnswer(sql("SELECT * FROM mv_scope_db1.wrapper"), expected)
+        } finally {
+          sql("USE default")
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: analytic measures keep their window operators")(
+    Seq(
+      "sum(sum(v)) OVER ()",
+      "sum(sum(v)) OVER (ORDER BY sum(v) ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+      "sum(v) / sum(sum(v)) OVER ()",
+      "sum(sum(v)) OVER () + row_number() OVER (ORDER BY sum(v) DESC)")) { measure =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics") {
+          sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+            "(1L, 10L), (2L, 20L), (2L, 30L) AS t(k, v)")
+          createMetricView("mv_scope_metrics", MetricView(
+            "0.1", AssetSource("mv_scope_source"), None, Seq(
+              Column("key", DimensionExpression("k"), 0),
+              Column("total", MeasureExpression(measure), 1),
+              Column("plain", MeasureExpression("sum(v)"), 2))))
+          Seq("k", "k + 1").foreach { grouping =>
+            val metricGrouping = grouping.replace("k", "key")
+            checkAnswer(
+              sql(s"SELECT $metricGrouping, MEASURE(total), MEASURE(total) + 1, MEASURE(plain) " +
+                s"FROM mv_scope_metrics GROUP BY $metricGrouping"),
+              sql(s"SELECT $grouping, $measure, $measure + 1, sum(v) " +
+                s"FROM mv_scope_source GROUP BY $grouping"))
+          }
+          checkAnswer(
+            sql("SELECT MEASURE(total) FROM mv_scope_metrics"),
+            sql(s"SELECT $measure FROM mv_scope_source"))
         }
       }
     }
