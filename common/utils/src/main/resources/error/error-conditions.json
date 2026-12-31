@@ -5776,7 +5776,7 @@
       },
       "UNRESOLVED_PATH" : {
         "message" : [
-          "The path <path> does not exist, or is ambiguous, in the stored type <dataType>."
+          "The path <path> does not exist in the stored type <dataType>."
         ]
       }
     },
