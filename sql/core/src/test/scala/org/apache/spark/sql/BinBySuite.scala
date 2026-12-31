@@ -59,14 +59,21 @@ class BinBySuite extends QueryTest with SharedSparkSession {
   // Runs `f` with the fixed-point analyzer, and then with the single-pass analyzer.
   private def withEachAnalyzer(f: Boolean => Unit): Unit = {
     Seq(false, true).foreach { singlePass =>
-      withSQLConf(
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
-          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
-          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      withAnalyzer(singlePass) {
         withClue(s"singlePass=$singlePass: ") {
           f(singlePass)
         }
       }
+    }
+  }
+
+  // Runs `f` with only one of the two analyzers.
+  private def withAnalyzer(singlePass: Boolean)(f: => Unit): Unit = {
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      f
     }
   }
 
@@ -229,6 +236,8 @@ class BinBySuite extends QueryTest with SharedSparkSession {
     f
   }
 
+  // The single-pass analyzer does not create views, so the tests create them before they run
+  // each analyzer.
   test("BIN BY scales every copy of a DISTRIBUTE column that is read from a view") {
     withSQLConf(
         SQLConf.BIN_BY_ENABLED.key -> "true",
@@ -239,12 +248,14 @@ class BinBySuite extends QueryTest with SharedSparkSession {
           sql("CREATE TEMP VIEW metrics_view AS SELECT * FROM metrics")
           sql("CREATE TEMP VIEW grouped_metrics AS " +
             "SELECT ts_start, ts_end, value FROM metrics GROUP BY ALL")
-          Seq("metrics_view", "grouped_metrics").foreach { view =>
-            val df = sql(s"""SELECT * FROM (SELECT ts_start, ts_end, value, VALUE FROM $view)
-              |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
-              |  DISTRIBUTE UNIFORM (value))""".stripMargin)
-            // The two bins share the value 100, and both columns are the same view column.
-            assert(thirdAndFourthColumn(df) == Seq(Seq(50.0, 50.0), Seq(50.0, 50.0)), view)
+          withEachAnalyzer { _ =>
+            Seq("metrics_view", "grouped_metrics").foreach { view =>
+              val df = sql(s"""SELECT * FROM (SELECT ts_start, ts_end, value, VALUE FROM $view)
+                |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
+                |  DISTRIBUTE UNIFORM (value))""".stripMargin)
+              // The two bins share the value 100, and both columns are the same view column.
+              assert(thirdAndFourthColumn(df) == Seq(Seq(50.0, 50.0), Seq(50.0, 50.0)), view)
+            }
           }
         }
       }
@@ -256,11 +267,13 @@ class BinBySuite extends QueryTest with SharedSparkSession {
         SQLConf.BIN_BY_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       withMetricsTable {
-        val metrics = spark.table("metrics")
-        val value = metrics("value")
-        val df = metrics.select($"ts_start", $"ts_end", value, value.as("value"))
-          .binBy($"ts_start", $"ts_end", expr("INTERVAL '5' MINUTE"), Array(value))
-        assert(thirdAndFourthColumn(df) == Seq(Seq(50.0, 100.0), Seq(50.0, 100.0)))
+        withEachAnalyzer { _ =>
+          val metrics = spark.table("metrics")
+          val value = metrics("value")
+          val df = metrics.select($"ts_start", $"ts_end", value, value.as("value"))
+            .binBy($"ts_start", $"ts_end", expr("INTERVAL '5' MINUTE"), Array(value))
+          assert(thirdAndFourthColumn(df) == Seq(Seq(50.0, 100.0), Seq(50.0, 100.0)))
+        }
       }
     }
   }
@@ -285,38 +298,36 @@ class BinBySuite extends QueryTest with SharedSparkSession {
         sql("""CREATE TEMP VIEW metrics AS SELECT * FROM VALUES
           |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D)
           |  AS t(ts_start, ts_end, value)""".stripMargin)
-        val df = sql(readTwice("(SELECT ts_start, ts_end, value, VALUE FROM metrics)"))
-        assert(thirdAndFourthColumn(df) == Seq.fill(4)(Seq(50.0, 50.0)))
-      }
-      // The same rows inline, which both analyzers resolve.
-      withEachAnalyzer { _ =>
-        val df = sql(readTwice(
-          """(SELECT ts_start, ts_end, value, VALUE FROM VALUES
-            |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D)
-            |  AS t(ts_start, ts_end, value))""".stripMargin))
-        assert(thirdAndFourthColumn(df) == Seq.fill(4)(Seq(50.0, 50.0)))
+        withEachAnalyzer { _ =>
+          val df = sql(readTwice("(SELECT ts_start, ts_end, value, VALUE FROM metrics)"))
+          assert(thirdAndFourthColumn(df) == Seq.fill(4)(Seq(50.0, 50.0)))
+        }
       }
     }
   }
 
+  // Only the fixed-point analyzer runs this test, as the single-pass analyzer does not read a
+  // view of a DataFrame, and a SQL view cannot have two columns with one name.
   test("BIN BY scales every copy of a DISTRIBUTE column of a cached input") {
-    withSQLConf(
-        SQLConf.BIN_BY_ENABLED.key -> "true",
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-        SQLConf.CASE_SENSITIVE.key -> "false") {
-      withMetricsTable {
-        withTempView("cached_metrics") {
-          val cached = sql("SELECT ts_start, ts_end, value, VALUE FROM metrics")
-          cached.createOrReplaceTempView("cached_metrics")
-          cached.cache()
-          try {
-            val df = sql(readTwice("cached_metrics"))
-            assert(df.queryExecution.withCachedData.collectFirst {
-              case r: InMemoryRelation => r
-            }.isDefined)
-            assert(thirdAndFourthColumn(df) == Seq.fill(4)(Seq(50.0, 50.0)))
-          } finally {
-            cached.unpersist(blocking = true)
+    withAnalyzer(singlePass = false) {
+      withSQLConf(
+          SQLConf.BIN_BY_ENABLED.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.CASE_SENSITIVE.key -> "false") {
+        withMetricsTable {
+          withTempView("cached_metrics") {
+            val cached = sql("SELECT ts_start, ts_end, value, VALUE FROM metrics")
+            cached.createOrReplaceTempView("cached_metrics")
+            cached.cache()
+            try {
+              val df = sql(readTwice("cached_metrics"))
+              assert(df.queryExecution.withCachedData.collectFirst {
+                case r: InMemoryRelation => r
+              }.isDefined)
+              assert(thirdAndFourthColumn(df) == Seq.fill(4)(Seq(50.0, 50.0)))
+            } finally {
+              cached.unpersist(blocking = true)
+            }
           }
         }
       }
@@ -328,103 +339,106 @@ class BinBySuite extends QueryTest with SharedSparkSession {
 
   // Reads two BIN BY results of one table in one union, so that the second one can reuse the
   // exchange of the first one. BIN BY scales both copies in `copies`, and only the first one of
-  // the two columns in `copyAndNewColumn`.
-  private def checkCopiesAndNewColumn(copies: DataFrame, copyAndNewColumn: DataFrame): Unit = {
-    val df = copies.repartition(2).union(copyAndNewColumn.repartition(2))
-    val rows = thirdAndFourthColumn(df).map(_.map(_.asInstanceOf[Double])).sortBy(_(1))
-    assert(rows == Seq(Seq(50.0, 50.0), Seq(50.0, 50.0), Seq(50.0, 100.0), Seq(50.0, 100.0)),
-      df.queryExecution.executedPlan)
+  // the two columns in `copyAndNewColumn`. Runs with each analyzer and with AQE on and off.
+  private def checkCopiesAndNewColumn(copies: String, copyAndNewColumn: String): Unit = {
+    Seq("true", "false").foreach { adaptive =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive) {
+        withEachAnalyzer { _ =>
+          val df = sql(s"SELECT /*+ REPARTITION(2) */ * FROM ($copies) UNION ALL " +
+            s"SELECT /*+ REPARTITION(2) */ * FROM ($copyAndNewColumn)")
+          val rows = thirdAndFourthColumn(df).map(_.map(_.asInstanceOf[Double])).sortBy(_(1))
+          assert(rows == Seq(Seq(50.0, 50.0), Seq(50.0, 50.0), Seq(50.0, 100.0), Seq(50.0, 100.0)),
+            s"adaptive=$adaptive: ${df.queryExecution.executedPlan}")
+        }
+      }
+    }
   }
 
   // Master gives the right result here: its RemoveRedundantAliases removes the aliases of the
   // copies, so the two inputs differ. The test guards against a fix that keeps those aliases.
   // The renamed case below is the one that is wrong on master.
   test("BIN BY over two copies of a column does not reuse the exchange of a new column") {
-    Seq("true", "false").foreach { adaptive =>
-      withSQLConf(
-          SQLConf.BIN_BY_ENABLED.key -> "true",
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive,
-          SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
-        withMetricsTable {
-          withTempView("metrics_view", "metrics_with_copy") {
-            sql("CREATE TEMP VIEW metrics_view AS SELECT * FROM metrics")
-            sql("CREATE TEMP VIEW metrics_with_copy AS " +
-              "SELECT ts_start, ts_end, value, value AS value2 FROM metrics")
-            val binBy = binByValueClause.format("value")
-            withClue(s"adaptive=$adaptive: ") {
-              checkCopiesAndNewColumn(
-                sql(s"SELECT * FROM (SELECT ts_start, ts_end, value, value FROM metrics_view) " +
-                  binBy),
-                sql(s"SELECT * FROM metrics_with_copy $binBy"))
-            }
-          }
+    withSQLConf(
+        SQLConf.BIN_BY_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      withMetricsTable {
+        withTempView("metrics_view", "metrics_with_copy") {
+          sql("CREATE TEMP VIEW metrics_view AS SELECT * FROM metrics")
+          sql("CREATE TEMP VIEW metrics_with_copy AS " +
+            "SELECT ts_start, ts_end, value, value AS value2 FROM metrics")
+          val binBy = binByValueClause.format("value")
+          checkCopiesAndNewColumn(
+            s"SELECT * FROM (SELECT ts_start, ts_end, value, value FROM metrics_view) $binBy",
+            s"SELECT * FROM metrics_with_copy $binBy")
         }
       }
     }
   }
 
   test("BIN BY over two copies of a renamed column does not reuse the exchange of a new column") {
-    Seq("true", "false").foreach { adaptive =>
+    withSQLConf(
+        SQLConf.BIN_BY_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+      withMetricsTable {
+        withTempView("renamed_metrics", "renamed_metrics_with_copy") {
+          sql("CREATE TEMP VIEW renamed_metrics AS " +
+            "SELECT ts_start, ts_end, value AS x FROM metrics")
+          sql("CREATE TEMP VIEW renamed_metrics_with_copy AS " +
+            "SELECT ts_start, ts_end, value AS x, value AS x2 FROM metrics")
+          val binBy = binByValueClause.format("x")
+          checkCopiesAndNewColumn(
+            s"SELECT * FROM (SELECT ts_start, ts_end, x, x FROM renamed_metrics) $binBy",
+            s"SELECT * FROM renamed_metrics_with_copy $binBy")
+        }
+      }
+    }
+  }
+
+  // Only the fixed-point analyzer runs this test, as the single-pass analyzer does not resolve a
+  // DataFrame over an analyzed BIN BY.
+  test("BIN BY scales every copy of a DISTRIBUTE column on both sides of a self-join") {
+    withAnalyzer(singlePass = false) {
       withSQLConf(
           SQLConf.BIN_BY_ENABLED.key -> "true",
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> adaptive,
-          SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true") {
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.CASE_SENSITIVE.key -> "false") {
         withMetricsTable {
-          withTempView("renamed_metrics", "renamed_metrics_with_copy") {
-            sql("CREATE TEMP VIEW renamed_metrics AS " +
-              "SELECT ts_start, ts_end, value AS x FROM metrics")
-            sql("CREATE TEMP VIEW renamed_metrics_with_copy AS " +
-              "SELECT ts_start, ts_end, value AS x, value AS x2 FROM metrics")
-            val binBy = binByValueClause.format("x")
-            withClue(s"adaptive=$adaptive: ") {
-              checkCopiesAndNewColumn(
-                sql(s"SELECT * FROM (SELECT ts_start, ts_end, x, x FROM renamed_metrics) $binBy"),
-                sql(s"SELECT * FROM renamed_metrics_with_copy $binBy"))
-            }
+          val binned = sql(
+            s"SELECT * FROM (SELECT ts_start, ts_end, value, VALUE FROM metrics) " +
+              binByValueClause.format("value"))
+          // The join gives the right side new ExprIds for the columns that BIN BY outputs.
+          val joined = binned.as("l").join(binned.as("r"), $"l.bin_start" === $"r.bin_start")
+          val rows = joined.queryExecution.executedPlan.executeCollectPublic().toSeq
+          assert(rows.length == 2)
+          rows.foreach { row =>
+            val copies = Seq(2, 3, 9, 10).map(row.getDouble)
+            assert(copies == Seq.fill(4)(50.0), row)
           }
         }
       }
     }
   }
 
-  test("BIN BY scales every copy of a DISTRIBUTE column on both sides of a self-join") {
-    withSQLConf(
-        SQLConf.BIN_BY_ENABLED.key -> "true",
-        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-        SQLConf.CASE_SENSITIVE.key -> "false") {
-      withMetricsTable {
-        val binned = sql(
-          s"SELECT * FROM (SELECT ts_start, ts_end, value, VALUE FROM metrics) " +
-            binByValueClause.format("value"))
-        // The join gives the right side new ExprIds for the columns that BIN BY outputs.
-        val joined = binned.as("l").join(binned.as("r"), $"l.bin_start" === $"r.bin_start")
-        val rows = joined.queryExecution.executedPlan.executeCollectPublic().toSeq
-        assert(rows.length == 2)
-        rows.foreach { row =>
-          val copies = Seq(2, 3, 9, 10).map(row.getDouble)
-          assert(copies == Seq.fill(4)(50.0), row)
-        }
-      }
-    }
-  }
-
+  // Only the fixed-point analyzer runs this test, as the single-pass analyzer does not resolve a
+  // DataFrame over an analyzed BIN BY.
   test("BIN BY passes through a column that ORDER BY adds below it") {
-    withSQLConf(
-        SQLConf.BIN_BY_ENABLED.key -> "true",
-        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
-      val input = sql(
-        """SELECT * FROM VALUES
-          |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D, 2),
-          |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:05:00', 10.0D, 1)
-          |  AS t(ts_start, ts_end, value, id)""".stripMargin)
-      // `id` is not in the input of BIN BY, so the analyzer adds it below BIN BY. The
-      // single-pass analyzer does not resolve a DataFrame over an analyzed BIN BY.
-      val binned = input.select($"ts_start", $"ts_end", $"value")
-        .binBy($"ts_start", $"ts_end", expr("INTERVAL '5' MINUTE"), Array($"value"))
-      binned.logicalPlan.setTagValue(LogicalPlan.PLAN_ID_TAG, 7L)
-      val df = binned.orderBy(input("id"), $"bin_start")
-      assertBinByKeepsPlanId(df.queryExecution.analyzed, planId = 7L)
-      checkAnswer(df.select($"value"), Seq(Row(10.0), Row(50.0), Row(50.0)))
+    withAnalyzer(singlePass = false) {
+      withSQLConf(
+          SQLConf.BIN_BY_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        val input = sql(
+          """SELECT * FROM VALUES
+            |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D, 2),
+            |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:05:00', 10.0D, 1)
+            |  AS t(ts_start, ts_end, value, id)""".stripMargin)
+        // `id` is not in the input of BIN BY, so the analyzer adds it below BIN BY.
+        val binned = input.select($"ts_start", $"ts_end", $"value")
+          .binBy($"ts_start", $"ts_end", expr("INTERVAL '5' MINUTE"), Array($"value"))
+        binned.logicalPlan.setTagValue(LogicalPlan.PLAN_ID_TAG, 7L)
+        val df = binned.orderBy(input("id"), $"bin_start")
+        assertBinByKeepsPlanId(df.queryExecution.analyzed, planId = 7L)
+        checkAnswer(df.select($"value"), Seq(Row(10.0), Row(50.0), Row(50.0)))
+      }
     }
   }
 
@@ -475,6 +489,32 @@ class BinBySuite extends QueryTest with SharedSparkSession {
           Row(tsAt("2024-01-01 00:00:00"), 10.0),
           Row(tsAt("2024-01-01 00:00:00"), 50.0),
           Row(tsAt("2024-01-01 00:05:00"), 50.0)))
+      }
+    }
+  }
+
+  test("BIN BY scales a hidden DISTRIBUTE column that it does not output") {
+    withEachAnalyzer { singlePass =>
+      withSQLConf(
+          SQLConf.BIN_BY_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        // `b.v` is the hidden right key of the USING join, so BIN BY scales it but does not
+        // output it to the query.
+        val df = sql(
+          """SELECT v, value, bin_start, bin_distribute_ratio
+            |FROM VALUES
+            |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D, 4.0D)
+            |  AS a(ts_start, ts_end, value, v)
+            |JOIN VALUES (4.0D) AS b(v) USING (v)
+            |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
+            |  DISTRIBUTE UNIFORM (b.v))""".stripMargin)
+        // The fixed-point analyzer gives BIN BY no output column for the scaled column.
+        val binBy = df.queryExecution.analyzed.collectFirst { case b: BinBy => b }.get
+        val scaledId = binBy.scaledDistributeColumns.head.exprId
+        assert(binBy.outputColumns.exists(_.exprId == scaledId) == singlePass)
+        assert(df.collect().toSeq == Seq(
+          Row(4.0, 100.0, tsAt("2024-01-01 00:00:00"), 0.5),
+          Row(4.0, 100.0, tsAt("2024-01-01 00:05:00"), 0.5)))
       }
     }
   }
