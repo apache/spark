@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.datasources
 
 import java.io._
+import java.util.concurrent.{Executors, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
 
@@ -352,36 +353,22 @@ class FileSourceStrategySuite extends SharedSparkSession {
     assert(runAndCaptureBytesRead(rdd.count()) === expectedBytes)
     assert(runAndCaptureBytesRead(rdd.map(_ => 1).take(2)) === expectedBytes)
 
-    // Helper thread consuming < 1000 rows to EOF relies on FileScanRDD's EOF refresh branch.
-    val helperEofBytes = runAndCaptureBytesRead {
-      rdd.mapPartitions { iter =>
-        val buf = new ArrayBuffer[Int]()
-        ThreadUtils.runInNewThread("fileScanHelperEof", false) {
-          iter.foreach(_ => buf.append(1))
-        }
-        buf.iterator
-      }.count()
-    }
-    assert(helperEofBytes === expectedBytes)
-
-    // Coalesced 2-partition scan: partition 0 on task thread (512L) + partition 1 on helper
-    // thread (256L). At completion, LIFO close() runs partition 1 then partition 0; the monotonic
-    // guard must prevent partition 0's close() from overwriting 768L back down to 512L.
+    // Coalesced 2-partition scan where the task thread reads partition 0 (512L) and a helper
+    // thread lazily opens partition 1 (0L) via hasNext. Closing partition 1 on the task thread
+    // has no task-thread baseline, so partition 0's LIFO close() must still restore 512L.
     val p0 = FilePartition(0, Array(PartitionedFile(InternalRow.empty, sp("fakePath0"), 0, 10)))
     val p1 = FilePartition(1, Array(PartitionedFile(InternalRow.empty, sp("fakePath1"), 0, 10)))
-    val p1Bytes = 256L
     val coalescedRdd = new FileScanRDD(
       spark,
       (file: PartitionedFile) => new Iterator[InternalRow] {
-        private var idx = 0
-        override def hasNext: Boolean = idx < 2
+        private var emitted = false
+        override def hasNext: Boolean = !emitted
         override def next(): InternalRow = {
-          if (idx == 1) {
-            val bytes = if (file.urlEncodedPath.contains("fakePath0")) expectedBytes else p1Bytes
+          emitted = true
+          if (file.urlEncodedPath.contains("fakePath0")) {
             SparkHadoopUtilSuite.registerFreshFileSystemStatistics("filescancoalesce")
-              .incrementBytesRead(bytes)
+              .incrementBytesRead(expectedBytes)
           }
-          idx += 1
           InternalRow.empty
         }
       },
@@ -391,21 +378,51 @@ class FileSourceStrategySuite extends SharedSparkSession {
     val coalescedBytes = runAndCaptureBytesRead {
       coalescedRdd.coalesce(1).mapPartitions { iter =>
         val buf = new ArrayBuffer[Int]()
-        // Consume partition 0's 2 rows on the task thread.
-        for (_ <- 0 until 2) {
-          assert(iter.hasNext)
-          iter.next()
-          buf.append(1)
-        }
-        // Drive partition 0 EOF and open partition 1 on the task thread before handing off.
+        // Consume partition 0's row on the task thread, then let a helper call hasNext to
+        // lazily open and drain partition 1.
         assert(iter.hasNext)
+        iter.next()
+        buf.append(1)
         ThreadUtils.runInNewThread("fileScanCoalesceHelper", false) {
           iter.foreach(_ => buf.append(1))
         }
         buf.iterator
       }.count()
     }
-    assert(coalescedBytes === expectedBytes + p1Bytes)
+    assert(coalescedBytes === expectedBytes)
+
+    // Reused pooled helper thread primed with prior Hadoop bytes draining an empty FileScanRDD
+    // iterator must not charge the empty task for the helper's prior reads.
+    val emptyRdd = new FileScanRDD(
+      spark,
+      (_: PartitionedFile) => Iterator.empty,
+      Seq(partition),
+      StructType(Seq.empty))
+    val emptyBytes = runAndCaptureBytesRead {
+      emptyRdd.mapPartitions { iter =>
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+          pool.submit(new Runnable {
+            override def run(): Unit = {
+              SparkHadoopUtilSuite.registerFreshFileSystemStatistics("filescanpooled")
+                .incrementBytesRead(expectedBytes)
+            }
+          }).get(10, TimeUnit.SECONDS)
+
+          pool.submit(new Runnable {
+            override def run(): Unit = {
+              while (iter.hasNext) {
+                iter.next()
+              }
+            }
+          }).get(10, TimeUnit.SECONDS)
+        } finally {
+          pool.shutdownNow()
+        }
+        Iterator.empty
+      }.count()
+    }
+    assert(emptyBytes === 0L)
   }
 
   test("Locality support for FileScanRDD - one file per partition") {

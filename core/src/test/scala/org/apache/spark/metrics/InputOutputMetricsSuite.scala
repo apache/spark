@@ -32,7 +32,7 @@ import org.apache.hadoop.mapreduce.lib.input.{CombineFileInputFormat => NewCombi
 import org.apache.hadoop.mapreduce.lib.output.{TextOutputFormat => NewTextOutputFormat}
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.{SharedSparkContext, SparkFunSuite}
+import org.apache.spark.{SharedSparkContext, SparkFunSuite, TaskContext}
 import org.apache.spark.deploy.{SparkHadoopUtil, SparkHadoopUtilSuite}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.util.{ThreadUtils, Utils}
@@ -361,11 +361,14 @@ class InputOutputMetricsSuite extends SparkFunSuite with SharedSparkContext
     val interval = SparkHadoopUtil.UPDATE_INPUT_METRICS_INTERVAL_RECORDS
     val expectedBytes = DelayedFSInputFormat.BYTES_READ
 
-    val oldEofBytes = runAndReturnBytesRead {
-      sc.hadoopFile(smallFilePath, classOf[OldDelayedFSInputFormat], classOf[LongWritable],
-        classOf[Text], 1).count()
-    }
-    assert(oldEofBytes === expectedBytes)
+    val oldEofInTask = sc.hadoopFile(smallFilePath, classOf[OldDelayedFSInputFormat],
+      classOf[LongWritable], classOf[Text], 1).mapPartitions { iter =>
+      while (iter.hasNext) {
+        iter.next()
+      }
+      Iterator.single(TaskContext.get().taskMetrics().inputMetrics.bytesRead)
+    }.collect()
+    assert(oldEofInTask === Array(expectedBytes))
 
     val oldEarlyStopBytes = runAndReturnBytesRead {
       sc.hadoopFile(smallFilePath, classOf[OldDelayedFSInputFormat], classOf[LongWritable],
@@ -373,11 +376,14 @@ class InputOutputMetricsSuite extends SparkFunSuite with SharedSparkContext
     }
     assert(oldEarlyStopBytes === expectedBytes)
 
-    val newEofBytes = runAndReturnBytesRead {
-      sc.newAPIHadoopFile(smallFilePath, classOf[NewDelayedFSInputFormat], classOf[LongWritable],
-        classOf[Text], new Configuration()).count()
-    }
-    assert(newEofBytes === expectedBytes)
+    val newEofInTask = sc.newAPIHadoopFile(smallFilePath, classOf[NewDelayedFSInputFormat],
+      classOf[LongWritable], classOf[Text], new Configuration()).mapPartitions { iter =>
+      while (iter.hasNext) {
+        iter.next()
+      }
+      Iterator.single(TaskContext.get().taskMetrics().inputMetrics.bytesRead)
+    }.collect()
+    assert(newEofInTask === Array(expectedBytes))
 
     val newEarlyStopBytes = runAndReturnBytesRead {
       sc.newAPIHadoopFile(smallFilePath, classOf[NewDelayedFSInputFormat], classOf[LongWritable],

@@ -19,6 +19,7 @@ package org.apache.spark.sql.connector
 
 import scala.collection.mutable.ArrayBuffer
 
+import org.apache.spark.TaskContext
 import org.apache.spark.deploy.{SparkHadoopUtil, SparkHadoopUtilSuite}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
@@ -212,7 +213,13 @@ class DataSourceV2MetricsSuite extends DatasourceV2SQLBase {
       columnarReads = false,
       customMetrics = Map.empty)
 
-    assert(runAndCaptureBytesRead(rdd.count()) === expectedBytes)
+    val eofInTask = rdd.mapPartitions { iter =>
+      while (iter.hasNext) {
+        iter.next()
+      }
+      Iterator.single(TaskContext.get().taskMetrics().inputMetrics.bytesRead)
+    }.collect()
+    assert(eofInTask === Array(expectedBytes))
     assert(runAndCaptureBytesRead(rdd.map(_ => 1).take(interval + 2)) === expectedBytes)
   }
 }

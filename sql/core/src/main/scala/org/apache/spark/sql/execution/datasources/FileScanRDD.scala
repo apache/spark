@@ -106,7 +106,7 @@ class FileScanRDD(
   override def compute(split: RDDPartition, context: TaskContext): Iterator[InternalRow] = {
     val iterator = new Iterator[Object] with AutoCloseable {
       private val inputMetrics = context.taskMetrics().inputMetrics
-      private val existingBytesRead = inputMetrics.synchronized { inputMetrics.bytesRead }
+      private val existingBytesRead = inputMetrics.bytesRead
 
       // Find a function that will return the FileSystem bytes read by this thread. Do this before
       // apply readFunction, because it might read some bytes.
@@ -121,12 +121,7 @@ class FileScanRDD(
         if (forceRefresh) {
           SparkHadoopUtil.refreshFileSystemStatistics()
         }
-        val newBytesRead = existingBytesRead + getBytesReadCallback()
-        inputMetrics.synchronized {
-          if (newBytesRead > inputMetrics.bytesRead) {
-            inputMetrics.setBytesRead(newBytesRead)
-          }
-        }
+        inputMetrics.setBytesRead(existingBytesRead + getBytesReadCallback())
       }
 
       private[this] val files = split.asInstanceOf[FilePartition].files.iterator
@@ -313,9 +308,6 @@ class FileScanRDD(
 
           hasNext0
         } else {
-          if (currentFile != null) {
-            incTaskInputMetricsBytesRead(forceRefresh = true)
-          }
           currentFile = null
           updateMetadataRow()
           InputFileBlockHolder.unset()
