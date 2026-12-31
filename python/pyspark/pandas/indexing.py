@@ -1669,6 +1669,9 @@ class iLocIndexer(LocIndexerLike):
         if stop is not None:
             if stop < 0:
                 stop = stop + cnt
+            # Outside the range of possible row positions, the comparison is
+            # constant. Bound the literal before sending it to the JVM.
+            stop = max(-1, min(stop, np.iinfo(np.int64).max))
             if step >= 0:
                 cond.append(sequence_scol < F.lit(stop).cast(LongType()))
             else:
