@@ -118,16 +118,26 @@ final class Decimal extends Ordered[Decimal] with Serializable {
    */
   def set(decimal: BigDecimal, precision: Int, scale: Int): Decimal = {
     DecimalType.checkNegativeScale(scale)
-    this.decimalVal = decimal.setScale(scale, ROUND_HALF_UP)
-    if (decimalVal.precision > precision) {
-      throw new SparkArithmeticException(
+    def outOfRange(roundedValue: String): SparkArithmeticException =
+      new SparkArithmeticException(
         errorClass = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_ROUND_ATTEMPT",
         messageParameters = Map(
-          "roundedValue" -> decimalVal.toString,
+          "roundedValue" -> roundedValue,
           "originalValue" -> decimal.toString,
           "precision" -> precision.toString,
           "scale" -> scale.toString),
         Array.empty)
+    val bounded = boundScaleChange(decimal, precision, scale)
+    if (bounded.eq(null)) {
+      // Raising the scale only appends zeros, so render the value as is rather than building
+      // its full digits (e.g. for 1E+954803101).
+      throw outOfRange(
+        if (decimal.scale < scale) decimal.toString
+        else decimal.setScale(scale, ROUND_HALF_UP).toString)
+    }
+    this.decimalVal = bounded.setScale(scale, ROUND_HALF_UP)
+    if (decimalVal.precision > precision) {
+      throw outOfRange(decimalVal.toString)
     }
     this.longVal = 0L
     this._precision = precision
@@ -457,19 +467,9 @@ final class Decimal extends Ordered[Decimal] with Serializable {
     if (dv.ne(null)) {
       // We get here if either we started with a BigDecimal, or we switched to one because we would
       // have overflowed our Long; in either case we must rescale dv to the new scale.
-      if (math.abs(dv.scale.toLong - scale) > DecimalType.MAX_PRECISION) {
-        // setScale's cost grows with the scale change, and it throws once 10^change exceeds
-        // BigInteger's range (e.g. for 1e-2147483647) or the change exceeds the Int range.
-        // Skip it when the result is known.
-        val numIntegralDigits = dv.precision.toLong - dv.scale
-        if (dv.signum != 0 && numIntegralDigits > precision.toLong - scale) {
-          return false
-        }
-        if (numIntegralDigits < -scale.toLong - 1) {
-          // |dv| is below 0.01 ulp of the new scale, so the result depends only on the sign
-          // and the rounding mode. Round a value of the same sign and 0.01 ulp instead.
-          dv = BigDecimal(dv.signum, scale + 2)
-        }
+      dv = boundScaleChange(dv, precision, scale)
+      if (dv.eq(null)) {
+        return false
       }
       dv = dv.setScale(scale, roundMode)
       if (dv.precision > precision) {
@@ -488,6 +488,27 @@ final class Decimal extends Ordered[Decimal] with Serializable {
     _precision = precision
     _scale = scale
     true
+  }
+
+  /**
+   * Returns the value to pass to `setScale(scale, _)` for DECIMAL(precision, scale) in place of
+   * `dv`, or null if `dv` is known to overflow that type. setScale's cost grows with the scale
+   * change, and it throws once 10^change exceeds BigInteger's range (e.g. for 1e-2147483647) or
+   * the change exceeds the Int range, so a large change is avoided when the result is known.
+   */
+  private def boundScaleChange(dv: BigDecimal, precision: Int, scale: Int): BigDecimal = {
+    if (math.abs(dv.scale.toLong - scale) > DecimalType.MAX_PRECISION) {
+      val numIntegralDigits = dv.precision.toLong - dv.scale
+      if (dv.signum != 0 && numIntegralDigits > precision.toLong - scale) {
+        return null
+      }
+      if (numIntegralDigits < -scale.toLong - 1) {
+        // |dv| is below 0.01 ulp of the new scale, so the result depends only on the sign
+        // and the rounding mode. Round a value of the same sign and 0.01 ulp instead.
+        return BigDecimal(dv.signum, scale + 2)
+      }
+    }
+    dv
   }
 
   override def clone(): Decimal = new Decimal().set(this)
