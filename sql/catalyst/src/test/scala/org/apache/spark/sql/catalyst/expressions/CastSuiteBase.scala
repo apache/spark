@@ -4014,14 +4014,24 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
       obj(char3, char3) -> obj(StringType, StringType),
       obj(char3, varchar3) -> obj(char3, StringType),
       obj(char3, varchar3, nullable = false) -> obj(StringType, varchar3),
-      obj(CharType(3, lcase.collationId), char3) -> obj(lcase, char3)
+      obj(CharType(3, lcase.collationId), char3) -> obj(lcase, char3),
+      obj(ArrayType(char3), char3) -> obj(ArrayType(StringType), char3),
+      obj(MapType(char3, varchar3), char3) -> obj(MapType(StringType, StringType), char3),
+      obj(MapType(char3, varchar3), char3) -> obj(MapType(char3, StringType), char3),
+      obj(new StructType().add("x", char3), char3) ->
+        obj(new StructType().add("x", StringType), char3)
     ).foreach { case (from, to) => check(from, to, expected = true) }
     Seq(
       obj(StringType, char3) -> obj(char3, char3),
       obj(char3, char3) -> obj(CharType(5), char3),
       obj(varchar3, char3) -> obj(char3, char3),
       obj(char3, char3) -> obj(lcase, char3),
-      obj(char3, char3) -> obj(StringType, char3, nullable = false)
+      obj(char3, char3) -> obj(StringType, char3, nullable = false),
+      obj(ArrayType(StringType), char3) -> obj(ArrayType(char3), char3),
+      obj(ArrayType(char3), char3) -> obj(ArrayType(lcase), char3),
+      obj(MapType(StringType, StringType), char3) -> obj(MapType(char3, varchar3), char3),
+      obj(new StructType().add("x", StringType), char3) ->
+        obj(new StructType().add("x", char3), char3)
     ).foreach { case (from, to) => check(from, to, expected = false) }
   }
 
