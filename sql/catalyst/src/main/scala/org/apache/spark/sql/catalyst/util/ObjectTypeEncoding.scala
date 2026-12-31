@@ -22,6 +22,7 @@ import scala.collection.mutable
 import org.json4s.{JArray, JObject, JString}
 import org.json4s.jackson.JsonMethods.{compact, render}
 
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types._
@@ -119,7 +120,10 @@ private[sql] object ObjectTypeEncoding {
    * Applies `convert` to the CHAR/VARCHAR type strings of `field` and of all fields nested in it.
    *
    * A type string can be out of date: after ALTER TABLE changes a nested field, a V2 catalog
-   * stores the new type with the old string. `convert` returns None for it, and the type decides.
+   * stores the new type with the old string. The type decides, except where it has STRING: this
+   * can stand for a CHAR or VARCHAR that only the string declares, also next to a CHAR or VARCHAR
+   * in the type. So a declaration in the string is kept if its field is still there as a STRING.
+   * As for a STRUCT, this includes a field that was changed from CHAR or VARCHAR to STRING.
    */
   private def mapTypeStrings(field: StructField)(
       convert: (DataType, String) => Option[String]): StructField = {
@@ -136,8 +140,9 @@ private[sql] object ObjectTypeEncoding {
       case Some(typeString) if hasObject(dataType) || typeString.contains("object<") =>
         val builder = new MetadataBuilder().withMetadata(field.metadata)
         val current = convert(dataType, typeString).orElse {
-          if (CharVarcharUtils.hasCharVarchar(dataType)) {
-            convert(dataType, dataType.catalogString)
+          val declared = withDeclaredTypes(dataType, typeString)
+          if (CharVarcharUtils.hasCharVarchar(declared)) {
+            convert(dataType, declared.catalogString)
           } else {
             None
           }
@@ -149,6 +154,50 @@ private[sql] object ObjectTypeEncoding {
       case _ => field.metadata
     }
     field.copy(dataType = mapNested(dataType), metadata = metadata)
+  }
+
+  /**
+   * Returns `dataType` with the CHAR and VARCHAR types that `typeString` declares for its STRINGs.
+   * The fields are matched by name, because the structure of `typeString` differs. If it cannot be
+   * parsed, because it has a field name that needs quotes, its declarations are lost.
+   */
+  private def withDeclaredTypes(dataType: DataType, typeString: String): DataType = {
+    def restore(dt: DataType, declared: Option[DataType]): DataType = {
+      def restoreFields(fields: Array[StructField]): Array[StructField] = {
+        val declaredFields = declared.collect { case StructLike(fs) => fs }.getOrElse(Array.empty)
+        fields.map { f =>
+          val fieldType = declaredFields.filter(_.name == f.name) match {
+            case Array(d) => Some(d.dataType)
+            case _ => None
+          }
+          f.copy(dataType = restore(f.dataType, fieldType))
+        }
+      }
+      dt match {
+        case s: StringType if StringHelper.isPlainString(s) =>
+          declared.collect {
+            case c: CharType if c.toStringType == s => c
+            case v: VarcharType if v.toStringType == s => v
+          }.getOrElse(s)
+        case StructType(fields) => StructType(restoreFields(fields))
+        case SqlObjectType(fields) => SqlObjectType(restoreFields(fields))
+        case a: ArrayType =>
+          a.copy(elementType =
+            restore(a.elementType, declared.collect { case d: ArrayType => d.elementType }))
+        case m: MapType =>
+          val declaredMap = declared.collect { case d: MapType => d }
+          m.copy(
+            keyType = restore(m.keyType, declaredMap.map(_.keyType)),
+            valueType = restore(m.valueType, declaredMap.map(_.valueType)))
+        case other => other
+      }
+    }
+    val declared = try {
+      Some(CharVarcharUtils.parseRawType(typeString))
+    } catch {
+      case _: ParseException => None
+    }
+    restore(dataType, declared)
   }
 
   /**
