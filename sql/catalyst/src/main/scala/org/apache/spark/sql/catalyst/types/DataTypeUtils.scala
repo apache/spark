@@ -61,15 +61,6 @@ object DataTypeUtils {
     equalsAsNullable(left, right, _ == _)
 
   /**
-   * Returns `dataType` with every OBJECT in it, at any depth, replaced by a STRUCT of the same
-   * fields. Values of both types have the same layout.
-   */
-  def objectsAsStructs(dataType: DataType): DataType = dataType.transformRecursively {
-    case SqlObjectType(fields) =>
-      StructType(fields.map(f => f.copy(dataType = objectsAsStructs(f.dataType))))
-  }
-
-  /**
    * Whether the types are equal except for nullability and field metadata. `sameName` compares the
    * field names of STRUCTs. In an OBJECT, all names must be equal, as for
    * [[DataType.equalsIgnoreFieldMetadata]].

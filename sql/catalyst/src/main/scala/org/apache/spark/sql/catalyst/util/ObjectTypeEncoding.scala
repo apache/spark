@@ -110,7 +110,11 @@ private[sql] object ObjectTypeEncoding {
   }
 
   /**
-   * Applies `convert` to the CHAR/VARCHAR type strings of `field` and of all fields nested in it.
+   * Applies `convert` to the CHAR/VARCHAR type strings of `field` and of the fields nested in it,
+   * except fields inside a [[UserDefinedType]]. Only the string of a field whose type has an
+   * OBJECT, also in the storage type of a [[UserDefinedType]], or whose string has "object<" is
+   * converted and corrected as described below. Every other type string, even an out-of-date one,
+   * is left as it is.
    *
    * A type string can be out of date: after ALTER TABLE changes a nested field, a V2 catalog
    * stores the new type with the old string. The type decides, except where it has STRING: this
@@ -162,9 +166,10 @@ private[sql] object ObjectTypeEncoding {
     def restore(dt: DataType, declared: Option[DataType]): DataType = {
       def restoreFields(fields: Array[StructField]): Array[StructField] = {
         val declaredFields = declared.collect { case StructLike(fs) => fs }.getOrElse(Array.empty)
+        val byName = declaredFields.groupBy(_.name)
         fields.map { f =>
-          val fieldType = declaredFields.filter(_.name == f.name) match {
-            case Array(d) => Some(d.dataType)
+          val fieldType = byName.get(f.name) match {
+            case Some(Array(d)) => Some(d.dataType)
             case _ => None
           }
           f.copy(dataType = restore(f.dataType, fieldType))

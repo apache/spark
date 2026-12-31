@@ -435,7 +435,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case _ => false
     }
     val declaresString = Seq("string", "char(", "varchar(").exists(token.startsWith)
-    if (!hasCharVarchar(dt) && declaresString && hasSameCollation) token else dt.catalogString
+    // Most strings are up to date, so do not parse the type's own spelling.
+    val keep = token == dt.catalogString ||
+      (!hasCharVarchar(dt) && declaresString && hasSameCollation)
+    if (keep) token else dt.catalogString
   }
 
   /**
