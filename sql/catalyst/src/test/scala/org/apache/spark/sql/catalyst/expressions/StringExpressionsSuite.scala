@@ -1422,6 +1422,20 @@ class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(StringInstrWithOccurrence(
       Literal("abc"), Literal("d"), Literal(1), Literal(1)), 0)
 
+    // Truncated multi-byte UTF-8 tail must not produce false-positive match indices.
+    val truncatedUtf8 = Literal.create(
+      UTF8String.fromBytes(Array[Byte](0x61, 0xE0.toByte, 0xA0.toByte)), StringType)
+    checkEvaluation(StringInstrWithOccurrence(
+      truncatedUtf8, Literal("z"), Literal(1), Literal(1)), 0)
+    checkEvaluation(StringInstrWithOccurrence(
+      truncatedUtf8, Literal("z"), Literal(1), Literal(5)), 0)
+    checkEvaluation(StringInstrWithOccurrence(
+      truncatedUtf8, Literal("a"), Literal(3), Literal(1)), 0)
+    checkEvaluation(StringInstrWithOccurrence(
+      truncatedUtf8, Literal("a"), Literal(1), Literal(1)), 1)
+    checkEvaluation(StringInstrWithOccurrence(
+      truncatedUtf8, Literal("a"), Literal(1), Literal(2)), 0)
+
     // NULL
     checkEvaluation(StringInstrWithOccurrence(
       Literal.create(null, StringType), Literal("de"), Literal(1), Literal(1)), null)
