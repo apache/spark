@@ -18,11 +18,11 @@
 package org.apache.spark.sql.catalyst.util
 
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 import org.json4s.{JArray, JObject, JString}
 import org.json4s.jackson.JsonMethods.{compact, render}
 
-import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types._
@@ -123,7 +123,8 @@ private[sql] object ObjectTypeEncoding {
    * stores the new type with the old string. The type decides, except where it has STRING: this
    * can stand for a CHAR or VARCHAR that only the string declares, also next to a CHAR or VARCHAR
    * in the type. So a declaration in the string is kept if its field is still there as a STRING.
-   * As for a STRUCT, this includes a field that was changed from CHAR or VARCHAR to STRING.
+   * As for a STRUCT, this includes a field that was changed from CHAR or VARCHAR to STRING, and a
+   * renamed field loses a declaration that only the string has.
    */
   private def mapTypeStrings(field: StructField)(
       convert: (DataType, String) => Option[String]): StructField = {
@@ -159,7 +160,8 @@ private[sql] object ObjectTypeEncoding {
   /**
    * Returns `dataType` with the CHAR and VARCHAR types that `typeString` declares for its STRINGs.
    * The fields are matched by name, because the structure of `typeString` differs. If it cannot be
-   * parsed, because it has a field name that needs quotes, its declarations are lost.
+   * parsed, for example because it has a field name that needs quotes, its declarations are lost:
+   * an error would make the table impossible to load.
    */
   private def withDeclaredTypes(dataType: DataType, typeString: String): DataType = {
     def restore(dt: DataType, declared: Option[DataType]): DataType = {
@@ -195,7 +197,7 @@ private[sql] object ObjectTypeEncoding {
     val declared = try {
       Some(CharVarcharUtils.parseRawType(typeString))
     } catch {
-      case _: ParseException => None
+      case NonFatal(_) => None
     }
     restore(dataType, declared)
   }
