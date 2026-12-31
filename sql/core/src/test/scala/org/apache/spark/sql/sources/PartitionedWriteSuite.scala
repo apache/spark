@@ -79,6 +79,28 @@ class PartitionedWriteSuite extends SharedSparkSession {
 
         sql("ALTER TABLE t DROP PARTITION (ts = '2024-11-03 06:00:00Z')")
         checkAnswer(sql(query), Row(3, 1730610000L))
+
+        // A typed literal must pick the same partition as the quoted string.
+        sql(s"INSERT INTO t VALUES (4, $later)")
+        sql(s"ALTER TABLE t DROP PARTITION (ts = $later)")
+        checkAnswer(sql(query), Row(3, 1730610000L))
+
+        sql(s"INSERT OVERWRITE t PARTITION (ts = $later) SELECT 5")
+        checkAnswer(sql(query), Seq(Row(3, 1730610000L), Row(5, 1730613600L)))
+      }
+    }
+  }
+
+  test("SPARK-63249: infer a TIMESTAMP with an offset in a zone without that repeated hour") {
+    withTempPath { path =>
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/New_York") {
+        sql("SELECT 1 AS id, TIMESTAMP'2024-11-03 06:00:00Z' AS ts")
+          .write.partitionBy("ts").parquet(path.getCanonicalPath)
+      }
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        val inferred = spark.read.parquet(path.getCanonicalPath)
+        assert(inferred.schema("ts").dataType == TimestampType)
+        checkAnswer(inferred.selectExpr("id", "unix_seconds(ts)"), Row(1, 1730613600L))
       }
     }
   }

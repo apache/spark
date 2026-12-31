@@ -537,7 +537,10 @@ object PartitioningUtils extends SQLConfHelper {
       val timestampType = conf.timestampType
       timestampType match {
         case TimestampType =>
-          timestampFormatter.parse(withoutRepeatedHourOffset(unescapedRaw, zoneId))
+          // The formatter rejects an offset. The cast below reads and validates such a value.
+          if (!TimestampWithOffset.matches(unescapedRaw)) {
+            timestampFormatter.parse(unescapedRaw)
+          }
         case TimestampNTZType => timestampFormatter.parseWithoutTimeZone(unescapedRaw)
       }
 
@@ -582,18 +585,12 @@ object PartitioningUtils extends SQLConfHelper {
     }
   }
 
+  /**
+   * The form written for a TIMESTAMP in a repeated local hour. It is matched by syntax alone, as
+   * the reader's time zone may not repeat the hour that the writer's did.
+   */
   private val TimestampWithOffset =
-    "(.*\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?)(Z|[+-]\\d{2}:\\d{2}(?::\\d{2})?)".r
-
-  /** Removes an offset added as above, so that type inference still sees a timestamp. */
-  private def withoutRepeatedHourOffset(value: String, zoneId: ZoneId): String = value match {
-    case TimestampWithOffset(local, offset) =>
-      val micros = Cast(Literal(value), TimestampType, Some(zoneId.getId)).eval()
-      val isOurs = micros != null && DateTimeUtils.addRepeatedHourOffset(
-        local, micros.asInstanceOf[Long], zoneId) == local + offset
-      if (isOurs) local else value
-    case _ => value
-  }
+    "\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|[+-]\\d{2}:\\d{2}(:\\d{2})?)".r
 
   def castPartValueToDesiredType(
       desiredType: DataType,
