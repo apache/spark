@@ -1296,9 +1296,10 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
    * where unknown and FALSE cannot be told apart. That holds for the operands of AND and OR within
    * a condition that ends up in a Filter or a join condition, and for the positions
    * [[ReplaceNullWithFalseInPredicate]] rewrites for the same reason: the operand of an
-   * `EqualNullSafe` against TRUE, and the predicate of an `If` or of a `CaseWhen` branch. The
-   * result branches of a conditional are consumed wherever the conditional itself is, so they
-   * inherit its context rather than being value positions of their own.
+   * `EqualNullSafe` against TRUE, and the predicate of an `If` or of a `CaseWhen` branch. It
+   * also holds for the FILTER of an aggregate expression, which passes only the rows where it is
+   * TRUE. The result branches of a conditional are consumed wherever the conditional itself is,
+   * so they inherit its context rather than being value positions of their own.
    *
    * It does not hold under NOT, where `NOT FALSE` is TRUE while `NOT unknown` is unknown. A NOT
    * directly over an IN sub-query is still safe, but for another reason: it is rewritten with a
@@ -1359,6 +1360,9 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
     case Not(child) =>
       collectUnknownSensitiveInSubqueries(child, truthOnly = false, reported)
     case in: InSubquery => collectOrDescend(in, in, truthOnly, reported)
+    case ae: AggregateExpression =>
+      collectUnknownSensitiveInSubqueries(ae.aggregateFunction, truthOnly = false, reported)
+      ae.filter.foreach(collectUnknownSensitiveInSubqueries(_, truthOnly = true, reported))
     case sq: SubqueryExpression =>
       // Only the hoisted join condition of a sub-query expression is a predicate, evaluated by
       // the join it is rewritten into. Its outer attributes are value expressions.

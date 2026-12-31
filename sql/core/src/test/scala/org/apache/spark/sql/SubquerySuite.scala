@@ -5561,6 +5561,20 @@ class SubquerySuite extends SharedSparkSession
             val truthOnly = sql("SELECT * FROM t1 WHERE a > 100 OR a IN (SELECT col1 FROM t3)")
             checkAnswer(truthOnly, Row(3) :: Nil)
             assert(existenceJoins(truthOnly) == 1, truthOnly.queryExecution.optimizedPlan)
+            // So it is in the FILTER of an aggregate, which passes only the rows where it is
+            // TRUE, also where a distinct aggregate's FILTER is projected into an Expand.
+            Seq(
+              "SELECT sum(a) FILTER (WHERE a IN (SELECT col1 FROM t3)) FROM t1" -> Row(3),
+              "SELECT sum(a) FILTER (WHERE a NOT IN (SELECT col1 FROM t3)) FROM t1" -> Row(null),
+              """SELECT count(DISTINCT a) FILTER (WHERE a IN (SELECT col1 FROM t3)),
+                |  sum(DISTINCT a + 1) FROM t1""".stripMargin -> Row(1, 9),
+              """SELECT count(DISTINCT a) FILTER (WHERE a NOT IN (SELECT col1 FROM t3)),
+                |  sum(DISTINCT a + 1) FROM t1""".stripMargin -> Row(0, 9)
+            ).foreach { case (query, expected) =>
+              val filtered = sql(query)
+              checkAnswer(filtered, expected)
+              assert(existenceJoins(filtered) == 1, filtered.queryExecution.optimizedPlan)
+            }
 
             // The outer route: the IN references only the outer query of the EXISTS whose
             // correlated condition it is nested in.

@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, CASE_WHEN, IF, PLAN_EXPRESSION}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{AGGREGATE, CASE_WHEN, IF, IN_SUBQUERY, PLAN_EXPRESSION}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.IntegerType
 import org.apache.spark.util.collection.Utils
@@ -328,9 +328,14 @@ object RewriteDistinctAggregates extends Rule[LogicalPlan] {
         case ((group, expressions), i) =>
           val id = Literal(i + 1)
 
-          // Expand projection for filter
+          // Expand projection for filter. The projected filter is only aggregated by max and
+          // tested for TRUE, so NULL and FALSE agree there. An IN subquery in it is not yet
+          // rewritten, and COALESCE(filter, false) tells RewritePredicateSubquery that only its
+          // truth is observed, so that it builds one existence join rather than two.
           val filters = expressions.filter(_.filter.isDefined).map(_.filter.get)
           val filterProjection = distinctAggFilters.map {
+            case e if filters.contains(e) && e.containsPattern(IN_SUBQUERY) =>
+              Coalesce(Seq(e, Literal.FalseLiteral))
             case e if filters.contains(e) => e
             case e => nullify(e)
           }

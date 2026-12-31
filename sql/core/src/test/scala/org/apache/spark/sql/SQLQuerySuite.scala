@@ -3498,16 +3498,20 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
             sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id < 0), " +
               s"$v NOT IN (SELECT $c FROM t WHERE id < 0) FROM t"),
             table.map(r => Row(r._1, false, true)))
-          // Outside a filter, an IN subquery is planned as an existence join and returns false
-          // rather than NULL, whatever the types: IN is true if a row matches, and NOT IN is
-          // false if a row matches or a NULL is involved.
+          // Outside a filter, an IN subquery is planned as existence joins that keep its NULL
+          // result, whatever the types: IN and NOT IN are NULL where no row matches and a NULL
+          // is involved.
           val withNull = Seq(1, 2, 97).map(i => table.toMap.apply(i)(c))
-          checkAnswer(
-            sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id IN (1, 2, 97)), " +
-              s"$v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97)) FROM t"),
-            table.map { case (i, r) =>
-              Row(i, in(r(v), withNull) == true, in(r(v), withNull) == false)
-            })
+          withSQLConf(
+              SQLConf.THREE_VALUED_IN_SUBQUERY_REWRITE.key -> "true",
+              SQLConf.LEGACY_IN_SUBQUERY_NULLABILITY.key -> "false") {
+            checkAnswer(
+              sql(s"SELECT id, $v IN (SELECT $c FROM t WHERE id IN (1, 2, 97)), " +
+                s"$v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97)) FROM t"),
+              table.map { case (i, r) =>
+                Row(i, in(r(v), withNull), not(in(r(v), withNull)))
+              })
+          }
           checkAnswer(
             sql(s"SELECT id FROM t WHERE $v NOT IN (SELECT $c FROM t WHERE id IN (1, 2, 97))"),
             Nil)
