@@ -23,6 +23,7 @@ import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.CollationKey
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
+import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{SharedSparkSession, SQLTestUtils}
 import org.apache.spark.sql.types.{ArrayType, IntegerType, MapType, SqlObjectType, StringType, StructField, StructType}
@@ -419,6 +420,30 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
     }
   }
 
+  test("SPARK-63483: IN over CHAR attributes whose names need quotes") {
+    withObjectType() {
+      rowTypes.foreach { case (rowType, create) =>
+        withClue(rowType) {
+          withTable("t") {
+            sql(s"CREATE TABLE t (o $rowType<`b c`: CHAR(3)>, p $rowType<`b c`: CHAR(5)>, " +
+              s"q $rowType<`B c`: CHAR(3)>) USING parquet")
+            sql(s"INSERT INTO t VALUES ($create('b c', 'x'), $create('b c', 'x'), " +
+              s"$create('B c', 'x'))")
+            Seq("o IN (p)", "o IN (p, NULL)", "p IN (NULL, o)", "o IN (p, o)").foreach { in =>
+              checkAnswer(sql(s"SELECT count(*) FROM t WHERE $in"), Row(1))
+            }
+            if (rowType == "OBJECT") {
+              // Type coercion casts the value or an element.
+              Seq("q IN (p)", "q IN (p, NULL)", "q IN (p, q)", "p IN (NULL, q)").foreach { in =>
+                checkAnswer(sql(s"SELECT count(*) FROM t WHERE $in"), Row(1))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   Seq(true, false).foreach { singlePass =>
     test("SPARK-63483: CHAR attributes are padded when a comparison casts a column, " +
         s"singlePass=$singlePass") {
@@ -515,6 +540,21 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
           val e = intercept[AnalysisException](sql(s"SELECT * FROM t WHERE o = $other"))
           assert(e.getCondition.startsWith("DATATYPE_MISMATCH"))
           assert(e.getMessageParameters.get("sqlExpr") === s"\"(o = $other)\"")
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: the error for STRUCT columns with CHAR fields and different field counts") {
+    withTable("t") {
+      sql("CREATE TABLE t (s STRUCT<a: CHAR(3)>, s2 STRUCT<a: CHAR(5), b: INT>) USING parquet")
+      Seq(true, false).foreach { enabled =>
+        withObjectType(enabled) {
+          Seq("s = s2", "s2 = s").foreach { condition =>
+            val e = intercept[AnalysisException](sql(s"SELECT * FROM t WHERE $condition"))
+            assert(e.getCondition.startsWith("DATATYPE_MISMATCH"))
+            assert(e.getMessageParameters.get("sqlExpr") === s"\"($condition)\"")
+          }
         }
       }
     }
@@ -630,5 +670,77 @@ class SqlObjectTableSuite extends SqlObjectTableSuiteBase with SharedSparkSessio
   // string. This is the same for a STRUCT.
   test("SPARK-63483: NOT NULL attributes with enforceNotNull beside a CHAR attribute") {
     checkNotNullEnforced(", c: CHAR(3)", ", 'c', 'x'")
+  }
+
+  // A table of the session catalog is read with nullable attributes, so this needs a v2 catalog.
+  test("SPARK-63483: NOT NULL attributes stay NOT NULL when a comparison pads CHAR attributes") {
+    def check(query: String, expected: Seq[Row]): Unit =
+      withClue(s"$query: ")(checkAnswer(sql(query), expected))
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      // The types of the two columns, and the text of a value in each.
+      Seq(
+        ("OBJECT<a INT NOT NULL, c CHAR(3)>", "OBJECT<a BIGINT NOT NULL, c CHAR(5)>",
+          "object('a', 1, 'c', 'x')", "object('a', 1, 'c', 'x')"),
+        ("OBJECT<a INT NOT NULL, c CHAR(3)>", "OBJECT<a INT NOT NULL, c CHAR(5)>",
+          "object('a', 1, 'c', 'x')", "object('a', 1, 'c', 'x')"),
+        ("OBJECT<A CHAR(3) NOT NULL>", "OBJECT<a CHAR(5) NOT NULL>",
+          "object('A', 'x')", "object('a', 'x')"),
+        ("OBJECT<n OBJECT<a INT NOT NULL, c CHAR(3)> NOT NULL>",
+          "OBJECT<n OBJECT<a BIGINT NOT NULL, c CHAR(5)> NOT NULL>",
+          "object('n', object('a', 1, 'c', 'x'))", "object('n', object('a', 1, 'c', 'x'))"),
+        ("ARRAY<OBJECT<a INT NOT NULL, c CHAR(3)>>",
+          "ARRAY<OBJECT<a BIGINT NOT NULL, c CHAR(5)>>",
+          "array(object('a', 1, 'c', 'x'))", "array(object('a', 1, 'c', 'x'))"),
+        ("OBJECT<l ARRAY<OBJECT<a INT NOT NULL, c CHAR(3)>> NOT NULL>",
+          "OBJECT<l ARRAY<OBJECT<a BIGINT NOT NULL, c CHAR(5)>> NOT NULL>",
+          "object('l', array(object('a', 1, 'c', 'x')))",
+          "object('l', array(object('a', 1, 'c', 'x')))"),
+        ("STRUCT<i: OBJECT<a INT NOT NULL, c CHAR(3)> NOT NULL>",
+          "STRUCT<i: OBJECT<a BIGINT NOT NULL, c CHAR(5)> NOT NULL>",
+          "named_struct('i', object('a', 1, 'c', 'x'))",
+          "named_struct('i', object('a', 1, 'c', 'x'))")).foreach { case (oType, pType, o, p) =>
+        // NOT NULL columns too, whose padded value has no check for NULL.
+        Seq("", " NOT NULL").foreach { notNull =>
+          withClue(s"$oType, $pType$notNull: ") {
+            withTable("testcat.t", "testcat.u") {
+              sql(s"CREATE TABLE testcat.t (id INT, o $oType$notNull, p $pType) USING foo")
+              sql(s"CREATE TABLE testcat.u (id INT, q $pType, r $oType$notNull) USING foo")
+              sql(s"INSERT INTO testcat.t VALUES (1, $o, $p)")
+              sql(s"INSERT INTO testcat.u VALUES (1, $p, $o)")
+              if (notNull.isEmpty) {
+                sql("INSERT INTO testcat.t VALUES (2, NULL, NULL)")
+                sql("INSERT INTO testcat.u VALUES (2, NULL, NULL)")
+              }
+              Seq("o = p", "p = o", "o IN (p)", "o IN (p, NULL)", "p IN (NULL, o)",
+                "o IN (SELECT q FROM testcat.u)", "p IN (SELECT r FROM testcat.u)",
+                "EXISTS (SELECT 1 FROM testcat.u WHERE q = o)").foreach { condition =>
+                check(s"SELECT id FROM testcat.t WHERE $condition", Seq(Row(1)))
+              }
+              check("SELECT t.id FROM testcat.t JOIN testcat.u ON o = q", Seq(Row(1)))
+              check(
+                "SELECT t.id, u.id FROM testcat.t JOIN testcat.u ON o <=> q",
+                Seq(Row(1, 1)) ++ (if (notNull.isEmpty) Seq(Row(2, 2)) else Nil))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: a comparison that pads CHAR attributes with NULL elements and attributes") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      withTable("testcat.t") {
+        sql("CREATE TABLE testcat.t (id INT, o ARRAY<OBJECT<a INT NOT NULL, c CHAR(3)>>, " +
+          "p ARRAY<OBJECT<a BIGINT NOT NULL, c CHAR(5)>>) USING foo")
+        sql("INSERT INTO testcat.t VALUES " +
+          "(1, array(NULL, object('a', 1, 'c', NULL)), array(NULL, object('a', 1, 'c', NULL))), " +
+          "(2, array(NULL), array(object('a', 1, 'c', 'x')))")
+        checkAnswer(sql("SELECT id, o = p FROM testcat.t"), Seq(Row(1, true), Row(2, false)))
+      }
+    }
   }
 }
