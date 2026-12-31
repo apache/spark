@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRelationCatalog}
@@ -372,6 +372,9 @@ class SqlObjectViewSuite extends SqlObjectViewSuiteBase with SharedSparkSession 
                 (s"SELECT $function('a', c, 'n', 1) AS o FROM t UNION ALL " +
                   s"SELECT $function('a', c, 'n', n) AS o FROM t",
                   "o.a = 'toolong'", Seq(row, row)),
+                (s"SELECT $function('a', c, 'n', n) AS o FROM t UNION ALL " +
+                  s"SELECT $function('a', c, 'n', 1) AS o FROM t",
+                  "o.a = 'toolong'", Seq(row, row)),
                 (s"SELECT o FROM $v2Table", "o.n = 1", Seq(Row(Row("ab ", 1))))
               ).foreach { case (query, filter, expected) =>
                 withClue(s"$query: ") {
@@ -389,6 +392,42 @@ class SqlObjectViewSuite extends SqlObjectViewSuiteBase with SharedSparkSession 
                 }
               }
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63484: a v2 view over a set operation keeps the CHAR length of an attribute") {
+    val view = "test_view_catalog.ns.v"
+    withSQLConf(
+      SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+      "spark.sql.catalog.test_view_catalog" -> classOf[InMemoryRelationCatalog].getName) {
+      for {
+        function <- Seq("named_struct", "object")
+        operator <- Seq("UNION ALL", "INTERSECT", "EXCEPT")
+        // The attribute n is NOT NULL in only one of the branches.
+        (left, right) <- Seq("n" -> "2", "2" -> "n")
+      } withClue(s"$function, $operator, $left, $right: ") {
+        withTable("t") {
+          sql("CREATE TABLE t (c CHAR(3), n INT) USING parquet")
+          val filter = if (operator == "EXCEPT") "WHERE c = 'none'" else ""
+          try {
+            sql(s"CREATE VIEW $view AS SELECT $function('a', c, 'n', $left) AS o FROM t " +
+              s"$operator SELECT $function('a', c, 'n', $right) AS o FROM t $filter")
+            sql("DROP TABLE t")
+            sql("CREATE TABLE t (c CHAR(5), n INT) USING parquet")
+            sql("INSERT INTO t VALUES ('abcd', 2)")
+            withBothAnalyzers {
+              checkError(
+                exception = intercept[SparkRuntimeException] {
+                  sql(s"SELECT o FROM $view").collect()
+                },
+                condition = "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "3"))
+            }
+          } finally {
+            sql(s"DROP VIEW IF EXISTS $view")
           }
         }
       }

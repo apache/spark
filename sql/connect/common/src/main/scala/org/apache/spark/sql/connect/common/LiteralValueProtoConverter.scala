@@ -182,9 +182,9 @@ object LiteralValueProtoConverter {
       mb
     }
 
-    def structBuilder(scalaValue: Any, structType: StructType) = {
+    // `dataType` is a STRUCT or an OBJECT with the given fields.
+    def structBuilder(scalaValue: Any, fields: Array[StructField]) = {
       val sb = builder.getStructBuilder
-      val fields = structType.fields
 
       val iter = scalaValue match {
         case p: Product =>
@@ -197,7 +197,7 @@ object LiteralValueProtoConverter {
       }
 
       var idx = 0
-      while (idx < structType.size) {
+      while (idx < fields.length) {
         val field = fields(idx)
         val literalProto =
           toLiteralProtoBuilderInternal(iter.next(), field.dataType, options)
@@ -205,7 +205,7 @@ object LiteralValueProtoConverter {
         idx += 1
       }
       if (options.useDeprecatedDataTypeFields) {
-        sb.setStructType(toConnectProtoType(structType))
+        sb.setStructType(toConnectProtoType(dataType))
       }
 
       sb
@@ -230,8 +230,8 @@ object LiteralValueProtoConverter {
         builder.setArray(arrayBuilder(v, elementType))
       case (v, MapType(keyType, valueType, _)) =>
         builder.setMap(mapBuilder(v, keyType, valueType))
-      case (v, structType: StructType) =>
-        builder.setStruct(structBuilder(v, structType))
+      case (v, StructLike(fields)) =>
+        builder.setStruct(structBuilder(v, fields))
       case _ => toLiteralProtoBuilderInternal(literal, options)
     }
 
@@ -273,6 +273,7 @@ object LiteralValueProtoConverter {
     val needDataType = protoDataType.getKindCase match {
       case proto.DataType.KindCase.ARRAY => true
       case proto.DataType.KindCase.STRUCT => true
+      case proto.DataType.KindCase.OBJECT => true
       case proto.DataType.KindCase.MAP => true
       case _ => builder.getLiteralTypeCase == proto.Expression.Literal.LiteralTypeCase.NULL
     }
@@ -444,6 +445,13 @@ object LiteralValueProtoConverter {
         v => toScalaMapInternal(v, dataType.getMap)
       case proto.DataType.KindCase.STRUCT =>
         v => toScalaStructInternal(v, dataType.getStruct)
+      case proto.DataType.KindCase.OBJECT =>
+        // The value of an OBJECT is a Row whose schema is a STRUCT with the same fields.
+        val structType = proto.DataType.Struct
+          .newBuilder()
+          .addAllFields(dataType.getObject.getFieldsList)
+          .build()
+        v => toScalaStructInternal(v, structType)
       case _ =>
         throw InvalidPlanInput(
           "CONNECT_INVALID_PLAN.UNSUPPORTED_LITERAL_TYPE",
@@ -536,6 +544,8 @@ object LiteralValueProtoConverter {
       case (proto.Expression.Literal.LiteralTypeCase.MAP, proto.DataType.KindCase.MAP) =>
         true
       case (proto.Expression.Literal.LiteralTypeCase.STRUCT, proto.DataType.KindCase.STRUCT) =>
+        true
+      case (proto.Expression.Literal.LiteralTypeCase.STRUCT, proto.DataType.KindCase.OBJECT) =>
         true
       case _ => false
     }
@@ -651,7 +661,12 @@ object LiteralValueProtoConverter {
         }
       case proto.Expression.Literal.LiteralTypeCase.STRUCT =>
         if (literal.getStruct.hasStructType) {
-          builder.setStruct(literal.getStruct.getStructType.getStruct)
+          val structType = literal.getStruct.getStructType
+          if (structType.hasObject) {
+            builder.setObject(structType.getObject)
+          } else {
+            builder.setStruct(structType.getStruct)
+          }
         } else {
           throw InvalidPlanInput(
             "CONNECT_INVALID_PLAN.STRUCT_LITERAL_MISSING_DATA_TYPE",

@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.connect.client.arrow
 
-import java.io.{ByteArrayOutputStream, File}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File}
 import java.math.BigInteger
 import java.net.URLClassLoader
 import java.time.{Duration, LocalTime, Period, ZoneOffset}
@@ -33,7 +33,7 @@ import scala.reflect.runtime.{universe => ru}
 
 import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
 import org.apache.arrow.vector.{BaseVariableWidthViewVector, FieldVector, VarBinaryVector, VectorSchemaRoot, ViewVarBinaryVector, ViewVarCharVector}
-import org.apache.arrow.vector.ipc.ArrowStreamWriter
+import org.apache.arrow.vector.ipc.{ArrowStreamReader, ArrowStreamWriter}
 
 import org.apache.spark.{SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.connect.proto
@@ -1491,30 +1491,38 @@ class ArrowEncoderSuite extends ConnectFunSuite {
     }
   }
 
-  test("SPARK-63310: OBJECT is not supported") {
-    val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
-    val objectEncoder = toRowEncoder(new StructType().add("o", objectType))
-    val structSchema = new StructType().add("o", new StructType().add("a", IntegerType))
-    def check(f: => Any): Unit = {
-      val e = intercept[SparkUnsupportedOperationException](f)
-      assert(e.getCondition == "UNSUPPORTED_DATATYPE")
-      assert(e.getMessageParameters.get("typeName") == "\"OBJECT<a: INT>\"")
-    }
-
-    withAllocator { allocator =>
-      check(ArrowSerializer.serialize(Iterator.empty, objectEncoder, allocator, "UTC", false))
-
-      // The vectors of a STRUCT column with the same name and fields.
-      val root = VectorSchemaRoot.create(
-        ArrowUtils.toArrowSchema(structSchema, "UTC", true, false),
-        allocator)
-      try {
-        check(ArrowSerializer.serializerFor(objectEncoder, root))
-        check(ArrowDeserializers.deserializerFor(objectEncoder, root, "UTC"))
-      } finally {
-        root.close()
+  test("SPARK-63466: OBJECT fields") {
+    val point = SqlObjectType(Array(StructField("x", IntegerType), StructField("y", StringType)))
+    val line =
+      SqlObjectType(Array(StructField("start", point), StructField("ends", ArrayType(point))))
+    val schema = new StructType()
+      .add("p", point)
+      .add("l", line)
+      .add("m", MapType(StringType, point))
+      .add("s", new StructType().add("p", point, nullable = false))
+    val inspector = new CountingBatchInspector {
+      override def apply(batch: Array[Byte]): Unit = {
+        super.apply(batch)
+        withAllocator { allocator =>
+          val reader = new ArrowStreamReader(new ByteArrayInputStream(batch), allocator)
+          try {
+            assert(ArrowUtils.fromArrowSchema(reader.getVectorSchemaRoot.getSchema) == schema)
+          } finally {
+            reader.close()
+          }
+        }
       }
     }
+    roundTripAndCheckIdentical(toRowEncoder(schema), inspectBatch = inspector) { () =>
+      Iterator(
+        Row(
+          Row(1, "a"),
+          Row(Row(2, null), Seq(Row(3, "c"), null)),
+          Map("k" -> Row(4, "d"), "n" -> null),
+          Row(Row(5, "e"))),
+        Row(null, Row(null, null), null, null))
+    }
+    assert(inspector.numBatches == 1)
   }
 
   test("unsupported encoder/vector combinations") {

@@ -166,7 +166,8 @@ case class XmlToStructsEvaluator(
           new XmlOptions(options, timeZoneId.get, nameOfCorruptRecord, rootVariantType = true)
         (s, s, variantOptions)
       case _ =>
-        val s = nullableSchema.asInstanceOf[StructType]
+        val StructLike(fields) = nullableSchema: @unchecked
+        val s = StructType(fields)
         val corruptName = parsedOptions.columnNameOfCorruptRecord
         ExprUtils.verifyColumnNameOfCorruptRecord(s, corruptName)
         (s, StructType(s.filterNot(_.name == corruptName)), parsedOptions)
@@ -211,7 +212,7 @@ case class StructsToXmlEvaluator(
     }
 
     inputSchema match {
-      case _: StructType =>
+      case StructLike(_) =>
         (row: Any) =>
           gen.write(row.asInstanceOf[InternalRow])
           getAndReset()

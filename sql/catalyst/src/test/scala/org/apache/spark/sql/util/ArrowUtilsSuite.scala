@@ -25,12 +25,16 @@ import org.apache.arrow.vector.types.{IntervalUnit, TimeUnit}
 import org.apache.arrow.vector.types.pojo.{ArrowType, DictionaryEncoding, Field, FieldType}
 
 import org.apache.spark.{SparkException, SparkFunSuite, SparkUnsupportedOperationException}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.types.{PhysicalDataType, PhysicalStructType}
 import org.apache.spark.sql.catalyst.types.ops.TestStructBackedType
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.LA
 import org.apache.spark.sql.types._
 
 class ArrowUtilsSuite extends SparkFunSuite {
+
+  // The field metadata that marks an OBJECT.
+  private val objectKey = "SPARK::object::struct"
 
   def roundtrip(dt: DataType): Unit = {
     dt match {
@@ -786,7 +790,7 @@ class ArrowUtilsSuite extends SparkFunSuite {
       new StructType().add("i", IntegerType).add("arr", ArrayType(IntegerType))))
   }
 
-  test("OBJECT maps to an unmarked Arrow struct") {
+  test("OBJECT maps to a marked Arrow struct") {
     val fields = Array(StructField("i", IntegerType), StructField("s", StringType))
     val objectType = SqlObjectType(fields)
     val field = ArrowUtils.toArrowField("value", objectType, true, null)
@@ -796,13 +800,73 @@ class ArrowUtilsSuite extends SparkFunSuite {
     assert(ArrowUtils.isSupportedByArrow(MapType(StringType, objectType)))
     assert(field.getType === ArrowType.Struct.INSTANCE)
     assert(field.getChildren.asScala.map(_.getName).toSeq === Seq("i", "s"))
-    assert(field.getMetadata.isEmpty)
+    assert(field.getMetadata.asScala === Map(objectKey -> "true"))
+    assert(field.getChildren.asScala.forall(_.getMetadata.isEmpty))
+    // A STRUCT has no marker.
+    assert(ArrowUtils.toArrowField("value", StructType(fields), true, null).getMetadata.isEmpty)
 
     // Being stored as a struct is not enough: a struct-backed framework type that
     // isSupportedByArrow does not list, such as this test type, stays unsupported.
     val frameworkStruct = TestStructBackedType()
     assert(PhysicalDataType(frameworkStruct).isInstanceOf[PhysicalStructType])
     assert(!ArrowUtils.isSupportedByArrow(frameworkStruct))
+  }
+
+  test("SPARK-63465: OBJECT is kept after roundtrip") {
+    val inner = SqlObjectType(Array(StructField("i", IntegerType, nullable = false)))
+    val metadata = new MetadataBuilder().putString("comment", "c").build()
+    val objectType = SqlObjectType(Array(
+      StructField("o", inner, nullable = false, metadata),
+      StructField("s", new StructType().add("o", inner).add("t", TimeType(3))),
+      StructField("d", StringType, nullable = true, metadata)))
+    roundtrip(objectType)
+    roundtrip(SqlObjectType(Array.empty))
+    roundtrip(ArrayType(objectType, containsNull = false))
+    roundtrip(MapType(inner, objectType))
+    roundtrip(new StructType().add("o", objectType, false, metadata).add("s", StructType(Seq(
+      StructField("o", ArrayType(ArrayType(inner)))))))
+    // The names of the fields of a VARIANT and of a GEOMETRY.
+    roundtrip(SqlObjectType(Array(
+      StructField("value", BinaryType, false), StructField("metadata", BinaryType, false))))
+    roundtrip(SqlObjectType(Array(
+      StructField("srid", IntegerType, false), StructField("wkb", BinaryType, false))))
+    // User metadata with the key of the marker is no marker.
+    roundtrip(new StructType().add("s", new StructType().add("i", IntegerType), true,
+      new MetadataBuilder().putString(objectKey, "true").build()))
+  }
+
+  test("SPARK-63465: read the marker of an OBJECT") {
+    def field(arrowType: ArrowType, marker: String, children: Field*): Field =
+      new Field("f`1", new FieldType(true, arrowType, null, Map(objectKey -> marker).asJava),
+        children.asJava)
+    val child = ArrowUtils.toArrowField("i", IntegerType, nullable = true, timeZoneId = null)
+    val fields = Array(StructField("i", IntegerType))
+    val struct = ArrowType.Struct.INSTANCE
+    assert(ArrowUtils.fromArrowField(field(struct, "true", child)) === SqlObjectType(fields))
+    assert(ArrowUtils.fromArrowField(field(struct, "false", child)) === StructType(fields))
+
+    Seq(
+      field(new ArrowType.Int(32, true), "true"),
+      field(ArrowType.List.INSTANCE, "true", child),
+      field(new ArrowType.FixedSizeBinary(16), "true")
+    ).foreach { invalid =>
+      Seq(invalid, field(struct, "true", invalid)).foreach { f =>
+        checkError(
+          exception = intercept[SparkUnsupportedOperationException](ArrowUtils.fromArrowField(f)),
+          condition = "ARROW_OBJECT_MARKER_ON_NON_STRUCT",
+          parameters = Map("fieldName" -> "`f``1`", "arrowType" -> invalid.getType.toString))
+      }
+    }
+    assert(ArrowUtils.fromArrowField(field(new ArrowType.Int(32, true), "false")) === IntegerType)
+
+    // The attribute names are checked as for any other OBJECT.
+    checkError(
+      exception = intercept[AnalysisException] {
+        ArrowUtils.fromArrowField(field(struct, "true", child, child))
+      },
+      condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+      parameters =
+        Map("attributeName" -> "`i`", "objectType" -> "\"OBJECT<i: INT, i: INT>\""))
   }
 
   test("metadata should be kept after roundtrip") {
@@ -879,9 +943,8 @@ class ArrowUtilsSuite extends SparkFunSuite {
     // OBJECT attribute names are unique, but the fields of a STRUCT inside it may not be.
     val objectType = SqlObjectType(Array(
       StructField("s", new StructType().add("i", IntegerType).add("i", StringType))))
-    // The Arrow struct carries no OBJECT marker, so it reads back as a STRUCT.
-    val deduplicated = new StructType()
-      .add("s", new StructType().add("i_0", IntegerType).add("i_1", StringType))
+    val deduplicated = SqlObjectType(Array(
+      StructField("s", new StructType().add("i_0", IntegerType).add("i_1", StringType))))
     Seq[(DataType, DataType)](
       objectType -> deduplicated,
       ArrayType(objectType) -> ArrayType(deduplicated),
