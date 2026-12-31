@@ -536,25 +536,9 @@ false
 -- !query
 SELECT array(object('c', c), object('c', 'x')) FROM object_char
 -- !query schema
-struct<>
+struct<array(object(c, c), object(c, x)):array<object<c:string>>>
 -- !query output
-org.apache.spark.sql.catalyst.ExtendedAnalysisException
-{
-  "errorClass" : "DATATYPE_MISMATCH.DATA_DIFF_TYPES",
-  "sqlState" : "42K09",
-  "messageParameters" : {
-    "dataType" : "(\"OBJECT<c: STRING COMMENT 'padded'>\" or \"OBJECT<c: STRING NOT NULL>\")",
-    "functionName" : "`array`",
-    "sqlExpr" : "\"array(object(c, c), object(c, x))\""
-  },
-  "queryContext" : [ {
-    "objectType" : "",
-    "objectName" : "",
-    "startIndex" : 8,
-    "stopIndex" : 46,
-    "fragment" : "array(object('c', c), object('c', 'x'))"
-  } ]
-}
+[{"c":"ab   "},{"c":"x"}]
 
 
 -- !query

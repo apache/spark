@@ -2460,4 +2460,43 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       condition = "DECIMAL_SCALE_EXCEEDS_PRECISION",
       parameters = Map("scale" -> "3", "precision" -> "2"))
   }
+
+  test("SPARK-62177: comparing OBJECT types that differ in nullability") {
+    def obj(name: String, nullable: Boolean): DataType =
+      SqlObjectType(Array(StructField(name, IntegerType, nullable)))
+    Seq[DataType => DataType](
+      identity, ArrayType(_), MapType(_, IntegerType), dt => SqlObjectType(Array(
+        StructField("n", StructType(Array(StructField("s", dt))))))).foreach { wrap =>
+      val (notNull, nullable) = (wrap(obj("a", nullable = false)), wrap(obj("a", nullable = true)))
+      Seq(notNull -> nullable, nullable -> notNull).foreach { case (left, right) =>
+        assert(DataTypeUtils.sameTypeAsNullable(left, right))
+        assert(DataTypeUtils.equalsStructurallyAsNullable(left, right))
+        // Assignments rely on these to compare the nullability.
+        assert(!left.sameType(right))
+        assert(!DataType.equalsIgnoreNullability(left, right))
+      }
+      // A function that expects a NOT NULL attribute does not get a nullable one.
+      assert(nullable.acceptsType(notNull))
+      assert(!notNull.acceptsType(nullable))
+      val renamed = wrap(obj("b", nullable = true))
+      assert(!DataTypeUtils.sameTypeAsNullable(nullable, renamed))
+      assert(!DataTypeUtils.equalsStructurallyAsNullable(nullable, renamed))
+    }
+
+    // Only the names of the fields of a STRUCT that is not inside an OBJECT can differ.
+    def struct(name: String): DataType =
+      StructType(Array(StructField(name, obj("a", nullable = name == "x"))))
+    def inObject(name: String): DataType = SqlObjectType(Array(StructField("n", struct(name))))
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        val same = DataTypeUtils.sameTypeAsNullable(struct("x"), struct("X"))
+        assert(same === (caseSensitive == "false"))
+        assert(!DataTypeUtils.sameTypeAsNullable(struct("x"), struct("y")))
+        assert(DataTypeUtils.equalsStructurallyAsNullable(struct("x"), struct("y")))
+        assert(!DataTypeUtils.sameTypeAsNullable(inObject("x"), inObject("X")))
+        assert(!DataTypeUtils.equalsStructurallyAsNullable(inObject("x"), inObject("X")))
+        assert(!DataTypeUtils.sameTypeAsNullable(obj("a", true), obj("A", true)))
+      }
+    }
+  }
 }

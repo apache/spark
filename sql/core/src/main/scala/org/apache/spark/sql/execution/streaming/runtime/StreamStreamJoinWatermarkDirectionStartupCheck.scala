@@ -62,25 +62,43 @@ private[sql] object StreamStreamJoinWatermarkDirectionStartupCheck extends Loggi
       return true
     }
     val conf = ExternalLookupJoinStartupCheck.startupConf(session, offsetLogMetadata)
+    // This repeats the optimization of ExternalLookupJoinStartupCheck on the same plan, on
+    // purpose: sharing its plan would make this verdict depend on a preparation that another
+    // check owns.
+    val optimized = optimizeAtStart(session, plan, conf,
+      offsetLogMetadata.map(_.batchTimestampMs).getOrElse(startTimeMs))
     session.withActive {
       SQLConf.withExistingConf(conf) {
-        // This repeats the optimization of ExternalLookupJoinStartupCheck on the same plan, on
-        // purpose: sharing its plan would make this verdict depend on a preparation that another
-        // check owns.
-        val optimized = try {
-          val batchTimestampMs = offsetLogMetadata.map(_.batchTimestampMs).getOrElse(startTimeMs)
+        optimized.foreach(UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection)
+        optimized.isDefined
+      }
+    }
+  }
+
+  /**
+   * Optimizes the analyzed plan of the query as its first micro-batch does, with the optimizer of
+   * its micro-batches and `conf`, the configuration that [[ExternalLookupJoinStartupCheck]]
+   * `.startupConf` gives, and `batchTimestampMs` as the batch timestamp. Returns None, and logs
+   * why, if the optimization fails.
+   */
+  private[sql] def optimizeAtStart(
+      session: SparkSession,
+      plan: LogicalPlan,
+      conf: SQLConf,
+      batchTimestampMs: Long): Option[LogicalPlan] = {
+    session.withActive {
+      SQLConf.withExistingConf(conf) {
+        try {
           val normalized = QueryExecution.normalize(
             session, MicroBatchExecution.withBatchTimestamp(plan, batchTimestampMs))
           Some(session.sessionState.optimizer.execute(
             StreamingV2ScanPushDown.forStartup(normalized, withStartupValues = false)))
         } catch {
           case NonFatal(e) =>
-            logInfo("Could not optimize the streaming query when it starts to check its " +
-              "stream-stream joins. Its first micro-batch checks them.", e)
+            logInfo("Could not optimize the streaming query when it starts to check it. Its " +
+              "first micro-batch checks it.", e)
             None
         }
-        optimized.foreach(UnsupportedOperationChecker.checkStreamStreamJoinWatermarkDirection)
-        optimized.isDefined
       }
     }
   }
