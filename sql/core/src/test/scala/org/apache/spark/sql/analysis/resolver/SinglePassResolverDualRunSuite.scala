@@ -129,6 +129,16 @@ class SinglePassResolverDualRunSuite extends HybridAnalyzerSuiteBase {
       sql(s"SELECT count(*) AS b $from GROUP BY b HAVING b > 5"), Seq(Row(1), Row(1)))
   }
 
+  testDualRun("ORDER BY prefers a repeated column of FROM to a session variable of its name") {
+    withSessionVariable("b") {
+      sql("DECLARE VARIABLE b INT DEFAULT 0")
+      checkSinglePassAnswer(
+        sql("SELECT a FROM (SELECT a, b, B FROM VALUES (1, 20), (2, 10) AS t(a, b)) " +
+          "ORDER BY b LIMIT 1"),
+        Row(2))
+    }
+  }
+
   testDualRun("HAVING and ORDER BY over grouping analytics") {
     checkSinglePassAnswer(
       sql(

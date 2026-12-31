@@ -20,7 +20,7 @@ package org.apache.spark.sql.analysis.resolver
 import java.util.{HashMap, HashSet}
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.analysis.UnresolvedStar
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedStar}
 import org.apache.spark.sql.catalyst.analysis.resolver.{
   GroupingModifier,
   NameResolutionParameters,
@@ -685,6 +685,19 @@ class NameScopeSuite extends SharedSparkSession {
         candidates = Seq(col3Boolean),
         output = Seq(col1Integer)
       )
+    )
+
+    // Two different columns with the same name are still ambiguous.
+    val col3BooleanOther = AttributeReference(name = "col3", dataType = BooleanType)()
+    stack.overwriteCurrent(output = Some(Seq(col3Boolean, col3InUpperCase, col3BooleanOther)))
+    val nameTarget = stack.resolveMultipartName(Seq("col3"))
+    assert(nameTarget.candidates == Seq(col3Boolean, col3BooleanOther))
+    checkError(
+      exception = intercept[AnalysisException](
+        nameTarget.pickCandidate(UnresolvedAttribute("col3"))
+      ),
+      condition = "AMBIGUOUS_REFERENCE",
+      parameters = Map("name" -> "`col3`", "referenceNames" -> "[`col3`, `col3`]")
     )
   }
 

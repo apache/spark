@@ -382,10 +382,13 @@ class DataFrameNaFunctionsSuite extends SharedSparkSession {
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
       val df = Seq(1.0, 2.0).toDF("value")
       checkAnswer(df.na.replace("VALUE", Map(1.0 -> 9.0)), Seq(Row(9.0), Row(2.0)))
-      // Both columns are the same column of `df`.
-      checkAnswer(
-        df.selectExpr("value", "VALUE").na.replace("value", Map(1.0 -> 9.0)),
-        Seq(Row(9.0, 9.0), Row(2.0, 2.0)))
+      // Both columns are the same column of `df`, so each call replaces both.
+      val repeated = df.selectExpr("value", "VALUE")
+      val replacedBoth = Seq(Row(9.0, 9.0), Row(2.0, 2.0))
+      checkAnswer(repeated.na.replace("value", Map(1.0 -> 9.0)), replacedBoth)
+      checkAnswer(repeated.na.replace("*", Map(1.0 -> 9.0)), replacedBoth)
+      checkAnswer(repeated.na.replace(Seq("VALUE"), Map(1.0 -> 9.0)), replacedBoth)
+      checkAnswer(repeated.na.replace(Seq("value", "VALUE"), Map(1.0 -> 9.0)), replacedBoth)
     }
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
       val df = Seq((1.0, 1.0)).toDF("value", "VALUE")
