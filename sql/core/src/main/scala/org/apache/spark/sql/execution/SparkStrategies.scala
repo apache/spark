@@ -1238,6 +1238,7 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
           rangeEnd = b.rangeEnd,
           distributeColumns = b.distributeColumns,
           scaledDistributeColumns = b.scaledDistributeColumns,
+          outputColumns = b.outputColumns,
           appendedAttributes = b.appendedAttributes,
           timeZoneId = b.timeZoneId,
           child = planLater(b.child)) :: Nil

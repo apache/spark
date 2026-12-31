@@ -67,6 +67,8 @@ object ResolveBinBy extends Rule[LogicalPlan] {
       originMicros = parameters.originMicros,
       distributeColumns = distributeAttributes,
       scaledDistributeColumns = scaledDistributeColumns,
+      outputColumns = BinBy.buildOutputColumns(
+        child.output, distributeAttributes, scaledDistributeColumns),
       appendedAttributes = appendedAttributes,
       child = child,
       timeZoneId = parameters.timeZoneId)

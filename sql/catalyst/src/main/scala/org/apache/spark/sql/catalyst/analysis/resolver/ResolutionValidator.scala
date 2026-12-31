@@ -353,6 +353,7 @@ class ResolutionValidator(
     expressionResolutionValidator.validate(binBy.rangeStart)
     expressionResolutionValidator.validate(binBy.rangeEnd)
     binBy.distributeColumns.foreach(expressionResolutionValidator.validate)
+    expressionResolutionValidator.validateProjectList(binBy.outputColumns)
 
     handleOperatorOutput(binBy)
   }

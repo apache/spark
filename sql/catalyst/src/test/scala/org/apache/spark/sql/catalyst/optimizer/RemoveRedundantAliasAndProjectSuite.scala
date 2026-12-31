@@ -705,38 +705,58 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     }
   }
 
-  test("keep the aliases of a DISTRIBUTE column below BinBy") {
-    val start = AttributeReference("ts_start", TimestampNTZType)()
-    val end = AttributeReference("ts_end", TimestampNTZType)()
-    val value = AttributeReference("value", DoubleType)()
-    def binBy(projectList: Seq[NamedExpression], distributeColumn: Attribute): BinBy = BinBy(
-      binWidthMicros = 300000000L,
-      rangeStart = start,
-      rangeEnd = end,
-      originMicros = 0L,
+  private val binByStart = AttributeReference("ts_start", TimestampNTZType)()
+  private val binByEnd = AttributeReference("ts_end", TimestampNTZType)()
+  private val binByValue = AttributeReference("value", DoubleType)()
+
+  // A BinBy over `projectList` of a relation, which scales `distributeColumn`.
+  private def binBy(projectList: Seq[NamedExpression], distributeColumn: Attribute): LogicalPlan =
+    Project(projectList, LocalRelation(binByStart, binByEnd, binByValue)).binBy(
+      rangeStart = binByStart,
+      rangeEnd = binByEnd,
       distributeColumns = Seq(distributeColumn),
-      scaledDistributeColumns = Seq(AttributeReference("value", DoubleType)()),
+      scaledDistributeColumns = Seq(AttributeReference(distributeColumn.name, DoubleType)()),
       appendedAttributes = Seq(
         AttributeReference("bin_start", TimestampNTZType)(),
         AttributeReference("bin_end", TimestampNTZType)(),
         AttributeReference("bin_distribute_ratio", DoubleType)()),
-      child = Project(projectList, LocalRelation(start, end, value)),
       timeZoneId = None)
-    def checkAliasesKept(plan: BinBy, aliases: Seq[Alias]): Unit = {
-      val optimized = Optimize.execute(plan)
-      assert(optimized.output.map(_.exprId) == plan.output.map(_.exprId))
-      val optimizedAliases = optimized.collect { case p: Project => p.projectList }.flatten
-        .collect { case a: Alias => (a.name, a.exprId) }
-      assert(optimizedAliases == aliases.map(a => (a.name, a.exprId)))
-    }
 
-    // Two copies of one column, with one ExprId and two names.
-    val copy = Alias(value, "value")()
-    val upperCaseCopy = Alias(value, "VALUE")(exprId = copy.exprId)
-    checkAliasesKept(
-      binBy(Seq(start, end, copy, upperCaseCopy), copy.toAttribute), Seq(copy, upperCaseCopy))
-    // A new column with the name of the DISTRIBUTE column keeps its own ExprId.
-    val newColumn = Alias(value, "value")()
-    checkAliasesKept(binBy(Seq(start, end, value, newColumn), value), Seq(newColumn))
+  // Two copies of `value` named `copyName`, with one ExprId, and BinBy scales both of them.
+  private def binByOverTwoCopies(copyName: String, upperCaseCopy: Boolean = false): LogicalPlan = {
+    val copy = Alias(binByValue, copyName)()
+    val secondName = if (upperCaseCopy) copyName.toUpperCase(java.util.Locale.ROOT) else copyName
+    val secondCopy = Alias(binByValue, secondName)(exprId = copy.exprId)
+    binBy(Seq(binByStart, binByEnd, copy, secondCopy), copy.toAttribute)
+  }
+
+  // A copy of `value` named `copyName` and a new column `newName`, and BinBy scales only the copy.
+  private def binByOverCopyAndNewColumn(copyName: String, newName: String): LogicalPlan = {
+    val copy = Alias(binByValue, copyName)()
+    binBy(Seq(binByStart, binByEnd, copy, Alias(binByValue, newName)()), copy.toAttribute)
+  }
+
+  test("BinBy keeps the output columns that it scales when the aliases below it are removed") {
+    def scaledOutputColumns(plan: LogicalPlan): Seq[Boolean] = {
+      val binBy = Optimize.execute(plan).collectFirst { case b: BinBy => b }.get
+      binBy.outputColumns.map(_.exists(_.isInstanceOf[BinByScaledColumn]))
+    }
+    // RemoveRedundantAliases removes the alias `value`, keeps the alias `VALUE` and gives the
+    // copies two ExprIds.
+    assert(scaledOutputColumns(binByOverTwoCopies("value", upperCaseCopy = true)) ==
+      Seq(false, false, true, true))
+    // RemoveRedundantAliases removes the alias of the new column, which then has the ExprId of the
+    // DISTRIBUTE column.
+    assert(scaledOutputColumns(binByOverCopyAndNewColumn("value", "value")) ==
+      Seq(false, false, true, false))
+  }
+
+  test("BinBy over two copies of a column is not the same result as over a new column") {
+    // The second pair keeps its aliases, as each name differs from the name of the input.
+    Seq(("value", "value2"), ("x", "x2")).foreach { case (copyName, newName) =>
+      val twoCopies = Optimize.execute(binByOverTwoCopies(copyName))
+      val copyAndNewColumn = Optimize.execute(binByOverCopyAndNewColumn(copyName, newName))
+      assert(!twoCopies.sameResult(copyAndNewColumn), s"copyName=$copyName")
+    }
   }
 }

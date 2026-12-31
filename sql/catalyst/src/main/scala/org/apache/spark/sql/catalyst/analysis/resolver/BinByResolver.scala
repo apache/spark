@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis.resolver
 
 import org.apache.spark.sql.catalyst.analysis.BinByResolution
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.{BinBy, LogicalPlan, UnresolvedBinBy}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -119,16 +119,17 @@ class BinByResolver(operatorResolver: Resolver, expressionResolver: ExpressionRe
       originMicros = parameters.originMicros,
       distributeColumns = distributeAttributes,
       scaledDistributeColumns = scaledDistributeColumns,
+      outputColumns = BinBy.buildOutputColumns(
+        resolvedChild.output, distributeAttributes, scaledDistributeColumns),
       appendedAttributes = appendedAttributes,
       child = resolvedChild,
       timeZoneId = parameters.timeZoneId
     )
 
-    val distributeReplacements =
-      AttributeMap(distributeAttributes.zip(scaledDistributeColumns))
-    val childOutput = scopes.current.output.map { attribute =>
-      distributeReplacements.getOrElse(attribute, attribute)
-    }
+    // The scope can hide columns that the child outputs, so its output is built from its columns.
+    val childOutput = BinBy
+      .buildOutputColumns(scopes.current.output, distributeAttributes, scaledDistributeColumns)
+      .map(_.toAttribute)
 
     scopes.overwriteOutputAndExtendHiddenOutput(
       output = childOutput ++ appendedAttributes,

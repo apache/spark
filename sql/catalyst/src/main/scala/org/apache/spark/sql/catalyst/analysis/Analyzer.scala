@@ -1567,6 +1567,9 @@ class Analyzer(
         )
         newProj.copyTagsFrom(p)
         newProj
+      case b: BinBy =>
+        b.withAddedChildColumns(
+          addMetadataCol(b.child, requiredAttrIds, onlyUniqueAndNecessaryMetadataColumns))
       case _ =>
         plan.withNewChildren(
           plan.children
@@ -5132,6 +5135,8 @@ object CleanupAliases extends Rule[LogicalPlan] with AliasHelper {
     case o: ObjectConsumer => o
     case o: ObjectProducer => o
     case a: AppendColumns => a
+    // The aliases of BIN BY name its scaled columns.
+    case b: BinBy => b
 
     case other =>
       other.transformExpressionsDownWithPruning(_.containsAnyPattern(ALIAS, MULTI_ALIAS)) {

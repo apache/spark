@@ -2157,6 +2157,13 @@ case class UnresolvedBinBy(
  *                            Produced output attributes holding the rescaled values (fresh
  *                            `ExprId`s, same names/types as `distributeColumns`); they replace
  *                            `distributeColumns` in `output`.
+ * @param outputColumns       The output columns before the appended ones, one for each child
+ *                            column at analysis time: a child column that passes through, or an
+ *                            [[Alias]] of a [[BinByScaledColumn]] with the `ExprId` of a scaled
+ *                            column. The analyzer builds them with [[BinBy.buildOutputColumns]].
+ *                            Later rules can give the child columns other `ExprId`s, which only
+ *                            changes the references here, so they never change which output
+ *                            columns are scaled.
  * @param appendedAttributes  The three output attributes appended after the child columns.
  * @param child               Input relation.
  * @param timeZoneId          Captured session local time zone for LTZ inputs; `None` for NTZ.
@@ -2170,6 +2177,7 @@ case class BinBy(
     originMicros: Long,
     distributeColumns: Seq[Attribute],
     scaledDistributeColumns: Seq[Attribute],
+    outputColumns: Seq[NamedExpression],
     appendedAttributes: Seq[Attribute],
     child: LogicalPlan,
     timeZoneId: Option[String])
@@ -2184,12 +2192,14 @@ case class BinBy(
       s"${distributeColumns.length} distribute columns and " +
       s"${scaledDistributeColumns.length} scaled attributes")
 
-  // In `output`, each DISTRIBUTE input is replaced by its scaled produced counterpart.
-  private lazy val distributeReplacements: AttributeMap[Attribute] =
-    AttributeMap(distributeColumns.zip(scaledDistributeColumns))
+  assert(outputColumns.forall {
+      case _: Attribute | Alias(_: BinByScaledColumn, _) => true
+      case _ => false
+    },
+    "BinBy output columns must be child columns or scaled columns, got " +
+      outputColumns.mkString("[", ", ", "]"))
 
-  override def output: Seq[Attribute] =
-    child.output.map(a => distributeReplacements.getOrElse(a, a)) ++ appendedAttributes
+  override def output: Seq[Attribute] = outputColumns.map(_.toAttribute) ++ appendedAttributes
 
   override def producedAttributes: AttributeSet =
     AttributeSet(scaledDistributeColumns ++ appendedAttributes)
@@ -2210,9 +2220,49 @@ case class BinBy(
 
   override protected def withNewChildInternal(newChild: LogicalPlan): BinBy =
     copy(child = newChild)
+
+  /** A copy with new `ExprId`s for the scaled columns and the appended columns. */
+  def withNewProducedExprIds(): BinBy = {
+    val newScaledColumns = scaledDistributeColumns.map(_.newInstance())
+    val newExprIds = scaledDistributeColumns.map(_.exprId).zip(newScaledColumns.map(_.exprId)).toMap
+    copy(
+      scaledDistributeColumns = newScaledColumns,
+      outputColumns = outputColumns.map {
+        case a: Alias => a.withExprId(newExprIds(a.exprId))
+        case column => column
+      },
+      appendedAttributes = appendedAttributes.map(_.newInstance()))
+  }
+
+  /**
+   * A copy over `newChild`, whose output adds columns to the output of `child`. The added columns
+   * pass through, after the other output columns. The analyzer uses it when it adds a missing
+   * column or a metadata column to the child.
+   */
+  def withAddedChildColumns(newChild: LogicalPlan): BinBy = {
+    val addedColumns = newChild.output.filterNot(child.outputSet.contains)
+    copy(outputColumns = outputColumns ++ addedColumns, child = newChild)
+  }
 }
 
 object BinBy {
+
+  /**
+   * Builds the output columns of BIN BY before the appended ones, for the input columns
+   * `inputColumns`: each copy of a DISTRIBUTE column becomes its scaled column, and any other
+   * column passes through.
+   */
+  private[sql] def buildOutputColumns(
+      inputColumns: Seq[Attribute],
+      distributeColumns: Seq[Attribute],
+      scaledDistributeColumns: Seq[Attribute]): Seq[NamedExpression] = {
+    val replacements = AttributeMap(distributeColumns.zip(scaledDistributeColumns))
+    inputColumns.map { column =>
+      replacements.get(column).map { scaled =>
+        Alias(BinByScaledColumn(column), scaled.name)(exprId = scaled.exprId)
+      }.getOrElse(column)
+    }
+  }
 
   // Builds the `stringArgs` for EXPLAIN. LTZ formats `alignTo` in the captured zone and appends
   // `zone=`, NTZ formats in UTC and omits it.
@@ -2244,6 +2294,18 @@ object BinBy {
       s"appends=${refs(appendedAttributes)}") ++
       timeZoneId.map(z => s"zone=$z")
   }
+}
+
+/**
+ * A scaled column in the output columns of [[BinBy]]: the value of `child` multiplied by the share
+ * of the row's range that falls into the bin. `BinByExec` builds the multiplication.
+ */
+case class BinByScaledColumn(child: Expression) extends UnaryExpression with Unevaluable {
+  override def dataType: DataType = child.dataType
+  // A row with a NULL range has a NULL scaled value.
+  override def nullable: Boolean = true
+  override protected def withNewChildInternal(newChild: Expression): BinByScaledColumn =
+    copy(child = newChild)
 }
 
 /**

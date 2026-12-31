@@ -824,5 +824,11 @@ class ColumnPruningSuite extends PlanTest {
       .select(binStart)
 
     comparePlans(optimized, correctAnswer, checkAnalysis = false)
+
+    // A pass-through column that the Project reads stays.
+    val readsLabel = relation
+      .binBy(tsStart, tsEnd, Seq(value), Seq(scaledValue), Seq(binStart, binEnd, binRatio))
+      .select(label, binStart)
+    comparePlans(Optimize.execute(readsLabel), readsLabel, checkAnalysis = false)
   }
 }

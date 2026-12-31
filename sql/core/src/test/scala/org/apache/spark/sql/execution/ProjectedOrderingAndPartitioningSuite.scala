@@ -23,6 +23,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Ascending, Attribute,
   AttributeReference, Literal, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.plans.logical.BinBy
 import org.apache.spark.sql.catalyst.plans.physical.{ClusteredDistribution, HashPartitioning, KeyedPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning}
 import org.apache.spark.sql.connector.catalog.functions.{BucketFunction, YearsFunction}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
@@ -778,11 +779,14 @@ class ProjectedOrderingAndPartitioningSuite
     val tsStart = AttributeReference("ts_start", TimestampType)()
     val tsEnd = AttributeReference("ts_end", TimestampType)()
     val value = AttributeReference("value", DoubleType)()
+    val scaledValue = AttributeReference("value", DoubleType)()
     val host = AttributeReference("host", IntegerType)()
     val binBy = BinByExec(
       binWidthMicros = 300000000L, originMicros = 0L, rangeStart = tsStart, rangeEnd = tsEnd,
       distributeColumns = Seq(value),
-      scaledDistributeColumns = Seq(AttributeReference("value", DoubleType)()),
+      scaledDistributeColumns = Seq(scaledValue),
+      outputColumns = BinBy.buildOutputColumns(
+        Seq(tsStart, tsEnd, value, host), Seq(value), Seq(scaledValue)),
       appendedAttributes = Seq(
         AttributeReference("bin_start", TimestampType)(),
         AttributeReference("bin_end", TimestampType)(),
@@ -804,10 +808,13 @@ class ProjectedOrderingAndPartitioningSuite
     val tsStart = AttributeReference("ts_start", TimestampType)()
     val tsEnd = AttributeReference("ts_end", TimestampType)()
     val value = AttributeReference("value", DoubleType)()
+    val scaledValue = AttributeReference("value", DoubleType)()
     val binBy = BinByExec(
       binWidthMicros = 300000000L, originMicros = 0L, rangeStart = tsStart, rangeEnd = tsEnd,
       distributeColumns = Seq(value),
-      scaledDistributeColumns = Seq(AttributeReference("value", DoubleType)()),
+      scaledDistributeColumns = Seq(scaledValue),
+      outputColumns = BinBy.buildOutputColumns(
+        Seq(tsStart, tsEnd, value), Seq(value), Seq(scaledValue)),
       appendedAttributes = Seq(
         AttributeReference("bin_start", TimestampType)(),
         AttributeReference("bin_end", TimestampType)(),
@@ -827,11 +834,14 @@ class ProjectedOrderingAndPartitioningSuite
     val tsStart = AttributeReference("ts_start", TimestampType)()
     val tsEnd = AttributeReference("ts_end", TimestampType)()
     val value = AttributeReference("value", DoubleType)()
+    val scaledValue = AttributeReference("value", DoubleType)()
     val host = AttributeReference("host", IntegerType)()
     val binBy = BinByExec(
       binWidthMicros = 300000000L, originMicros = 0L, rangeStart = tsStart, rangeEnd = tsEnd,
       distributeColumns = Seq(value),
-      scaledDistributeColumns = Seq(AttributeReference("value", DoubleType)()),
+      scaledDistributeColumns = Seq(scaledValue),
+      outputColumns = BinBy.buildOutputColumns(
+        Seq(tsStart, tsEnd, value, host), Seq(value), Seq(scaledValue)),
       appendedAttributes = Seq(
         AttributeReference("bin_start", TimestampType)(),
         AttributeReference("bin_end", TimestampType)(),

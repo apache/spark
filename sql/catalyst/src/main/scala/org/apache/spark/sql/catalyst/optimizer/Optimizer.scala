@@ -772,9 +772,8 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
    * Remove redundant alias expression from a LogicalPlan and its subtree.
    * A set of excludes is used to prevent the removal of:
    * - seemingly redundant aliases used to deduplicate the input for a (self) join,
-   * - top-level subquery attributes,
-   * - attributes of a Union's first child and
-   * - the DISTRIBUTE columns of a [[BinBy]]
+   * - top-level subquery attributes and
+   * - attributes of a Union's first child
    *
    * `protectOutput` says that this node and every branch of every [[Union]] below it keep all
    * of their aliases, except an ObjectType alias that `removeRedundantAlias` can remove, so that
@@ -881,19 +880,11 @@ object RemoveRedundantAliases extends Rule[LogicalPlan] {
           AttributeSet.empty
         }
 
-        // BinBy finds every copy of a DISTRIBUTE column by its ExprId. So the copies must keep one
-        // ExprId, and no other column may get it.
-        val matchedById = plan match {
-          case b: BinBy => AttributeSet(b.distributeColumns)
-          case _ => AttributeSet.empty
-        }
-
         // Remove redundant aliases in the subtree(s).
         val currentNextAttrPairs = mutable.Buffer.empty[(Attribute, Attribute)]
         val newNode = plan.mapChildren { child =>
           val newChild =
-            removeRedundantAliases(
-              child, excluded ++ subQueryAttributes ++ matchedById, protectOutput)
+            removeRedundantAliases(child, excluded ++ subQueryAttributes, protectOutput)
           currentNextAttrPairs ++= createAttributeMapping(child, newChild)
           newChild
         }
@@ -1721,6 +1712,13 @@ object ColumnPruning extends Rule[LogicalPlan] {
         }.map(_._1)
       }
       a.copy(child = Expand(newProjects, newOutput, grandChild))
+    // Prunes the child columns that neither BinBy nor the Project reads, with the output columns
+    // of BinBy that pass them through.
+    case p @ Project(_, b: BinBy) if !b.child.outputSet.subsetOf(binByReferences(b, p)) =>
+      val references = binByReferences(b, p)
+      val newBinBy =
+        b.copy(outputColumns = b.outputColumns.filter(_.references.subsetOf(references)))
+      p.copy(child = newBinBy.withNewChildren(Seq(prunedChild(b.child, references))))
 
     // Prune and drop AttachDistributedSequence if the produced attribute is not referred.
     case p @ Project(_, a @ AttachDistributedSequence(_, grandChild, _))
@@ -1878,6 +1876,12 @@ object ColumnPruning extends Rule[LogicalPlan] {
     } else {
       references ++ AttributeSet(addedEventTimeAttributes)
     }
+  }
+
+  /** The child columns that `binBy` reads, or that `p` reads through it. */
+  private def binByReferences(binBy: BinBy, p: Project): AttributeSet = {
+    val readColumns = binBy.outputColumns.filter(c => p.references.contains(c.toAttribute))
+    AttributeSet(Seq(binBy.rangeStart, binBy.rangeEnd) ++ binBy.distributeColumns ++ readColumns)
   }
 
   /** Applies a projection only when the child is producing unnecessary attributes */
