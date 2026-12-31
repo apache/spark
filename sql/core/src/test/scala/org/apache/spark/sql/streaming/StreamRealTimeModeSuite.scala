@@ -28,16 +28,18 @@ import org.scalatest.concurrent.PatienceConfiguration.Timeout
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException, SparkIllegalStateException, TaskContext}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart, SparkListenerStageCompleted, SparkListenerStageSubmitted}
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.UnionExec
 import org.apache.spark.sql.execution.datasources.v2.RealTimeStreamScanExec
 import org.apache.spark.sql.execution.exchange.{ReusedExchangeExec, ShuffleExchangeExec}
 import org.apache.spark.sql.execution.streaming.RealTimeTrigger
 import org.apache.spark.sql.execution.streaming.operators.stateful.StreamingDeduplicateWithinWatermarkExec
+import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamExecution}
 import org.apache.spark.sql.execution.streaming.sources.{ContinuousMemorySink, LowLatencyMemoryStream}
 import org.apache.spark.sql.execution.streaming.state.{FailureInjectionCheckpointFileManager,
   FailureInjectionFileSystem, RocksDBStateStoreProvider}
-import org.apache.spark.sql.functions.{broadcast, concat, lit, timestamp_seconds, udf}
+import org.apache.spark.sql.functions.{broadcast, concat, expr, lit, timestamp_seconds, udf}
 import org.apache.spark.sql.internal.SQLConf
 
 class StreamRealTimeModeSuite extends StreamRealTimeModeSuiteBase {
@@ -284,6 +286,113 @@ class StreamRealTimeModeSuite extends StreamRealTimeModeSuiteBase {
     )
   }
 
+  test("SPARK-62903: a stream-stream left semi join over a union keeps one join in " +
+      "Real-Time Mode") {
+    // Real-Time Mode does not allow a stream-stream join. With the allowlist check off, the query
+    // runs one join over the union, as before, and does not split it: the stages of the split
+    // joins mix a pipelined shuffle with a regular one, which the scheduler cannot run.
+    val a = LowLatencyMemoryStream.singlePartition[(Int, Long)]
+    val b = LowLatencyMemoryStream.singlePartition[(Int, Long)]
+    val r = LowLatencyMemoryStream.singlePartition[(Int, Long)]
+    def side(stream: LowLatencyMemoryStream[(Int, Long)]): DataFrame = stream.toDF().toDF("k", "s")
+      .select($"k", timestamp_seconds($"s").as("t")).withWatermark("t", "0 seconds")
+    val right = r.toDF().toDF("rk", "rs")
+      .select($"rk", timestamp_seconds($"rs").as("rt")).withWatermark("rt", "0 seconds")
+    val joined = side(a).union(side(b))
+      .join(right, expr("k = rk AND rt >= t AND rt <= t + interval 10 seconds"), "left_semi")
+      .select($"k", $"t".cast("long"))
+    withSQLConf(SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "false") {
+      testStream(joined, OutputMode.Update, Map.empty, new ContinuousMemorySink())(
+        StartStream(),
+        AddData(a, (1, 100L)),
+        AddData(b, (2, 100L)),
+        AddData(r, (1, 105L), (2, 105L)),
+        CheckAnswerWithTimeout(60000, (1, 100L), (2, 100L)),
+        Execute { q =>
+          val joins = q.lastExecution.executedPlan.collect {
+            case j: StreamingSymmetricHashJoinExec => j
+          }
+          assert(joins.size === 1)
+        },
+        StopStream
+      )
+    }
+  }
+
+  test("SPARK-62903: a real-time query that fails to commit its first batch restarts with one " +
+      "join and records it") {
+    // Real-Time Mode writes the offset log entry of a batch before the batch commits. A restart
+    // after a failure in between sees the entry, so the guardrail of a new query does not run, and
+    // the restart deletes the entry. The new batch 0 must record the value that the deleted entry
+    // recorded, which the plan of this run was tagged from, or a later restart plans the joins
+    // differently from the state.
+    val splitKey = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key
+    withSQLConf(
+        SQLConf.STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key ->
+          classOf[FailureInjectionCheckpointFileManager].getName,
+        SQLConf.STREAMING_REAL_TIME_MODE_ALLOWLIST_CHECK.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1") {
+      withTempDir { checkpointDir =>
+        val injectionState = FailureInjectionFileSystem.registerTempPath(checkpointDir.getPath)
+        try {
+          val a = LowLatencyMemoryStream.singlePartition[(Int, Long)]
+          val b = LowLatencyMemoryStream.singlePartition[(Int, Long)]
+          val r = LowLatencyMemoryStream.singlePartition[(Int, Long)]
+          def side(s: LowLatencyMemoryStream[(Int, Long)]): DataFrame = s.toDF().toDF("k", "s")
+            .select($"k", timestamp_seconds($"s").as("t")).withWatermark("t", "0 seconds")
+          val right = r.toDF().toDF("rk", "rs")
+            .select($"rk", timestamp_seconds($"rs").as("rt")).withWatermark("rt", "0 seconds")
+          val joined = side(a).union(side(b))
+            .join(right, expr("k = rk AND rt >= t AND rt <= t + interval 10 seconds"), "left_semi")
+            .select($"k", $"t".cast("long"))
+          def assertOneJoin(q: StreamExecution): Unit = {
+            val joins = q.lastExecution.executedPlan.collect {
+              case j: StreamingSymmetricHashJoinExec => j
+            }
+            assert(joins.size === 1)
+          }
+          val checkpoint = checkpointDir.getAbsolutePath
+
+          // The commit of batch 0 fails, after its offset log entry is written.
+          injectionState.failureCreateAtomicRegex = Seq(".*/commits/0")
+          testStream(joined, OutputMode.Update, Map.empty, new ContinuousMemorySink())(
+            AddData(a, (1, 100L)),
+            AddData(b, (2, 100L)),
+            AddData(r, (1, 105L), (2, 105L)),
+            StartStream(checkpointLocation = checkpoint),
+            ExpectFailure[IOException]()
+          )
+
+          // The restart deletes the uncommitted entry, plans one join, and records false.
+          injectionState.failureCreateAtomicRegex = Seq.empty
+          testStream(joined, OutputMode.Update, Map.empty, new ContinuousMemorySink())(
+            StartStream(checkpointLocation = checkpoint),
+            WaitUntilBatchProcessed(0),
+            Execute { q =>
+              assertOneJoin(q)
+              assert(q.offsetLog.get(0).get.metadataOpt.get.conf.get(splitKey) === Some("false"))
+            },
+            StopStream
+          )
+
+          // A further restart still plans one join, as the state holds.
+          testStream(joined, OutputMode.Update, Map.empty, new ContinuousMemorySink())(
+            StartStream(checkpointLocation = checkpoint),
+            WaitUntilBatchProcessed(1),
+            Execute { q =>
+              assertOneJoin(q)
+              assert(q.offsetLog.getLatest().get._2.metadataOpt.get.conf.get(splitKey) ===
+                Some("false"))
+            },
+            StopStream
+          )
+        } finally {
+          FailureInjectionFileSystem.removePathFromTempToInjectionState(checkpointDir.getPath)
+        }
+      }
+    }
+  }
+
   test("multiple broadcast joins with the same static table run in Real-Time Mode") {
     // Two broadcast joins against the SAME static table -- exchange reuse collapses the second
     // broadcast into a ReusedExchangeExec. This is the supported reuse shape in Real-Time Mode: a
@@ -446,7 +555,7 @@ class StreamRealTimeModeWithManualClockSuite extends StreamRealTimeModeManualClo
   }
 
   test("purge offsetLog when it doesn't match with the commit log") {
-    // Simulate when the query fails after commiting the offset log but before the commit log
+    // Simulate when the query fails after committing the offset log but before the commit log
     // by manually deleting the last entry of the commit log.
     val inputData = LowLatencyMemoryStream[Int](1)
     val mapped = inputData.toDS().map(_ + 1)

@@ -131,8 +131,9 @@ private[columnar] class DecimalColumnAccessor(buffer: ByteBuffer, dataType: Deci
   extends BasicColumnAccessor[Decimal](buffer, LARGE_DECIMAL(dataType))
   with NullableColumnAccessor
 
-private[columnar] class StructColumnAccessor(buffer: ByteBuffer, dataType: StructType)
-  extends BasicColumnAccessor[UnsafeRow](buffer, STRUCT(PhysicalStructType(dataType.fields)))
+private[columnar] class StructColumnAccessor(buffer: ByteBuffer, dataType: DataType)
+  extends BasicColumnAccessor[UnsafeRow](
+    buffer, STRUCT(PhysicalDataType(dataType).asInstanceOf[PhysicalStructType]))
   with NullableColumnAccessor
 
 private[columnar] class ArrayColumnAccessor(buffer: ByteBuffer, dataType: ArrayType)
@@ -167,7 +168,7 @@ private[sql] object ColumnAccessor {
       case dt: DecimalType if dt.precision <= Decimal.MAX_LONG_DIGITS =>
         new CompactDecimalColumnAccessor(buf, dt)
       case dt: DecimalType => new DecimalColumnAccessor(buf, dt)
-      case struct: StructType => new StructColumnAccessor(buf, struct)
+      case StructLike(_) => new StructColumnAccessor(buf, dataType)
       case array: ArrayType => new ArrayColumnAccessor(buf, array)
       case map: MapType => new MapColumnAccessor(buf, map)
       case udt: UserDefinedType[_] => ColumnAccessor(udt.sqlType, buffer)

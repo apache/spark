@@ -1355,6 +1355,24 @@ class HiveQuerySuite extends HiveComparisonTest with QueryTest with BeforeAndAft
     assert(getConf(testKey, "0") == "")
   }
 
+  test("SPARK-63003: SET hive.* warning should redact the value of a sensitive config") {
+    val key = "hive.metastore.keystore.password"
+    val value = "test-keystore-value"
+    val logAppender = new LogAppender("SET hive.* warning")
+    try {
+      withLogAppender(logAppender) {
+        sql(s"SET $key=$value")
+      }
+    } finally {
+      spark.conf.unset(key)
+    }
+    val warnings = logAppender.loggingEvents
+      .map(_.getMessage.getFormattedMessage)
+      .filter(_.contains("might not work"))
+    assert(warnings.exists(_.startsWith(s"'SET $key=*********(redacted)'")))
+    assert(!warnings.exists(_.contains(value)))
+  }
+
   test("current_database with multiple sessions") {
     withCurrentCatalogAndNamespace {
       sql("create database a")
@@ -1654,8 +1672,8 @@ class HiveQuerySuite extends HiveComparisonTest with QueryTest with BeforeAndAft
     withTable("t") {
       // Use transitive=false as it should be good enough to test the Ivy support
       // in Hive ADD JAR
-      sql(s"ADD JAR ivy://org.apache.hive.hcatalog:hive-hcatalog-core:$hiveVersion" +
-        "?transitive=false")
+      sql("ADD JAR " + withAdditionalRemoteRepos(
+        s"ivy://org.apache.hive.hcatalog:hive-hcatalog-core:$hiveVersion?transitive=false"))
       sql(
         """CREATE TABLE t(a string, b string)
           |ROW FORMAT SERDE 'org.apache.hive.hcatalog.data.JsonSerDe'""".stripMargin)

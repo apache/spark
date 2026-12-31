@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import scala.collection.mutable
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
+import org.apache.spark.sql.catalyst.expressions.{GapFillRows, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftAnti, LeftOuter, LeftSemi, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -313,8 +313,7 @@ object ResolveWithCTE extends Rule[LogicalPlan] {
       case r: CTERelationRef if r.recursive && r.cteId == cteDefId =>
         // We mark the output of UnionLoopRef as nullable as it may become NULL in the following
         // iterations.
-        val ref =
-          UnionLoopRef(r.cteId, anchor.output.map(_.newInstance().withNullability(true)), false)
+        val ref = UnionLoopRef(r.cteId, UnionLoopRef.outputFor(anchor.output), false)
         columnNames.map(UnresolvedSubqueryColumnAliases(_, ref)).getOrElse(ref)
     }
   }
@@ -355,6 +354,8 @@ object ResolveWithCTE extends Rule[LogicalPlan] {
       case Window(_, _, _, child, _) =>
         checkIfSelfReferenceIsPlacedCorrectly(child, cteId, allowRecursiveRef = false)
       case Sort(_, _, child, _) =>
+        checkIfSelfReferenceIsPlacedCorrectly(child, cteId, allowRecursiveRef = false)
+      case Generate(_: GapFillRows, _, _, _, _, child) =>
         checkIfSelfReferenceIsPlacedCorrectly(child, cteId, allowRecursiveRef = false)
       case r: UnionLoopRef if !allowRecursiveRef && r.loopId == cteId =>
         throw new AnalysisException(

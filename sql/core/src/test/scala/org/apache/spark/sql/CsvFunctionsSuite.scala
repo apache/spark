@@ -669,6 +669,21 @@ class CsvFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62960: from_csv with a repeated field name and a corrupt record column") {
+    withSQLConf(SQLConf.COLUMN_NAME_OF_CORRUPT_RECORD.key -> "_corrupt_record") {
+      val df = Seq("10,20,ok", "12,x,bad").toDF("line")
+      def parse(schema: String): DataFrame =
+        df.selectExpr(s"from_csv(line, '$schema') AS r").selectExpr("r.*")
+
+      checkAnswer(parse("kwh INT, kwh INT, status STRING"),
+        Seq(Row(10, 20, "ok"), Row(12, null, "bad")))
+      checkAnswer(parse("kwh INT, kwh INT, status STRING, _corrupt_record STRING"),
+        Seq(Row(10, 20, "ok", null), Row(12, null, "bad", "12,x,bad")))
+      checkAnswer(parse("kwh INT, _corrupt_record STRING, kwh INT, status STRING"),
+        Seq(Row(10, null, 20, "ok"), Row(12, "12,x,bad", null, "bad")))
+    }
+  }
+
   test("SPARK-35998: Make from_csv/to_csv to handle year-month intervals properly") {
     val ymDF = Seq(Period.of(1, 2, 0)).toDF()
     Seq(

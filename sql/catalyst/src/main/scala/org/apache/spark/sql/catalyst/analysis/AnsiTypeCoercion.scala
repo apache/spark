@@ -80,6 +80,7 @@ object AnsiTypeCoercion extends TypeCoercionBase {
     ProcedureArgumentCoercion ::
     DefaultValueExpressionCoercion ::
     new AnsiCombinedTypeCoercionRule(
+      FileCastCoercionRule ::
       CollationTypeCasts ::
       InConversion ::
       PromoteStrings ::
@@ -175,6 +176,9 @@ object AnsiTypeCoercion extends TypeCoercionBase {
     (inType, expectedType) match {
       // If the expected type equals the input type, no need to cast.
       case _ if expectedType.acceptsType(inType) => Some(inType)
+
+      case (UuidType, _) => None
+      case (source, UuidType) if source != NullType => None
 
       // If input is a numeric type but not decimal, and we expect a decimal type,
       // cast the input to decimal.

@@ -41,8 +41,8 @@ object UnpivotTypeCoercion extends SQLConfHelper {
           case (value, index) => (value, valueDataTypes(index))
         } map {
           case (value, Some(valueType)) if value.dataType != valueType =>
-            val cast = Cast(value, valueType)
-            Alias(cast.withTimeZone(conf.sessionLocalTimeZone), value.name)()
+            val cast = Cast.toCommonType(value, valueType, Some(conf.sessionLocalTimeZone))
+            Alias(cast, value.name)()
           case (value, _) => value
         }
     )

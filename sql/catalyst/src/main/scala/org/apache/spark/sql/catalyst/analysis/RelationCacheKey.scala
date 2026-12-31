@@ -25,8 +25,14 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  * The complete option map is part of the key because the resolved relation carries it into scan
  * and write planning. References may reuse the same `Table` when their table-state options match,
  * but references with different options must not reuse the same cached relation.
+ *
+ * `charVarcharFirstClassTypes` is set for a key of the relation cache: a persisted view body is
+ * analyzed with the configs saved with the view, and its relations must type CHAR/VARCHAR as those
+ * configs do, not as the caller that cached them. The v2 view cache leaves it unset, as its entry
+ * types the view for each setting.
  */
 private[sql] case class RelationCacheKey(
     nameParts: Seq[String],
     timeTravelSpec: Option[TimeTravelSpec],
-    options: CaseInsensitiveStringMap)
+    options: CaseInsensitiveStringMap,
+    charVarcharFirstClassTypes: Option[Boolean] = None)

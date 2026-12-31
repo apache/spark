@@ -20,14 +20,15 @@ package org.apache.spark.sql
 import org.scalatest.matchers.must.Matchers.the
 
 import org.apache.spark.TestUtils.{assertNotSpilled, assertSpilled}
-import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, AttributeReference, Expression, If, IsNotNull, Lag, Literal, NonFoldableLiteral, RowNumber}
+import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, AttributeReference, CodegenObjectFactoryMode, Expression, If, IsNotNull, Lag, Literal, NonFoldableLiteral, RowNumber}
 import org.apache.spark.sql.catalyst.optimizer.TransposeWindow
 import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.trees.UnaryLike
+import org.apache.spark.sql.execution.{FilterExec, InputAdapter, ProjectExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, Exchange, ShuffleExchangeExec}
-import org.apache.spark.sql.execution.window.WindowExec
+import org.apache.spark.sql.execution.window.{WindowExec, WindowGroupLimitExec}
 import org.apache.spark.sql.expressions.{Aggregator, MutableAggregationBuffer, UserDefinedAggregateFunction, Window}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
@@ -703,6 +704,55 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
         Row("b", 2, null, null, null, null)))
   }
 
+  test("offset window functions reject a window frame") {
+    Seq(
+      ("lag(a)", "`lag`", "ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"),
+      // The frames that lag(a) and lead(a, -1) use. A SQL frame never equals their folded
+      // negative offset bounds.
+      ("lag(a)", "`lag`", "ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING"),
+      ("lead(a, -1)", "`lead`", "ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING"),
+      ("lead(a, 2)", "`lead`", "ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING")
+    ).foreach { case (function, funcName, frame) =>
+      val windowExpr = s"$function OVER (ORDER BY a $frame)"
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"SELECT $windowExpr FROM VALUES (1), (2) AS t(a)").collect()
+        },
+        condition = "WINDOW_FUNCTION_FRAME_NOT_ALLOWED",
+        sqlState = "42601",
+        parameters = Map("funcName" -> funcName),
+        context = ExpectedContext(fragment = windowExpr, start = 7, stop = 6 + windowExpr.length))
+    }
+  }
+
+  test("a window expression nested in a function with an OVER clause") {
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("SELECT abs(rank() OVER (ORDER BY a)) OVER (ORDER BY b) " +
+          "FROM VALUES (1, 2) AS t(a, b)").collect()
+      },
+      condition = "UNSUPPORTED_EXPR_FOR_WINDOW",
+      sqlState = "42P20",
+      parameters = Map("sqlExpr" -> ("\"abs(RANK() OVER (ORDER BY a ASC NULLS FIRST " +
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))\"")),
+      context = ExpectedContext(
+        fragment = "abs(rank() OVER (ORDER BY a)) OVER (ORDER BY b)", start = 7, stop = 53))
+  }
+
+  test("window functions with a fixed window frame reject other frames") {
+    checkError(
+      exception = intercept[AnalysisException] {
+        sql("SELECT row_number() OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) " +
+          "FROM VALUES (1), (2) AS t(a)").collect()
+      },
+      condition = "INVALID_WINDOW_FRAME_FOR_FUNCTION.REQUIRED_FRAME_MISMATCH",
+      sqlState = "42P20",
+      parameters = Map(
+        "funcName" -> "`row_number`",
+        "requiredFrame" -> "\"ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW\"",
+        "windowFrame" -> "\"ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING\""))
+  }
+
   test("nth_value with ignoreNulls over offset window frame") {
     val nullStr: String = null
     val df = Seq(
@@ -870,6 +920,66 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
           "z", null, "v", "z", "y", "x", null, "za"),
         Row("a", 8, null, null, null, null, null, null, null, null, null,
           "v", "z", null, "v", "z", "y", null, "va")))
+  }
+
+  test("SPARK-63411: lead/lag with a NULL inside the default") {
+    def struct(nullable: Boolean): StructType = new StructType().add("a", LongType, nullable)
+    val nullValue = "CAST(NULL AS BIGINT)"
+    Seq[(String => String, Boolean => DataType, Any => Any)](
+      (v => s"named_struct('a', $v)", struct, Row(_)),
+      (v => s"array($v)", ArrayType(LongType, _), Seq(_)),
+      (v => s"map('k', $v)", MapType(StringType, LongType, _), v => Map("k" -> v)),
+      (v => s"array(named_struct('a', $v))",
+        nullable => ArrayType(struct(nullable), containsNull = false), v => Seq(Row(v))),
+      (v => s"map(named_struct('a', $v), 1)",
+        nullable => MapType(struct(nullable), IntegerType, valueContainsNull = false),
+        v => Map(Row(v) -> 1))
+    ).foreach { case (wrap, dataType, result) =>
+      for {
+        (function, order) <- Seq("lag" -> "id", "lead" -> "id DESC")
+        nulls <- Seq("", "IGNORE NULLS")
+      } {
+        def check(value: String, default: String, nullable: Boolean, expected: Any*): Unit = {
+          val query = s"SELECT $function(${wrap(value)}, 1, $default) $nulls " +
+            s"OVER (ORDER BY $order) AS r FROM range(2)"
+          withClue(s"$query: ") {
+            val df = sql(query)
+            assert(df.schema.head.dataType === dataType(nullable))
+            checkAnswer(df, expected.map(Row(_)))
+          }
+        }
+        check("id", wrap(nullValue), nullable = true, result(null), result(0L))
+        check("id", wrap("7L"), nullable = false, result(7L), result(0L))
+        check("id", "NULL", nullable = false, null, result(0L))
+        check(nullValue, wrap("7L"), nullable = true, result(7L), result(null))
+      }
+    }
+
+    // Only the nullability of the type changes, not the names and the metadata.
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val comment = new MetadataBuilder().putString("comment", "c").build()
+      val value = $"id".cast(LongType).as("a", comment)
+      val df = spark.range(2).select(
+        lag(functions.struct(value), 1, functions.struct(lit(null).cast(LongType).as("A")))
+          .over(Window.orderBy($"id")).as("r"))
+      assert(df.schema.head.dataType ===
+        new StructType().add("a", LongType, nullable = true, comment))
+      checkAnswer(df.selectExpr("r.a", "r.a IS NULL"), Seq(Row(null, true), Row(0L, false)))
+    }
+
+    // `right("b")` is not nullable, and only becomes so by the outer join. Without the additions,
+    // `CleanupAliases` would remove the aliases in the structs, whose fields then take the Dataset
+    // id from the metadata of the column references, and the validation of its result would fail.
+    val left = spark.range(2).toDF("id")
+    val right = spark.range(5, 7).select($"id".as("k"), $"id".as("b"))
+    val joined = left.join(right, left("id") === right("k"), "left").select(
+      lag(
+        functions.struct((left("id") + 0L).as("a")),
+        1,
+        functions.struct((right("b") + 0L).as("a")))
+        .over(Window.orderBy(left("id"))).as("r"))
+    assert(joined.schema.head.dataType === struct(nullable = true))
+    checkAnswer(joined.selectExpr("r.a", "r.a IS NULL"), Seq(Row(null, true), Row(0L, false)))
   }
 
   test("counter_diff with and without startTime") {
@@ -1718,6 +1828,217 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-61729: Eliminate redundant Window/Filter for top-1 row_number dedup end-to-end") {
+    val df = Seq(
+      ("a", Some(1), "x1"),
+      ("a", Some(2), "x2"),
+      ("A", Some(3), "x3"),
+      ("b", Some(1), "y1"),
+      ("b", Some(1), "y1"), // tied order key via a duplicate row, so the winner is unambiguous
+      ("c", None, "z1"), // NULL order key, ranked first by asc_nulls_first
+      ("c", Some(1), "z2")
+    ).toDF("k", "ts", "tag")
+
+    def dedup(keyCol: Column): DataFrame = {
+      val w = Window.partitionBy(keyCol).orderBy($"ts".asc_nulls_first)
+      df.withColumn("rn", row_number().over(w)).where($"rn" === 1)
+    }
+
+    // UTF8_BINARY: "a" and "A" are different partitions.
+    val binary = dedup($"k")
+    checkAnswer(binary,
+      Seq(
+        Row("a", 1, "x1", 1),
+        Row("A", 3, "x3", 1),
+        Row("b", 1, "y1", 1),
+        Row("c", null, "z1", 1)))
+    assert(!stripAQEPlan(binary.queryExecution.executedPlan).exists(_.isInstanceOf[WindowExec]))
+
+    // UTF8_LCASE is not binary-stable: elimination is skipped and WindowExec merges "a" and "A".
+    val collated = dedup(collate($"k", "UTF8_LCASE"))
+    checkAnswer(collated,
+      Seq(
+        Row("a", 1, "x1", 1),
+        Row("b", 1, "y1", 1),
+        Row("c", null, "z1", 1)))
+    assert(stripAQEPlan(collated.queryExecution.executedPlan).exists(_.isInstanceOf[WindowExec]))
+  }
+
+  test("SPARK-61729: top-1 row_number dedup over FLOAT/DOUBLE partition keys normalizes " +
+      "0.0/-0.0/NaN") {
+    def checkDedup(df: DataFrame, expected: Seq[Row]): Unit = {
+      val w = Window.partitionBy($"k").orderBy($"ts")
+      val dedup = df.withColumn("rn", row_number().over(w)).where($"rn" === 1)
+      checkAnswer(dedup, expected)
+      assert(!stripAQEPlan(dedup.queryExecution.executedPlan).exists(_.isInstanceOf[WindowExec]))
+    }
+
+    // Construct distinct Double NaN bit patterns directly (-Double.NaN has the same bits).
+    val negDoubleNaN = java.lang.Double.longBitsToDouble(0xfff8000000000000L)
+    val payloadDoubleNaN = java.lang.Double.longBitsToDouble(0x7ff8000000000001L)
+    assert(Seq(Double.NaN, negDoubleNaN, payloadDoubleNaN)
+      .map(java.lang.Double.doubleToRawLongBits).distinct.size == 3)
+    val doubleData = Seq(
+      (0.0, 1, "p1"),
+      (-0.0, 2, "p2"),
+      (Double.NaN, 1, "n1"),
+      (negDoubleNaN, 2, "n2"),
+      (payloadDoubleNaN, 3, "n3"),
+      (1.0, 1, "q1")
+    ).toDF("k", "ts", "tag")
+    checkDedup(doubleData,
+      Seq(
+        Row(0.0, 1, "p1", 1), // 0.0 and -0.0 are one SQL-equal group; ts=1 wins
+        Row(Double.NaN, 1, "n1", 1), // all NaN bit patterns are one SQL-equal group
+        Row(1.0, 1, "q1", 1)))
+
+    // Construct distinct Float NaN bit patterns directly (Double->Float can canonicalize NaNs).
+    val negFloatNaN = java.lang.Float.intBitsToFloat(0xffc00000)
+    val payloadFloatNaN = java.lang.Float.intBitsToFloat(0x7fc00001)
+    assert(Seq(Float.NaN, negFloatNaN, payloadFloatNaN)
+      .map(java.lang.Float.floatToRawIntBits).distinct.size == 3)
+    val floatData = Seq(
+      (0.0f, 1, "p1"),
+      (-0.0f, 2, "p2"),
+      (Float.NaN, 1, "n1"),
+      (negFloatNaN, 2, "n2"),
+      (payloadFloatNaN, 3, "n3"),
+      (1.0f, 1, "q1")
+    ).toDF("k", "ts", "tag")
+    checkDedup(floatData,
+      Seq(
+        Row(0.0f, 1, "p1", 1),
+        Row(Float.NaN, 1, "n1", 1),
+        Row(1.0f, 1, "q1", 1)))
+  }
+
+  test("SPARK-61729: top-1 row_number dedup keeps a deterministic extra conjunct correct " +
+      "inside an IN subquery") {
+    withTempView("t_outer", "t_inner") {
+      Seq(1, 2, 3, 4).toDF("a").createOrReplaceTempView("t_outer")
+      Seq(
+        (1, 1, 5), // key 1's top-ranked row fails v > 6
+        (1, 2, 10), // key 1's second-ranked row would pass, but rn must be 1
+        (2, 1, 10), // key 2's top-ranked row passes
+        (3, 1, 10) // key 3's only row passes
+      ).toDF("k", "ts", "v").createOrReplaceTempView("t_inner")
+
+      val df = sql(
+        """
+          |SELECT a FROM t_outer WHERE a IN (
+          |  SELECT k FROM (
+          |    SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY ts) AS rn FROM t_inner
+          |  ) WHERE rn = 1 AND v > 6
+          |)
+          |""".stripMargin)
+
+      checkAnswer(df, Seq(Row(2), Row(3)))
+      // The IN subquery becomes a left semi join whose deduplicated side can be broadcast, so
+      // the WindowExec check must descend into query stages (stripAQEPlan's plain `exists`
+      // stops at the top AdaptiveSparkPlanExec/ResultQueryStageExec and would never see it).
+      assert(!exists(df.queryExecution.executedPlan)(_.isInstanceOf[WindowExec]))
+    }
+  }
+
+  test("SPARK-61729: top-1 row_number dedup does not leave stacked ProjectExec operators") {
+    def stripCodegen(plan: SparkPlan): SparkPlan = plan.transformUp {
+      case WholeStageCodegenExec(child) => child
+      case InputAdapter(child) => child
+    }
+
+    withTempView("t_dedup") {
+      Seq(
+        ("a", 1, "x1"),
+        ("a", 2, "x2"),
+        ("b", 1, "y1"),
+        ("b", 3, "y2"),
+        ("c", 0, "z0")
+      ).toDF("k", "ts", "tag").createOrReplaceTempView("t_dedup")
+
+      // Drop rn and prune ts -> single ProjectExec over WindowGroupLimitExec (no Project->Project).
+      val pruned = sql(
+        """
+          |SELECT k, tag FROM (
+          |  SELECT k, ts, tag, row_number() OVER (PARTITION BY k ORDER BY ts) AS rn FROM t_dedup
+          |) WHERE rn = 1
+          |""".stripMargin)
+      checkAnswer(pruned, Seq(Row("a", "x1"), Row("b", "y1"), Row("c", "z0")))
+      val prunedPlan = stripCodegen(stripAQEPlan(pruned.queryExecution.executedPlan))
+      assert(!exists(prunedPlan)(_.isInstanceOf[WindowExec]))
+      assert(prunedPlan match {
+        case ProjectExec(_, _: WindowGroupLimitExec) => true
+        case _ => false
+      })
+
+      // Drop rn and keep all child columns -> no-op Project is removed completely.
+      val noop = sql(
+        """
+          |SELECT k, ts, tag FROM (
+          |  SELECT k, ts, tag, row_number() OVER (PARTITION BY k ORDER BY ts) AS rn FROM t_dedup
+          |) WHERE rn = 1
+          |""".stripMargin)
+      checkAnswer(noop, Seq(Row("a", 1, "x1"), Row("b", 1, "y1"), Row("c", 0, "z0")))
+      val noopPlan = stripCodegen(stripAQEPlan(noop.queryExecution.executedPlan))
+      assert(!exists(noopPlan)(_.isInstanceOf[WindowExec]))
+      assert(noopPlan.isInstanceOf[WindowGroupLimitExec])
+
+      // Drop rn with a deterministic extra conjunct -> single ProjectExec over FilterExec over
+      // WindowGroupLimitExec.
+      val withFilter = sql(
+        """
+          |SELECT k, tag FROM (
+          |  SELECT k, ts, tag, row_number() OVER (PARTITION BY k ORDER BY ts) AS rn FROM t_dedup
+          |) WHERE rn = 1 AND ts > 0
+          |""".stripMargin)
+      checkAnswer(withFilter, Seq(Row("a", "x1"), Row("b", "y1")))
+      val withFilterPlan = stripCodegen(stripAQEPlan(withFilter.queryExecution.executedPlan))
+      assert(!exists(withFilterPlan)(_.isInstanceOf[WindowExec]))
+      assert(withFilterPlan match {
+        case ProjectExec(_, FilterExec(_, _: WindowGroupLimitExec)) => true
+        case _ => false
+      })
+
+      // Keep rn while pruning other columns -> single ProjectExec over WindowGroupLimitExec.
+      val keepRn = sql(
+        """
+          |SELECT k, rn FROM (
+          |  SELECT k, ts, tag, row_number() OVER (PARTITION BY k ORDER BY ts) AS rn FROM t_dedup
+          |) WHERE rn = 1
+          |""".stripMargin)
+      checkAnswer(keepRn, Seq(Row("a", 1), Row("b", 1), Row("c", 1)))
+      val keepRnPlan = stripCodegen(stripAQEPlan(keepRn.queryExecution.executedPlan))
+      assert(!exists(keepRnPlan)(_.isInstanceOf[WindowExec]))
+      assert(keepRnPlan match {
+        case ProjectExec(_, _: WindowGroupLimitExec) => true
+        case _ => false
+      })
+    }
+  }
+
+  test("SPARK-61729: top-1 row_number dedup does not cause ANSI compile-time error on " +
+      "unreached compound rn expressions") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      // Empty non-LocalRelation input: 10 / (rn - 1) is never evaluated at runtime.
+      val emptyBase = spark.range(10).select($"id".as("k"), $"id".as("ts")).where($"k" % 2 === 3)
+      val w = Window.partitionBy($"k").orderBy($"ts")
+      val projDf = emptyBase
+        .withColumn("rn", row_number().over(w))
+        .where($"rn" <= 1)
+        .select($"k", (lit(10) / ($"rn" - 1)).as("d"))
+      checkAnswer(projDf, Seq.empty)
+      assert(!exists(projDf.queryExecution.executedPlan)(_.isInstanceOf[WindowExec]))
+
+      // Non-empty input where ts < 0 short-circuits before 10 / (rn - 1) > 0.
+      val nonEmptyBase = spark.range(10).select($"id".as("k"), $"id".as("ts"))
+      val filterDf = nonEmptyBase
+        .withColumn("rn", row_number().over(w))
+        .where($"rn" <= 1 && $"ts" < 0 && (lit(10) / ($"rn" - 1)) > 0)
+        .select($"k")
+      checkAnswer(filterDf, Seq.empty)
+      assert(!exists(filterDf.queryExecution.executedPlan)(_.isInstanceOf[WindowExec]))
+    }
+  }
+
   test("SPARK-42525: collapse two adjacent windows with the same partition/order in subquery") {
     withTempView("t1") {
       Seq((1, 1), (2, 2)).toDF("a", "b").createOrReplaceTempView("t1")
@@ -1884,6 +2205,35 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
       withSQLConf(SQLConf.WINDOW_EXEC_BUFFER_SIZE_SPILL_THRESHOLD.key -> "1") {
         assertSpilled(sparkContext, "select") {
           df.select($"key", sum("value").over(window)).collect()
+        }
+      }
+    }
+  }
+
+  test("a running aggregate keeps a collated STRING value of a spilled row") {
+    // A spilled row is read into a buffer that the next row reuses. b is short on the rows where
+    // a has a value and long on the other rows, so the bytes of b cover the place where the bytes
+    // of a were. The aggregate buffer must keep its own copy of a.
+    val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
+      "IF(id % 7 = 0, concat('a', id), NULL) AS a",
+      "concat(repeat('b', IF(id % 7 = 0, 1, 40)), id) AS b")
+    val collations = Seq("UTF8_BINARY", "UTF8_LCASE", "UNICODE")
+    def lastValues(): DataFrame = input.selectExpr(Seq("id", "b") ++ collations.map { c =>
+      s"last_value(a COLLATE $c) IGNORE NULLS OVER (PARTITION BY p ORDER BY id " +
+        "ROWS UNBOUNDED PRECEDING)"
+    }: _*)
+    // The last row up to this one in its partition with a value.
+    val expected = (0L until 4000L).map { id =>
+      val last = (id to 0L by -2L).find(_ % 7 == 0).map(i => s"a$i").orNull
+      Row(id, "b" * (if (id % 7 == 0) 1 else 40) + id, last, last, last)
+    }
+    Seq(CodegenObjectFactoryMode.FALLBACK, CodegenObjectFactoryMode.NO_CODEGEN).foreach { mode =>
+      withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString,
+          SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "16",
+          SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
+        assertSpilled(sparkContext, s"last_value with collated STRING values, $mode") {
+          checkAnswer(lastValues(), expected)
         }
       }
     }

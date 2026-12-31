@@ -21,6 +21,9 @@ import java.util.Locale
 
 import scala.jdk.CollectionConverters._
 
+import org.antlr.v4.runtime.{CharStreams, Lexer, Token}
+import org.antlr.v4.runtime.atn.LexerATNSimulator
+
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis.{
   ExpressionWithUnresolvedIdentifier,
@@ -822,6 +825,82 @@ class OptionalReferencesParserSuite extends PlanTest {
         new SubstituteParamsParser().substitute("SELECT :x?", Map("x" -> "1"))
       }
       assert(substitutionException.getCondition == "INVALID_QUERY_MIXED_QUERY_PARAMETERS")
+    }
+  }
+
+  test("SPARK-63057: the lexer caches the start states and their edges on first characters") {
+    // ANTLR does not cache the start state of a lexer mode, or an edge into a lexer DFA state, when
+    // a semantic predicate can be reached from that state without consuming another character, and
+    // then every token that goes through it recomputes it, which makes lexing much slower. So a
+    // rule of any mode must not reach a semantic predicate before its second character, and the
+    // lexer sets the type of a QUESTION_WITH_OPTIONAL_REFERENCES token in an action of QUESTION
+    // instead of with a semantic predicate after the `?`. This test checks it for every ASCII
+    // character, the characters that ANTLR caches edges on, in each mode, so it covers every first
+    // character of every rule that ANTLR caches an edge on. It is here because
+    // QUESTION_WITH_OPTIONAL_REFERENCES once broke it. It reads the DFA fields of the ANTLR
+    // runtime.
+    assert(
+      SqlBaseLexer.modeNames.toSeq == Seq("DEFAULT_MODE", "DOLLAR_QUOTED_STRING_MODE"),
+      "A new lexer mode: add an input that enters it to the lexer input below and to the inputs " +
+      "of each character")
+    // Each token of `lexer` with the mode of the lexer before it, the mode that it is lexed in.
+    def tokensWithModes(lexer: SqlBaseLexer): Seq[(Int, Token)] =
+      Iterator.continually((lexer._mode, lexer.nextToken()))
+        .takeWhile(_._2.getType != Token.EOF).toSeq
+    val lexer = new SqlBaseLexer(new UpperCaseCharStream(CharStreams.fromString(
+      "SELECT a?, $$x$$ FROM t WHERE b = ? AND c =? AND f(d?) AND e?b AND g? = h AND (?)")))
+    withOptionalReferences(enabled = true) {
+      AbstractParser.configureLexer(lexer, SQLConf.get)
+    }
+    val tokens = tokensWithModes(lexer)
+    assert(tokens.map(_._1).toSet == SqlBaseLexer.modeNames.indices.toSet)
+    // The first `?` caches the edge on `?` unless an earlier SqlBaseLexer did (the DFAs are
+    // static), so the last `?`s go through the cached edge, and check that such a `?` is still
+    // an optional reference. The characters after the `?`s differ, and both types are followed by
+    // a space and by another character: the action of QUESTION runs when `_input` is already past
+    // the `?`, so the type must not depend on them.
+    val questionTypes = Set(SqlBaseLexer.QUESTION, SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES)
+    assert(tokens.map(_._2.getType).filter(questionTypes.contains) == Seq(
+      SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES,
+      SqlBaseLexer.QUESTION,
+      SqlBaseLexer.QUESTION,
+      SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES,
+      SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES,
+      SqlBaseLexer.QUESTION_WITH_OPTIONAL_REFERENCES,
+      SqlBaseLexer.QUESTION))
+    val dfas = lexer.getInterpreter.decisionToDFA
+    SqlBaseLexer.modeNames.indices.foreach { mode =>
+      assert(dfas(mode).s0 != null,
+        s"The start state of ${SqlBaseLexer.modeNames(mode)} is not cached: can a rule of the " +
+        "mode reach a semantic predicate before it consumes a character?")
+    }
+    // Every ASCII character at the start of a token of each mode, as the lexer sees it (upper
+    // cased): the input, the index of the token and the mode that it is lexed in.
+    def inputsOf(c: Char): Seq[(String, Int, Int)] = Seq(
+      (s"$c", 0, Lexer.DEFAULT_MODE),
+      (s"$$$$$c$$$$", 2, SqlBaseLexer.DOLLAR_QUOTED_STRING_MODE))
+    assert(inputsOf(' ').map(_._3).toSet == SqlBaseLexer.modeNames.indices.toSet)
+    (LexerATNSimulator.MIN_DFA_EDGE to LexerATNSimulator.MAX_DFA_EDGE).foreach { code =>
+      val name = s"character $code (${Character.getName(code)})"
+      inputsOf(code.toChar).foreach { case (text, index, mode) =>
+        val input = new UpperCaseCharStream(CharStreams.fromString(text))
+        val charLexer = new SqlBaseLexer(input)
+        charLexer.removeErrorListeners()
+        val lexedMode = tokensWithModes(charLexer).collectFirst {
+          case (lexedMode, token) if token.getStartIndex == index => lexedMode
+        }
+        val modeName = SqlBaseLexer.modeNames(mode)
+        assert(lexedMode.contains(mode), s"The token at $index of the input of the $name is " +
+          s"lexed in ${lexedMode.map(SqlBaseLexer.modeNames(_))}, not in $modeName")
+        input.seek(index)
+        val seen = input.LA(1)
+        val seenName = if (seen == code) "" else s", seen as character $seen,"
+        val edges = dfas(mode).s0.edges
+        assert(edges != null, s"No edge of the start state of $modeName is cached")
+        assert(edges(seen - LexerATNSimulator.MIN_DFA_EDGE) != null,
+          s"The edge of the start state of $modeName on the $name$seenName is not cached: can " +
+          "a rule that can start with it reach a semantic predicate right after it?")
+      }
     }
   }
 }

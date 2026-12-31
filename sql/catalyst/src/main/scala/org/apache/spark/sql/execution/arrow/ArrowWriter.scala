@@ -103,7 +103,7 @@ object ArrowWriter {
         val keyWriter = createFieldWriter(structVector.getChild(MapVector.KEY_NAME))
         val valueWriter = createFieldWriter(structVector.getChild(MapVector.VALUE_NAME))
         new MapWriter(vector, structVector, keyWriter, valueWriter)
-      case (StructType(_), vector: StructVector) =>
+      case (StructLike(_), vector: StructVector) =>
         val children = (0 until vector.size()).map { ordinal =>
           createFieldWriter(vector.getChildByOrdinal(ordinal))
         }
@@ -366,6 +366,16 @@ private[arrow] class LargeStringWriter(
     // todo: for off-heap UTF8String, how to pass in to arrow without copy?
     valueVector.setSafe(count, utf8ByteBuffer, utf8ByteBuffer.position(), utf8.numBytes())
   }
+}
+
+private[sql] class UuidWriter(
+    val valueVector: ValueVector,
+    storage: FixedSizeBinaryVector) extends ArrowFieldWriter {
+
+  override def setNull(): Unit = storage.setNull(count)
+
+  override def setValue(input: SpecializedGetters, ordinal: Int): Unit =
+    storage.setSafe(count, input.getBinary(ordinal))
 }
 
 private[arrow] class BinaryWriter(

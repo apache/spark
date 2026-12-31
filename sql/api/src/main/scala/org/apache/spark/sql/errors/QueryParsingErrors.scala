@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
 import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.catalyst.util.SparkParserUtils
+import org.apache.spark.sql.types.DataType
 
 /**
  * Object for grouping all error messages of the query parsing. Currently it includes all
@@ -275,6 +276,15 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
       ctx)
   }
 
+  def orderByInArgumentsAndWithinGroupError(
+      funcName: String,
+      ctx: FunctionCallContext): Throwable = {
+    new ParseException(
+      errorClass = "INVALID_SQL_SYNTAX.ORDER_BY_IN_ARGUMENTS_AND_WITHIN_GROUP",
+      messageParameters = Map("funcName" -> toSQLId(funcName)),
+      ctx)
+  }
+
   def repetitiveWindowDefinitionError(name: String, ctx: WindowClauseContext): Throwable = {
     new ParseException(
       errorClass = "INVALID_SQL_SYNTAX.REPETITIVE_WINDOW_DEFINITION",
@@ -434,7 +444,20 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
       minValue: BigDecimal,
       maxValue: BigDecimal,
       typeName: String,
-      ctx: NumberContext): Throwable = {
+      ctx: NumberContext): Throwable =
+    invalidNumericLiteralRangeError(
+      rawStrippedQualifier,
+      minValue,
+      maxValue,
+      typeName,
+      ctx: ParserRuleContext)
+
+  def invalidNumericLiteralRangeError(
+      rawStrippedQualifier: String,
+      minValue: BigDecimal,
+      maxValue: BigDecimal,
+      typeName: String,
+      ctx: ParserRuleContext): Throwable = {
     new ParseException(
       errorClass = "INVALID_NUMERIC_LITERAL_RANGE",
       messageParameters = Map(
@@ -492,6 +515,10 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
       errorClass = "UNSUPPORTED_DATATYPE",
       messageParameters = Map("typeName" -> toSQLType(dataType)),
       ctx)
+  }
+
+  def unsupportedUuidTypeError(ctx: PrimitiveDataTypeContext): Throwable = {
+    new ParseException(errorClass = "UNSUPPORTED_UUID_TYPE", messageParameters = Map.empty, ctx)
   }
 
   def charVarcharTypeMissingLengthError(
@@ -918,6 +945,16 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
     new ParseException(
       errorClass = "INVALID_SQL_SYNTAX.INVALID_TABLE_VALUED_FUNC_NAME",
       messageParameters = Map("funcName" -> toSQLId(name)),
+      ctx)
+  }
+
+  def castModifierWithoutObjectError(
+      modifier: String,
+      targetType: DataType,
+      ctx: ParserRuleContext): Throwable = {
+    new ParseException(
+      errorClass = "INVALID_SQL_SYNTAX.CAST_MODIFIER_WITHOUT_OBJECT",
+      messageParameters = Map("modifier" -> modifier, "targetType" -> toSQLType(targetType)),
       ctx)
   }
 

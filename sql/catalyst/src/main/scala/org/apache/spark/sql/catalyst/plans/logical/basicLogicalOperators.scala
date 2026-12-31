@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable
 import org.apache.spark.sql.catalyst.catalog.CatalogTable.VIEW_STORING_ANALYZED_PLAN
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, TypedImperativeAggregate}
-import org.apache.spark.sql.catalyst.parser.{CatalystSqlParser, ParseException}
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning, ShufflePartitionIdPassThrough, SinglePartition}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
@@ -125,9 +125,21 @@ object Project {
   val hiddenOutputTag: TreeNodeTag[Seq[Attribute]] = TreeNodeTag[Seq[Attribute]]("hidden_output")
 
   def matchSchema(plan: LogicalPlan, schema: StructType, conf: SQLConf): Project = {
+    matchSchema(plan, schema, conf, allowTimePrecisionNarrowing = false)
+  }
+
+  private[sql] def matchSchema(
+      plan: LogicalPlan,
+      schema: StructType,
+      conf: SQLConf,
+      allowTimePrecisionNarrowing: Boolean): Project = {
     assert(plan.resolved)
-    val projectList =
-      reorderFields(plan.output.map(a => (a.name, a)), schema.fields.toImmutableArraySeq, Nil, conf)
+    val projectList = reorderFields(
+      plan.output.map(a => (a.name, a)),
+      schema.fields.toImmutableArraySeq,
+      Nil,
+      conf,
+      allowTimePrecisionNarrowing)
     Project(projectList, plan)
   }
 
@@ -136,7 +148,8 @@ object Project {
       columnPath: Seq[String],
       dt: DataType,
       nullable: Boolean,
-      conf: SQLConf): Expression = {
+      conf: SQLConf,
+      allowTimePrecisionNarrowing: Boolean): Expression = {
     if (col.nullable && !nullable) {
       throw QueryCompilationErrors.nullableColumnOrFieldError(columnPath)
     }
@@ -152,7 +165,8 @@ object Project {
           }.toImmutableArraySeq,
           expected.fields.toImmutableArraySeq,
           columnPath,
-          conf)
+          conf,
+          allowTimePrecisionNarrowing)
         if (col.nullable) {
           If(IsNull(col), Literal(null, dt), CreateStruct(newFields))
         } else {
@@ -165,7 +179,8 @@ object Project {
         }
         val param = NamedLambdaVariable("x", et, containsNull)
         val reconciledElement = reconcileColumnType(
-          param, columnPath :+ "element", expected.elementType, expected.containsNull, conf)
+          param, columnPath :+ "element", expected.elementType,
+          expected.containsNull, conf, allowTimePrecisionNarrowing)
         val func = LambdaFunction(reconciledElement, Seq(param))
         ArrayTransform(col, func)
 
@@ -176,14 +191,23 @@ object Project {
         val keyParam = NamedLambdaVariable("key", kt, nullable = false)
         val valueParam = NamedLambdaVariable("value", vt, valueContainsNull)
         val reconciledKey = reconcileColumnType(
-          keyParam, columnPath :+ "key", expected.keyType, false, conf)
+          keyParam, columnPath :+ "key", expected.keyType, false, conf, allowTimePrecisionNarrowing)
         val reconciledValue = reconcileColumnType(
-          valueParam, columnPath :+ "value", expected.valueType, expected.valueContainsNull, conf)
+          valueParam, columnPath :+ "value", expected.valueType,
+          expected.valueContainsNull, conf, allowTimePrecisionNarrowing)
         val keyFunc = LambdaFunction(reconciledKey, Seq(keyParam))
         val valueFunc = LambdaFunction(reconciledValue, Seq(valueParam))
         val newKeys = ArrayTransform(MapKeys(col), keyFunc)
         val newValues = ArrayTransform(MapValues(col), valueFunc)
         MapFromArrays(newKeys, newValues)
+
+      case (from: TimeType, to: TimeType)
+          if allowTimePrecisionNarrowing && from.precision > to.precision =>
+        storeAssignCast(col, from, to, conf)
+
+      case (from: SqlObjectType, to: SqlObjectType)
+          if UpCastRule.onlyWidensNullability(from, to) =>
+        storeAssignCast(col, from, addFieldMetadata(from, to), conf)
 
       case (other, target) =>
         if (other == target) {
@@ -193,6 +217,28 @@ object Project {
         } else {
           throw QueryCompilationErrors.invalidColumnOrFieldDataTypeError(columnPath, other, target)
         }
+    }
+  }
+
+  /**
+   * Returns `to` with the metadata of the fields of `from` that `to` does not overwrite, like
+   * `createNewColumn` does for a column. The two types differ only in metadata and nullability.
+   */
+  private def addFieldMetadata(from: DataType, to: DataType): DataType = {
+    def addToFields(from: Array[StructField], to: Array[StructField]): Array[StructField] =
+      from.zip(to).map { case (f, t) =>
+        val metadata =
+          new MetadataBuilder().withMetadata(f.metadata).withMetadata(t.metadata).build()
+        t.copy(dataType = addFieldMetadata(f.dataType, t.dataType), metadata = metadata)
+      }
+    (from, to) match {
+      case (SqlObjectType(f), SqlObjectType(t)) => SqlObjectType(addToFields(f, t))
+      case (StructType(f), StructType(t)) => StructType(addToFields(f, t))
+      case (ArrayType(f, _), ArrayType(t, containsNull)) =>
+        ArrayType(addFieldMetadata(f, t), containsNull)
+      case (MapType(fk, fv, _), MapType(tk, tv, valueContainsNull)) =>
+        MapType(addFieldMetadata(fk, tk), addFieldMetadata(fv, tv), valueContainsNull)
+      case _ => to
     }
   }
 
@@ -231,7 +277,8 @@ object Project {
       fields: Seq[(String, Expression)],
       expected: Seq[StructField],
       columnPath: Seq[String],
-      conf: SQLConf): Seq[NamedExpression] = {
+      conf: SQLConf,
+      allowTimePrecisionNarrowing: Boolean): Seq[NamedExpression] = {
     expected.map { f =>
       val matched = fields.filter(field => conf.resolver(field._1, f.name))
       if (matched.isEmpty) {
@@ -262,7 +309,7 @@ object Project {
 
         val newColumnPath = columnPath :+ matched.head._1
         val newColumnExpr = reconcileColumnType(
-          columnExpr, newColumnPath, f.dataType, f.nullable, conf)
+          columnExpr, newColumnPath, f.dataType, f.nullable, conf, allowTimePrecisionNarrowing)
         createNewColumn(newColumnExpr, f.name, f.metadata, originalMetadata)
       }
     }
@@ -318,6 +365,11 @@ case class DataFrameDropColumns(dropList: Seq[Expression], child: LogicalPlan) e
  *                             only in the exploded data and not in the original array. before this
  *                             optimization the array got duplicated for each of its elements,
  *                             causing O(n^^2) memory consumption. (see [SPARK-21657])
+ *                             The analyzer sets it for the Generate of GAP FILL, whose generator
+ *                             is `GapFillRows`, so that only the PARTITION BY columns pass
+ *                             through: each row that GAP FILL adds is joined with the passed
+ *                             columns of the input row it is made from. A rule that recomputes it
+ *                             must still pass only the PARTITION BY columns through.
  * @param outer when true, each input row will be output at least once, even if the output of the
  *              given `generator` is empty.
  * @param qualifier Qualifier for the attributes of generator(UDTF)
@@ -394,7 +446,20 @@ case class Filter(condition: Expression, child: LogicalPlan)
     copy(child = newChild)
 }
 
-abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends BinaryNode {
+/** An operator whose children have the same number of columns, with a common type for each. */
+trait SetOperationLike extends LogicalPlan {
+  /**
+   * Whether a column of the first child contains an OBJECT. The analyzer visits these operators
+   * many times, so it tests this flag before it compares the types of all columns for the casts
+   * that only OBJECTs need. It needs to be evaluated after `childrenResolved`.
+   */
+  lazy val hasObjectColumn: Boolean = children.headOption.exists { child =>
+    child.output.exists(_.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+  }
+}
+
+abstract class SetOperation(left: LogicalPlan, right: LogicalPlan)
+  extends BinaryNode with SetOperationLike {
 
   def duplicateResolved: Boolean = left.outputSet.intersect(right.outputSet).isEmpty
 
@@ -408,16 +473,38 @@ abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends Binar
     })
   }
 
+  /**
+   * Whether type coercion has to cast a column that is several times in the output, because the
+   * nullability of OBJECT attributes differs. The cast replaces one attribute by several, so the
+   * analyzer adds it before it resolves the parents. This is not part of `resolved`: a rule that
+   * runs after type coercion can change the nullability of an attribute on one side only.
+   */
+  def castsDuplicateColumn: Boolean = hasObjectColumn &&
+      left.outputSet.size < left.output.size && {
+    val ids = left.output.map(_.exprId)
+    val duplicates = ids.diff(ids.distinct).toSet
+    left.output.zip(right.output).exists { case (l, r) =>
+      duplicates.contains(l.exprId) && Union.needsNullabilityCast(l.dataType, r.dataType)
+    }
+  }
+
   override lazy val resolved: Boolean =
     childrenResolved &&
       left.output.length == right.output.length &&
       left.output.zip(right.output).forall { case (l, r) =>
-        DataTypeUtils.sameType(l.dataType, r.dataType)
+        SetOperation.areTypesCompatible(l.dataType, r.dataType)
       } && duplicateResolved
 }
 
 object SetOperation {
   def unapply(p: SetOperation): Option[(LogicalPlan, LogicalPlan)] = Some((p.left, p.right))
+
+  /**
+   * Whether the columns of the two children can have these types. The nullability of OBJECT
+   * attributes can differ, see [[Union.areTypesCompatible]].
+   */
+  def areTypesCompatible(left: DataType, right: DataType): Boolean =
+    DataTypeUtils.sameTypeAsNullable(left, right)
 }
 
 case class Intersect(
@@ -508,6 +595,24 @@ object Union {
   def apply(left: LogicalPlan, right: LogicalPlan): Union = {
     Union (left :: right :: Nil)
   }
+
+  /**
+   * Whether the columns of two children can have these types. The nullability of OBJECT attributes
+   * can differ: the analyzer casts such columns to a common type, but the optimizer can make an
+   * attribute of only one child NOT NULL.
+   */
+  def areTypesCompatible(left: DataType, right: DataType): Boolean =
+    DataTypeUtils.equalsStructurallyAsNullable(left, right)
+
+  /**
+   * Whether two columns with compatible types need casts because the nullability of OBJECT
+   * attributes differs. The operator would be resolved without them, but the optimizer moves
+   * expressions into the children of a union, and these expressions were analyzed for a column of
+   * the common type.
+   */
+  def needsNullabilityCast(left: DataType, right: DataType): Boolean =
+    !DataType.equalsStructurally(left, right, ignoreNullability = true) &&
+      areTypesCompatible(left, right)
 
   // updating nullability to make all the children consistent
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
@@ -661,7 +766,7 @@ object Union {
     } else {
       val parsed = declared.map { t =>
         parsedTypes.getOrElseUpdate(t, try {
-          Some(CatalystSqlParser.parseDataType(t))
+          Some(CharVarcharUtils.parseRawType(t))
         } catch {
           // catalogString leaves struct field names unquoted, so names with special characters
           // (for example `a.b`) cannot be parsed back.
@@ -673,8 +778,9 @@ object Union {
       }
     }
     widest.filter { wider =>
+      // `equalsIgnoreNullability` does not ignore the nullability of OBJECT attributes.
       DataType.equalsIgnoreNullability(
-        CharVarcharUtils.replaceCharVarcharWithString(wider), outputType)
+        CharVarcharUtils.replaceCharVarcharWithString(wider).asNullable, outputType.asNullable)
     }
   }
 
@@ -713,7 +819,7 @@ object Union {
  * the recursive CTE. One notable difference between two is that Union may have more than two
  * children while UnionLoop strictly has two (anchor and recursion).
  */
-abstract class UnionBase extends LogicalPlan {
+abstract class UnionBase extends SetOperationLike {
   override def output: Seq[Attribute] = {
     if (conf.getConf(SQLConf.LAZY_SET_OPERATOR_OUTPUT)) {
       lazyOutput
@@ -776,8 +882,15 @@ abstract class UnionBase extends LogicalPlan {
   def allChildrenCompatible: Boolean = childrenResolved && children.tail.forall { child =>
     child.output.length == children.head.output.length &&
       child.output.zip(children.head.output).forall {
-        case (l, r) => DataType.equalsStructurally(l.dataType, r.dataType, true)
+        case (l, r) => Union.areTypesCompatible(l.dataType, r.dataType)
       }
+  }
+
+  /** Whether columns of compatible children need casts, see [[Union.needsNullabilityCast]]. */
+  def needsNullabilityCasts: Boolean = children.tail.exists { child =>
+    child.output.zip(children.head.output).exists {
+      case (l, r) => Union.needsNullabilityCast(l.dataType, r.dataType)
+    }
   }
 }
 
@@ -886,6 +999,17 @@ case class Union(
   private def duplicatesResolvedPerBranch: Boolean =
     children.forall(child => child.outputSet.size == child.output.size)
 
+  /**
+   * Whether a child must not have the same attribute more than once in its output. With
+   * `unionIsResolvedWhenDuplicatesPerChildResolved` off, this is only so for a union with an
+   * OBJECT: it can need casts although the types are compatible, and a parent that is resolved
+   * before them would read one column for all duplicates. It does not depend on whether there are
+   * casts, as the optimizer can change the nullability of OBJECT attributes. It needs to be
+   * evaluated after `childrenResolved`.
+   */
+  def requiresDistinctColumns: Boolean =
+    conf.unionIsResolvedWhenDuplicatesPerChildResolved || hasObjectColumn
+
   def duplicatesResolvedBetweenBranches: Boolean = {
     children.map(_.outputSet.size).sum ==
       AttributeSet.fromAttributeSets(children.map(_.outputSet)).size
@@ -896,7 +1020,7 @@ case class Union(
     !(byName || allowMissingCol) &&
     childrenResolved &&
     allChildrenCompatible &&
-    (!conf.unionIsResolvedWhenDuplicatesPerChildResolved || duplicatesResolvedPerBranch)
+    (!requiresDistinctColumns || duplicatesResolvedPerBranch)
   }
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[LogicalPlan]): Union =
@@ -3074,7 +3198,11 @@ object AsOfJoin extends PredicateHelper {
     val residuals =
       new scala.collection.mutable.ArrayBuffer[Expression]()
 
+    def cannotBeKeys(l: Expression, r: Expression): Boolean =
+      l.resolved && r.resolved && !TypeUtils.canBeJoinKeys(l.dataType, r.dataType)
     splitConjunctivePredicates(condition).foreach {
+      case e @ EqualTo(l, r) if cannotBeKeys(l, r) =>
+        residuals += e
       case EqualTo(l, r)
           if l.references.subsetOf(left.outputSet) &&
             r.references.subsetOf(right.outputSet) =>
@@ -3478,7 +3606,10 @@ object AsOfJoin extends PredicateHelper {
 
     def isValidOperandType(dataType: DataType): Boolean = RowOrdering.isOrderable(dataType)
 
-    /** Whether the `>=` this join builds can compare the two operands. */
+    /**
+     * Whether the `>=` this join builds can compare the two operands. OBJECT operands need the
+     * same type here, although `>=` also compares OBJECTs whose attribute types differ.
+     */
     def areOperandsCompatible(leftType: DataType, rightType: DataType): Boolean = {
       if (!isValidOperandType(leftType) || !isValidOperandType(rightType)) {
         false
@@ -3487,8 +3618,20 @@ object AsOfJoin extends PredicateHelper {
       } else if (isExactlyOneStringPair(leftType, rightType)) {
         stringComparisonCommonType(leftType, rightType).isDefined
       } else {
-        TypeCoercion.findWiderTypeForTwo(leftType, rightType).isDefined
+        haveSameObjects(leftType, rightType) &&
+          TypeCoercion.findWiderTypeForTwo(leftType, rightType).isDefined
       }
+    }
+
+    /** Whether the types agree in their OBJECTs, which the join does not cast to a common type. */
+    private def haveSameObjects(
+        left: DataType,
+        right: DataType): Boolean = (left, right) match {
+      case (_: SqlObjectType, _: SqlObjectType) => DataType.equalsIgnoreFieldMetadata(left, right)
+      case (ArrayType(l, _), ArrayType(r, _)) => haveSameObjects(l, r)
+      case (StructType(l), StructType(r)) =>
+        l.zip(r).forall { case (lf, rf) => haveSameObjects(lf.dataType, rf.dataType) }
+      case _ => true
     }
 
     /** True when either operand is a STRUCT or ARRAY. */
@@ -3550,7 +3693,7 @@ object AsOfJoin extends PredicateHelper {
     /** Tightest common type (ANSI-aware), the only widening a comparison does. */
     def tightestCommonType(left: DataType, right: DataType): Option[DataType] = {
       val coercion = if (SQLConf.get.ansiEnabled) AnsiTypeCoercion else TypeCoercion
-      coercion.findTightestCommonType(left, right)
+      coercion.findTightestCommonType(left, right).filter(_ => haveSameObjects(left, right))
     }
   }
 

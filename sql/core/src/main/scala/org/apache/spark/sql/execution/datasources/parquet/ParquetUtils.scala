@@ -41,12 +41,14 @@ import org.apache.spark.sql.catalyst.expressions.JoinedRow
 import org.apache.spark.sql.catalyst.expressions.variant.VariantExpressionEvalUtils
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.RebaseSpec
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Count, CountStar, Max, Min}
-import org.apache.spark.sql.execution.datasources.{AggregatePushDownUtils, DataSourceUtils, OutputWriter, OutputWriterFactory, SupportsArchiveFormat}
+import org.apache.spark.sql.execution.datasources.{AggregatePushDownUtils, DataSourceUtils, OutputWriter, OutputWriterFactory}
 import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeOps
 import org.apache.spark.sql.execution.datasources.v2.V2ColumnUtils
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.internal.SQLConf.PARQUET_AGGREGATE_PUSHDOWN_ENABLED
-import org.apache.spark.sql.types.{ArrayType, AtomicType, DataType, MapType, NullType, StructField, StructType, UserDefinedType, VariantType}
+import org.apache.spark.sql.types.{
+  ArrayType, AtomicType, DataType, MapType, NullType, StructField, StructLike, StructType,
+  UserDefinedType, VariantType}
 import org.apache.spark.util.ArrayImplicits._
 
 object ParquetUtils extends Logging {
@@ -54,16 +56,8 @@ object ParquetUtils extends Logging {
   def inferSchema(
       sparkSession: SparkSession,
       parameters: Map[String, String],
-      files: Seq[FileStatus],
-      supportsArchiveScan: Boolean): Option[StructType] = {
+      files: Seq[FileStatus]): Option[StructType] = {
     val parquetOptions = new ParquetOptions(parameters, sparkSession.sessionState.conf)
-    val hasArchive = parquetOptions.archiveFormatEnabled &&
-      files.exists(f => SupportsArchiveFormat.isArchivePath(f.getPath))
-    if (hasArchive && !supportsArchiveScan) {
-      // The caller's scan cannot read archives (e.g. DSv2), so refuse rather than let it
-      // mis-read raw archive bytes as Parquet.
-      return None
-    }
 
     // Should we merge schemas from all Parquet part-files?
     val shouldMergeSchemas = parquetOptions.mergeSchema
@@ -181,8 +175,8 @@ object ParquetUtils extends Logging {
   def hasFieldIds(schema: StructType): Boolean = {
     def recursiveCheck(schema: DataType): Boolean = {
       schema match {
-        case st: StructType =>
-          st.exists(field => hasFieldId(field) || recursiveCheck(field.dataType))
+        case StructLike(fields) =>
+          fields.exists(field => hasFieldId(field) || recursiveCheck(field.dataType))
 
         case at: ArrayType => recursiveCheck(at.elementType)
 
@@ -242,9 +236,9 @@ object ParquetUtils extends Logging {
       sqlConf.parquetVectorizedReaderNestedColumnEnabled &&
         isBatchReadSupported(sqlConf, mt.keyType) &&
         isBatchReadSupported(sqlConf, mt.valueType)
-    case st: StructType =>
+    case StructLike(fields) =>
       sqlConf.parquetVectorizedReaderNestedColumnEnabled &&
-        st.fields.forall(f => isBatchReadSupported(sqlConf, f.dataType))
+        fields.forall(f => isBatchReadSupported(sqlConf, f.dataType))
     case udt: UserDefinedType[_] =>
       isBatchReadSupported(sqlConf, udt.sqlType)
     case _ =>
@@ -286,7 +280,7 @@ object ParquetUtils extends Logging {
     val converter = new ParquetRowConverter(
       schemaConverter,
       parquetSchema,
-      schemaWithoutGroupBy,
+      schemaWithoutGroupBy.fields,
       None,
       datetimeRebaseSpec,
       RebaseSpec(LegacyBehaviorPolicy.CORRECTED),

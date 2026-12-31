@@ -237,4 +237,27 @@ object UnsafeRowUtils {
       !st.supportsBinaryEquality
     case _ => false
   }
+
+  /**
+   * Whether equal values of `dataType` are stored alike: no `FLOAT` or `DOUBLE`, where `-0.0` and
+   * `0.0` are equal, and no string whose collation does not compare by binary equality (the test
+   * of `isBinaryStable`), at any depth (`existsRecursively`: a struct's fields, an array's or a
+   * vector's elements, a map's keys and values), a UDT's underlying type included.
+   */
+  def equalValuesStoredAlike(dataType: DataType): Boolean = !dataType.existsRecursively {
+    case udt: UserDefinedType[_] => !equalValuesStoredAlike(udt.sqlType)
+    case FloatType | DoubleType => true
+    case st: StringType => !st.supportsBinaryEquality
+    case _ => false
+  }
+
+  /**
+   * Whether a window can compare partition keys of `dataType` by their bytes. The optimizer
+   * normalizes a `FLOAT` or `DOUBLE` in such a key (`NormalizeFloatingNumbers`), but not in a UDT.
+   */
+  def isBinaryStableWindowKey(dataType: DataType): Boolean = !dataType.existsRecursively {
+    case udt: UserDefinedType[_] => !equalValuesStoredAlike(udt.sqlType)
+    case st: StringType => !st.supportsBinaryEquality
+    case _ => false
+  }
 }

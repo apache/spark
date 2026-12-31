@@ -27,7 +27,8 @@ import com.fasterxml.jackson.databind.util.Converter
 
 import org.apache.spark.annotation.DeveloperApi
 import org.apache.spark.scheduler._
-import org.apache.spark.sql.execution.{QueryExecution, SparkPlanInfo}
+import org.apache.spark.sql.execution.{QueryExecution, SparkPlan, SparkPlanInfo}
+import org.apache.spark.sql.execution.exchange.PipelinedShuffleResultExec
 
 @DeveloperApi
 case class SparkListenerSQLAdaptiveExecutionUpdate(
@@ -87,6 +88,9 @@ case class SparkListenerSQLExecutionEnd(
 
   // The `QueryExecution` instance that represents the SQL execution
   @JsonIgnore private[sql] var qe: QueryExecution = null
+
+  // Preserve the action's physical plan for asynchronous QueryExecutionListener callbacks.
+  @JsonIgnore private[sql] var pipelinedPlan: Option[(PipelinedShuffleResultExec, SparkPlan)] = None
 
   // The exception object that caused this execution to fail. None if the execution doesn't fail.
   @JsonIgnore private[sql] var executionFailure: Option[Throwable] = None

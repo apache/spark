@@ -17,8 +17,14 @@
 
 package org.apache.spark.sql.connector
 
+import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions.InSubquery
+import org.apache.spark.sql.catalyst.planning.DeltaBasedRowLevelOperation
+import org.apache.spark.sql.catalyst.trees.TreePattern.DYNAMIC_PRUNING_EXPRESSION
+import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
+import org.apache.spark.sql.connector.read.LocalScan
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.tags.DataSourceV2Test
@@ -180,6 +186,80 @@ class DeltaBasedUpdateTableSuite extends DeltaBasedUpdateTableSuiteBase {
   test("update runtime group filtering (AQE disabled)") {
     withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
       checkUpdateRuntimeGroupFiltering()
+    }
+  }
+
+  gridTest("SPARK-62532: an unconditional whole-row delta UPDATE can pad in its scan")(
+      Seq((false, true), (true, true), (true, false))) { case (inScan, noMetadata) =>
+    withCharReadPadding(inScan) {
+      sql(s"""CREATE TABLE $tableNameAsString (pk INT NOT NULL, dep CHAR(3))
+             |PARTITIONED BY (dep)
+             |TBLPROPERTIES ('supports-deltas'='true', 'no-metadata'='$noMetadata')
+             |""".stripMargin)
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"INSERT INTO $tableNameAsString VALUES (1, 'hr')")
+      }
+      withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(s"UPDATE $tableNameAsString SET pk = pk, dep = dep")
+        }
+        val targetModes = qe.analyzed.collect {
+          case DeltaBasedRowLevelOperation(_, _, _, r: DataSourceV2Relation) =>
+            r.charVarcharReadMode
+        }
+        assert(targetModes == Seq(Option.when(inScan)(CharVarcharReadMode.Padding)), qe.analyzed)
+
+        // The metadata layout preserves _partition but projects NULL for index on UPDATE,
+        // so the read projection must pad dep even though all data assignments are identities.
+        val modes = collect(qe.executedPlan) {
+          case s: BatchScanExec => s.charVarcharReadNormalization.map(_.mode)
+        }
+        assert(modes == Seq(Option.when(inScan && noMetadata)(CharVarcharReadMode.Padding)),
+          qe.executedPlan)
+      }
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"), Row(1, "hr "))
+      }
+    }
+  }
+
+  gridTest("SPARK-62532: a local row-level read filters on the stored CHAR group key")(
+      Seq(false, true)) { inScan =>
+    withCharReadPadding(inScan) {
+      sql(s"""CREATE TABLE $tableNameAsString (pk INT NOT NULL, id INT, dep CHAR(3))
+             |PARTITIONED BY (dep)
+             |TBLPROPERTIES ('supports-deltas'='true', 'use-local-row-level-scan'='true')
+             |""".stripMargin)
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"INSERT INTO $tableNameAsString VALUES (1, 0, 'hr'), (2, 0, 'it')")
+      }
+
+      withSQLConf(
+          SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true",
+          SQLConf.RUNTIME_ROW_LEVEL_OPERATION_GROUP_FILTER_ENABLED.key -> "true") {
+        val Seq(qe) = withQueryExecutionsCaptured(spark) {
+          sql(s"UPDATE $tableNameAsString SET pk = pk, id = length(dep), dep = dep WHERE pk = 1")
+        }
+        val target = qe.analyzed.collectFirst {
+          case DeltaBasedRowLevelOperation(_, _, Some(_), r: DataSourceV2Relation) => r
+        }.getOrElse(fail(s"expected an analyzed delta target: ${qe.analyzed}"))
+        assert(target.charVarcharReadMode == Option.when(inScan)(CharVarcharReadMode.Padding))
+        val plan = qe.optimizedPlan
+        val read = plan.collectFirst {
+          case DeltaBasedRowLevelOperation(_, _, Some(_), r: DataSourceV2ScanRelation)
+              if r.scan.isInstanceOf[LocalScan] => r
+        }.getOrElse(fail(s"expected a delta group condition and local scan: $plan"))
+        // The UPDATE is not a direct read: its projection, not the local scan, pads the key.
+        assert(read.relation.charVarcharReadMode.isEmpty)
+        assert(read.runtimeFilterAttrs.map(_.name).toSet == Set("dep"))
+        assert(plan.containsPattern(DYNAMIC_PRUNING_EXPRESSION), plan)
+      }
+
+      // The matching stored key is 'hr', but the UPDATE reads 'hr '.
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        checkAnswer(sql(s"SELECT * FROM $tableNameAsString"),
+          Seq(Row(1, 3, "hr "), Row(2, 0, "it")))
+      }
     }
   }
 

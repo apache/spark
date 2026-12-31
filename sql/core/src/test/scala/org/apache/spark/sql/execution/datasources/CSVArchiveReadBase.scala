@@ -26,7 +26,7 @@ import org.apache.hadoop.fs.{FSDataInputStream, Path, RawLocalFileSystem}
 import org.apache.hadoop.security.AccessControlException
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{StringType, StructType}
 
@@ -52,11 +52,10 @@ trait CSVArchiveReadBase extends ArchiveReadSuiteBase {
   override protected def multiLineInferenceOptions: Option[Map[String, String]] =
     Some(Map("multiLine" -> "true"))
 
-  // CSV infers its schema from row content (supportsSchemaInference defaults true); inference is
-  // triggered by the `inferSchema` option. CSV is positional/header-keyed and cannot represent
-  // nested types, so it opts out of the schema-merge and complex-type tests.
   override protected def inferenceOptions: Map[String, String] = Map("inferSchema" -> "true")
 
+  // CSV is positional and cannot represent nested types, so it opts out of the complex-type and
+  // schema-merge tests.
   override protected def supportsComplexTypes: Boolean = false
 
   override protected def supportsSchemaMerge: Boolean = false
@@ -99,10 +98,8 @@ trait CSVArchiveReadBase extends ArchiveReadSuiteBase {
   }
 
   test("CSV: inference uses the same record model as the scan (quoted embedded newline)") {
-    // In default (non-multiLine) mode the scan reads line by line, so a quoted field containing a
-    // newline is split across rows; inference must tokenize the archived entry the same way, so it
-    // infers the same schema as that entry read as a loose file (rather than parsing the entry as
-    // one continuous stream and disagreeing with the read).
+    // The default scan reads line by line, so a quoted field containing a newline splits across
+    // rows; inference must tokenize the entry the same way.
     val entry = csvEntry("a,b", "\"x\ny\",2")
     withArchiveFile() { archive =>
       writeArchive(archive, Seq(entryName(0) -> entry))
@@ -121,8 +118,7 @@ trait CSVArchiveReadBase extends ArchiveReadSuiteBase {
 
   test("CSV: archive inference under multiLine matches the scan (quoted embedded newline)") {
     // Under multiLine the scan reads each entry as one stream, so a quoted embedded newline is one
-    // record; inference dispatches to the same stream model and agrees with that entry read as a
-    // loose multiLine file. Pins the multiLine branch of the per-mode tokenization dispatch.
+    // record; inference must agree.
     val entry = csvEntry("a,b", "\"x\ny\",2")
     withArchiveFile() { archive =>
       writeArchive(archive, Seq(entryName(0) -> entry))
@@ -139,20 +135,13 @@ trait CSVArchiveReadBase extends ArchiveReadSuiteBase {
     }
   }
 
-  test("CSV: the DSv2 path refuses to infer a schema for an archive (UNABLE_TO_INFER_SCHEMA)") {
-    // Forcing csv off the V1 source list routes the archive read through the DSv2 CSVTable, which
-    // cannot read archives and must fail with UNABLE_TO_INFER_SCHEMA, not parse raw bytes.
+  test("SPARK-62907: the DSv2 CSV source rejects an archive read with the " +
+      "singleVariantColumn option") {
+    // Like a given schema, the option makes the VARIANT schema without reading any file.
     withArchiveFile() { archive =>
       writeArchive(archive, Seq(entryName(0) -> encodeFile(sampleDf((1, "Alice"), (2, "Bob")))))
-      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> "") {
-        val e = intercept[AnalysisException] {
-          spark.read.options(readOptions).option("inferSchema", "true")
-            .format(format).load(archive.getCanonicalPath)
-        }
-        assert(e.getCondition == "UNABLE_TO_INFER_SCHEMA",
-          s"expected UNABLE_TO_INFER_SCHEMA on the DSv2 path, " +
-            s"got ${e.getCondition}: ${e.getMessage}")
-      }
+      checkArchiveRejectedByDataSourceV2(
+        spark.read.options(readOptions).option("singleVariantColumn", "v"), archive, archive)
     }
   }
 }
