@@ -240,6 +240,33 @@ class ScalarArrowUDFTestsMixin:
             result.collect(),
         )
 
+    def test_arrow_udf_return_object_input_as_struct(self):
+        # The Arrow type of the input marks the OBJECT values, and the worker returns the input with
+        # the markers if the types are equal otherwise, so also in nullability.
+        obj = "object('a', nullif(id, 1))"
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            for expr, return_type, expected in [
+                (obj, "struct<a: long>", Row(a=0)),
+                ("array(object('a', id))", "array<struct<a: long>>", [Row(a=0)]),
+                (f"array({obj}, NULL)", "array<struct<a: long>>", [Row(a=0), None]),
+                (
+                    f"map('k', if(id = 1, NULL, {obj}))",
+                    "map<string, struct<a: long>>",
+                    {"k": Row(a=0)},
+                ),
+                (
+                    f"named_struct('x', if(id = 1, NULL, {obj}))",
+                    "struct<x: struct<a: long>>",
+                    Row(x=Row(a=0)),
+                ),
+            ]:
+                with self.subTest(expr=expr):
+                    identity = arrow_udf(lambda c: c, return_type)
+                    df = self.spark.range(1).selectExpr(f"{expr} AS c")
+                    self.assertEqual(
+                        df.select(identity("c").alias("r")).collect(), [Row(r=expected)]
+                    )
+
     def test_arrow_udf_input_arrow_array_struct(self):
         import pyarrow as pa
 

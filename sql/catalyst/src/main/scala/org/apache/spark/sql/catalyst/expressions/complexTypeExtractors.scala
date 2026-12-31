@@ -868,7 +868,15 @@ case class GetMapValue(child: Expression, key: Expression)
       "GetMapValue.child must be map type, but got " + other)
   }
 
-  override def inputTypes: Seq[AbstractDataType] = Seq(MapType, keyType)
+  // OBJECT keys get a common type, as in `element_at`.
+  override def inputTypes: Seq[AbstractDataType] = child.dataType match {
+    case MapType(kt, valueType, hasNull) if TypeUtils.hasObjectType(kt) =>
+      TypeCoercion.findTightestCommonType(kt, key.dataType) match {
+        case Some(dt) => Seq(MapType(dt, valueType, hasNull), dt)
+        case _ => Seq(MapType, kt)
+      }
+    case _ => Seq(MapType, keyType)
+  }
 
   override def toString: String = s"$child[$key]"
   override def sql: String = s"${child.sql}[${key.sql}]"

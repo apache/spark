@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, D
 import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, LeafLike, TernaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, UNRESOLVED_WINDOW_EXPRESSION, WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DayTimeIntervalType.DAY
@@ -499,10 +500,31 @@ sealed abstract class FrameLessOffsetWindowFunction
     }
   }
 
-  override def dataType: DataType = input.dataType
+  // The result is a value of `input` or of `default`, so a field, an array element or a map value
+  // in it is nullable if it is nullable in either of them. The types differ if `default` is NULL,
+  // or before it is cast to the type of `input`.
+  // As in `nullable`, `default` counts at every offset, also at offset 0, which never returns it.
+  // There, a nested position can be nullable that never holds a NULL, so the code that reads it
+  // keeps a NULL check. With the type of `input` for offset 0, the type would rely on the window
+  // frames never returning `default` for that offset.
+  @transient private lazy val resultType: DataType = {
+    if (DataTypeUtils.equalsStructurallyAsNullable(input.dataType, default.dataType)) {
+      StructType.unionLikeMerge(input.dataType, default.dataType)
+    } else {
+      input.dataType
+    }
+  }
 
-  override def inputTypes: Seq[AbstractDataType] =
-    Seq(AnyDataType, IntegerType, TypeCollection(input.dataType, NullType))
+  override def dataType: DataType = resultType
+
+  override def inputTypes: Seq[AbstractDataType] = {
+    // A default that differs only in nullability or field metadata, or, when analysis is
+    // case-insensitive, in the case of STRUCT field names outside an OBJECT, needs no cast.
+    val defaultType =
+      if (DataTypeUtils.sameTypeAsNullable(input.dataType, default.dataType)) default.dataType
+      else dataType
+    Seq(AnyDataType, IntegerType, TypeCollection(defaultType, NullType))
+  }
 
   override def toString: String = s"$prettyName($input, $offset, $default)"
 }

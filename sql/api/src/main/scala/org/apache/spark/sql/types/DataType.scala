@@ -115,7 +115,10 @@ abstract class DataType extends AbstractDataType {
 
   final override private[sql] def defaultConcreteType: DataType = this
 
-  override private[sql] def acceptsType(other: DataType): Boolean = sameType(other)
+  // A NOT NULL attribute of an OBJECT does not accept a nullable one, because a user-defined
+  // function that expects it can read a NULL as another value.
+  override private[sql] def acceptsType(other: DataType): Boolean =
+    sameType(other) || UpCastRule.onlyWidensNullability(other, this)
 }
 
 /**

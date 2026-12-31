@@ -143,7 +143,9 @@ object CollationTypeCoercion extends SQLConfHelper {
           expr match {
             case _: Literal =>
             case cast: Cast if cast.child.dataType == NullType =>
-            case _ => return expr
+            case subquery: SubqueryExpression => return changeTypeInSubquery(subquery, newType)
+            case _ =>
+              return Cast.toCommonType(expr, newDataType, Some(conf.sessionLocalTimeZone))
           }
         }
 
@@ -176,12 +178,10 @@ object CollationTypeCoercion extends SQLConfHelper {
   }
 
   /**
-   * True when `from` and `to` differ inside an OBJECT type at any depth of nesting.
-   * A cast without a tag, such as one that collation coercion adds, does not convert between
-   * distinct OBJECT types unless they differ only in field metadata and in values that become
-   * nullable, also nested ones, so collation coercion leaves non-literal / non-null-cast OBJECT
-   * operands unchanged. This includes a user CAST, although a retargeted copy of it would keep its
-   * user CAST tags.
+   * True when `from` and `to` differ inside an OBJECT type at any depth of nesting. A cast without
+   * a tag does not convert between such types, so collation coercion wraps an operand whose type
+   * changes, a user CAST included, in a cast from [[Cast.toCommonType]]. A literal and a cast of
+   * NULL change their type as for other types, and a subquery has its output changed.
    */
   private def objectTypeChanged(from: DataType, to: DataType): Boolean = (from, to) match {
     case (f: SqlObjectType, t: SqlObjectType) => f != t

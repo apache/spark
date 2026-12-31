@@ -20,7 +20,7 @@ package org.apache.spark.sql
 import org.scalatest.matchers.must.Matchers.the
 
 import org.apache.spark.TestUtils.{assertNotSpilled, assertSpilled}
-import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, AttributeReference, Expression, If, IsNotNull, Lag, Literal, NonFoldableLiteral, RowNumber}
+import org.apache.spark.sql.catalyst.expressions.{Add, AggregateWindowFunction, AttributeReference, CodegenObjectFactoryMode, Expression, If, IsNotNull, Lag, Literal, NonFoldableLiteral, RowNumber}
 import org.apache.spark.sql.catalyst.optimizer.TransposeWindow
 import org.apache.spark.sql.catalyst.plans.logical.{Window => LogicalWindow}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
@@ -920,6 +920,66 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
           "z", null, "v", "z", "y", "x", null, "za"),
         Row("a", 8, null, null, null, null, null, null, null, null, null,
           "v", "z", null, "v", "z", "y", null, "va")))
+  }
+
+  test("SPARK-63411: lead/lag with a NULL inside the default") {
+    def struct(nullable: Boolean): StructType = new StructType().add("a", LongType, nullable)
+    val nullValue = "CAST(NULL AS BIGINT)"
+    Seq[(String => String, Boolean => DataType, Any => Any)](
+      (v => s"named_struct('a', $v)", struct, Row(_)),
+      (v => s"array($v)", ArrayType(LongType, _), Seq(_)),
+      (v => s"map('k', $v)", MapType(StringType, LongType, _), v => Map("k" -> v)),
+      (v => s"array(named_struct('a', $v))",
+        nullable => ArrayType(struct(nullable), containsNull = false), v => Seq(Row(v))),
+      (v => s"map(named_struct('a', $v), 1)",
+        nullable => MapType(struct(nullable), IntegerType, valueContainsNull = false),
+        v => Map(Row(v) -> 1))
+    ).foreach { case (wrap, dataType, result) =>
+      for {
+        (function, order) <- Seq("lag" -> "id", "lead" -> "id DESC")
+        nulls <- Seq("", "IGNORE NULLS")
+      } {
+        def check(value: String, default: String, nullable: Boolean, expected: Any*): Unit = {
+          val query = s"SELECT $function(${wrap(value)}, 1, $default) $nulls " +
+            s"OVER (ORDER BY $order) AS r FROM range(2)"
+          withClue(s"$query: ") {
+            val df = sql(query)
+            assert(df.schema.head.dataType === dataType(nullable))
+            checkAnswer(df, expected.map(Row(_)))
+          }
+        }
+        check("id", wrap(nullValue), nullable = true, result(null), result(0L))
+        check("id", wrap("7L"), nullable = false, result(7L), result(0L))
+        check("id", "NULL", nullable = false, null, result(0L))
+        check(nullValue, wrap("7L"), nullable = true, result(7L), result(null))
+      }
+    }
+
+    // Only the nullability of the type changes, not the names and the metadata.
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val comment = new MetadataBuilder().putString("comment", "c").build()
+      val value = $"id".cast(LongType).as("a", comment)
+      val df = spark.range(2).select(
+        lag(functions.struct(value), 1, functions.struct(lit(null).cast(LongType).as("A")))
+          .over(Window.orderBy($"id")).as("r"))
+      assert(df.schema.head.dataType ===
+        new StructType().add("a", LongType, nullable = true, comment))
+      checkAnswer(df.selectExpr("r.a", "r.a IS NULL"), Seq(Row(null, true), Row(0L, false)))
+    }
+
+    // `right("b")` is not nullable, and only becomes so by the outer join. Without the additions,
+    // `CleanupAliases` would remove the aliases in the structs, whose fields then take the Dataset
+    // id from the metadata of the column references, and the validation of its result would fail.
+    val left = spark.range(2).toDF("id")
+    val right = spark.range(5, 7).select($"id".as("k"), $"id".as("b"))
+    val joined = left.join(right, left("id") === right("k"), "left").select(
+      lag(
+        functions.struct((left("id") + 0L).as("a")),
+        1,
+        functions.struct((right("b") + 0L).as("a")))
+        .over(Window.orderBy(left("id"))).as("r"))
+    assert(joined.schema.head.dataType === struct(nullable = true))
+    checkAnswer(joined.selectExpr("r.a", "r.a IS NULL"), Seq(Row(null, true), Row(0L, false)))
   }
 
   test("counter_diff with and without startTime") {
@@ -2145,6 +2205,35 @@ class DataFrameWindowFunctionsSuite extends SharedSparkSession
       withSQLConf(SQLConf.WINDOW_EXEC_BUFFER_SIZE_SPILL_THRESHOLD.key -> "1") {
         assertSpilled(sparkContext, "select") {
           df.select($"key", sum("value").over(window)).collect()
+        }
+      }
+    }
+  }
+
+  test("a running aggregate keeps a collated STRING value of a spilled row") {
+    // A spilled row is read into a buffer that the next row reuses. b is short on the rows where
+    // a has a value and long on the other rows, so the bytes of b cover the place where the bytes
+    // of a were. The aggregate buffer must keep its own copy of a.
+    val input = spark.range(0, 4000, 1, 3).selectExpr("id % 2 AS p", "id",
+      "IF(id % 7 = 0, concat('a', id), NULL) AS a",
+      "concat(repeat('b', IF(id % 7 = 0, 1, 40)), id) AS b")
+    val collations = Seq("UTF8_BINARY", "UTF8_LCASE", "UNICODE")
+    def lastValues(): DataFrame = input.selectExpr(Seq("id", "b") ++ collations.map { c =>
+      s"last_value(a COLLATE $c) IGNORE NULLS OVER (PARTITION BY p ORDER BY id " +
+        "ROWS UNBOUNDED PRECEDING)"
+    }: _*)
+    // The last row up to this one in its partition with a value.
+    val expected = (0L until 4000L).map { id =>
+      val last = (id to 0L by -2L).find(_ % 7 == 0).map(i => s"a$i").orNull
+      Row(id, "b" * (if (id % 7 == 0) 1 else 40) + id, last, last, last)
+    }
+    Seq(CodegenObjectFactoryMode.FALLBACK, CodegenObjectFactoryMode.NO_CODEGEN).foreach { mode =>
+      withSQLConf(
+          SQLConf.CODEGEN_FACTORY_MODE.key -> mode.toString,
+          SQLConf.WINDOW_EXEC_BUFFER_IN_MEMORY_THRESHOLD.key -> "16",
+          SQLConf.WINDOW_EXEC_BUFFER_SPILL_THRESHOLD.key -> "64") {
+        assertSpilled(sparkContext, s"last_value with collated STRING values, $mode") {
+          checkAnswer(lastValues(), expected)
         }
       }
     }
