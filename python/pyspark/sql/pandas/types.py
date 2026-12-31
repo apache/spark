@@ -24,6 +24,7 @@ import datetime
 import functools
 import itertools
 import json
+import math
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Union
 
@@ -35,6 +36,7 @@ from pyspark.sql.types import (
     BinaryType,
     BooleanType,
     ByteType,
+    CharType,
     DataType,
     DateType,
     DayTimeIntervalType,
@@ -53,6 +55,7 @@ from pyspark.sql.types import (
     LongType,
     MapType,
     NullType,
+    Row,
     ShortType,
     SqlObjectType,
     StringType,
@@ -64,6 +67,7 @@ from pyspark.sql.types import (
     TimestampType,
     TimeType,
     UserDefinedType,
+    VarcharType,
     VariantType,
     VariantVal,
     YearMonthIntervalType,
@@ -1587,6 +1591,141 @@ def _create_converter_to_pandas(
         return lambda pser: pser
 
 
+def _udt_storage_type(dt: DataType) -> DataType:
+    """The SQL type that stores ``dt``: the innermost ``sqlType()`` of a UDT, else ``dt`` itself."""
+    while isinstance(dt, UserDefinedType):
+        dt = dt.sqlType()
+    return dt
+
+
+def _is_missing_scalar(value: Any) -> bool:
+    """Whether ``value`` is None or a scalar pandas missing marker (NaN, NaT, pd.NA)."""
+    import pandas as pd
+
+    return value is None or bool(pd.api.types.is_scalar(value) and pd.isna(value))
+
+
+def _create_storage_value_check(dt: DataType) -> Callable[[Any], bool]:
+    """
+    Create a predicate telling whether a non-null value is already in the pandas representation of
+    the SQL type ``dt``, as produced by :func:`_create_converter_to_pandas`, or in the equivalent
+    plain Python form returned by ``UserDefinedType.serialize``.
+
+    It tells a serialized UDT value from a user object, so containers and most scalars are matched
+    by their exact type: an instance of a user-defined subclass, such as a namedtuple, is not a
+    storage value. The types are resolved here, once per column, and not for each value.
+    """
+    import numpy as np
+    import pandas as pd
+
+    def nullable_check(data_type: DataType) -> Callable[[Any], bool]:
+        check = _create_storage_value_check(data_type)
+        return lambda value: value is None or check(value) or _is_missing_scalar(value)
+
+    if isinstance(dt, UserDefinedType):
+        check_storage = _create_storage_value_check(_udt_storage_type(dt))
+        return lambda value: hasattr(value, "__UDT__") or check_storage(value)
+
+    elif isinstance(dt, (StructType, SqlObjectType)):
+        names = dt.names
+        name_set = set(names)
+        field_checks = [nullable_check(f.dataType) for f in dt.fields]
+
+        def check_struct(value: Any) -> bool:
+            if type(value) is dict:
+                return value.keys() == name_set and all(
+                    check(value[name]) for name, check in zip(names, field_checks)
+                )
+            return (
+                type(value) in (tuple, Row)
+                and len(value) == len(names)
+                and all(check(v) for v, check in zip(value, field_checks))
+            )
+
+        return check_struct
+
+    elif isinstance(dt, ArrayType):
+        check_dtype = _create_storage_value_check(dt.elementType)
+        check_element = nullable_check(dt.elementType)
+        # An integer array with nulls is decoded to floats, whose values have to be checked.
+        is_integral = isinstance(_udt_storage_type(dt.elementType), IntegralType)
+
+        def check_array(value: Any) -> bool:
+            if isinstance(value, np.ndarray):
+                if value.ndim != 1:
+                    return False
+                if (
+                    value.size > 0
+                    and value.dtype != object
+                    and not (is_integral and value.dtype.kind == "f")
+                ):
+                    # The elements share one type, so check a single value of it.
+                    return check_dtype(value.dtype.type())
+            elif type(value) is not list:
+                return False
+            return all(check_element(v) for v in value)
+
+        return check_array
+
+    elif isinstance(dt, MapType):
+        check_key = _create_storage_value_check(dt.keyType)
+        check_value = nullable_check(dt.valueType)
+
+        def check_map(value: Any) -> bool:
+            return type(value) is dict and all(
+                check_key(k) and check_value(v) for k, v in value.items()
+            )
+
+        return check_map
+
+    elif isinstance(dt, IntegralType):
+
+        def check_integral(value: Any) -> bool:
+            if type(value) is float or isinstance(value, np.floating):
+                # pandas turns an integer column with nulls into floats.
+                return math.isfinite(value) and float(value).is_integer()
+            return type(value) is int or isinstance(value, np.integer)
+
+        return check_integral
+
+    elif isinstance(dt, YearMonthIntervalType):
+        return lambda value: type(value) is int or isinstance(value, np.integer)
+    elif isinstance(dt, (FloatType, DoubleType)):
+        return lambda value: (
+            type(value) in (float, int) or isinstance(value, (np.floating, np.integer))
+        )
+    elif isinstance(dt, BooleanType):
+        return lambda value: type(value) is bool or isinstance(value, np.bool_)
+    elif isinstance(dt, (StringType, CharType, VarcharType)):
+        return lambda value: type(value) is str or isinstance(value, np.str_)
+    elif isinstance(dt, BinaryType):
+        return lambda value: type(value) in (bytes, bytearray) or isinstance(value, np.bytes_)
+    elif isinstance(dt, DecimalType):
+        return lambda value: isinstance(value, Decimal)
+    elif isinstance(dt, DateType):
+        # datetime.datetime is a subclass of datetime.date.
+        return lambda value: type(value) is datetime.date
+    elif isinstance(dt, TimeType):
+        return lambda value: type(value) is datetime.time
+    elif isinstance(dt, (TimestampType, TimestampNTZType, AnyTimestampNanoType)):
+        return lambda value: isinstance(value, (datetime.datetime, pd.Timestamp, np.datetime64))
+    elif isinstance(dt, DayTimeIntervalType):
+        return lambda value: isinstance(value, (datetime.timedelta, pd.Timedelta, np.timedelta64))
+    elif isinstance(dt, VariantType):
+        return lambda value: isinstance(value, VariantVal)
+    elif isinstance(dt, GeographyType):
+        return lambda value: isinstance(value, Geography)
+    elif isinstance(dt, GeometryType):
+        return lambda value: isinstance(value, Geometry)
+    elif isinstance(dt, FileType):
+        return lambda value: (
+            isinstance(value, FileRef)
+            or (type(value) is dict and set(value).issubset(FileType.FIELDS))
+        )
+    else:
+        return lambda value: False
+
+
 @functools.lru_cache(maxsize=64)
 def _create_converter_from_pandas(
     data_type: DataType,
@@ -1624,6 +1763,7 @@ def _create_converter_from_pandas(
     -------
     The converter of `pandas.Series`
     """
+    import numpy as np
     import pandas as pd
 
     if isinstance(data_type, (TimestampType, TimestampLTZNanosType)):
@@ -1858,16 +1998,56 @@ def _create_converter_from_pandas(
             udt: UserDefinedType = dt
 
             conv = _converter(udt.sqlType())
+            storage_type = _udt_storage_type(udt)
+            is_struct = isinstance(storage_type, (StructType, SqlObjectType))
+            is_floating = isinstance(storage_type, (FloatType, DoubleType))
+            is_storage_value = _create_storage_value_check(storage_type)
 
-            if conv is None:
-
-                def convert_udt(value: Any) -> Any:
-                    return udt.serialize(value)
-
-            else:
-
-                def convert_udt(value: Any) -> Any:
-                    return conv(udt.serialize(value))
+            def convert_udt(value: Any) -> Any:
+                # The Arrow input of a Python worker does not carry the UDT, so a pandas UDF
+                # receives UDT values in their serialized form, and may return them as they are,
+                # next to instances of the user class.
+                if hasattr(value, "__UDT__"):
+                    sql_value = udt.serialize(value)
+                elif (
+                    value is pd.NA
+                    or value is pd.NaT
+                    or (
+                        not is_floating
+                        and isinstance(value, (float, np.floating))
+                        and math.isnan(value)
+                    )
+                ):
+                    # pandas fills missing rows with these, e.g. in an outer merge. A permissive
+                    # serialize(), such as str(obj), would accept them. NaN is a value of a
+                    # floating-point type.
+                    return None
+                elif is_struct and type(value) is dict and is_storage_value(value):
+                    # A permissive serialize(), such as tuple(obj), would return the dict keys.
+                    sql_value = value
+                else:
+                    # The user class may lack __UDT__, or even be the type that stores the UDT, so
+                    # serialize() takes precedence.
+                    try:
+                        sql_value = udt.serialize(value)
+                    except (
+                        TypeError,
+                        ValueError,
+                        AttributeError,
+                        KeyError,
+                        IndexError,
+                        AssertionError,
+                    ) as e:
+                        # These mean that serialize() did not get an instance of the user class,
+                        # except for ValueError, by which it rejects an invalid instance. Only a
+                        # NumPy array, the decoded form of an array, also causes a ValueError when
+                        # it is unpacked or compared.
+                        if isinstance(e, ValueError) and not isinstance(value, np.ndarray):
+                            raise
+                        if not is_storage_value(value):
+                            raise
+                        sql_value = value
+                return conv(sql_value) if conv is not None and sql_value is not None else sql_value
 
             return convert_udt
 

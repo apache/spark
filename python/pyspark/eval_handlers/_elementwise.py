@@ -45,6 +45,9 @@ from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueEr
 from pyspark.eval_handlers._base import BatchEvalTypeHandler
 from pyspark.eval_handlers.utils import wrap_kwargs_support
 from pyspark.eval_handlers.verification import (
+    expected_pandas_iter_type,
+    expected_pandas_type,
+    type_label,
     verify_iterator_exhausted,
     verify_pandas_result,
     verify_result_row_count,
@@ -815,15 +818,10 @@ class PandasScalarElementwiseUDFHandler(_PandasElementwiseUDFHandler, _ScalarEle
         import pandas as pd
 
         if not hasattr(result, "__len__"):
-            pd_type = (
-                "pandas.DataFrame"
-                if isinstance(return_type, (StructType, SqlObjectType))
-                else "pandas.Series"
-            )
             raise PySparkTypeError(
                 errorClass="UDF_RETURN_TYPE",
                 messageParameters={
-                    "expected": pd_type,
+                    "expected": type_label(expected_pandas_type(return_type)),
                     "actual": type(result).__name__,
                 },
             )
@@ -835,6 +833,7 @@ class PandasScalarElementwiseUDFHandler(_PandasElementwiseUDFHandler, _ScalarEle
                 "Invalid return type. Please make sure that the UDF returns a "
                 "pandas.DataFrame when the specified return type is StructType or SqlObjectType."
             )
+        verify_return_type(result, expected_pandas_type(return_type))
         # Verify the flat length before re-nesting so a wrong-length result raises
         # the friendly RESULT_ROWS_MISMATCH rather than an opaque pyarrow error.
         verify_result_row_count(len(result), num_elements)
@@ -996,14 +995,7 @@ class PandasScalarIterElementwiseUDFHandler(
     eval_type = PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF
 
     def _verify_return_type(self, results: Any) -> Iterator[Any]:
-        import pandas as pd
-
-        pandas_iter_type = (
-            Iterator[pd.DataFrame]
-            if isinstance(self._udf_desc.return_type, (StructType, SqlObjectType))
-            else Iterator[pd.Series]
-        )
-        return verify_return_type(results, pandas_iter_type)
+        return verify_return_type(results, expected_pandas_iter_type(self._udf_desc.return_type))
 
     def _to_flat_batch(
         self, output: Any, return_type: DataType, output_schema: pa.Schema

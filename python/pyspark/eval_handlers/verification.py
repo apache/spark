@@ -24,7 +24,8 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Callable, Type, TypeVar, Union, cast, get_args, get_origin
 
 from pyspark.errors import PySparkRuntimeError, PySparkTypeError
-from pyspark.sql.types import DataType, SqlObjectType, StructType
+from pyspark.sql.pandas.types import _udt_storage_type
+from pyspark.sql.types import DataType, SqlObjectType, StructType, UserDefinedType
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -36,6 +37,14 @@ T = TypeVar("T")
 def _top_level_package(t: type) -> str:
     """Return the top-level package of ``t`` (``pandas`` for ``pd.DataFrame``)."""
     return (t.__module__ or "").split(".", 1)[0]
+
+
+def type_label(t: Any) -> str:
+    """Return the name of ``t`` for error messages (``pandas.DataFrame`` for ``pd.DataFrame``),
+    joining the members of a Union with "or"."""
+    if get_origin(t) is Union:
+        return " or ".join(type_label(member) for member in get_args(t))
+    return f"{_top_level_package(t)}.{t.__name__}"
 
 
 def verify_iter_result_row_count(
@@ -101,7 +110,7 @@ def verify_return_type(result: T, expected_type: Type[T]) -> T:
     """
     if get_origin(expected_type) is Iterator:
         (element_type,) = get_args(expected_type)
-        label = f"iterator of {_top_level_package(element_type)}.{element_type.__name__}"
+        label = f"iterator of {type_label(element_type)}"
 
         if not isinstance(result, Iterator):
             raise PySparkTypeError(
@@ -126,7 +135,7 @@ def verify_return_type(result: T, expected_type: Type[T]) -> T:
         raise PySparkTypeError(
             errorClass="UDF_RETURN_TYPE",
             messageParameters={
-                "expected": f"{_top_level_package(expected_type)}.{expected_type.__name__}",
+                "expected": type_label(expected_type),
                 "actual": type(result).__name__,
             },
         )
@@ -185,6 +194,24 @@ def _verify_column_schema(
         )
 
 
+def expected_pandas_type(return_type: DataType) -> Any:
+    """Return the pandas type that a pandas UDF has to return for ``return_type``: a DataFrame for
+    a struct, else a Series. A struct-backed UDT takes both, a Series of UDT values, or a DataFrame
+    of the fields of its SQL type, which is how a UDF receives an argument of that type."""
+    import pandas as pd
+
+    if not isinstance(_udt_storage_type(return_type), (StructType, SqlObjectType)):
+        return pd.Series
+    if isinstance(return_type, UserDefinedType):
+        return Union[pd.Series, pd.DataFrame]
+    return pd.DataFrame
+
+
+def expected_pandas_iter_type(return_type: DataType) -> Any:
+    """Return the iterator type of :func:`expected_pandas_type`, for ``verify_return_type``."""
+    return cast(Any, Iterator)[expected_pandas_type(return_type)]
+
+
 def verify_pandas_result(
     result: Union["pd.DataFrame", "pd.Series"],
     return_type: DataType,
@@ -193,17 +220,18 @@ def verify_pandas_result(
 ) -> None:
     import pandas as pd
 
-    if not isinstance(return_type, (StructType, SqlObjectType)):
-        verify_return_type(result, pd.Series)
+    verify_return_type(result, expected_pandas_type(return_type))
+    if not isinstance(result, pd.DataFrame):
         return
 
-    verify_return_type(result, pd.DataFrame)
+    struct_type = _udt_storage_type(return_type)
+    assert isinstance(struct_type, (StructType, SqlObjectType))
 
     # Skip schema check on a fully empty result (no rows and no columns).
     if result.empty and len(result.columns) == 0:
         return
 
-    field_names = [field.name for field in return_type.fields]
+    field_names = [field.name for field in struct_type.fields]
     actual_names = (
         list(result.columns[: len(field_names)]) if truncate_return_schema else list(result.columns)
     )

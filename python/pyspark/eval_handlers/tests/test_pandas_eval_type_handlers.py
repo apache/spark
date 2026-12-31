@@ -32,7 +32,18 @@ from unittest.mock import patch
 from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueError
 from pyspark.eval_handlers._base import get_eval_type_handler
 from pyspark.eval_handlers._typing import UDF
-from pyspark.sql.types import BinaryType, LongType, StringType, StructField, StructType
+from pyspark.sql.types import (
+    ArrayType,
+    BinaryType,
+    LongType,
+    MapType,
+    SqlObjectType,
+    StringType,
+    StructField,
+    StructType,
+    UserDefinedType,
+)
+from pyspark.testing.objects import ExamplePoint, ExamplePointUDT
 from pyspark.testing.utils import (
     PySparkBaseTestCase,
     have_pandas,
@@ -62,9 +73,13 @@ if have_pandas and have_pyarrow:
         PandasScalarUDFHandler,
         PandasWindowAggUDFHandler,
     )
+
+    # pyspark.ml requires numpy.
+    from pyspark.ml.linalg import Matrices, MatrixUDT, Vectors, VectorUDT
     from pyspark.sql.conversion import (
         ArrowBatchTransformer,
         ArrowToPandasConversion,
+        LocalDataToArrowConversion,
         PandasToArrowConversion,
     )
 
@@ -927,6 +942,296 @@ class PandasWindowAggUDFHandlerTests(PandasEvalTypeHandlerTestCase):
         with self.assertRaises(PySparkRuntimeError) as ctx:
             list(handler.run(0, iter([iter([self._batch(a=[1])])])))
         self.assertEqual(ctx.exception.getCondition(), "INVALID_WINDOW_BOUND_TYPE")
+
+
+# SPARK-63498: an OBJECT-backed UDT.
+class TagUDT(UserDefinedType):
+    """A UDT of strings, stored as an OBJECT."""
+
+    @classmethod
+    def sqlType(cls):
+        return SqlObjectType([StructField("name", StringType()), StructField("size", LongType())])
+
+    def serialize(self, obj):
+        return (obj.upper(), len(obj))
+
+
+# SPARK-63498: pandas UDFs over UDTs return the values they receive.
+@unittest.skipIf(not (have_pandas and have_pyarrow), _missing_message)
+class PandasUDTHandlerTests(PandasEvalTypeHandlerTestCase):
+    """UDFs that return the UDT values they receive, or new instances of the user class."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._dense = Vectors.dense(1.0, 2.0)
+        cls._sparse = Vectors.sparse(3, [1], [5.0])
+        cls._schema = (
+            StructType()
+            .add("k", LongType())
+            .add("v", VectorUDT())
+            .add("m", MatrixUDT())
+            .add("p", ExamplePointUDT())
+            .add("s", StructType().add("v", VectorUDT()))
+            .add("a", ArrayType(VectorUDT()))
+            .add("d", MapType(StringType(), VectorUDT()))
+        )
+        cls._rows = [
+            (
+                1,
+                cls._dense,
+                Matrices.dense(1, 2, [1.0, 2.0]),
+                ExamplePoint(1.0, 2.0),
+                (cls._sparse,),
+                [cls._dense, None],
+                {"x": cls._sparse},
+            ),
+            (1, None, None, None, None, None, None),
+            (1, cls._sparse, None, None, (None,), [], {"x": None}),
+        ]
+        cls._input = cls._to_batch(cls._rows, cls._schema)
+        # The rows after ``_replace_vectors``.
+        cls._replaced = cls._to_batch(
+            [(r[0], cls._sparse if i == 0 else r[1], *r[2:]) for i, r in enumerate(cls._rows)],
+            cls._schema,
+        )
+
+    @staticmethod
+    def _to_batch(rows, schema):
+        table = LocalDataToArrowConversion.convert(rows, schema, use_large_var_types=False)
+        return table.combine_chunks().to_batches()[0]
+
+    @classmethod
+    def _vector_batch(cls, *vectors):
+        return cls._to_batch([(v,) for v in vectors], StructType().add("v", VectorUDT()))
+
+    @classmethod
+    def _replace_vectors(cls, df):
+        # A new instance, next to the serialized values of the other rows.
+        return df.assign(v=[cls._sparse, *df["v"].iloc[1:]])
+
+    def _run(self, handler_cls, func, return_type, data, args=(0,), conf=None):
+        handler = handler_cls(
+            udf_descs=[self._udf(func, return_type, args)],
+            runner_conf=RunnerConf(conf or {}),
+            eval_conf=None,
+        )
+        return list(handler.run(0, iter(data)))
+
+    def _assert_rows(self, batches, *expected):
+        self.assertEqual(
+            [row for b in batches for row in b.column(0).to_pylist()],
+            [row for b in expected for row in b.to_pylist()],
+        )
+
+    def test_map_and_grouped_map(self):
+        offsets = self._grouped_arg_offsets(([0], range(len(self._schema))))
+        for func, expected in (
+            (lambda df: df, self._input),
+            (self._replace_vectors, self._replaced),
+        ):
+            for handler_cls, udf, data, args in (
+                (
+                    PandasMapUDFHandler,
+                    lambda dfs: map(func, dfs),
+                    ArrowBatchTransformer.wrap_struct(self._input),
+                    (0,),
+                ),
+                # A second parameter, even with a default, would receive the grouping key.
+                (PandasGroupedMapUDFHandler, lambda df: func(df), iter([self._input]), offsets),
+                (
+                    PandasGroupedMapIterUDFHandler,
+                    lambda dfs: map(func, dfs),
+                    iter([self._input]),
+                    offsets,
+                ),
+            ):
+                with self.subTest(handler=handler_cls.__name__, func=func):
+                    out = self._run(handler_cls, udf, self._schema, [data], args)
+                    self._assert_rows(out, expected)
+
+    def test_cogrouped_map(self):
+        columns = ([0], range(len(self._schema)))
+        out = self._run(
+            PandasCoGroupedMapUDFHandler,
+            lambda left, right: pd.concat([left, self._replace_vectors(right)]),
+            self._schema,
+            [([self._input], [self._input])],
+            self._grouped_arg_offsets(columns, columns),
+        )
+        self._assert_rows(out, self._input, self._replaced)
+
+    def test_cogrouped_map_outer_merge(self):
+        # The merge fills the values of the unmatched rows with NaN.
+        schema = StructType().add("k", LongType()).add("v", VectorUDT()).add("p", ExamplePointUDT())
+        point = ExamplePoint(1.0, 2.0)
+        left = self._to_batch([(1, None, None), (2, None, None)], schema)
+        right = self._to_batch([(1, self._dense, point)], schema)
+        columns = ([0], [0, 1, 2])
+        out = self._run(
+            PandasCoGroupedMapUDFHandler,
+            lambda left, right: left[["k"]].merge(right, on="k", how="outer"),
+            schema,
+            [([left], [right])],
+            self._grouped_arg_offsets(columns, columns),
+        )
+        self._assert_rows(out, self._to_batch([(1, self._dense, point), (2, None, None)], schema))
+
+    def test_scalar(self):
+        # "s" is not a UDT, and a DataFrame cannot tell a null struct from a struct of nulls.
+        for name in ("v", "m", "p", "a", "d"):
+            data_type = self._schema[name].dataType
+            batch = self._input.select([name])
+            column = batch.column(0)
+            for handler_cls, udf in (
+                (PandasScalarUDFHandler, lambda c: c),
+                (PandasScalarIterUDFHandler, lambda it: it),
+            ):
+                with self.subTest(field=name, handler=handler_cls.__name__):
+                    out = self._run(handler_cls, udf, data_type, [batch, batch])
+                    self.assertEqual(self._columns(out), [column.to_pylist() * 2])
+                    self.assertEqual({b.column(0).type for b in out}, {column.type})
+
+    def test_scalar_object_backed_udt(self):
+        # SPARK-63498: like a struct-backed one, received as a DataFrame, returned as either.
+        batch = self._to_batch([("a",), (None,), ("bcd",)], StructType().add("t", TagUDT()))
+        expected = [{"name": "A", "size": 1}, None, {"name": "BCD", "size": 3}]
+        self.assertEqual(batch.column(0).to_pylist(), expected)
+
+        def as_dataframe(df):
+            self.assertIsInstance(df, pd.DataFrame)
+            return df
+
+        for name, func in (
+            ("dataframe", as_dataframe),
+            ("series", lambda df: pd.Series(["a", None, "bcd"])),
+        ):
+            for handler_cls, udf in (
+                (PandasScalarUDFHandler, func),
+                (PandasScalarIterUDFHandler, lambda it: map(func, it)),
+            ):
+                with self.subTest(result=name, handler=handler_cls.__name__):
+                    out = self._run(handler_cls, udf, TagUDT(), [batch])
+                    self.assertEqual(self._columns(out), [expected])
+                    self.assertEqual(out[0].column(0).type, batch.column(0).type)
+
+    def test_scalar_struct_with_udt_field(self):
+        struct_type = self._schema["s"].dataType
+        batch = self._to_batch([((self._dense,),), ((None,),)], StructType().add("s", struct_type))
+        out = self._run(PandasScalarUDFHandler, lambda df: df, struct_type, [batch])
+        self.assertEqual(self._columns(out), [batch.column(0).to_pylist()])
+
+    def test_scalar_iter_mixes_dataframe_and_series(self):
+        batch = self._vector_batch(self._dense, None)
+        expected = self._vector_batch(None, self._sparse)
+
+        def udf(it):
+            yield next(it)
+            for df in it:
+                self.assertIsInstance(df, pd.DataFrame)
+                yield pd.Series([None, self._sparse])
+
+        out = self._run(PandasScalarIterUDFHandler, udf, VectorUDT(), [batch, batch])
+        self.assertEqual(
+            self._columns(out), [batch.column(0).to_pylist() + expected.column(0).to_pylist()]
+        )
+        # The Arrow stream writer requires all batches to have the same schema.
+        self.assertTrue(out[0].schema.equals(out[1].schema))
+
+    def test_rejects_wrong_result_type(self):
+        batch = self._vector_batch(self._dense)
+        point_batch = self._input.select(["p"]).slice(0, 1)
+        series, either = "pandas.Series", "pandas.Series or pandas.DataFrame"
+        for handler_cls, udf, return_type, data, expected in (
+            (PandasScalarUDFHandler, lambda c: 1, VectorUDT(), batch, either),
+            (PandasScalarUDFHandler, lambda c: 1, ExamplePointUDT(), point_batch, series),
+            (
+                PandasScalarIterUDFHandler,
+                lambda it: ([1] for _ in it),
+                VectorUDT(),
+                batch,
+                f"iterator of {either}",
+            ),
+            # Only a struct-backed UDT can be a DataFrame.
+            (
+                PandasScalarUDFHandler,
+                lambda s: pd.DataFrame({"x": s}),
+                ExamplePointUDT(),
+                point_batch,
+                series,
+            ),
+            (
+                PandasScalarIterUDFHandler,
+                lambda it: (pd.DataFrame({"x": s}) for s in it),
+                ExamplePointUDT(),
+                point_batch,
+                f"iterator of {series}",
+            ),
+            (
+                PandasMapUDFHandler,
+                lambda it: ([1] for _ in it),
+                VectorUDT(),
+                ArrowBatchTransformer.wrap_struct(batch),
+                f"iterator of {either}",
+            ),
+        ):
+            with self.subTest(handler=handler_cls.__name__, return_type=return_type):
+                with self.assertRaises(PySparkTypeError) as ctx:
+                    self._run(handler_cls, udf, return_type, [data])
+                self.assertEqual(ctx.exception.getCondition(), "UDF_RETURN_TYPE")
+                self.assertEqual(ctx.exception.getMessageParameters()["expected"], expected)
+
+    def test_rejects_wrong_dataframe_columns(self):
+        batch = self._vector_batch(self._dense)
+        for func, condition in (
+            (lambda df: df.rename(columns={"size": "x"}), "RESULT_COLUMN_NAMES_MISMATCH"),
+            # Without names, the number of columns has to match.
+            (lambda df: pd.DataFrame([[1, 2]]), "RESULT_COLUMN_SCHEMA_MISMATCH"),
+        ):
+            with self.subTest(condition=condition):
+                with self.assertRaises(PySparkRuntimeError) as ctx:
+                    self._run(
+                        PandasScalarIterUDFHandler, lambda it: map(func, it), VectorUDT(), [batch]
+                    )
+                self.assertEqual(ctx.exception.getCondition(), condition)
+
+    def test_aggregations(self):
+        for name in ("v", "p", "a", "d"):
+            batch = self._input.select([name])
+            first = batch.column(0).to_pylist()[0]
+            for handler_cls, udf, conf, num_rows in (
+                (PandasGroupedAggUDFHandler, lambda s: s.iloc[0], {}, 1),
+                (PandasGroupedAggIterUDFHandler, lambda it: next(it).iloc[0], {}, 1),
+                (
+                    PandasWindowAggUDFHandler,
+                    lambda s: s.iloc[0],
+                    {"window_bound_types": "unbounded"},
+                    batch.num_rows,
+                ),
+            ):
+                with self.subTest(field=name, handler=handler_cls.__name__):
+                    out = self._run(
+                        handler_cls, udf, self._schema[name].dataType, [iter([batch])], conf=conf
+                    )
+                    self.assertEqual(self._columns(out), [[first] * num_rows])
+
+    def test_legacy_arrow_batched_udf(self):
+        # The input type of this handler carries the UDT, so the UDF receives the user objects.
+        seen = []
+
+        def udf(v):
+            seen.append(v)
+            return v
+
+        batch = self._vector_batch(self._dense, None, self._sparse)
+        handler = ArrowBatchedUDFLegacyPandasHandler(
+            udf_descs=[self._udf(udf, VectorUDT())],
+            runner_conf=RunnerConf({}),
+            eval_conf=EvalConf({"input_type": StructType([self._schema["v"]]).json()}),
+        )
+        out = list(handler.run(0, iter([batch])))
+        self.assertEqual(seen, [self._dense, None, self._sparse])
+        self.assertEqual(self._columns(out), [batch.column(0).to_pylist()])
 
 
 if __name__ == "__main__":
