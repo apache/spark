@@ -779,18 +779,18 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
     assert(dataIn.readInt() == 42)
   }
 
-  test("Arrow frames reject the removed permission request frame") {
+  test("Arrow frames reject unknown frame codes") {
     import PythonStreamingSourceRunner._
     val output = new ByteArrayOutputStream()
     val dataOut = new DataOutputStream(output)
     dataOut.writeInt(POLL_DATA)
     PythonWorkerUtils.writeBytes(Array[Byte](1), dataOut)
-    dataOut.writeInt(1)
+    dataOut.writeInt(99)
     val input = new PythonRealTimeArrowInput(
       new DataInputStream(new ByteArrayInputStream(output.toByteArray)))
     assert(input.read() == 1)
     val error = intercept[SparkException](input.read())
-    assert(error.getMessage.contains("Unknown real-time Arrow frame 1"))
+    assert(error.getMessage.contains("Unknown real-time Arrow frame 99"))
   }
 
   test("Arrow frames reject incomplete chunks and connector errors") {
@@ -1186,6 +1186,8 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
     var worker: PythonWorker = null
     var contextInstalled = false
     var workerCreated = false
+    var peerThread: Thread = null
+    val peerFailure = new AtomicReference[Throwable]()
     var destroys = 0
     var releases = 0
     var failure: Throwable = null
@@ -1229,32 +1231,41 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
           pythonWorker.stop()
         }
 
-        override def init(): Unit = {
-          try super.init() finally cleanup {
-            // Capture identities before the caller can stop an initialized runner.
-            val monitors = Thread.getAllStackTraces.keySet().asScala.filter { thread =>
-              !earlierThreads.contains(thread) && !fixtureMonitors.contains(thread) &&
-                thread.getName == "Python real-time source worker monitor for partition 0"
-            }
-            fixtureMonitors ++= monitors
-            scriptedMonitors ++= monitors
-          }
-        }
       }
-      val output = new DataOutputStream(Channels.newOutputStream(peer))
+      // Build replies synchronously so writer failures still precede initialization.
+      val replies = new ByteArrayOutputStream()
+      val output = new DataOutputStream(replies)
       write(output)
       output.flush()
-      peer.shutdownOutput()
+      peer.socket().setSoTimeout(5000)
+      peerThread = new Thread(() => {
+        try {
+          // Initialization writes only after starting its monitor. Hold the reply until that
+          // monitor is retained: an init failure can then terminate it before init() returns.
+          assert(peer.socket().getInputStream.read() != -1)
+          val monitors = Thread.getAllStackTraces.keySet().asScala.filter { thread =>
+            !earlierThreads.contains(thread) &&
+              thread.getName == "Python real-time source worker monitor for partition 0"
+          }
+          assert(monitors.size == 1, s"Expected one fixture monitor, got ${monitors.size}")
+          fixtureMonitors ++= monitors
+          scriptedMonitors ++= monitors
+          val response = new DataOutputStream(Channels.newOutputStream(peer))
+          response.write(replies.toByteArray)
+          response.flush()
+        } catch {
+          case error: Throwable => peerFailure.set(error)
+        } finally {
+          try peer.shutdownOutput() catch { case _: IOException => () }
+        }
+      }, "RTM scripted initialization reply")
+      peerThread.start()
       check(runner, accumulator)
     } catch {
       case error: Throwable =>
         if (failure != null && (failure ne error)) error.addSuppressed(failure)
         failure = error
     } finally {
-      if (workerCreated) cleanup {
-        assert(fixtureMonitors.size == 1,
-          s"Expected one fixture monitor, got ${fixtureMonitors.size}")
-      }
       if (runner != null) cleanup(runner.stop())
       if (context != null) cleanup(context.markTaskCompleted(None))
       if (contextInstalled) cleanup {
@@ -1262,6 +1273,15 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
         else TaskContext.setTaskContext(previousContext)
       }
       channels.reverseIterator.foreach(channel => cleanup(channel.close()))
+      if (peerThread != null) cleanup {
+        peerThread.join(5000L)
+        assert(!peerThread.isAlive)
+        Option(peerFailure.get()).foreach(throw _)
+      }
+      if (workerCreated) cleanup {
+        assert(fixtureMonitors.size == 1,
+          s"Expected one fixture monitor, got ${fixtureMonitors.size}")
+      }
       if (workerCreated) cleanup {
         assert(destroys == 1 && releases == 0,
           "An unhealthy scripted worker must be destroyed once without release")

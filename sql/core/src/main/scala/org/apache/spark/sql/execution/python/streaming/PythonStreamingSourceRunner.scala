@@ -43,8 +43,7 @@ import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
 
 object PythonStreamingSourceRunner {
-  // When the python process for python_streaming_source_runner receives one of the
-  // integers below, it will invoke the corresponding function of StreamReader instance.
+  // Worker command IDs.
   val INITIAL_OFFSET_FUNC_ID = 884
   val LATEST_OFFSET_FUNC_ID = 885
   val PARTITIONS_FUNC_ID = 886
@@ -57,14 +56,16 @@ object PythonStreamingSourceRunner {
   val MERGE_OFFSETS_FUNC_ID = 893
   val PREPARE_FOR_REAL_TIME_MODE_FUNC_ID = 894
   val POLL_FUNC_ID = 895
-  val STOP_FUNC_ID = 897
-  val PLAN_REAL_TIME_PARTITIONS_FUNC_ID = 898
-  val INITIALIZE_REAL_TIME_PARTITION_FUNC_ID = 899
+  val STOP_FUNC_ID = 896
+  val PLAN_REAL_TIME_PARTITIONS_FUNC_ID = 897
+  val INITIALIZE_REAL_TIME_PARTITION_FUNC_ID = 898
 
-  // Real-time response frame and status codes.
+  // Real-time response frames.
   val POLL_RESULT = 0
-  val POLL_DATA = 2
-  val POLL_DATA_END = 3
+  val POLL_DATA = 1
+  val POLL_DATA_END = 2
+
+  // Poll window completion status.
   val POLL_COMPLETED = 0
   val POLL_SKIPPED = 1
   val WORKER_ROLE_ENV_VAR = "SPARK_PYTHON_STREAMING_SOURCE_ROLE"
