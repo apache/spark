@@ -25,7 +25,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.{SparkConf, SparkThrowable}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.connector.catalog._
-import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.catalog.constraints.{Check, Constraint}
 import org.apache.spark.sql.connector.distributions.Distribution
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, LiteralValue, SortOrder, Transform, VariantGet => V2VariantGet}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -149,6 +149,36 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
         sql(s"INSERT INTO $t VALUES (2, DEFAULT)")
         checkAnswer(sql(s"SELECT * FROM $t"), Seq(Row(1, Row(1, "x")), Row(2, Row(1, "x"))))
         assert(columnTypes(t)("o") === "object<a:int,b:string>")
+      }
+    }
+
+    test(s"SPARK-63486: constants keep the time zone of the DDL in $catalog") {
+      val t = s"$catalog.ns.t"
+      withTable(t) {
+        val ts = "TIMESTAMP'2020-01-01 00:00:00'"
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+          sql(s"""CREATE TABLE $t (
+                 |  id INT,
+                 |  o OBJECT<t TIMESTAMP> DEFAULT object('t', $ts),
+                 |  n OBJECT<p OBJECT<t TIMESTAMP>> DEFAULT object('P', object('T', $ts)),
+                 |  s STRING DEFAULT CAST(object('t', $ts) AS STRING),
+                 |  c OBJECT<t TIMESTAMP>,
+                 |  r STRUCT<t: TIMESTAMP> DEFAULT named_struct('t', $ts),
+                 |  CONSTRAINT k CHECK (
+                 |    id = 1 OR CAST(c AS STRING) <> CAST(object('t', $ts) AS STRING))) USING foo
+                 |""".stripMargin)
+        }
+        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+          sql(s"INSERT INTO $t (id) VALUES (1)")
+          checkAnswer(
+            sql(s"SELECT o.t = r.t, n.p.t = r.t, s = CAST(r AS STRING), c, " +
+              s"CAST(r AS STRING) FROM $t"),
+            Row(true, true, true, null, "{2020-01-01 08:00:00}"))
+          val e = intercept[Exception] {
+            sql(s"INSERT INTO $t (id, c) VALUES (2, object('t', TIMESTAMP'2020-01-01 08:00:00'))")
+          }
+          assert(e.getMessage.contains("CHECK_CONSTRAINT_VIOLATION"))
+        }
       }
     }
 
@@ -542,7 +572,20 @@ private object StructOnly {
 
   def check(columns: Array[Column]): Unit = columns.foreach { column =>
     check(column.dataType)
-    Option(column.defaultValue).flatMap(d => Option(d.getValue)).foreach(v => check(v.dataType))
+    Option(column.defaultValue).toSeq.flatMap(d => Option(d.getValue) ++ Option(d.getExpression))
+      .foreach(check)
+  }
+
+  def check(expression: V2Expression): Unit = {
+    expression match {
+      case l: LiteralValue[_] => check(l.dataType)
+      case c: V2Cast =>
+        check(c.expressionDataType)
+        check(c.dataType)
+      case v: V2VariantGet => check(v.targetType)
+      case _ =>
+    }
+    expression.children.foreach(check)
   }
 }
 
@@ -565,6 +608,8 @@ class StructOnlyCatalog extends InMemoryTableCatalog {
       schemaAlignmentConfig: SchemaAlignmentConfig): InMemoryBaseTable = {
     // scalastyle:on argcount
     StructOnly.check(columns)
+    constraints.collect { case c: Check => c.predicate }.filter(_ != null)
+      .foreach(StructOnly.check)
     new InMemoryTable(name, columns, partitioning, properties, constraints, distribution,
         ordering, requiredNumPartitions, advisoryPartitionSize, distributionStrictlyRequired,
         numRowsPerSplit, id, schemaAlignmentConfig) {
@@ -608,18 +653,6 @@ class StructOnlyV2FilterCatalog extends InMemoryTableCatalog {
   val pushed = mutable.ArrayBuffer.empty[Predicate]
   val extractions = mutable.ArrayBuffer.empty[VariantExtraction]
 
-  private def check(expression: V2Expression): Unit = {
-    expression match {
-      case l: LiteralValue[_] => StructOnly.check(l.dataType)
-      case c: V2Cast =>
-        StructOnly.check(c.expressionDataType)
-        StructOnly.check(c.dataType)
-      case v: V2VariantGet => StructOnly.check(v.targetType)
-      case _ =>
-    }
-    expression.children.foreach(check)
-  }
-
   override def loadTable(ident: Identifier): Table = {
     val table = super.loadTable(ident).asInstanceOf[InMemoryTable]
     new Table with SupportsRead with SupportsWrite {
@@ -636,7 +669,7 @@ class StructOnlyV2FilterCatalog extends InMemoryTableCatalog {
           override def pruneColumns(requiredSchema: StructType): Unit =
             builder.pruneColumns(requiredSchema)
           override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
-            predicates.foreach(check)
+            predicates.foreach(StructOnly.check)
             pushed ++= predicates
             predicates
           }

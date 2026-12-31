@@ -27,7 +27,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.CurrentUserContext
 import org.apache.spark.sql.catalyst.analysis.{AsOfTimestamp, AsOfVersion, NamedRelation, NoSuchDatabaseException, NoSuchFunctionException, NoSuchTableException, RelationCache, TimeTravelSpec}
 import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
-import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, V2ExpressionUtils}
+import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, Literal, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.plans.logical.{SerdeInfo, TableSpec}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{GeneratedColumn, IdentityColumn, ObjectTypeEncoding}
@@ -42,7 +42,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.ColumnImpl
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, MetadataBuilder, SqlObjectType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, MetadataBuilder, NullType, SqlObjectType, StructField, StructType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -824,7 +824,7 @@ private[sql] object CatalogV2Util {
       //       columns.
       // The "exists default" may not be present if the data source has its own way for back-fill.
       val existsDefault = extractExistsDefault(default)
-      val (sql, expr) = extractCurrentDefault(default)
+      val (sql, expr) = extractCurrentDefault(default, f.dataType)
       var metadataBuilder = new MetadataBuilder().withMetadata(f.metadata)
       existsDefault.foreach { ed =>
         metadataBuilder = metadataBuilder.putString(EXISTS_DEFAULT_COLUMN_METADATA_KEY, ed)
@@ -842,8 +842,18 @@ private[sql] object CatalogV2Util {
     }
   }
 
-  private def extractCurrentDefault(default: ColumnDefaultValue): (String, Option[Expression]) = {
-    val expr = Option(default.getExpression).flatMap(V2ExpressionUtils.toCatalyst)
+  private def extractCurrentDefault(
+      default: ColumnDefaultValue,
+      columnType: DataType): (String, Option[Expression]) = {
+    val expr = Option(default.getExpression).flatMap(V2ExpressionUtils.toCatalyst).flatMap {
+      // The V2 expression has a STRUCT for an OBJECT. Fields are matched by exact name. If that
+      // leaves a STRUCT, because the default has other upper or lower case names, use the SQL text.
+      case Literal(value, dataType) if hasObjectType(columnType) =>
+        val restored = ObjectTypeEncoding.restoreTypes(dataType, columnType)
+        Option.when(dataType == NullType || Cast.canAssignDefaultValue(restored, columnType))(
+          Literal(value, restored))
+      case other => Some(other)
+    }
     val sql = Option(default.getSql).orElse(expr.map(_.sql)).getOrElse {
       throw SparkException.internalError(
         s"Can't generate SQL for $default. The connector expression couldn't be " +

@@ -211,7 +211,8 @@ case class CheckConstraint(
       // `predicateSql` and read those constants in its own time zone. A write converts it back to
       // a catalyst expression with Spark's decimal types, so it also keeps rounded decimal
       // arithmetic (`checkResultScale = false`).
-      new V2ExpressionBuilder(child, true, checkTimeZone = false, checkResultScale = false)
+      new V2ExpressionBuilder(
+        child, true, checkTimeZone = false, checkResultScale = false, objectsAsStructs = true)
         .buildPredicate().orNull
     }
     val enforced = userProvidedCharacteristic.enforced.getOrElse(true)
