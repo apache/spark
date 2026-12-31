@@ -428,6 +428,27 @@ class BinBySuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("BIN BY passes through a metadata column with both analyzers") {
+    withMetricsTable {
+      withEachAnalyzer { _ =>
+        withSQLConf(SQLConf.BIN_BY_ENABLED.key -> "true") {
+          val binBy = "metrics " + binByValueClause.format("value")
+          // `collect`, because `checkAnswer` needs an operator that the single-pass analyzer does
+          // not support.
+          assert(sql(s"SELECT _metadata.file_size > 0 FROM $binBy").collect().toSeq ==
+            Seq(Row(true), Row(true)))
+          assert(sql(s"SELECT value FROM $binBy ORDER BY _metadata.file_size").collect().toSeq ==
+            Seq(Row(50.0), Row(50.0)))
+          // BIN BY keeps the plan id that Spark Connect puts on it.
+          val plan = spark.sessionState.sqlParser.parsePlan(s"SELECT _metadata FROM $binBy")
+          plan.collectFirst { case b: UnresolvedBinBy => b }.get
+            .setTagValue(LogicalPlan.PLAN_ID_TAG, 7L)
+          assertBinByKeepsPlanId(classic.Dataset.ofRows(spark, plan).queryExecution.analyzed, 7L)
+        }
+      }
+    }
+  }
+
   test("BIN BY passes through a hidden column that ORDER BY reads") {
     withEachAnalyzer { _ =>
       withSQLConf(
