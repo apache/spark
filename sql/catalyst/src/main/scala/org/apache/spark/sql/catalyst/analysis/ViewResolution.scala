@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   AttributeSet,
   Cast,
   CreateNamedStruct,
+  CreateSqlObject,
   Expression,
   NamedExpression
 }
@@ -67,7 +68,6 @@ import org.apache.spark.sql.types.{
   NullType,
   StringType,
   StructLike,
-  StructType,
   VarcharType
 }
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -294,6 +294,21 @@ object ViewResolution {
       }
     }
 
+    def valuesSatisfyBound(
+        values: Seq[Expression],
+        expected: DataType,
+        child: LogicalPlan,
+        cteDefs: Map[Long, LogicalPlan]): Boolean = expected match {
+      case StructLike(fields) if values.length == fields.length =>
+        values.zip(fields).forall { case (value, field) =>
+          !CharVarcharUtils.hasCharVarchar(field.dataType) || (value match {
+            case attr: Attribute => check(attr, field.dataType, child, cteDefs)
+            case _ => false
+          })
+        }
+      case _ => false
+    }
+
     def check(
         target: Attribute,
         expected: DataType,
@@ -349,17 +364,10 @@ object ViewResolution {
                 CharVarcharUtils.hasCharVarchar(innerTarget) &&
                 DataType.equalsIgnoreNullability(expected, innerTarget) =>
             true
-          case Some(Alias(cns: CreateNamedStruct, _)) =>
-            expected match {
-              case StructType(fields) if cns.valExprs.length == fields.length =>
-                cns.valExprs.zip(fields).forall { case (valExpr, field) =>
-                  !CharVarcharUtils.hasCharVarchar(field.dataType) || (valExpr match {
-                    case attr: Attribute => check(attr, field.dataType, p.child, cteDefs)
-                    case _ => false
-                  })
-                }
-              case _ => false
-            }
+          case Some(Alias(struct: CreateNamedStruct, _)) =>
+            valuesSatisfyBound(struct.valExprs, expected, p.child, cteDefs)
+          case Some(Alias(obj: CreateSqlObject, _)) =>
+            valuesSatisfyBound(obj.valExprs, expected, p.child, cteDefs)
           case _ => false
         }
       case a: Aggregate =>

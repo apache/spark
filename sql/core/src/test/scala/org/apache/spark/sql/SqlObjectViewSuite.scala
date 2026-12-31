@@ -18,6 +18,7 @@
 package org.apache.spark.sql
 
 import org.apache.spark.{SparkException, SparkThrowable}
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.connector.catalog.InMemoryRelationCatalog
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{SharedSparkSession, SQLTestUtils}
@@ -329,6 +330,36 @@ class SqlObjectViewSuite extends SqlObjectViewSuiteBase with SharedSparkSession 
             }
           } finally {
             views.foreach(view => sql(s"DROP VIEW IF EXISTS $view"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63484: a v2 view does not cast an unchanged OBJECT built from CHAR columns") {
+    val view = "test_view_catalog.ns.v"
+    withSQLConf(
+      SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+      "spark.sql.catalog.test_view_catalog" -> classOf[InMemoryRelationCatalog].getName) {
+      Seq("named_struct", "object").foreach { function =>
+        withTempPath { path =>
+          withTable("t") {
+            // The value is longer than the type of the table allows. A read does not check this.
+            sql("SELECT 'toolong' AS c").write.parquet(path.getCanonicalPath)
+            sql(s"CREATE TABLE t (c CHAR(3)) USING parquet LOCATION '${path.toURI}'")
+            try {
+              sql(s"CREATE VIEW $view AS SELECT $function('a', c) AS o FROM t")
+              withBothAnalyzers {
+                val df = sql(s"SELECT o FROM $view WHERE o.a = 'toolong'")
+                assert(df.collect() === Array(Row(Row("toolong"))), function)
+                val casts = df.queryExecution.analyzed.flatMap(_.expressions).flatMap(_.collect {
+                  case c: Cast if c.child.dataType != c.dataType => c
+                })
+                assert(casts.isEmpty, function)
+              }
+            } finally {
+              sql(s"DROP VIEW IF EXISTS $view")
+            }
           }
         }
       }
