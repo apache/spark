@@ -151,6 +151,9 @@ class V2ExpressionBuilder(
     case _ => false
   }
 
+  private def hasObjectType(dataType: DataType): Boolean =
+    dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
+
   private def translateLiteral(l: Literal): V2Expression = l match {
     case Literal(true, BooleanType) => new AlwaysTrue()
     case Literal(false, BooleanType) => new AlwaysFalse()
@@ -159,6 +162,8 @@ class V2ExpressionBuilder(
 
   private def generateExpression(
       expr: Expression, isPredicate: Boolean = false): Option[V2Expression] = expr match {
+    // A connector may not know the OBJECT type.
+    case Literal(_, dataType) if hasObjectType(dataType) => None
     case literal: Literal => Some(translateLiteral(literal))
     case _ if expr.contextIndependentFoldable
         && SQLConf.get.getConfByKeyStrict[Boolean]("spark.sql.optimizer.datasourceV2ExprFolding") =>

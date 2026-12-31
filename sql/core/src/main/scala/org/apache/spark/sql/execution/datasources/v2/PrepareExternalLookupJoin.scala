@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{ExternalLookupFilter, Extern
   LookupKeyComparison, PreparedExternalLookupJoin, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_LOOKUP_JOIN, LOOKUP_ONLY_RELATION}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{SupportsRead, TableCapability}
 import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, FieldReference}
@@ -270,7 +271,8 @@ object PrepareExternalLookupJoin extends Rule[LogicalPlan] with PredicateHelper
       }
     scanBuilder match {
       case builder: SupportsPushDownRequiredColumns =>
-        builder.pruneColumns(requiredColumns.toStructType)
+        builder.pruneColumns(
+          PushDownUtils.schemaForScan(relation.table, requiredColumns.toStructType))
       case _ =>
     }
 
@@ -289,10 +291,12 @@ object PrepareExternalLookupJoin extends Rule[LogicalPlan] with PredicateHelper
       nonNull(scan.readSchema(), "Scan.readSchema()"))
     val columnsByName = relation.output.groupBy(_.name)
     val lookupInput = readSchema.fields.map { field =>
-      columnsByName.getOrElse(field.name, Nil).find { attr =>
-        DataType.equalsIgnoreNullability(attr.dataType, field.dataType)
-      }.map { attr =>
-        attr.withDataType(withStricterNullability(attr.dataType, field.dataType))
+      columnsByName.getOrElse(field.name, Nil).map { attr =>
+        attr -> PushDownUtils.restoreObjectTypes(field, attr).dataType
+      }.find { case (attr, readType) =>
+        DataTypeUtils.equalsIgnoreAllNullability(attr.dataType, readType)
+      }.map { case (attr, readType) =>
+        attr.withDataType(withStricterNullability(attr.dataType, readType))
           .withNullability(attr.nullable && field.nullable)
       }.getOrElse {
         throw QueryCompilationErrors.invalidDataSourceExternalLookupError(

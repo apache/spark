@@ -621,7 +621,8 @@ private[sql] object StreamingV2ScanPushDown
       }
       builder match {
         case pruning: SupportsPushDownRequiredColumns =>
-          pruning.pruneColumns(DataTypeUtils.fromAttributes(columns))
+          pruning.pruneColumns(
+            PushDownUtils.schemaForScan(table, DataTypeUtils.fromAttributes(columns)))
         case _ =>
       }
       builder.build()
@@ -748,9 +749,11 @@ private[sql] object StreamingV2ScanPushDown
     val unknown = names.filterNot(columns.contains)
     val repeated = names.diff(names.distinct).distinct
     lazy val retyped = fields.filterNot { field =>
-      DataType.equalsIgnoreNullability(
-        CharVarcharUtils.replaceCharVarcharWithStringAlways(field.dataType),
-        CharVarcharUtils.replaceCharVarcharWithStringAlways(columns(field.name).dataType))
+      val column = columns(field.name)
+      DataTypeUtils.equalsIgnoreAllNullability(
+        CharVarcharUtils.replaceCharVarcharWithStringAlways(
+          PushDownUtils.restoreObjectTypes(field, column).dataType),
+        CharVarcharUtils.replaceCharVarcharWithStringAlways(column.dataType))
     }
     lazy val readColumns = names.map(columns)
     lazy val missing = requiredOutput.filterNot(AttributeSet(readColumns).contains)

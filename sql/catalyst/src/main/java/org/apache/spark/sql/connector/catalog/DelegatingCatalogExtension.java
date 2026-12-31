@@ -56,17 +56,21 @@ public abstract class DelegatingCatalogExtension implements CatalogExtension {
 
   /**
    * Returns the delegate's capabilities, except
-   * {@link TableCatalogCapability#SUPPORTS_CREATE_TABLE_WITH_WRITE_DISTRIBUTION_AND_ORDERING}.
+   * {@link TableCatalogCapability#SUPPORTS_CREATE_TABLE_WITH_WRITE_DISTRIBUTION_AND_ORDERING} and
+   * {@link TableCatalogCapability#SUPPORTS_OBJECT_TYPE}.
    * This class passes a {@link TableInfo} on through the {@code Column[]} overloads, which cannot
    * carry a requested write distribution and ordering. A subclass that overrides each
    * {@link TableInfo} overload it can be reached through may add the capability back; see
    * {@link TableCatalogCapability#SUPPORTS_CREATE_TABLE_WITH_WRITE_DISTRIBUTION_AND_ORDERING}.
+   * A subclass usually has tables of its own, so it has to declare itself that it can handle the
+   * OBJECT type.
    */
   @Override
   public Set<TableCatalogCapability> capabilities() {
     Set<TableCatalogCapability> capabilities = new HashSet<>(asTableCatalog().capabilities());
     capabilities.remove(
       TableCatalogCapability.SUPPORTS_CREATE_TABLE_WITH_WRITE_DISTRIBUTION_AND_ORDERING);
+    capabilities.remove(TableCatalogCapability.SUPPORTS_OBJECT_TYPE);
     return capabilities;
   }
 

@@ -20,7 +20,8 @@ package org.apache.spark.sql.catalyst.util
 import org.apache.spark.{SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding.{decode, encode, OBJECTS_METADATA_KEY}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding.{decode, encode, hasMarkers, restoreTypes, OBJECTS_METADATA_KEY}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, TableChange}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -50,12 +51,6 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
       Nil
     }
     own ++ nested(field.dataType)
-  }
-
-  /** Returns `dataType` with a STRUCT of the same fields for every OBJECT in it, at any depth. */
-  private def objectsAsStructs(dataType: DataType): DataType = dataType.transformRecursively {
-    case SqlObjectType(fields) =>
-      StructType(fields.map(f => f.copy(dataType = objectsAsStructs(f.dataType))))
   }
 
   private def withoutMetadata(dataType: DataType): DataType = dataType.transformRecursively {
@@ -174,7 +169,7 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
             case u: ExampleObjectUDT => u.sqlType
           }
           assert(CharVarcharUtils.getRawType(column.dataType, column.metadata)
-            .map(withoutMetadata).contains(objectsAsStructs(expected)))
+            .map(withoutMetadata).contains(DataTypeUtils.objectsAsStructs(expected)))
         }
       }
       Seq("true", "false").foreach { enabled =>
@@ -513,5 +508,28 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
     val schema = column("c STRUCT<a: STRING, b: BIGINT>", "struct<a:char(3),b:int>")
     assert(encode(schema) === schema)
     assert(decode(schema) === schema)
+  }
+
+  test("SPARK-63486: restore the OBJECT types of a pruned or reordered schema") {
+    val schema = schemaOf(
+      "o OBJECT<a INT, n ARRAY<OBJECT<x INT, y INT>>>, s STRUCT<o: OBJECT<b INT>, c: INT>, " +
+        "m MAP<OBJECT<k INT>, OBJECT<v INT>>, i INT")
+    val stored = encode(schema)
+    assert(hasMarkers(stored))
+    assert(!hasMarkers(schema))
+    assert(!hasMarkers(IntegerType))
+    assert(hasMarkers(MapType(StringType, ArrayType(stored))))
+    assert(restoreTypes(stored, schema) === schema)
+    assert(restoreTypes(schema, schema) === schema)
+    // Without the metadata too, as a connector can build the read schema itself.
+    assert(restoreTypes(DataTypeUtils.objectsAsStructs(schema), schema) === schema)
+
+    val pruned = schemaOf("i INT, s STRUCT<o: OBJECT<b INT>>, o OBJECT<n ARRAY<OBJECT<y INT>>>")
+    assert(restoreTypes(DataTypeUtils.objectsAsStructs(pruned), schema) === pruned)
+    assert(restoreTypes(encode(pruned), schema) === pruned)
+
+    // A field that only the read schema has keeps its type.
+    val extra = new StructType().add("z", new StructType().add("a", IntegerType))
+    assert(restoreTypes(extra, schema) === extra)
   }
 }

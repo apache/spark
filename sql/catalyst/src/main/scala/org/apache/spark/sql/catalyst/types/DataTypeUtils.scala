@@ -407,7 +407,7 @@ object DataTypeUtils {
   }
 
   def toAttributes(columns: Array[Column]): Seq[AttributeReference] = {
-    toAttributes(CatalogV2Util.v2ColumnsToStructType(columns))
+    toAttributes(CatalogV2Util.v2ColumnsToStructType(CatalogV2Util.restoreObjectTypes(columns)))
   }
 
   def fromAttributes(attributes: Seq[Attribute]): StructType =

@@ -698,7 +698,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
           AppendDataExecV1(
             a.output,
             v1,
-            analyzedQuery.get,
+            DataSourceV2Strategy.queryForV1Write(r, analyzedQuery.get),
             refreshCache(r),
             v1Write,
             isInsertOnlyMerge) :: Nil
@@ -719,7 +719,11 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         case v1Write: V1Write =>
           assert(analyzedQuery.isDefined)
           OverwriteByExpressionExecV1(
-            o.output, v1, analyzedQuery.get, refreshCache(r), v1Write) :: Nil
+            o.output,
+            v1,
+            DataSourceV2Strategy.queryForV1Write(r, analyzedQuery.get),
+            refreshCache(r),
+            v1Write) :: Nil
         case v2Write =>
           throw QueryCompilationErrors.batchWriteCapabilityError(
             v1, v2Write.getClass.getName, classOf[V1Write].getName)
@@ -1105,6 +1109,15 @@ private object AddCheckConstraintTarget {
 }
 
 private[sql] object DataSourceV2Strategy extends Logging {
+
+  /**
+   * Returns `query` for a V1 write to `relation`, with the schema that the connector gets for it:
+   * an OBJECT is a STRUCT if the table has the stored form of the OBJECT type.
+   */
+  private def queryForV1Write(relation: DataSourceV2Relation, query: LogicalPlan): LogicalPlan = {
+    val schema = CatalogV2Util.schemaForConnector(relation.table, relation.catalog, query.schema)
+    DataSourceV2Utils.castObjects(query, schema)
+  }
 
   /**
    * Translates a Catalyst [[Expression]] to a data source V2 [[Predicate]] if the entire

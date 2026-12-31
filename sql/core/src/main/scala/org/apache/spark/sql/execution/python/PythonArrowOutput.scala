@@ -27,11 +27,12 @@ import org.apache.arrow.vector.ipc.ArrowStreamReader
 
 import org.apache.spark.{SparkEnv, TaskContext}
 import org.apache.spark.api.python.{BasePythonRunner, PythonWorker, PythonWorkerHandle, SpecialLengths}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils.objectsAsStructs
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.vectorized.ReusedArrowColumnVector
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, SqlObjectType, StructType}
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
 
@@ -68,11 +69,6 @@ private[python] object PythonArrowOutput {
       throw QueryExecutionErrors.arrowDataTypeMismatchError(
         operation, Seq(outputType), Seq(actualType))
     }
-  }
-
-  def objectsAsStructs(dataType: DataType): DataType = dataType.transformRecursively {
-    case SqlObjectType(fields) =>
-      StructType(fields.map(f => f.copy(dataType = objectsAsStructs(f.dataType))))
   }
 }
 

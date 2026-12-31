@@ -149,5 +149,31 @@ public enum TableCatalogCapability {
    * A {@link DelegatingTable} reports the declared distribution and ordering, but Spark reads and
    * writes it through the v1 path, which does not apply them.
    */
-  SUPPORTS_CREATE_TABLE_WITH_WRITE_DISTRIBUTION_AND_ORDERING
+  SUPPORTS_CREATE_TABLE_WITH_WRITE_DISTRIBUTION_AND_ORDERING,
+
+  /**
+   * Signals that the TableCatalog stores the OBJECT type itself.
+   * <p>
+   * With this capability, the columns and table changes that Spark passes to the catalog can have
+   * the type {@link org.apache.spark.sql.types.SqlObjectType}, also nested in other types, and
+   * {@link Table#columns()} must return it. The connector also gets it in the schemas of reads and
+   * writes.
+   * <p>
+   * Without this capability, Spark passes a STRUCT with the same fields instead. The metadata of
+   * the column, or of the nested field, that contains the OBJECT has the key {@code __OBJECTS},
+   * which tells Spark which STRUCTs are OBJECTs. Spark restores the OBJECT types from it when it
+   * reads {@link Table#columns()}, so a catalog that keeps the metadata of columns, see
+   * {@link Column#metadataInJSON()}, and of nested fields supports OBJECT without any change. In a
+   * catalog that drops this metadata, the column is a STRUCT. An ALTER TABLE statement that adds a
+   * column or nested field with an OBJECT in its type fails, as a {@link TableChange} has no
+   * metadata.
+   * <p>
+   * The same applies to the columns of a {@link View} if the catalog is also a
+   * {@link ViewCatalog}. A catalog that only has views always gets the STRUCT.
+   * <p>
+   * {@link DelegatingCatalogExtension} does not forward the capability from its delegate.
+   *
+   * @since 4.5.0
+   */
+  SUPPORTS_OBJECT_TYPE
 }

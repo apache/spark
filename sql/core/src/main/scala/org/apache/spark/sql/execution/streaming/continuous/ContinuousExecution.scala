@@ -117,7 +117,11 @@ class ContinuousExecution(
     uniqueSources = sources.distinct.map(s => s -> ReadLimit.allAvailable()).toMap
 
     // TODO (SPARK-27484): we should add the writing node before the plan is analyzed.
-    val write = createWrite(plan.sink.asInstanceOf[SupportsWrite], extraOptions, _logicalPlan)
+    val write = createWrite(
+      plan.sink.asInstanceOf[SupportsWrite],
+      plan.catalogAndIdent.map(_._1),
+      extraOptions,
+      _logicalPlan)
 
     if (hasDistributionRequirements(write) || hasOrderingRequirements(write)) {
       throw QueryCompilationErrors.writeDistributionAndOrderingNotSupportedInContinuousExecution()

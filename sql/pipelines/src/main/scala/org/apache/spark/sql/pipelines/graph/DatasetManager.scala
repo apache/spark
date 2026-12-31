@@ -37,7 +37,7 @@ import org.apache.spark.sql.connector.catalog.{
   TableChange,
   TableInfo
 }
-import org.apache.spark.sql.connector.catalog.CatalogV2Util.v2ColumnsToStructType
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.ColumnsHelper
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, Transform}
 import org.apache.spark.sql.execution.command.CreateViewCommand
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
@@ -476,7 +476,7 @@ object DatasetManager extends Logging {
           autoCdcAuxTableSpecOpt.foreach { autoCdcSpec =>
             AutoCdcAuxiliaryTable.validateNoTargetSequencingTypeDrift(
               existingTargetSchema =
-                CatalogV2Util.v2ColumnsToStructType(existingTable.columns()),
+                existingTable.columns().asSchema,
               targetTableIdentifier = autoCdcSpec.targetTableIdentifier,
               expectedScdType = autoCdcSpec.expectedScdType,
               expectedSequencingType = autoCdcSpec.expectedSequencingType,
@@ -725,7 +725,8 @@ object DatasetManager extends Logging {
       tableIdentifier,
       new TableInfo.Builder()
         .withProperties(properties.asJava)
-        .withColumns(CatalogV2Util.structTypeToV2Columns(schema))
+        .withColumns(CatalogV2Util.columnsForCatalog(
+          catalog, CatalogV2Util.structTypeToV2Columns(schema)))
         .withPartitions(transforms.toArray)
         .build()
     )
@@ -771,7 +772,7 @@ object DatasetManager extends Logging {
       mergeWithExistingSchema: Boolean,
       mergeWithDesiredMetadata: Boolean,
       caseSensitive: Boolean): Unit = {
-    val currentSchema = v2ColumnsToStructType(existingTable.columns())
+    val currentSchema = existingTable.columns().asSchema
     val targetSchema = if (mergeWithExistingSchema && mergeWithDesiredMetadata) {
       // Only comment changes are applied; other metadata changes (e.g. defaults, SPARK-59269) are
       // only logged.
@@ -817,6 +818,7 @@ object DatasetManager extends Logging {
 
     // If there are no table changes to evolve with, avoid the no-op round-trip alter altogether.
     if (allTableChanges.nonEmpty) {
+      CatalogV2Util.checkObjectTypeInChanges(catalog, tableIdentifier, allTableChanges)
       catalog.alterTable(tableIdentifier, allTableChanges.toArray: _*)
     }
   }

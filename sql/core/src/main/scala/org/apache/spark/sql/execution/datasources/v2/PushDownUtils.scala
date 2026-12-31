@@ -26,13 +26,13 @@ import scala.util.control.NonFatal
 import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, DynamicPruning, DynamicPruningExpression, Expression, ExpressionSet, GetStructField, Literal, NamedExpression, PythonUDF, SchemaPruning, SubqueryExpression, V2ExpressionUtils}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, DynamicPruning, DynamicPruningExpression, Expression, ExpressionSet, GetStructField, Literal, NamedExpression, PythonUDF, SchemaPruning, SubqueryExpression, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.plans.logical.SampleMethod
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, InternalRowComparableWrapper}
-import org.apache.spark.sql.connector.catalog.Table
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, InternalRowComparableWrapper, ObjectTypeEncoding}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Table}
 import org.apache.spark.sql.connector.expressions.{IdentityTransform, SortOrder, Transform}
 import org.apache.spark.sql.connector.expressions.filter.{And => V2And, Not => V2Not, Or => V2Or, Predicate}
 import org.apache.spark.sql.connector.read.{HasPartitionKey, InputPartition, SampleMethod => SampleMethodV2, Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters, SupportsRuntimeV2Filtering}
@@ -42,7 +42,7 @@ import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, DataSourc
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{EvaluatesAllPushedPredicates, PartitionPredicateField, PartitionPredicateImpl, SupportsPushDownCatalystFilters, SupportsRuntimeCatalystFiltering}
 import org.apache.spark.sql.sources
-import org.apache.spark.sql.types.{MetadataBuilder, StructField, StructType}
+import org.apache.spark.sql.types.{MetadataBuilder, SqlObjectType, StructField, StructType}
 import org.apache.spark.util.ArrayImplicits.SparkArrayOps
 import org.apache.spark.util.collection.Utils
 
@@ -878,18 +878,48 @@ object PushDownUtils extends Logging {
           new StructType()
         }
         val neededFieldNames = neededOutput.map(_.name).toSet
-        r.pruneColumns(StructType(prunedSchema.filter(f => neededFieldNames.contains(f.name))))
+        r.pruneColumns(schemaForScan(
+          relation.table, StructType(prunedSchema.filter(f => neededFieldNames.contains(f.name)))))
         val scan = r.build()
         scan -> toOutputAttrs(scan.readSchema(), relation)
 
       case r: SupportsPushDownRequiredColumns =>
-        r.pruneColumns(neededOutput.toStructType)
+        r.pruneColumns(schemaForScan(relation.table, neededOutput.toStructType))
         val scan = r.build()
         // always project, in case the relation's output has been updated and doesn't match
         // the underlying table schema
         scan -> toOutputAttrs(scan.readSchema(), relation)
 
       case _ => scanBuilder.build() -> relation.output
+    }
+  }
+
+  /**
+   * Returns the schema that a scan of `table` is asked to read for `schema`, some columns of the
+   * relation. The relation only has an OBJECT if the table has the type or its stored form.
+   */
+  def schemaForScan(table: Table, schema: StructType): StructType =
+    CatalogV2Util.schemaForConnector(table, catalog = None, schema)
+
+  /**
+   * Returns `field`, which a scan reads for `column`, with the OBJECT types of `column`. The scan
+   * of a table that has the stored form of the OBJECT type returns a STRUCT, with the same layout.
+   */
+  def restoreObjectTypes(field: StructField, column: Attribute): StructField = {
+    if (column.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      val like = StructType(Seq(StructField(field.name, column.dataType)))
+      val restored = ObjectTypeEncoding.restoreFields(Array(field), like.fields).head
+      // The type string for CHAR and VARCHAR has the OBJECT types too.
+      val typeString = CharVarcharUtils.getRawTypeString(column.metadata)
+      if (typeString.isDefined && CharVarcharUtils.getRawTypeString(field.metadata).isDefined) {
+        restored.copy(metadata = new MetadataBuilder().withMetadata(restored.metadata)
+          .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, typeString.get)
+          .build())
+      } else {
+        restored
+      }
+    } else {
+      field
     }
   }
 
@@ -923,7 +953,8 @@ object PushDownUtils extends Logging {
       relation.table.isInstanceOf[RowLevelOperationTable]
     schema.map { field =>
       val orig = nameToAttr(field.name)
-      val readField = toOutputField(field, orig, restoreFromMetadata = relation.readPolicy.inScan)
+      val readField = toOutputField(
+        restoreObjectTypes(field, orig), orig, restoreFromMetadata = relation.readPolicy.inScan)
       // Keep exprId. Drop __CHAR_VARCHAR_TYPE_STRING only when the relation
       // attribute already has none; keep it otherwise. This runs in the
       // optimizer with no second padding pass, so re-stamping a cleaned

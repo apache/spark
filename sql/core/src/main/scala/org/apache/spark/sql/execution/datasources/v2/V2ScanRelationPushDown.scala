@@ -711,7 +711,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         sHolder.output = sHolder.output.filter { a =>
           oldExprIdToRelAttr.get(newToOldExprId(a.exprId)).exists(requiredColumns.contains)
         }
-        r.pruneColumns(neededRelOutput.toStructType)
+        r.pruneColumns(PushDownUtils.schemaForScan(
+          sHolder.relation.table, neededRelOutput.toStructType))
       case _ => // builder does not support column pruning; holder.output stays full-schema
     }
 
@@ -1022,13 +1023,26 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       }
     }
 
+  // The columns that the scan reads for the output of `holder`, which has them in the same order,
+  // but possibly with other names.
+  private def readOutput(scan: Scan, holder: ScanBuilderHolder): Seq[AttributeReference] = {
+    val fields = scan.readSchema().fields.toSeq
+    if (fields.length == holder.output.length) {
+      toAttributes(StructType(fields.zip(holder.output).map { case (field, column) =>
+        PushDownUtils.restoreObjectTypes(field, column)
+      }))
+    } else {
+      toAttributes(StructType(fields))
+    }
+  }
+
   def buildScanWithPushedAggregate(plan: LogicalPlan): LogicalPlan = plan.transform {
     case holder: ScanBuilderHolder if holder.pushedAggregate.isDefined =>
       // No need to do column pruning because only the aggregate columns are used as
       // DataSourceV2ScanRelation output columns. All the other columns are not
       // included in the output.
       val scan = holder.builder.build()
-      val realOutput = toAttributes(scan.readSchema())
+      val realOutput = readOutput(scan, holder)
       assert(realOutput.length == holder.output.length,
         "The data source returns unexpected number of columns")
       val wrappedScan = getWrappedScan(scan, holder)
@@ -1050,7 +1064,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   def buildScanWithPushedJoin(plan: LogicalPlan): LogicalPlan = plan.transform {
     case holder: ScanBuilderHolder if holder.joinedRelations.length > 1 =>
       val scan = holder.builder.build()
-      val realOutput = toAttributes(scan.readSchema())
+      val realOutput = readOutput(scan, holder)
       assert(realOutput.length == holder.output.length,
         "The data source returns unexpected number of columns")
       val wrappedScan = getWrappedScan(scan, holder)
@@ -1079,7 +1093,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
 
       // Build the scan
       val scan = holder.builder.build()
-      val realOutput = toAttributes(scan.readSchema())
+      val realOutput = readOutput(scan, holder)
       assert(realOutput.length == holder.output.length,
         s"The data source returns ${realOutput.length} columns but the plan expected " +
         s"${holder.output.length}: scan=[${realOutput.map(_.name).mkString(",")}], " +

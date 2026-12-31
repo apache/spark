@@ -90,6 +90,7 @@ object ResolveSchemaEvolution extends Rule[LogicalPlan] {
       catalog: TableCatalog,
       ident: Identifier,
       changes: Seq[TableChange]): Unit = {
+    CatalogV2Util.checkObjectTypeInChanges(catalog, ident, changes)
     try {
       catalog.alterTable(ident, changes: _*)
     } catch {

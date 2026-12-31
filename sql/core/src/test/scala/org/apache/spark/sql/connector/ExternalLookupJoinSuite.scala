@@ -51,7 +51,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationR
   ExternalLookupTransform, Filter, Join, JoinHint, LeafNode, LogicalPlan,
   PreparedExternalLookupJoin, RepartitionByExpression, Union, WithCTE}
 import org.apache.spark.sql.catalyst.trees.TreePattern.LOOKUP_ONLY_RELATION
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData, ObjectTypeEncoding}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.ExternalLookupSelection.positionsWhere
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryBaseTable,
@@ -93,7 +93,7 @@ import org.apache.spark.sql.streaming.{ResultsCollector, StreamingQuery, Streami
 import org.apache.spark.sql.streaming.util.{GlobalSingletonManualClock, StreamManualClock}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, DataType, Decimal, DecimalType, DoubleType,
-  IntegerType, MapType, StringType, StructType, UserDefinedType}
+  IntegerType, MapType, SqlObjectType, StringType, StructField, StructType, UserDefinedType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.tags.DataSourceV2Test
@@ -5908,6 +5908,25 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-63486: a lookup join returns an OBJECT that the connector has as a STRUCT") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        "spark.sql.catalog.object_lookup_cat" ->
+          classOf[EvolvingExternalLookupTestCatalog].getName) {
+      EvolvingExternalLookupTable.schemaChange.set("object")
+      val lookup = spark.table("object_lookup_cat.ns.lookup")
+      val left = streamOf(Seq(1, 3).toDF("employee"))
+      val joined = left.join(lookup, left("employee") === lookup("id"), "left_outer")
+        .select($"employee", $"info", $"info.plan")
+      assert(joined.schema("info").dataType.isInstanceOf[SqlObjectType])
+      checkStream(joined, Seq(Row(1, Row("pro"), "pro"), Row(3, null, null)))
+      checkStream(
+        left.join(lookup, left("employee") === lookup("id") &&
+          lookup("info") === expr("object('plan', 'basic')")),
+        Nil)
+    }
+  }
+
   test("a stream over a versioned lookup table keeps running after the table gains a column") {
     // A micro-batch loads a versioned table again, and when the table has gained a column or a
     // nested field, a projection to the analyzed columns sits above the relation. The catalog has
@@ -7967,6 +7986,7 @@ class EvolvingExternalLookupTestCatalog extends TableCatalog {
 
 object EvolvingExternalLookupTable {
   // "none", "column" once a top-level column is added, or "nestedField" once the struct gains one.
+  // "object" for the original schema with the stored form of an OBJECT.
   val schemaChange = new AtomicReference("none")
 }
 
@@ -7980,6 +8000,10 @@ case class EvolvingExternalLookupTable(lookupOnly: Boolean) extends Table with S
     case "none" => StructType.fromDDL("id INT, info STRUCT<plan: STRING>")
     case "column" => StructType.fromDDL("id INT, info STRUCT<plan: STRING>, seats INT")
     case "nestedField" => StructType.fromDDL("id INT, info STRUCT<plan: STRING, seats: INT>")
+    case "object" =>
+      ObjectTypeEncoding.encode(new StructType()
+        .add("id", "int")
+        .add("info", SqlObjectType(Array(StructField("plan", StringType)))))
   }
   override def version(): String = EvolvingExternalLookupTable.schemaChange.get()
   override def capabilities(): java.util.Set[TableCapability] =

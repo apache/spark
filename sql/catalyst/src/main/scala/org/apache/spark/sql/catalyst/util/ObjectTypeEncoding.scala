@@ -252,6 +252,50 @@ private[sql] object ObjectTypeEncoding {
     field.copy(dataType = dataType, metadata = metadata)
   }
 
+  /** Whether a field in `dataType` has a marker in its metadata. */
+  def hasMarkers(dataType: DataType): Boolean = dataType match {
+    case StructLike(fields) =>
+      fields.exists(f => f.metadata.contains(OBJECTS_METADATA_KEY) || hasMarkers(f.dataType))
+    case a: ArrayType => hasMarkers(a.elementType)
+    case m: MapType => hasMarkers(m.keyType) || hasMarkers(m.valueType)
+    case _ => false
+  }
+
+  /**
+   * Returns `dataType` with a STRUCT replaced by an OBJECT wherever `like` has an OBJECT, and
+   * without markers there. Fields are matched by name, so `dataType` can have fewer of them, as
+   * after column pruning.
+   */
+  def restoreTypes(dataType: DataType, like: DataType): DataType = (dataType, like) match {
+    case (StructLike(fields), SqlObjectType(likeFields)) =>
+      SqlObjectType(restoreFields(fields, likeFields))
+    case (StructType(fields), StructType(likeFields)) =>
+      StructType(restoreFields(fields, likeFields))
+    case (a: ArrayType, l: ArrayType) =>
+      a.copy(elementType = restoreTypes(a.elementType, l.elementType))
+    case (m: MapType, l: MapType) =>
+      m.copy(
+        keyType = restoreTypes(m.keyType, l.keyType),
+        valueType = restoreTypes(m.valueType, l.valueType))
+    case _ => dataType
+  }
+
+  /** Same as [[restoreTypes]], for the fields of a schema, STRUCT or OBJECT. */
+  def restoreFields(
+      fields: Array[StructField],
+      likeFields: Array[StructField]): Array[StructField] = {
+    val likeTypes = likeFields.map(f => f.name -> f.dataType).toMap
+    fields.map { f =>
+      val metadata = if (f.metadata.contains(OBJECTS_METADATA_KEY)) {
+        f.metadata.withKeyRemoved(OBJECTS_METADATA_KEY)
+      } else {
+        f.metadata
+      }
+      val dataType = likeTypes.get(f.name).fold(f.dataType)(restoreTypes(f.dataType, _))
+      f.copy(dataType = dataType, metadata = metadata)
+    }
+  }
+
   /** Returns the paths of the marker of `field`, or an empty list if it has none. */
   private def readPaths(field: StructField, name: Seq[String]): Seq[String] = {
     if (field.metadata.contains(OBJECTS_METADATA_KEY)) {

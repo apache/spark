@@ -57,7 +57,8 @@ class V2SessionCatalog(catalog: SessionCatalog)
 
   override def capabilities(): util.Set[TableCatalogCapability] = {
     Set(
-      TableCatalogCapability.SUPPORT_COLUMN_DEFAULT_VALUE
+      TableCatalogCapability.SUPPORT_COLUMN_DEFAULT_VALUE,
+      TableCatalogCapability.SUPPORTS_OBJECT_TYPE
     ).asJava
   }
 
@@ -272,7 +273,8 @@ class V2SessionCatalog(catalog: SessionCatalog)
       columns: Array[Column],
       partitions: Array[Transform],
       properties: util.Map[String, String]): Table = {
-    createTable0(ident, CatalogV2Util.v2ColumnsToStructType(columns), partitions, properties)
+    // A catalog extension without the capability for the OBJECT type passes on its stored form.
+    createTable0(ident, columns.asSchema, partitions, properties)
   }
 
   private def toOptions(properties: Map[String, String]): Map[String, String] = {
