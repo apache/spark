@@ -21,7 +21,7 @@ import java.util.Objects
 
 import scala.collection.mutable.ArrayBuffer
 
-import breeze.linalg.{DenseMatrix => BDM, DenseVector => BDV, Matrix => BM}
+import breeze.linalg.{DenseMatrix => BDM, Matrix => BM}
 
 import org.apache.spark.{Partitioner, PartitionIdPassthrough, SparkException}
 import org.apache.spark.annotation.Since
@@ -288,21 +288,28 @@ class BlockMatrix @Since("1.3.0") (
           val arrBufferIndices = new ArrayBuffer[Int](numberNonZero)
           val arrBufferValues = new ArrayBuffer[Double](numberNonZero)
 
-          vectors.foreach { case (blockColIdx: Int, vec: Vector) =>
-              val offset = colsPerBlock * blockColIdx
-              vec.foreachNonZero { (colIdx: Int, value: Double) =>
-                arrBufferIndices += offset + colIdx
-                arrBufferValues  += value
-              }
+          vectors.toSeq.sortBy(_._1).foreach { case (blockColIdx, vec) =>
+            val offset = colsPerBlock * blockColIdx
+            vec.foreachNonZero { (colIdx, value) =>
+              arrBufferIndices += offset + colIdx
+              arrBufferValues += value
+            }
           }
           Vectors.sparse(cols, arrBufferIndices.toArray, arrBufferValues.toArray)
         } else {
-          val wholeVectorBuf = BDV.zeros[Double](cols)
-          vectors.foreach { case (blockColIdx: Int, vec: Vector) =>
+          val values = new Array[Double](cols)
+          vectors.foreach { case (blockColIdx, vec) =>
             val offset = colsPerBlock * blockColIdx
-            wholeVectorBuf(offset until Math.min(cols, offset + colsPerBlock)) := vec.asBreeze
+            vec match {
+              case dense: DenseVector =>
+                System.arraycopy(dense.values, 0, values, offset, dense.size)
+              case sparse: SparseVector =>
+                sparse.foreachActive { (colIdx, value) =>
+                  values(offset + colIdx) = value
+                }
+            }
           }
-          Vectors.fromBreeze(wholeVectorBuf)
+          Vectors.dense(values)
         }
 
       IndexedRow(rowIdx, wholeVector)

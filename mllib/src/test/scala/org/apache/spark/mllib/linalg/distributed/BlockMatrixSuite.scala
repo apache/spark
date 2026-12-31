@@ -22,7 +22,7 @@ import java.{util => ju}
 import breeze.linalg.{DenseMatrix => BDM, DenseVector => BDV, SparseVector => BSV}
 
 import org.apache.spark.{SparkException, SparkFunSuite}
-import org.apache.spark.mllib.linalg.{DenseMatrix, Matrices, Matrix, SparseMatrix}
+import org.apache.spark.mllib.linalg.{DenseMatrix, DenseVector, Matrices, Matrix, SparseMatrix, SparseVector}
 import org.apache.spark.mllib.util.MLlibTestSparkContext
 import org.apache.spark.mllib.util.TestingUtils._
 
@@ -165,6 +165,36 @@ class BlockMatrixSuite extends SparkFunSuite with MLlibTestSparkContext {
         assert(matSparse.toArray === sparseVector.toArray)
       case _ =>
         throw new RuntimeException("IndexedRow returns vectors of unexpected type")
+    }
+  }
+
+  for ((order, reverse) <- Seq("in order" -> false, "in reverse order" -> true)) {
+    test(s"SPARK-63506: toIndexedRowMatrix assembles dense rows from blocks $order") {
+      val blocks: Seq[((Int, Int), Matrix)] = Seq(
+        ((0, 0), SparseMatrix.fromCOO(1, 3, Seq((0, 0, 1.0), (0, 2, -2.0)))),
+        ((0, 1), Matrices.dense(1, 3, Array(3.0, 0.0, 4.0))),
+        ((0, 2), SparseMatrix.fromCOO(1, 2, Seq((0, 1, 5.0)))))
+      val input = sc.parallelize(if (reverse) blocks.reverse else blocks, 1)
+      val rows = new BlockMatrix(input, 1, 3, 1, 8).toIndexedRowMatrix().rows.collect()
+
+      assert(rows.map(_.index).toSeq === Seq(0L))
+      assert(rows.head.vector.isInstanceOf[DenseVector])
+      assert(rows.head.vector.toArray === Array(1.0, 0.0, -2.0, 3.0, 0.0, 4.0, 0.0, 5.0))
+    }
+
+    test(s"SPARK-63506: toIndexedRowMatrix assembles sparse rows from blocks $order") {
+      val blocks: Seq[((Int, Int), Matrix)] = Seq(
+        ((0, 0), SparseMatrix.fromCOO(1, 10, Seq((0, 1, 1.0), (0, 9, -2.0)))),
+        ((0, 2), SparseMatrix.fromCOO(1, 10, Seq((0, 3, 3.0)))),
+        ((0, 4), Matrices.dense(1, 1, Array(4.0))))
+      val input = sc.parallelize(if (reverse) blocks.reverse else blocks, 1)
+      val rows = new BlockMatrix(input, 1, 10, 1, 41).toIndexedRowMatrix().rows.collect()
+
+      assert(rows.map(_.index).toSeq === Seq(0L))
+      val vector = rows.head.vector.asInstanceOf[SparseVector]
+      assert(vector.size === 41)
+      assert(vector.indices === Array(1, 9, 23, 40))
+      assert(vector.values === Array(1.0, -2.0, 3.0, 4.0))
     }
   }
 
