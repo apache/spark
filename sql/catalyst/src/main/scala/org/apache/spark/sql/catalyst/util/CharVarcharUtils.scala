@@ -399,7 +399,49 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   // left alone.
   private def quoteRawFieldNames(dataType: => DataType, raw: String): String = {
     if (!raw.contains("struct<") && !raw.contains("object<")) return raw
-    val dt = dataType
+    respellRawType(dataType, raw, _.typeName, _.typeName, QuotingUtils.quoteIdentifier)
+  }
+
+  /**
+   * Writes "struct" for each OBJECT in the type string that `metadata` holds for a column or field
+   * of type `dataType`, for the stored form of the schema. See [[ObjectTypeEncoding]].
+   */
+  private[util] def replaceObjectInRawType(dataType: DataType, metadata: Metadata): Metadata =
+    respellInMetadata(dataType, metadata, "object<", _.typeName, _ => "struct")
+
+  /**
+   * The inverse of [[replaceObjectInRawType]]. `dataType` has the OBJECTs. The type string is not
+   * parsed, so this does not depend on `spark.sql.objectType.enabled`.
+   */
+  private[util] def restoreObjectInRawType(dataType: DataType, metadata: Metadata): Metadata =
+    respellInMetadata(dataType, metadata, "struct<", _ => "struct", _.typeName)
+
+  private def respellInMetadata(
+      dataType: DataType,
+      metadata: Metadata,
+      token: String,
+      from: DataType => String,
+      to: DataType => String): Metadata = {
+    getRawTypeString(metadata).filter(_.contains(token)).fold(metadata) { raw =>
+      new MetadataBuilder().withMetadata(metadata)
+        .putString(
+          CHAR_VARCHAR_TYPE_STRING_METADATA_KEY,
+          respellRawType(dataType, raw, from, to, identity[String]))
+        .build()
+    }
+  }
+
+  /**
+   * Rewrites the type string `raw`, which is the `catalogString` of `dt` except for CHAR/VARCHAR.
+   * `from` and `to` give the name of a STRUCT or OBJECT type in `raw` and in the result, and
+   * `fieldName` rewrites the field names. Returns any other string unchanged.
+   */
+  private def respellRawType(
+      dt: DataType,
+      raw: String,
+      from: DataType => String,
+      to: DataType => String,
+      fieldName: String => String): String = {
     val result = new java.lang.StringBuilder(raw.length)
     var pos = 0
     def take(token: String, spelling: String): Boolean = {
@@ -411,10 +453,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     def copy(token: String): Boolean = take(token, token)
     def visit(t: DataType): Boolean = t match {
       case StructLike(fields) =>
-        copy(t.typeName + "<") && fields.indices.forall { i =>
+        take(from(t) + "<", to(t) + "<") && fields.indices.forall { i =>
           val field = fields(i)
           (i == 0 || copy(",")) &&
-            take(field.name + ":", QuotingUtils.quoteIdentifier(field.name) + ":") &&
+            take(field.name + ":", fieldName(field.name) + ":") &&
             visit(field.dataType)
         } && copy(">")
       case ArrayType(et, _) => copy("array<") && visit(et) && copy(">")

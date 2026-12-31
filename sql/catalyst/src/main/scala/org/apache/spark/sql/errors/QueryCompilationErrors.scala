@@ -2009,6 +2009,46 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new NoSuchTableException(catalogName +: ident.asMultipartIdentifier)
   }
 
+  def objectMetadataInvalidValueError(
+      columnName: String,
+      metadataKey: String,
+      value: String): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_OBJECT_TYPE_METADATA.INVALID_VALUE",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "metadataKey" -> metadataKey,
+        "value" -> value))
+  }
+
+  def objectMetadataUnresolvedPathError(
+      columnName: String,
+      metadataKey: String,
+      path: Seq[String],
+      dataType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_OBJECT_TYPE_METADATA.UNRESOLVED_PATH",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "metadataKey" -> metadataKey,
+        "path" -> toSQLId(path),
+        "dataType" -> toSQLType(dataType)))
+  }
+
+  def objectMetadataPathNotStructError(
+      columnName: String,
+      metadataKey: String,
+      path: Seq[String],
+      dataType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_OBJECT_TYPE_METADATA.NOT_A_STRUCT",
+      messageParameters = Map(
+        "columnName" -> toSQLId(Seq(columnName)),
+        "metadataKey" -> metadataKey,
+        "path" -> toSQLId(path),
+        "dataType" -> toSQLType(dataType)))
+  }
+
   def objectNotSelectableError(
       catalogName: String,
       ident: Identifier,
