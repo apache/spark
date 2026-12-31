@@ -20,8 +20,7 @@ package org.apache.spark.sql.catalyst.plans.logical
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
 import org.apache.spark.sql.catalyst.analysis
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeSet, Expression,
-  Literal}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSet, Expression, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
 import org.apache.spark.sql.catalyst.trees.TreePattern.{LOCAL_RELATION, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -84,11 +83,7 @@ case class LocalRelation(
    * query.
    */
   override final def newInstance(): this.type = {
-    // The output can list one column more than once, as a folded `SELECT a, A` does. The copies
-    // keep one exprId and their own names, as in `CTERelationRef.newInstance`.
-    val rewrite = AttributeMap(output.zip(output.map(_.newInstance())))
-    LocalRelation(output.map(a => a.withExprId(rewrite(a).exprId)), data, isStreaming, stream)
-      .asInstanceOf[this.type]
+    LocalRelation(output.map(_.newInstance()), data, isStreaming, stream).asInstanceOf[this.type]
   }
 
   override protected def stringArgs: Iterator[Any] = {

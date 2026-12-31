@@ -739,12 +739,8 @@ case class InMemoryRelation(
   // Goes through `withOutput` so that `outputOrdering` is re-mapped onto the fresh exprIds.
   // Returning a relation whose `outputOrdering` still references the old attributes would break
   // canonicalization, which re-maps the ordering through the relation's own `output`.
-  // The output can list one column more than once, so the copies keep one exprId and their own
-  // names, as in `LogicalRDD.newInstance`.
-  override def newInstance(): this.type = {
-    val rewrite = AttributeMap(output.zip(output.map(_.newInstance())))
-    withOutput(output.map(a => a.withExprId(rewrite(a).exprId))).asInstanceOf[this.type]
-  }
+  override def newInstance(): this.type =
+    withOutput(output.map(_.newInstance())).asInstanceOf[this.type]
 
   // override `clone` since the default implementation won't carry over mutable states.
   override def clone(): LogicalPlan = {
