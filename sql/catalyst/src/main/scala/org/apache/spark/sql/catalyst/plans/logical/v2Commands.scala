@@ -1408,8 +1408,8 @@ case class MergeIntoTable(
   private def actionsSchemaEvolutionReady: Boolean = {
     val actions = matchedActions ++ notMatchedActions
     actions.forall {
-      case a: UpdateAction => MergeIntoTable.areSchemaEvolutionReady(a.assignments, sourceTable)
-      case a: InsertAction => MergeIntoTable.areSchemaEvolutionReady(a.assignments, sourceTable)
+      case a: UpdateAction => MergeIntoTable.areSchemaEvolutionReady(a.assignments, this)
+      case a: InsertAction => MergeIntoTable.areSchemaEvolutionReady(a.assignments, this)
       case _: DeleteAction => true
       case _ => false
     }
@@ -1453,11 +1453,9 @@ object MergeIntoTable {
     schemaEvolutionTriggeringAssignments(merge).flatMap {
       // New column: the key didn't resolve against the target, so the column is missing.
       // Applies to top-level fields (e.g. SET new_col = source.new_col) and nested fields
-      // where the leaf is missing (e.g. SET addr.zip = source.addr.zip). The attributes of an
-      // OBJECT do not evolve, so such a key stays unresolved and fails the analysis.
+      // where the leaf is missing (e.g. SET addr.zip = source.addr.zip).
       case a @ Assignment(UnresolvedAttribute(fieldPath), _)
-          if !containsColumn(merge.targetTable, fieldPath) &&
-            !isInObject(merge.targetTable, fieldPath) =>
+          if !containsColumn(merge.targetTable, fieldPath) =>
         Seq(TableChange.addColumn(fieldPath.toArray, a.value.dataType.asNullable))
 
       // Type mismatch on an existing column: the key is resolved but the source type differs.
@@ -1505,7 +1503,7 @@ object MergeIntoTable {
       case a: InsertAction => a.assignments
       case _ => Seq.empty
     }
-    assignments.filter(isSchemaEvolutionTrigger(_, merge.sourceTable))
+    assignments.filter(isSchemaEvolutionTrigger(_, merge))
   }
 
   private def extractFieldPath(expr: Expression, allowUnresolved: Boolean): Seq[String] = {
@@ -1532,8 +1530,8 @@ object MergeIntoTable {
 
   private def areSchemaEvolutionReady(
       assignments: Seq[Assignment],
-      source: LogicalPlan): Boolean = {
-    assignments.forall(assign => assign.resolved || isSchemaEvolutionTrigger(assign, source))
+      merge: MergeIntoTable): Boolean = {
+    assignments.forall(assign => assign.resolved || isSchemaEvolutionTrigger(assign, merge))
   }
 
   // Checks if an assignment key maps to the same-named source column, meaning the
@@ -1548,11 +1546,16 @@ object MergeIntoTable {
   //   value: GetStructField(AttributeReference("addr"), ..., "city") from source
   //
   // `references` contains only root attributes, so subsetOf(source.outputSet) works for both.
-  private def isSchemaEvolutionTrigger(assignment: Assignment, source: LogicalPlan): Boolean = {
+  //
+  // Nothing inside an OBJECT evolves, like in a write of the whole OBJECT. A missing attribute
+  // stays unresolved, so the MERGE fails before any other change is applied to the table.
+  private def isSchemaEvolutionTrigger(assignment: Assignment, merge: MergeIntoTable): Boolean = {
     assignment.value.resolved && {
       val keyPath = extractFieldPath(assignment.key, allowUnresolved = true)
       val valuePath = extractFieldPath(assignment.value, allowUnresolved = false)
-      keyPath == valuePath && assignment.value.references.subsetOf(source.outputSet)
+      keyPath == valuePath &&
+        assignment.value.references.subsetOf(merge.sourceTable.outputSet) &&
+        !isInObject(merge.targetTable, keyPath)
     }
   }
 }

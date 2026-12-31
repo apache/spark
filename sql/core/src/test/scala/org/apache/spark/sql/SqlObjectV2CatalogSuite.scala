@@ -597,8 +597,10 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-63487: MERGE WITH SCHEMA EVOLUTION doesn't add attributes") {
+  test("SPARK-63487: MERGE WITH SCHEMA EVOLUTION doesn't change an OBJECT") {
     val t = "rowcat.ns.t"
+    val catalog = spark.sessionState.catalogManager.catalog("rowcat")
+      .asInstanceOf[InMemoryRowLevelOperationTableCatalog]
     withTable(t) {
       sql(s"CREATE TABLE $t (pk INT NOT NULL, o OBJECT<a INT, n STRUCT<x: INT>>, " +
         "s STRUCT<a: INT, p: OBJECT<x INT>>) USING foo " +
@@ -607,8 +609,9 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
         "named_struct('a', 1, 'p', object('x', 1)))")
       def merge(set: String): Unit = sql(
         s"""MERGE WITH SCHEMA EVOLUTION INTO $t t
-           |USING (SELECT 1 AS pk, named_struct('a', 2, 'b', 3, 'n', named_struct('y', 4)) AS o,
-           |  named_struct('b', 5, 'p', named_struct('y', 6)) AS s) s
+           |USING (SELECT 1 AS pk,
+           |  named_struct('a', 2L, 'b', 3, 'n', named_struct('x', 7, 'y', 4)) AS o,
+           |  named_struct('b', 5, 'p', named_struct('y', 6)) AS s, 8 AS c) s
            |ON t.pk = s.pk WHEN MATCHED THEN UPDATE SET $set""".stripMargin)
       val before = columnTypes(t)
       Seq("o.b = s.o.b", "o.n.y = s.o.n.y", "s.p.y = s.s.p.y").foreach { set =>
@@ -616,10 +619,20 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
         assert(e.getCondition.startsWith("UNRESOLVED_COLUMN") ||
           e.getCondition === "FIELD_NOT_FOUND", set)
         assert(columnTypes(t) === before, set)
+        // Another column isn't added either, not even in the aborted transaction.
+        assert(intercept[AnalysisException](merge(s"c = s.c, $set")).getCondition ===
+          e.getCondition, set)
+        val txnTable = catalog.lastTransaction.catalog.txnTables(Identifier.of(Array("ns"), "t"))
+        assert(txnTable.columns().map(_.name).toSeq === Seq("pk", "o", "s"), set)
       }
+      // A field of a STRUCT inside the OBJECT isn't added, and a type isn't widened.
+      val e = intercept[AnalysisException](merge("o.n = s.o.n"))
+      assert(e.getCondition === "INCOMPATIBLE_DATA_FOR_TABLE.EXTRA_STRUCT_FIELDS")
+      merge("o.a = s.o.a")
+      assert(columnTypes(t) === before)
       merge("s.b = s.s.b")
       assert(columnTypes(t)("s") === "struct<a:int,p:object<x:int>,b:int>")
-      checkAnswer(sql(s"SELECT * FROM $t"), Row(1, Row(1, Row(1)), Row(1, Row(1), 5)))
+      checkAnswer(sql(s"SELECT * FROM $t"), Row(1, Row(2, Row(1)), Row(1, Row(1), 5)))
     }
   }
 
