@@ -90,6 +90,10 @@ message DataType {
 
     // A fixed-dimension SQL vector, distinct from an array or an MLlib VectorUDT.
     Vector vector = 33;
+
+    // Like a struct, but the attributes are identified by name. The names must not be empty and
+    // must be unique.
+    Object object = 34;
   }
 
   // The mode of a File type.
@@ -224,6 +228,11 @@ message DataType {
   }
 
   message Struct {
+    repeated StructField fields = 1;
+    uint32 type_variation_reference = 2;
+  }
+
+  message Object {
     repeated StructField fields = 1;
     uint32 type_variation_reference = 2;
   }
