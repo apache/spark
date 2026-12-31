@@ -18,7 +18,7 @@
 package org.apache.spark.sql.catalyst.analysis.resolver
 
 import org.apache.spark.sql.catalyst.analysis.BinByResolution
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, Expression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.{BinBy, LogicalPlan, UnresolvedBinBy}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -124,13 +124,8 @@ class BinByResolver(operatorResolver: Resolver, expressionResolver: ExpressionRe
       timeZoneId = parameters.timeZoneId
     )
 
-    val distributeReplacements =
-      AttributeMap(distributeAttributes.zip(scaledDistributeColumns))
-    val childOutput =
-      BinBy.replaceDistributeColumns(scopes.current.output, distributeReplacements)
-
     scopes.overwriteOutputAndExtendHiddenOutput(
-      output = childOutput ++ appendedAttributes,
+      output = resolvedBinBy.outputFromChild(scopes.current.output),
       retainQualifiedAccessOnlyOutput = true
     )
     removeConsumedDistributeInputsFromHiddenOutput(distributeAttributes)

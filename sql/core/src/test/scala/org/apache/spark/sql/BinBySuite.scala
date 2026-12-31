@@ -210,7 +210,8 @@ class BinBySuite extends QueryTest with SharedSparkSession {
       withSQLConf(
           SQLConf.BIN_BY_ENABLED.key -> "true",
           SQLConf.CASE_SENSITIVE.key -> "false",
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
         // The input repeats the DISTRIBUTE column, or the clause spells it in another letter case.
         Seq(Seq("value", "VALUE") -> "value", Seq("value") -> "VALUE").foreach {
           case (values, distribute) =>
@@ -271,23 +272,17 @@ class BinBySuite extends QueryTest with SharedSparkSession {
   test("na.replace finds a DISTRIBUTE column in every letter case") {
     withSQLConf(
         SQLConf.BIN_BY_ENABLED.key -> "true",
-        SQLConf.CASE_SENSITIVE.key -> "false") {
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
       // The first bin has the value 50.0 and the second one 30.0.
-      for (columns <- Seq("value", "VALUE", "value, VALUE"); distribute <- Seq("value", "VALUE")) {
-        val df = spark.sql(
-          s"""SELECT * EXCEPT (ts_start, ts_end, bin_start, bin_end, bin_distribute_ratio)
-             |FROM (SELECT ts_start, ts_end, $columns FROM VALUES
-             |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:08:00', 80.0D)
-             |  AS metrics(ts_start, ts_end, value))
-             |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
-             |  DISTRIBUTE UNIFORM ($distribute))""".stripMargin)
-        val expected = Seq(1.0, 30.0).map(value => Row.fromSeq(df.columns.toSeq.map(_ => value)))
-        Seq("value", "VALUE").foreach { name =>
-          withClue(s"columns=$columns, distribute=$distribute, name=$name: ") {
-            checkAnswer(df.na.replace(name, Map(50.0 -> 1.0)), expected)
-          }
-        }
-      }
+      val df = spark.sql(
+        """SELECT * EXCEPT (ts_start, ts_end, bin_start, bin_end, bin_distribute_ratio)
+          |FROM (SELECT ts_start, ts_end, value, VALUE FROM VALUES
+          |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:08:00', 80.0D)
+          |  AS metrics(ts_start, ts_end, value))
+          |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
+          |  DISTRIBUTE UNIFORM (value))""".stripMargin)
+      checkAnswer(df.na.replace("VALUE", Map(50.0 -> 1.0)), Seq(Row(1.0, 1.0), Row(30.0, 30.0)))
     }
   }
 

@@ -121,21 +121,25 @@ class SinglePassResolverDualRunSuite extends HybridAnalyzerSuiteBase {
   }
 
   testDualRun("ORDER BY and HAVING on a column that FROM repeats in another letter case") {
-    val from = "FROM (SELECT a, b, B FROM VALUES (1, 20), (2, 10) AS t(a, b))"
-    checkSinglePassAnswer(sql(s"SELECT a $from ORDER BY b LIMIT 1"), Row(2))
-    checkSinglePassAnswer(sql(s"SELECT a $from GROUP BY a HAVING sum(b) > 10"), Row(1))
-    // `b` in HAVING is the grouping column, not the alias, whose value is 1.
-    checkSinglePassAnswer(
-      sql(s"SELECT count(*) AS b $from GROUP BY b HAVING b > 5"), Seq(Row(1), Row(1)))
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val from = "FROM (SELECT a, b, B FROM VALUES (1, 20), (2, 10) AS t(a, b))"
+      checkSinglePassAnswer(sql(s"SELECT a $from ORDER BY b LIMIT 1"), Row(2))
+      checkSinglePassAnswer(sql(s"SELECT a $from GROUP BY a HAVING sum(b) > 10"), Row(1))
+      // `b` in HAVING is the grouping column, not the alias, whose value is 1.
+      checkSinglePassAnswer(
+        sql(s"SELECT count(*) AS b $from GROUP BY b HAVING b > 5"), Seq(Row(1), Row(1)))
+    }
   }
 
   testDualRun("ORDER BY prefers a repeated column of FROM to a session variable of its name") {
-    withSessionVariable("b") {
-      sql("DECLARE VARIABLE b INT DEFAULT 0")
-      checkSinglePassAnswer(
-        sql("SELECT a FROM (SELECT a, b, B FROM VALUES (1, 20), (2, 10) AS t(a, b)) " +
-          "ORDER BY b LIMIT 1"),
-        Row(2))
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      withSessionVariable("b") {
+        sql("DECLARE VARIABLE b INT DEFAULT 0")
+        checkSinglePassAnswer(
+          sql("SELECT a FROM (SELECT a, b, B FROM VALUES (1, 20), (2, 10) AS t(a, b)) " +
+            "ORDER BY b LIMIT 1"),
+          Row(2))
+      }
     }
   }
 

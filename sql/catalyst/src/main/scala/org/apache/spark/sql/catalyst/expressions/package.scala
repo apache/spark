@@ -385,8 +385,10 @@ package object expressions  {
         matchWithFourOrMoreQualifierParts(nameParts, resolver)
       }
 
+      // Each match has the looked-up name, so a column that the input lists more than once, also
+      // in another letter case, gives equal matches. `distinct` keeps one of them.
       val prunedCandidates = if (candidates.size > 1) {
-        candidates.filter(c => !c.metadata.contains("__is_duplicate"))
+        candidates.filter(c => !c.metadata.contains("__is_duplicate")).distinct
       } else {
         candidates
       }
@@ -410,7 +412,7 @@ package object expressions  {
       // attribute metadata to indicate that they are from metadata columns, but they should not
       // keep any restrictions that may break column resolution for normal attributes.
       // See SPARK-42084 for more details.
-      candidates.distinct.map(_.markAsAllowAnyAccess()) match {
+      candidates.map(_.markAsAllowAnyAccess()) match {
         case Seq(a) if nestedFields.nonEmpty =>
           // One match, but we also need to extract the requested nested field.
           // The foldLeft adds ExtractValues for every remaining parts of the identifier,

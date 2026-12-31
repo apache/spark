@@ -1018,10 +1018,7 @@ class NameScope(
       extractableCandidates
     }
 
-    // Each candidate has the looked-up name, so a column that is listed twice in different letter
-    // cases gives two equal candidates. Keep one, because `canPickFromAttributes` needs exactly
-    // one.
-    (filteredCandidates.distinct, nestedFields)
+    (filteredCandidates, nestedFields)
   }
 
   private def getMainOutputCandidates(candidates: Seq[Attribute]): Seq[Attribute] = {

@@ -2185,8 +2185,15 @@ case class BinBy(
   private lazy val distributeReplacements: AttributeMap[Attribute] =
     AttributeMap(distributeColumns.zip(scaledDistributeColumns))
 
-  override def output: Seq[Attribute] =
-    BinBy.replaceDistributeColumns(child.output, distributeReplacements) ++ appendedAttributes
+  override def output: Seq[Attribute] = outputFromChild(child.output)
+
+  /**
+   * The output of this node for the input columns `childOutput`: each DISTRIBUTE column replaced
+   * by its scaled column, then the appended columns. The single-pass resolver passes the columns
+   * of its scope, which can hide columns that `child.output` has.
+   */
+  def outputFromChild(childOutput: Seq[Attribute]): Seq[Attribute] =
+    BinBy.replaceDistributeColumns(childOutput, distributeReplacements) ++ appendedAttributes
 
   override def producedAttributes: AttributeSet =
     AttributeSet(scaledDistributeColumns ++ appendedAttributes)

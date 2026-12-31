@@ -450,7 +450,7 @@ object OptionalReferences {
     val decisions = (nameParts.length to 1 by -1).iterator.flatMap { length =>
       val prefix = nameParts.take(length)
       val (candidates, nestedFields) = attributeSeq.getCandidatesForResolution(prefix, resolver)
-      candidates.distinct match {
+      candidates match {
         case Seq(_, _, _*) =>
           Some(None)
         case Seq(attribute)
