@@ -37,7 +37,10 @@ object MimaExcludes {
   lazy val v45excludes: Seq[Problem => Boolean] = v44excludes ++ Seq(
     // [SPARK-60775][SQL][PYTHON] Add SparkSession.getOrCreateDataFrame
     ProblemFilters.exclude[ReversedMissingMethodProblem](
-      "org.apache.spark.sql.SparkSession.getOrCreateDataFrame")
+      "org.apache.spark.sql.SparkSession.getOrCreateDataFrame"),
+    // [SPARK-62807][CORE] The internal streaming shuffle writer now takes an ACK wait interval.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleWriter.this")
   )
 
   // Exclude rules for 4.4.x from 4.3.0 (add 4.4-specific filters below as needed).

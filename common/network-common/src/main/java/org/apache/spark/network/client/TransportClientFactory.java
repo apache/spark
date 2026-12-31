@@ -50,6 +50,7 @@ import org.apache.spark.internal.SparkLoggerFactory;
 import org.apache.spark.internal.LogKeys;
 import org.apache.spark.internal.MDC;
 import org.apache.spark.network.TransportContext;
+import org.apache.spark.network.server.RpcHandler;
 import org.apache.spark.network.server.TransportChannelHandler;
 import org.apache.spark.network.util.*;
 
@@ -277,9 +278,27 @@ public class TransportClientFactory implements Closeable {
     return createClient(address);
   }
 
+  /**
+   * Opens an unpooled connection with its own inbound handler on this factory's event loops.
+   * The caller owns the returned client and must close it.
+   */
+  public TransportClient createUnmanagedClient(
+      String remoteHost,
+      int remotePort,
+      RpcHandler handler) throws IOException, InterruptedException {
+    return createClient(
+      new InetSocketAddress(remoteHost, remotePort),
+      Objects.requireNonNull(handler));
+  }
+
   /** Create a completely new {@link TransportClient} to the remote address. */
   @VisibleForTesting
   TransportClient createClient(InetSocketAddress address)
+      throws IOException, InterruptedException {
+    return createClient(address, null);
+  }
+
+  private TransportClient createClient(InetSocketAddress address, RpcHandler handler)
       throws IOException, InterruptedException {
     logger.debug("Creating new connection to {}", address);
 
@@ -310,7 +329,9 @@ public class TransportClientFactory implements Closeable {
     bootstrap.handler(new ChannelInitializer<SocketChannel>() {
       @Override
       public void initChannel(SocketChannel ch) {
-        TransportChannelHandler clientHandler = context.initializePipeline(ch, true);
+        TransportChannelHandler clientHandler = handler == null
+          ? context.initializePipeline(ch, true)
+          : context.initializePipeline(ch, handler, true);
         clientRef.set(clientHandler.getClient());
         channelRef.set(ch);
       }
