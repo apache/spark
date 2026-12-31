@@ -32,7 +32,16 @@ from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueEr
 from pyspark.eval_handlers._base import get_eval_type_handler
 from pyspark.eval_handlers._typing import UDF
 from pyspark.serializers import CPickleSerializer
-from pyspark.sql.types import ArrayType, LongType, MapType, Row, StringType, StructField, StructType
+from pyspark.sql.types import (
+    ArrayType,
+    IntegerType,
+    LongType,
+    MapType,
+    Row,
+    StringType,
+    StructField,
+    StructType,
+)
 from pyspark.testing.utils import (
     PySparkBaseTestCase,
     have_pandas,
@@ -147,6 +156,14 @@ class StatefulEvalConfTests(PySparkBaseTestCase):
             with self.subTest(key=key):
                 conf = EvalConf({key: schema.json()})
                 self.assertEqual(getattr(conf, key), schema)
+
+    def test_nested_state_dict_preserves_mixed_case_field_values(self):
+        nested = StructType().add("Name", IntegerType()).add("b", IntegerType())
+        schema = StructType().add("st", nested)
+        worker_schema = EvalConf({"state_value_schema": schema.json()}).state_value_schema
+        assert worker_schema is not None
+        stored = worker_schema.toInternal(({"Name": 7, "b": 2},))
+        self.assertEqual(schema.fromInternal(stored).st, Row(Name=7, b=2))
 
 
 @unittest.skipIf(not (have_pandas and have_pyarrow), _missing_message)
