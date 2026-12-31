@@ -785,6 +785,8 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
           client.alterTableDataSchema(db, table, EMPTY_DATA_SCHEMA, schemaProps)
       }
     } else {
+      verifyHiveSerdeDataColumnTypes(
+        oldTable.copy(schema = StructType(newDataSchema ++ oldTable.partitionSchema)))
       client.alterTableDataSchema(db, table, hiveSchema, schemaProps)
     }
   }

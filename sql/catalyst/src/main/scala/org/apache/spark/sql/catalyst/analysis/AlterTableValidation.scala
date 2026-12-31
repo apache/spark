@@ -107,10 +107,11 @@ private[sql] object AlterTableValidation {
               val betweenStructAndObject =
                 StructObjectConversion.convert(col.field, newDataType).isDefined
               // The DEFAULT of a column that contains the field has the old type too.
-              def columnAndParents = col.field +: col.path.inits.filter(_.nonEmpty).flatMap(
-                table.schema.findNestedField(_, includeCollections = true).map(_._2)).toSeq
+              def parents = col.path.inits.filter(_.nonEmpty).flatMap(
+                table.schema.findNestedField(_, includeCollections = true).map(_._2))
               if (betweenStructAndObject &&
-                  columnAndParents.exists(StructObjectConversion.hasDefault)) {
+                  (StructObjectConversion.affectsDefault(col.field, newDataType) ||
+                    parents.exists(StructObjectConversion.hasDefault))) {
                 throw QueryCompilationErrors.structObjectConversionWithDefaultError(
                   errors.toSQLId(table.name), errors.toSQLId(fieldName), alter.origin)
               }

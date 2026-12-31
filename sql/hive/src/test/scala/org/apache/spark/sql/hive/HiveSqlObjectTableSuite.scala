@@ -85,7 +85,10 @@ class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingl
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
       withTable("t") {
         sql("CREATE TABLE t (id INT, s STRUCT<a: INT>) STORED AS PARQUET")
-        intercept[AnalysisException](sql("ALTER TABLE t ALTER COLUMN s TYPE OBJECT<a INT>"))
+        val e = intercept[AnalysisException] {
+          sql("ALTER TABLE t ALTER COLUMN s TYPE OBJECT<a INT>")
+        }
+        assert(e.getCondition === "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
         assert(spark.table("t").schema("s").dataType === new StructType().add("a", IntegerType))
       }
     }

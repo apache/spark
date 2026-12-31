@@ -554,6 +554,75 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
     }
   }
 
+  Seq("structcat", "objectcat").foreach { catalog =>
+    test(s"SPARK-63487: existing rows and DataFrames after attribute changes in $catalog") {
+      val results = Seq("STRUCT" -> "named_struct", "OBJECT" -> "object").map {
+        case (kind, function) =>
+          val t = s"$catalog.ns.t"
+          var outcomes = Seq.empty[Seq[Row]]
+          withTable(t) {
+            sql(s"CREATE TABLE $t (id INT, o $kind<a: INT, b: STRING, n: $kind<x: INT>>, " +
+              s"l ARRAY<$kind<k: INT>>, m MAP<STRING, $kind<v: INT>>) USING foo")
+            sql(s"INSERT INTO $t VALUES (1, $function('a', 1, 'b', 'x', 'n', $function('x', 2)), " +
+              s"array($function('k', 3), NULL), map('p', $function('v', 4))), " +
+              "(2, NULL, NULL, NULL)")
+            val before = spark.table(t)
+            outcomes = Seq(
+              "ALTER COLUMN o.a COMMENT 'c'",
+              "ADD COLUMN o.c INT",
+              "ADD COLUMN o.n.y INT",
+              "ADD COLUMN l.element.j INT",
+              "ADD COLUMN m.value.w INT",
+              "ALTER COLUMN o.b FIRST",
+              "DROP COLUMN o.c").flatMap { change =>
+              sql(s"ALTER TABLE $t $change")
+              withClue(s"$kind, $change: ") {
+                val old = before.orderBy("id").collect().toSeq
+                assert(old.head.getStruct(1).schema.fieldNames === Array("a", "b", "n"))
+                Seq(old, spark.table(t).orderBy("id").collect().toSeq)
+              }
+            }
+          }
+          outcomes
+      }
+      assert(results.head === results.last)
+      // The old DataFrame returns the same rows after each change.
+      val oldRows = results.last.grouped(2).map(_.head).toSeq
+      assert(oldRows.distinct === Seq(Seq(
+        Row(1, Row(1, "x", Row(2)), Seq(Row(3), null), Map("p" -> Row(4))),
+        Row(2, null, null, null))))
+      assert(results.last.last === Seq(
+        Row(1, Row("x", 1, Row(2, null)), Seq(Row(3, null), null), Map("p" -> Row(4, null))),
+        Row(2, null, null, null)))
+    }
+  }
+
+  test("SPARK-63487: MERGE WITH SCHEMA EVOLUTION doesn't add attributes") {
+    val t = "rowcat.ns.t"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (pk INT NOT NULL, o OBJECT<a INT, n STRUCT<x: INT>>, " +
+        "s STRUCT<a: INT, p: OBJECT<x INT>>) USING foo " +
+        "TBLPROPERTIES ('auto-schema-evolution' = 'true')")
+      sql(s"INSERT INTO $t VALUES (1, object('a', 1, 'n', named_struct('x', 1)), " +
+        "named_struct('a', 1, 'p', object('x', 1)))")
+      def merge(set: String): Unit = sql(
+        s"""MERGE WITH SCHEMA EVOLUTION INTO $t t
+           |USING (SELECT 1 AS pk, named_struct('a', 2, 'b', 3, 'n', named_struct('y', 4)) AS o,
+           |  named_struct('b', 5, 'p', named_struct('y', 6)) AS s) s
+           |ON t.pk = s.pk WHEN MATCHED THEN UPDATE SET $set""".stripMargin)
+      val before = columnTypes(t)
+      Seq("o.b = s.o.b", "o.n.y = s.o.n.y", "s.p.y = s.s.p.y").foreach { set =>
+        val e = intercept[AnalysisException](merge(set))
+        assert(e.getCondition.startsWith("UNRESOLVED_COLUMN") ||
+          e.getCondition === "FIELD_NOT_FOUND", set)
+        assert(columnTypes(t) === before, set)
+      }
+      merge("s.b = s.s.b")
+      assert(columnTypes(t)("s") === "struct<a:int,p:object<x:int>,b:int>")
+      checkAnswer(sql(s"SELECT * FROM $t"), Row(1, Row(1, Row(1)), Row(1, Row(1), 5)))
+    }
+  }
+
   test("SPARK-63487: unsupported changes between STRUCT and OBJECT") {
     val t = "objectcat.ns.t"
     withTable(t, "structcat.ns.t") {
@@ -582,6 +651,19 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
         sql(s"ALTER TABLE $t ALTER COLUMN e.n TYPE OBJECT<a INT>")
       }
       assert(e.getCondition === "CANNOT_UPDATE_FIELD.STRUCT_OBJECT_WITH_DEFAULT")
+
+      // A nested field with a DEFAULT whose type changes together with the column.
+      withSQLConf(SQLConf.DEFAULT_COLUMN_ALLOWED_PROVIDERS.key ->
+          s"${SQLConf.get.getConf(SQLConf.DEFAULT_COLUMN_ALLOWED_PROVIDERS)},foo") {
+        sql(s"ALTER TABLE $t ADD COLUMN f STRUCT<x: INT>")
+        sql(s"ALTER TABLE $t ADD COLUMN f.n STRUCT<a: INT> DEFAULT named_struct('a', 1)")
+      }
+      val nested = intercept[AnalysisException] {
+        sql(s"ALTER TABLE $t ALTER COLUMN f TYPE OBJECT<x INT, n OBJECT<a INT>>")
+      }
+      assert(nested.getCondition === "CANNOT_UPDATE_FIELD.STRUCT_OBJECT_WITH_DEFAULT")
+      sql(s"ALTER TABLE $t ALTER COLUMN f TYPE OBJECT<x INT, n STRUCT<a: INT>>")
+      assert(columnTypes(t)("f") === "object<x:int,n:struct<a:int>>")
 
       sql("CREATE TABLE structcat.ns.t (s STRUCT<a: INT>, o OBJECT<a INT>) USING foo")
       Seq("s TYPE OBJECT<a INT>", "o TYPE STRUCT<a: INT>").foreach { change =>

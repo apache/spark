@@ -405,7 +405,7 @@ case class AlterTableChangeColumnCommand(
     // The converted type has the comments of the nested fields.
     val convertedType = StructObjectConversion.convert(originColumn, newColumn.dataType)
     if (convertedType.isDefined) {
-      if (StructObjectConversion.hasDefault(originColumn)) {
+      if (StructObjectConversion.affectsDefault(originColumn, newColumn.dataType)) {
         throw QueryCompilationErrors.structObjectConversionWithDefaultError(
           toSQLId(table.identifier.nameParts), toSQLId(originColumn.name), this.origin)
       }

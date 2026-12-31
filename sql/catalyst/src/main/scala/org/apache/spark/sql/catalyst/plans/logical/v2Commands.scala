@@ -41,7 +41,7 @@ import org.apache.spark.sql.errors.DataTypeErrors.toSQLType
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructType, UpCastRule}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, SqlObjectType, StringType, StructType, UpCastRule}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -1453,9 +1453,11 @@ object MergeIntoTable {
     schemaEvolutionTriggeringAssignments(merge).flatMap {
       // New column: the key didn't resolve against the target, so the column is missing.
       // Applies to top-level fields (e.g. SET new_col = source.new_col) and nested fields
-      // where the leaf is missing (e.g. SET addr.zip = source.addr.zip).
+      // where the leaf is missing (e.g. SET addr.zip = source.addr.zip). The attributes of an
+      // OBJECT do not evolve, so such a key stays unresolved and fails the analysis.
       case a @ Assignment(UnresolvedAttribute(fieldPath), _)
-          if !containsColumn(merge.targetTable, fieldPath) =>
+          if !containsColumn(merge.targetTable, fieldPath) &&
+            !isInObject(merge.targetTable, fieldPath) =>
         Seq(TableChange.addColumn(fieldPath.toArray, a.value.dataType.asNullable))
 
       // Type mismatch on an existing column: the key is resolved but the source type differs.
@@ -1518,6 +1520,14 @@ object MergeIntoTable {
 
   private def containsColumn(table: LogicalPlan, fieldPath: Seq[String]): Boolean = {
     table.schema.findNestedField(fieldPath, resolver = SQLConf.get.resolver).isDefined
+  }
+
+  /** Whether a column or nested field that contains `fieldPath` is an OBJECT. */
+  private def isInObject(table: LogicalPlan, fieldPath: Seq[String]): Boolean = {
+    fieldPath.inits.drop(1).filter(_.nonEmpty).exists { parent =>
+      table.schema.findNestedField(parent, resolver = SQLConf.get.resolver)
+        .exists(_._2.dataType.isInstanceOf[SqlObjectType])
+    }
   }
 
   private def areSchemaEvolutionReady(

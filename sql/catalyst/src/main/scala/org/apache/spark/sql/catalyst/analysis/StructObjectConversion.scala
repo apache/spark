@@ -33,16 +33,34 @@ private[sql] object StructObjectConversion {
    * metadata of the fields, except where `newType` has a comment. Returns None for any other
    * change, also if the types are the same.
    */
-  def convert(column: StructField, newType: DataType): Option[DataType] = {
+  def convert(column: StructField, newType: DataType): Option[DataType] =
+    convertField(column, newType).map(_._1)
+
+  /**
+   * Whether [[convert]] changes the type of `column`, and `column` or a nested field whose type
+   * changes with it has a DEFAULT. The conversion is not supported then.
+   */
+  def affectsDefault(column: StructField, newType: DataType): Boolean =
+    convertField(column, newType).exists(_._2)
+
+  /** Returns the converted type, and whether a field whose type changes has a DEFAULT. */
+  private def convertField(
+      column: StructField, newType: DataType): Option[(DataType, Boolean)] = {
     val current = CharVarcharUtils.restoreCharVarcharTypes(column.dataType, column.metadata)
     var changed = false
+    var changedDefault = hasDefault(column)
 
     def convertFields(
         from: Array[StructField], to: Array[StructField]): Option[Array[StructField]] = {
       if (from.length != to.length) return None
       val converted = from.zip(to).flatMap { case (f, t) =>
         if (f.name == t.name && f.nullable == t.nullable) {
-          visit(f.dataType, t.dataType).map { dt =>
+          val changedBefore = changed
+          changed = false
+          val newFieldType = visit(f.dataType, t.dataType)
+          changedDefault ||= changed && hasDefault(f)
+          changed ||= changedBefore
+          newFieldType.map { dt =>
             val field = f.copy(dataType = dt)
             t.getComment().map(field.withComment).getOrElse(field)
           }
@@ -69,7 +87,7 @@ private[sql] object StructObjectConversion {
       case _ => Option.when(from == to)(from)
     }
 
-    visit(current, newType).filter(_ => changed)
+    visit(current, newType).filter(_ => changed).map(_ -> changedDefault)
   }
 
   /**
