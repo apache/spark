@@ -508,12 +508,162 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
     info(s"RTM key factory entries=${factories.size}, owned monitors=${monitors.size}")
   }
 
+  test("R2 effective SQL diagnostics settings override core fallback before freezing the key") {
+    import org.apache.spark.sql.internal.SQLConf
+    val faultKey = "spark.sql.execution.pyspark.udf.faulthandler.enabled"
+    val intervalKey = "spark.sql.execution.pyspark.udf.tracebackDumpIntervalSeconds"
+    val inherited = Map("PYTHON_FAULTHANDLER_DIR" -> "stale",
+      "PYTHON_TRACEBACK_DUMP_INTERVAL_SECONDS" -> "999")
+    for (enabled <- Seq(false, true); interval <- Seq(0, 3600); overrideSQL <- Seq(false, true)) {
+      val settings = new SQLConf
+      settings.setConfString("spark.python.worker.faulthandler.enabled", (!enabled).toString)
+      settings.setConfString("spark.python.worker.tracebackDumpIntervalSeconds",
+        (if (interval == 0) 3600 else 0).toString)
+      if (overrideSQL) {
+        settings.setConfString(faultKey, enabled.toString)
+        settings.setConfString(intervalKey, interval.toString)
+      }
+      val effectiveEnabled = if (overrideSQL) enabled else !enabled
+      val effectiveInterval = if (overrideSQL) interval else if (interval == 0) 3600 else 0
+      SQLConf.withExistingConf(settings) {
+        withStopRunner(response = StopResponse(inheritedEnvironment = inherited)) {
+          (runner, _, _) =>
+          runner.init()
+          val environment = runner.workerEnvironment
+          assert(environment.get("PYTHON_FAULTHANDLER_DIR") ==
+            (if (effectiveEnabled) {
+              Some(org.apache.spark.api.python.BasePythonRunner.faultHandlerLogDir.toString)
+            } else None))
+          assert(environment.get("PYTHON_TRACEBACK_DUMP_INTERVAL_SECONDS") ==
+            (if (effectiveInterval > 0) Some(effectiveInterval.toString) else None))
+          assert(inherited("PYTHON_FAULTHANDLER_DIR") == "stale")
+        }
+      }
+      sc.stop()
+      sc = null
+    }
+  }
+
+  private def diagnosticHandle(read: () => Option[String]): PythonWorkerHandle =
+    new PythonWorkerHandle {
+      override def isAlive(): Boolean = false
+      override def destroy(): Boolean = fail("Diagnostics must not control worker disposition")
+      override def terminationDiagnostics(): Option[String] = read()
+    }
+
+  test("R2 diagnostic decoder preserves causes and excludes local or terminal failures") {
+    import java.nio.channels.ClosedChannelException
+    var reads = 0
+    val handle = diagnosticHandle(() => { reads += 1; Some("synthetic diagnostic") })
+    withStopRunner(response = StopResponse(handle = Some(handle))) { (runner, context, _) =>
+      runner.init()
+      val original = new EOFException("peer ended")
+      val decorated = runner.diagnosticError("poll", original)
+      assert(decorated.getMessage.contains("synthetic diagnostic"),
+        "Retained handle must supply the non-empty diagnostic")
+      assert(decorated.getCause eq original, "Diagnostic must retain original I/O cause")
+      assert(reads == 1)
+      Seq(new ClosedChannelException, new InterruptedException("local"),
+        new RuntimeException("connector")).foreach { error =>
+        assert(runner.diagnosticError("poll", error) eq error)
+      }
+      Thread.currentThread().interrupt()
+      try assert(runner.diagnosticError("poll", original) eq original)
+      finally Thread.interrupted()
+      runner.stopPolling()
+      runner.onBatchReadCompletion(successful = true)
+      runner.stop()
+      assert(runner.diagnosticError("poll", original) eq original)
+      context.markTaskFailed(new IOException("failed task"))
+      assert(runner.diagnosticError("poll", original) eq original)
+      assert(reads == 1, "Local and terminal failures must not decode worker diagnostics")
+    }
+  }
+
+  Seq("failed", "interrupted").foreach { state =>
+    test(s"R2 task teardown excludes diagnostic decoding before terminal claim - $state") {
+      var reads = 0
+      val handle = diagnosticHandle(() => { reads += 1; Some("must not be read") })
+      withStopRunner(response = StopResponse(handle = Some(handle))) { (runner, context, _) =>
+        runner.init()
+        if (state == "failed") context.markTaskFailed(new IOException("task failed"))
+        else context.markInterrupted("task interrupted")
+        val original = new EOFException("teardown EOF")
+        assert(runner.diagnosticError("poll", original) eq original)
+        assert(reads == 0)
+      }
+    }
+  }
+
+  test("R2 empty or throwing decoder preserves original error identity") {
+    val lookupFailure = new IOException("diagnostic lookup failed")
+    Seq((None, false), (Some(diagnosticHandle(() => None)), false),
+      (Some(diagnosticHandle(() => throw lookupFailure)), true)).foreach { case (handle, fails) =>
+      withStopRunner(response = StopResponse(handle = handle)) { (runner, _, _) =>
+        runner.init()
+        val original = new EOFException("peer ended")
+        assert(runner.diagnosticError("poll", original) eq original,
+          "A diagnostic failure must not replace the primary I/O error")
+        assert(original.getSuppressed.toSeq == (if (fails) Seq(lookupFailure) else Seq.empty))
+      }
+      sc.stop()
+      sc = null
+    }
+  }
+
+  test("R2 init and poll peer EOF decode once before abort or sticky failure") {
+    sc = new SparkContext(new SparkConf().setMaster("local[1]")
+      .setAppName("RTM diagnostic boundaries").set("spark.ui.enabled", "false"))
+    Seq(false, true).foreach { initialized =>
+      var reads = 0
+      val handle = diagnosticHandle(() => { reads += 1; Some("synthetic peer EOF") })
+      withScriptedRunner({ output =>
+        if (initialized) { output.writeInt(0); output.writeInt(0) }
+      }, handle = Some(handle)) { (runner, _) =>
+        if (initialized) runner.init()
+        val error = intercept[SparkException] {
+          if (initialized) runner.poll(System.currentTimeMillis() + 10000) else runner.init()
+        }
+        assert(error.getCause.isInstanceOf[EOFException])
+        assert(error.getMessage.contains("synthetic peer EOF"))
+        if (initialized) {
+          assert(intercept[SparkException] {
+            runner.poll(System.currentTimeMillis() + 10000)
+          } eq error, "Repeated poll must rethrow the same canonical diagnostic failure")
+        }
+        assert(reads == 1)
+        runner.stop()
+        assert(reads == 1)
+      }
+    }
+  }
+
+  test("R2 STOP peer EOF decodes before one destroy without release") {
+    var reads = 0
+    val handle = diagnosticHandle(() => { reads += 1; Some("synthetic STOP EOF") })
+    withStopRunner(response = StopResponse(truncateAck = true, handle = Some(handle))) {
+      (runner, _, events) =>
+        runner.init()
+        runner.stopPolling()
+        runner.onBatchReadCompletion(successful = true)
+        val error = intercept[SparkException](runner.stop())
+        assert(error.getCause.isInstanceOf[EOFException])
+        assert(error.getMessage.contains("synthetic STOP EOF"))
+        assert(reads == 1)
+        assert(events.asScala.toSeq == Seq("stop worker", "close Arrow"))
+        runner.stop()
+        assert(reads == 1)
+    }
+  }
+
   private case class StopResponse(
       terminalStatus: Int = SpecialLengths.END_OF_STREAM,
       accumulatorCount: Int = 0,
       incompleteAccumulator: Boolean = false,
       truncateAck: Boolean = false,
-      readerInitStatus: Int = 0)
+      readerInitStatus: Int = 0,
+      handle: Option[PythonWorkerHandle] = None,
+      inheritedEnvironment: Map[String, String] = Map.empty)
 
   private def withStopRunner(
       response: StopResponse = StopResponse(),
@@ -561,18 +711,19 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
       channels += peer
       peer.socket().setSoTimeout(5000)
       worker = PythonWorker(channel)
-      val function = SimplePythonFunction(Seq.empty, new HashMap[String, String],
+      val function = SimplePythonFunction(Seq.empty,
+        new HashMap[String, String](inheritedEnvironment.asJava),
         new ArrayList[String], "unused", "3.12", new ArrayList,
         new CollectionAccumulator[Array[Byte]])
       TaskContext.setTaskContext(context)
       runner = new PythonRealTimeSourceRunner(
-        function, schema, 100, Array.emptyByteArray, 0, None, Map.empty, 0L) {
+        function, schema, 100, Array.emptyByteArray, 0, None, inheritedEnvironment, 0L) {
         // Only acquisition/disposition are substituted; runner protocol and ownership are real.
         override private[streaming] def acquireWorker(
             environment: Map[String, String]): (PythonWorker, Option[PythonWorkerHandle]) = {
           acquisitionHook()
           acquired = true
-          (worker, None)
+          (worker, handle)
         }
         override private[streaming] def releaseWorker(pythonWorker: PythonWorker): Unit = {
           events.add("release worker")
@@ -648,6 +799,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
       }, "RTM stop scripted peer")
       peerThread.start()
       check(runner, context, events)
+      assert(function.envVars.asScala.toMap == inheritedEnvironment)
     } catch {
       case error: Throwable => failure = error
     } finally {
@@ -1176,7 +1328,8 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
 
   private def withScriptedRunner(
       write: DataOutputStream => Unit,
-      channels: ArrayBuffer[Channel] = ArrayBuffer.empty)(
+      channels: ArrayBuffer[Channel] = ArrayBuffer.empty,
+      handle: Option[PythonWorkerHandle] = None)(
       check: (PythonRealTimeSourceRunner, CollectionAccumulator[Array[Byte]]) => Unit): Unit = {
     val previousContext = TaskContext.get()
     val earlierThreads = Thread.getAllStackTraces.keySet().asScala.toSet
@@ -1220,7 +1373,7 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
         override private[streaming] def acquireWorker(
             environment: Map[String, String]): (PythonWorker, Option[PythonWorkerHandle]) = {
           workerCreated = true
-          (worker, None)
+          (worker, handle)
         }
         override private[streaming] def releaseWorker(pythonWorker: PythonWorker): Unit = {
           releases += 1

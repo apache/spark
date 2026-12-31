@@ -18,7 +18,7 @@
 
 package org.apache.spark.sql.execution.python.streaming
 
-import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, DataOutputStream, EOFException, InputStream}
+import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, DataOutputStream, EOFException, InputStream, IOException}
 import java.nio.channels.Channels
 import java.util.HashMap
 import java.util.concurrent.{TimeoutException, TimeUnit}
@@ -31,7 +31,7 @@ import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.ipc.{ArrowStreamReader, ReadChannel}
 import org.apache.arrow.vector.ipc.message.{MessageChannelReader, MessageResult}
 
-import org.apache.spark.{SparkEnv, TaskContext}
+import org.apache.spark.{SparkEnv, SparkException, TaskContext}
 import org.apache.spark.api.python.{BasePythonRunner, PythonFunction, PythonWorker, PythonWorkerFactory, PythonWorkerHandle, PythonWorkerUtils, SpecialLengths}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.TASK_ATTEMPT_ID
@@ -85,6 +85,7 @@ class PythonRealTimeSourceRunner(
   private val arrowResourcesClosed = new AtomicBoolean(false)
   private var initialized = false
   private var worker: Option[PythonWorker] = None
+  private var workerHandle: Option[PythonWorkerHandle] = None
   private var dataOut: DataOutputStream = _
   private var dataIn: DataInputStream = _
   private var arrowRows: Option[IncrementalArrowRows] = None
@@ -135,6 +136,25 @@ class PythonRealTimeSourceRunner(
 
   private[streaming] def workerEnvironment: Map[String, String] = frozenEnv
 
+  private[streaming] def diagnosticError(action: String, error: Throwable): Throwable =
+    ownership.synchronized {
+      error match {
+        case peer: IOException if BasePythonRunner.isFailureOfPeer(peer) &&
+            !terminalClaimed && !abort && !context.isFailed() && !context.isInterrupted() &&
+            !Thread.currentThread().isInterrupted =>
+          val message = s"Python real-time reader failed during $action: ${error.getMessage}"
+          try {
+            val diagnostic = BasePythonRunner.withTerminationDiagnostics(message, workerHandle)
+            if (diagnostic == message) error else new SparkException(diagnostic, error)
+          } catch {
+            case NonFatal(cleanup) =>
+              if (cleanup ne error) error.addSuppressed(cleanup)
+              error
+          }
+        case _ => error
+      }
+    }
+
   private[sql] def onBatchReadCompletion(successful: Boolean): Unit = ownership.synchronized {
     if (successful) consumptionComplete = true else consumptionVeto = true
   }
@@ -168,10 +188,11 @@ class PythonRealTimeSourceRunner(
   def init(): Unit = {
     try initialize() catch {
       case error: Throwable =>
+        val failure = diagnosticError("initialization", error)
         try abortWorker() catch {
-          case cleanup: Throwable if cleanup ne error => error.addSuppressed(cleanup)
+          case cleanup: Throwable if cleanup ne failure => failure.addSuppressed(cleanup)
         }
-        throw error
+        throw failure
     }
   }
 
@@ -210,13 +231,26 @@ class PythonRealTimeSourceRunner(
       envVars.put("SPARK_TRACEBACK_WITH_LOCALS", "1")
     }
 
+    if (sqlConf.pythonUDFWorkerFaulthandlerEnabled) {
+      envVars.put("PYTHON_FAULTHANDLER_DIR", BasePythonRunner.faultHandlerLogDir.toString)
+    } else {
+      envVars.remove("PYTHON_FAULTHANDLER_DIR")
+    }
+    val tracebackInterval = sqlConf.pythonUDFWorkerTracebackDumpIntervalSeconds
+    if (tracebackInterval > 0) {
+      envVars.put("PYTHON_TRACEBACK_DUMP_INTERVAL_SECONDS", tracebackInterval.toString)
+    } else {
+      envVars.remove("PYTHON_TRACEBACK_DUMP_INTERVAL_SECONDS")
+    }
+
     envVars.put(WORKER_ROLE_ENV_VAR, "executor")
     if (reuseWorker) envVars.put("SPARK_REUSE_WORKER", "1")
     else envVars.remove("SPARK_REUSE_WORKER")
     frozenEnv = envVars.asScala.toMap
-    val (pythonWorker, _) = acquireWorker(frozenEnv)
+    val (pythonWorker, handle) = acquireWorker(frozenEnv)
     val aborted = ownership.synchronized {
       worker = Some(pythonWorker)
+      workerHandle = handle
       abort || stopped.get() || context.isFailed() || context.isInterrupted()
     }
     if (aborted) {
@@ -283,8 +317,9 @@ class PythonRealTimeSourceRunner(
       }
     } catch {
       case error: Throwable =>
-        pollFailure = Some(error)
-        throw error
+        val failure = diagnosticError("poll", error)
+        pollFailure = Some(failure)
+        throw failure
     }
   }
 
@@ -356,7 +391,7 @@ class PythonRealTimeSourceRunner(
           }
           readExpectedStatus(dataIn, "stop", SpecialLengths.END_OF_STREAM)
         } catch {
-          case error: Throwable => stopError.set(error)
+          case error: Throwable => stopError.set(diagnosticError("stop", error))
         }
       }
     }

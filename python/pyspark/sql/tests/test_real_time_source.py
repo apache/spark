@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import faulthandler
 import io
 import json
 import os
@@ -25,6 +26,7 @@ import tempfile
 import time
 import unittest
 from array import array
+from contextlib import ExitStack, contextmanager, nullcontext
 from unittest.mock import patch
 
 from pyspark.errors import PySparkNotImplementedError
@@ -1366,7 +1368,15 @@ class RealTimeSourceTests(unittest.TestCase):
             self.assertEqual(read_int(response), 0)
         return response
 
-    def _partition_worker_round_trip(self, role, delay_ns=0, initialize=True, fail_open_ack=False):
+    def _partition_worker_round_trip(
+        self,
+        role,
+        delay_ns=0,
+        initialize=True,
+        fail_open_ack=False,
+        diagnostics=None,
+        truncate_delay=False,
+    ):
         from pyspark.accumulators import _accumulatorRegistry
         from pyspark.core.files import SparkFiles
         from pyspark.taskcontext import TaskContext
@@ -1391,6 +1401,9 @@ class RealTimeSourceTests(unittest.TestCase):
             def close(self):
                 self.events.append("close")
                 self.closed = True
+
+            def stop(self):
+                self.events.append("stop")
 
         class Source(DataSource):
             def streamReader(self, schema):
@@ -1417,19 +1430,38 @@ class RealTimeSourceTests(unittest.TestCase):
         pickleSer._write_with_length(Source({}), request)
         write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
         write_int(1, request)
-        if role == "executor":
-            write_long(delay_ns, request)
-        if initialize:
-            write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
-            pickleSer._write_with_length(InputPartition(0), request)
-        write_int(worker.POLL_FUNC_ID, request)
-        write_long(1000, request)
-        write_int(worker.STOP_FUNC_ID, request)
-        write_int(SpecialLengths.END_OF_STREAM, request)
+        if truncate_delay:
+            request.write(b"\x00\x00")
+        else:
+            if role == "executor":
+                write_long(delay_ns, request)
+            if initialize:
+                write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
+                pickleSer._write_with_length(InputPartition(0), request)
+            write_int(worker.POLL_FUNC_ID, request)
+            write_long(1000, request)
+            write_int(worker.STOP_FUNC_ID, request)
+            write_int(SpecialLengths.END_OF_STREAM, request)
         request.seek(0)
         readers, clock = [], self.Clock()
 
-        class OpenAckFailureResponse(io.BytesIO):
+        class Response(io.BytesIO):
+            def __init__(self):
+                super().__init__()
+                self.acks = []
+
+            def write(self, data):
+                if data == struct.pack("!i", SpecialLengths.END_OF_STREAM):
+                    from pyspark.taskcontext import BarrierTaskContext
+
+                    self.acks.append((TaskContext.get(), BarrierTaskContext._taskContext))
+                    if diagnostics is not None:
+                        self.events_at_ack = list(diagnostics.events)
+                        if hasattr(diagnostics, "snapshot"):
+                            self.diagnostic_state_at_ack = diagnostics.snapshot()
+                return super().write(data)
+
+        class OpenAckFailureResponse(Response):
             writes = 0
             events_at_error = None
 
@@ -1442,12 +1474,31 @@ class RealTimeSourceTests(unittest.TestCase):
                     self.events_at_error = readers[0].events[:]
                 return super().write(data)
 
-        response = OpenAckFailureResponse() if fail_open_ack else io.BytesIO()
+        response = OpenAckFailureResponse() if fail_open_ack else Response()
         stream_reader = worker._streamReader
 
         def record_reader(source, schema):
             reader = stream_reader(source, schema)
             readers.append(reader)
+            if diagnostics is not None:
+                if hasattr(diagnostics, "snapshot"):
+                    opened = reader.open
+
+                    def record_open(partition):
+                        opened(partition)
+                        diagnostics.body_state = diagnostics.snapshot()
+
+                    reader.open = record_open
+                close = reader.close
+
+                def record_close():
+                    try:
+                        close()
+                    finally:
+                        diagnostics.events.append("close")
+
+                # Observe the source-created reader without serializing the observer in Source.
+                reader.close = record_close
             return reader
 
         old_root, old_path = SparkFiles._root_directory, sys.path[:]
@@ -1460,8 +1511,18 @@ class RealTimeSourceTests(unittest.TestCase):
                 patch.object(worker, "_WORKER_ROLE", role),
                 patch.object(worker, "_streamReader", side_effect=record_reader),
                 self._patch_clock(clock),
+                # Substitute only diagnostic setup/failure, leaving the invocation unchanged.
+                patch.object(
+                    worker, "enable_faulthandler", diagnostics or worker.enable_faulthandler
+                ),
             ):
-                if initialize and not fail_open_ack:
+                if (
+                    initialize
+                    and not fail_open_ack
+                    and not truncate_delay
+                    and role == "executor"
+                    and (diagnostics is None or not diagnostics.fails)
+                ):
                     worker.main(request, response)
                 else:
                     with self.assertRaises(SystemExit) as error:
@@ -1474,9 +1535,11 @@ class RealTimeSourceTests(unittest.TestCase):
             _accumulatorRegistry.clear()
             _accumulatorRegistry.update(old_accumulators)
             sys.path[:] = old_path
-        self.assertEqual(len(readers), 1)
+        self.assertEqual(
+            len(readers), 0 if truncate_delay or (diagnostics and diagnostics.enter_failure) else 1
+        )
         response.seek(0)
-        return request, response, readers[0]
+        return request, response, readers[0] if readers else None
 
     def test_partition_open_ack_failure_closes_reader(self):
         _, response, reader = self._partition_worker_round_trip("executor", fail_open_ack=True)
@@ -1505,11 +1568,10 @@ class RealTimeSourceTests(unittest.TestCase):
         # No POLL_RESULT, success footer or accumulator updates follow the Python error.
         self.assertEqual(response.read(), b"")
 
-    def test_partition_worker_delay_wire_alignment_and_driver_default(self):
+    def test_partition_worker_executor_delay_wire_alignment(self):
         for role, delay_ns, expected_timeout in (
             ("executor", 0, 0.0),
             ("executor", 500_000, 0.0005),
-            ("driver", None, 0.01),
         ):
             with self.subTest(role=role, delay_ns=delay_ns):
                 request, response, reader = self._partition_worker_round_trip(role, delay_ns)
@@ -1527,6 +1589,362 @@ class RealTimeSourceTests(unittest.TestCase):
                 self.assertEqual(len(reader.calls), 1)
                 self.assertAlmostEqual(reader.calls[0], expected_timeout, places=9)
                 self.assertEqual(reader.closed, role == "executor")
+
+    def test_partition_initializer_requires_explicit_delay_before_deserialization(self):
+        reader = self.Reader([])
+        with (
+            patch.object(worker, "read_command") as read_command,
+            patch.object(reader, "open") as opened,
+        ):
+            with self.assertRaises(TypeError):
+                worker.initialize_real_time_partition_func(reader, io.BytesIO())
+            with self.assertRaises(worker.PySparkTypeError) as error:
+                worker.initialize_real_time_partition_func(reader, io.BytesIO(), None)
+            self.assertEqual(error.exception.getCondition(), "DATA_SOURCE_TYPE_MISMATCH")
+            self.assertEqual(
+                error.exception.getMessageParameters(),
+                {
+                    "expected": "an explicit real-time batch delay in nanoseconds",
+                    "actual": "NoneType",
+                },
+            )
+            read_command.assert_not_called()
+            opened.assert_not_called()
+
+    def test_partition_worker_rejects_truncated_delay_before_open(self):
+        _, response, reader = self._partition_worker_round_trip("executor", truncate_delay=True)
+        self.assertIsNone(reader)
+        self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+        self.assertIn(
+            "unpack requires a buffer of 8 bytes", response.read(read_int(response)).decode()
+        )
+        self.assertEqual(response.read(), b"")
+        self.assertEqual(response.acks, [])
+
+    def test_partition_worker_rejects_driver_init_before_open(self):
+        with (
+            patch.object(worker, "read_command", wraps=worker.read_command) as commands,
+            patch.object(worker, "enable_faulthandler") as diagnostics,
+        ):
+            _, response, reader = self._partition_worker_round_trip("driver")
+        self.assertEqual(reader.events, ["stop"], "Driver INIT must not open a partition")
+        self.assertEqual(commands.call_count, 1)  # Source only; no partition deserialization.
+        diagnostics.assert_not_called()
+        self.assertEqual(read_int(response), 0)  # Initial worker setup, not INIT.
+        self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+        message = response.read(read_int(response)).decode()
+        self.assertIn("PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR", message)
+        self.assertIn("Real-time partition initialization is executor-only", message)
+        self.assertEqual(response.acks, [])
+        self.assertEqual(response.read(), b"")
+
+    def test_executor_diagnostics_shared_helper_resets_files_and_periodic_state(self):
+        from pathlib import Path
+
+        from pyspark.util import _FaulthandlerHelper
+
+        was_enabled = faulthandler.is_enabled()
+        faulthandler.disable()
+        try:
+            for enabled in (False, True):
+                for interval in (0, 3600):
+                    with self.subTest(enabled=enabled, interval=interval):
+                        with tempfile.TemporaryDirectory() as directory:
+                            helper = _FaulthandlerHelper()
+                            env = os.environ.copy()
+                            env.pop("PYTHON_FAULTHANDLER_DIR", None)
+                            env.pop("PYTHON_TRACEBACK_DUMP_INTERVAL_SECONDS", None)
+                            if enabled:
+                                env["PYTHON_FAULTHANDLER_DIR"] = directory
+                            if interval:
+                                env["PYTHON_TRACEBACK_DUMP_INTERVAL_SECONDS"] = str(interval)
+                            path = Path(directory) / str(os.getpid())
+                            with (
+                                patch.dict(os.environ, env, clear=True),
+                                ExitStack() as scopes,
+                                # Retain contexts so explicit exit, not generator GC, owns cleanup.
+                                patch.object(worker, "enable_faulthandler") as enable_scope,
+                                patch.object(faulthandler, "dump_traceback_later") as register,
+                                patch.object(faulthandler, "cancel_dump_traceback_later") as cancel,
+                            ):
+
+                                def retained_scope():
+                                    scope = helper.enable_faulthandler()
+                                    scopes.callback(scope.__exit__, None, None, None)
+                                    return scope
+
+                                enable_scope.side_effect = retained_scope
+                                for invocation in range(2):
+                                    self.assertIsNone(helper._log_path)
+                                    self.assertIsNone(helper._log_file)
+                                    self.assertFalse(
+                                        helper._periodic_traceback,
+                                        f"Invocation {invocation} must start with "
+                                        "fresh periodic state",
+                                    )
+                                    with worker._executor_diagnostics(io.BytesIO()):
+                                        self.assertEqual(helper._reentry_depth, 1)
+                                        self.assertEqual(path.exists(), enabled)
+                                        if enabled:
+                                            self.assertTrue(faulthandler.is_enabled())
+                                            path.write_text(f"invocation {invocation}")
+                                        self.assertEqual(helper._periodic_traceback, bool(interval))
+                                    self.assertEqual(helper._reentry_depth, 0)
+                                    self.assertFalse(
+                                        path.exists(), "Diagnostic file must be removed"
+                                    )
+                                    self.assertIsNone(helper._log_path)
+                                    self.assertIsNone(helper._log_file)
+                                    if enabled:
+                                        self.assertFalse(faulthandler.is_enabled())
+                                self.assertFalse(helper._periodic_traceback)
+                                self.assertEqual(register.call_count, 2 if interval else 0)
+                                self.assertEqual(cancel.call_count, 2 if interval else 0)
+                                if interval:
+                                    register.assert_called_with(interval, repeat=True)
+        finally:
+            if was_enabled:
+                faulthandler.enable()
+
+    def test_executor_diagnostics_nested_scope_preserves_daemon_owned_state(self):
+        from pathlib import Path
+
+        from pyspark.util import _FaulthandlerHelper
+
+        was_enabled = faulthandler.is_enabled()
+        faulthandler.disable()
+        try:
+            for interval in (0, 3600):
+                with self.subTest(interval=interval), tempfile.TemporaryDirectory() as directory:
+                    helper = _FaulthandlerHelper()
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {
+                                "PYTHON_FAULTHANDLER_DIR": directory,
+                                "PYTHON_TRACEBACK_DUMP_INTERVAL_SECONDS": str(interval),
+                            },
+                        ),
+                        ExitStack() as scopes,
+                        # Retain real contexts so explicit exit owns the depth transition.
+                        patch.object(worker, "enable_faulthandler") as enable_scope,
+                        patch.object(faulthandler, "dump_traceback_later") as register,
+                        patch.object(faulthandler, "cancel_dump_traceback_later") as cancel,
+                    ):
+
+                        def retained_scope():
+                            scope = helper.enable_faulthandler()
+                            scopes.callback(scope.__exit__, None, None, None)
+                            return scope
+
+                        enable_scope.side_effect = retained_scope
+                        with helper.enable_faulthandler():
+                            path = Path(helper._log_path)
+                            handle = helper._log_file
+                            handle.write("daemon-owned diagnostic marker")
+                            handle.flush()
+                            periodic = helper._periodic_traceback
+                            calls = (register.call_count, cancel.call_count)
+                            for _ in range(2):
+                                with worker._executor_diagnostics(io.BytesIO()):
+                                    self.assertEqual(helper._reentry_depth, 2)
+                                    self.assertTrue(faulthandler.is_enabled())
+                                self.assertEqual(
+                                    helper._reentry_depth,
+                                    1,
+                                    "Nested RTM scope must return to daemon entry depth",
+                                )
+                                self.assertEqual(helper._log_path, str(path))
+                                self.assertIs(helper._log_file, handle)
+                                self.assertEqual(helper._periodic_traceback, periodic)
+                                self.assertFalse(handle.closed)
+                                self.assertEqual(path.read_text(), "daemon-owned diagnostic marker")
+                                self.assertEqual((register.call_count, cancel.call_count), calls)
+                        self.assertEqual(helper._reentry_depth, 0)
+                        self.assertFalse(path.exists())
+                        self.assertEqual(register.call_count, 1 if interval else 0)
+                        self.assertEqual(cancel.call_count, 1 if interval else 0)
+        finally:
+            if was_enabled:
+                faulthandler.enable()
+
+    def test_executor_diagnostics_main_restores_entry_baseline_before_ack(self):
+        from pyspark.util import _FaulthandlerHelper
+
+        was_enabled = faulthandler.is_enabled()
+        faulthandler.disable()
+        try:
+            for nested in (False, True):
+                for interval in (0, 3600):
+                    with self.subTest(nested=nested, interval=interval):
+                        with tempfile.TemporaryDirectory() as directory:
+                            helper = _FaulthandlerHelper()
+
+                            def snapshot():
+                                return (
+                                    helper._reentry_depth,
+                                    helper._log_path,
+                                    helper._log_file,
+                                    helper._periodic_traceback,
+                                    faulthandler.is_enabled(),
+                                )
+
+                            @contextmanager
+                            def observed_scope():
+                                observed_scope.entry_state = snapshot()
+                                observed_scope.events.append("enter")
+                                with helper.enable_faulthandler():
+                                    yield
+                                observed_scope.events.append("exit")
+                                observed_scope.return_state = snapshot()
+
+                            observed_scope.events = []
+                            observed_scope.snapshot = snapshot
+                            observed_scope.enter_failure = False
+                            observed_scope.fails = False
+                            with (
+                                patch.dict(
+                                    os.environ,
+                                    {
+                                        "PYTHON_FAULTHANDLER_DIR": directory,
+                                        "PYTHON_TRACEBACK_DUMP_INTERVAL_SECONDS": str(interval),
+                                    },
+                                ),
+                                patch.object(faulthandler, "dump_traceback_later"),
+                                patch.object(faulthandler, "cancel_dump_traceback_later"),
+                                helper.enable_faulthandler() if nested else nullcontext(),
+                            ):
+                                # Observe the real RTM wrapper and real backing context at ACK.
+                                _, response, reader = self._partition_worker_round_trip(
+                                    "executor", diagnostics=observed_scope
+                                )
+                                entry = observed_scope.entry_state
+                                self.assertEqual(entry[0], int(nested))
+                                self.assertEqual(observed_scope.body_state[0], entry[0] + 1)
+                                self.assertTrue(observed_scope.body_state[4])
+                                self.assertEqual(observed_scope.return_state, entry)
+                                self.assertEqual(response.diagnostic_state_at_ack, entry)
+                                self.assertEqual(response.events_at_ack, ["enter", "close", "exit"])
+                                self.assertEqual(response.acks, [(None, None)])
+                                self.assertEqual(reader.events[-1], "close")
+        finally:
+            if was_enabled:
+                faulthandler.enable()
+
+    def test_executor_diagnostics_matches_ordinary_mbm_helper_baselines(self):
+        from pyspark.util import _FaulthandlerHelper
+
+        was_enabled = faulthandler.is_enabled()
+        faulthandler.disable()
+        try:
+            for nested in (False, True):
+                with self.subTest(nested=nested), tempfile.TemporaryDirectory() as directory:
+                    helper = _FaulthandlerHelper()
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {
+                                "PYTHON_FAULTHANDLER_DIR": directory,
+                                "PYTHON_TRACEBACK_DUMP_INTERVAL_SECONDS": "3600",
+                            },
+                        ),
+                        patch.object(worker, "enable_faulthandler", helper.enable_faulthandler),
+                        patch.object(faulthandler, "dump_traceback_later"),
+                        patch.object(faulthandler, "cancel_dump_traceback_later"),
+                        helper.enable_faulthandler() if nested else nullcontext(),
+                    ):
+
+                        def snapshot():
+                            return (
+                                helper._reentry_depth,
+                                helper._log_path,
+                                helper._periodic_traceback,
+                                faulthandler.is_enabled(),
+                            )
+
+                        # This is ordinary worker.py's helper/decorator pattern, not MBM execution.
+                        @helper.with_faulthandler
+                        def ordinary_helper():
+                            helper.start_periodic_traceback()
+                            return snapshot()
+
+                        entry = snapshot()
+                        ordinary_body = ordinary_helper()
+                        ordinary_return = snapshot()
+                        with worker._executor_diagnostics(io.BytesIO()):
+                            rtm_body = snapshot()
+                        self.assertEqual(rtm_body, ordinary_body)
+                        self.assertEqual(snapshot(), ordinary_return)
+                        self.assertEqual(snapshot(), entry)
+        finally:
+            if was_enabled:
+                faulthandler.enable()
+
+    def test_executor_diagnostics_preserves_primary_and_serializes_only_new_errors(self):
+        primary = SystemExit(23)
+        cleanup = RuntimeError("diagnostic cleanup failed")
+
+        class Scope:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *args):
+                raise cleanup
+
+        response = io.BytesIO()
+        with patch.object(worker, "enable_faulthandler", return_value=Scope()):
+            try:
+                with worker._executor_diagnostics(response):
+                    raise primary
+            except BaseException as caught:
+                self.assertIs(caught, primary, "Diagnostic cleanup must preserve primary identity")
+            else:
+                self.fail("The primary error must propagate")
+        self.assertEqual(primary.code, 23)
+        self.assertIn("diagnostic cleanup failed", primary.__notes__[0])
+        self.assertEqual(response.getvalue(), b"", "Primary must not be serialized twice")
+
+    def test_executor_diagnostics_main_orders_cleanup_before_ack_and_denies_scope_failures(self):
+        from pyspark.taskcontext import BarrierTaskContext, TaskContext
+
+        for mode in ("clean", "enter", "exit"):
+            with self.subTest(mode=mode):
+                events = []
+
+                @contextmanager
+                def scope():
+                    events.append("enter")
+                    if mode == "enter":
+                        raise RuntimeError("diagnostic enter failed")
+                    try:
+                        yield
+                    finally:
+                        events.append("exit")
+                        if mode == "exit":
+                            raise RuntimeError("diagnostic exit failed")
+
+                scope.events = events
+                scope.enter_failure = mode == "enter"
+                scope.fails = mode != "clean"
+                # The real dispatcher, cleanup and ACK run; only the shared context is observed.
+                _, response, reader = self._partition_worker_round_trip(
+                    "executor", diagnostics=scope
+                )
+                self.assertIsNone(TaskContext.get())
+                self.assertIsNone(BarrierTaskContext._taskContext)
+                if mode == "clean":
+                    self.assertEqual(reader.events[-1], "close")
+                    self.assertEqual(response.events_at_ack, ["enter", "close", "exit"])
+                    self.assertEqual(response.acks, [(None, None)])
+                else:
+                    self.assertEqual(
+                        response.acks, [], "Scope failure must not acknowledge success"
+                    )
+                    if mode == "exit":
+                        self.assertEqual(reader.events[-1], "close")
+                    contents = response.read()
+                    self.assertEqual(contents.count(struct.pack("!i", -2)), 1)
+                    self.assertIn(f"diagnostic {mode} failed".encode(), contents)
 
     def test_driver_plan_snapshot_survives_connector_mutation_merge_latest_and_commit(self):
         class Reader(DataSourceStreamReader, SupportsRealTimeMode):
@@ -2454,6 +2872,25 @@ class RealTimeSourceTests(unittest.TestCase):
             _accumulatorRegistry.update(old_accumulators)
             _broadcastRegistry.clear()
             _broadcastRegistry.update(old_broadcasts)
+
+    def test_executor_diagnostic_cleanup_keeps_body_failures_and_terminal_rejections(self):
+        class Scope:
+            exits = 0
+
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *args):
+                self.exits += 1
+                raise RuntimeError("secondary diagnostic cleanup failed")
+
+        for failure in ("version", "init", "close", "accumulator", "tail", "tail-eof", "eof"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                scope = Scope()
+                # Inject only the new diagnostic cleanup failure; the body and wire remain real.
+                with patch.object(worker, "enable_faulthandler", return_value=scope):
+                    self._exercise_reused_main(directory, [11], failure)
+                self.assertEqual(scope.exits, 1)
 
     def test_reused_executor_main_resets_invocations_and_acknowledges_after_close(self):
         with tempfile.TemporaryDirectory() as directory:

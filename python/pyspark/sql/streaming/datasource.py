@@ -165,6 +165,11 @@ class SupportsRealTimeMode(ABC):
         to start. Spark passes one InputPartition to :meth:`open` at a time. The dictionary
         in InputPartition is customizable.
 
+        The default offset merger uses each partition's position in this list. Keep each
+        logical partition at the same position across trigger intervals and checkpoint
+        restarts. The default merger does not reconcile partitions that are added, removed
+        or reordered.
+
         Examples
         --------
         For example, given the default offset format ``start={"0": 10, "1": 20}``:
@@ -174,6 +179,7 @@ class SupportsRealTimeMode(ABC):
 
         >>> from pyspark.sql.datasource import InputPartition
         >>> def planInputPartitions(self, start):
+        ...     # Keep A at slot 0 and B at slot 1 across intervals and restarts.
         ...     return [
         ...         InputPartition({"source_partition": "A", "start_offset": start["0"]}),
         ...         InputPartition({"source_partition": "B", "start_offset": start["1"]}),
@@ -262,7 +268,10 @@ class SupportsRealTimeMode(ABC):
 
         Notes
         -----
-        For a source wanting to return custom offsets, override this method.
+        For a source wanting to return custom offsets, override this method. Dynamic
+        partition topology requires connector-owned stable partition identities, a mapping
+        from current ordinal reports to those identities, and a custom merger. Overriding
+        this method alone does not make partition positions stable.
 
         Examples
         --------

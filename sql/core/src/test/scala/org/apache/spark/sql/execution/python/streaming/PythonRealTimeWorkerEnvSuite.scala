@@ -24,6 +24,8 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
+import org.json4s.{JBool, JInt, JNull, JString}
+
 import org.apache.spark.{SparkConf, SparkContext, SparkEnv}
 import org.apache.spark.api.python.{LocalPythonWorkerHandle, PythonFunction, PythonWorker, PythonWorkerHandle, SimplePythonFunction}
 import org.apache.spark.sql.{ForeachWriter, QueryTest, Row}
@@ -156,6 +158,32 @@ private[streaming] object PythonRealTimeReuseTest {
       }
       (function, partitions)
     } finally planner.stop()
+  }
+
+  def prepareDiagnostics(values: Seq[Int]): (PythonFunction, Seq[Array[Byte]]) = {
+    val diagnosticScript = script
+      .replace("        self.value = partition.value", """
+        |        from pyspark.util import _faulthandler_helper as helper
+        |        self.value = partition.value""".stripMargin)
+      .replace("        resources = {k: v.addresses for k, v in context.resources().items()}", """
+        |        import faulthandler
+        |        from pyspark.util import _faulthandler_helper as helper
+        |        resources = dict(enabled=faulthandler.is_enabled(), path=helper._log_path,
+        |                         file=helper._log_path is not None and
+        |                              os.path.isfile(helper._log_path),
+        |                         periodic=helper._periodic_traceback,
+        |                         depth=helper._reentry_depth)""".stripMargin)
+    prepareScript(values, diagnosticScript)
+  }
+
+  def prepareDiagnosticExitFailure(): (PythonFunction, Seq[Array[Byte]]) = {
+    val failureScript = script.replace("    def close(self):", """
+      |    def close(self):
+      |        from pyspark.util import _faulthandler_helper as helper
+      |        def fail_cleanup():
+      |            raise RuntimeError("diagnostic scope exit failed")
+      |        helper.stop = fail_cleanup""".stripMargin)
+    prepareScript(Seq(11), failureScript)
   }
 
   def prepareFailure(
@@ -365,6 +393,103 @@ class PythonRealTimeWorkerEnvSuite extends QueryTest with SharedSparkSession {
           normalized.contains("partition") || normalized.contains("attempt")
         })
         assert(updates.value.size() == 2)
+      }
+    }
+
+    test("R2 daemon diagnostics retain entry state across same-key tasks " +
+      "and isolate disabled keys") {
+      assume(shouldTestPandasUDFs)
+      assume(effectiveDaemon(useDaemon = true))
+      withReuseSettings(reuse = true, daemon = true) {
+        val updates = spark.sparkContext.collectionAccumulator[Array[Byte]]
+        val (original, partitions) = PythonRealTimeReuseTest.prepareDiagnostics(Seq(11, 22))
+        val function = original.asInstanceOf[SimplePythonFunction].copy(accumulator = updates)
+        val marker = java.util.UUID.randomUUID().toString
+        val context = spark.sparkContext
+        val faultKey = "spark.sql.execution.pyspark.udf.faulthandler.enabled"
+        val intervalKey = "spark.sql.execution.pyspark.udf.tracebackDumpIntervalSeconds"
+        val previous = Seq(faultKey, intervalKey).map(key => key -> context.getLocalProperty(key))
+        try {
+          for (enabled <- Seq(false, true); interval <- Seq(0, 3600)) {
+            context.setLocalProperty(faultKey, enabled.toString)
+            context.setLocalProperty(intervalKey, interval.toString)
+            val first = PythonRealTimeReuseTest.run(
+              spark.sparkContext, function, partitions.head, 11, marker)
+            val second = PythonRealTimeReuseTest.run(
+              spark.sparkContext, function, partitions(1), 22, marker)
+            assert(first.error.isEmpty && second.error.isEmpty)
+            assert(first.pid == second.pid)
+            assert(first.environment == second.environment)
+            Seq(first, second).foreach { result =>
+              assert(result.freshContext && result.freshSource && result.registryBefore == 0)
+              assert(result.sourceCalls == 1 && result.releases == 1 && result.destroys == 0)
+              val diagnostic = org.json4s.jackson.JsonMethods.parse(result.resources)
+              assert((diagnostic \ "enabled") == JBool(enabled))
+              assert((diagnostic \ "file") == JBool(enabled))
+              assert((diagnostic \ "periodic") == JBool(interval > 0))
+              assert((diagnostic \ "depth") == JInt(2))
+              assert(result.environment.contains("PYTHON_FAULTHANDLER_DIR") == enabled)
+              assert(result.environment.get("PYTHON_TRACEBACK_DUMP_INTERVAL_SECONDS") ==
+                (if (interval > 0) Some(interval.toString) else None))
+              result.environment.get("PYTHON_FAULTHANDLER_DIR") match {
+                case Some(directory) =>
+                  val path = new File(directory, result.pid.toString).getPath
+                  assert((diagnostic \ "path") == JString(path))
+                case None => assert((diagnostic \ "path") == JNull)
+              }
+            }
+          }
+          assert(updates.value.size() == 8)
+        } finally previous.foreach {
+          case (key, value) => context.setLocalProperty(key, value)
+        }
+      }
+    }
+
+    test("R2 diagnostic scope exit failure destroys the worker instead of releasing it") {
+      assume(shouldTestPandasUDFs)
+      withReuseSettings(reuse = true, daemon = true) {
+        val (function, partitions) = PythonRealTimeReuseTest.prepareDiagnosticExitFailure()
+        val result = PythonRealTimeReuseTest.run(spark.sparkContext, function, partitions.head,
+          11, java.util.UUID.randomUUID().toString)
+        assert(result.error.exists(_.contains("diagnostic scope exit failed")))
+        assert(result.destroys == 1 && result.releases == 0,
+          "Diagnostic cleanup failure must destroy once without release")
+        PythonRealTimeReuseTest.awaitExit(result.pid)
+      }
+    }
+
+    test("R2 simple workers balance enabled and disabled diagnostics before destruction") {
+      assume(shouldTestPandasUDFs)
+      withReuseSettings(reuse = true, daemon = false) {
+        val (function, partitions) = PythonRealTimeReuseTest.prepareDiagnostics(Seq(11))
+        val context = spark.sparkContext
+        val faultKey = "spark.sql.execution.pyspark.udf.faulthandler.enabled"
+        val intervalKey = "spark.sql.execution.pyspark.udf.tracebackDumpIntervalSeconds"
+        val previous = Seq(faultKey, intervalKey).map(key => key -> context.getLocalProperty(key))
+        try {
+          context.setLocalProperty(intervalKey, "3600")
+          for (enabled <- Seq(false, true)) {
+            context.setLocalProperty(faultKey, enabled.toString)
+            val result = PythonRealTimeReuseTest.run(spark.sparkContext, function,
+              partitions.head, 11, java.util.UUID.randomUUID().toString)
+            assert(result.error.isEmpty)
+            assert(result.freshContext && result.freshSource && result.registryBefore == 0)
+            val diagnostic = org.json4s.jackson.JsonMethods.parse(result.resources)
+            assert((diagnostic \ "enabled") == JBool(enabled))
+            assert((diagnostic \ "file") == JBool(enabled))
+            assert((diagnostic \ "depth") == JInt(1))
+            assert((diagnostic \ "periodic") == JBool(true))
+            assert(result.destroys == 1 && result.releases == 0)
+            PythonRealTimeReuseTest.awaitExit(result.pid)
+            result.environment.get("PYTHON_FAULTHANDLER_DIR").foreach { directory =>
+              assert(!new File(directory, result.pid.toString).exists(),
+                "Simple-worker scope must remove its owned file before the final ACK")
+            }
+          }
+        } finally previous.foreach {
+          case (key, value) => context.setLocalProperty(key, value)
+        }
       }
     }
 
