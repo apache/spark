@@ -1227,6 +1227,7 @@ object ResolverGuard {
     map += ("from_json", ())
     // Metric view functions, as the single-pass resolver does not support metric views.
     map += ("measure", ())
+    map += ("agg", ())
   }
 
   /**
