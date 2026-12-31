@@ -16,18 +16,95 @@
  */
 package org.apache.spark.sql.catalyst.expressions.fileref
 
-import java.io.{ByteArrayOutputStream, File, IOException}
+import java.io.{ByteArrayOutputStream, File, FileNotFoundException, IOException}
 import java.net.URI
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{Abortable, FileAlreadyExistsException, FileStatus, FileSystem, FSDataOutputStream, Path, RawLocalFileSystem, StreamCapabilities}
+import org.apache.hadoop.fs.{Abortable, EtagSource, FileAlreadyExistsException, FileStatus, FileSystem, FSDataOutputStream, Path, PathIsDirectoryException, RawLocalFileSystem, StreamCapabilities}
 
 import org.apache.spark.SparkFunSuite
 
-/** Tests of what a failed [[HadoopFileStorage.writeFile]] leaves at its destination. */
+/**
+ * Tests the metadata and the write of [[HadoopFileStorage]] on the local file system, and the ETag
+ * checksums of [[FileChecksums]].
+ */
 class HadoopFileStorageWriteSuite extends SparkFunSuite {
   import HadoopFileStorageWriteSuite._
+
+  private def storage: HadoopFileStorage = new HadoopFileStorage(new Configuration())
+
+  private def read(file: File): String =
+    new String(Files.readAllBytes(file.toPath), StandardCharsets.UTF_8)
+
+  private def write(
+      storage: FileStorageInterface,
+      path: String,
+      overwrite: Boolean,
+      text: String): FileMetadata =
+    storage.writeFile(path, overwrite)(_.write(text.getBytes(StandardCharsets.UTF_8)))
+
+  test("the metadata of a file is its length, without a checksum on the local file system") {
+    withTempDir { dir =>
+      val file = new File(dir, "a.txt")
+      Files.write(file.toPath, "0123456789".getBytes(StandardCharsets.UTF_8))
+      assert(storage.getFileMetadata(file.getAbsolutePath) === FileMetadata(10L, None))
+    }
+  }
+
+  test("the metadata of a directory and of a missing file are the Hadoop exceptions") {
+    withTempDir { dir =>
+      intercept[PathIsDirectoryException] {
+        storage.getFileMetadata(dir.getAbsolutePath)
+      }
+      intercept[FileNotFoundException] {
+        storage.getFileMetadata(new File(dir, "missing").getAbsolutePath)
+      }
+    }
+  }
+
+  test("a write creates the file and returns its metadata") {
+    withTempDir { dir =>
+      val path = new File(dir, "a.txt").getAbsolutePath
+      assert(write(storage, path, overwrite = false, "hello") === FileMetadata(5L, None))
+      assert(read(new File(path)) === "hello")
+    }
+  }
+
+  test("a put-if-absent write keeps an existing file and fails") {
+    withTempDir { dir =>
+      val path = new File(dir, "a.txt").getAbsolutePath
+      write(storage, path, overwrite = false, "first")
+      intercept[FileAlreadyExistsException] {
+        write(storage, path, overwrite = false, "second")
+      }
+      assert(read(new File(path)) === "first")
+    }
+  }
+
+  test("an overwriting write replaces an existing file") {
+    withTempDir { dir =>
+      val path = new File(dir, "a.txt").getAbsolutePath
+      write(storage, path, overwrite = false, "first")
+      assert(write(storage, path, overwrite = true, "second") === FileMetadata(6L, None))
+      assert(read(new File(path)) === "second")
+    }
+  }
+
+  test("a failed write leaves no file behind") {
+    withTempDir { dir =>
+      val path = new File(dir, "a.txt").getAbsolutePath
+      val e = intercept[IllegalStateException] {
+        storage.writeFile(path, overwrite = false) { out =>
+          out.write(1)
+          throw new IllegalStateException("the write failed")
+        }
+      }
+      assert(e.getMessage === "the write failed")
+      assert(!new File(path).exists())
+    }
+  }
 
   test("an eager put-if-absent failure is cleaned up on the hdfs scheme") {
     val conf = new Configuration()
@@ -132,6 +209,19 @@ class HadoopFileStorageWriteSuite extends SparkFunSuite {
       }
       assert(Files.readAllBytes(file.toPath).toSeq === Seq[Byte](1))
     }
+  }
+
+  test("the checksum of a file is its ETag, quoted, unless it is quoted already") {
+    def status(etag: String): FileStatus =
+      new FileStatus(1L, false, 1, 1L, 0L, new Path("/a")) with EtagSource {
+        override def getEtag: String = etag
+      }
+    assert(FileChecksums.fromStatus(status("abc")) === Some("ETAG:\"abc\""))
+    assert(FileChecksums.fromStatus(status("\"abc\"")) === Some("ETAG:\"abc\""))
+    assert(FileChecksums.fromStatus(status("W/\"abc\"")) === Some("ETAG:W/\"abc\""))
+    assert(FileChecksums.fromStatus(status("")) === None)
+    assert(FileChecksums.fromStatus(status(null)) === None)
+    assert(FileChecksums.fromStatus(new FileStatus(1L, false, 1, 1L, 0L, new Path("/a"))) === None)
   }
 }
 

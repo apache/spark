@@ -982,10 +982,13 @@ object SQLConf {
         "the partition metadata. TO_FILE and TRY_TO_FILE, which make a FILE value from a " +
         "path, look up the metadata of the file where they are evaluated. A sort or join key " +
         "looks up the file each time it is evaluated, including on the driver for broadcast " +
-        "build keys. While this flag is off, user functions named to_file or try_to_file " +
-        "resolve in place of these builtins. The planner treats the builtins as it treats a " +
-        "cast that reads a file, so they never look up a file " +
-        "while a query is planned. Enabling this flag does not guarantee full " +
+        "build keys. While this flag is off, user functions named to_file, try_to_file, " +
+        "create_file, copy_file or try_copy_file resolve in place of these builtins. The planner " +
+        "treats the read builtins as it treats a cast that reads a file, so they never look up " +
+        "a file while a query is planned. For functions that write files, range partitioning " +
+        "evaluates " +
+        "suitable writes after sampling and rejects other writes below a range shuffle before " +
+        "they run. Enabling this flag does not guarantee full " +
         "SQL support: casts and other operations may still fail until their respective features " +
         "are implemented.")
       .version("4.4.0")
@@ -1008,6 +1011,21 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
+
+  val FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML =
+    buildConf("spark.sql.fileType.restrictWriteFunctionsToDml.enabled")
+      .internal()
+      .doc("When true, the functions that write a file, CREATE_FILE, COPY_FILE and " +
+        "TRY_COPY_FILE, run only in a statement that stores its result, such as INSERT or " +
+        "CREATE TABLE AS SELECT. MERGE allows them only in the values of a sole WHEN NOT " +
+        "MATCHED THEN INSERT clause. A SELECT, view definition or CACHE TABLE is not admitted. " +
+        "Streaming queries are admitted regardless of the sink. Replayed micro-batches and " +
+        "repeated actions on an uncached foreachBatch input can write a file again; the default " +
+        "mode fails if it already exists. When false, the functions run in any query.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
 
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
