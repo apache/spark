@@ -4762,9 +4762,19 @@
       "The value '<confValue>' in the config \"<confName>\" is invalid."
     ],
     "subClass" : {
+      "MUST_BE_NON_NEGATIVE" : {
+        "message" : [
+          "The value must be greater than or equal to 0."
+        ]
+      },
       "OUT_OF_RANGE_OF_OPTIONS" : {
         "message" : [
           "It should be one of '<confOptions>'."
+        ]
+      },
+      "POSITIVE_VALUE" : {
+        "message" : [
+          "It must be positive."
         ]
       },
       "REQUIREMENT" : {
@@ -4780,6 +4790,11 @@
       "TYPE_MISMATCH" : {
         "message" : [
           "It should be a/an '<confType>' value."
+        ]
+      },
+      "WHOLE_MILLISECONDS" : {
+        "message" : [
+          "It must be a whole number of milliseconds, such as 500ms, 5s or 10m."
         ]
       }
     },
@@ -5053,7 +5068,7 @@
       },
       "DURATION" : {
         "message" : [
-          "It must be a non-negative duration, such as 500ms, 5s or 10m."
+          "It must be a non-negative duration of whole milliseconds, such as 500ms, 5s or 10m."
         ]
       },
       "SIZE" : {

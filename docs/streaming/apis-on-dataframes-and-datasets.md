@@ -1308,7 +1308,7 @@ FROM orders o JOIN customers c ON o.customerId = c.id
   <td><code>cache_ttl</code></td>
   <td><code>0</code></td>
   <td>How long a cached result is used, counted from when it was cached, such as <code>30s</code>.
-  <code>0</code> means no limit.</td>
+  <code>0</code> means no limit. It must be a whole number of milliseconds.</td>
 </tr>
 <tr>
   <td><code>spark.sql.join.externalLookup.maxBatchBytes</code></td>
