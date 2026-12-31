@@ -20,6 +20,7 @@ package org.apache.spark.sql.types
 import scala.util.{Failure, Success, Try}
 
 import org.scalatest.PrivateMethodTester
+import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkNumberFormatException}
 import org.apache.spark.sql.AnalysisException
@@ -175,6 +176,28 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
           "sourceType" -> "\"DECIMAL(2,-17)\"",
           "targetType" -> "\"BIGINT\"",
           "ansiConfig" -> "\"spark.sql.ansi.enabled\""))
+    }
+  }
+
+  test("SPARK-62122: roundToLong of decimals with a large negative scale") {
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      // 19 integral digits that fit in a Long.
+      assert(Decimal(922L, 3, -16).roundToLong() === 9220000000000000000L)
+      assert(Decimal(-922L, 3, -16).roundToLong() === -9220000000000000000L)
+      // Expanding 1E+100000000 to a BigInteger takes far longer than this limit, so the overflow
+      // has to be found without doing that.
+      failAfter(10.seconds) {
+        assert(Decimal(0L, 1, -100000000).roundToLong() === 0L)
+        checkError(
+          exception = intercept[SparkArithmeticException](
+            Decimal(1L, 1, -100000000).roundToLong()),
+          condition = "CAST_OVERFLOW",
+          parameters = Map(
+            "value" -> "1E+100000000BD",
+            "sourceType" -> "\"DECIMAL(1,-100000000)\"",
+            "targetType" -> "\"BIGINT\"",
+            "ansiConfig" -> "\"spark.sql.ansi.enabled\""))
+      }
     }
   }
 

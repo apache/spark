@@ -338,7 +338,13 @@ final class Decimal extends Ordered[Decimal] with Serializable {
         // We cannot store Long.MAX_VALUE as a Double without losing precision.
         // Here we simply convert the decimal to `BigInteger` and use the method
         // `longValueExact` to make sure the range check is accurate.
-        toJavaBigDecimal.toBigInteger.longValueExact()
+        val bd = toJavaBigDecimal
+        // Long.MaxValue has MAX_LONG_DIGITS + 1 digits. Reject a value with more integral digits
+        // before toBigInteger expands it. Compute in Long, as a negative scale can overflow Int.
+        if (bd.signum != 0 && bd.precision.toLong - bd.scale > MAX_LONG_DIGITS + 1) {
+          throw new ArithmeticException("Overflow")
+        }
+        bd.toBigInteger.longValueExact()
       } catch {
         case _: ArithmeticException =>
           throw DataTypeErrors.castingCauseOverflowError(
