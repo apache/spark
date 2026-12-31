@@ -317,9 +317,20 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     getRawTypeString(metadata).map(parseRawType)
   }
 
-  /** Parses a type string that was stored in the metadata of a column. */
+  /**
+   * Parses a type string that was stored in the metadata of a column. The column already has the
+   * type, so an OBJECT is accepted when `spark.sql.objectType.enabled` is off as well.
+   */
   private[sql] def parseRawType(raw: String): DataType = {
-    StoredSqlText.withStoredText(CatalystSqlParser.parseDataType(raw))
+    def parse(): DataType = StoredSqlText.withStoredText(CatalystSqlParser.parseDataType(raw))
+    val conf = SQLConf.get
+    if (conf.objectTypeEnabled || !raw.contains("object<")) {
+      parse()
+    } else {
+      val objectConf = conf.clone()
+      objectConf.setConf(SQLConf.OBJECT_TYPE_ENABLED, true)
+      SQLConf.withExistingConf(objectConf)(parse())
+    }
   }
 
   // `catalogString` leaves struct field names (as Hive expects) and object field names unquoted,
@@ -400,48 +411,34 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   private def quoteRawFieldNames(dataType: => DataType, raw: String): String = {
     if (!raw.contains("struct<") && !raw.contains("object<")) return raw
     respellRawType(dataType, raw, _.typeName, _.typeName, QuotingUtils.quoteIdentifier)
+      .getOrElse(raw)
   }
 
   /**
-   * Writes "struct" for each OBJECT in the type string that `metadata` holds for a column or field
-   * of type `dataType`, for the stored form of the schema. See [[ObjectTypeEncoding]].
+   * Writes "struct" for each OBJECT in the type string `raw` of a column or field of type
+   * `dataType`. Returns None if `raw` does not describe `dataType`. See [[ObjectTypeEncoding]].
    */
-  private[util] def replaceObjectInRawType(dataType: DataType, metadata: Metadata): Metadata =
-    respellInMetadata(dataType, metadata, "object<", _.typeName, _ => "struct")
+  private[util] def replaceObjectInRawType(dataType: DataType, raw: String): Option[String] =
+    respellRawType(dataType, raw, _.typeName, _ => "struct", identity[String])
 
   /**
    * The inverse of [[replaceObjectInRawType]]. `dataType` has the OBJECTs. The type string is not
-   * parsed, so this does not depend on `spark.sql.objectType.enabled`.
+   * parsed, because its field names are not quoted.
    */
-  private[util] def restoreObjectInRawType(dataType: DataType, metadata: Metadata): Metadata =
-    respellInMetadata(dataType, metadata, "struct<", _ => "struct", _.typeName)
-
-  private def respellInMetadata(
-      dataType: DataType,
-      metadata: Metadata,
-      token: String,
-      from: DataType => String,
-      to: DataType => String): Metadata = {
-    getRawTypeString(metadata).filter(_.contains(token)).fold(metadata) { raw =>
-      new MetadataBuilder().withMetadata(metadata)
-        .putString(
-          CHAR_VARCHAR_TYPE_STRING_METADATA_KEY,
-          respellRawType(dataType, raw, from, to, identity[String]))
-        .build()
-    }
-  }
+  private[util] def restoreObjectInRawType(dataType: DataType, raw: String): Option[String] =
+    respellRawType(dataType, raw, _ => "struct", _.typeName, identity[String])
 
   /**
    * Rewrites the type string `raw`, which is the `catalogString` of `dt` except for CHAR/VARCHAR.
    * `from` and `to` give the name of a STRUCT or OBJECT type in `raw` and in the result, and
-   * `fieldName` rewrites the field names. Returns any other string unchanged.
+   * `fieldName` rewrites the field names. Returns None for any other string.
    */
   private def respellRawType(
       dt: DataType,
       raw: String,
       from: DataType => String,
       to: DataType => String,
-      fieldName: String => String): String = {
+      fieldName: String => String): Option[String] = {
     val result = new java.lang.StringBuilder(raw.length)
     var pos = 0
     def take(token: String, spelling: String): Boolean = {
@@ -470,7 +467,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         pos > start
       case other => copy(other.catalogString)
     }
-    if (visit(dt) && pos == raw.length) result.toString else raw
+    if (visit(dt) && pos == raw.length) Some(result.toString) else None
   }
 
   /**

@@ -17,9 +17,10 @@
 
 package org.apache.spark.sql.catalyst.util
 
-import org.apache.spark.{SparkFunSuite, SparkThrowable}
+import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding.{decode, encode, OBJECTS_METADATA_KEY}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -71,7 +72,9 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
       "element STRUCT<element: ARRAY<OBJECT<key MAP<INT, OBJECT<value INT>>>>>" ->
         Seq(Seq("element", "element", "element"),
           Seq("element", "element", "element", "key", "value")),
-      "c OBJECT<a STRUCT<x: INT>, A OBJECT<x INT>>" -> Seq(Seq("c"), Seq("c", "A"))
+      "c OBJECT<a STRUCT<x: INT>, A OBJECT<x INT>>" -> Seq(Seq("c"), Seq("c", "A")),
+      "c STRUCT<`a``b`: OBJECT<x INT>, `a,b:c<d>`: OBJECT<`\"` INT>, ` `: OBJECT<x INT>>" ->
+        Seq(Seq("c", "a`b"), Seq("c", "a,b:c<d>"), Seq("c", " "))
     ).foreach { case (ddl, paths) =>
       withClue(s"$ddl: ") {
         withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
@@ -107,6 +110,9 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
     val marked = encode(schemaOf("c OBJECT<a INT>")).head
     assert(encode(StructType(Array(marked))) ===
       StructType(Array(marked.copy(metadata = Metadata.empty))))
+    val other = schemaOf("c STRUCT<o: OBJECT<a INT>>").head
+    assert(encode(StructType(Array(other.copy(metadata = marked.metadata)))) ===
+      encode(StructType(Array(other))))
   }
 
   test("SPARK-63482: the type string of CHAR/VARCHAR columns has no OBJECT") {
@@ -126,12 +132,18 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
         assert(!typeString.replace("object<:", "").contains("object"))
         // Spark versions without the OBJECT type restore the declared types from the STRUCT.
         withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
-          assert(CharVarcharUtils.getRawType(column.dataType, column.metadata).isDefined)
+          val expected = declared(column.name).dataType.transformRecursively {
+            case u: ExampleObjectUDT => u.sqlType
+          }
+          assert(CharVarcharUtils.getRawType(column.dataType, column.metadata).contains(
+            DataTypeUtils.objectsAsStructs(expected)))
         }
       }
-      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
-        assert(CharVarcharUtils.getRawSchema(decode(stored)).map(_.dataType) ===
-          declared.map(_.dataType))
+      Seq("true", "false").foreach { enabled =>
+        withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> enabled) {
+          assert(CharVarcharUtils.getRawSchema(decode(stored)).map(_.dataType) ===
+            declared.map(_.dataType))
+        }
       }
     }
   }
@@ -161,6 +173,15 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
       schemaOf("c OBJECT<new STRUCT<y: INT>, n OBJECT<x BIGINT NOT NULL COMMENT 'q'>>"))
   }
 
+  test("SPARK-63482: the column can have another name than in the paths") {
+    // Spark versions without the OBJECT type keep the metadata in SELECT c AS d and SELECT C.
+    val column = encode(schemaOf("c OBJECT<a INT, l ARRAY<OBJECT<x INT>>>")).head
+    Seq("d", "C").foreach { name =>
+      assert(decode(StructType(Array(column.copy(name = name)))) ===
+        schemaOf(s"$name OBJECT<a INT, l ARRAY<OBJECT<x INT>>>"))
+    }
+  }
+
   private def checkInvalid(
       ddl: String,
       metadata: String,
@@ -177,8 +198,7 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
 
   test("SPARK-63482: a path that does not resolve is an error") {
     Seq(
-      ("c STRUCT<a: INT>", Seq("d"), "`d`"),
-      ("c STRUCT<a: INT>", Seq("C"), "`C`"),
+      ("c STRUCT<a: INT>", Seq("c", "A"), "`c`.`A`"),
       ("c STRUCT<a: STRUCT<x: INT>>", Seq("c", "b"), "`c`.`b`"),
       ("c STRUCT<a: STRUCT<x: INT>>", Seq("c", "a", "y", "z"), "`c`.`a`.`y`.`z`"),
       ("c STRUCT<a: STRUCT<x: INT>>", Seq("c", "a", "x", "z"), "`c`.`a`.`x`.`z`"),
@@ -229,17 +249,17 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
 
   test("SPARK-63482: a marker that is not a list of paths is an error") {
     Seq(
-      "\"c\"" -> "\"c\"",
-      "[]" -> "[]",
-      "[\"c\"]" -> "\"c\"",
-      "[{\"path\":[]}]" -> "{\"path\":[]}",
-      "[{\"path\":[1]}]" -> "{\"path\":[1]}",
-      "[{\"path\":\"c\"}]" -> "{\"path\":\"c\"}",
-      "[{\"path\":[\"c\"]},{\"other\":[\"c\"]}]" -> "{\"other\":[\"c\"]}"
-    ).foreach { case (marker, value) =>
+      "\"c\"",
+      "[]",
+      "[\"c\"]",
+      "[{\"path\":[]}]",
+      "[{\"path\":[1]}]",
+      "[{\"path\":\"c\"}]",
+      "[{\"path\":[\"c\"]},{\"other\":[\"c\"]}]"
+    ).foreach { marker =>
       withClue(s"$marker: ") {
         checkInvalid(
-          "c STRUCT<a: INT>", s"""{"__OBJECTS":$marker}""", "INVALID_VALUE", Map("value" -> value))
+          "c STRUCT<a: INT>", s"""{"__OBJECTS":$marker}""", "INVALID_VALUE", Map("value" -> marker))
       }
     }
   }
@@ -251,5 +271,44 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
       decode(StructType(Array(StructField("c", struct, nullable = true, metadata))))
     }
     assert(e.asInstanceOf[SparkThrowable].getCondition === "OBJECT_DUPLICATE_ATTRIBUTE")
+  }
+
+  test("SPARK-63482: an OBJECT in a field with a repeated name cannot be stored") {
+    val obj = SqlObjectType(Array(StructField("x", IntegerType)))
+    Seq[DataType](obj, IntegerType).foreach { other =>
+      val struct = new StructType().add("a", obj).add("a", other)
+      checkError(
+        exception = intercept[AnalysisException](encode(new StructType().add("c", struct))),
+        condition = "COLUMN_ALREADY_EXISTS",
+        parameters = Map("columnName" -> "`a`"))
+    }
+    val unrelated = new StructType().add("a", IntegerType).add("a", IntegerType).add("o", obj)
+    checkRoundTrip(new StructType().add("c", unrelated))
+  }
+
+  test("SPARK-63482: a type string that does not describe the type is an error") {
+    def withTypeString(column: StructField, typeString: String): StructType = {
+      StructType(Array(column.copy(metadata = new MetadataBuilder()
+        .withMetadata(column.metadata)
+        .putString("__CHAR_VARCHAR_TYPE_STRING", typeString)
+        .build())))
+    }
+    val declared = schemaOf("c OBJECT<a CHAR(3), b INT>").head
+    val column = CharVarcharUtils.charVarcharField(declared, firstClassTypes = false)
+    val stored = encode(StructType(Array(column))).head
+    Seq("struct<a:char(3),b:bigint>", "struct<`a`:char(3),b:int>", "char(3)").foreach { raw =>
+      checkError(
+        exception = intercept[AnalysisException](decode(withTypeString(stored, raw))),
+        condition = "INVALID_OBJECT_TYPE_METADATA.TYPE_MISMATCH",
+        parameters = Map(
+          "columnName" -> "`c`",
+          "metadataKey" -> "__CHAR_VARCHAR_TYPE_STRING",
+          "value" -> raw,
+          "dataType" -> "\"STRUCT<a: CHAR(3), b: INT>\""))
+    }
+    Seq(column, schemaOf("c STRUCT<a: STRING>").head).foreach { c =>
+      val e = intercept[SparkException](encode(withTypeString(c, "object<a:char(3),b:bigint>")))
+      assert(e.getCondition === "INTERNAL_ERROR")
+    }
   }
 }

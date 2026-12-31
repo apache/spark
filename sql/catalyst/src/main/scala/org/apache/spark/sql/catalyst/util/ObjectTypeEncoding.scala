@@ -17,9 +17,12 @@
 
 package org.apache.spark.sql.catalyst.util
 
+import scala.collection.mutable
+
 import org.json4s.{JArray, JObject, JString}
 import org.json4s.jackson.JsonMethods.{compact, render}
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types._
@@ -38,10 +41,13 @@ import org.apache.spark.sql.types._
  *   "__OBJECTS": [{"path": ["c"]}, {"path": ["c", "b", "element"]}]
  * }}}
  * The segments are not joined to a string, because field names can contain dots. A path is not a
- * plain array in the list, because [[Metadata]] does not support an array of arrays.
+ * plain array in the list, because [[Metadata]] does not support an array of arrays. The column
+ * name in a path is not compared with the name of the column: Spark versions without the OBJECT
+ * type copy the metadata of a column to its aliases, for example in CREATE TABLE AS SELECT.
  *
  * The type strings of CHAR/VARCHAR columns, see [[CharVarcharUtils]], are converted as well. A
- * [[UserDefinedType]] is left as it is.
+ * [[UserDefinedType]] is left as it is. So are the defaults of the column: the text can have a
+ * call of the `object` function, which only a Spark version with the OBJECT type can evaluate.
  *
  * Neither direction depends on `spark.sql.objectType.enabled`.
  */
@@ -54,12 +60,15 @@ private[sql] object ObjectTypeEncoding {
   private val KEY = "key"
   private val VALUE = "value"
 
-  /** Returns the stored form of `schema`. */
+  /**
+   * Returns the stored form of `schema`. Fails if a STRUCT has two fields with the same name and
+   * there is an OBJECT in one of them, because a path cannot tell these fields apart.
+   */
   def encode(schema: StructType): StructType = StructType(schema.map(encodeColumn))
 
   private def encodeColumn(column: StructField): StructField = {
     val paths = objectPaths(column.dataType, Vector(column.name))
-    val encoded = encodeTypeStrings(column)
+    val encoded = mapTypeStrings(column)(encodeTypeString)
     // The paths come from the type alone, so a marker that is already there is not kept.
     if (paths.nonEmpty) {
       val marker = paths.map { path =>
@@ -80,7 +89,15 @@ private[sql] object ObjectTypeEncoding {
   private def objectPaths(dataType: DataType, path: Vector[String]): Seq[Vector[String]] = {
     dataType match {
       case StructLike(fields) =>
-        val nested = fields.toSeq.flatMap(f => objectPaths(f.dataType, path :+ f.name))
+        val names = fields.map(_.name)
+        val repeatedNames = names.diff(names.distinct).toSet
+        val nested = fields.toSeq.flatMap { f =>
+          val fieldPaths = objectPaths(f.dataType, path :+ f.name)
+          if (fieldPaths.nonEmpty && repeatedNames.contains(f.name)) {
+            throw QueryCompilationErrors.columnAlreadyExistsError(f.name)
+          }
+          fieldPaths
+        }
         if (dataType.isInstanceOf[SqlObjectType]) path +: nested else nested
       case ArrayType(elementType, _) => objectPaths(elementType, path :+ ELEMENT)
       case MapType(keyType, valueType, _) =>
@@ -89,22 +106,42 @@ private[sql] object ObjectTypeEncoding {
     }
   }
 
-  /** Replaces "object" in the type strings of CHAR/VARCHAR columns, also of nested fields. */
-  private def encodeTypeStrings(field: StructField): StructField = {
-    val metadata = CharVarcharUtils.replaceObjectInRawType(field.dataType, field.metadata)
-    field.copy(dataType = mapFields(field.dataType)(encodeTypeStrings), metadata = metadata)
+  private def encodeTypeString(field: StructField, typeString: String): String = {
+    if (hasObject(field.dataType) || typeString.contains("object<")) {
+      CharVarcharUtils.replaceObjectInRawType(field.dataType, typeString).getOrElse {
+        throw SparkException.internalError(
+          s"The type string $typeString of ${field.name} does not describe its type " +
+            s"${field.dataType.catalogString}.")
+      }
+    } else {
+      typeString
+    }
   }
 
-  /** Applies `f` to the fields of the STRUCTs and OBJECTs of `dataType` that are not in another. */
-  private def mapFields(dataType: DataType)(f: StructField => StructField): DataType = {
-    dataType match {
-      case StructType(fields) => StructType(fields.map(f))
-      case SqlObjectType(fields) => SqlObjectType(fields.map(f))
-      case a: ArrayType => a.copy(elementType = mapFields(a.elementType)(f))
+  /** Also true for a [[UserDefinedType]] that is stored as an OBJECT: type strings show it. */
+  private def hasObject(dataType: DataType): Boolean = dataType.existsRecursively {
+    case _: SqlObjectType => true
+    case u: UserDefinedType[_] => hasObject(u.sqlType)
+    case _ => false
+  }
+
+  /** Applies `f` to the CHAR/VARCHAR type strings of `field` and of all fields nested in it. */
+  private def mapTypeStrings(field: StructField)(
+      f: (StructField, String) => String): StructField = {
+    def mapNested(dataType: DataType): DataType = dataType match {
+      case StructType(fields) => StructType(fields.map(mapTypeStrings(_)(f)))
+      case SqlObjectType(fields) => SqlObjectType(fields.map(mapTypeStrings(_)(f)))
+      case a: ArrayType => a.copy(elementType = mapNested(a.elementType))
       case m: MapType =>
-        m.copy(keyType = mapFields(m.keyType)(f), valueType = mapFields(m.valueType)(f))
+        m.copy(keyType = mapNested(m.keyType), valueType = mapNested(m.valueType))
       case other => other
     }
+    val metadata = CharVarcharUtils.getRawTypeString(field.metadata).fold(field.metadata) { raw =>
+      new MetadataBuilder().withMetadata(field.metadata)
+        .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, f(field, raw))
+        .build()
+    }
+    field.copy(dataType = mapNested(field.dataType), metadata = metadata)
   }
 
   /**
@@ -116,83 +153,79 @@ private[sql] object ObjectTypeEncoding {
 
   private def decodeColumn(column: StructField): StructField = {
     val decoded = if (column.metadata.contains(OBJECTS_METADATA_KEY)) {
-      val paths = readPaths(column).map { path =>
-        if (path.head != column.name) throw unresolvedPathError(column, path)
-        ObjectPath(path, path.tail)
-      }
       column.copy(
-        dataType = markObjects(column, column.dataType, paths),
+        dataType = markObjects(column, readPaths(column)),
         metadata = column.metadata.withKeyRemoved(OBJECTS_METADATA_KEY))
     } else {
       column
     }
-    decodeTypeStrings(decoded)
+    mapTypeStrings(decoded)(decodeTypeString(column.name))
   }
 
-  /** A path of the marker, and the part of it that is not resolved yet. */
-  private case class ObjectPath(path: Seq[String], rest: Seq[String])
-
-  private def readPaths(column: StructField): Seq[Seq[String]] = {
-    column.metadata.jsonValue \ OBJECTS_METADATA_KEY match {
+  /** Returns the paths of the marker, with the current name of the column as the first segment. */
+  private def readPaths(column: StructField): Seq[Vector[String]] = {
+    val marker = column.metadata.jsonValue \ OBJECTS_METADATA_KEY
+    def invalidMarker(): Nothing = throw QueryCompilationErrors.objectMetadataInvalidValueError(
+      column.name, OBJECTS_METADATA_KEY, compact(render(marker)))
+    marker match {
       case JArray(entries) if entries.nonEmpty => entries.map {
         case JObject(List((PATH_KEY, JArray(segments))))
             if segments.nonEmpty && segments.forall(_.isInstanceOf[JString]) =>
-          segments.collect { case JString(segment) => segment }
-        case other => throw invalidValueError(column, compact(render(other)))
+          column.name +: segments.tail.collect { case JString(segment) => segment }.toVector
+        case _ => invalidMarker()
       }
-      case other => throw invalidValueError(column, compact(render(other)))
+      case _ => invalidMarker()
     }
   }
 
-  private def markObjects(
-      column: StructField,
-      dataType: DataType,
-      paths: Seq[ObjectPath]): DataType = {
-    if (paths.isEmpty) return dataType
-    val (ending, nested) = paths.partition(_.rest.isEmpty)
+  /** Returns the type of `column` with an OBJECT instead of the STRUCT at each of the `paths`. */
+  private def markObjects(column: StructField, paths: Seq[Vector[String]]): DataType = {
+    val pathSet = paths.toSet
+    val found = mutable.Set.empty[Vector[String]]
 
-    // Marks the OBJECTs in the types that `children` gives for their segments.
-    def markChildren(children: (String, DataType)*): Seq[DataType] = {
-      // A repeated name is ambiguous. No catalog or file format accepts such a STRUCT.
-      nested.find(p => children.count(_._1 == p.rest.head) != 1).foreach { p =>
-        throw unresolvedPathError(column, p.path)
-      }
-      children.map { case (segment, child) =>
-        val childPaths = nested.collect {
-          case p if p.rest.head == segment => p.copy(rest = p.rest.tail)
-        }
-        markObjects(column, child, childPaths)
+    def unresolvedPath(path: Vector[String]): Nothing =
+      throw QueryCompilationErrors.objectMetadataUnresolvedPathError(
+        column.name, OBJECTS_METADATA_KEY, path, column.dataType)
+
+    def visit(dataType: DataType, path: Vector[String]): DataType = {
+      val isObject = pathSet.contains(path)
+      // The path is ambiguous if a STRUCT on it has a repeated field name.
+      if (isObject && !found.add(path)) unresolvedPath(path)
+      dataType match {
+        case StructType(fields) =>
+          val newFields = fields.map(f => f.copy(dataType = visit(f.dataType, path :+ f.name)))
+          if (isObject) SqlObjectType(newFields) else StructType(newFields)
+        case _ if isObject =>
+          throw QueryCompilationErrors.objectMetadataPathNotStructError(
+            column.name, OBJECTS_METADATA_KEY, path, dataType)
+        case a: ArrayType => a.copy(elementType = visit(a.elementType, path :+ ELEMENT))
+        case m: MapType =>
+          m.copy(
+            keyType = visit(m.keyType, path :+ KEY),
+            valueType = visit(m.valueType, path :+ VALUE))
+        case other => other
       }
     }
 
-    dataType match {
-      case StructType(fields) =>
-        val types = markChildren(fields.toSeq.map(f => f.name -> f.dataType): _*)
-        val newFields = fields.zip(types).map { case (f, t) => f.copy(dataType = t) }
-        if (ending.nonEmpty) SqlObjectType(newFields) else StructType(newFields)
-      case _ if ending.nonEmpty =>
-        throw QueryCompilationErrors.objectMetadataPathNotStructError(
-          column.name, OBJECTS_METADATA_KEY, ending.head.path, dataType)
-      case a: ArrayType =>
-        val Seq(elementType) = markChildren(ELEMENT -> a.elementType)
-        a.copy(elementType = elementType)
-      case m: MapType =>
-        val Seq(keyType, valueType) = markChildren(KEY -> m.keyType, VALUE -> m.valueType)
-        m.copy(keyType = keyType, valueType = valueType)
-      case _ => throw unresolvedPathError(column, nested.head.path)
+    val dataType = visit(column.dataType, Vector(column.name))
+    paths.find(!found.contains(_)).foreach(unresolvedPath)
+    dataType
+  }
+
+  private def decodeTypeString(columnName: String)(
+      field: StructField, typeString: String): String = {
+    if (hasObject(field.dataType)) {
+      // The type string takes precedence over the type of the column, so with a type string that
+      // cannot be converted, the OBJECT would silently become a STRUCT again.
+      CharVarcharUtils.restoreObjectInRawType(field.dataType, typeString).getOrElse {
+        throw QueryCompilationErrors.objectMetadataTypeMismatchError(
+          columnName,
+          CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY,
+          typeString,
+          DataTypeUtils.objectsAsStructs(field.dataType))
+      }
+    } else {
+      typeString
     }
   }
-
-  private def decodeTypeStrings(field: StructField): StructField = {
-    val metadata = CharVarcharUtils.restoreObjectInRawType(field.dataType, field.metadata)
-    field.copy(dataType = mapFields(field.dataType)(decodeTypeStrings), metadata = metadata)
-  }
-
-  private def invalidValueError(column: StructField, value: String): Throwable =
-    QueryCompilationErrors.objectMetadataInvalidValueError(
-      column.name, OBJECTS_METADATA_KEY, value)
-
-  private def unresolvedPathError(column: StructField, path: Seq[String]): Throwable =
-    QueryCompilationErrors.objectMetadataUnresolvedPathError(
-      column.name, OBJECTS_METADATA_KEY, path, column.dataType)
 }
