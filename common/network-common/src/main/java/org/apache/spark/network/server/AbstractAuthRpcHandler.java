@@ -17,6 +17,7 @@
 
 package org.apache.spark.network.server;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 
 import io.netty.channel.Channel;
@@ -69,6 +70,16 @@ public abstract class AbstractAuthRpcHandler extends RpcHandler {
       delegate.receive(client, message);
     } else {
       throw new SecurityException("Unauthenticated call to receive().");
+    }
+  }
+
+  @Override
+  public final void receiveOneWay(TransportClient client, ManagedBuffer message)
+      throws IOException {
+    if (isAuthenticated) {
+      delegate.receiveOneWay(client, message);
+    } else {
+      throw new SecurityException("Unauthenticated call to receiveOneWay().");
     }
   }
 

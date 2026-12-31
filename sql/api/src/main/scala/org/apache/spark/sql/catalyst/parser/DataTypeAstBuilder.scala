@@ -599,7 +599,7 @@ class DataTypeAstBuilder extends SqlBaseParserBaseVisitor[AnyRef] with DataTypeE
       case SqlBaseParser.STRUCT =>
         StructType(Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList))
       case SqlBaseParser.OBJECT =>
-        DataTypeErrors.checkObjectTypeEnabled()
+        if (!StoredSqlText.isParsingColumnType) DataTypeErrors.checkObjectTypeEnabled()
         val fields = Option(ctx.complexColTypeList).toArray.flatMap(visitComplexColTypeList)
         val caseSensitive =
           StoredSqlText.isParsingStoredText || SqlApiConf.get.caseSensitiveAnalysis

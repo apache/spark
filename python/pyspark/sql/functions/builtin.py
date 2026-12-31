@@ -10244,7 +10244,7 @@ def current_time(precision: Optional[int] = None) -> Column:
     Parameters
     ----------
     precision: literal int, optional
-        number in the range [0..6], indicating how many fractional digits of seconds to include.
+        number in the range [0..9], indicating how many fractional digits of seconds to include.
         If omitted, the default is 6.
 
     Returns
@@ -28589,6 +28589,7 @@ def make_time(hour: "ColumnOrName", minute: "ColumnOrName", second: "ColumnOrNam
 def time_from_seconds(col: "ColumnOrName") -> Column:
     """
     Creates a TIME value from seconds since midnight (supports fractional seconds).
+    Fractional seconds are rounded half up to microseconds.
 
     .. versionadded:: 4.2.0
 

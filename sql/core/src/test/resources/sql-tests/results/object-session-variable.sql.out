@@ -583,9 +583,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"object_target\"",
     "srcType" : "\"OBJECT<b: STRING NOT NULL, a: INT NOT NULL>\"",
     "targetType" : "\"OBJECT<a: BIGINT, b: STRING>\""
@@ -679,9 +680,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"object_target\"",
     "srcType" : "\"STRUCT<a: INT NOT NULL, b: STRING NOT NULL>\"",
     "targetType" : "\"OBJECT<a: BIGINT, b: STRING>\""
@@ -711,9 +713,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"struct_target\"",
     "srcType" : "\"OBJECT<a: INT NOT NULL>\"",
     "targetType" : "\"STRUCT<a: BIGINT>\""
@@ -736,9 +739,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"object(b, bad, a, 1)\"",
     "srcType" : "\"OBJECT<b: STRING NOT NULL, a: INT NOT NULL>\"",
     "targetType" : "\"OBJECT<a: BIGINT, b: STRING>\""
@@ -760,9 +764,10 @@ struct<>
 -- !query output
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
-  "errorClass" : "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+  "errorClass" : "DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION",
   "sqlState" : "42K09",
   "messageParameters" : {
+    "functionNames" : "`cast`",
     "sqlExpr" : "\"named_struct(a, 1)\"",
     "srcType" : "\"STRUCT<a: INT NOT NULL>\"",
     "targetType" : "\"OBJECT<a: BIGINT>\""

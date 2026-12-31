@@ -982,10 +982,13 @@ object SQLConf {
         "the partition metadata. TO_FILE and TRY_TO_FILE, which make a FILE value from a " +
         "path, look up the metadata of the file where they are evaluated. A sort or join key " +
         "looks up the file each time it is evaluated, including on the driver for broadcast " +
-        "build keys. While this flag is off, user functions named to_file or try_to_file " +
-        "resolve in place of these builtins. The planner treats the builtins as it treats a " +
-        "cast that reads a file, so they never look up a file " +
-        "while a query is planned. Enabling this flag does not guarantee full " +
+        "build keys. While this flag is off, user functions named to_file, try_to_file, " +
+        "create_file, copy_file or try_copy_file resolve in place of these builtins. The planner " +
+        "treats the read builtins as it treats a cast that reads a file, so they never look up " +
+        "a file while a query is planned. For functions that write files, range partitioning " +
+        "evaluates " +
+        "suitable writes after sampling and rejects other writes below a range shuffle before " +
+        "they run. Enabling this flag does not guarantee full " +
         "SQL support: casts and other operations may still fail until their respective features " +
         "are implemented.")
       .version("4.4.0")
@@ -1008,6 +1011,21 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
+
+  val FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML =
+    buildConf("spark.sql.fileType.restrictWriteFunctionsToDml.enabled")
+      .internal()
+      .doc("When true, the functions that write a file, CREATE_FILE, COPY_FILE and " +
+        "TRY_COPY_FILE, run only in a statement that stores its result, such as INSERT or " +
+        "CREATE TABLE AS SELECT. MERGE allows them only in the values of a sole WHEN NOT " +
+        "MATCHED THEN INSERT clause. A SELECT, view definition or CACHE TABLE is not admitted. " +
+        "Streaming queries are admitted regardless of the sink. Replayed micro-batches and " +
+        "repeated actions on an uncached foreachBatch input can write a file again; the default " +
+        "mode fails if it already exists. When false, the functions run in any query.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
 
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
@@ -3086,23 +3104,51 @@ object SQLConf {
         "that hold them. Beyond it, the least recently " +
         "used keys are evicted. A key whose result rows take more than a sixteenth of it is " +
         "returned but not cached. It can be overridden per join with the EXTERNAL_LOOKUP hint " +
-        "option 'cache_max_bytes'.")
+        "option 'cache_max_bytes'. While a request is read, the rows that it adds to the cache " +
+        "are buffered first, up to this size again, so a partition can briefly hold up to twice " +
+        "this size.")
       .version("4.4.0")
       .bytesConf(ByteUnit.BYTE)
-      .checkValue(_ > 0, "External lookup join cache max bytes must be positive")
+      .checkValue(_ > 0, errorClass = "POSITIVE_VALUE", parameters = _ => Map.empty)
       .createWithDefaultString("16m")
 
-  val JOIN_EXTERNAL_LOOKUP_CACHE_TTL =
-    buildConf("spark.sql.join.externalLookup.cache.ttl")
+  val JOIN_EXTERNAL_LOOKUP_CACHE_TTL = {
+    val builder = buildConf("spark.sql.join.externalLookup.cache.ttl")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .doc("Time-to-live of a cached external lookup join result, such as 30s or 10m, counted " +
         "from when the result is cached, not from its last use. A number without a unit is in " +
         "milliseconds. A value of 0 disables expiration. It can be overridden per join with the " +
-        "EXTERNAL_LOOKUP hint option 'cache_ttl'.")
+        "EXTERNAL_LOOKUP hint option 'cache_ttl'. A value with a unit must be a whole number " +
+        "of milliseconds, so 250us is rejected.")
       .version("4.4.0")
-      .timeConf(TimeUnit.MILLISECONDS)
-      .checkValue(_ >= 0, "External lookup join cache TTL must be non-negative")
+    // A millisecond time configuration drops a part below a millisecond, so 250us would read as 0,
+    // which turns expiry off. The value is checked as it was written, as the hint option is.
+    val millis = builder.timeConf(TimeUnit.MILLISECONDS)
+    new TypedConfigBuilder[Long](builder, { value =>
+      val parsed = millis.converter(value)
+      if (!isWholeMillis(value)) {
+        throw new SparkIllegalArgumentException(
+          errorClass = "INVALID_CONF_VALUE.WHOLE_MILLISECONDS",
+          messageParameters = Map("confName" -> builder.key, "confValue" -> value))
+      }
+      parsed
+    }, millis.stringConverter)
+      .checkValue(_ >= 0, errorClass = "MUST_BE_NON_NEGATIVE", parameters = _ => Map.empty)
       .createWithDefault(0L)
+  }
+
+  /**
+   * Whether the time string `value` is a whole number of milliseconds, as a bare number is. It
+   * expects a value that the time parser accepts. The finest unit of JavaUtils.timeStringAs is a
+   * microsecond, so the microsecond count of a `us` value is exact, and a coarser unit is always
+   * whole. A nanosecond count would saturate at Long.MaxValue for 10000000000000001us and hide
+   * its remainder.
+   */
+  private[sql] def isWholeMillis(value: String): Boolean = {
+    import org.apache.spark.network.util.JavaUtils.timeStringAs
+    !value.exists(_.isLetter) || timeStringAs(value.trim, TimeUnit.MICROSECONDS) ==
+      TimeUnit.MILLISECONDS.toMicros(timeStringAs(value.trim, TimeUnit.MILLISECONDS))
+  }
 
   val INTERRUPT_ON_CANCEL = buildConf("spark.sql.execution.interruptOnCancel")
     .doc("When true, all running tasks will be interrupted if one cancels a query.")
@@ -5019,7 +5065,7 @@ object SQLConf {
         "is stored in the ordinary input row. The checkpoint pins the value across restarts. " +
         "Existing checkpoints without this setting use false to preserve their " +
         "state schemas and pruning behavior.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(true)
@@ -5273,6 +5319,27 @@ object SQLConf {
         "the flag value to false. In this mode, only a single stateful operator will be allowed " +
         "in a streaming pipeline.")
       .version("3.4.0")
+      .booleanConf
+      .createWithDefault(true)
+
+  val STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER =
+    buildConf("spark.sql.streaming.statefulOperator.allowMultiple.readOnDriver")
+      .internal()
+      .doc("When true, streaming aggregations (session windows included), deduplications, " +
+        "flatMapGroupsWithState and transformWithState, with their Python counterparts, use " +
+        s"the value of ${STATEFUL_OPERATOR_ALLOW_MULTIPLE.key} that the query has when its " +
+        "plan is built on the driver. When false, they use true only when the query has true " +
+        "on the driver and they also read true where they first use it, which is usually in " +
+        "tasks: a task run by a job of another session, such as " +
+        "spark.createDataFrame(batchDF.rdd, batchDF.schema) in foreachBatch, gets the value " +
+        "of that session. The stream-stream join does not follow this conf: it always " +
+        "uses the value that the query has when its plan is built on the driver. A new query " +
+        "records the value of this conf in its checkpoint, and a restart keeps the recorded " +
+        "value. A checkpoint written before Spark 4.5 does not record it and uses false, so " +
+        "that a query that ran before keeps running. Setting this conf has no effect on a " +
+        "query restarted from a checkpoint; only a new checkpoint takes the session value.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(true)
 
@@ -7449,10 +7516,10 @@ object SQLConf {
     buildConf("spark.sql.sqlStoredProcedure.enabled")
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
-      .doc("When true, CREATE PROCEDURE and DROP PROCEDURE are parsed into logical plans; " +
-        "CREATE PROCEDURE also requires spark.sql.scripting.enabled. Running either " +
-        "statement fails because executing the plans is not implemented yet. When false, " +
-        "both statements fail with an error that SQL stored procedures are not supported.")
+      .doc("When true, SQL stored procedures can be created and dropped with CREATE PROCEDURE " +
+        "and DROP PROCEDURE; CREATE PROCEDURE also requires spark.sql.scripting.enabled. " +
+        "Calling SQL stored procedures is not implemented yet. When false, both statements " +
+        "fail with an error that SQL stored procedures are not supported.")
       .version("4.5.0")
       .booleanConf
       .createWithDefault(false)
@@ -8227,7 +8294,7 @@ object SQLConf {
         "join below a streaming Union, which plans one stateful join per Union child. This " +
         "flag restores the prior behavior: a streaming query restarted from a checkpoint " +
         "written before this flag existed reads it as true.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -8250,6 +8317,40 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
+
+  val CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION =
+    buildConf("spark.sql.optimizer.canPushStatefulLeftSemiJoinThroughStreamingUnion")
+      .internal()
+      .doc("Allow PushDownLeftSemiAntiJoin to push a stream-stream left semi join below a " +
+        "streaming Union of the user's plan, which plans one stateful join per Union child, " +
+        "as Spark 4.3 does. Each join then drops late rows of its Union child, and evicts its " +
+        "state, by that child's own watermark. A new query records false, and keeps one join, " +
+        "when the right input of such a join can give different rows in each copy that the " +
+        "joins would read, apart from the cases that Spark 4.3 also lets differ, such as a " +
+        "limit, a sample or an order-dependent aggregate, which record true, or when a Union " +
+        "input holds a stream-stream inner, left outer, right outer or full outer join, or a " +
+        "static relation, also inside a subquery such as a LATERAL subquery, or a grouped " +
+        "streaming aggregation, " +
+        "including DISTINCT, while " +
+        s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key} is true, or when " +
+        s"${PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key} is true, which " +
+        "removes a Union input without data in a micro-batch, or when the query has a " +
+        "real-time trigger, or when the output watermark check of stream-stream joins " +
+        "(STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF), which the first micro-batch runs " +
+        "and which the query also runs on the plan that splits the join when it starts, " +
+        "rejects that plan; when that check rejects the single join too, the first " +
+        "micro-batch still fails. A split join that the watermark direction check of " +
+        "stream-stream joins (STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE) rejects " +
+        "does not keep one join: the query fails. A query restarted from a checkpoint that " +
+        "has a committed batch keeps the value that the checkpoint records, also with a " +
+        "real-time trigger. A streaming query " +
+        "restarted from a checkpoint written before this flag existed reads it as false and " +
+        "keeps the plan that " +
+        s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key} gives it.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
 
   object Deprecated {
     val MAPRED_REDUCE_TASKS = "mapred.reduce.tasks"

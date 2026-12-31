@@ -174,8 +174,6 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         checkAnswer(spark.table("testcat.t"), row(3, 3))
       }
 
-      // These never failed, unlike an UPDATE with a WHERE, which puts the old and the new value
-      // into an IF and still fails for OBJECT types that differ in nullability (SPARK-62177).
       withTable("rowcat.ns.t") {
         sql(s"CREATE TABLE rowcat.ns.t $columns")
         sql("INSERT INTO rowcat.ns.t " +
@@ -194,6 +192,13 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         checkAnswer(
           spark.table("rowcat.ns.t"),
           Seq(Row(0L, Row(5L), Seq(Row(0L))), row(1, 1), row(2, 2)))
+        // With a WHERE, the old and the new value are the branches of an IF (SPARK-62177).
+        sql("UPDATE rowcat.ns.t SET o = object('a', 7L), l = array(object('a', 8L)) WHERE id = 1")
+        sql("UPDATE rowcat.ns.t SET o = object('a', nullif(coalesce(id, 0L) + 9L, NULL)) " +
+          "WHERE id = 0")
+        checkAnswer(
+          spark.table("rowcat.ns.t"),
+          Seq(Row(0L, Row(9L), Seq(Row(0L))), Row(1L, Row(7L), Seq(Row(8L))), row(2, 2)))
       }
     }
   }
@@ -468,13 +473,15 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
       checkAnswer(fetch("OBJECT<a BIGINT, B BIGINT>", "object('A', 1, 'b', 2)"), Row("{1, 2}"))
       checkAnswer(fetch("ARRAY<OBJECT<a BIGINT>>", "array(object('a', 1))"), Row("[{1}]"))
       Seq(
-        "OBJECT<a BIGINT, b BIGINT>" -> "object('b', 1, 'a', 2)",
-        "OBJECT<a BIGINT>" -> "object('zz', 1)",
-        "OBJECT<a BIGINT, b BIGINT>" -> "object('a', 1)",
-        "OBJECT<a BIGINT>" -> "named_struct('a', 1)",
-        "STRUCT<a BIGINT>" -> "object('a', 1)").foreach { case (variableType, value) =>
+        // The error suggests an explicit CAST where one works.
+        ("OBJECT<a BIGINT, b BIGINT>", "object('b', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION"),
+        ("OBJECT<a BIGINT>", "object('zz', 1)", "CAST_WITHOUT_SUGGESTION"),
+        ("OBJECT<a BIGINT, b BIGINT>", "object('a', 1)", "CAST_WITHOUT_SUGGESTION"),
+        ("OBJECT<a BIGINT>", "named_struct('a', 1)", "CAST_WITH_FUNC_SUGGESTION"),
+        ("STRUCT<a BIGINT>", "object('a', 1)", "CAST_WITH_FUNC_SUGGESTION")
+      ).foreach { case (variableType, value, error) =>
         withClue(s"$value to $variableType: ") {
-          assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")(fetch(variableType, value))
+          assertCondition(s"DATATYPE_MISMATCH.$error")(fetch(variableType, value))
         }
       }
       assertNullRejected("v", "a") {
@@ -662,9 +669,8 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
           sql(s"SET VARIABLE object_var = $value")
         }
-      def assertRejected(value: String): Unit = withClue(s"$value: ") {
-        assertCondition("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")(set(value))
-      }
+      def assertRejected(value: String, error: String = "CAST_WITHOUT_SUGGESTION"): Unit =
+        withClue(s"$value: ")(assertCondition(s"DATATYPE_MISMATCH.$error")(set(value)))
       withClue(s"singlePass=$singlePass: ") {
         withObjectAssignmentConf(caseSensitive = false) {
           withVariable("OBJECT<a BIGINT>") {
@@ -673,7 +679,9 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             checkAnswer(df, Row(Row(1L)))
             assert(df.schema.head.dataType === SqlObjectType(Array(StructField("a", LongType))))
           }
-          withVariable("OBJECT<a BIGINT, b BIGINT>")(assertRejected("object('b', 1, 'a', 2)"))
+          withVariable("OBJECT<a BIGINT, b BIGINT>") {
+            assertRejected("object('b', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION")
+          }
         }
         withObjectAssignmentConf(caseSensitive = true) {
           withVariable("OBJECT<a BIGINT>") {
@@ -681,8 +689,12 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
             set("object('a', 1)")
             checkAnswer(sql("SELECT object_var"), Row(Row(1L)))
           }
-          withVariable("OBJECT<a INT, A INT>")(assertRejected("object('A', 1, 'a', 2)"))
-          withVariable("OBJECT<a BIGINT, b BIGINT>")(assertRejected("object('b', 1, 'a', 2)"))
+          withVariable("OBJECT<a INT, A INT>") {
+            assertRejected("object('A', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION")
+          }
+          withVariable("OBJECT<a BIGINT, b BIGINT>") {
+            assertRejected("object('b', 1, 'a', 2)", "CAST_WITH_FUNC_SUGGESTION")
+          }
         }
       }
     }
@@ -1335,6 +1347,68 @@ class SqlObjectAssignmentSuite extends QueryTest with SharedSparkSession {
         }
       }
       sql("DROP TEMPORARY VARIABLE v")
+    }
+  }
+
+  test("SPARK-62173: a CAST with RENAME FIELDS that returns NULL for a NOT NULL attribute") {
+    withObjectAssignmentConf() {
+      withUserDefinedFunction("f" -> true) {
+        withTable("rowcat.t") {
+          // The names are only reordered. By name, no conversion returns NULL, but the cast
+          // converts `a` to `b`.
+          def value(a: String, objectType: String): String =
+            s"CAST(object('a', IF(id = 0, $a, 0D), 'b', 1) AS OBJECT<$objectType> RENAME FIELDS)"
+          val nan = value("double('NaN')", "b DECIMAL(10, 0), a DOUBLE")
+          val two = value("2D", "b DECIMAL(10, 0), a DOUBLE")
+          val objectType = "OBJECT<b DECIMAL(10, 0) NOT NULL, a DOUBLE NOT NULL>"
+          sql(s"CREATE TEMPORARY FUNCTION f(o $objectType) RETURNS STRING RETURN CAST(o AS STRING)")
+          sql(s"DECLARE OR REPLACE VARIABLE v $objectType")
+          sql(s"CREATE TABLE rowcat.t (o $objectType)")
+          Seq("true", "false").foreach { ansi =>
+            withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+              withClue(s"ansi=$ansi: ") {
+                assertNullRejected("o", "b")(sql(s"SELECT f($nan) FROM range(1)").collect())
+                checkAnswer(sql(s"SELECT f($two) FROM range(1)"), Row("{2, 1.0}"))
+                assertNullRejected("v", "b")(sql(s"SET VARIABLE v = (SELECT $nan FROM range(1))"))
+                sql(s"SET VARIABLE v = (SELECT $two FROM range(1))")
+                checkAnswer(sql("SELECT v.b, v.a"), Row(BigDecimal(2), 1.0))
+                assertNullRejected("o", "b")(
+                  sql(s"INSERT INTO rowcat.t SELECT $nan FROM range(1)"))
+                checkAnswer(sql("SELECT * FROM rowcat.t"), Nil)
+                sql(s"INSERT INTO rowcat.t SELECT $two FROM range(1)")
+                checkAnswer(sql("SELECT o.b, o.a FROM rowcat.t"), Row(BigDecimal(2), 1.0))
+                sql("DELETE FROM rowcat.t")
+              }
+            }
+          }
+          // The other way round: only by name, a conversion returns NULL.
+          sql("CREATE OR REPLACE TEMPORARY FUNCTION f(" +
+            "o OBJECT<b DOUBLE NOT NULL, a DECIMAL(10, 0) NOT NULL>) RETURNS STRING " +
+            "RETURN CAST(o AS STRING)")
+          val renamed = value("double('NaN')", "b DOUBLE, a DECIMAL(10, 0)")
+          checkAnswer(sql(s"SELECT f($renamed) FROM range(1)"), Row("{NaN, 1}"))
+        }
+      }
+      sql("DROP TEMPORARY VARIABLE v")
+    }
+  }
+
+  test("SPARK-62173: INSERT of a CAST with RENAME FIELDS over a UNION of STRUCTs") {
+    withObjectAssignmentConf() {
+      withTable("rowcat.t") {
+        sql("CREATE TABLE rowcat.t (" +
+          "o OBJECT<b OBJECT<x BIGINT NOT NULL, y BIGINT NOT NULL> NOT NULL, a INT NOT NULL>)")
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+          sql(
+            """INSERT INTO rowcat.t SELECT CAST(object('a', s, 'b', 1)
+              |  AS OBJECT<b OBJECT<x BIGINT, y BIGINT>, a INT> RENAME FIELDS)
+              |FROM (SELECT named_struct('x', id, 'y', id + 1) AS s FROM range(1)
+              |  UNION ALL SELECT named_struct('y', id + 10, 'x', id + 20) FROM range(1))
+              |""".stripMargin)
+        }
+        checkAnswer(
+          sql("SELECT o FROM rowcat.t"), Seq(Row(Row(Row(0, 1), 1)), Row(Row(Row(10, 20), 1))))
+      }
     }
   }
 

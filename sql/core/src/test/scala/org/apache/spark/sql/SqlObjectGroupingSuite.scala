@@ -93,7 +93,7 @@ class SqlObjectGroupingSuite extends QueryTest with SharedSparkSession
         val grouped = sql("SELECT o, count(*), sum(id) FROM t GROUP BY o")
         checkAnswer(grouped, Seq(Row(Row(0, null), 3, 6), Row(Row(1, "x"), 2, 4), Row(null, 1, 5)))
         assert(grouped.schema.head.dataType === SqlObjectType(Array(
-          StructField("a", IntegerType), StructField("s", StringType))))
+          StructField("a", IntegerType, nullable = false), StructField("s", StringType))))
         checkAnswer(sql("SELECT DISTINCT o FROM t"),
           Seq(Row(Row(0, null)), Row(Row(1, "x")), Row(null)))
         checkAnswer(spark.table("t").select("o").dropDuplicates("o"),

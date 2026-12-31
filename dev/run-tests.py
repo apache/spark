@@ -37,6 +37,7 @@ from sparktestsupport.utils import (
     determine_shell_script_test_goals,
     identify_changed_files_from_git_commits,
     parse_test_modules,
+    parse_test_shard,
 )
 
 
@@ -300,7 +301,9 @@ def run_scala_tests_sbt(test_modules, test_profiles):
     exec_sbt(profiles_and_goals)
 
 
-def run_scala_tests(build_tool, extra_profiles, test_modules, excluded_tags, included_tags):
+def run_scala_tests(
+    build_tool, extra_profiles, test_modules, excluded_tags, included_tags, shard=None
+):
     """Function to properly execute all tests passed in as a set from the
     `determine_test_suites` function"""
 
@@ -315,6 +318,8 @@ def run_scala_tests(build_tool, extra_profiles, test_modules, excluded_tags, inc
         test_profiles += ["-Dtest.include.tags=" + ",".join(included_tags)]
     if excluded_tags:
         test_profiles += ["-Dtest.exclude.tags=" + ",".join(excluded_tags)]
+    if shard:
+        test_profiles += ["-Dtest.shard=" + shard]
 
     # SPARK-45296: legacy code for Jenkins. If we move to Jenkins, we should
     # revive this logic with a different combination of JDK.
@@ -411,6 +416,12 @@ def parse_opts():
         default=None,
         help="A comma-separated list of tags to include in the tests, "
         "e.g., org.apache.spark.tags.ExtendedHiveTest ",
+    )
+    parser.add_argument(
+        "--shard",
+        type=parse_test_shard,
+        default=None,
+        help="Run a single deterministic SBT test shard of the form i/n (1-indexed), e.g., 1/5",
     )
 
     args, unknown = parser.parse_known_args()
@@ -519,6 +530,17 @@ def main():
     if not test_modules:
         test_modules = determine_modules_to_test(changed_modules)
 
+    if (
+        opts.shard
+        and any(m.python_test_goals for m in test_modules)
+        and not os.environ.get("SKIP_PYTHON")
+    ):
+        print(
+            "[error] --shard only applies to Scala/SBT tests; pass SKIP_PYTHON=1 or select"
+            " Scala-only modules."
+        )
+        sys.exit(1)
+
     if opts.excluded_tags:
         excluded_tags.extend([t.strip() for t in opts.excluded_tags.split(",")])
     if opts.included_tags:
@@ -579,7 +601,14 @@ def main():
 
     # run the test suites
     with titled_block("Running Spark unit tests"):
-        run_scala_tests(build_tool, extra_profiles, test_modules, excluded_tags, included_tags)
+        run_scala_tests(
+            build_tool,
+            extra_profiles,
+            test_modules,
+            excluded_tags,
+            included_tags,
+            shard=opts.shard,
+        )
 
     modules_with_python_tests = [m for m in test_modules if m.python_test_goals]
     if modules_with_python_tests and not os.environ.get("SKIP_PYTHON"):

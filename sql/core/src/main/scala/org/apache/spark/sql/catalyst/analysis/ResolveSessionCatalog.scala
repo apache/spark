@@ -380,9 +380,30 @@ class ResolveSessionCatalog(val catalogManager: CatalogManager)
     case CreateUserDefinedFunction(
         ResolvedIdentifier(catalog, _), _, _, _, _, _, _, _, _, _, _, _, _) =>
       throw QueryCompilationErrors.missingCatalogCreateFunctionAbilityError(catalog)
+
+    case c @ CreateProcedure(CreateProcedureInSessionCatalog(ident), _, _, _, _, _, _, _, _, _) =>
+      CreateProcedureCommand(
+        FunctionIdentifier(ident.table, ident.database, ident.catalog),
+        c.paramText, c.paramSchema, c.codeLiteral, c.comment, c.collation, c.isDeterministic,
+        c.language, c.ignoreIfExists, c.replace)
+
+    case CreateProcedure(ResolvedIdentifier(catalog, _), _, _, _, _, _, _, _, _, _) =>
+      throw QueryCompilationErrors.unsupportedProcedureCatalogError(catalog)
+
+    case DropProcedure(DropProcedureInSessionCatalog(ident), ifExists) =>
+      DropProcedureCommand(FunctionIdentifier(ident.table, ident.database, ident.catalog), ifExists)
+
+    case DropProcedure(ResolvedIdentifier(catalog, _), _) =>
+      throw QueryCompilationErrors.unsupportedProcedureCatalogError(catalog)
   }
 
   private object CreateFunctionInSessionCatalog
     extends ResolvedIdentifierInSessionCatalog("CREATE", "FUNCTION")
+
+  private object CreateProcedureInSessionCatalog
+    extends ResolvedIdentifierInSessionCatalog("CREATE", "PROCEDURE")
+
+  private object DropProcedureInSessionCatalog
+    extends ResolvedIdentifierInSessionCatalog("DROP", "PROCEDURE")
 
 }

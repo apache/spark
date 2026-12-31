@@ -19,6 +19,14 @@
 
 # Keep labels and globs sorted, with exclusions (!) after the globs they narrow.
 
+ANALYZER:
+  - changed-files:
+    - any-glob-to-any-file: [
+        'sql/api/**/catalyst/analysis/**/*',
+        'sql/catalyst/**/catalyst/analysis/**/*',
+        'sql/core/**/analysis/**/*',
+        ]
+
 AVRO:
   - changed-files:
     - any-glob-to-any-file: [
@@ -100,6 +108,32 @@ CORE:
         'python/pyspark/tests/**/*.py',
         ]
 
+DATA SOURCES:
+  - changed-files:
+    - any-glob-to-any-file: [
+        'connector/docker-integration-tests/**/*',
+        'sql/api/**/connector/**/*',
+        'sql/catalyst/**/catalyst/DataSourceOptions.scala',
+        'sql/catalyst/**/catalyst/FileSourceOptions.scala',
+        'sql/catalyst/**/catalyst/csv/**/*',
+        'sql/catalyst/**/catalyst/json/**/*',
+        'sql/catalyst/**/catalyst/xml/**/*',
+        'sql/catalyst/**/connector/**/*',
+        'sql/catalyst/**/execution/datasources/**/*',
+        'sql/catalyst/**/sql/sources/**/*',
+        'sql/core/**/connector/**/*',
+        'sql/core/**/execution/datasources/**/*',
+        'sql/core/**/jdbc/**/*',
+        'sql/core/**/native-datasource/**/*',
+        'sql/core/**/org/apache/parquet/**/*',
+        'sql/core/**/services/org.apache.spark.sql.{jdbc,sources}.*',
+        'sql/core/**/sql/DataSourceRegistration.scala',
+        'sql/core/**/sql/avro/**/*',
+        'sql/core/**/sql/datasource/**/*',
+        'sql/core/**/sql/sources/**/*',
+        'sql/native/**/*',
+        ]
+
 DECLARATIVE PIPELINES:
   - changed-files:
     - any-glob-to-any-file: [
@@ -150,6 +184,36 @@ EXAMPLES:
         'examples/**/*',
         ]
 
+EXECUTION:
+  - changed-files:
+    - all-globs-to-any-file: [
+        'sql/core/**/execution/**/*',
+        '!**/SparkOptimizer.scala',
+        '!**/SparkSqlParser*',
+        '!**/analysis/**/*',
+        '!**/arrow/**/*',
+        '!**/benchmark/**/*',
+        '!**/command/**/*',
+        '!**/datasources/**/*',
+        '!**/externalUDF/**/*',
+        '!**/python/**/*',
+        '!**/streaming/**/*',
+        '!**/ui/**/*',
+        ]
+    - any-glob-to-any-file: [
+        'sql/catalyst/**/sql/vectorized/**/*',
+        'sql/core/**/sql/columnar/**/*',
+        'sql/core/**/sql/vectorized/**/*',
+        ]
+
+EXPRESSIONS:
+  - changed-files:
+    - any-glob-to-any-file: [
+        'sql/api/**/catalyst/expressions/**/*',
+        'sql/catalyst/**/catalyst/expressions/**/*',
+        'sql/core/**/catalyst/expressions/**/*',
+        ]
+
 GRAPH:
   - changed-files:
     - any-glob-to-any-file: [
@@ -161,6 +225,19 @@ GRAPHX:
     - any-glob-to-any-file: [
         'data/graphx/**/*',
         'graphx/**/*',
+        ]
+
+HIVE:
+  - changed-files:
+    - all-globs-to-any-file: [
+        'sql/hive/**/*',
+        '!**/*-results.txt',
+        ]
+    - any-glob-to-any-file: [
+        'bin/beeline*',
+        'bin/spark-sql*',
+        'sbin/*thriftserver*.sh',
+        'sql/hive-thriftserver/**/*',
         ]
 
 INFRA:
@@ -200,6 +277,15 @@ MLLIB:
     - any-glob-to-any-file: [
         '**/mllib/**/*',
         'mllib-local/**/*',
+        ]
+
+OPTIMIZER:
+  - changed-files:
+    - any-glob-to-any-file: [
+        'sql/catalyst/**/catalyst/optimizer/**/*',
+        'sql/catalyst/**/statsEstimation/**/*',
+        'sql/core/**/catalyst/optimizer/**/*',
+        'sql/core/**/execution/SparkOptimizer.scala',
         ]
 
 PANDAS API ON SPARK:

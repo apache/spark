@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.util
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkException, SparkFunSuite}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, IsNull}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
@@ -62,6 +62,28 @@ class StoredSqlTextSuite extends SparkFunSuite with SQLHelper {
       // Text that a user writes is still checked.
       val e = intercept[AnalysisException](CatalystSqlParser.parseDataType(mixed.sql))
       assert(e.getCondition === "OBJECT_DUPLICATE_ATTRIBUTE")
+    }
+  }
+
+  test("SPARK-63482: the type string of a column can have an OBJECT when the type is disabled") {
+    val rawType = SqlObjectType(Array(
+      StructField("a", CharType(3)), StructField("l", ArrayType(mixed))))
+    val metadata = new MetadataBuilder()
+      .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, rawType.catalogString)
+      .build()
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      assert(CharVarcharUtils.getRawType(metadata) === Some(rawType))
+      assert(!StoredSqlText.isParsingColumnType)
+      // All other text is still checked.
+      Seq[(String => DataType)](
+        CatalystSqlParser.parseDataType,
+        text => StoredSqlText.withStoredText(CatalystSqlParser.parseDataType(text))
+      ).foreach { parse =>
+        val e = intercept[SparkException](parse("OBJECT<a: INT>"))
+        assert(e.getCondition === "FEATURE_NOT_ENABLED")
+      }
     }
   }
 

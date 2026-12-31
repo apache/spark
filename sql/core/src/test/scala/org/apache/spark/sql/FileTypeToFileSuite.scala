@@ -428,6 +428,48 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
     }
   }
 
+  test("disabled FILE write builtins preserve user function resolution and listings") {
+    Seq(false, true).foreach { tentative =>
+      withSQLConf(
+          SQLConf.FILE_TYPE_ENABLED.key -> "false",
+          SQLConf.SESSION_FUNCTION_RESOLUTION_ORDER.key -> "second",
+          SQLConf.PATH_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> tentative.toString,
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        Seq("create_file", "copy_file", "try_copy_file").foreach { name =>
+          try {
+            assert(sql(s"SHOW SYSTEM FUNCTIONS LIKE '$name'").collect().isEmpty)
+            assert(sql(s"SHOW FUNCTIONS LIKE '$name'").collect().isEmpty)
+            assert(intercept[AnalysisException](sql(s"DESCRIBE FUNCTION $name"))
+              .getCondition == "UNRESOLVED_ROUTINE")
+            Seq(name, s"system.builtin.$name").foreach { call =>
+              assert(intercept[AnalysisException](sql(s"SELECT $call('x')"))
+                .getCondition == "UNSUPPORTED_FILE_TYPE")
+            }
+            sql(s"CREATE FUNCTION default.$name(s STRING) RETURNS STRING RETURN s")
+            checkAnswer(sql(s"SELECT $name('persistent')"), Row("persistent"))
+            sql(s"CREATE TEMPORARY FUNCTION $name(s STRING) RETURNS STRING RETURN s")
+            checkAnswer(sql(s"SELECT $name('temp')"), Row("temp"))
+            withSQLConf(
+                SQLConf.FILE_TYPE_ENABLED.key -> "true",
+                SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML.key -> "false") {
+              val args = if (name == "create_file") "'x', '/tmp/out'"
+                else "to_file('/no/such/file'), '/tmp/out'"
+              checkAnswer(sql(s"SELECT typeof($name($args)), system.session.$name('temp')"),
+                Row("file external", "temp"))
+              assert(sql(s"SHOW SYSTEM FUNCTIONS LIKE '$name'").collect().nonEmpty)
+              assert(sql(s"DESCRIBE FUNCTION system.builtin.$name").collect().nonEmpty)
+            }
+          } finally {
+            sql(s"DROP TEMPORARY FUNCTION IF EXISTS $name")
+            sql(s"DROP FUNCTION IF EXISTS default.$name")
+          }
+        }
+      }
+    }
+  }
+
   test("disabled FILE builtins preserve user function resolution") {
     Seq(false, true).foreach { tentative =>
       withSQLConf(
@@ -490,7 +532,7 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
           SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
         val registry = spark.sessionState.functionRegistry
         val upper = FunctionRegistry.builtinFunctionIdentifier("upper")
-        Seq("to_file", "try_to_file").foreach { name =>
+        Seq("to_file", "try_to_file", "create_file", "copy_file", "try_copy_file").foreach { name =>
           val temp = FunctionIdentifier(name, Some("session"), Some("system"))
           // Use a supported expression as a temporary function so the single-pass analyzer can
           // resolve it directly; SQL and Scala UDFs currently fall back to the legacy analyzer.
@@ -498,10 +540,18 @@ class FileTypeToFileSuite extends StreamTest with AdaptiveSparkPlanHelper {
             registry.lookupFunctionBuilder(upper).get)
           try {
             assert(sql(s"SELECT $name('user')").collect().toSeq == Seq(Row("USER")))
-            withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
-              assert(sql(s"SELECT typeof($name('/x')), " +
-                s"typeof(system.builtin.$name('/x'))").collect().toSeq ==
-                Seq(Row("file", "file")))
+            withSQLConf(
+                SQLConf.FILE_TYPE_ENABLED.key -> "true",
+                SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML.key -> "false") {
+              val args = name match {
+                case "create_file" => "'x', '/tmp/out'"
+                case "copy_file" | "try_copy_file" => "to_file('/x'), '/tmp/out'"
+                case _ => "'/x'"
+              }
+              val resultType = if (name.endsWith("to_file")) "file" else "file external"
+              assert(sql(s"SELECT typeof($name($args)), " +
+                s"typeof(system.builtin.$name($args))").collect().toSeq ==
+                Seq(Row(resultType, resultType)))
             }
           } finally {
             registry.dropFunction(temp)

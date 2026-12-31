@@ -1,5 +1,6 @@
 {
   "diskBytesSpilled" : [ 0.0, 0.0, 0.0, 0.0, 0.0 ],
+  "diskSpillWriteTime" : [ 0.0, 0.0, 0.0, 0.0, 0.0 ],
   "duration" : [ 23.0, 33.0, 40.0, 74.0, 419.0 ],
   "executorCpuTime" : [ 0.0, 0.0, 0.0, 0.0, 0.0 ],
   "executorDeserializeCpuTime" : [ 0.0, 0.0, 0.0, 0.0, 0.0 ],

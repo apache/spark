@@ -4,6 +4,7 @@
   "completionTime" : "2018-01-18T18:33:15.279GMT",
   "details" : "org.apache.spark.rdd.RDD.map(RDD.scala:370)\n$line15.$read$$iw$$iw$$iw$$iw$$iw$$iw$$iw$$iw.<init>(<console>:27)\n$line15.$read$$iw$$iw$$iw$$iw$$iw$$iw$$iw.<init>(<console>:35)\n$line15.$read$$iw$$iw$$iw$$iw$$iw$$iw.<init>(<console>:37)\n$line15.$read$$iw$$iw$$iw$$iw$$iw.<init>(<console>:39)\n$line15.$read$$iw$$iw$$iw$$iw.<init>(<console>:41)\n$line15.$read$$iw$$iw$$iw.<init>(<console>:43)\n$line15.$read$$iw$$iw.<init>(<console>:45)\n$line15.$read$$iw.<init>(<console>:47)\n$line15.$read.<init>(<console>:49)\n$line15.$read$.<init>(<console>:53)\n$line15.$read$.<clinit>(<console>)\n$line15.$eval$.$print$lzycompute(<console>:7)\n$line15.$eval$.$print(<console>:6)\n$line15.$eval.$print(<console>)\nsun.reflect.NativeMethodAccessorImpl.invoke0(Native Method)\nsun.reflect.NativeMethodAccessorImpl.invoke(NativeMethodAccessorImpl.java:62)\nsun.reflect.DelegatingMethodAccessorImpl.invoke(DelegatingMethodAccessorImpl.java:43)\njava.lang.reflect.Method.invoke(Method.java:498)\nscala.tools.nsc.interpreter.IMain$ReadEvalPrint.call(IMain.scala:786)",
   "diskBytesSpilled" : 0,
+  "diskSpillWriteTime" : 0,
   "executorCpuTime" : 1163210819,
   "executorDeserializeCpuTime" : 1029819716,
   "executorDeserializeTime" : 3679,
@@ -11,6 +12,7 @@
   "executorSummary" : {
     "1" : {
       "diskBytesSpilled" : 0,
+      "diskSpillWriteTime" : 0,
       "failedTasks" : 0,
       "inputBytes" : 0,
       "inputRecords" : 0,
@@ -54,6 +56,7 @@
     },
     "2" : {
       "diskBytesSpilled" : 0,
+      "diskSpillWriteTime" : 0,
       "failedTasks" : 0,
       "inputBytes" : 0,
       "inputRecords" : 0,
@@ -97,6 +100,7 @@
     },
     "3" : {
       "diskBytesSpilled" : 0,
+      "diskSpillWriteTime" : 0,
       "failedTasks" : 0,
       "inputBytes" : 0,
       "inputRecords" : 0,
@@ -140,6 +144,7 @@
     },
     "4" : {
       "diskBytesSpilled" : 0,
+      "diskSpillWriteTime" : 0,
       "failedTasks" : 2,
       "inputBytes" : 0,
       "inputRecords" : 0,
@@ -183,6 +188,7 @@
     },
     "5" : {
       "diskBytesSpilled" : 0,
+      "diskSpillWriteTime" : 0,
       "failedTasks" : 2,
       "inputBytes" : 0,
       "inputRecords" : 0,
@@ -319,6 +325,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 368865439,
         "executorDeserializeCpuTime" : 353981050,
         "executorDeserializeTime" : 1081,
@@ -386,6 +393,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 0,
         "executorDeserializeCpuTime" : 0,
         "executorDeserializeTime" : 0,
@@ -452,6 +460,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 20826337,
         "executorDeserializeCpuTime" : 4598966,
         "executorDeserializeTime" : 5,
@@ -518,6 +527,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 21689428,
         "executorDeserializeCpuTime" : 4239884,
         "executorDeserializeTime" : 4,
@@ -584,6 +594,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 21657558,
         "executorDeserializeCpuTime" : 4010338,
         "executorDeserializeTime" : 4,
@@ -650,6 +661,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 20585619,
         "executorDeserializeCpuTime" : 5860574,
         "executorDeserializeTime" : 25,
@@ -716,6 +728,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 278399617,
         "executorDeserializeCpuTime" : 263386625,
         "executorDeserializeTime" : 1206,
@@ -782,6 +795,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 349920830,
         "executorDeserializeCpuTime" : 365807898,
         "executorDeserializeTime" : 1282,
@@ -849,6 +863,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 0,
         "executorDeserializeCpuTime" : 0,
         "executorDeserializeTime" : 0,
@@ -916,6 +931,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 0,
         "executorDeserializeCpuTime" : 0,
         "executorDeserializeTime" : 0,
@@ -983,6 +999,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 0,
         "executorDeserializeCpuTime" : 0,
         "executorDeserializeTime" : 0,
@@ -1049,6 +1066,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 28283110,
         "executorDeserializeCpuTime" : 10894331,
         "executorDeserializeTime" : 11,
@@ -1115,6 +1133,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 27304550,
         "executorDeserializeCpuTime" : 12246145,
         "executorDeserializeTime" : 56,
@@ -1181,6 +1200,7 @@
       "taskLocality" : "PROCESS_LOCAL",
       "taskMetrics" : {
         "diskBytesSpilled" : 0,
+        "diskSpillWriteTime" : 0,
         "executorCpuTime" : 25678331,
         "executorDeserializeCpuTime" : 4793905,
         "executorDeserializeTime" : 5,

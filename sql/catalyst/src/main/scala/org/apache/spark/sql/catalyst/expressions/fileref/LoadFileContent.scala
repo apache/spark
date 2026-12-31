@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{
   ExpectsInputTypes, Expression, ScalaUDF, SubqueryExpression, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{LOAD_FILE_CONTENT, SCALA_UDF, TO_FILE, TreePattern}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{COPY_FILE, CREATE_FILE, LOAD_FILE_CONTENT, SCALA_UDF, TO_FILE, TreePattern}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AbstractDataType, BinaryType, DataType, FileType}
 import org.apache.spark.util.{SerializableConfiguration, Utils}
@@ -176,10 +176,11 @@ case class LoadFileContent(
 object LoadFileContent {
 
   /**
-   * Whether evaluating `e` reads a file or its metadata, as a [[LoadFileContent]], a `TO_FILE`,
-   * or a resolved UDF whose arguments or result hold a FILE do. A planner that evaluates a
-   * deterministic expression on the driver while a query is analyzed, optimized or explained
-   * checks this first, so that no file is read there. What each does with such an expression:
+   * Whether evaluating `e` reads or writes a file: a read of a FILE value, a metadata lookup, a
+   * function that writes a file, see [[FileCreatingExpression]], or a resolved UDF whose arguments
+   * or result hold a FILE. A planner that evaluates a deterministic expression on the driver while
+   * a query is analyzed, optimized or explained checks this first, so that no file is read or
+   * written there. What each does with such an expression:
    *  - Partition pruning of V1 and V2 file sources and of Hive tables, DSv2 partition
    *    predicates, metadata-only queries, `ConvertToLocalRelation` and outer join elimination
    *    leave the read to the tasks: the filter or projection stays where it is, and the query
@@ -196,22 +197,24 @@ object LoadFileContent {
    * maintainer who adds an evaluator on the driver adds it to this list.
    */
   def readsFile(e: Expression): Boolean = {
-    e.containsAnyPattern(LOAD_FILE_CONTENT, TO_FILE) || (e.containsPattern(SCALA_UDF) &&
-      (hasFileUdf(e) || e.collect { case subquery: SubqueryExpression => subquery.plan }
-        .exists(_.collectWithSubqueries { case plan => plan.expressions }.flatten
-          .exists(hasFileUdf))))
+    e.containsAnyPattern(LOAD_FILE_CONTENT, TO_FILE, CREATE_FILE, COPY_FILE) ||
+      (e.containsPattern(SCALA_UDF) &&
+        (hasFileUdf(e) || e.collect { case subquery: SubqueryExpression => subquery.plan }
+          .exists(_.collectWithSubqueries { case plan => plan.expressions }.flatten
+            .exists(hasFileUdf))))
   }
 
   /**
-   * Whether the expression itself reads a file or its metadata, excluding any subquery plans. The
-   * pattern check settles the common case of no read without walking the expression.
+   * Whether the expression itself reads or writes a file, excluding any subquery plans. The
+   * pattern check settles the common case of no access without walking the expression.
    */
   def readsFileInExpression(e: Expression): Boolean =
-    e.containsAnyPattern(LOAD_FILE_CONTENT, SCALA_UDF, TO_FILE) && e.exists {
-      case _: FileStorageExpression => true
-      case udf: ScalaUDF if udf.resolved => ScalaUDF.holdsFile(udf)
-      case _ => false
-    }
+    e.containsAnyPattern(LOAD_FILE_CONTENT, SCALA_UDF, TO_FILE, CREATE_FILE, COPY_FILE) &&
+      e.exists {
+        case _: FileStorageExpression => true
+        case udf: ScalaUDF if udf.resolved => ScalaUDF.holdsFile(udf)
+        case _ => false
+      }
 
   private def hasFileUdf(e: Expression): Boolean = e.exists {
     case udf: ScalaUDF if udf.resolved => ScalaUDF.holdsFile(udf)

@@ -500,13 +500,11 @@ object SetOperation {
   def unapply(p: SetOperation): Option[(LogicalPlan, LogicalPlan)] = Some((p.left, p.right))
 
   /**
-   * Whether the columns of the two children can have these types. `sameType` does not ignore the
-   * nullability of OBJECT attributes, so types that it rejects are also compared as nullable, see
-   * [[Union.areTypesCompatible]].
+   * Whether the columns of the two children can have these types. The nullability of OBJECT
+   * attributes can differ, see [[Union.areTypesCompatible]].
    */
   def areTypesCompatible(left: DataType, right: DataType): Boolean =
-    DataTypeUtils.sameType(left, right) ||
-      DataTypeUtils.sameType(left.asNullable, right.asNullable)
+    DataTypeUtils.sameTypeAsNullable(left, right)
 }
 
 case class Intersect(
@@ -599,20 +597,18 @@ object Union {
   }
 
   /**
-   * Whether the columns of two children can have these types. `equalsStructurally` does not ignore
-   * the nullability of OBJECT attributes, so types that it rejects are also compared as nullable.
-   * The analyzer casts such columns to a common type, but the optimizer can make an attribute of
-   * only one child NOT NULL. Building the nullable types is slow, so it is not done first.
+   * Whether the columns of two children can have these types. The nullability of OBJECT attributes
+   * can differ: the analyzer casts such columns to a common type, but the optimizer can make an
+   * attribute of only one child NOT NULL.
    */
   def areTypesCompatible(left: DataType, right: DataType): Boolean =
-    DataType.equalsStructurally(left, right, ignoreNullability = true) ||
-      DataType.equalsStructurally(left.asNullable, right.asNullable, ignoreNullability = true)
+    DataTypeUtils.equalsStructurallyAsNullable(left, right)
 
   /**
    * Whether two columns with compatible types need casts because the nullability of OBJECT
    * attributes differs. The operator would be resolved without them, but the optimizer moves
-   * expressions into the children of a union, and there e.g. a coalesce of OBJECTs is only valid
-   * if the column has the common type.
+   * expressions into the children of a union, and these expressions were analyzed for a column of
+   * the common type.
    */
   def needsNullabilityCast(left: DataType, right: DataType): Boolean =
     !DataType.equalsStructurally(left, right, ignoreNullability = true) &&
@@ -3622,8 +3618,20 @@ object AsOfJoin extends PredicateHelper {
       } else if (isExactlyOneStringPair(leftType, rightType)) {
         stringComparisonCommonType(leftType, rightType).isDefined
       } else {
-        TypeCoercion.findWiderTypeForTwo(leftType, rightType).isDefined
+        haveSameObjects(leftType, rightType) &&
+          TypeCoercion.findWiderTypeForTwo(leftType, rightType).isDefined
       }
+    }
+
+    /** Whether the types agree in their OBJECTs, which the join does not cast to a common type. */
+    private def haveSameObjects(
+        left: DataType,
+        right: DataType): Boolean = (left, right) match {
+      case (_: SqlObjectType, _: SqlObjectType) => DataType.equalsIgnoreFieldMetadata(left, right)
+      case (ArrayType(l, _), ArrayType(r, _)) => haveSameObjects(l, r)
+      case (StructType(l), StructType(r)) =>
+        l.zip(r).forall { case (lf, rf) => haveSameObjects(lf.dataType, rf.dataType) }
+      case _ => true
     }
 
     /** True when either operand is a STRUCT or ARRAY. */
@@ -3685,7 +3693,7 @@ object AsOfJoin extends PredicateHelper {
     /** Tightest common type (ANSI-aware), the only widening a comparison does. */
     def tightestCommonType(left: DataType, right: DataType): Option[DataType] = {
       val coercion = if (SQLConf.get.ansiEnabled) AnsiTypeCoercion else TypeCoercion
-      coercion.findTightestCommonType(left, right)
+      coercion.findTightestCommonType(left, right).filter(_ => haveSameObjects(left, right))
     }
   }
 

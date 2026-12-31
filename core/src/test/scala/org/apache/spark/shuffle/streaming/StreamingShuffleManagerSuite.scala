@@ -134,4 +134,49 @@ class StreamingShuffleManagerSuite
     assertTrackerInitialized(
       defaultManager = Some(classOf[MultiShuffleManager].getName), expectPresent = true)
   }
+
+  test("unregisterShuffle evicts cached worker tracker snapshots on executors without touching " +
+      "the driver master tracker") {
+    withSpark(new SparkContext("local", "StreamingShuffleManagerSuite", new SparkConf())) { _ =>
+      val driverEnv = SparkEnv.get
+      val master = driverEnv.streamingShuffleOutputTracker.get
+        .asInstanceOf[StreamingShuffleOutputTrackerMaster]
+      val shuffleId = 42
+      val loc = StreamingShuffleTaskLocation("exec-1", "host-1", 9001)
+      master.registerShuffle(shuffleId, numMaps = 1, numReduces = 1, jobId = 0)
+      assert(master.registerShuffleWriterTask(shuffleId, 0L, loc))
+
+      // On the driver, RemoveShuffle also invokes StreamingShuffleManager.unregisterShuffle for
+      // regular shuffles; it must leave StreamingShuffleOutputTrackerMaster untouched so
+      // ContextCleaner.doCleanupShuffle remains sole owner of master unregistration.
+      assert(new StreamingShuffleManager().unregisterShuffle(shuffleId))
+      assert(master.containsShuffle(shuffleId))
+
+      val worker = new StreamingShuffleOutputTrackerWorker(driverEnv.conf)
+      worker.trackerEndpoint = master.trackerEndpoint
+      // StreamingShuffleManager.unregisterShuffle consults only SparkEnv.get's
+      // streamingShuffleOutputTracker, so a mock SparkEnv carrying the worker tracker stands in
+      // for an executor receiving RemoveShuffle.
+      val executorEnv = mock[SparkEnv]
+      when(executorEnv.streamingShuffleOutputTracker).thenReturn(Some(worker))
+
+      try {
+        assert(worker.awaitAvailableShuffleWriterTaskLocations(shuffleId, 0L, 5000L).isDefined)
+        assert(worker.numCachedShuffles === 1)
+
+        master.unregisterShuffle(shuffleId)
+        SparkEnv.set(executorEnv)
+        try {
+          assert(new StreamingShuffleManager().unregisterShuffle(shuffleId))
+        } finally {
+          SparkEnv.set(driverEnv)
+        }
+
+        assert(worker.numCachedShuffles === 0)
+        assert(worker.awaitAvailableShuffleWriterTaskLocations(shuffleId, 0L, 5000L).isEmpty)
+      } finally {
+        worker.stop()
+      }
+    }
+  }
 }

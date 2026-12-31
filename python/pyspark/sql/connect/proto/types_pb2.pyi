@@ -760,6 +760,31 @@ class DataType(google.protobuf.message.Message):
             ],
         ) -> None: ...
 
+    class Object(google.protobuf.message.Message):
+        DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+        FIELDS_FIELD_NUMBER: builtins.int
+        TYPE_VARIATION_REFERENCE_FIELD_NUMBER: builtins.int
+        @property
+        def fields(
+            self,
+        ) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[
+            global___DataType.StructField
+        ]: ...
+        type_variation_reference: builtins.int
+        def __init__(
+            self,
+            *,
+            fields: collections.abc.Iterable[global___DataType.StructField] | None = ...,
+            type_variation_reference: builtins.int = ...,
+        ) -> None: ...
+        def ClearField(
+            self,
+            field_name: typing_extensions.Literal[
+                "fields", b"fields", "type_variation_reference", b"type_variation_reference"
+            ],
+        ) -> None: ...
+
     class Array(google.protobuf.message.Message):
         DESCRIPTOR: google.protobuf.descriptor.Descriptor
 
@@ -1084,6 +1109,7 @@ class DataType(google.protobuf.message.Message):
     FILE_FIELD_NUMBER: builtins.int
     UUID_FIELD_NUMBER: builtins.int
     VECTOR_FIELD_NUMBER: builtins.int
+    OBJECT_FIELD_NUMBER: builtins.int
     @property
     def null(self) -> global___DataType.NULL: ...
     @property
@@ -1164,6 +1190,11 @@ class DataType(google.protobuf.message.Message):
     @property
     def vector(self) -> global___DataType.Vector:
         """A fixed-dimension SQL vector, distinct from an array or an MLlib VectorUDT."""
+    @property
+    def object(self) -> global___DataType.Object:
+        """Like a struct, but the attributes are identified by name. The names must not be empty and
+        must be unique.
+        """
     def __init__(
         self,
         *,
@@ -1200,6 +1231,7 @@ class DataType(google.protobuf.message.Message):
         file: global___DataType.File | None = ...,
         uuid: global___DataType.UUID | None = ...,
         vector: global___DataType.Vector | None = ...,
+        object: global___DataType.Object | None = ...,
     ) -> None: ...
     def HasField(
         self,
@@ -1242,6 +1274,8 @@ class DataType(google.protobuf.message.Message):
             b"map",
             "null",
             b"null",
+            "object",
+            b"object",
             "short",
             b"short",
             "string",
@@ -1315,6 +1349,8 @@ class DataType(google.protobuf.message.Message):
             b"map",
             "null",
             b"null",
+            "object",
+            b"object",
             "short",
             b"short",
             "string",
@@ -1384,6 +1420,7 @@ class DataType(google.protobuf.message.Message):
             "file",
             "uuid",
             "vector",
+            "object",
         ]
         | None
     ): ...

@@ -57,6 +57,9 @@ import org.apache.spark.util.Utils
  * returned is served from the cache, within the cache's bounds; otherwise a key repeated in a
  * later batch is requested again.
  *
+ * A batch also ends once the copies of its stream rows reach `maxBatchBytes`, with the row that
+ * reaches the limit, so it always has at least one row. It can exceed the limit by that one row.
+ *
  * Spark does not trust the connector with the selected lookup predicates: it evaluates
  * `lookupKeyCheck` on every row that the connector returns, against the request row that the row
  * answers, and drops a row that fails it, before it joins the row. The stream rows that share a
@@ -959,7 +962,9 @@ private class TaskLookupReaders(customMetrics: Map[String, SQLMetric]) {
         closedMetrics.update(
           metric.name(), closedMetrics.get(metric.name()).fold(metric)(_.mergeWith(metric)))
       }
-      openReaders -= reader
+      // By identity: two readers can be equal and still own separate resources.
+      val index = openReaders.indexWhere(_ eq reader)
+      if (index >= 0) openReaders.remove(index)
     }
     report()
   }
@@ -967,16 +972,24 @@ private class TaskLookupReaders(customMetrics: Map[String, SQLMetric]) {
   /**
    * Sets the connector metrics to the merged values of the task's readers. The readers are called
    * outside the lock, so a close never waits for a metrics read in progress, as in
-   * `DataSourceRDD`.
+   * `DataSourceRDD`. The values of a reader that closed meanwhile are dropped, as `closing` has
+   * kept its final values. They are set under the lock, so a report that read a reader before it
+   * closed cannot overwrite the final values that its close reported.
    */
   def report(): Unit = {
-    val currentValues = synchronized(openReaders.toList).flatMap(_.currentMetricsValues())
-    synchronized(currentValues ++ closedMetrics.values)
-      .groupMapReduce(_.name())(identity)(_.mergeWith(_))
-      .values
-      .foreach { metric =>
-        customMetrics.get(ExternalLookupJoinExec.sourceMetricKey(metric.name()))
-          .foreach(_.set(metric.value()))
-      }
+    val currentValues = synchronized(openReaders.toList).map { reader =>
+      reader -> reader.currentMetricsValues()
+    }
+    synchronized {
+      (currentValues.collect {
+        case (reader, values) if openReaders.exists(_ eq reader) => values
+      }.flatten ++ closedMetrics.values)
+        .groupMapReduce(_.name())(identity)(_.mergeWith(_))
+        .values
+        .foreach { metric =>
+          customMetrics.get(ExternalLookupJoinExec.sourceMetricKey(metric.name()))
+            .foreach(_.set(metric.value()))
+        }
+    }
   }
 }

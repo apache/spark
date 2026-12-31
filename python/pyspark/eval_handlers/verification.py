@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any, Callable, Type, TypeVar, Union, cast, get_args, get_origin
 
 from pyspark.errors import PySparkRuntimeError, PySparkTypeError
-from pyspark.sql.types import DataType, StructType
+from pyspark.sql.types import DataType, SqlObjectType, StructType
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -193,7 +193,7 @@ def verify_pandas_result(
 ) -> None:
     import pandas as pd
 
-    if not isinstance(return_type, StructType):
+    if not isinstance(return_type, (StructType, SqlObjectType)):
         verify_return_type(result, pd.Series)
         return
 

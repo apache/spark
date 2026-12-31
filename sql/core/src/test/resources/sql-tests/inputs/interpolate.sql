@@ -87,30 +87,44 @@ ORDER BY ts;
 -- LINEAR takes a numeric value only.
 SELECT INTERPOLATE_LINEAR(CAST(v AS STRING)) OVER (ORDER BY ts) FROM readings;
 
--- A window frame other than the whole partition in rows is not allowed, also in a named window.
+-- A window frame other than the frame of the function is not allowed, also in a named window.
 SELECT INTERPOLATE_FFILL(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
 FROM readings;
 
-SELECT INTERPOLATE_BFILL(v) OVER w
+SELECT INTERPOLATE_FFILL(v) OVER w
 FROM readings
 WINDOW w AS (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW);
 
 -- The whole partition in RANGE is not allowed.
-SELECT INTERPOLATE_FFILL(v)
+SELECT INTERPOLATE_BFILL(v)
   OVER (ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
 FROM readings;
 
--- The whole partition in rows is allowed, as LEAD and LAG allow their own frame. It is the frame
--- that a call gets when it has none.
+-- The frame of the function is allowed, as LEAD and LAG allow their own frame. It is the frame
+-- that a call gets when it has none: the rows up to the current row for FFILL, and the whole
+-- partition in rows for BFILL and LINEAR.
 SELECT device_id, ts, v,
   INTERPOLATE_FFILL(v) OVER (PARTITION BY device_id ORDER BY ts
-    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS ffill,
+    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS ffill,
   INTERPOLATE_BFILL(v) OVER w AS bfill,
   INTERPOLATE_LINEAR(v) OVER w AS linear
 FROM readings
 WINDOW w AS (PARTITION BY device_id ORDER BY ts
   ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
 ORDER BY device_id, ts;
+
+-- The frame of BFILL and LINEAR is not allowed for FFILL, also in a named window.
+SELECT INTERPOLATE_FFILL(v)
+  OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM readings;
+
+SELECT INTERPOLATE_FFILL(v) OVER w, INTERPOLATE_BFILL(v) OVER w
+FROM readings
+WINDOW w AS (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING);
+
+-- The frame of FFILL is not allowed for BFILL and LINEAR.
+SELECT INTERPOLATE_BFILL(v) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM readings;
 
 -- LEAD and LAG raise the same error.
 SELECT LEAD(v) OVER (ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM readings;
@@ -127,10 +141,14 @@ SELECT INTERPOLATE_FFILL(v) IGNORE NULLS OVER (ORDER BY ts) FROM readings;
 
 SELECT INTERPOLATE_BFILL(v) RESPECT NULLS OVER (ORDER BY ts) FROM readings;
 
+SELECT INTERPOLATE_FFILL(v) RESPECT NULLS OVER (ORDER BY ts) FROM readings;
+
 SELECT INTERPOLATE_FFILL(DISTINCT v) OVER (ORDER BY ts) FROM readings;
 
 -- An INTERPOLATE function needs OVER.
 SELECT INTERPOLATE_BFILL(v) FROM readings;
+
+SELECT INTERPOLATE_FFILL(v) FROM readings;
 
 -- The functions are off while the gate is off.
 SET spark.sql.interpolateFunctions.enabled = false;
