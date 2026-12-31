@@ -95,14 +95,17 @@ class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingl
   }
 
   test("SPARK-63487: a comment change of a Hive SerDe table doesn't check the other columns") {
+    val avroSchema = """{"type": "record", "name": "r", "fields": [{"name": "id", "type": "int"},
+      |{"name": "l", "type": {"type": "array", "items": "string"}}]}""".stripMargin
     withTable("t") {
       sql(
-        """CREATE TABLE t (id INT, l ARRAY<TIMESTAMP>)
+        s"""CREATE TABLE t (id INT, l ARRAY<TIMESTAMP>)
           |ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.avro.AvroSerDe'
           |WITH SERDEPROPERTIES ('respectSparkSchema' = 'true')
           |STORED AS
           |  INPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat'
           |  OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerOutputFormat'
+          |TBLPROPERTIES ('avro.schema.literal' = '$avroSchema')
           |""".stripMargin)
       // Older Spark versions could create such a table with a TIMESTAMP_NTZ.
       val table = catalog.getRawTable("default", "t")
