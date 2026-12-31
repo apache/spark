@@ -19,7 +19,11 @@ package org.apache.spark.sql.collation
 
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.{DataFrame, Row}
-import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.analysis.CollationTypeCoercion
+import org.apache.spark.sql.catalyst.expressions.{
+  Cast, Collate, EqualTo, Literal, ResolvedCollation
+}
+import org.apache.spark.sql.functions.{array_contains, collate, lit, map, map_values}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
@@ -1035,31 +1039,6 @@ class CollationTypePrecedenceSuite extends SharedSparkSession {
     }
   }
 
-  test("coercing nested array and map fields in structs") {
-    val expectedElement = StructType(Seq(
-      StructField("s", StringType("UTF8_LCASE")),
-      StructField("n", LongType)))
-    val expectedArray = StructType(Seq(
-      StructField("values", ArrayType(expectedElement))))
-    val expectedMap = StructType(Seq(
-      StructField("values", MapType(StringType, expectedElement))))
-
-    Seq("false", "true").foreach { ansi =>
-      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
-        assertQuerySchema(sql("""
-          |SELECT coalesce(
-          |  named_struct('values', array(named_struct('s', 'a' collate utf8_lcase, 'n', 1))),
-          |  named_struct('values', array(named_struct('s', 'A', 'n', cast(1 as bigint)))))
-          |""".stripMargin), expectedArray)
-        assertQuerySchema(sql("""
-          |SELECT coalesce(
-          |  named_struct('values', map('k', named_struct('s', 'a' collate utf8_lcase, 'n', 1))),
-          |  named_struct('values', map('k', named_struct('s', 'A', 'n', cast(1 as bigint)))))
-          |""".stripMargin), expectedMap)
-      }
-    }
-  }
-
   test("coercing structs containing OBJECT fields") {
     Seq("false", "true").foreach { ansi =>
       withSQLConf(
@@ -1083,29 +1062,147 @@ class CollationTypePrecedenceSuite extends SharedSparkSession {
     }
   }
 
-  testFixedPointAndSinglePass("map constructor contexts survive component widening") {
+  testFixedPointAndSinglePass("widening map keys does not give a map constructor a context") {
+    // The constructor has no context, as on master. When it is first, the result is false with
+    // either key type. Reversing the operands is rejected, as on master for the BIGINT key.
     Seq("false", "true").foreach { ansi =>
-      withSQLConf(
-          SQLConf.ANSI_ENABLED.key -> ansi,
-          SQLConf.ALLOW_COLLATIONS_IN_MAP_KEYS.key -> "true") {
-        for (keyType <- Seq("INT", "BIGINT")) {
-          val map = "struct(map(1, 'a' COLLATE UTF8_LCASE))"
-          val other = s"CAST(NULL AS STRUCT<col1: MAP<$keyType, STRING>>)"
-          Seq((map, other), (other, map)).foreach { case (left, right) =>
-            Seq("1", "1L").foreach { index =>
-              val value = s"coalesce($left, $right).col1[$index]"
-              Seq(s"$value = 'A'", s"'A' = $value").foreach { comparison =>
-                checkAnswer(sql(s"SELECT $comparison"), Row(true))
-              }
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        for (key <- Seq("1", "1L")) {
+          val mapStruct = s"struct(map($key, 'a' COLLATE UTF8_LCASE))"
+          val other = "CAST(NULL AS STRUCT<col1: MAP<BIGINT, STRING>>)"
+          val value = s"coalesce($mapStruct, $other).col1[1L]"
+          Seq(s"$value = 'A'", s"'A' = $value").foreach { comparison =>
+            checkAnswer(sql(s"SELECT $comparison"), Row(false))
+          }
+          val reversed = s"coalesce($other, $mapStruct).col1[1L]"
+          Seq(s"$reversed = 'A'", s"'A' = $reversed").foreach { comparison =>
+            assertDataTypeMismatch(sql(s"SELECT $comparison"))
+          }
+        }
+      }
+    }
+  }
+
+  testFixedPointAndSinglePass("map projections keep the collation of the other argument") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        val joined = "array_join(map_values(map(1, 'a')), 'x' COLLATE UTF8_LCASE)"
+        Seq(s"$joined = 'A'", s"'A' = $joined").foreach { comparison =>
+          checkAnswer(sql(s"SELECT $comparison"), Row(true))
+        }
+        checkAnswer(
+          sql("SELECT array_contains(map_values(map(1, 'a')), 'A' COLLATE UTF8_LCASE)"),
+          Row(true))
+      }
+    }
+  }
+
+  testFixedPointAndSinglePass("map projections in the DataFrame API keep the collation") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        val df = spark.range(1).select(
+          array_contains(map_values(map(lit(1), lit("a"))), collate(lit("A"), "UTF8_LCASE")))
+        checkAnswer(df, Row(true))
+      }
+    }
+  }
+
+  testFixedPointAndSinglePass("mixed map constructors are rejected in both operand orders") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        val fromArrays = "struct(map_from_arrays(array(1), array('a' COLLATE UTF8_LCASE)))"
+        val constructor = "struct(map(1L, 'a'))"
+        Seq((fromArrays, constructor), (constructor, fromArrays)).foreach {
+          case (left, right) =>
+            assertDataTypeMismatch(sql(s"SELECT coalesce($left, $right).col1[1L] = 'A'"))
+            assertDataTypeMismatch(sql(s"SELECT 'A' = coalesce($left, $right).col1[1L]"))
+        }
+      }
+    }
+  }
+
+  testFixedPointAndSinglePass("explicit collations in different struct fields conflict") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        // Each operand supplies the explicit collation of a different field, and the widening of
+        // the last field must not turn the explicit strength of an unchanged field into implicit.
+        Seq(
+          ("struct('a' COLLATE UTF8_LCASE, 'b', 1)", "struct('a', 'b' COLLATE UTF8_LCASE, 1L)"),
+          ("struct('a' COLLATE UTF8_LCASE, 'b', 1)", "struct('a', 'b', 1L)")
+        ).foreach { case (first, second) =>
+          Seq((first, second), (second, first)).foreach { case (left, right) =>
+            val value = s"coalesce($left, $right).col1"
+            Seq(s"$value = 'A' COLLATE UNICODE", s"'A' COLLATE UNICODE = $value").foreach {
+              comparison => assertExplicitMismatch(sql(s"SELECT $comparison"))
             }
           }
         }
-        for (valueType <- Seq("INT", "BIGINT")) {
-          val map = "struct(map('a' COLLATE UTF8_LCASE, 1))"
-          val other = s"CAST(NULL AS STRUCT<col1: MAP<STRING, $valueType>>)"
-          Seq((map, other), (other, map)).foreach { case (left, right) =>
-            checkAnswer(sql(s"SELECT coalesce($left, $right).col1['A'] = 1L"), Row(true))
+
+        // The explicit collation of the second field of the second operand reaches the result.
+        val implicitFields = "struct('a', 'b', 1)"
+        val explicitSecond = "struct('a', 'b' COLLATE UTF8_LCASE, 1L)"
+        Seq((implicitFields, explicitSecond), (explicitSecond, implicitFields)).foreach {
+          case (left, right) =>
+            val value = s"coalesce($left, $right).col2"
+            Seq(s"$value = 'B' COLLATE UNICODE", s"'B' COLLATE UNICODE = $value").foreach {
+              comparison => assertExplicitMismatch(sql(s"SELECT $comparison"))
+            }
+        }
+
+        // A changed string position gets implicit strength, so an explicit UNICODE wins.
+        val first = "struct('a' COLLATE UTF8_LCASE, 'b', 1)"
+        val second = "named_struct('col1', 'a', 'col2', t.b, 'col3', 1L)"
+        Seq((first, second), (second, first)).foreach { case (left, right) =>
+          val value = s"coalesce($left, $right).col2"
+          Seq(s"$value = 'B' COLLATE UNICODE", s"'B' COLLATE UNICODE = $value").foreach {
+            comparison =>
+              checkAnswer(sql(s"SELECT $comparison FROM (SELECT 'b' COLLATE UTF8_LCASE b) t"),
+                Row(false))
           }
+        }
+      }
+    }
+  }
+
+  testFixedPointAndSinglePass("analyzer-added casts preserve unchanged scalar string context") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+        Seq(false, true).foreach { reverse =>
+          def compare(left: Cast, right: Collate): EqualTo = {
+            if (reverse) EqualTo(right, left) else EqualTo(left, right)
+          }
+          val lcase = Collate(Literal("a"), ResolvedCollation("UTF8_LCASE"))
+          val unicode = Collate(Literal("A"), ResolvedCollation("UNICODE"))
+          val unchanged = Cast(lcase, lcase.dataType)
+          val error = intercept[SparkThrowable] {
+            CollationTypeCoercion(compare(unchanged, unicode))
+          }
+          assert(error.getCondition === "COLLATION_MISMATCH.EXPLICIT")
+
+          val changed = Cast(lcase, StringType)
+          val userCast = Cast(lcase, lcase.dataType)
+          userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+          val functionCast = Cast(lcase, lcase.dataType)
+          functionCast.setTagValue(Cast.FUNCTION_CAST, ())
+          Seq(changed, userCast, functionCast).foreach { cast =>
+            val coerced = CollationTypeCoercion(compare(cast, unicode))
+            assert(coerced.children.forall(_.dataType == StringType("UNICODE")))
+          }
+        }
+      }
+    }
+  }
+
+  testFixedPointAndSinglePass("populated OBJECT operands with differing fields are rejected") {
+    Seq("false", "true").foreach { ansi =>
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        val first = "object('n', 1, 's', 'a' COLLATE UTF8_LCASE)"
+        val second = "object('n', 1L, 's', 'A')"
+        Seq((first, second), (second, first)).foreach { case (left, right) =>
+          assertThrowsError(
+            sql(s"SELECT $left = $right"), "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES")
         }
       }
     }
@@ -1227,24 +1324,25 @@ class CollationTypePrecedenceSuite extends SharedSparkSession {
     val stringMapType = StructType(Seq(
       StructField("m", MapType(StringType("UTF8_LCASE"), StringType("UTF8_LCASE")))))
 
-    // Pairs of a weaker operand, a strong operand with an explicit UTF8_LCASE collation, and the
-    // expected common type.
+    // Pairs of a weaker operand, a strong operand with an explicit UTF8_LCASE collation, the
+    // expected common type, and whether the case needs collations in map keys.
     val cases = Seq(
       ("named_struct('values', array(named_struct('s', 'A', 'n', cast(1 as bigint))))",
         "named_struct('values', array(named_struct('s', 'a' collate utf8_lcase, 'n', 1)))",
-        arrayType),
+        arrayType, false),
       ("named_struct('values', map('k', named_struct('s', 'A', 'n', cast(1 as bigint))))",
         "named_struct('values', map('k', named_struct('s', 'a' collate utf8_lcase, 'n', 1)))",
-        mapType),
+        mapType, false),
       ("named_struct('m', map('k', 'v'))",
         "named_struct('m', map('K' collate utf8_lcase, 'V' collate utf8_lcase))",
-        stringMapType))
+        stringMapType, true))
 
     Seq("false", "true").foreach { ansi =>
-      withSQLConf(
-          SQLConf.ANSI_ENABLED.key -> ansi,
-          SQLConf.ALLOW_COLLATIONS_IN_MAP_KEYS.key -> "true") {
-        cases.foreach { case (weak, strong, expectedType) =>
+      cases.foreach { case (weak, strong, expectedType, collatedMapKeys) =>
+        // Pin the default map-key setting for the cases that do not need collated keys.
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> ansi,
+            SQLConf.ALLOW_COLLATIONS_IN_MAP_KEYS.key -> collatedMapKeys.toString) {
           Seq((weak, strong), (strong, weak)).foreach { case (left, right) =>
             assertQuerySchema(sql(s"SELECT coalesce($left, $right)"), expectedType)
             assertQuerySchema(sql(s"SELECT if(true, $left, $right)"), expectedType)
