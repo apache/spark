@@ -3086,23 +3086,51 @@ object SQLConf {
         "that hold them. Beyond it, the least recently " +
         "used keys are evicted. A key whose result rows take more than a sixteenth of it is " +
         "returned but not cached. It can be overridden per join with the EXTERNAL_LOOKUP hint " +
-        "option 'cache_max_bytes'.")
+        "option 'cache_max_bytes'. While a request is read, the rows that it adds to the cache " +
+        "are buffered first, up to this size again, so a partition can briefly hold up to twice " +
+        "this size.")
       .version("4.4.0")
       .bytesConf(ByteUnit.BYTE)
-      .checkValue(_ > 0, "External lookup join cache max bytes must be positive")
+      .checkValue(_ > 0, errorClass = "POSITIVE_VALUE", parameters = _ => Map.empty)
       .createWithDefaultString("16m")
 
-  val JOIN_EXTERNAL_LOOKUP_CACHE_TTL =
-    buildConf("spark.sql.join.externalLookup.cache.ttl")
+  val JOIN_EXTERNAL_LOOKUP_CACHE_TTL = {
+    val builder = buildConf("spark.sql.join.externalLookup.cache.ttl")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .doc("Time-to-live of a cached external lookup join result, such as 30s or 10m, counted " +
         "from when the result is cached, not from its last use. A number without a unit is in " +
         "milliseconds. A value of 0 disables expiration. It can be overridden per join with the " +
-        "EXTERNAL_LOOKUP hint option 'cache_ttl'.")
+        "EXTERNAL_LOOKUP hint option 'cache_ttl'. A value with a unit must be a whole number " +
+        "of milliseconds, so 250us is rejected.")
       .version("4.4.0")
-      .timeConf(TimeUnit.MILLISECONDS)
-      .checkValue(_ >= 0, "External lookup join cache TTL must be non-negative")
+    // A millisecond time configuration drops a part below a millisecond, so 250us would read as 0,
+    // which turns expiry off. The value is checked as it was written, as the hint option is.
+    val millis = builder.timeConf(TimeUnit.MILLISECONDS)
+    new TypedConfigBuilder[Long](builder, { value =>
+      val parsed = millis.converter(value)
+      if (!isWholeMillis(value)) {
+        throw new SparkIllegalArgumentException(
+          errorClass = "INVALID_CONF_VALUE.WHOLE_MILLISECONDS",
+          messageParameters = Map("confName" -> builder.key, "confValue" -> value))
+      }
+      parsed
+    }, millis.stringConverter)
+      .checkValue(_ >= 0, errorClass = "MUST_BE_NON_NEGATIVE", parameters = _ => Map.empty)
       .createWithDefault(0L)
+  }
+
+  /**
+   * Whether the time string `value` is a whole number of milliseconds, as a bare number is. It
+   * expects a value that the time parser accepts. The finest unit of JavaUtils.timeStringAs is a
+   * microsecond, so the microsecond count of a `us` value is exact, and a coarser unit is always
+   * whole. A nanosecond count would saturate at Long.MaxValue for 10000000000000001us and hide
+   * its remainder.
+   */
+  private[sql] def isWholeMillis(value: String): Boolean = {
+    import org.apache.spark.network.util.JavaUtils.timeStringAs
+    !value.exists(_.isLetter) || timeStringAs(value.trim, TimeUnit.MICROSECONDS) ==
+      TimeUnit.MILLISECONDS.toMicros(timeStringAs(value.trim, TimeUnit.MILLISECONDS))
+  }
 
   val INTERRUPT_ON_CANCEL = buildConf("spark.sql.execution.interruptOnCancel")
     .doc("When true, all running tasks will be interrupted if one cancels a query.")
