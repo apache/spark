@@ -1022,6 +1022,8 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       val table = a.table.asInstanceOf[ResolvedTable]
       ResolveTableConstraints.validateCatalogForTableChange(
         a.changes, table.catalog, table.identifier)
+      CatalogV2Util.checkObjectTypeInChanges(
+        table.catalog, table.identifier, table.schema, a.changes)
       AlterTableExec(
         table.catalog,
         table.identifier,

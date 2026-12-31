@@ -804,7 +804,7 @@ object ParquetFileFormat extends Logging {
       .map(converter.reconcileUuidTypes(_, fileMetaData.getSchema))
       .map { schema =>
         // A schema that can't be parsed is ignored, but not a marker for OBJECT types that is
-        // wrong: the columns would be STRUCTs, which are matched by position, not by name.
+        // wrong: the columns would be STRUCTs, and the names of their fields are not checked.
         try ObjectTypeEncoding.decode(schema) catch {
           case e: AnalysisException =>
             throw QueryExecutionErrors.cannotReadFooterForFileError(footer.getFile, e)

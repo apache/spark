@@ -1396,6 +1396,47 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
     }
   }
 
+  test("SPARK-63486: change the type of a column in a catalog without the OBJECT type") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withRecordingCatalog {
+        val table = s"$recordingCatalogName.$recordingNamespace.mv"
+        def materialize(query: String): Unit = materializeGraph(
+          new TestGraphRegistrationContext(spark) {
+            registerMaterializedView(
+              "mv",
+              query = sqlFlowFunc(spark, query),
+              catalog = Option(recordingCatalogName),
+              database = Option(recordingNamespace))
+          }.resolveToDataflowGraph(),
+          storageRoot = storageRoot)
+
+        materialize("SELECT 1 AS x")
+        Seq(
+          "named_struct('a', 1)" -> "struct<a:int>",
+          "array(1)" -> "array<int>",
+          "array(named_struct('a', 1))" -> "array<struct<a:int>>").foreach { case (expr, dt) =>
+          materialize(s"SELECT $expr AS x")
+          assert(spark.table(table).schema("x").dataType.simpleString === dt)
+        }
+
+        // The marker of an OBJECT cannot be added or removed. The table keeps its data then.
+        Seq("object('a', 1)", "array(object('a', 1))").foreach { obj =>
+          sql(s"DROP TABLE $table")
+          materialize(s"SELECT $obj AS x")
+          val before = spark.table(table).schema
+          sql(s"INSERT INTO $table SELECT $obj")
+          Seq("1", "array(1)", "named_struct('a', 1)", "object('b', 1)").foreach { expr =>
+            val e = intercept[TableMaterializationException](materialize(s"SELECT $expr AS x"))
+            assert(e.cause.asInstanceOf[SparkThrowable].getCondition ===
+              "UNSUPPORTED_FEATURE.TABLE_OPERATION")
+            assert(spark.table(table).schema === before)
+            assert(spark.table(table).count() === 1)
+          }
+        }
+      }
+    }
+  }
+
   test("re-materializing with changed/new properties issues an alterTable that sets them") {
     withRecordingCatalog {
       val schema = new StructType().add("id", IntegerType).add("value", StringType)
