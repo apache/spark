@@ -43,6 +43,7 @@ from pyspark.pandas.spark.accessors import SparkIndexOpsMethods
 from pyspark.pandas.typedef.typehints import handle_dtype_as_extension_dtype
 from pyspark.pandas.utils import (
     ERROR_MESSAGE_CANNOT_COMBINE,
+    _boolean_for_reduction,
     ansi_mode_context,
     combine_frames,
     same_anchor,
@@ -1138,19 +1139,17 @@ class IndexOpsMixin(object, metaclass=ABCMeta):
             raise NotImplementedError('axis should be either 0 or "index" currently.')
 
         sdf = self._internal.spark_frame.select(self.spark.column)
-        col = scol_for(sdf, sdf.columns[0])
+        col = _boolean_for_reduction(scol_for(sdf, sdf.columns[0]), self.spark.data_type)
 
         # `any` and `every` was added as of Spark 3.0.
         # ret = sdf.select(F.expr("every(CAST(`%s` AS BOOLEAN))" % sdf.columns[0])).collect()[0][0]
         # We use min as its alternative as below.
         if isinstance(self.spark.data_type, NumericType) or skipna:
             # np.nan takes no effect to the result; None takes no effect if `skipna`
-            ret = sdf.select(F.min(F.coalesce(col.cast("boolean"), F.lit(True)))).collect()[0][0]
+            ret = sdf.select(F.min(F.coalesce(col, F.lit(True)))).collect()[0][0]
         else:
             # Take None as False when not `skipna`
-            ret = sdf.select(
-                F.min(F.when(col.isNull(), F.lit(False)).otherwise(col.cast("boolean")))
-            ).collect()[0][0]
+            ret = sdf.select(F.min(F.coalesce(col, F.lit(False)))).collect()[0][0]
 
         if ret is None:
             return True
@@ -1208,13 +1207,13 @@ class IndexOpsMixin(object, metaclass=ABCMeta):
             raise NotImplementedError('axis should be either 0 or "index" currently.')
 
         sdf = self._internal.spark_frame.select(self.spark.column)
-        col = scol_for(sdf, sdf.columns[0])
+        col = _boolean_for_reduction(scol_for(sdf, sdf.columns[0]), self.spark.data_type)
 
         # Note that we're ignoring `None`s here for now.
         # any and every was added as of Spark 3.0
         # ret = sdf.select(F.expr("any(CAST(`%s` AS BOOLEAN))" % sdf.columns[0])).collect()[0][0]
         # Here we use max as its alternative:
-        ret = sdf.select(F.max(F.coalesce(col.cast("boolean"), F.lit(False)))).collect()[0][0]
+        ret = sdf.select(F.max(F.coalesce(col, F.lit(False)))).collect()[0][0]
         if ret is None:
             return False
         else:

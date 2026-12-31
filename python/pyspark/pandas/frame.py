@@ -118,6 +118,7 @@ from pyspark.pandas.typedef.typehints import (
     spark_type_to_pandas_dtype,
 )
 from pyspark.pandas.utils import (
+    _boolean_for_reduction,
     align_diff_frames,
     ansi_mode_context,
     column_labels_level,
@@ -11521,16 +11522,16 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
         if axis == 0:
             applied: List[PySparkColumn] = []
             for label in column_labels:
-                scol = self._internal.spark_column_for(label)
+                scol = _boolean_for_reduction(
+                    self._internal.spark_column_for(label), self._internal.spark_type_for(label)
+                )
 
                 if isinstance(self._internal.spark_type_for(label), NumericType) or skipna:
                     # np.nan takes no effect to the result; None takes no effect if `skipna`
-                    all_col = F.min(F.coalesce(scol.cast("boolean"), F.lit(True)))
+                    all_col = F.min(F.coalesce(scol, F.lit(True)))
                 else:
                     # Take None as False when not `skipna`
-                    all_col = F.min(
-                        F.when(scol.isNull(), F.lit(False)).otherwise(scol.cast("boolean"))
-                    )
+                    all_col = F.min(F.when(scol.isNull(), F.lit(False)).otherwise(scol))
                 applied.append(F.when(all_col.isNull(), True).otherwise(all_col))
 
             return self._result_aggregated(column_labels, applied)
@@ -11542,7 +11543,10 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
                 F.least(
                     *[
                         F.coalesce(
-                            self._internal.spark_column_for(label).cast("boolean"),
+                            _boolean_for_reduction(
+                                self._internal.spark_column_for(label),
+                                self._internal.spark_type_for(label),
+                            ),
                             # pandas treats all NA values as True in `all()`
                             F.lit(True),
                         )
@@ -11647,14 +11651,16 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
         if axis == 0:
             applied: List[PySparkColumn] = []
             for label in column_labels:
-                scol = self._internal.spark_column_for(label)
+                scol = _boolean_for_reduction(
+                    self._internal.spark_column_for(label), self._internal.spark_type_for(label)
+                )
                 if skipna:
                     # When skipna=True, nulls count as False
-                    any_col = F.max(scol.cast("boolean"))
+                    any_col = F.max(scol)
                     applied.append(F.when(any_col.isNull(), False).otherwise(any_col))
                 else:
                     # When skipna=False, nulls count as True
-                    any_col = F.max(scol.cast("boolean"))
+                    any_col = F.max(scol)
                     applied.append(F.when(any_col.isNull(), True).otherwise(any_col))
             return self._result_aggregated(column_labels, applied)
         elif axis == 1:
@@ -11665,7 +11671,10 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
                 F.greatest(
                     *[
                         F.coalesce(
-                            self._internal.spark_column_for(label).cast("boolean"),
+                            _boolean_for_reduction(
+                                self._internal.spark_column_for(label),
+                                self._internal.spark_type_for(label),
+                            ),
                             # When skipna=True, nulls count as False and vice versa
                             F.lit(not skipna),
                         )
