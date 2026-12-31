@@ -5270,9 +5270,9 @@ object SQLConf {
         "of that session. The stream-stream join does not follow this conf: it always " +
         "uses the value that the query has when its plan is built on the driver. A new query " +
         "records the value of this conf in its checkpoint, and a restart keeps the recorded " +
-        "value. A checkpoint written before Spark 4.5 does not record it and uses false, the " +
-        "read that such a query ran with. Setting this conf has no effect on a query " +
-        "restarted from a checkpoint; only a new checkpoint takes the session value.")
+        "value. A checkpoint written before Spark 4.5 does not record it and uses false, so " +
+        "that a query that ran before keeps running. Setting this conf has no effect on a " +
+        "query restarted from a checkpoint; only a new checkpoint takes the session value.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
