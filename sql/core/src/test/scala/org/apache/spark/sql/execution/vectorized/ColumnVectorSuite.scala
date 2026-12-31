@@ -21,7 +21,8 @@ import java.nio.ByteBuffer
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.YearUDT
-import org.apache.spark.sql.catalyst.expressions.SpecificInternalRow
+import org.apache.spark.sql.catalyst.expressions.{Add, ArrayAggregate, BoundReference, GenericInternalRow, LambdaFunction, Literal, NamedLambdaVariable, SpecificInternalRow}
+import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.execution.columnar.{ColumnAccessor, ColumnDictionary}
 import org.apache.spark.sql.execution.columnar.compression.ColumnBuilderHelper
@@ -609,6 +610,26 @@ class ColumnVectorSuite extends SparkFunSuite with SQLHelper {
     assert(testVector.getInts(0, 3)(0) == 7)
     assert(testVector.getInts(0, 3)(1) == 8)
     assert(testVector.getInts(0, 3)(2) == 9)
+  }
+
+  testVectors("SPARK-63234: aggregate codegen on dictionary nulls", 1, IntegerType) { testVector =>
+    testVector.setDictionary(new ColumnDictionary(Array(1)))
+    // Use an invalid dictionary ID so any read of the null element fails.
+    testVector.reserveDictionaryIds(1).putInt(0, -1)
+    testVector.putNull(0)
+
+    val accumulator = NamedLambdaVariable("acc", IntegerType, nullable = true)
+    val element = NamedLambdaVariable("element", IntegerType, nullable = true)
+    val result = NamedLambdaVariable("result", IntegerType, nullable = true)
+    val aggregate = ArrayAggregate(
+      BoundReference(0, ArrayType(IntegerType, containsNull = true), nullable = false),
+      Literal(0),
+      LambdaFunction(Add(accumulator, element), Seq(accumulator, element)),
+      LambdaFunction(result, Seq(result)))
+    val input = new GenericInternalRow(Array[Any](new ColumnarArray(testVector, 0, 1)))
+
+    val projection = GenerateUnsafeProjection.generate(Seq(aggregate))
+    assert(projection(input).isNullAt(0))
   }
 
   testVectors("SPARK-44805: getShorts with dictionary", 3, ShortType) { testVector =>

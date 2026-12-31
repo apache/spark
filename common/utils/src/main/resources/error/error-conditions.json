@@ -144,6 +144,12 @@
     ],
     "sqlState" : "22003"
   },
+  "ARROW_OBJECT_MARKER_ON_NON_STRUCT" : {
+    "message" : [
+      "The Arrow field <fieldName> is marked as an OBJECT, but its Arrow type is <arrowType> and not a struct."
+    ],
+    "sqlState" : "42000"
+  },
   "ARROW_SCHEMA_FIELD_COUNT_MISMATCH" : {
     "message" : [
       "Arrow schema mismatch: encoder has <encoderFieldCount> fields but Arrow data only has <arrowColumnCount> columns."
@@ -2269,7 +2275,7 @@
       },
       "INVALID_XML_SCHEMA" : {
         "message" : [
-          "Input schema <schema> must be a struct or a variant."
+          "Input schema <schema> must be a struct, an object or a variant."
         ]
       },
       "IN_SUBQUERY_DATA_TYPE_MISMATCH" : {

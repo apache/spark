@@ -120,6 +120,7 @@ class HiveSessionStateBuilder(
       }
 
       PreReadCheck +:
+      CheckExternalLookupJoin +:
       heavyChecks ++:
       singlePassCustomResolutionChecks
     }

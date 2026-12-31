@@ -53,7 +53,7 @@ private[jdbc] object JdbcTypeUtils {
     case _: TimeType => Types.TIME
     case _: ArrayType => Types.ARRAY
     case _: MapType => Types.JAVA_OBJECT
-    case _: StructType => Types.STRUCT
+    case StructLike(_) => Types.STRUCT
     case other =>
       throw new SQLFeatureNotSupportedException(s"DataType $other is not supported yet.")
   }
@@ -76,7 +76,7 @@ private[jdbc] object JdbcTypeUtils {
     case _: TimeType => classOf[Time].getName
     case _: ArrayType => classOf[java.sql.Array].getName
     case _: MapType => classOf[java.util.Map[_, _]].getName
-    case _: StructType => classOf[java.sql.Struct].getName
+    case StructLike(_) => classOf[java.sql.Struct].getName
     case other =>
       throw new SQLFeatureNotSupportedException(s"DataType $other is not supported yet.")
   }
@@ -85,7 +85,7 @@ private[jdbc] object JdbcTypeUtils {
     case ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType |
          _: DecimalType => true
     case NullType | BooleanType | _: StringType | DateType | BinaryType | _: TimeType |
-         TimestampType | TimestampNTZType | _: ArrayType | _: MapType | _: StructType => false
+         TimestampType | TimestampNTZType | _: ArrayType | _: MapType | StructLike(_) => false
     case other =>
       throw new SQLFeatureNotSupportedException(s"DataType $other is not supported yet.")
   }
@@ -114,7 +114,7 @@ private[jdbc] object JdbcTypeUtils {
     case TimeType(precision) => precision
     // ResultSetMetaData.getPrecision: "0 is returned for data types where the
     // column size is not applicable."
-    case _: ArrayType | _: MapType | _: StructType => 0
+    case _: ArrayType | _: MapType | StructLike(_) => 0
     case other =>
       throw new SQLFeatureNotSupportedException(s"DataType $other is not supported yet.")
   }
@@ -125,7 +125,7 @@ private[jdbc] object JdbcTypeUtils {
     case TimestampType => 6
     case TimestampNTZType => 6
     case NullType | BooleanType | ByteType | ShortType | IntegerType | LongType | _: StringType |
-         DateType | BinaryType | _: TimeType | _: ArrayType | _: MapType | _: StructType => 0
+         DateType | BinaryType | _: TimeType | _: ArrayType | _: MapType | StructLike(_) => 0
     case DecimalType.Fixed(_, s) => s
     case other =>
       throw new SQLFeatureNotSupportedException(s"DataType $other is not supported yet.")
@@ -152,7 +152,7 @@ private[jdbc] object JdbcTypeUtils {
     case DecimalType.Fixed(p, s) if s == 0 => p + 1
     // precision + negative sign + decimal point, like DECIMAL(5,2) = -123.45
     case DecimalType.Fixed(p, _) => p + 2
-    case _: ArrayType | _: MapType | _: StructType => Int.MaxValue
+    case _: ArrayType | _: MapType | StructLike(_) => Int.MaxValue
     case other =>
       throw new SQLFeatureNotSupportedException(s"DataType $other is not supported yet.")
   }
@@ -191,8 +191,8 @@ private[jdbc] object JdbcTypeUtils {
   /**
    * Converts a value materialized by the Spark Connect client (Scala Seq / Map / Row for
    * complex types) into the corresponding standard JDBC object, recursively:
-   * ARRAY -> java.sql.Array, STRUCT -> java.sql.Struct, MAP -> java.util.Map. Scalar values
-   * are returned as is.
+   * ARRAY -> java.sql.Array, STRUCT and OBJECT -> java.sql.Struct, MAP -> java.util.Map. Scalar
+   * values are returned as is.
    */
   def toJdbcObject(value: Any, dataType: DataType): AnyRef = {
     if (value == null) {
@@ -201,8 +201,8 @@ private[jdbc] object JdbcTypeUtils {
       dataType match {
         case at: ArrayType =>
           new SparkConnectArray(value.asInstanceOf[scala.collection.Seq[Any]], at.elementType)
-        case st: StructType =>
-          new SparkConnectStruct(value.asInstanceOf[Row], st)
+        case StructLike(fields) =>
+          new SparkConnectStruct(value.asInstanceOf[Row], fields, dataType)
         case mt: MapType =>
           new SparkConnectMap(value.asInstanceOf[scala.collection.Map[Any, Any]], mt)
         case _ => value.asInstanceOf[AnyRef]
