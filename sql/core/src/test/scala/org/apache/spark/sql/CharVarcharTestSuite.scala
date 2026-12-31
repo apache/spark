@@ -5159,6 +5159,43 @@ class FileSourceCharVarcharTestSuite extends CharVarcharTestSuite with SharedSpa
     }
   }
 
+  test("SPARK-63483: a cached relation with an OBJECT is rebuilt when the CHAR/VARCHAR typing " +
+    "configs change") {
+    def objectType(c: DataType, v: DataType): DataType =
+      SqlObjectType(Array(StructField("c", c), StructField("v", v)))
+    val strings = objectType(StringType, StringType)
+    val charVarchar = objectType(CharType(5), VarcharType(5))
+    Seq(
+      (charAsString, preserveCharType, charVarchar),
+      (charAsString, standardSemantics, charVarchar),
+      (preserveCharType, charAsString, strings),
+      (standardSemantics, charAsString, strings)
+    ).foreach { case (cacheConfs, readConfs, readType) =>
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        withTable("t") {
+          withSQLConf(cacheConfs: _*) {
+            sql("CREATE TABLE t(o OBJECT<c CHAR(5), v VARCHAR(5)>, " +
+              s"l ARRAY<OBJECT<c CHAR(5), v VARCHAR(5)>>) USING $format")
+            sql("INSERT INTO t VALUES " +
+              "(object('c', 'ab', 'v', 'ab'), array(object('c', 'ab', 'v', 'ab')))")
+            sql("SELECT * FROM t").collect()
+            assert(cachedRelation("t") != null)
+          }
+          withSQLConf(readConfs: _*) {
+            val df = sql("SELECT * FROM t")
+            assert(df.schema.map(_.dataType) === Seq(readType, ArrayType(readType)))
+            checkAnswer(df, Row(Row("ab   ", "ab"), Seq(Row("ab   ", "ab"))))
+            // The read gives what a read after REFRESH TABLE gives.
+            sql("REFRESH TABLE t")
+            val fresh = sql("SELECT * FROM t")
+            assert(df.schema === fresh.schema)
+            checkAnswer(fresh, Row(Row("ab   ", "ab"), Seq(Row("ab   ", "ab"))))
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-62940: a V1 table's cached relation is reused while its CHAR/VARCHAR typing " +
     "matches the configs") {
     withTable("t", "plain") {

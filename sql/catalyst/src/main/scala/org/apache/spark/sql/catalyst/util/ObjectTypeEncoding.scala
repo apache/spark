@@ -69,6 +69,13 @@ private[sql] object ObjectTypeEncoding {
     markField(mapTypeStrings(column)(CharVarcharUtils.replaceObjectInRawType))
   })
 
+  /**
+   * Returns the stored `schema` without its markers, so that it has STRUCTs where it was encoded
+   * from OBJECTs. This is for tables that cannot have an OBJECT: a Spark version without the type
+   * copies the markers with the other metadata of a column, for example in CREATE TABLE AS SELECT.
+   */
+  def removeMarkers(schema: StructType): StructType = encode(schema)
+
   /** Replaces the OBJECTs in `field` with STRUCTs, and adds the markers for them. */
   private def markField(field: StructField): StructField = {
     val paths = mutable.ArrayBuffer.empty[String]
