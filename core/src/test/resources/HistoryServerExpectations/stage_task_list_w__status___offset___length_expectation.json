@@ -16,6 +16,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 31,
@@ -78,6 +79,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 32,

@@ -200,6 +200,7 @@ object SqlResourceSuite {
       resultSerializationTime = 0,
       memoryBytesSpilled = 0,
       diskBytesSpilled = 0,
+      diskSpillWriteTime = 0,
       peakExecutionMemory = 0,
       inputBytes = 0,
       inputRecords = 0,

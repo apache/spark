@@ -180,6 +180,9 @@ class AppStatusStoreSuite extends SparkFunSuite {
         assertQuantiles(_.resultSerializationTime.toDouble, summary.resultSerializationTime)
         assertQuantiles(_.memoryBytesSpilled.toDouble, summary.memoryBytesSpilled)
         assertQuantiles(_.diskBytesSpilled.toDouble, summary.diskBytesSpilled)
+        assertQuantiles(_.diskSpillWriteTime.toDouble, summary.diskSpillWriteTime)
+        val cached = appStore.taskSummary(stageId, attemptId, uiQuantiles).get
+        assert(cached.diskSpillWriteTime === summary.diskSpillWriteTime)
         assertQuantiles(_.peakExecutionMemory.toDouble, summary.peakExecutionMemory)
         assertQuantiles(_.inputMetrics.bytesRead.toDouble, summary.inputMetrics.bytesRead)
         assertQuantiles(_.inputMetrics.recordsRead.toDouble, summary.inputMetrics.recordsRead)
@@ -282,7 +285,7 @@ class AppStatusStoreSuite extends SparkFunSuite {
       i, i, i, i, i, i, i, i, i, i,
       i, i, i, i, i, i, i, i, i, i,
       i, i, i, i, i, i, i, i, i, i,
-      i, i, i, i, stageId, attemptId)
+      i, i, i, i, i, stageId, attemptId)
   }
 
   private def writeTaskDataToStore(i: Int, store: KVStore, status: String): Unit = {
@@ -321,6 +324,7 @@ class AppStatusStoreSuite extends SparkFunSuite {
     taskMetrics.setResultSerializationTime(nextInt())
     taskMetrics.incMemoryBytesSpilled(nextInt())
     taskMetrics.incDiskBytesSpilled(nextInt())
+    taskMetrics.incDiskSpillWriteTime(nextInt())
     taskMetrics.incPeakExecutionMemory(nextInt())
     taskMetrics.inputMetrics.incBytesRead(nextInt())
     taskMetrics.inputMetrics.incRecordsRead(nextInt())

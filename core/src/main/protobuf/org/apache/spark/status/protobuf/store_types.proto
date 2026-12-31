@@ -128,6 +128,7 @@ message TaskDataWrapper {
   int64 shuffle_merged_local_bytes_read = 49;
   int64 shuffle_remote_reqs_duration = 50;
   int64 shuffle_merged_remote_req_duration = 51;
+  int64 disk_spill_write_time = 52;
 }
 
 message ExecutorMetrics {
@@ -152,6 +153,7 @@ message ExecutorStageSummary {
   bool is_blacklisted_for_stage = 15;
   optional ExecutorMetrics peak_memory_metrics = 16;
   bool is_excluded_for_stage = 17;
+  int64 disk_spill_write_time = 18;
 }
 
 message ExecutorStageSummaryWrapper {
@@ -324,6 +326,7 @@ message CachedQuantile {
   double shuffle_merged_local_bytes_read = 40;
   double shuffle_remote_reqs_duration = 41;
   double shuffle_merged_remote_reqs_duration = 42;
+  double disk_spill_write_time = 43;
 }
 
 message SpeculationStageSummary {
@@ -613,6 +616,7 @@ message StageData {
   int64 shuffle_merged_remote_reqs_duration = 62;
   bool is_shuffle_push_enabled = 63;
   int32 shuffle_mergers_count = 64;
+  int64 disk_spill_write_time = 65;
 }
 
 message TaskMetrics {
@@ -630,6 +634,7 @@ message TaskMetrics {
   OutputMetrics output_metrics = 12;
   ShuffleReadMetrics shuffle_read_metrics = 13;
   ShuffleWriteMetrics shuffle_write_metrics = 14;
+  int64 disk_spill_write_time = 15;
 }
 
 message InputMetrics {
@@ -691,6 +696,7 @@ message TaskMetricDistributions {
   OutputMetricDistributions output_metrics = 16;
   ShuffleReadMetricDistributions shuffle_read_metrics = 17;
   ShuffleWriteMetricDistributions shuffle_write_metrics = 18;
+  repeated double disk_spill_write_time = 19;
 }
 
 message InputMetricDistributions {
@@ -752,6 +758,7 @@ message ExecutorMetricsDistributions {
   repeated double memory_bytes_spilled = 14;
   repeated double disk_bytes_spilled = 15;
   ExecutorPeakMetricsDistributions peak_memory_metrics = 16;
+  repeated double disk_spill_write_time = 17;
 }
 
 message ExecutorPeakMetricsDistributions {
