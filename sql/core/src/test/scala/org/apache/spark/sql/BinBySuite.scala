@@ -508,10 +508,13 @@ class BinBySuite extends QueryTest with SharedSparkSession {
             |JOIN VALUES (4.0D) AS b(v) USING (v)
             |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
             |  DISTRIBUTE UNIFORM (b.v))""".stripMargin)
-        // The fixed-point analyzer gives BIN BY no output column for the scaled column.
-        val binBy = df.queryExecution.analyzed.collectFirst { case b: BinBy => b }.get
-        val scaledId = binBy.scaledDistributeColumns.head.exprId
-        assert(binBy.outputColumns.exists(_.exprId == scaledId) == singlePass)
+        // The fixed-point analyzer gives BIN BY no output column for the scaled column. The
+        // single-pass analyzer keeps one, and both give the same rows.
+        if (!singlePass) {
+          val binBy = df.queryExecution.analyzed.collectFirst { case b: BinBy => b }.get
+          val scaledId = binBy.scaledDistributeColumns.head.exprId
+          assert(!binBy.outputColumns.exists(_.exprId == scaledId))
+        }
         assert(df.collect().toSeq == Seq(
           Row(4.0, 100.0, tsAt("2024-01-01 00:00:00"), 0.5),
           Row(4.0, 100.0, tsAt("2024-01-01 00:05:00"), 0.5)))

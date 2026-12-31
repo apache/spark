@@ -423,14 +423,10 @@ class ResolveBinBySuite extends AnalysisTest {
     val renamed = resolveOverTwoCopies(BinByOutputAliases(Some("ws"), Some("we"), Some("frac")))
     assert(producedExprIds(binBy).intersect(producedExprIds(renamed)).isEmpty)
     assert(binBy.sameResult(renamed))
-    // A BinBy over one copy is not the same result.
-    val oneCopy = binBy.child.asInstanceOf[Project].child.output.take(3)
-    val overOneCopy = ResolveBinBy.apply(unresolved(
-      child = Project(oneCopy, binBy.child.asInstanceOf[Project].child),
-      rangeStart = oneCopy(0),
-      rangeEnd = oneCopy(1),
-      distribute = Seq(oneCopy(2)))).asInstanceOf[BinBy]
-    assert(!binBy.sameResult(overOneCopy))
+    // A BinBy over the same child that scales only the first copy is not the same result.
+    val input = binBy.distributeColumns.head
+    val scalesOneCopy = binBy.copy(outputColumns = binBy.outputColumns.updated(3, input))
+    assert(!binBy.sameResult(scalesOneCopy))
   }
 
   test("withNewProducedExprIds gives new ExprIds to every scaled and appended column") {
