@@ -438,6 +438,12 @@ object DatasetManager extends Logging {
 
     // Wipe the data if we need to
     if (existingTableOpt.isDefined && !isTableIncrementallyUpdated) {
+      // Fail before that if the catalog cannot store the OBJECT types of the new schema.
+      val currentSchema = existingTableOpt.get.columns().asSchema
+      if (Seq(currentSchema, outputSchema).exists(CatalogV2Util.hasObjectType)) {
+        CatalogV2Util.checkObjectTypeInChanges(
+          catalog, identifier, currentSchema, diffSchemas(currentSchema, outputSchema))
+      }
       context.spark.sql(s"TRUNCATE TABLE ${table.identifier.quotedString}")
     }
 
@@ -818,7 +824,8 @@ object DatasetManager extends Logging {
 
     // If there are no table changes to evolve with, avoid the no-op round-trip alter altogether.
     if (allTableChanges.nonEmpty) {
-      CatalogV2Util.checkObjectTypeInChanges(catalog, tableIdentifier, allTableChanges)
+      CatalogV2Util.checkObjectTypeInChanges(
+        catalog, tableIdentifier, currentSchema, allTableChanges)
       catalog.alterTable(tableIdentifier, allTableChanges.toArray: _*)
     }
   }

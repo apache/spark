@@ -42,7 +42,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.ColumnImpl
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, MetadataBuilder, NullType, SqlObjectType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, MetadataBuilder, NullType, SqlObjectType, StructField, StructLike, StructType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -951,15 +951,19 @@ private[sql] object CatalogV2Util {
 
   /**
    * Fails if one of `changes` has an OBJECT type that `catalog` cannot store: a table change has no
-   * metadata that could tell which STRUCT is an OBJECT.
+   * metadata that could tell which STRUCT is an OBJECT. This also applies to a change of the type
+   * of a column that has an OBJECT in the current `schema`, because its marker would stay.
    */
   def checkObjectTypeInChanges(
       catalog: CatalogPlugin,
       ident: Identifier,
+      schema: StructType,
       changes: Seq[TableChange]): Unit = {
     val hasObject = changes.exists {
       case add: AddColumn => hasObjectType(add.dataType)
-      case update: UpdateColumnType => hasObjectType(update.newDataType)
+      case update: UpdateColumnType =>
+        hasObjectType(update.newDataType) ||
+          findNestedType(schema, update.fieldNames.toSeq).exists(hasObjectType)
       case _ => false
     }
     if (hasObject && !supportsObjectType(catalog)) {
@@ -967,6 +971,17 @@ private[sql] object CatalogV2Util {
         catalog, ident, "ALTER TABLE with the OBJECT type")
     }
   }
+
+  private def findNestedType(dataType: DataType, path: Seq[String]): Option[DataType] =
+    (path, dataType) match {
+      case (Seq(), _) => Some(dataType)
+      case (name +: rest, StructLike(fields)) =>
+        fields.find(_.name == name).flatMap(f => findNestedType(f.dataType, rest))
+      case ("element" +: rest, ArrayType(elementType, _)) => findNestedType(elementType, rest)
+      case ("key" +: rest, MapType(keyType, _, _)) => findNestedType(keyType, rest)
+      case ("value" +: rest, MapType(_, valueType, _)) => findNestedType(valueType, rest)
+      case _ => None
+    }
 
   def hasObjectType(dataType: DataType): Boolean =
     dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
