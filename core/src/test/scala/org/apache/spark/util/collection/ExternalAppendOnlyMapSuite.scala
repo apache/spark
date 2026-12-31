@@ -362,6 +362,41 @@ class ExternalAppendOnlyMapSuite extends SparkFunSuite
     sc.stop()
   }
 
+  test("SPARK-63522: spilled merge keeps object equality (NaN and mixed numeric keys)") {
+    val conf = createSparkConf(loadDefaults = false)
+      .set(SHUFFLE_SPILL_NUM_ELEMENTS_FORCE_SPILL_THRESHOLD, 2)
+    sc = new SparkContext("local", "test", conf)
+    val context = MemoryTestingUtils.fakeTaskContext(sc.env)
+    TaskContext.setTaskContext(context)
+    try {
+      // The in-memory map merges keys with .equals, and java.lang.Double.equals treats NaN as
+      // equal to NaN. Merging spill files must agree, or a join/cogroup loses the NaN match.
+      val map = new ExternalAppendOnlyMap[Double, String, ArrayBuffer[String]](
+        createCombiner[String], mergeValue[String], mergeCombiners[String], context = context)
+      map.insertAll(Seq(
+        (Double.NaN, "L"), (1.0, "A"), (2.0, "B"),
+        (Double.NaN, "R"), (1.0, "C"), (2.0, "D")).iterator)
+      val entries = map.iterator.toSeq
+      assert(context.taskMetrics().diskBytesSpilled > 0, "test must exercise the spill path")
+      val nanEntries = entries.filter(_._1.isNaN)
+      assert(nanEntries.length === 1, s"NaN split into separate groups on spill: $entries")
+      assert(nanEntries.head._2.toSet === Set("L", "R"))
+      assert(entries.length === 3)
+
+      // Integer and Long keys with the same numeric value are not .equals, so the in-memory map
+      // keeps them apart; the spilled merge must not join them either.
+      val mixed = new ExternalAppendOnlyMap[Any, String, ArrayBuffer[String]](
+        createCombiner[String], mergeValue[String], mergeCombiners[String], context = context)
+      mixed.insertAll(Seq[(Any, String)](
+        (1, "i"), (2, "j"), (3, "k"), (1L, "l"), (2L, "m"), (3L, "n")).iterator)
+      val mixedEntries = mixed.iterator.toSeq
+      assert(mixedEntries.length === 6, s"distinct numeric key types merged on spill: $mixedEntries")
+    } finally {
+      TaskContext.setTaskContext(null)
+      sc.stop()
+    }
+  }
+
   test("simple aggregator") {
     val conf = createSparkConf(loadDefaults = false)
     sc = new SparkContext("local", "test", conf)
