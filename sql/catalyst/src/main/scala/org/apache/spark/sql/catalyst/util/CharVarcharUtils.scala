@@ -210,10 +210,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
             field.copy(dataType = recur(field.dataType, struct(i).dataType))
           }
         })
-      case (SqlObjectType(fields), SqlObjectType(declaredFields)) =>
+      case (SqlObjectType(fields), obj: SqlObjectType) =>
         SqlObjectType(fields.map { field =>
-          declaredFields.find(_.name == field.name).fold(field) { d =>
-            field.copy(dataType = recur(field.dataType, d.dataType))
+          obj.getFieldIndex(field.name).fold(field) { i =>
+            field.copy(dataType = recur(field.dataType, obj.fields(i).dataType))
           }
         })
       case (a: ArrayType, d: ArrayType) =>
