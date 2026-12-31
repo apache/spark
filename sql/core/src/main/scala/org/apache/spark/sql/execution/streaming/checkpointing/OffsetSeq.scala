@@ -324,8 +324,8 @@ object OffsetSeqMetadata extends Logging {
     STREAMING_WATERMARK_READ_WINDOW_END.key -> "false",
     // A checkpoint written before Spark 4.5 keeps reading allowMultiple where the operators
     // built on WatermarkSupport first use it, as such a query ran: a task of another session's
-    // job got the value of that session. The stream-stream join uses the value read on the
-    // driver for every checkpoint.
+    // job got the value of that session. False on the driver still wins. The stream-stream
+    // join uses the value read on the driver for every checkpoint.
     STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER.key -> "false",
     REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0",
     RLIKE_SIMPLIFICATION_ENABLED.key -> "false",

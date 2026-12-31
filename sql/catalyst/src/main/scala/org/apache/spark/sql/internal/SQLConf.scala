@@ -5263,10 +5263,11 @@ object SQLConf {
       .doc("When true, streaming aggregations (session windows included), deduplications, " +
         "flatMapGroupsWithState and transformWithState, with their Python counterparts, use " +
         s"the value of ${STATEFUL_OPERATOR_ALLOW_MULTIPLE.key} that the query has when its " +
-        "plan is built on the driver. When false, they read it where they first use it, " +
-        "which is usually in tasks: a task run by a job of another session, such as " +
-        "spark.createDataFrame(batchDF.rdd, batchDF.schema) in foreachBatch, then gets the " +
-        "value of that session. The stream-stream join does not follow this conf: it always " +
+        "plan is built on the driver. When false, they use true only when the query has true " +
+        "on the driver and they also read true where they first use it, which is usually in " +
+        "tasks: a task run by a job of another session, such as " +
+        "spark.createDataFrame(batchDF.rdd, batchDF.schema) in foreachBatch, gets the value " +
+        "of that session. The stream-stream join does not follow this conf: it always " +
         "uses the value that the query has when its plan is built on the driver. A new query " +
         "records the value of this conf in its checkpoint, and a restart keeps the recorded " +
         "value. A checkpoint written before Spark 4.5 does not record it and uses false, the " +
