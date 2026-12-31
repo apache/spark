@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.permission.FsPermission
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.sql.{functions, Row}
@@ -656,6 +658,51 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
     spark.sql("INSERT INTO src VALUES (4, 'wed')")
     runUpdate(fullRefresh = false)
     checkAnswer(spark.read.table(byDay), Seq(Row(3, "tue"), Row(4, "wed")))
+  }
+
+  test("SPARK-63327: full refresh keeps the directory of a registered partition") {
+    spark.sql("CREATE TABLE src (id INT, year INT, day STRING) USING parquet")
+    spark.sql("INSERT INTO src VALUES (1, 2026, 'mon'), (2, 2026, 'tue')")
+
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "by_day",
+        query = Option(dfFlowFunc(spark.readStream.table("src"))),
+        partitionCols = Option(Seq("year", "day"))
+      )
+    }
+    val graph = pipelineDef.toDataflowGraph
+    val identifier = fullyQualifiedIdentifier("by_day")
+    val byDay = identifier.toString
+
+    def runUpdate(fullRefresh: Boolean): Unit = {
+      val ctx = TestPipelineUpdateContext(
+        spark,
+        graph,
+        storageRoot,
+        fullRefreshTables = if (fullRefresh) AllTables else NoTables
+      )
+      ctx.pipelineExecution.runPipeline()
+      ctx.pipelineExecution.awaitCompletion()
+    }
+
+    runUpdate(fullRefresh = false)
+
+    // Register one of the two partitions and give its directory its own permissions.
+    spark.sql(s"ALTER TABLE $byDay ADD PARTITION (year = 2026, day = 'mon')")
+    val location = new Path(spark.sessionState.catalog.getTableMetadata(identifier).location)
+    val fs = location.getFileSystem(spark.sessionState.newHadoopConf())
+    val registered = new Path(location, "year=2026/day=mon")
+    val unregistered = new Path(location, "year=2026/day=tue")
+    val permission = new FsPermission("700")
+    fs.setPermission(registered, permission)
+
+    spark.sql("INSERT OVERWRITE src VALUES (3, 2026, 'wed')")
+    runUpdate(fullRefresh = true)
+
+    checkAnswer(spark.read.table(byDay), Seq(Row(3, 2026, "wed")))
+    assert(fs.getFileStatus(registered).getPermission == permission)
+    assert(!fs.exists(unregistered))
   }
 
   test("two hop pipeline with partitioned graph") {

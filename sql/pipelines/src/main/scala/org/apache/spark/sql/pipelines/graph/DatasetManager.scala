@@ -525,21 +525,35 @@ object DatasetManager extends Logging {
    * TRUNCATE TABLE deletes only the partitions that are registered in the catalog. A streaming
    * write registers none, so the data files and the file sink log of a partitioned table survive
    * it, and the sink then skips the batches of a reset checkpoint as already committed. Delete
-   * what is left under the table location. The log goes last, so that a failed attempt is
-   * retried by the next full refresh.
+   * what is left under the table location, except the directories of registered partitions:
+   * TRUNCATE TABLE has emptied them and restored their permissions and ACLs. The log goes last,
+   * so that a failed attempt is retried by the next full refresh.
    */
   private def deleteFileSinkOutput(spark: SparkSession, table: V2Table): Unit = table match {
     case v1: V1Table if v1.v1Table.partitionColumnNames.nonEmpty =>
       val location = new Path(v1.v1Table.location)
       val fs = location.getFileSystem(spark.sessionState.newHadoopConf())
       if (fs.exists(new Path(location, FileStreamSink.metadataDir))) {
-        val (sinkLog, data) =
-          fs.listStatus(location).partition(_.getPath.getName == FileStreamSink.metadataDir)
-        (data ++ sinkLog).foreach { status =>
-          if (!fs.delete(status.getPath, true) && fs.exists(status.getPath)) {
-            throw SparkException.internalError(s"Failed to delete ${status.getPath}")
+        val registered = spark.sessionState.catalog.listPartitions(v1.v1Table.identifier)
+          .map(partition => fs.makeQualified(new Path(partition.location)))
+          .toSet
+        val parentsOfRegistered = registered.flatMap { path =>
+          Iterator.iterate(path.getParent)(_.getParent).takeWhile(_ != null)
+        }
+
+        def deleteUnregistered(path: Path): Unit = {
+          if (parentsOfRegistered.contains(path)) {
+            fs.listStatus(path).foreach(status => deleteUnregistered(status.getPath))
+          } else if (!registered.contains(path)) {
+            if (!fs.delete(path, true) && fs.exists(path)) {
+              throw SparkException.internalError(s"Failed to delete $path")
+            }
           }
         }
+
+        val (sinkLog, data) =
+          fs.listStatus(location).partition(_.getPath.getName == FileStreamSink.metadataDir)
+        (data ++ sinkLog).foreach(status => deleteUnregistered(status.getPath))
         spark.catalog.refreshTable(v1.v1Table.identifier.quotedString)
       }
     case _ =>
