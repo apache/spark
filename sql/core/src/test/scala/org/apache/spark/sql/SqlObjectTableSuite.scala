@@ -450,6 +450,72 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
     }
   }
 
+  Seq("parquet", "orc", "json").foreach { format =>
+    test(s"SPARK-63487: change columns of a $format table between STRUCT and OBJECT") {
+      withObjectType() {
+        withTable("t") {
+          sql("CREATE TABLE t (id INT, " +
+            "s STRUCT<a: INT COMMENT 'ca', c: CHAR(2), n: STRUCT<x: INT>>, " +
+            s"l ARRAY<STRUCT<k: INT>>, part INT) USING $format PARTITIONED BY (part)")
+          sql("INSERT INTO t VALUES (" +
+            "1, named_struct('a', 1, 'c', 'c', 'n', named_struct('x', 2)), " +
+            "array(named_struct('k', 3)), 1)")
+          val before = spark.table("t").schema
+
+          sql("ALTER TABLE t ALTER COLUMN s TYPE OBJECT<a INT, c CHAR(2), n OBJECT<x INT>>")
+          sql("ALTER TABLE t ALTER COLUMN l TYPE ARRAY<OBJECT<k INT>>")
+          assert(columnTypes("t")("s") === "object<a:int,c:char(2),n:object<x:int>>")
+          assert(columnTypes("t")("l") === "array<object<k:int>>")
+          sql("INSERT INTO t VALUES (2, object('a', 4, 'c', 'd', 'n', object('x', 5)), " +
+            "array(object('k', 6)), 1)")
+          val expected = Seq(Row(1, Row(1, "c ", Row(2)), Seq(Row(3)), 1),
+            Row(2, Row(4, "d ", Row(5)), Seq(Row(6)), 1))
+          checkAnswer(sql("SELECT * FROM t"), expected)
+          checkAnswer(sql("SELECT id FROM t WHERE s.n = object('x', 2)"), Row(1))
+
+          sql("ALTER TABLE t ALTER COLUMN s TYPE STRUCT<a: INT, c: CHAR(2), n: STRUCT<x: INT>>")
+          sql("ALTER TABLE t ALTER COLUMN l TYPE ARRAY<STRUCT<k: INT>>")
+          checkAnswer(sql("SELECT * FROM t"), expected)
+          assert(spark.table("t").schema === before)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63487: unsupported changes of STRUCT and OBJECT columns") {
+    withObjectType() {
+      withTable("t", "b") {
+        sql("CREATE TABLE t (s STRUCT<a: INT>, o OBJECT<a INT>, " +
+          "d STRUCT<a: INT> DEFAULT named_struct('a', 1)) USING parquet")
+        Seq(
+          "ALTER COLUMN s TYPE OBJECT<b INT>" -> "NOT_SUPPORTED_CHANGE_COLUMN",
+          "ALTER COLUMN s TYPE OBJECT<a BIGINT>" -> "NOT_SUPPORTED_CHANGE_COLUMN",
+          "ALTER COLUMN d TYPE OBJECT<a INT>" -> "CANNOT_UPDATE_FIELD.STRUCT_OBJECT_WITH_DEFAULT",
+          // The session catalog does not support these for a STRUCT either.
+          "ADD COLUMN s.b INT" -> "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          "ADD COLUMN o.b INT" -> "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          "RENAME COLUMN s.a TO b" -> "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          "RENAME COLUMN o.a TO b" -> "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          "DROP COLUMN s.a" -> "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          "DROP COLUMN o.a" -> "UNSUPPORTED_FEATURE.TABLE_OPERATION"
+        ).foreach { case (change, condition) =>
+          val e = intercept[AnalysisException](sql(s"ALTER TABLE t $change"))
+          assert(e.getCondition === condition, change)
+        }
+        sql("CREATE TABLE b (s STRUCT<a: INT>) USING parquet CLUSTERED BY (s) INTO 2 BUCKETS")
+        val e = intercept[AnalysisException](sql("ALTER TABLE b ALTER COLUMN s TYPE OBJECT<a INT>"))
+        assert(e.getCondition === "NOT_SUPPORTED_CHANGE_COLUMN")
+        withObjectType(enabled = false) {
+          val e = intercept[SparkException](
+            sql("ALTER TABLE t ALTER COLUMN s TYPE OBJECT<a INT>"))
+          assert(e.getCondition === "FEATURE_NOT_ENABLED")
+        }
+        assert(Seq("s", "o", "d").map(columnTypes("t")) ===
+          Seq("struct<a:int>", "object<a:int>", "struct<a:int>"))
+      }
+    }
+  }
+
   test("SPARK-63483: partitioned and bucketed tables with an OBJECT data column") {
     withObjectType() {
       withTable("p", "b", "l") {

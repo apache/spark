@@ -429,6 +429,176 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
     }
   }
 
+  Seq("structcat", "objectcat").foreach { catalog =>
+    test(s"SPARK-63487: change the attributes of OBJECT columns in $catalog") {
+      val t = s"$catalog.ns.t"
+      withTable(t) {
+        sql(s"CREATE TABLE $t ($columns) USING foo")
+        // Changes of attributes do not need the feature flag, like reading the column.
+        withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+          sql(s"ALTER TABLE $t ADD COLUMN o.c INT COMMENT 'new'")
+          sql(s"ALTER TABLE $t ADD COLUMN o.n.first INT FIRST")
+          sql(s"ALTER TABLE $t ADD COLUMN l.element.j BIGINT AFTER k")
+          sql(s"ALTER TABLE $t ADD COLUMN m.value.w STRING")
+          sql(s"ALTER TABLE $t ADD COLUMN s.`p.q`.t INT")
+          sql(s"ALTER TABLE $t RENAME COLUMN o.B TO b2")
+          sql(s"ALTER TABLE $t RENAME COLUMN o.n.y TO y2")
+          sql(s"ALTER TABLE $t DROP COLUMN o.n.x")
+          sql(s"ALTER TABLE $t ALTER COLUMN o.a TYPE BIGINT")
+          sql(s"ALTER TABLE $t ALTER COLUMN o.a AFTER b2")
+          sql(s"ALTER TABLE $t ALTER COLUMN m.value.v COMMENT 'v'")
+          sql(s"ALTER TABLE $t DROP COLUMN l.element.k")
+        }
+        assert(columnTypes(t) === Map(
+          "id" -> "int",
+          "o" -> "object<b2:string,a:bigint,n:object<first:int,y2:struct<z:int>>,c:int>",
+          "l" -> "array<object<j:bigint>>",
+          "m" -> "map<string,object<v:int,w:string>>",
+          "s" -> "struct<p.q:object<r s:int,t:int>>"))
+        val SqlObjectType(attributes) = spark.table(t).schema("o").dataType: @unchecked
+        assert(attributes.last.getComment() === Some("new"))
+        sql(s"INSERT INTO $t (id, o) VALUES (1, object(" +
+          "'b2', 'x', 'a', 1L, 'n', object('first', 2, 'y2', named_struct('z', 3)), 'c', 4))")
+        checkAnswer(sql(s"SELECT o FROM $t"), Row(Row("x", 1L, Row(2, Row(3)), 4)))
+      }
+    }
+
+    test(s"SPARK-63487: attribute changes that break the OBJECT rules in $catalog") {
+      val t = s"$catalog.ns.t"
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id INT, o OBJECT<a INT, b INT>, l ARRAY<OBJECT<k INT>>) USING foo")
+        Seq(
+          s"ALTER TABLE $t ADD COLUMN o.A INT" -> "FIELD_ALREADY_EXISTS",
+          s"ALTER TABLE $t RENAME COLUMN o.a TO B" -> "FIELD_ALREADY_EXISTS",
+          s"ALTER TABLE $t ADD COLUMNS (o.c INT, o.c INT)" -> "COLUMN_ALREADY_EXISTS",
+          s"ALTER TABLE $t ADD COLUMN o.`` INT" -> "OBJECT_EMPTY_ATTRIBUTE_NAME",
+          s"ALTER TABLE $t RENAME COLUMN o.a TO ``" -> "OBJECT_EMPTY_ATTRIBUTE_NAME",
+          s"ALTER TABLE $t RENAME COLUMN l.element.k TO ``" -> "OBJECT_EMPTY_ATTRIBUTE_NAME"
+        ).foreach { case (statement, condition) =>
+          val e = intercept[AnalysisException](sql(statement))
+          assert(e.getCondition === condition, statement)
+        }
+        assert(columnTypes(t) ===
+          Map("id" -> "int", "o" -> "object<a:int,b:int>", "l" -> "array<object<k:int>>"))
+      }
+    }
+  }
+
+  test("SPARK-63487: change a column between STRUCT and OBJECT") {
+    val t = "objectcat.ns.t"
+    withTable(t) {
+      sql(s"""CREATE TABLE $t (
+             |  id INT,
+             |  s STRUCT<a: INT NOT NULL COMMENT 'ca', c: CHAR(3), n: STRUCT<x: INT>>,
+             |  l ARRAY<STRUCT<k: INT>>) USING foo""".stripMargin)
+      sql(s"INSERT INTO $t VALUES (1, named_struct('a', 1, 'c', 'c', 'n', named_struct('x', 2)), " +
+        "array(named_struct('k', 3)))")
+      val before = spark.table(t).schema
+      val expected = Row(1, Row(1, "c  ", Row(2)), Seq(Row(3)))
+
+      sql(s"ALTER TABLE $t ALTER COLUMN s TYPE " +
+        "OBJECT<a INT NOT NULL, c CHAR(3), n OBJECT<x INT>>")
+      sql(s"ALTER TABLE $t ALTER COLUMN l.element TYPE OBJECT<k INT>")
+      checkAnswer(sql(s"SELECT * FROM $t"), expected)
+      val SqlObjectType(attributes) = spark.table(t).schema("s").dataType: @unchecked
+      assert(attributes.head.getComment() === Some("ca"))
+      assert(!attributes.head.nullable)
+      assert(columnTypes(t)("s") === "object<a:int,c:char(3),n:object<x:int>>")
+      assert(columnTypes(t)("l") === "array<object<k:int>>")
+      // Writes use the rules of the new type.
+      intercept[AnalysisException] {
+        sql(s"INSERT INTO $t (id, s) VALUES (2, object('z', 1, 'c', 'c', 'n', object('x', 2)))")
+      }
+
+      sql(s"ALTER TABLE $t ALTER COLUMN s TYPE " +
+        "STRUCT<a: INT NOT NULL, c: CHAR(3), n: STRUCT<x: INT>>")
+      sql(s"ALTER TABLE $t ALTER COLUMN l TYPE ARRAY<STRUCT<k: INT>>")
+      checkAnswer(sql(s"SELECT * FROM $t"), expected)
+      assert(spark.table(t).schema === before)
+    }
+  }
+
+  test("SPARK-63487: an attribute can be used where a field of a STRUCT can") {
+    Seq("structcat", "objectcat").foreach { catalog =>
+      val results = Seq("STRUCT<a: INT, b: STRING>" -> "named_struct('a', 1, 'b', 'x')",
+        "OBJECT<a INT, b STRING>" -> "object('a', 1, 'b', 'x')").map { case (dataType, value) =>
+        val t = s"$catalog.ns.t"
+        var outcomes = Seq.empty[Seq[String]]
+        withTable(t) {
+          outcomes = Seq(
+            s"CREATE TABLE $t (id INT, c $dataType) USING foo PARTITIONED BY (c.a)",
+            s"INSERT INTO $t VALUES (1, $value)",
+            s"SELECT id FROM $t WHERE c.a = 1",
+            s"SELECT id FROM $t WHERE c.a = 2",
+            s"DESCRIBE TABLE $t c.a",
+            s"SHOW CREATE TABLE $t",
+            s"ALTER TABLE $t ALTER COLUMN c.b DROP NOT NULL",
+            s"ALTER TABLE $t ADD COLUMN c.d INT DEFAULT 1",
+            s"ALTER TABLE $t ALTER COLUMN c.b SET DEFAULT 'x'",
+            s"ALTER TABLE $t DROP COLUMN IF EXISTS c.z",
+            s"CREATE OR REPLACE TABLE $t PARTITIONED BY (c.b) AS SELECT $value AS c",
+            s"SELECT * FROM $t"
+          ).map { statement =>
+            try {
+              sql(statement).collect().map(_.toString
+                .replaceAll("(OBJECT|STRUCT)<[^>]*>", "")).toSeq
+            } catch {
+              case e: SparkThrowable => Seq(e.getCondition)
+            }
+          }
+        }
+        outcomes
+      }
+      assert(results.head === results.last)
+      assert(results.head(2) === Seq("[1]"))
+    }
+  }
+
+  test("SPARK-63487: unsupported changes between STRUCT and OBJECT") {
+    val t = "objectcat.ns.t"
+    withTable(t, "structcat.ns.t") {
+      sql(s"CREATE TABLE $t (s STRUCT<a: INT, b: INT>, " +
+        "d STRUCT<a: INT> DEFAULT named_struct('a', 1), " +
+        "e STRUCT<n: STRUCT<a: INT>> DEFAULT named_struct('n', named_struct('a', 1))) USING foo")
+      Seq(
+        "a INT", "b INT, a INT", "A INT, b INT", "a BIGINT, b INT", "a INT NOT NULL, b INT",
+        "a INT, b INT, c INT"
+      ).foreach { attributes =>
+        val e = intercept[AnalysisException] {
+          sql(s"ALTER TABLE $t ALTER COLUMN s TYPE OBJECT<$attributes>")
+        }
+        assert(e.getCondition === "NOT_SUPPORTED_CHANGE_COLUMN", attributes)
+      }
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"ALTER TABLE $t ALTER COLUMN d TYPE OBJECT<a INT>")
+        },
+        condition = "CANNOT_UPDATE_FIELD.STRUCT_OBJECT_WITH_DEFAULT",
+        parameters = Map("table" -> "`objectcat`.`ns`.`t`", "fieldName" -> "`d`"),
+        context = ExpectedContext(
+          s"ALTER TABLE $t ALTER COLUMN d TYPE OBJECT<a INT>", 0, 59))
+
+      val e = intercept[AnalysisException] {
+        sql(s"ALTER TABLE $t ALTER COLUMN e.n TYPE OBJECT<a INT>")
+      }
+      assert(e.getCondition === "CANNOT_UPDATE_FIELD.STRUCT_OBJECT_WITH_DEFAULT")
+
+      sql("CREATE TABLE structcat.ns.t (s STRUCT<a: INT>, o OBJECT<a INT>) USING foo")
+      Seq("s TYPE OBJECT<a INT>", "o TYPE STRUCT<a: INT>").foreach { change =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"ALTER TABLE structcat.ns.t ALTER COLUMN $change")
+          },
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map(
+            "tableName" -> "`structcat`.`ns`.`t`",
+            "operation" -> "ALTER TABLE with the OBJECT type"))
+      }
+      assert(columnTypes("structcat.ns.t") ===
+        Map("s" -> "struct<a:int>", "o" -> "object<a:int>"))
+    }
+  }
+
   test("SPARK-63486: CREATE TABLE LIKE between catalogs") {
     withTable("structcat.ns.t", "structcat.ns.t2", "objectcat.ns.t", "objectcat.ns.t2") {
       Seq("structcat" -> "objectcat", "objectcat" -> "structcat").foreach { case (from, to) =>

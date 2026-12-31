@@ -1015,6 +1015,11 @@
           "Update a map by updating <fieldName>.key or <fieldName>.value."
         ]
       },
+      "STRUCT_OBJECT_WITH_DEFAULT" : {
+        "message" : [
+          "A column cannot be changed between STRUCT and OBJECT if it has a DEFAULT, or had one when it was added."
+        ]
+      },
       "STRUCT_TYPE" : {
         "message" : [
           "Update a struct by updating its fields."

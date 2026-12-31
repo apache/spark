@@ -81,6 +81,16 @@ class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingl
     }
   }
 
+  test("SPARK-63487: a column of a Hive SerDe table cannot become an OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, s STRUCT<a: INT>) STORED AS PARQUET")
+        intercept[AnalysisException](sql("ALTER TABLE t ALTER COLUMN s TYPE OBJECT<a INT>"))
+        assert(spark.table("t").schema("s").dataType === new StructType().add("a", IntegerType))
+      }
+    }
+  }
+
   test("SPARK-63483: ALTER TABLE keeps the OBJECT columns, also in a long schema") {
     withTable("t", "t2") {
       withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {

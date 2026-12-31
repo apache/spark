@@ -42,7 +42,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.ColumnImpl
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, MetadataBuilder, NullType, SqlObjectType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, MetadataBuilder, NullType, SqlObjectType, StructField, StructLike, StructType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -237,15 +237,15 @@ private[sql] object CatalogV2Util {
               addField(schema, fieldWithComment, add.position(), tableProvider, statementType, true)
             case names =>
               replace(schema, names.init.toImmutableArraySeq, parent => parent.dataType match {
-                case parentType: StructType =>
+                case parentType @ StructLike(_) =>
                   val field = StructField(names.last, add.dataType, nullable = add.isNullable)
                   val fieldWithDefault: StructField = encodeDefaultValue(add.defaultValue(), field)
                   val fieldWithComment: StructField =
                     Option(add.comment).map(fieldWithDefault.withComment)
                       .getOrElse(fieldWithDefault)
-                  Some(parent.copy(dataType =
-                    addField(parentType, fieldWithComment, add.position(), tableProvider,
-                      statementType, true)))
+                  Some(parent.copy(dataType = updateFields(parentType)(
+                    addField(_, fieldWithComment, add.position(), tableProvider,
+                      statementType, true))))
                 case _ =>
                   throw new SparkIllegalArgumentException(
                     errorClass = "_LEGACY_ERROR_TEMP_3229",
@@ -292,8 +292,9 @@ private[sql] object CatalogV2Util {
               updateFieldPos(schema, name)
             case names =>
               replace(schema, names.init.toImmutableArraySeq, parent => parent.dataType match {
-                case parentType: StructType =>
-                  Some(parent.copy(dataType = updateFieldPos(parentType, names.last)))
+                case parentType @ StructLike(_) =>
+                  Some(parent.copy(dataType =
+                    updateFields(parentType)(updateFieldPos(_, names.last))))
                 case _ =>
                   throw new SparkIllegalArgumentException(
                     errorClass = "_LEGACY_ERROR_TEMP_3229",
@@ -391,6 +392,13 @@ private[sql] object CatalogV2Util {
     newSchema
   }
 
+  /** Applies `update` to the fields of `dataType`, a STRUCT or an OBJECT. */
+  private def updateFields(dataType: DataType)(update: StructType => StructType): DataType =
+    dataType match {
+      case struct: StructType => update(struct)
+      case obj: SqlObjectType => SqlObjectType(update(obj.toStructType).fields)
+    }
+
   private def replace(
       struct: StructType,
       fieldNames: Seq[String],
@@ -419,8 +427,8 @@ private[sql] object CatalogV2Util {
       case (Seq(), _) =>
         update(field)
 
-      case (names, struct: StructType) =>
-        val updatedType: StructType = replace(struct, names, update, ifExists)
+      case (names, structLike @ StructLike(_)) =>
+        val updatedType = updateFields(structLike)(replace(_, names, update, ifExists))
         Some(StructField(field.name, updatedType, field.nullable, field.metadata))
 
       case (Seq("key"), map @ MapType(keyType, _, _)) =>
@@ -428,8 +436,9 @@ private[sql] object CatalogV2Util {
             .getOrElse(throw new SparkIllegalArgumentException("_LEGACY_ERROR_TEMP_3226"))
         Some(field.copy(dataType = map.copy(keyType = updated.dataType)))
 
-      case (Seq("key", names @ _*), map @ MapType(keyStruct: StructType, _, _)) =>
-        Some(field.copy(dataType = map.copy(keyType = replace(keyStruct, names, update, ifExists))))
+      case (Seq("key", names @ _*), map @ MapType(keyStruct @ StructLike(_), _, _)) =>
+        Some(field.copy(dataType = map.copy(keyType =
+          updateFields(keyStruct)(replace(_, names, update, ifExists)))))
 
       case (Seq("value"), map @ MapType(_, mapValueType, isNullable)) =>
         val updated = update(StructField("value", mapValueType, nullable = isNullable))
@@ -438,9 +447,9 @@ private[sql] object CatalogV2Util {
           valueType = updated.dataType,
           valueContainsNull = updated.nullable)))
 
-      case (Seq("value", names @ _*), map @ MapType(_, valueStruct: StructType, _)) =>
+      case (Seq("value", names @ _*), map @ MapType(_, valueStruct @ StructLike(_), _)) =>
         Some(field.copy(dataType = map.copy(valueType =
-          replace(valueStruct, names, update, ifExists))))
+          updateFields(valueStruct)(replace(_, names, update, ifExists)))))
 
       case (Seq("element"), array @ ArrayType(elementType, isNullable)) =>
         val updated = update(StructField("element", elementType, nullable = isNullable))
@@ -449,9 +458,9 @@ private[sql] object CatalogV2Util {
           elementType = updated.dataType,
           containsNull = updated.nullable)))
 
-      case (Seq("element", names @ _*), array @ ArrayType(elementStruct: StructType, _)) =>
+      case (Seq("element", names @ _*), array @ ArrayType(elementStruct @ StructLike(_), _)) =>
         Some(field.copy(dataType = array.copy(elementType =
-          replace(elementStruct, names, update, ifExists))))
+          updateFields(elementStruct)(replace(_, names, update, ifExists)))))
 
       case (names, dataType) =>
         if (!ifExists) {
@@ -951,7 +960,9 @@ private[sql] object CatalogV2Util {
 
   /**
    * Fails if one of `changes` has an OBJECT type that `catalog` cannot store: a table change has no
-   * metadata that could tell which STRUCT is an OBJECT.
+   * metadata that could tell which STRUCT is an OBJECT. The same is true for a column that changes
+   * from an OBJECT to a STRUCT, because its marker would stay. A column can only get a type with a
+   * STRUCT when it changes between STRUCT and OBJECT.
    */
   def checkObjectTypeInChanges(
       catalog: CatalogPlugin,
@@ -959,7 +970,8 @@ private[sql] object CatalogV2Util {
       changes: Seq[TableChange]): Unit = {
     val hasObject = changes.exists {
       case add: AddColumn => hasObjectType(add.dataType)
-      case update: UpdateColumnType => hasObjectType(update.newDataType)
+      case update: UpdateColumnType =>
+        update.newDataType.existsRecursively(StructLike.unapply(_).isDefined)
       case _ => false
     }
     if (hasObject && !supportsObjectType(catalog)) {

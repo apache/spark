@@ -302,8 +302,8 @@ abstract class InMemoryBaseTable(
       val value = row.get(index, field.dataType)
       if (fieldNames.length > 1) {
         (value, schema(index).dataType) match {
-          case (row: InternalRow, nestedSchema: StructType) =>
-            extractor(fieldNames.drop(1), nestedSchema, row)
+          case (row: InternalRow, StructLike(nestedFields)) =>
+            extractor(fieldNames.drop(1), StructType(nestedFields), row)
           case (_, dataType) =>
             throw new IllegalArgumentException(s"Unsupported type, ${dataType.simpleString}")
         }

@@ -3605,6 +3605,16 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     )
   }
 
+  def structObjectConversionWithDefaultError(
+      tableName: String,
+      fieldName: String,
+      origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "CANNOT_UPDATE_FIELD.STRUCT_OBJECT_WITH_DEFAULT",
+      messageParameters = Map("table" -> tableName, "fieldName" -> fieldName),
+      origin = origin)
+  }
+
   def cannotAlterPartitionColumn(
       tableName: String,
       columnName: String): Throwable = {

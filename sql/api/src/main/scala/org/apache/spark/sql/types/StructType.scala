@@ -332,12 +332,12 @@ case class StructType(fields: Array[StructField]) extends DataType with Seq[Stru
       context: Origin = Origin()): Option[(Seq[String], StructField)] = {
 
     def findFieldInStruct(
-        struct: StructType,
+        fields: Array[StructField],
         searchPath: Seq[String],
         normalizedPath: Seq[String]): Option[(Seq[String], StructField)] = {
       assert(searchPath.nonEmpty)
       val searchName = searchPath.head
-      val found = struct.fields.filter(f => resolver(searchName, f.name))
+      val found = fields.filter(f => resolver(searchName, f.name))
       if (found.length > 1) {
         throw DataTypeErrors.ambiguousColumnOrFieldError(fieldNames, found.length, context)
       } else if (found.isEmpty) {
@@ -357,8 +357,8 @@ case class StructType(fields: Array[StructField]) extends DataType with Seq[Stru
       } else {
         val currentPath = normalizedPath :+ parent.name
         (searchPath, parent.dataType) match {
-          case (_, s: StructType) =>
-            findFieldInStruct(s, searchPath, currentPath)
+          case (_, StructLike(fields)) =>
+            findFieldInStruct(fields, searchPath, currentPath)
 
           case _ if !includeCollections =>
             throw DataTypeErrors.invalidFieldName(fieldNames, currentPath, context)
@@ -378,7 +378,7 @@ case class StructType(fields: Array[StructField]) extends DataType with Seq[Stru
       }
     }
 
-    findFieldInStruct(this, fieldNames, Nil)
+    findFieldInStruct(this.fields, fieldNames, Nil)
   }
 
   def treeString: String = treeString(Int.MaxValue)
