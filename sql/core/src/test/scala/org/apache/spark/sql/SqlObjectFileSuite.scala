@@ -176,25 +176,51 @@ class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
       val path = dir.getCanonicalPath
       withObjectType()(sql(data).write.parquet(path))
       val stored = DataType.fromJson(parquetSchema(path)).asInstanceOf[StructType]
-      assert(stored.map(_.dataType.asNullable) ===
-        structSchema.map(_.dataType))
-      assert(stored("o").metadata.json ===
-        """{"__OBJECTS":[{"path":["o"]},{"path":["o","b.c","element"]}]}""")
-      assert(stored("id").metadata === Metadata.empty)
+      assert(stored.asNullable.sql === structSchema.sql)
+      def field(names: String*): StructField = stored.findNestedField(names).get._2
+      assert(field("o").metadata.json === """{"__OBJECTS":[""]}""")
+      assert(field("o", "b.c").metadata.json === """{"__OBJECTS":["element"]}""")
+      assert(field("m").metadata.json === """{"__OBJECTS":["value"]}""")
+      assert(field("s", "p").metadata.json === """{"__OBJECTS":[""]}""")
+      Seq(Seq("id"), Seq("s"), Seq("s", "q")).foreach { names =>
+        assert(field(names: _*).metadata === Metadata.empty)
+      }
+    }
+  }
+
+  /** Writes a Parquet file without rows that has `schema` as the schema of Spark. */
+  private def writeParquetFile(file: Path, messageType: String, schema: StructType): Unit =
+    ExampleParquetWriter.builder(file)
+      .withType(MessageTypeParser.parseMessageType(messageType))
+      .withExtraMetaData(
+        Collections.singletonMap(ParquetReadSupport.SPARK_METADATA_KEY, schema.json))
+      .build().close()
+
+  test("SPARK-63485: a Parquet file that Spark without the OBJECT type wrote from an OBJECT") {
+    withTempDir { dir =>
+      // Such a version reads a STRUCT from a table and keeps the metadata of the nested field.
+      val file = new Path(dir.getCanonicalPath, "f.parquet")
+      val x = StructField("x", StructType.fromDDL("a INT"),
+        metadata = Metadata.fromJson("""{"__OBJECTS":[""]}"""))
+      writeParquetFile(
+        file,
+        "message spark_schema { optional group s { optional group x { optional int32 a; } } }",
+        StructType(Seq(StructField("s", StructType(Seq(x))))))
+      withV1AndV2 {
+        assert(spark.read.parquet(file.toString).schema ===
+          withObjectType()(StructType.fromDDL("s STRUCT<x: OBJECT<a: INT>>")))
+      }
     }
   }
 
   test("SPARK-63485: a wrong marker in the schema of a Parquet file is an error") {
     withTempDir { dir =>
       val file = new Path(dir.getCanonicalPath, "f.parquet")
-      val schema = StructType(Seq(StructField("s", StructType.fromDDL("a INT"),
-        metadata = Metadata.fromJson("""{"__OBJECTS":[{"path":["s","x"]}]}"""))))
-      ExampleParquetWriter.builder(file)
-        .withType(MessageTypeParser.parseMessageType(
-          "message spark_schema { optional group s { optional int32 a; } }"))
-        .withExtraMetaData(
-          Collections.singletonMap(ParquetReadSupport.SPARK_METADATA_KEY, schema.json))
-        .build().close()
+      writeParquetFile(
+        file,
+        "message spark_schema { optional group s { optional int32 a; } }",
+        StructType(Seq(StructField("s", StructType.fromDDL("a INT"),
+          metadata = Metadata.fromJson("""{"__OBJECTS":["element"]}""")))))
       withV1AndV2 {
         // The file is not corrupt, so this does not depend on `ignoreCorruptFiles`.
         Seq("true", "false").foreach { ignoreCorruptFiles =>
@@ -213,7 +239,7 @@ class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
   test("SPARK-63485: a Parquet file does not get the marker of a column without an OBJECT") {
     withTempPath { dir =>
       val path = dir.getCanonicalPath
-      val marker = Metadata.fromJson("""{"__OBJECTS":[{"path":["s","x"]}]}""")
+      val marker = Metadata.fromJson("""{"__OBJECTS":["element"]}""")
       val df = spark.range(1).selectExpr("named_struct('a', id) AS s")
       df.select(df("s").as("s", marker)).write.parquet(path)
       assert(!parquetSchema(path).contains("__OBJECTS"))
