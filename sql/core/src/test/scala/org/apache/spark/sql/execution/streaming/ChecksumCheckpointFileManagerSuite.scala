@@ -287,6 +287,7 @@ abstract class ChecksumCheckpointFileManagerSuite extends CheckpointFileManagerT
       assert(ex.getMessage.contains("numThreads must be a non-negative integer"))
     }
   }
+
   test("a file that fails to open does not leak the stream of its checksum file") {
     withTempHadoopPath { basePath =>
       val tracking = new OpenTrackingCheckpointFileManager(createNoChecksumManager(basePath))
@@ -303,6 +304,32 @@ abstract class ChecksumCheckpointFileManagerSuite extends CheckpointFileManagerT
         fm.open(path)
       }
       // The checksum stream is opened concurrently, and nobody holds it after the failure.
+      eventually(timeout(10.seconds)) {
+        assert(tracking.openedStreams.size == 1 && tracking.allClosed,
+          s"opened streams: ${tracking.openedStreams.size}, all closed: ${tracking.allClosed}")
+      }
+      fm.close()
+    }
+  }
+
+  test("a checksum file that fails to open does not leak the stream of its main file") {
+    withTempHadoopPath { basePath =>
+      val tracking = new OpenTrackingCheckpointFileManager(createNoChecksumManager(basePath))
+      val fm = new ChecksumCheckpointFileManager(
+        tracking,
+        allowConcurrentDelete = true,
+        numThreads = 4,
+        skipCreationIfFileMissingChecksum = false)
+      val path = new Path(basePath, "testfile")
+      fm.createAtomic(path, overwriteIfPossible = false).writeContent(content).close()
+
+      // Not a FileNotFoundException, which open treats as a file without a checksum.
+      tracking.failOpenOfChecksumFile = true
+      val e = intercept[IOException] {
+        fm.open(path)
+      }
+      assert(e.getMessage.contains("failed to open the checksum file"))
+      // The main stream is the only one opened, and nobody holds it after the failure.
       eventually(timeout(10.seconds)) {
         assert(tracking.openedStreams.size == 1 && tracking.allClosed,
           s"opened streams: ${tracking.openedStreams.size}, all closed: ${tracking.allClosed}")
@@ -358,7 +385,7 @@ class FileSystemChecksumCheckpointFileManagerSuite extends ChecksumCheckpointFil
 
 /**
  * Delegates to another [[CheckpointFileManager]], records the streams that it opens, and can fail
- * or hold the open of a main file (not its checksum file).
+ * or hold the open of a main file, and fail the open of a checksum file.
  */
 class OpenTrackingCheckpointFileManager(underlying: CheckpointFileManager)
   extends CheckpointFileManager {
@@ -374,6 +401,7 @@ class OpenTrackingCheckpointFileManager(underlying: CheckpointFileManager)
   val openedStreams = new ConcurrentLinkedQueue[TrackedStream]()
   val mainOpenEntered = new CountDownLatch(1)
   @volatile var failOpenOfMainFile = false
+  @volatile var failOpenOfChecksumFile = false
   @volatile var holdOpenOfMainFile: CountDownLatch = null
 
   def allClosed: Boolean = openedStreams.stream().allMatch(_.closed.get())
@@ -384,6 +412,8 @@ class OpenTrackingCheckpointFileManager(underlying: CheckpointFileManager)
       mainOpenEntered.countDown()
       if (failOpenOfMainFile) throw new IOException("failed to open the main file")
       Option(holdOpenOfMainFile).foreach(_.await())
+    } else if (failOpenOfChecksumFile) {
+      throw new IOException("failed to open the checksum file")
     }
     val stream = new TrackedStream(underlying.open(path))
     openedStreams.add(stream)

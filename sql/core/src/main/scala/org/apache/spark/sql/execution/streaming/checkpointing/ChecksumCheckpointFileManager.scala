@@ -254,21 +254,26 @@ class ChecksumCheckpointFileManager(
       case t: Throwable =>
         // Waiting stopped before both streams were handed to the caller, for example because the
         // waiting thread was interrupted, or because one of the two files could not be opened.
-        // The other future opens its stream anyway, so close it when it does, or it leaks.
-        closeOnceOpened(mainInputStreamFuture.map(Seq(_))(ExecutionContext.parasitic))
-        closeOnceOpened(checksumInputStreamFuture.map(_.toSeq)(ExecutionContext.parasitic))
+        // Neither future is cancelled, so close every stream that either future opens, at once if
+        // that future is done and otherwise when it completes, or the stream leaks.
+        closeOnceOpened(mainInputStreamFuture.map(Seq(_))(ExecutionContext.parasitic), path)
+        closeOnceOpened(
+          checksumInputStreamFuture.map(_.toSeq)(ExecutionContext.parasitic), getChecksumPath(path))
         throw t
     }
   }
 
-  /** Closes the streams that `future` opens, when it completes, as nobody else holds them. */
-  private def closeOnceOpened(future: Future[Seq[Closeable]]): Unit = {
+  /**
+   * Closes the streams that `future` opens, when it completes, as nobody else holds them.
+   * `file` is the file that the future opens, for the log.
+   */
+  private def closeOnceOpened(future: Future[Seq[Closeable]], file: Path): Unit = {
     future.foreach(_.foreach { stream =>
       try {
         stream.close()
       } catch {
-        case NonFatal(e) => logWarning("Failed to close a stream that was opened for a file " +
-          "whose open did not finish", e)
+        case NonFatal(e) => logWarning(log"Failed to close the stream of ${MDC(PATH, file)}, " +
+          log"which was opened while the enclosing open of the file failed", e)
       }
     })(ExecutionContext.parasitic)
   }
