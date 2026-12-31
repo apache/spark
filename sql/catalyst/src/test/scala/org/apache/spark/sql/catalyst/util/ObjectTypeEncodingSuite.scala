@@ -349,7 +349,14 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
       ("c OBJECT<a VARCHAR(5), b INT>", "object<a:char(3),b:int>", "object<a:varchar(5),b:int>"),
       ("c OBJECT<a CHAR(3), b STRING>", "object<a:char(3),b:int>", "object<a:char(3),b:string>"),
       ("c STRUCT<a: VARCHAR(9), o: OBJECT<b INT>>", "struct<a:string,o:object<b:int>>",
-        "struct<a:varchar(9),o:object<b:int>>")
+        "struct<a:varchar(9),o:object<b:int>>"),
+      // The collation of a STRING changed.
+      ("c OBJECT<a CHAR(3), s STRING COLLATE UNICODE_CI>", "object<a:char(3),s:string>",
+        "object<a:char(3),s:string collate UNICODE_CI>"),
+      ("c OBJECT<a STRING COLLATE UNICODE, b CHAR(2)>", "object<a:char(3),b:char(2)>",
+        "object<a:string collate UNICODE,b:char(2)>"),
+      ("c OBJECT<a STRING COLLATE UNICODE>", "object<a:char(3) collate UNICODE>",
+        "object<a:char(3) collate UNICODE>")
     ).foreach { case (ddl, before, expected) =>
       withClue(s"$ddl: ") {
         val stored = encode(column(ddl, before))
@@ -387,12 +394,16 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
       ("c OBJECT<a INT, b INT>", "object<a:char(3),b:int>", None),
       ("c OBJECT<a STRING COLLATE UNICODE, n INT>", "object<a:char(3)>", None),
       // This cannot be parsed without the type that it was written for.
-      ("c OBJECT<`a b` STRING, n INT>", "object<a b:char(3)>", None)
+      ("c OBJECT<`a b` STRING, n INT>", "object<a b:char(3)>", None),
+      // The parser rejects this type while it is disabled.
+      ("c OBJECT<a STRING>", "object<a:char(3),t:timestamp_ntz(9)>", None)
     ).foreach { case (ddl, before, expected) =>
       withClue(s"$ddl: ") {
-        val stored = encode(column(ddl, before))
-        assert(typeStringOf(stored) === expected.map(_.replace("object<", "struct<")))
-        assert(typeStringOf(decode(stored)) === expected)
+        withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "false") {
+          val stored = encode(column(ddl, before))
+          assert(typeStringOf(stored) === expected.map(_.replace("object<", "struct<")))
+          assert(typeStringOf(decode(stored)) === expected)
+        }
       }
     }
   }

@@ -426,12 +426,16 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
   /**
    * The type that a type string should have for `dt`, where it now has `token`. A CHAR or VARCHAR
-   * in the type is up to date. A STRING can stand for a CHAR or VARCHAR that only the type string
-   * declares.
+   * in the type is up to date. A STRING can stand for a CHAR or VARCHAR of the same collation that
+   * only the type string declares.
    */
   private def currentStringType(dt: StringType, token: String): String = {
+    def hasSameCollation: Boolean = parseRawType(token) match {
+      case s: StringType => s.collationId == dt.collationId
+      case _ => false
+    }
     val declaresString = Seq("string", "char(", "varchar(").exists(token.startsWith)
-    if (hasCharVarchar(dt) || !declaresString) dt.catalogString else token
+    if (!hasCharVarchar(dt) && declaresString && hasSameCollation) token else dt.catalogString
   }
 
   /**
