@@ -1064,7 +1064,8 @@ class NameScope(
   /**
    * Returns true if an attribute can be picked from the given `attributes` sequence. An attribute
    * can be picked if both these conditions are met:
-   *  - there's exactly one candidate attribute in the sequence;
+   *  - there's exactly one distinct attribute, as in `AttributeSeq.resolveCandidates`. Copies
+   *    of the same column can become equal when matched to the requested spelling;
    *  - if we are currently resolving `UnresolvedExtractValue`, the candidate attribute must be of
    *    extractable type;
    */
@@ -1072,7 +1073,7 @@ class NameScope(
       attributes: Seq[Attribute],
       extractValueExtractionKey: Option[Expression],
       nestedFields: Seq[String]): Boolean = {
-    attributes.size == 1 && (
+    attributes.nonEmpty && attributes.forall(_ == attributes.head) && (
       extractValueExtractionKey.isEmpty ||
       ExtractValue.isExtractable(
         attribute = attributes.head,
