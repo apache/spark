@@ -265,6 +265,68 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "actualBytes" -> actualBytes.toString))
   }
 
+  def fileRefDestinationExistsError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "FILE_TYPE_WRITE_ERROR.DESTINATION_EXISTS",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def fileRefFailedToWriteError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "FILE_TYPE_WRITE_ERROR.FAILED_TO_WRITE_FILE",
+      messageParameters = Map(
+        "path" -> path,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def fileRefInvalidDestinationPathError(path: String, cause: String): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "FILE_TYPE_WRITE_ERROR.INVALID_DESTINATION_PATH",
+      messageParameters = Map("path" -> path, "cause" -> cause))
+  }
+
+  def fileRefInvalidLocalFileError(
+      path: String,
+      localFile: String,
+      cause: Throwable = null): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "FILE_TYPE_WRITE_ERROR.INVALID_LOCAL_FILE",
+      messageParameters = Map("path" -> path, "localFile" -> localFile),
+      cause = cause)
+  }
+
+  def fileRefWriteUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "FILE_TYPE_WRITE_ERROR.WRITE_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def toFileNotExistsError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "TO_FILE_ERROR.FILE_NOT_EXISTS",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
+  def toFileFailedToReadError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "TO_FILE_ERROR.FAILED_TO_READ_FILE",
+      messageParameters = Map(
+        "path" -> path,
+        "cause" -> Option(cause.getMessage).getOrElse(cause.getClass.getName)),
+      cause = cause)
+  }
+
+  def toFileReadUnauthorizedError(path: String, cause: Throwable): Throwable = {
+    new SparkRuntimeException(
+      errorClass = "TO_FILE_AUTHORIZATION_ERROR.READ_UNAUTHORIZED",
+      messageParameters = Map("path" -> path),
+      cause = cause)
+  }
+
   def cannotParseDecimalError(): Throwable = {
     new SparkRuntimeException(
       errorClass = "CANNOT_PARSE_DECIMAL",

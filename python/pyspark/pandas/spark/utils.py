@@ -20,7 +20,15 @@ Helpers and utilities to deal with PySpark instances
 
 from typing import overload
 
-from pyspark.sql.types import ArrayType, DataType, DecimalType, MapType, StructField, StructType
+from pyspark.sql.types import (
+    ArrayType,
+    DataType,
+    DecimalType,
+    MapType,
+    SqlObjectType,
+    StructField,
+    StructType,
+)
 
 
 @overload
@@ -66,7 +74,7 @@ def as_nullable_spark_type(dt: DataType) -> DataType:
         StructField('b', StringType(), True)]), True),
     StructField('B', FloatType(), True)])
     """
-    if isinstance(dt, StructType):
+    if isinstance(dt, (StructType, SqlObjectType)):
         new_fields = []
         for field in dt.fields:
             new_fields.append(
@@ -77,7 +85,7 @@ def as_nullable_spark_type(dt: DataType) -> DataType:
                     metadata=field.metadata,
                 )
             )
-        return StructType(new_fields)
+        return type(dt)(new_fields)
     elif isinstance(dt, ArrayType):
         return ArrayType(as_nullable_spark_type(dt.elementType), containsNull=True)
     elif isinstance(dt, MapType):
@@ -147,7 +155,7 @@ def force_decimal_precision_scale(
         StructField('b', StringType(), True)]), True),
     StructField('B', DecimalType(30,15), False)])
     """
-    if isinstance(dt, StructType):
+    if isinstance(dt, (StructType, SqlObjectType)):
         new_fields = []
         for field in dt.fields:
             new_fields.append(
@@ -158,7 +166,7 @@ def force_decimal_precision_scale(
                     metadata=field.metadata,
                 )
             )
-        return StructType(new_fields)
+        return type(dt)(new_fields)
     elif isinstance(dt, ArrayType):
         return ArrayType(
             force_decimal_precision_scale(dt.elementType, precision=precision, scale=scale),

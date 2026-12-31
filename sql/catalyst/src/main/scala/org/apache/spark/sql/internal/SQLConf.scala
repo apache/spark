@@ -941,7 +941,8 @@ object SQLConf {
       .internal()
       .doc("When true, the FILE data type is supported. This is a preview feature under " +
         "SPARK-59132 and may change in future releases. The default is false in production; " +
-        "tests enable it by default via Utils.isTesting. It also decides whether the Parquet " +
+        "tests enable it by default via Utils.isTesting. This setting does not gate the JVM " +
+        "FileRef I/O methods. It also decides whether the Parquet " +
         "data sources store FILE columns. For a Parquet table whose data schema holds a FILE, " +
         "V2 aggregate pushdown answers an aggregation from the file footers only when every " +
         "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. A cast of " +
@@ -964,20 +965,27 @@ object SQLConf {
         "file once, sort or join on a materialized column that holds the read. A global sort " +
         "into multiple ranges samples its input in a separate job, so a read below it is " +
         "evaluated twice; reading after the sort avoids this. A sort on a read evaluates it " +
-        "again on both rows of each comparison with tied 8-byte prefixes. A runtime filter " +
-        "of a join key computed by a projection with a read reads that side again. A read in " +
-        "a non-equi join condition is evaluated for each pair of rows compared. The planner " +
+        "again on both rows of each comparison with tied 8-byte prefixes. A read in a " +
+        "non-equi join condition is evaluated for each pair of rows compared. The planner " +
         "estimates a read at the default size of a BINARY or STRING value, whatever the size " +
         "of the file, so a join can broadcast a side that projects one; reading the file after " +
-        "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter with " +
-        "such a cast over a local relation is evaluated by a job instead of on the driver. A " +
-        "filter that reads a file is not used to prune partitions, so such a filter on a " +
+        "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter over a " +
+        "local relation with such a cast or with a Scala or Java UDF whose arguments or result " +
+        "hold a FILE is evaluated by a job instead of on the driver. A filter that reads a " +
+        "file is not used to prune partitions, so such a filter on a " +
         "partition column scans every partition the other filters keep and is evaluated for " +
         "each row. A condition that reads a file is not used to turn an outer join into an " +
-        "inner join, and a join gets no runtime filter from a side whose filter, or join key " +
-        "in the join condition, reads a file. With spark.sql.optimizer.metadataOnly on, an " +
+        "inner join. A runtime bloom filter is not built from a side whose filter or join key " +
+        "reads a file, even when a projection computes the key. With " +
+        "spark.sql.optimizer.metadataOnly on, an " +
         "aggregate whose filter or projection reads a file is computed from the scan, not from " +
-        "the partition metadata. Enabling this flag does not guarantee full " +
+        "the partition metadata. TO_FILE and TRY_TO_FILE, which make a FILE value from a " +
+        "path, look up the metadata of the file where they are evaluated. A sort or join key " +
+        "looks up the file each time it is evaluated, including on the driver for broadcast " +
+        "build keys. While this flag is off, user functions named to_file or try_to_file " +
+        "resolve in place of these builtins. The planner treats the builtins as it treats a " +
+        "cast that reads a file, so they never look up a file " +
+        "while a query is planned. Enabling this flag does not guarantee full " +
         "SQL support: casts and other operations may still fail until their respective features " +
         "are implemented.")
       .version("4.4.0")
@@ -3078,23 +3086,51 @@ object SQLConf {
         "that hold them. Beyond it, the least recently " +
         "used keys are evicted. A key whose result rows take more than a sixteenth of it is " +
         "returned but not cached. It can be overridden per join with the EXTERNAL_LOOKUP hint " +
-        "option 'cache_max_bytes'.")
+        "option 'cache_max_bytes'. While a request is read, the rows that it adds to the cache " +
+        "are buffered first, up to this size again, so a partition can briefly hold up to twice " +
+        "this size.")
       .version("4.4.0")
       .bytesConf(ByteUnit.BYTE)
-      .checkValue(_ > 0, "External lookup join cache max bytes must be positive")
+      .checkValue(_ > 0, errorClass = "POSITIVE_VALUE", parameters = _ => Map.empty)
       .createWithDefaultString("16m")
 
-  val JOIN_EXTERNAL_LOOKUP_CACHE_TTL =
-    buildConf("spark.sql.join.externalLookup.cache.ttl")
+  val JOIN_EXTERNAL_LOOKUP_CACHE_TTL = {
+    val builder = buildConf("spark.sql.join.externalLookup.cache.ttl")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .doc("Time-to-live of a cached external lookup join result, such as 30s or 10m, counted " +
         "from when the result is cached, not from its last use. A number without a unit is in " +
         "milliseconds. A value of 0 disables expiration. It can be overridden per join with the " +
-        "EXTERNAL_LOOKUP hint option 'cache_ttl'.")
+        "EXTERNAL_LOOKUP hint option 'cache_ttl'. A value with a unit must be a whole number " +
+        "of milliseconds, so 250us is rejected.")
       .version("4.4.0")
-      .timeConf(TimeUnit.MILLISECONDS)
-      .checkValue(_ >= 0, "External lookup join cache TTL must be non-negative")
+    // A millisecond time configuration drops a part below a millisecond, so 250us would read as 0,
+    // which turns expiry off. The value is checked as it was written, as the hint option is.
+    val millis = builder.timeConf(TimeUnit.MILLISECONDS)
+    new TypedConfigBuilder[Long](builder, { value =>
+      val parsed = millis.converter(value)
+      if (!isWholeMillis(value)) {
+        throw new SparkIllegalArgumentException(
+          errorClass = "INVALID_CONF_VALUE.WHOLE_MILLISECONDS",
+          messageParameters = Map("confName" -> builder.key, "confValue" -> value))
+      }
+      parsed
+    }, millis.stringConverter)
+      .checkValue(_ >= 0, errorClass = "MUST_BE_NON_NEGATIVE", parameters = _ => Map.empty)
       .createWithDefault(0L)
+  }
+
+  /**
+   * Whether the time string `value` is a whole number of milliseconds, as a bare number is. It
+   * expects a value that the time parser accepts. The finest unit of JavaUtils.timeStringAs is a
+   * microsecond, so the microsecond count of a `us` value is exact, and a coarser unit is always
+   * whole. A nanosecond count would saturate at Long.MaxValue for 10000000000000001us and hide
+   * its remainder.
+   */
+  private[sql] def isWholeMillis(value: String): Boolean = {
+    import org.apache.spark.network.util.JavaUtils.timeStringAs
+    !value.exists(_.isLetter) || timeStringAs(value.trim, TimeUnit.MICROSECONDS) ==
+      TimeUnit.MILLISECONDS.toMicros(timeStringAs(value.trim, TimeUnit.MILLISECONDS))
+  }
 
   val INTERRUPT_ON_CANCEL = buildConf("spark.sql.execution.interruptOnCancel")
     .doc("When true, all running tasks will be interrupted if one cancels a query.")
@@ -3190,6 +3226,17 @@ object SQLConf {
         "for DSv2 data sources in V2ScanRelationPushdown optimization rule.")
       .booleanConf
       .createWithDefault(Utils.isTesting)
+
+  val DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION =
+    buildConf("spark.sql.optimizer.datasourceV2JoinPushdown.validation.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .version("4.5.0")
+      .doc("When true, Spark validates pushed-down JDBC joins if the dialect provides a " +
+        "zero-row query, and runs the join itself if validation throws an error. SQL Server " +
+        "joins with a nonempty prepareQuery are then not pushed down.")
+      .booleanConf
+      .createWithDefault(true)
 
   val LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE =
     buildConf("spark.sql.legacy.dataSource.pushDownDatetimeIgnoringTimeZone")
@@ -5000,7 +5047,7 @@ object SQLConf {
         "is stored in the ordinary input row. The checkpoint pins the value across restarts. " +
         "Existing checkpoints without this setting use false to preserve their " +
         "state schemas and pruning behavior.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(true)
@@ -8208,7 +8255,7 @@ object SQLConf {
         "join below a streaming Union, which plans one stateful join per Union child. This " +
         "flag restores the prior behavior: a streaming query restarted from a checkpoint " +
         "written before this flag existed reads it as true.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -8231,6 +8278,40 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
+
+  val CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION =
+    buildConf("spark.sql.optimizer.canPushStatefulLeftSemiJoinThroughStreamingUnion")
+      .internal()
+      .doc("Allow PushDownLeftSemiAntiJoin to push a stream-stream left semi join below a " +
+        "streaming Union of the user's plan, which plans one stateful join per Union child, " +
+        "as Spark 4.3 does. Each join then drops late rows of its Union child, and evicts its " +
+        "state, by that child's own watermark. A new query records false, and keeps one join, " +
+        "when the right input of such a join can give different rows in each copy that the " +
+        "joins would read, apart from the cases that Spark 4.3 also lets differ, such as a " +
+        "limit, a sample or an order-dependent aggregate, which record true, or when a Union " +
+        "input holds a stream-stream inner, left outer, right outer or full outer join, or a " +
+        "static relation, also inside a subquery such as a LATERAL subquery, or a grouped " +
+        "streaming aggregation, " +
+        "including DISTINCT, while " +
+        s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key} is true, or when " +
+        s"${PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key} is true, which " +
+        "removes a Union input without data in a micro-batch, or when the query has a " +
+        "real-time trigger, or when the output watermark check of stream-stream joins " +
+        "(STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF), which the first micro-batch runs " +
+        "and which the query also runs on the plan that splits the join when it starts, " +
+        "rejects that plan; when that check rejects the single join too, the first " +
+        "micro-batch still fails. A split join that the watermark direction check of " +
+        "stream-stream joins (STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE) rejects " +
+        "does not keep one join: the query fails. A query restarted from a checkpoint that " +
+        "has a committed batch keeps the value that the checkpoint records, also with a " +
+        "real-time trigger. A streaming query " +
+        "restarted from a checkpoint written before this flag existed reads it as false and " +
+        "keeps the plan that " +
+        s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key} gives it.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
 
   object Deprecated {
     val MAPRED_REDUCE_TASKS = "mapred.reduce.tasks"
@@ -10322,6 +10403,28 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN =
+    buildConf("spark.sql.optimizer.rewriteNestedSubqueriesAgainstOwningPlan.enabled")
+      .internal()
+      .doc("When true, an EXISTS or IN subquery nested in the correlated condition of another " +
+        "predicate subquery is rewritten against the plan that produces the attributes it " +
+        "references, which is the plan of the subquery it is nested in when it references only " +
+        "that one. One that references both plans is left in the join condition, or rejected " +
+        "when it is correlated or contains a correlated subquery; the NOT IN rewrite can leave " +
+        "one in its anti-join condition; " +
+        "one whose result can be unknown is rejected where that result is observable and it " +
+        "would otherwise be rewritten against the plan of the subquery it is nested in; and " +
+        "some nested IN subqueries keep their two-valued answer. When false, as " +
+        "before SPARK-59351, the EXISTS, NOT EXISTS and IN rewrites rewrite every such subquery " +
+        "against the outer plan, which can fail with an internal error when it references the " +
+        "plan of the subquery it is nested in; the NOT IN rewrite leaves such subqueries in its " +
+        "anti-join condition; and a subquery carried into the condition of an existence join is " +
+        "left there.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val EXCLUDE_SUBQUERY_EXP_REFS_FROM_REMOVE_REDUNDANT_ALIASES =
     buildConf("spark.sql.optimizer.excludeSubqueryRefsFromRemoveRedundantAliases.enabled")
       .internal()
@@ -10438,6 +10541,23 @@ object SQLConf {
         "optimizer folds the argument into a constant, as it does for a one-row subquery such " +
         "as (SELECT 5). When false, any subquery in an argument of a CALL statement fails the " +
         "analysis.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_RUN_CALL_DURING_ANALYSIS =
+    buildConf("spark.sql.legacy.runCallDuringAnalysis")
+      .internal()
+      .doc("When true (legacy behavior), the analysis of a CALL statement invokes the procedure " +
+        "and replaces the CALL with its result, so the analysis of the statement runs the " +
+        "procedure, except for EXPLAIN and parse_sql ANALYZE. When false, a CALL runs when the " +
+        "statement executes, once per statement, except that EXECUTE IMMEDIATE ... INTO runs " +
+        "its CALL during analysis, and a Spark Connect SCHEMA or TREE_STRING request runs an " +
+        "unexecuted CALL to report its columns. With either value, EXPLAIN does not run a " +
+        "CALL, except that a Spark Connect EXPLAIN of SQL with references whose root or a " +
+        "reference runs a command or SQL script runs the request with its CALLs, and a SQL " +
+        "script that a Spark Connect EXPLAIN runs runs a CALL that it assigns INTO variables.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -11568,6 +11688,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   override def optionalReferencesEnabled: Boolean = getConf(OPTIONAL_REFERENCES_ENABLED)
 
   def dataSourceV2JoinPushdown: Boolean = getConf(DATA_SOURCE_V2_JOIN_PUSHDOWN)
+
+  def dataSourceV2JoinPushdownValidation: Boolean =
+    getConf(DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION)
 
   def dynamicPartitionPruningEnabled: Boolean = getConf(DYNAMIC_PARTITION_PRUNING_ENABLED)
 

@@ -16,6 +16,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 8,
@@ -78,6 +79,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 6,
@@ -140,6 +142,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 9,
@@ -202,6 +205,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 9,
@@ -264,6 +268,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 6,
@@ -326,6 +331,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -388,6 +394,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 10,
@@ -450,6 +457,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 11,
@@ -512,6 +520,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 10,
@@ -574,6 +583,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 5,
@@ -636,6 +646,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -698,6 +709,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 5,
@@ -760,6 +772,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 5,
@@ -822,6 +835,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -884,6 +898,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -946,6 +961,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -1008,6 +1024,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 6,
@@ -1070,6 +1087,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -1132,6 +1150,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -1194,6 +1213,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 2,
@@ -1256,6 +1276,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 4,
@@ -1318,6 +1339,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 36,
@@ -1380,6 +1402,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -1442,6 +1465,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 5,
@@ -1504,6 +1528,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 6,
@@ -1566,6 +1591,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 5,
@@ -1628,6 +1654,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 5,
@@ -1690,6 +1717,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 4,
@@ -1752,6 +1780,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -1814,6 +1843,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 2,
@@ -1876,6 +1906,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 4,
@@ -1938,6 +1969,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 2,
@@ -2000,6 +2032,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 10,
@@ -2062,6 +2095,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 2,
@@ -2124,6 +2158,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -2186,6 +2221,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 2,
@@ -2248,6 +2284,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 1,
@@ -2310,6 +2347,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 2,
@@ -2372,6 +2410,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -2434,6 +2473,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 7,
@@ -2496,6 +2536,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 4,
@@ -2558,6 +2599,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 2,
@@ -2620,6 +2662,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 5,
@@ -2682,6 +2725,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 6,
@@ -2744,6 +2788,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -2806,6 +2851,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 4,
@@ -2868,6 +2914,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 5,
@@ -2930,6 +2977,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -2992,6 +3040,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,
@@ -3054,6 +3103,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 3,

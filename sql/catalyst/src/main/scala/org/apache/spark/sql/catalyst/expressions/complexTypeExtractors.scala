@@ -86,8 +86,9 @@ object ExtractValue {
    * `FileType.FIELDS` or of the OBJECT's attributes: `GetStructField.childSchema` unwraps it, so
    * evaluation and code generation handle it as a struct. Neither is pruned to the fields that are
    * read, so code that walks GetStructField chains and assumes or builds a struct child, such as
-   * schema pruning, nested column aliasing and star EXCEPT, needs a FileType case and a
-   * SqlObjectType case that keep the FILE or OBJECT whole.
+   * schema pruning and nested column aliasing, needs a FileType case and a SqlObjectType case that
+   * keep the FILE or OBJECT whole. Star EXCEPT rejects a field of a FILE, and rebuilds an OBJECT
+   * without the attribute.
    */
   def extractValue(
       child: Expression,
@@ -868,7 +869,15 @@ case class GetMapValue(child: Expression, key: Expression)
       "GetMapValue.child must be map type, but got " + other)
   }
 
-  override def inputTypes: Seq[AbstractDataType] = Seq(MapType, keyType)
+  // OBJECT keys get a common type, as in `element_at`.
+  override def inputTypes: Seq[AbstractDataType] = child.dataType match {
+    case MapType(kt, valueType, hasNull) if TypeUtils.hasObjectType(kt) =>
+      TypeCoercion.findTightestCommonType(kt, key.dataType) match {
+        case Some(dt) => Seq(MapType(dt, valueType, hasNull), dt)
+        case _ => Seq(MapType, kt)
+      }
+    case _ => Seq(MapType, keyType)
+  }
 
   override def toString: String = s"$child[$key]"
   override def sql: String = s"${child.sql}[${key.sql}]"

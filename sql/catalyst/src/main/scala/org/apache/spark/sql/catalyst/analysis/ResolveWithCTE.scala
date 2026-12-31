@@ -313,8 +313,7 @@ object ResolveWithCTE extends Rule[LogicalPlan] {
       case r: CTERelationRef if r.recursive && r.cteId == cteDefId =>
         // We mark the output of UnionLoopRef as nullable as it may become NULL in the following
         // iterations.
-        val ref =
-          UnionLoopRef(r.cteId, anchor.output.map(_.newInstance().withNullability(true)), false)
+        val ref = UnionLoopRef(r.cteId, UnionLoopRef.outputFor(anchor.output), false)
         columnNames.map(UnresolvedSubqueryColumnAliases(_, ref)).getOrElse(ref)
     }
   }

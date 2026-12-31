@@ -128,7 +128,9 @@ object CollationTypeCoercion extends SQLConfHelper {
    * Literal and Cast: wrap in a new Cast when the CHAR/VARCHAR constraint
    * changes so truncation, overflow, and padding stay on the original node.
    * Collation-only changes retarget with `copy(dataType)` and copy
-   * `USER_SPECIFIED_CAST` (truncation). Do not copy all tags: a stale
+   * `USER_SPECIFIED_CAST` (truncation), `FUNCTION_CAST`, which marks a type-name function cast
+   * such as `string(f)` as user-written, and `FileCastCoercion.ORIGINAL_CHILD`, which names the
+   * cast. Do not copy all tags: a stale
    * `COLLATION_CONTEXT_TAG` would reuse the pre-LCT collation. That keeps
    * a non-string Cast child non-string and therefore Default strength.
    */
@@ -141,7 +143,9 @@ object CollationTypeCoercion extends SQLConfHelper {
           expr match {
             case _: Literal =>
             case cast: Cast if cast.child.dataType == NullType =>
-            case _ => return expr
+            case subquery: SubqueryExpression => return changeTypeInSubquery(subquery, newType)
+            case _ =>
+              return Cast.toCommonType(expr, newDataType, Some(conf.sessionLocalTimeZone))
           }
         }
 
@@ -152,7 +156,16 @@ object CollationTypeCoercion extends SQLConfHelper {
           case cast: Cast if stringConstraintChanged(cast.dataType, newDataType) =>
             Cast(cast, newDataType, timeZoneId = Some(conf.sessionLocalTimeZone))
           case cast: Cast =>
-            Cast.copyUserCastTags(cast, cast.copy(dataType = newDataType))
+            // copyUserCastTags keeps the user-written marks (and OBJECT case sensitivity);
+            // FUNCTION_CAST and the file cast's original child are kept here.
+            val retargeted = Cast.copyUserCastTags(cast, cast.copy(dataType = newDataType))
+            if (cast.containsTag(Cast.FUNCTION_CAST)) {
+              retargeted.setTagValue(Cast.FUNCTION_CAST, ())
+            }
+            cast.getTagValue(FileCastCoercion.ORIGINAL_CHILD).foreach {
+              retargeted.setTagValue(FileCastCoercion.ORIGINAL_CHILD, _)
+            }
+            retargeted
           case subquery: SubqueryExpression =>
             changeTypeInSubquery(subquery, newType)
 
@@ -165,12 +178,10 @@ object CollationTypeCoercion extends SQLConfHelper {
   }
 
   /**
-   * True when `from` and `to` differ inside an OBJECT type at any depth of nesting.
-   * A cast without a tag, such as one that collation coercion adds, does not convert between
-   * distinct OBJECT types unless they differ only in field metadata and in values that become
-   * nullable, also nested ones, so collation coercion leaves non-literal / non-null-cast OBJECT
-   * operands unchanged. This includes a user CAST, although a retargeted copy of it would keep its
-   * user CAST tags.
+   * True when `from` and `to` differ inside an OBJECT type at any depth of nesting. A cast without
+   * a tag does not convert between such types, so collation coercion wraps an operand whose type
+   * changes, a user CAST included, in a cast from [[Cast.toCommonType]]. A literal and a cast of
+   * NULL change their type as for other types, and a subquery has its output changed.
    */
   private def objectTypeChanged(from: DataType, to: DataType): Boolean = (from, to) match {
     case (f: SqlObjectType, t: SqlObjectType) => f != t

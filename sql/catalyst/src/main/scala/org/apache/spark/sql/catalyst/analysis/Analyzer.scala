@@ -1985,9 +1985,19 @@ class Analyzer(
       case u @ Union(children, _, _)
           // if there are duplicate output columns, give them unique expr ids
           if (u.allChildrenCompatible &&
-          conf.getConf(SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION)) &&
-          children.exists(c => c.output.map(_.exprId).distinct.length < c.output.length) =>
+          (conf.getConf(SQLConf.ENFORCE_TYPE_COERCION_BEFORE_UNION_DEDUPLICATION) ||
+            // Such a union is only resolved without duplicates, see `requiresDistinctColumns`.
+            (!conf.unionIsResolvedWhenDuplicatesPerChildResolved && u.hasObjectColumn))) &&
+          children.exists(c => c.output.map(_.exprId).distinct.length < c.output.length) &&
+          // Type coercion comes first, also if it only changes the nullability in an OBJECT.
+          !(u.hasObjectColumn && u.needsNullabilityCasts) =>
         DeduplicateUnionChildOutput.deduplicateOutputPerChild(u)
+
+      // The casts give duplicate columns different expr ids, so add them before the parents are
+      // resolved.
+      case s: SetOperation if s.resolved && s.castsDuplicateColumn =>
+        val typeCoercion = if (conf.ansiEnabled) AnsiTypeCoercion else TypeCoercion
+        typeCoercion.WidenSetOperationTypes(s)
 
       // A special case for Generate, because the output of Generate should not be resolved by
       // ResolveReferences. Attributes in the output will be resolved by ResolveGenerate.
@@ -2632,9 +2642,9 @@ class Analyzer(
             // It's a builtin or temp function - no need for catalog lookup or caching
             f
           } else {
-            // `system.builtin.object` cannot be a persistent function, and the lookup below would
-            // reject the `system` catalog, so report the disabled type first.
-            if (nameParts.size == 3) functionResolution.checkObjectConstructorEnabled(nameParts)
+            // A system builtin cannot be persistent, and the lookup below would reject the
+            // `system` catalog, so report the disabled type first.
+            if (nameParts.size == 3) functionResolution.checkTypeBuiltinEnabled(nameParts)
 
             // Might be a persistent function - compute full name and check cache first
             val CatalogAndIdentifier(catalog, ident) =
@@ -2666,7 +2676,7 @@ class Analyzer(
                   throw QueryCompilationErrors.notAScalarFunctionError(nameParts.mkString("."), f)
 
                 case FunctionType.NotFound =>
-                  functionResolution.checkObjectConstructorEnabled(nameParts)
+                  functionResolution.checkTypeBuiltinEnabled(nameParts)
                   val searchPath =
                     functionResolution.sqlResolutionPathEntriesForAnalysis.map(_.quoted)
                   throw QueryCompilationErrors.unresolvedRoutineError(

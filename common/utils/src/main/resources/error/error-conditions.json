@@ -144,6 +144,12 @@
     ],
     "sqlState" : "22003"
   },
+  "ARROW_OBJECT_MARKER_ON_NON_STRUCT" : {
+    "message" : [
+      "The Arrow field <fieldName> is marked as an OBJECT, but its Arrow type is <arrowType> and not a struct."
+    ],
+    "sqlState" : "42000"
+  },
   "ARROW_SCHEMA_FIELD_COUNT_MISMATCH" : {
     "message" : [
       "Arrow schema mismatch: encoder has <encoderFieldCount> fields but Arrow data only has <arrowColumnCount> columns."
@@ -1949,6 +1955,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "CORRUPTED_CATALOG_PROCEDURE" : {
+    "message" : [
+      "Cannot load the catalog procedure '<identifier>' because its catalog information is corrupted."
+    ],
+    "sqlState" : "0A000"
+  },
   "COUNTER_DIFF_NEGATIVE_COUNTER_VALUE" : {
     "message" : [
       "A negative counter value <value> was provided to function <function>. Negative counter values are not allowed."
@@ -2263,7 +2275,7 @@
       },
       "INVALID_XML_SCHEMA" : {
         "message" : [
-          "Input schema <schema> must be a struct or a variant."
+          "Input schema <schema> must be a struct, an object or a variant."
         ]
       },
       "IN_SUBQUERY_DATA_TYPE_MISMATCH" : {
@@ -2314,6 +2326,21 @@
       "NULL_TYPE" : {
         "message" : [
           "Null typed values cannot be used as arguments of <functionName>."
+        ]
+      },
+      "OBJECT_ADD_FIELD_NOT_NULLABLE" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType> with ADD FIELDS, because the new attribute <attributeName> is NOT NULL. An attribute that ADD FIELDS adds is NULL, so it must be nullable. Remove NOT NULL from <attributeName>."
+        ]
+      },
+      "OBJECT_RENAME_DEGREE_MISMATCH" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType> with RENAME FIELDS, because the number of fields differs: <srcNum> and <targetNum>."
+        ]
+      },
+      "OBJECT_RENAME_NESTED_REORDER" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType> with RENAME FIELDS, because the nested OBJECT <objectPath> only has the attribute names of its source in another order. It is ambiguous whether to match them by position or by name. Keep the order of the nested attributes in the cast with RENAME FIELDS, and reorder them by name with another CAST."
         ]
       },
       "PARAMETER_CONSTRAINT_VIOLATION" : {
@@ -3082,6 +3109,12 @@
     ],
     "sqlState" : "42822"
   },
+  "EXTERNAL_LOOKUP_HINT_RELATION_NOT_FOUND" : {
+    "message" : [
+      "The `EXTERNAL_LOOKUP` hint cannot mark the relation(s) <relations>, which the top-level query does not read by that name."
+    ],
+    "sqlState" : "42P01"
+  },
   "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED" : {
     "message" : [
       "The join cannot be executed as an external lookup join:"
@@ -3120,6 +3153,11 @@
       "MISSING_JOIN_CONDITION" : {
         "message" : [
           "The join has no condition that compares the lookup side with the stream side."
+        ]
+      },
+      "NOT_ON_LOOKUP_SIDE" : {
+        "message" : [
+          "The `EXTERNAL_LOOKUP` hint must be on the lookup side, the right side of the join."
         ]
       },
       "NO_LOOKUP_CANDIDATE" : {
@@ -3407,6 +3445,12 @@
     ],
     "sqlState" : "42601"
   },
+  "FILE_TYPE_STORAGE_UNAVAILABLE" : {
+    "message" : [
+      "<method> is not available in this JVM, which has no storage for FILE values. It is available where Spark SQL runs, such as on the driver of a Spark application and in its UDFs."
+    ],
+    "sqlState" : "0A000"
+  },
   "FILE_TYPE_UNKNOWN_WRITE" : {
     "message" : [
       "Column(s) <colNames> contain a FILE without the EXTERNAL qualifier, which a table cannot store."
@@ -3445,6 +3489,39 @@
       }
     },
     "sqlState" : "0A000"
+  },
+  "FILE_TYPE_WRITE_ERROR" : {
+    "message" : [
+      "Cannot write the file of a FileRef to path <path>."
+    ],
+    "subClass" : {
+      "DESTINATION_EXISTS" : {
+        "message" : [
+          "A file already exists at the path, and the write leaves it unchanged."
+        ]
+      },
+      "FAILED_TO_WRITE_FILE" : {
+        "message" : [
+          "Cause: <cause>."
+        ]
+      },
+      "INVALID_DESTINATION_PATH" : {
+        "message" : [
+          "The path is not a valid destination path. Cause: <cause>."
+        ]
+      },
+      "INVALID_LOCAL_FILE" : {
+        "message" : [
+          "The local file <localFile> does not exist, is not a regular file, or cannot be read."
+        ]
+      },
+      "WRITE_UNAUTHORIZED" : {
+        "message" : [
+          "Not authorized to write the file."
+        ]
+      }
+    },
+    "sqlState" : "22KD1"
   },
   "FLATMAPGROUPSWITHSTATE_USER_FUNCTION_ERROR" : {
     "message" : [
@@ -4686,9 +4763,19 @@
       "The value '<confValue>' in the config \"<confName>\" is invalid."
     ],
     "subClass" : {
+      "MUST_BE_NON_NEGATIVE" : {
+        "message" : [
+          "The value must be greater than or equal to 0."
+        ]
+      },
       "OUT_OF_RANGE_OF_OPTIONS" : {
         "message" : [
           "It should be one of '<confOptions>'."
+        ]
+      },
+      "POSITIVE_VALUE" : {
+        "message" : [
+          "It must be positive."
         ]
       },
       "REQUIREMENT" : {
@@ -4704,6 +4791,11 @@
       "TYPE_MISMATCH" : {
         "message" : [
           "It should be a/an '<confType>' value."
+        ]
+      },
+      "WHOLE_MILLISECONDS" : {
+        "message" : [
+          "It must be a whole number of milliseconds, such as 500ms, 5s or 10m."
         ]
       }
     },
@@ -4957,33 +5049,42 @@
           "The option <option> must have the form key=value."
         ]
       },
-      "INVALID_OPTION_VALUE" : {
-        "message" : [
-          "The value of the option <option> must be <expected>."
-        ]
-      },
-      "NOT_ON_LOOKUP_SIDE" : {
-        "message" : [
-          "The hint must be placed on the right lookup side of the join."
-        ]
-      },
-      "RELATION_NOT_FOUND" : {
-        "message" : [
-          "Cannot find the relation(s) <relations> named by the hint. A string parameter that does not contain `=` is a relation name. Write a cache option as key=value, such as 'cache_enabled=false'."
-        ]
-      },
       "UNSUPPORTED_OPTION" : {
         "message" : [
           "The option <option> is not supported. Supported options are <supportedOptions>."
         ]
-      },
-      "UNSUPPORTED_PARAMETER" : {
-        "message" : [
-          "The hint accepts only relation names and string options, but got <parameter>."
-        ]
       }
     },
     "sqlState" : "42601"
+  },
+  "INVALID_EXTERNAL_LOOKUP_HINT_OPTION_VALUE" : {
+    "message" : [
+      "The value of the option <option> of the `EXTERNAL_LOOKUP` hint is invalid:"
+    ],
+    "subClass" : {
+      "BOOLEAN" : {
+        "message" : [
+          "It must be true or false."
+        ]
+      },
+      "DURATION" : {
+        "message" : [
+          "It must be a non-negative duration of whole milliseconds, such as 500ms, 5s or 10m."
+        ]
+      },
+      "SIZE" : {
+        "message" : [
+          "It must be a positive size, such as 64k, 16m or 1g."
+        ]
+      }
+    },
+    "sqlState" : "22023"
+  },
+  "INVALID_EXTERNAL_LOOKUP_HINT_PARAMETER" : {
+    "message" : [
+      "The `EXTERNAL_LOOKUP` hint accepts only relation names and string options, but got <parameter>."
+    ],
+    "sqlState" : "22023"
   },
   "INVALID_EXTERNAL_TYPE" : {
     "message" : [
@@ -6179,6 +6280,11 @@
       "ANALYZE_TABLE_UNEXPECTED_NOSCAN" : {
         "message" : [
           "ANALYZE TABLE(S) ... COMPUTE STATISTICS ... <ctx> must be either NOSCAN or empty."
+        ]
+      },
+      "CAST_MODIFIER_WITHOUT_OBJECT" : {
+        "message" : [
+          "<modifier> is only allowed in a cast to an OBJECT type, but the target type is <targetType>."
         ]
       },
       "COMMENT_ON_COLUMN_INCORRECT_IDENTIFIER" : {
@@ -8351,6 +8457,12 @@
     ],
     "sqlState" : "42939"
   },
+  "RESERVED_ROUTINE_CLASS" : {
+    "message" : [
+      "Cannot create a function with class name <className> because it is reserved for stored procedures."
+    ],
+    "sqlState" : "42939"
+  },
   "RESULT_ROWS_MISMATCH" : {
     "message" : [
       "External UDF output row count was <output_length>; expected <input_length>. An external UDF must produce exactly one row for each input row."
@@ -8361,6 +8473,13 @@
     "message" : [
       "Cannot create the <newRoutineType> <routineName> because a <existingRoutineType> of that name already exists.",
       "Choose a different name, drop or replace the existing <existingRoutineType>, or add the IF NOT EXISTS clause to tolerate a pre-existing <newRoutineType>."
+    ],
+    "sqlState" : "42723"
+  },
+  "ROUTINE_KIND_CONFLICT" : {
+    "message" : [
+      "Cannot create the <newRoutineType> <routineName> because a <existingRoutineType> of that name already exists.",
+      "Choose a different name, or drop the existing <existingRoutineType>."
     ],
     "sqlState" : "42723"
   },
@@ -9799,6 +9918,37 @@
     ],
     "sqlState" : "22000"
   },
+  "TO_FILE_AUTHORIZATION_ERROR" : {
+    "message" : [
+      "Cannot create a FILE value from a path. TRY_TO_FILE returns NULL instead."
+    ],
+    "subClass" : {
+      "READ_UNAUTHORIZED" : {
+        "message" : [
+          "The user is not authorized to read the file at path <path>."
+        ]
+      }
+    },
+    "sqlState" : "42501"
+  },
+  "TO_FILE_ERROR" : {
+    "message" : [
+      "Cannot create a FILE value from a path. TRY_TO_FILE returns NULL for a missing file, a directory and an invalid path."
+    ],
+    "subClass" : {
+      "FAILED_TO_READ_FILE" : {
+        "message" : [
+          "Failed to read the metadata of the file at path <path>. Cause: <cause>."
+        ]
+      },
+      "FILE_NOT_EXISTS" : {
+        "message" : [
+          "The file at path <path> does not exist."
+        ]
+      }
+    },
+    "sqlState" : "58030"
+  },
   "TRAILING_COMMA_IN_SELECT" : {
     "message" : [
       "Trailing comma detected in SELECT clause. Remove the trailing comma before the FROM clause."
@@ -10867,6 +11017,11 @@
           "The target JDBC server hosting table <tableName> does not support ALTER TABLE with multiple actions. Split the ALTER TABLE up into individual actions to avoid this error."
         ]
       },
+      "NESTED_CALL" : {
+        "message" : [
+          "A CALL cannot be used inside another query or DataFrame operation. Execute the CALL first, then use the returned DataFrame."
+        ]
+      },
       "OBJECT_LEVEL_COLLATIONS" : {
         "message" : [
           "Default collation for the specified object."
@@ -10905,6 +11060,11 @@
       "PARTITION_WITH_NESTED_COLUMN_IS_UNSUPPORTED" : {
         "message" : [
           "Invalid partitioning: <cols> is missing or is in a map or array."
+        ]
+      },
+      "PERSIST_UNEXECUTED_CALL" : {
+        "message" : [
+          "Cannot persist an unexecuted CALL. Execute the CALL first, then persist the returned DataFrame."
         ]
       },
       "PIPE_OPERATOR_AGGREGATE_UNSUPPORTED_CASE" : {
@@ -11537,6 +11697,16 @@
       "MUST_AGGREGATE_CORRELATED_SCALAR_SUBQUERY" : {
         "message" : [
           "Correlated scalar subqueries must be aggregated to return at most one row."
+        ]
+      },
+      "NESTED_IN_SUBQUERY_WITH_UNKNOWN_RESULT" : {
+        "message" : [
+          "The subquery <subqueryExpression> is nested in a correlated condition of another subquery, and its result can be unknown where it is not only tested for being true."
+        ]
+      },
+      "NESTED_SUBQUERY_REFERENCING_OUTER_AND_INNER_QUERY" : {
+        "message" : [
+          "The subquery <subqueryExpression> is nested in a correlated condition of another subquery, and references both the outer query and the subquery it is nested in."
         ]
       },
       "NON_CORRELATED_COLUMNS_IN_GROUP_BY" : {

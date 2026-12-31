@@ -30,10 +30,10 @@ import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharUtils, TypeUtils}
-import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{AbstractMapType, StringTypeWithCollation}
-import org.apache.spark.sql.types.{DataType, FileType, MapType, SqlObjectType, StringType,
+import org.apache.spark.sql.types.{DataType, FileType, MapType, StringType,
   StructType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -53,18 +53,7 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
             dataType.existsRecursively(_.isInstanceOf[FileType])) {
             throw QueryCompilationErrors.unsupportedFileTypeError()
           }
-          // Same for OBJECT: `fromJson` stays ungated so persisted OBJECT schemas stay readable.
-          if (!SQLConf.get.objectTypeEnabled &&
-            dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
-            throw DataTypeErrors.objectTypeNotEnabledError()
-          }
-          // `fromJson` also accepts OBJECT attributes that differ only in case.
-          dataType.existsRecursively {
-            case o: SqlObjectType =>
-              o.checkAttributeNames(SQLConf.get.caseSensitiveAnalysis)
-              false
-            case _ => false
-          }
+          TypeUtils.checkObjectTypes(dataType, SQLConf.get)
           if (!SQLConf.get.isUuidTypeEnabled && TypeUtils.containsUuid(dataType)) {
             throw QueryCompilationErrors.unsupportedUuidTypeError()
           }
@@ -148,7 +137,7 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
 
   def getDecimalParser(locale: Locale): String => java.math.BigDecimal = {
     if (locale == Locale.US) { // Special handling the default locale for backward compatibility
-      (s: String) => new java.math.BigDecimal(s.replaceAll(",", ""))
+      (s: String) => new java.math.BigDecimal(s.replace(",", ""))
     } else {
       val decimalFormat = new DecimalFormat("", new DecimalFormatSymbols(locale))
       decimalFormat.setParseBigDecimal(true)

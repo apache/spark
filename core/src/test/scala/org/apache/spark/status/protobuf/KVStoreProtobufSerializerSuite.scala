@@ -186,6 +186,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
         resultSerializationTime = 13L,
         memoryBytesSpilled = 14L,
         diskBytesSpilled = 15L,
+        diskSpillWriteTime = 101L,
         peakExecutionMemory = 16L,
         inputBytesRead = 17L,
         inputRecordsRead = 18L,
@@ -240,6 +241,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
       assert(result.resultSerializationTime == input.resultSerializationTime)
       assert(result.memoryBytesSpilled == input.memoryBytesSpilled)
       assert(result.diskBytesSpilled == input.diskBytesSpilled)
+      assert(result.diskSpillWriteTime == input.diskSpillWriteTime)
       assert(result.peakExecutionMemory == input.peakExecutionMemory)
       assert(result.inputBytesRead == input.inputBytesRead)
       assert(result.inputRecordsRead == input.inputRecordsRead)
@@ -288,6 +290,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
       shuffleWriteRecords = 12L,
       memoryBytesSpilled = 13L,
       diskBytesSpilled = 14L,
+      diskSpillWriteTime = 102L,
       isBlacklistedForStage = true,
       peakMemoryMetrics = peakMemoryMetrics,
       isExcludedForStage = false)
@@ -681,6 +684,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
         peakExecutionMemory = 14.1,
         memoryBytesSpilled = 15.1,
         diskBytesSpilled = 16.1,
+        diskSpillWriteTime = 103.5,
         bytesRead = 17.1,
         recordsRead = 18.1,
         bytesWritten = 19.1,
@@ -725,6 +729,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
       assert(result.peakExecutionMemory == input.peakExecutionMemory)
       assert(result.memoryBytesSpilled == input.memoryBytesSpilled)
       assert(result.diskBytesSpilled == input.diskBytesSpilled)
+      assert(result.diskSpillWriteTime == input.diskSpillWriteTime)
       assert(result.bytesRead == input.bytesRead)
       assert(result.recordsRead == input.recordsRead)
       assert(result.bytesWritten == input.bytesWritten)
@@ -1097,6 +1102,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
       resultSerializationTime = 7L,
       memoryBytesSpilled = 8L,
       diskBytesSpilled = 9L,
+      diskSpillWriteTime = 104L,
       peakExecutionMemory = 10L,
       inputMetrics = inputMetrics,
       outputMetrics = outputMetrics,
@@ -1163,6 +1169,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
       shuffleWriteRecords = 12L,
       memoryBytesSpilled = 13L,
       diskBytesSpilled = 14L,
+      diskSpillWriteTime = 105L,
       isBlacklistedForStage = true,
       peakMemoryMetrics = peakMemoryMetrics,
       isExcludedForStage = false)
@@ -1181,6 +1188,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
       shuffleWriteRecords = 112L,
       memoryBytesSpilled = 113L,
       diskBytesSpilled = 114L,
+      diskSpillWriteTime = 106L,
       isBlacklistedForStage = false,
       peakMemoryMetrics = peakMemoryMetrics,
       isExcludedForStage = true)
@@ -1245,6 +1253,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
       peakExecutionMemory = IndexedSeq(23.001D, 24.001D),
       memoryBytesSpilled = IndexedSeq(25.001D, 26.001D),
       diskBytesSpilled = IndexedSeq(27.001D, 28.001D),
+      diskSpillWriteTime = IndexedSeq(107.0D, 108.0D),
       inputMetrics = inputMetricDistributions,
       outputMetrics = outputMetricDistributions,
       shuffleReadMetrics = shuffleReadMetricDistributions,
@@ -1271,6 +1280,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
       shuffleWriteRecords = IndexedSeq(25.001D, 24.001D),
       memoryBytesSpilled = IndexedSeq(27.001D, 28.001D),
       diskBytesSpilled = IndexedSeq(29.001D, 30.001D),
+      diskSpillWriteTime = IndexedSeq(108.0D, 109.0D),
       peakMemoryMetrics = executorPeakMetricsDistributions
     )
     val info = new StageData(
@@ -1296,6 +1306,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
       resultSerializationTime = 15L,
       memoryBytesSpilled = 16L,
       diskBytesSpilled = 17L,
+      diskSpillWriteTime = 109L,
       peakExecutionMemory = 18L,
       inputBytes = 19L,
       inputRecords = 20L,
@@ -1378,6 +1389,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
     assert(result.info.resultSerializationTime == input.info.resultSerializationTime)
     assert(result.info.memoryBytesSpilled == input.info.memoryBytesSpilled)
     assert(result.info.diskBytesSpilled == input.info.diskBytesSpilled)
+    assert(result.info.diskSpillWriteTime == input.info.diskSpillWriteTime)
     assert(result.info.peakExecutionMemory == input.info.peakExecutionMemory)
     assert(result.info.inputBytes == input.info.inputBytes)
     assert(result.info.inputRecords == input.info.inputRecords)
@@ -1494,6 +1506,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
     assert(result.resultSerializationTime == expected.resultSerializationTime)
     assert(result.memoryBytesSpilled == expected.memoryBytesSpilled)
     assert(result.diskBytesSpilled == expected.diskBytesSpilled)
+    assert(result.diskSpillWriteTime == expected.diskSpillWriteTime)
     assert(result.peakExecutionMemory == expected.peakExecutionMemory)
     checkAnswer(result.inputMetrics, expected.inputMetrics)
     checkAnswer(result.outputMetrics, expected.outputMetrics)
@@ -1610,6 +1623,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
     assert(result.shuffleWriteRecords == expected.shuffleWriteRecords)
     assert(result.memoryBytesSpilled == expected.memoryBytesSpilled)
     assert(result.diskBytesSpilled == expected.diskBytesSpilled)
+    assert(result.diskSpillWriteTime == expected.diskSpillWriteTime)
     assert(result.isBlacklistedForStage == expected.isBlacklistedForStage)
     assert(result.isExcludedForStage == expected.isExcludedForStage)
     assert(result.peakMemoryMetrics.isDefined == expected.peakMemoryMetrics.isDefined)
@@ -1649,6 +1663,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
     assert(result.peakExecutionMemory == expected.peakExecutionMemory)
     assert(result.memoryBytesSpilled == expected.memoryBytesSpilled)
     assert(result.diskBytesSpilled == expected.diskBytesSpilled)
+    assert(result.diskSpillWriteTime == expected.diskSpillWriteTime)
 
     checkAnswer(result.inputMetrics, expected.inputMetrics)
     checkAnswer(result.outputMetrics, expected.outputMetrics)
@@ -1720,6 +1735,7 @@ class KVStoreProtobufSerializerSuite extends SparkFunSuite {
     assert(result.shuffleWriteRecords == expected.shuffleWriteRecords)
     assert(result.memoryBytesSpilled == expected.memoryBytesSpilled)
     assert(result.diskBytesSpilled == expected.diskBytesSpilled)
+    assert(result.diskSpillWriteTime == expected.diskSpillWriteTime)
     checkAnswer(result.peakMemoryMetrics, expected.peakMemoryMetrics)
   }
 

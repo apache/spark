@@ -288,7 +288,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     }
 
     val canWriteValue = canWrite(
-      tableName, value.dataType, attrTypeWithoutCharVarchar,
+      tableName, value.dataType, withNullableAttributes(attrTypeWithoutCharVarchar),
       byName = true, conf, addError, colPath, ansiStoreAssignmentCastCheck)
 
     if (canWriteValue) {
@@ -299,7 +299,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         case _: SqlObjectType => unwrapUDT(nullCheckedValue, attrTypeWithoutCharVarchar)
         case _ => nullCheckedValue
       }
-      val casted = cast(unwrapped, attrTypeWithoutCharVarchar, conf, colPath.quoted)
+      val casted = castNullChecked(unwrapped, attrTypeWithoutCharVarchar, conf, colPath)
       val exprWithStrLenCheck = if (!attrTypeHasCharVarchar ||
           !CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
         casted
@@ -922,7 +922,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     }
 
     val canWriteExpr = canWrite(
-      tableName, queryExpr.dataType, attrTypeWithoutCharVarchar,
+      tableName, queryExpr.dataType, withNullableAttributes(attrTypeWithoutCharVarchar),
       byName, conf, addError, colPath, ansiStoreAssignmentCastCheck)
 
     if (canWriteExpr) {
@@ -934,7 +934,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
           queryExpr
         } else {
           val udtUnwrapped = unwrapUDT(queryExpr, attrTypeWithoutCharVarchar)
-          val casted = cast(udtUnwrapped, attrTypeWithoutCharVarchar, conf, colPath.quoted)
+          val casted = castNullChecked(udtUnwrapped, attrTypeWithoutCharVarchar, conf, colPath)
           if (!attrTypeHasCharVarchar ||
               !CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
             casted
@@ -1042,6 +1042,35 @@ object TableOutputResolver extends SQLConfHelper with Logging {
   private def fieldType(dataType: DataType, ordinal: Int): DataType = dataType match {
     case StructLike(fields) if ordinal < fields.length => fields(ordinal).dataType
     case _ => NullType
+  }
+
+  /**
+   * The type to compare a value with: only an actual NULL in a NOT NULL attribute of an OBJECT
+   * fails, see `castNullChecked`. What is outside of an OBJECT keeps its nullability.
+   */
+  private def withNullableAttributes(dataType: DataType): DataType =
+    dataType.transformRecursively { case o: SqlObjectType => o.asNullable }
+
+  /**
+   * Casts a value to the type of its column. An OBJECT is cast as one value, and so is a VARIANT
+   * to a type that contains an OBJECT. So this also checks for a NULL in a NOT NULL attribute,
+   * under every store assignment policy, unless the types rule out such a NULL. What is outside of
+   * an OBJECT is not checked here.
+   */
+  private def castNullChecked(
+      expr: Expression,
+      expectedType: DataType,
+      conf: SQLConf,
+      colPath: Seq[String]): Expression = {
+    val direct = cast(expr, expectedType, conf, colPath.quoted)
+    val nullableType = withNullableAttributes(expectedType)
+    if (nullableType == expectedType ||
+        (direct.resolved && Cast.neverAddsNestedNull(expr.dataType, expectedType))) {
+      direct
+    } else {
+      val target = AssertNestedNotNull.withNullableFields(expectedType)
+      AssertNestedNotNull(cast(expr, nullableType, conf, colPath.quoted), target, colPath)
+    }
   }
 
   private def cast(

@@ -24,9 +24,10 @@ import org.apache.spark.{SparkConf, SparkEnv, SparkException, SparkThrowable, Ta
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{ExpectsInputTypes, Expression, UnaryExpression}
+import org.apache.spark.sql.catalyst.expressions.{
+  ExpectsInputTypes, Expression, ScalaUDF, SubqueryExpression, UnaryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{LOAD_FILE_CONTENT, TreePattern}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{LOAD_FILE_CONTENT, SCALA_UDF, TO_FILE, TreePattern}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AbstractDataType, BinaryType, DataType, FileType}
 import org.apache.spark.util.{SerializableConfiguration, Utils}
@@ -39,19 +40,17 @@ import org.apache.spark.util.{SerializableConfiguration, Utils}
  *
  * The expression reads when it is evaluated, in the tasks. It is marked expensive, as a UDF is,
  * so that the optimizer does not copy it into a filter that it pushes below a projection, which
- * would read each file twice. InjectRuntimeFilter rejects its `LOAD_FILE_CONTENT` tree pattern,
- * so a join gets no runtime filter, whose subquery would read the files again, from a side whose
- * filter, or join key in the join condition, reads a file. It is not foldable, so that the
- * optimizer never folds a read into a constant.
+ * would read each file twice. InjectRuntimeFilter rejects its `LOAD_FILE_CONTENT` tree pattern
+ * in the creation side's filters and join key, including a key computed by a projection. This
+ * prevents the bloom filter's subquery from reading the files again. It is not foldable, so that
+ * the optimizer never folds a read into a constant.
  *
  * A read is evaluated each time an operator evaluates the expression that holds it, as any
  * deterministic expression is. A read in a sort key or a join key is evaluated several times for
  * one row: by the shuffle that partitions the rows, by the sort and its comparisons, and by the
- * join, so each such row reads its file more than once. A join key that a projection below the
- * join computes with a read, and that no filter uses, still gets a runtime filter, whose subquery
- * reads the files of that side again. To read each file once, project the read into a column and
- * sort or join on that column after it is materialized, for example with `Dataset.localCheckpoint`,
- * or join on another key and read the file after the join.
+ * join, so each such row reads its file more than once. To read each file once, project the read
+ * into a column and sort or join on that column after it is materialized, for example with
+ * `Dataset.localCheckpoint`, or join on another key and read the file after the join.
  *
  * No planner reads a file while it analyzes, optimizes or explains a query: planner paths that
  * evaluate expressions on the driver check for reads first; see [[LoadFileContent.readsFile]].
@@ -88,7 +87,7 @@ case class LoadFileContent(
     child: Expression,
     failOnError: Boolean,
     hadoopConf: Option[Broadcast[SerializableConfiguration]] = None)
-  extends UnaryExpression with ExpectsInputTypes {
+  extends UnaryExpression with ExpectsInputTypes with FileStorageExpression {
 
   override def inputTypes: Seq[AbstractDataType] = Seq(FileType())
 
@@ -132,21 +131,14 @@ case class LoadFileContent(
   override protected def withNewChildInternal(newChild: Expression): LoadFileContent =
     copy(child = newChild)
 
+  override def withHadoopConf(conf: Broadcast[SerializableConfiguration]): LoadFileContent =
+    copy(hadoopConf = Some(conf))
+
   // The storage lives as long as the task that first reads, as an expression is copied for each
   // task, and is closed when that task completes. A storage created outside a task, for a read
   // that the driver evaluates while a query runs, is never closed. The maximum size is read there
   // too, so that it follows the configuration of the task.
-  @transient private lazy val storage: FileStorageInterface = {
-    if (hadoopConf.isEmpty && Utils.isTesting && TaskContext.get() != null) {
-      // The analyzer binds the configuration, so that a task never has to guess it.
-      throw SparkException.internalError("A task evaluates LoadFileContent without the Hadoop " +
-        "configuration of the session.")
-    }
-    val conf = hadoopConf.map(_.value.value).getOrElse(LoadFileContent.fallbackHadoopConf())
-    val fileStorage = FileStorageInterface.get(SQLConf.get, conf)
-    Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit](_ => fileStorage.close()))
-    fileStorage
-  }
+  @transient private lazy val storage: FileStorageInterface = LoadFileContent.createStorage(this)
 
   @transient private lazy val maxBytes: Long =
     SQLConf.get.getConf(SQLConf.FILE_TYPE_MAX_BYTES_TO_READ)
@@ -184,9 +176,10 @@ case class LoadFileContent(
 object LoadFileContent {
 
   /**
-   * Whether evaluating `e` reads a file. A planner that evaluates a deterministic expression on
-   * the driver while a query is analyzed, optimized or explained checks this first, so that no
-   * file is read there. What each does with such an expression:
+   * Whether evaluating `e` reads a file or its metadata, as a [[LoadFileContent]], a `TO_FILE`,
+   * or a resolved UDF whose arguments or result hold a FILE do. A planner that evaluates a
+   * deterministic expression on the driver while a query is analyzed, optimized or explained
+   * checks this first, so that no file is read there. What each does with such an expression:
    *  - Partition pruning of V1 and V2 file sources and of Hive tables, DSv2 partition
    *    predicates, metadata-only queries, `ConvertToLocalRelation` and outer join elimination
    *    leave the read to the tasks: the filter or projection stays where it is, and the query
@@ -202,14 +195,45 @@ object LoadFileContent {
    * applies the filter to partitions. The pattern check here includes subquery plans. A
    * maintainer who adds an evaluator on the driver adds it to this list.
    */
-  def readsFile(e: Expression): Boolean = e.containsPattern(LOAD_FILE_CONTENT)
+  def readsFile(e: Expression): Boolean = {
+    e.containsAnyPattern(LOAD_FILE_CONTENT, TO_FILE) || (e.containsPattern(SCALA_UDF) &&
+      (hasFileUdf(e) || e.collect { case subquery: SubqueryExpression => subquery.plan }
+        .exists(_.collectWithSubqueries { case plan => plan.expressions }.flatten
+          .exists(hasFileUdf))))
+  }
 
   /**
-   * Whether the expression itself reads a file, excluding any subquery plans. The pattern check
-   * settles the common case of no read without walking the expression.
+   * Whether the expression itself reads a file or its metadata, excluding any subquery plans. The
+   * pattern check settles the common case of no read without walking the expression.
    */
   def readsFileInExpression(e: Expression): Boolean =
-    readsFile(e) && e.exists(_.isInstanceOf[LoadFileContent])
+    e.containsAnyPattern(LOAD_FILE_CONTENT, SCALA_UDF, TO_FILE) && e.exists {
+      case _: FileStorageExpression => true
+      case udf: ScalaUDF if udf.resolved => ScalaUDF.holdsFile(udf)
+      case _ => false
+    }
+
+  private def hasFileUdf(e: Expression): Boolean = e.exists {
+    case udf: ScalaUDF if udf.resolved => ScalaUDF.holdsFile(udf)
+    case _ => false
+  }
+
+  /**
+   * The storage of `expr`, which lives as long as the task that first uses it, as an expression
+   * is copied for each task, and is closed when that task completes. A storage created outside a
+   * task, for an expression that the driver evaluates while a query runs, is never closed.
+   */
+  private[fileref] def createStorage(expr: FileStorageExpression): FileStorageInterface = {
+    if (expr.hadoopConf.isEmpty && Utils.isTesting && TaskContext.get() != null) {
+      // The analyzer binds the configuration, so that a task never has to guess it.
+      throw SparkException.internalError(s"A task evaluates ${expr.getClass.getSimpleName} " +
+        "without the Hadoop configuration of the session.")
+    }
+    val conf = expr.hadoopConf.map(_.value.value).getOrElse(fallbackHadoopConf())
+    val fileStorage = FileStorageInterface.get(SQLConf.get, conf)
+    Option(TaskContext.get()).foreach(_.addTaskCompletionListener[Unit](_ => fileStorage.close()))
+    fileStorage
+  }
 
   private def isDeterministicReadError(e: SparkThrowable with Throwable): Boolean = {
     e.getCondition match {
@@ -230,7 +254,7 @@ object LoadFileContent {
   // `InterruptedException` cause, so the interrupt flag of the thread counts too. It is read
   // without clearing it. Not every `InterruptedIOException` is an interrupt, such as a
   // `SocketTimeoutException`, so the type of the exception alone does not decide.
-  private def isInterrupt(e: Throwable): Boolean = {
+  private[fileref] def isInterrupt(e: Throwable): Boolean = {
     val context = TaskContext.get()
     val causes = Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(10)
     (context != null && context.isInterrupted()) || Thread.currentThread().isInterrupted ||
@@ -243,7 +267,7 @@ object LoadFileContent {
   // Used when no analyzer bound the Hadoop configuration of the session, as for an expression that
   // was built directly rather than by the analysis of a query. The reads of an analyzed plan on
   // the driver, such as the projection of a top-N collect, use the bound configuration.
-  private def fallbackHadoopConf(): Configuration = {
+  private[fileref] def fallbackHadoopConf(): Configuration = {
     val sparkConf = Option(SparkEnv.get).map(_.conf).getOrElse(new SparkConf(false))
     val conf = SparkHadoopUtil.get.newConfiguration(sparkConf)
     val hadoopPrefix = "spark.hadoop."

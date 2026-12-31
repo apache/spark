@@ -101,6 +101,21 @@ class ArrowFileReadWriteSuite extends SharedSparkSession {
     checkAnswer(df, df2)
   }
 
+  test("SPARK-63465: OBJECT columns") {
+    val path = new File(tempDataPath, "object.arrowfile").toPath
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val df = spark.range(3).selectExpr(
+        "object('id', id, 's', struct(object('a', id) AS o)) AS o",
+        "array(object('a', id), NULL) AS arr",
+        "map(id, if(id = 1, NULL, object('a', id))) AS m",
+        "struct(id AS a) AS s")
+      ArrowFileReadWrite.save(df, path)
+      val loaded = ArrowFileReadWrite.load(spark, path)
+      assert(loaded.schema === df.schema)
+      checkAnswer(loaded, df)
+    }
+  }
+
   test("empty dataframe") {
     val df = spark.range(0).withColumn("v", lit(1))
     assert(df.count() === 0)

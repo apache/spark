@@ -210,6 +210,20 @@ class CastWithAnsiOnSuite extends CastSuiteBase with QueryErrorsBase {
     }
   }
 
+  test("SPARK-62122: cast an overflowing compact decimal with negative scale to long") {
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      // 9.5E18, above Long.MaxValue.
+      checkErrorInExpression[SparkArithmeticException](
+        cast(Decimal(95L, 2, -17), LongType),
+        "CAST_OVERFLOW",
+        Map(
+          "value" -> "9.5E+18BD",
+          "sourceType" -> "\"DECIMAL(2,-17)\"",
+          "targetType" -> "\"BIGINT\"",
+          "ansiConfig" -> "\"spark.sql.ansi.enabled\""))
+    }
+  }
+
   test("ANSI mode: Throw exception on casting out-of-range value to decimal type") {
     checkExceptionInExpression[ArithmeticException](
       cast(Literal("134.12"), DecimalType(3, 2)), "cannot be represented")

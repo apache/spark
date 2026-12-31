@@ -155,9 +155,13 @@ CREATE FUNCTION obj_nn_null(x INT) RETURNS OBJECT<a INT NOT NULL>
 SELECT obj_nn_null(1), obj_nn_null(-1), obj_nn_null(-1).a;
 CREATE FUNCTION obj_nn_param(o OBJECT<a INT NOT NULL>) RETURNS OBJECT<a INT NOT NULL> RETURN o;
 SELECT obj_nn_param(object('a', 1)), obj_nn_param(NULL);
--- ASSERT ERROR: a value that can be NULL is not assigned to a NOT NULL attribute.
-CREATE FUNCTION obj_nn_bad(x INT) RETURNS OBJECT<a INT NOT NULL> RETURN object('a', x);
-SELECT obj_nn_param(object('a', n)) FROM testcat.obj_t;
+-- A value that can be NULL is assigned to a NOT NULL attribute.
+CREATE FUNCTION obj_nn_check(x INT) RETURNS OBJECT<a INT NOT NULL> RETURN object('a', x);
+SELECT id, obj_nn_check(n), obj_nn_param(object('a', n)) FROM testcat.obj_t
+  WHERE id <> 2 ORDER BY id;
+-- ASSERT ERROR: an actual NULL is not.
+SELECT obj_nn_check(n) FROM testcat.obj_t WHERE id = 2;
+SELECT obj_nn_param(object('a', n)) FROM testcat.obj_t WHERE id = 2;
 -- ASSERT: the type of the result does not follow the nullability of the argument.
 SELECT array(obj_one(1), obj_one(if(n > 0 OR 1 = 1, 5, NULL)), obj_one(nn), obj_one(n))
   FROM testcat.obj_t WHERE id = 1;
@@ -250,6 +254,7 @@ DROP FUNCTION obj_choose;
 DROP FUNCTION obj_nn;
 DROP FUNCTION obj_nn_null;
 DROP FUNCTION obj_nn_param;
+DROP FUNCTION obj_nn_check;
 DROP FUNCTION obj_case;
 DROP FUNCTION obj_two_cases;
 DROP FUNCTION obj_ansi;

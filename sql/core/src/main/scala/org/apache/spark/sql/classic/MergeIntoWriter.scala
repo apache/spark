@@ -49,7 +49,10 @@ class MergeIntoWriter[T] private[sql](table: String, ds: Dataset[T], on: Column)
 
   private val tableName = sparkSession.sessionState.sqlParser.parseMultipartIdentifier(table)
 
-  private val logicalPlan = df.queryExecution.logical
+  private val logicalPlan = df.logicalPlan match {
+    case result: CallResult => result
+    case _ => df.queryExecution.logical
+  }
 
   private[sql] val matchedActions = mutable.Buffer.empty[MergeAction]
   private[sql] val notMatchedActions = mutable.Buffer.empty[MergeAction]

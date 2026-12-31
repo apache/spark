@@ -25,11 +25,13 @@ from decimal import Decimal
 
 from pyspark.sql.streaming.state import GroupState, GroupStateTimeout
 from pyspark.sql.types import (
+    ArrayType,
     DecimalType,
     FileRef,
     FileType,
     LongType,
     Row,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -182,6 +184,30 @@ class GroupedApplyInPandasWithStateTestsMixin:
             finally:
                 q.stop()
                 shutil.rmtree(input_path, ignore_errors=True)
+
+    def test_apply_in_pandas_with_state_object_type(self):
+        obj = SqlObjectType([StructField("a", LongType()), StructField("b", StringType())])
+        output_type = StructType(
+            [
+                StructField("key", StringType()),
+                StructField("o", obj),
+                StructField("arr", ArrayType(obj)),
+            ]
+        )
+
+        def func(key, pdf_iter, state):
+            state.update((sum(len(pdf) for pdf in pdf_iter),))
+            value = {"a": state.get[0], "b": key[0]}
+            yield pd.DataFrame({"key": [key[0]], "o": [value], "arr": [[value]]})
+
+        def check_results(batch_df, _):
+            assert batch_df.schema == output_type
+            assert batch_df.sort("key").collect() == [
+                Row(key=key, o=Row(a=1, b=key), arr=[Row(a=1, b=key)]) for key in ("hello", "this")
+            ]
+
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            self._test_apply_in_pandas_with_state_basic(func, check_results, output_type)
 
     def test_apply_in_pandas_with_state_basic_no_state(self):
         def func(key, pdf_iter, state):

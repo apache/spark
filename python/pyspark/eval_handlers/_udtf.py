@@ -58,6 +58,7 @@ from pyspark.sql.types import (
     DataType,
     MapType,
     Row,
+    SqlObjectType,
     StructField,
     StructType,
     _create_row,
@@ -559,7 +560,7 @@ def build_null_checker(return_type: StructType) -> Optional[Callable[[Any], None
 
             return check_map
 
-        elif isinstance(data_type, StructType):
+        elif isinstance(data_type, (StructType, SqlObjectType)):
             field_checkers = [checker(f.dataType, result_column_index) for f in data_type]
             nullables = [f.nullable for f in data_type]
 

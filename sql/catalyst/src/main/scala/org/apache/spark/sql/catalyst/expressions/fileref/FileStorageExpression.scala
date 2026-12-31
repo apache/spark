@@ -14,15 +14,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+package org.apache.spark.sql.catalyst.expressions.fileref
 
-package org.apache.spark.sql.catalyst.plans.logical
+import org.apache.spark.broadcast.Broadcast
+import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.util.SerializableConfiguration
 
-/**
- * A logical plan node that requires execution during analysis.
- */
-trait ExecutableDuringAnalysis extends LogicalPlan {
-  /**
-   * Returns the logical plan node that should be used for EXPLAIN.
-   */
-  def stageForExplain(): LogicalPlan
+/** An expression that reads or writes files with the session's Hadoop configuration. */
+trait FileStorageExpression extends Expression {
+  def hadoopConf: Option[Broadcast[SerializableConfiguration]]
+  def withHadoopConf(conf: Broadcast[SerializableConfiguration]): Expression
 }

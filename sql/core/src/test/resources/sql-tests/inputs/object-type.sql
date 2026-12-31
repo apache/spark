@@ -293,15 +293,110 @@ SELECT CAST(object('a', 1) AS OBJECT<a BIGINT>);
 SELECT CAST(CAST(NULL AS OBJECT<a INT>) AS OBJECT<a BIGINT>);
 SELECT object('a', '1', 'O', object('b', 2.5)) :: OBJECT<A INT, o OBJECT<b STRING>>;
 SELECT typeof(CAST(array(object('a', 1)) AS ARRAY<OBJECT<a STRING>>));
--- ASSERT ERROR: other names, another order or number of attributes, or no cast of an attribute.
-SELECT CAST(object('a', 1) AS OBJECT<b INT>);
+-- Explicit CAST between OBJECT types with the same attribute names in another order.
 SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT>);
+SELECT CAST(object('first', 'Ada', 'o', object('x', '3', 'y', CAST(NULL AS STRING)))
+  AS OBJECT<o OBJECT<Y INT, x INT>, first STRING>);
+SELECT CAST(CAST(NULL AS OBJECT<a INT, b INT>) AS OBJECT<b INT, a INT>);
+-- ASSERT ERROR: other names or number of attributes, or no cast of an attribute.
+SELECT CAST(object('a', 1) AS OBJECT<b INT>);
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
 SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT>);
 SELECT CAST(object('a', true) AS OBJECT<a DATE>);
--- ASSERT ERROR: TRY_CAST between OBJECT types, and CAST between OBJECT and STRUCT.
-SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>);
+-- Explicit CAST between OBJECT and STRUCT: by position to a STRUCT, and by name to an OBJECT.
 SELECT CAST(object('a', 1) AS STRUCT<a INT>);
+SELECT CAST(object('a', '1', 'b', 2) AS STRUCT<b: INT, x: STRING>) AS s;
 SELECT CAST(named_struct('a', 1) AS OBJECT<a INT>);
+SELECT CAST(named_struct('a', '1', 'b', 2) AS OBJECT<b STRING, A INT>);
+SELECT CAST(CAST(NULL AS STRUCT<a: INT, b: INT>) AS OBJECT<b INT, a INT>);
+SELECT CAST(object('s', named_struct('x', '3', 'y', CAST(NULL AS STRING)), 'o', object('z', 4))
+  AS OBJECT<o STRUCT<a: STRING>, s OBJECT<y INT, x INT>>);
+SELECT typeof(CAST(array(named_struct('a', 1)) AS ARRAY<OBJECT<a STRING>>)),
+  typeof(CAST(map('k', object('a', 1)) AS MAP<STRING, STRUCT<x: STRING>>));
+-- ASSERT ERROR: other or repeated names, another number of fields, or no cast of a field.
+SELECT CAST(named_struct('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
+SELECT CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>);
+SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT>);
+SELECT CAST(named_struct('a', true) AS OBJECT<a DATE>);
+SELECT CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
+SELECT CAST(object('a', true) AS STRUCT<a: DATE>);
+-- ASSERT ERROR: implicit casts between OBJECT and STRUCT.
+SELECT coalesce(named_struct('a', 1), object('a', 1));
+-- TRY_CAST pairs attributes as CAST does, and a nullable attribute that does not convert is NULL.
+SELECT TRY_CAST(object('a', 1) AS OBJECT<a BIGINT>);
+SELECT TRY_CAST(object('a', 1) AS STRUCT<a: INT>);
+SELECT TRY_CAST(named_struct('a', 1) AS OBJECT<a INT>);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<b INT, a INT>);
+SELECT TRY_CAST(named_struct('a', 'x', 'b', '2') AS OBJECT<b INT, a INT>);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS STRUCT<b: INT, a: INT>) AS s;
+SELECT TRY_CAST(object('o', object('x', 'bad', 'y', '2'), 'l', array(object('z', 'bad')))
+  AS OBJECT<l ARRAY<OBJECT<z INT>>, o STRUCT<p: INT, q: INT>>);
+SELECT TRY_CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<a INT>);
+-- ASSERT: a NOT NULL attribute never is NULL, as in a STRUCT.
+SELECT TRY_CAST(object('a', 1000) AS OBJECT<a TINYINT NOT NULL>),
+  TRY_CAST(named_struct('a', 1000) AS STRUCT<a: TINYINT NOT NULL>) AS s;
+-- ASSERT ERROR: a conversion that can return NULL into a NOT NULL attribute.
+SELECT TRY_CAST(object('a', '1') AS OBJECT<a INT NOT NULL>);
+SELECT TRY_CAST(named_struct('a', '1') AS STRUCT<a: INT NOT NULL>);
+-- ASSERT ERROR: other or repeated names, another number of fields, or no cast of an attribute.
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
+SELECT TRY_CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>);
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
+SELECT TRY_CAST(object('a', true) AS OBJECT<a DATE>);
+-- ADD FIELDS: the attributes that the source does not have are NULL, also in nested OBJECTs.
+SELECT CAST(object('a', '1', 'b', 2) AS OBJECT<x STRING, b INT, y INT, A INT> ADD FIELDS);
+SELECT CAST(named_struct('a', '1', 'b', 2) AS OBJECT<x STRING, b INT, y INT, A INT> ADD FIELDS);
+SELECT CAST(object('o', named_struct('x', '3'), 'l', array(object('z', 4)))
+  AS OBJECT<l ARRAY<OBJECT<w INT, z INT>>, n INT, o OBJECT<y INT, x INT>> ADD FIELDS);
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT> ADD FIELDS);
+SELECT CAST(object() AS OBJECT<a INT> ADD FIELDS);
+SELECT CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<b INT, a INT> ADD FIELDS);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<c INT, b INT, a INT> ADD FIELDS);
+-- ASSERT ERROR: a source attribute is missing in the target, repeated, or has no cast.
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<a INT, c INT, d INT> ADD FIELDS);
+SELECT CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT, c INT> ADD FIELDS);
+SELECT CAST(object('a', true) AS OBJECT<a DATE, b INT> ADD FIELDS);
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<a INT> ADD FIELDS);
+-- ASSERT ERROR: a new attribute is NOT NULL.
+SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT NOT NULL> ADD FIELDS);
+SELECT TRY_CAST(object('l', array(object('a', 1)))
+  AS OBJECT<l ARRAY<OBJECT<a INT, b INT NOT NULL>>> ADD FIELDS);
+-- ASSERT ERROR: ADD FIELDS needs an OBJECT as the target, and an OBJECT or STRUCT as the source.
+SELECT CAST(object('a', 1) AS STRUCT<a: INT, b: INT> ADD FIELDS);
+SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT, b INT>> ADD FIELDS);
+SELECT CAST(parse_json('{"a":1}') AS OBJECT<a INT, b INT> ADD FIELDS);
+-- ASSERT ERROR: the attributes need a type, and `::` has no modifier.
+SELECT CAST(object('a', 1) AS OBJECT<a, b> ADD FIELDS);
+SELECT object('a', 1) :: OBJECT<a INT, b INT> ADD FIELDS;
+-- RENAME FIELDS: the attributes are matched by position, also in nested OBJECTs.
+SELECT CAST(object('a', '1', 'b', 2) AS OBJECT<x INT, y STRING> RENAME FIELDS);
+SELECT CAST(object('a', '1', 'b', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
+SELECT CAST(struct('1', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
+SELECT CAST(named_struct('a', '1', 'a', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
+SELECT CAST(object('o', named_struct('x', '3', 'y', 4), 'l', array(object('z', 5)))
+  AS OBJECT<l OBJECT<y INT, z INT>, o ARRAY<OBJECT<w INT>>> RENAME FIELDS);
+SELECT CAST(object() AS OBJECT<> RENAME FIELDS);
+SELECT CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<b INT> RENAME FIELDS);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<b INT, a INT> RENAME FIELDS);
+-- ASSERT ERROR: another number of attributes, also in a nested OBJECT.
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<x INT> RENAME FIELDS);
+SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT> RENAME FIELDS);
+SELECT TRY_CAST(object('l', array(object('a', 1))) AS OBJECT<l ARRAY<OBJECT<a INT, b INT>>>
+  RENAME FIELDS);
+-- ASSERT ERROR: a nested OBJECT has the same names in another order.
+SELECT CAST(object('k', 1, 'l', array(object('lat', 1.5D, 'lon', 2.5D)))
+  AS OBJECT<key BIGINT, l ARRAY<OBJECT<lon DOUBLE, lat DOUBLE>>> RENAME FIELDS);
+-- ASSERT ERROR: no cast of an attribute, or a NULL into a NOT NULL attribute.
+SELECT CAST(object('a', true) AS OBJECT<b DATE> RENAME FIELDS);
+SELECT CAST(object('a', CAST(NULL AS INT)) AS OBJECT<b INT NOT NULL> RENAME FIELDS);
+-- ASSERT ERROR: RENAME FIELDS needs an OBJECT as the target, and an OBJECT or STRUCT as the source.
+SELECT CAST(object('a', 1) AS STRUCT<b: INT> RENAME FIELDS);
+SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<b INT>> RENAME FIELDS);
+SELECT CAST(parse_json('{"a":1}') AS OBJECT<b INT> RENAME FIELDS);
+-- ASSERT ERROR: a CAST has at most one modifier, and `::` has none.
+SELECT CAST(object('a', 1) AS OBJECT<b INT, c INT> ADD FIELDS RENAME FIELDS);
+SELECT CAST(object('a', 1) AS OBJECT<b INT, c INT> RENAME FIELDS ADD FIELDS);
+SELECT object('a', 1) :: OBJECT<b INT> RENAME FIELDS;
 
 -- Optimizer nullability changes on one side of an OBJECT equality keep the plan valid.
 SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))
@@ -341,6 +436,77 @@ SELECT lower(o.s), count(*) FROM (SELECT object('s', s COLLATE UTF8_LCASE) AS o
 SELECT o FROM object_groups GROUP BY o.a;
 -- ASSERT ERROR: a VARIANT attribute cannot be grouped.
 SELECT count(*) FROM (SELECT object('v', parse_json('1')) AS o) GROUP BY o;
+
+-- Set operations widen each attribute. It is nullable if it is nullable on either side.
+SELECT o, typeof(o) FROM (
+  SELECT object('a', 1, 'b', 2L) AS o UNION ALL SELECT object('a', 3L, 'b', NULL)) ORDER BY o;
+SELECT object('a', 1) AS o UNION SELECT object('a', 1L) UNION SELECT object('a', NULL);
+SELECT object('a', v) AS o FROM object_groups INTERSECT SELECT object('a', 1);
+SELECT object('a', 1) AS o INTERSECT ALL SELECT object('a', v) FROM object_groups;
+SELECT object('a', 1) AS o EXCEPT SELECT object('a', nullif(2L, 0L));
+SELECT object('a', v) AS o FROM object_groups EXCEPT ALL SELECT object('a', 1L);
+SELECT array(object('a', 1)) AS l, map('k', object('a', 1)) AS m, named_struct('o', object('a', 1)) AS s
+UNION ALL
+SELECT array(object('a', 2L)), map('k', object('a', NULL)), named_struct('o', object('a', 2L));
+SELECT typeof(o) FROM (SELECT object('A', 1) AS o UNION ALL SELECT object('a', 2L));
+WITH RECURSIVE r(o, n) AS (
+  SELECT object('a', 1), 1 UNION ALL
+  SELECT object('a', IF(o.a IS NULL, 7, NULL)), n + 1 FROM r WHERE n < 4) SELECT o FROM r;
+-- ASSERT ERROR: the names, order and number of the attributes must match.
+SELECT object('a', 1) UNION ALL SELECT object('b', 1);
+SELECT object('a', 1, 'b', 2) INTERSECT SELECT object('b', 2, 'a', 1);
+SELECT object('a', 1) EXCEPT SELECT object('a', 1, 'b', 2);
+-- ASSERT ERROR: an OBJECT is not converted to a STRUCT.
+SELECT object('a', 1) UNION ALL SELECT named_struct('a', 1);
+SET spark.sql.caseSensitive=true;
+-- ASSERT ERROR: the names differ in case.
+SELECT object('A', 1) UNION ALL SELECT object('a', 1);
+SET spark.sql.caseSensitive=false;
+
+-- Expressions with several values combine them attribute by attribute (SPARK-62177). lag and
+-- lead cast their default to the type of the input apart from nullability, and nullif keeps the
+-- type of its first argument.
+SELECT o, typeof(o) FROM (
+  SELECT IF(v = 1, object('a', v, 'b', 2L), object('a', 3L, 'b', NULL)) AS o FROM object_groups);
+SELECT CASE v WHEN 1 THEN object('a', v) WHEN 2 THEN NULL ELSE object('a', 1.5) END FROM object_groups;
+SELECT coalesce(object('a', 1), object('a', 2L)), nvl(NULL, object('a', NULL)),
+  nullif(object('a', 1), object('a', 1L)), nvl2(NULL, object('a', 1), object('a', 2.5));
+SELECT o, typeof(o) FROM VALUES (object('a', 1)), (object('a', 2L)), (object('a', NULL)), (NULL) AS t(o);
+SELECT array(object('a', 1), object('a', NULL), object('a', 2L)), map(1, object('a', 1), 2, object('a', 2L));
+SELECT map(object('a', 1), 'x', object('a', 2L), 'y');
+SELECT greatest(object('a', 1), object('a', 2L)), least(object('a', 1), object('a', 2L));
+SELECT object('a', v) IN (object('a', 1L), object('a', NULL)) FROM object_groups;
+SELECT object('a', v) IN (SELECT object('a', 1L)) FROM object_groups;
+SELECT lag(object('a', v), 1, object('a', 0L)) OVER (ORDER BY v) FROM object_groups;
+SELECT array_contains(array(object('a', 1)), object('a', 1L)),
+  array_position(array(object('a', 1)), object('a', 1L)),
+  array_append(array(object('a', 1)), object('a', NULL)),
+  array_insert(array(object('a', 1)), 1, object('a', 2L));
+SELECT concat(array(object('a', 1)), array(object('a', 2L))),
+  array_union(array(object('a', 1)), array(object('a', 1L), object('a', NULL))),
+  map_concat(map('k', object('a', 1)), map('l', object('a', 2L)));
+SELECT typeof(coalesce(array(object('a', 1)), array(object('a', 2L)))),
+  typeof(coalesce(named_struct('o', object('a', 1)), named_struct('o', object('a', 2L)))),
+  typeof(coalesce(object('o', object('a', 1)), object('o', object('a', 2L)))),
+  typeof(coalesce(object('A', 1), object('a', 2L)));
+-- count(DISTINCT) over an IF of two OBJECT values.
+SELECT count(DISTINCT IF(id > 1, object('a', id), object('a', 1L))) FROM range(4);
+-- The attribute is NOT NULL in only one of the values, or becomes it when the query is optimized.
+SELECT coalesce(object('a', v), object('a', length(o.s))) FROM object_groups WHERE v > 1;
+SELECT object('a', nullif(id, NULL)) FROM range(2);
+-- ASSERT ERROR: the names, order and number of the attributes must match.
+SELECT coalesce(object('a', 1), object('b', 1));
+SELECT IF(true, object('a', 1, 'b', 2), object('b', 2, 'a', 1));
+SELECT CASE WHEN true THEN object('a', 1) ELSE object('a', 1, 'b', 2) END;
+SELECT * FROM VALUES (object('a', 1)), (object('b', 1)) AS t(o);
+SELECT object('a', 1) IN (object('b', 1));
+SELECT array_append(array(object('a', 1)), object('b', 1));
+-- ASSERT ERROR: an OBJECT is not converted to a STRUCT.
+SELECT array(object('a', 1), named_struct('a', 1));
+SET spark.sql.caseSensitive=true;
+-- ASSERT ERROR: the names differ in case.
+SELECT coalesce(object('A', 1), object('a', 1));
+SET spark.sql.caseSensitive=false;
 
 -- PARTITION BY has the same groups as GROUP BY.
 SELECT o, v, count(*) OVER (PARTITION BY o), rank() OVER (PARTITION BY o ORDER BY v)
@@ -431,9 +597,78 @@ SELECT e.a FROM (SELECT array(object('a', 1), object('a', 2)) AS objs)
 SELECT transform(arr, x -> x.o.a), transform(arr, x -> x.o)
   FROM (SELECT array(named_struct('o', object('a', 1, 'b', 'x'))) AS arr);
 
--- ASSERT ERROR: a nested field of an OBJECT cannot be excluded, but the whole column can.
-SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o);
-SELECT * EXCEPT (o) FROM (SELECT 1 AS id, object('a', 1, 'b', 2) AS o);
+-- Star expansion returns the attributes in declaration order, as for a STRUCT (SPARK-63480).
+CREATE TEMPORARY VIEW object_star AS
+SELECT id, CASE WHEN id < 3 THEN object('b', id, 'a', 'x', 'n', object('y', id * 10, 'x', 'z')) END
+  AS o FROM VALUES (1), (2), (3) AS t(id);
+SELECT o.* FROM object_star ORDER BY b;
+SELECT id, object_star.o.n.*, o.* FROM object_star ORDER BY id;
+SELECT s.o.* FROM (SELECT named_struct('o', object('a', 1, 'b', named_struct('c', 2))) AS s);
+SELECT 1 AS id, o.* FROM (SELECT object() AS o);
+SELECT struct(o.*) AS s, coalesce(o.*) AS c FROM (SELECT object('a', 1, 'b', 2) AS o);
+-- ASSERT: the column names are those of the same query over a STRUCT.
+SELECT count(o.*), count(DISTINCT o.*) FROM object_star;
+SELECT count(o.*) FROM (SELECT named_struct('b', 1, 'a', 'x') AS o);
+SELECT o.b, count(*) FROM (SELECT o.* FROM object_star) AS o GROUP BY o.b ORDER BY o.b;
+SELECT o.* FROM (SELECT object('a', id % 2, 'b', 0) AS o FROM object_star)
+  GROUP BY o.a, o.b ORDER BY a;
+
+-- EXCEPT removes columns of the expansion, or attributes of an OBJECT, which stays an OBJECT.
+SELECT o.* EXCEPT (a, n) FROM object_star ORDER BY b;
+SELECT o.* EXCEPT (a, n.x) FROM object_star ORDER BY b;
+SELECT * EXCEPT (o) FROM object_star ORDER BY id;
+SELECT * EXCEPT (o.a) FROM object_star ORDER BY id;
+SELECT * EXCEPT (o.A, o.n.Y) FROM object_star ORDER BY id;
+SELECT typeof(o) FROM (SELECT * EXCEPT (o.b, o.n.y) FROM object_star) LIMIT 1;
+-- ASSERT: an OBJECT without attributes is left, and a NULL stays NULL.
+SELECT *, o IS NULL AS is_null, typeof(o) AS type
+  FROM (SELECT * EXCEPT (o.a, o.b, o.n) FROM object_star) ORDER BY id;
+SELECT * EXCEPT (s.o.a) FROM (SELECT named_struct('o', object('a', 1, 'b', 2), 'c', 3) AS s);
+SELECT * EXCEPT (o.s.a) FROM (SELECT object('s', named_struct('a', 1, 'b', 2), 'c', 3) AS o);
+-- ASSERT: the other attributes stay NOT NULL, so these casts are allowed.
+SELECT CAST(o AS OBJECT<b INT NOT NULL, n OBJECT<y INT NOT NULL> NOT NULL>)
+  FROM (SELECT * EXCEPT (o.a, o.n.x) FROM object_star) ORDER BY id;
+SELECT CAST(o AS OBJECT<s STRUCT<n: OBJECT<y INT NOT NULL> NOT NULL> NOT NULL>)
+  FROM (SELECT * EXCEPT (o.s.n.x)
+    FROM (SELECT object('s', named_struct('n', object('x', 1, 'y', 2))) AS o));
+-- ASSERT: a NULL STRUCT or OBJECT around the rebuilt OBJECT stays NULL.
+SELECT * EXCEPT (o.s.n.x), o.s.n IS NULL AS is_null
+  FROM (SELECT object('s', IF(id = 1, named_struct('n', object('x', 1, 'y', 2)), NULL)) AS o
+    FROM VALUES (1), (2) AS t(id)) ORDER BY is_null;
+SELECT * EXCEPT (s.o.a), s.o IS NULL AS is_null
+  FROM (SELECT IF(id = 1, named_struct('o', object('a', 1, 'b', 2)), NULL) AS s
+    FROM VALUES (1), (2) AS t(id)) ORDER BY is_null;
+SELECT * EXCEPT (rid, o.a, o.n.x) FROM VALUES (1), (2) AS l(id)
+  LEFT JOIN (SELECT 1 AS rid, object('a', 1, 'b', 2, 'n', object('x', 3, 'y', 4)) AS o)
+  ON id = rid ORDER BY id;
+SELECT id, o, o.n, o.n.y FROM VALUES (1), (2) AS l(id)
+  LEFT JOIN (SELECT * EXCEPT (o.a, o.n.x)
+    FROM (SELECT 1 AS rid, object('a', 1, 'b', 2, 'n', object('x', 3, 'y', 4)) AS o))
+  ON id = rid ORDER BY id;
+-- ASSERT: the generated column name shows the rebuilt value, as for a STRUCT.
+SELECT struct(* EXCEPT (o.a, o.n.x)) FROM object_star ORDER BY id;
+SELECT count(* EXCEPT (o.a, o.n.x)) FROM object_star;
+SELECT struct(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o);
+SELECT struct(* EXCEPT (o.n.x))
+  FROM (SELECT named_struct('n', named_struct('x', 1, 'y', 2)) AS o);
+-- ASSERT: the total of a ROLLUP is a NULL OBJECT.
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY ROLLUP (o)
+  ORDER BY o NULLS LAST;
+SELECT * EXCEPT (o.n.x) FROM (SELECT object('a', 1, 'n', object('x', 1, 'y', 2)) AS o)
+  GROUP BY ROLLUP (o) ORDER BY o NULLS LAST;
+
+-- ASSERT ERROR: the attribute does not exist, or is removed twice, or the value is not an OBJECT.
+SELECT o.* EXCEPT (missing) FROM object_star;
+SELECT * EXCEPT (o.missing) FROM object_star;
+SELECT * EXCEPT (o, o.a) FROM object_star;
+SELECT o.a.* FROM object_star;
+SELECT * EXCEPT (o.a) FROM (SELECT array(object('a', 1)) AS o);
+-- ASSERT ERROR: the error for an OBJECT rebuilt by * EXCEPT shows the rebuilt value.
+SELECT upper(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o);
+-- ASSERT ERROR: the rebuilt OBJECT needs the whole `o`, not only the attributes that are left.
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY o.b;
+
+DROP VIEW object_star;
 
 -- ASSERT ERROR: collection-wide field access is not supported on ARRAY<OBJECT>.
 SELECT array(object('a', 1)).a;
@@ -469,7 +704,7 @@ SELECT o.s = c
 SELECT arr[0].s = 'a', element_at(arr, 1).s = 'a', coalesce(arr[0], arr[0]).s = 'a'
   FROM (SELECT array(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE))) AS arr);
 
--- ASSERT ERROR: combining whole OBJECT values with different collations reports the operator mismatch.
+-- ASSERT: whole OBJECT values with different collations follow the precedence rules of STRING.
 SELECT coalesce(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)), object('s', 'x'));
 
 -- ASSERT: OBJECT casts to STRING like a STRUCT.
@@ -511,6 +746,53 @@ SELECT from_json('{', 'OBJECT<a INT>', map('mode', 'FAILFAST'));
 -- ASSERT ERROR: the corrupt record column must be a nullable STRING.
 SELECT from_json('{', 'OBJECT<a INT, _corrupt_record INT>');
 
+-- ASSERT: to_xml writes an OBJECT like a STRUCT, at any depth (SPARK-63481).
+SELECT to_xml(object('a', 1, 'b', 'x'));
+SELECT to_xml(object('_id', 7, '_VALUE', 'x'), map('rowTag', 'r'));
+SELECT to_xml(object(
+  'o', object('_id', 1, 'x', 2),
+  'a', array(object('x', 3), object('x', 4)),
+  'm', map('k', object('x', 5)),
+  's', named_struct('o', object('x', 6))), map('rowTag', 'r'));
+SELECT to_xml(object('e', object(), 'n', CAST(NULL AS OBJECT<x INT>)));
+SELECT to_xml(object());
+SELECT to_xml(CAST(NULL AS OBJECT<a INT>));
+SELECT to_xml(object('v', parse_json('{"a":1}')), map('singleVariantColumn', 'v'));
+
+-- ASSERT: from_xml reads an OBJECT by attribute name, at any depth.
+SELECT from_xml('<p><b>x</b><a>1</a><c>true</c></p>', 'OBJECT<a INT, b STRING>');
+SELECT from_xml('<p id="7">x</p>', 'OBJECT<_id INT, _VALUE STRING>');
+SELECT from_xml('<p><o id="1"><x>2</x></o><s><o><x>3</x></o></s></p>',
+  'OBJECT<o OBJECT<x INT, _id INT>, s STRUCT<o OBJECT<x INT>>>');
+SELECT from_xml('<p><o><a>1</a></o></p>', 'o OBJECT<a INT>');
+SELECT from_xml('<p><o><a>1</a></o><o><a>2</a></o></p>', 'o ARRAY<OBJECT<a INT>>');
+SELECT from_xml('<p><m><k><a>1</a></k></m></p>', 'm MAP<STRING, OBJECT<a INT>>');
+SELECT from_xml('<p><o/><n>x</n></p>', 'OBJECT<o OBJECT<a INT>, n OBJECT<_VALUE STRING>>');
+SELECT from_xml('<p><d>31/12/2026</d></p>', 'OBJECT<d DATE>', map('dateFormat', 'dd/MM/yyyy'));
+SELECT from_xml('<p><o><a>1</a><b>2</b></o><c>3</c></p>',
+  'OBJECT<o OBJECT<a INT, xs_any STRING>, xs_any STRING>');
+SELECT from_xml('<p><O><A>1</A></O></p>', 'OBJECT<o OBJECT<a INT>>');
+SELECT from_xml(CAST(NULL AS STRING), 'OBJECT<a INT>');
+SELECT typeof(from_xml(to_xml(object('a', 1)), 'OBJECT<a INT>'));
+-- ASSERT: the inferred schema stays a STRUCT.
+SELECT schema_of_xml('<p><o><a>1</a></o></p>');
+
+-- ASSERT: malformed input follows the parse mode, and the corrupt record column is filled.
+SELECT from_xml('<p><a>1</p>', 'OBJECT<a INT>');
+SELECT from_xml('<p><a>x</a></p>', 'OBJECT<a INT, _corrupt_record STRING>');
+SELECT from_xml('<p><a>1</a></p>', 'OBJECT<_corrupt_record STRING, a INT>');
+-- ASSERT ERROR: FAILFAST rejects malformed input.
+SELECT from_xml('<p><a>1</p>', 'OBJECT<a INT>', map('mode', 'FAILFAST'));
+-- ASSERT ERROR: the corrupt record column must be a nullable STRING.
+SELECT from_xml('<p/>', 'OBJECT<a INT, _corrupt_record INT>');
+-- ASSERT ERROR: the names differ only in case, or the schema is not a row.
+SELECT from_xml('<p/>', 'OBJECT<a INT, A INT>');
+SELECT from_xml('<p/>', 'ARRAY<OBJECT<a INT>>');
+-- ASSERT ERROR: the type is disabled.
+SET spark.sql.objectType.enabled=false;
+SELECT from_xml('<p><a>1</a></p>', 'OBJECT<a INT>');
+SET spark.sql.objectType.enabled=true;
+
 -- ASSERT ERROR: a STRING does not cast to an OBJECT.
 SELECT CAST('{"a":1}' AS OBJECT<a INT>);
 
@@ -526,8 +808,8 @@ CREATE TEMPORARY FUNCTION object_return_widen()
 SELECT object_return_widen();
 DROP TEMPORARY FUNCTION object_return_widen;
 
--- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, nullable, and STRUCT/OBJECT
--- return assignments are rejected.
+-- ASSERT ERROR: reordered, renamed, degree-mismatched, incompatible, and STRUCT/OBJECT return
+-- assignments are rejected.
 CREATE TEMPORARY FUNCTION object_return_reordered()
   RETURNS OBJECT<a INT, b STRING> RETURN object('b', 1, 'a', 'x');
 CREATE TEMPORARY FUNCTION object_return_renamed()
@@ -536,12 +818,17 @@ CREATE TEMPORARY FUNCTION object_return_degree()
   RETURNS OBJECT<a INT, b STRING> RETURN object('a', 1);
 CREATE TEMPORARY FUNCTION object_return_incompatible()
   RETURNS OBJECT<a INT> RETURN object('a', array(1));
-CREATE TEMPORARY FUNCTION object_return_nullable()
-  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
 CREATE TEMPORARY FUNCTION object_return_struct()
   RETURNS OBJECT<a INT> RETURN named_struct('a', 1);
 CREATE TEMPORARY FUNCTION struct_return_object()
   RETURNS STRUCT<a: INT> RETURN object('a', 1);
+
+-- A body that can return a NULL in a NOT NULL attribute is accepted.
+CREATE TEMPORARY FUNCTION object_return_nullable()
+  RETURNS OBJECT<a INT NOT NULL> RETURN object('a', CAST(NULL AS INT));
+-- ASSERT ERROR: a call fails for an actual NULL in a NOT NULL attribute.
+SELECT object_return_nullable();
+DROP TEMPORARY FUNCTION object_return_nullable;
 
 -- Function arguments and parameter defaults are assigned by the same rule.
 CREATE TEMPORARY FUNCTION object_param(
