@@ -29,7 +29,7 @@ import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, DataType}
 // the measure (as input argument).
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(expr) - this function is used and can only be used to calculate a measure defined in a metric view.",
+  usage = "_FUNC_(expr) - this function is used and can only be used to calculate a measure defined in a metric view. `agg` is a synonym for `measure`.",
   arguments = """
     Arguments:
       * expr - The measure defined in a metric view to calculate.
