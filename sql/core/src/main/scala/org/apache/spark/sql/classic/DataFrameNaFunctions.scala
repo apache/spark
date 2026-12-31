@@ -117,7 +117,7 @@ final class DataFrameNaFunctions private[sql](df: DataFrame)
       case _: String => StringType
     }
 
-    val output = df.queryExecution.analyzed.output
+    val output = df.resolvedPlan.output
     val projections = output.map { attr =>
       // Not `contains`, which also compares the letter case of the name.
       if (attrs.exists(_.semanticEquals(attr)) && (attr.dataType == targetColumnType ||
@@ -148,7 +148,7 @@ final class DataFrameNaFunctions private[sql](df: DataFrame)
       attr -> replaceValue
     })
 
-    val output = df.queryExecution.analyzed.output
+    val output = df.resolvedPlan.output
     val projections = output.map {
       attr => attrToValue.get(attr).map {
         case v: jl.Float => fillCol[Float](attr, v)
@@ -213,7 +213,7 @@ final class DataFrameNaFunctions private[sql](df: DataFrame)
   }
 
   private def outputAttributes: Seq[Attribute] = {
-    df.queryExecution.analyzed.output
+    df.resolvedPlan.output
   }
 
 

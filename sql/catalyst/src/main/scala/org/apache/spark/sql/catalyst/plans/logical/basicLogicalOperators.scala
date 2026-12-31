@@ -446,7 +446,20 @@ case class Filter(condition: Expression, child: LogicalPlan)
     copy(child = newChild)
 }
 
-abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends BinaryNode {
+/** An operator whose children have the same number of columns, with a common type for each. */
+trait SetOperationLike extends LogicalPlan {
+  /**
+   * Whether a column of the first child contains an OBJECT. The analyzer visits these operators
+   * many times, so it tests this flag before it compares the types of all columns for the casts
+   * that only OBJECTs need. It needs to be evaluated after `childrenResolved`.
+   */
+  lazy val hasObjectColumn: Boolean = children.headOption.exists { child =>
+    child.output.exists(_.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+  }
+}
+
+abstract class SetOperation(left: LogicalPlan, right: LogicalPlan)
+  extends BinaryNode with SetOperationLike {
 
   def duplicateResolved: Boolean = left.outputSet.intersect(right.outputSet).isEmpty
 
@@ -460,16 +473,38 @@ abstract class SetOperation(left: LogicalPlan, right: LogicalPlan) extends Binar
     })
   }
 
+  /**
+   * Whether type coercion has to cast a column that is several times in the output, because the
+   * nullability of OBJECT attributes differs. The cast replaces one attribute by several, so the
+   * analyzer adds it before it resolves the parents. This is not part of `resolved`: a rule that
+   * runs after type coercion can change the nullability of an attribute on one side only.
+   */
+  def castsDuplicateColumn: Boolean = hasObjectColumn &&
+      left.outputSet.size < left.output.size && {
+    val ids = left.output.map(_.exprId)
+    val duplicates = ids.diff(ids.distinct).toSet
+    left.output.zip(right.output).exists { case (l, r) =>
+      duplicates.contains(l.exprId) && Union.needsNullabilityCast(l.dataType, r.dataType)
+    }
+  }
+
   override lazy val resolved: Boolean =
     childrenResolved &&
       left.output.length == right.output.length &&
       left.output.zip(right.output).forall { case (l, r) =>
-        DataTypeUtils.sameType(l.dataType, r.dataType)
+        SetOperation.areTypesCompatible(l.dataType, r.dataType)
       } && duplicateResolved
 }
 
 object SetOperation {
   def unapply(p: SetOperation): Option[(LogicalPlan, LogicalPlan)] = Some((p.left, p.right))
+
+  /**
+   * Whether the columns of the two children can have these types. The nullability of OBJECT
+   * attributes can differ, see [[Union.areTypesCompatible]].
+   */
+  def areTypesCompatible(left: DataType, right: DataType): Boolean =
+    DataTypeUtils.sameTypeAsNullable(left, right)
 }
 
 case class Intersect(
@@ -560,6 +595,24 @@ object Union {
   def apply(left: LogicalPlan, right: LogicalPlan): Union = {
     Union (left :: right :: Nil)
   }
+
+  /**
+   * Whether the columns of two children can have these types. The nullability of OBJECT attributes
+   * can differ: the analyzer casts such columns to a common type, but the optimizer can make an
+   * attribute of only one child NOT NULL.
+   */
+  def areTypesCompatible(left: DataType, right: DataType): Boolean =
+    DataTypeUtils.equalsStructurallyAsNullable(left, right)
+
+  /**
+   * Whether two columns with compatible types need casts because the nullability of OBJECT
+   * attributes differs. The operator would be resolved without them, but the optimizer moves
+   * expressions into the children of a union, and these expressions were analyzed for a column of
+   * the common type.
+   */
+  def needsNullabilityCast(left: DataType, right: DataType): Boolean =
+    !DataType.equalsStructurally(left, right, ignoreNullability = true) &&
+      areTypesCompatible(left, right)
 
   // updating nullability to make all the children consistent
   def mergeChildOutputs(childOutputs: Seq[Seq[Attribute]]): Seq[Attribute] = {
@@ -725,8 +778,9 @@ object Union {
       }
     }
     widest.filter { wider =>
+      // `equalsIgnoreNullability` does not ignore the nullability of OBJECT attributes.
       DataType.equalsIgnoreNullability(
-        CharVarcharUtils.replaceCharVarcharWithString(wider), outputType)
+        CharVarcharUtils.replaceCharVarcharWithString(wider).asNullable, outputType.asNullable)
     }
   }
 
@@ -765,7 +819,7 @@ object Union {
  * the recursive CTE. One notable difference between two is that Union may have more than two
  * children while UnionLoop strictly has two (anchor and recursion).
  */
-abstract class UnionBase extends LogicalPlan {
+abstract class UnionBase extends SetOperationLike {
   override def output: Seq[Attribute] = {
     if (conf.getConf(SQLConf.LAZY_SET_OPERATOR_OUTPUT)) {
       lazyOutput
@@ -828,8 +882,15 @@ abstract class UnionBase extends LogicalPlan {
   def allChildrenCompatible: Boolean = childrenResolved && children.tail.forall { child =>
     child.output.length == children.head.output.length &&
       child.output.zip(children.head.output).forall {
-        case (l, r) => DataType.equalsStructurally(l.dataType, r.dataType, true)
+        case (l, r) => Union.areTypesCompatible(l.dataType, r.dataType)
       }
+  }
+
+  /** Whether columns of compatible children need casts, see [[Union.needsNullabilityCast]]. */
+  def needsNullabilityCasts: Boolean = children.tail.exists { child =>
+    child.output.zip(children.head.output).exists {
+      case (l, r) => Union.needsNullabilityCast(l.dataType, r.dataType)
+    }
   }
 }
 
@@ -938,6 +999,17 @@ case class Union(
   private def duplicatesResolvedPerBranch: Boolean =
     children.forall(child => child.outputSet.size == child.output.size)
 
+  /**
+   * Whether a child must not have the same attribute more than once in its output. With
+   * `unionIsResolvedWhenDuplicatesPerChildResolved` off, this is only so for a union with an
+   * OBJECT: it can need casts although the types are compatible, and a parent that is resolved
+   * before them would read one column for all duplicates. It does not depend on whether there are
+   * casts, as the optimizer can change the nullability of OBJECT attributes. It needs to be
+   * evaluated after `childrenResolved`.
+   */
+  def requiresDistinctColumns: Boolean =
+    conf.unionIsResolvedWhenDuplicatesPerChildResolved || hasObjectColumn
+
   def duplicatesResolvedBetweenBranches: Boolean = {
     children.map(_.outputSet.size).sum ==
       AttributeSet.fromAttributeSets(children.map(_.outputSet)).size
@@ -948,7 +1020,7 @@ case class Union(
     !(byName || allowMissingCol) &&
     childrenResolved &&
     allChildrenCompatible &&
-    (!conf.unionIsResolvedWhenDuplicatesPerChildResolved || duplicatesResolvedPerBranch)
+    (!requiresDistinctColumns || duplicatesResolvedPerBranch)
   }
 
   override protected def withNewChildrenInternal(newChildren: IndexedSeq[LogicalPlan]): Union =
@@ -3559,8 +3631,20 @@ object AsOfJoin extends PredicateHelper {
       } else if (isExactlyOneStringPair(leftType, rightType)) {
         stringComparisonCommonType(leftType, rightType).isDefined
       } else {
-        TypeCoercion.findWiderTypeForTwo(leftType, rightType).isDefined
+        haveSameObjects(leftType, rightType) &&
+          TypeCoercion.findWiderTypeForTwo(leftType, rightType).isDefined
       }
+    }
+
+    /** Whether the types agree in their OBJECTs, which the join does not cast to a common type. */
+    private def haveSameObjects(
+        left: DataType,
+        right: DataType): Boolean = (left, right) match {
+      case (_: SqlObjectType, _: SqlObjectType) => DataType.equalsIgnoreFieldMetadata(left, right)
+      case (ArrayType(l, _), ArrayType(r, _)) => haveSameObjects(l, r)
+      case (StructType(l), StructType(r)) =>
+        l.zip(r).forall { case (lf, rf) => haveSameObjects(lf.dataType, rf.dataType) }
+      case _ => true
     }
 
     /** True when either operand is a STRUCT or ARRAY. */
@@ -3622,7 +3706,7 @@ object AsOfJoin extends PredicateHelper {
     /** Tightest common type (ANSI-aware), the only widening a comparison does. */
     def tightestCommonType(left: DataType, right: DataType): Option[DataType] = {
       val coercion = if (SQLConf.get.ansiEnabled) AnsiTypeCoercion else TypeCoercion
-      coercion.findTightestCommonType(left, right)
+      coercion.findTightestCommonType(left, right).filter(_ => haveSameObjects(left, right))
     }
   }
 

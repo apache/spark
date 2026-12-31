@@ -43,12 +43,19 @@ abstract class V2CommandExec extends SparkPlan {
    */
   private lazy val result: Seq[InternalRow] = {
     val rows = run()
-    if (output.isEmpty && conf.getConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT)) {
+    if (output.isEmpty && !outputKnownOnlyAfterRun &&
+        conf.getConf(SQLConf.LEGACY_EMPTY_V2_WRITE_COMMAND_OUTPUT)) {
       Seq.empty
     } else {
       rows
     }
   }
+
+  /**
+   * Whether the columns of the command's rows are known only after `run()`, so that `output` is
+   * empty although the rows have columns, as for a CALL.
+   */
+  protected def outputKnownOnlyAfterRun: Boolean = false
 
   /**
    * The `execute()` method of all the physical command classes should reference `result`
