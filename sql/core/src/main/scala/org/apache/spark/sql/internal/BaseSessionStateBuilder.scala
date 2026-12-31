@@ -227,6 +227,7 @@ abstract class BaseSessionStateBuilder(
       }
 
       PreReadCheck +:
+      CheckExternalLookupJoin +:
       heavyChecks ++:
       singlePassCustomResolutionChecks
     }
