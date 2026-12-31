@@ -155,6 +155,22 @@ class GroupbyAggregateMixin:
             stats_pdf.reset_index(drop=True),
         )
 
+    def test_aggregate_string_sum(self):
+        pdf = pd.DataFrame(
+            {
+                "key": [1, 2, 1, 2, 2],
+                "text": ["0.5", "z", "0.5", None, "a"],
+                "value": [1, 2, 3, 4, 5],
+            }
+        )
+        psdf = ps.from_pandas(pdf)
+        for func in ["sum", {"text": ["sum", "count"], "value": "sum"}]:
+            with self.subTest(func=func):
+                self.assert_eq(
+                    psdf.groupby("key").agg(func).sort_index(),
+                    pdf.groupby("key").agg(func).sort_index(),
+                )
+
     def test_aggregate_func_str_list(self):
         # this is test for cases where only string or list is assigned
         pdf = pd.DataFrame(

@@ -130,6 +130,12 @@ def _drop_group_keys(pdf: pd.DataFrame, groupkey_names: List[str]) -> pd.DataFra
     return pdf_without_keys
 
 
+def _sum_strings(scol: Column) -> Column:
+    # collect_list alone does not preserve the input order after a shuffle.
+    ordered = F.array_sort(F.collect_list(F.struct(NATURAL_ORDER_COLUMN_NAME, scol.alias("value"))))
+    return F.concat_ws("", F.transform(ordered, lambda x: x.getField("value")))
+
+
 # to keep it the same as pandas
 NamedAgg = namedtuple("NamedAgg", ["column", "aggfunc"])
 
@@ -379,6 +385,9 @@ class GroupBy(Generic[FrameLike], metaclass=ABCMeta):
     ) -> InternalFrame:
         groupkey_names = [SPARK_INDEX_NAME_FORMAT(i) for i in range(len(groupkeys))]
         groupkey_scols = [s.spark.column.alias(name) for s, name in zip(groupkeys, groupkey_names)]
+        sdf = psdf._internal.spark_frame.select(
+            *groupkey_scols, *psdf._internal.data_spark_columns, NATURAL_ORDER_COLUMN_NAME
+        )
 
         multi_aggs = any(isinstance(v, list) for v in func.values())
         reordered = []
@@ -413,12 +422,15 @@ class GroupBy(Generic[FrameLike], metaclass=ABCMeta):
 
                 elif aggfunc == "size":
                     reordered.append(F.expr("count(1) as `{0}`".format(data_col)))
+                elif aggfunc == "sum" and isinstance(
+                    psdf._internal.spark_type_for(label), StringType
+                ):
+                    reordered.append(_sum_strings(scol_for(sdf, col_name)).alias(data_col))
                 else:
                     reordered.append(
                         F.expr("{1}(`{0}`) as `{2}`".format(col_name, aggfunc, data_col))
                     )
 
-        sdf = psdf._internal.spark_frame.select(groupkey_scols + psdf._internal.data_spark_columns)
         sdf = sdf.groupby(*groupkey_names).agg(*reordered)
 
         return InternalFrame(
@@ -3702,16 +3714,7 @@ class GroupBy(Generic[FrameLike], metaclass=ABCMeta):
                 if sfun.__name__ == "sum" and isinstance(
                     psdf._internal.spark_type_for(label), StringType
                 ):
-                    input_scol_name = psser._internal.data_spark_column_names[0]
-                    # Sort data with natural order column to ensure order of data
-                    sorted_array = F.array_sort(
-                        F.collect_list(F.struct(NATURAL_ORDER_COLUMN_NAME, input_scol))
-                    )
-
-                    # Using transform to extract strings
-                    output_scol = F.concat_ws(
-                        "", F.transform(sorted_array, lambda x: x.getField(input_scol_name))
-                    )
+                    output_scol = _sum_strings(input_scol)
                 else:
                     output_scol = sfun(input_scol)
 
