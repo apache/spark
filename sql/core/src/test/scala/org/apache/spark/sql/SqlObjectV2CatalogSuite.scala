@@ -163,6 +163,7 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
                  |  n OBJECT<p OBJECT<t TIMESTAMP>> DEFAULT object('P', object('T', $ts)),
                  |  s STRING DEFAULT CAST(object('t', $ts) AS STRING),
                  |  c OBJECT<t TIMESTAMP>,
+                 |  h OBJECT<c CHAR(3), t TIMESTAMP> DEFAULT object('c', 'a', 't', $ts),
                  |  r STRUCT<t: TIMESTAMP> DEFAULT named_struct('t', $ts),
                  |  CONSTRAINT k CHECK (
                  |    id = 1 OR CAST(c AS STRING) <> CAST(object('t', $ts) AS STRING))) USING foo
@@ -171,14 +172,42 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
         withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
           sql(s"INSERT INTO $t (id) VALUES (1)")
           checkAnswer(
-            sql(s"SELECT o.t = r.t, n.p.t = r.t, s = CAST(r AS STRING), c, " +
+            sql(s"SELECT o.t = r.t, n.p.t = r.t, s = CAST(r AS STRING), h.t = r.t, h.c, c, " +
               s"CAST(r AS STRING) FROM $t"),
-            Row(true, true, true, null, "{2020-01-01 08:00:00}"))
+            Row(true, true, true, true, "a  ", null, "{2020-01-01 08:00:00}"))
           val e = intercept[Exception] {
             sql(s"INSERT INTO $t (id, c) VALUES (2, object('t', TIMESTAMP'2020-01-01 08:00:00'))")
           }
           assert(e.getMessage.contains("CHECK_CONSTRAINT_VIOLATION"))
         }
+      }
+    }
+
+    test(s"SPARK-63486: generated columns with an OBJECT in $catalog") {
+      val t = s"$catalog.ns.t"
+      withTable(t) {
+        sql(s"""CREATE TABLE $t (
+               |  id INT,
+               |  c OBJECT<x CHAR(3)>,
+               |  k OBJECT<a INT> GENERATED ALWAYS AS (object('a', 1)),
+               |  g OBJECT<a INT> GENERATED ALWAYS AS (object('a', id)),
+               |  l ARRAY<OBJECT<a INT>> GENERATED ALWAYS AS (array(object('a', id))),
+               |  s STRING GENERATED ALWAYS AS (CAST(object('a', 1) AS STRING)),
+               |  b BOOLEAN GENERATED ALWAYS AS (c.x = 'a  ')) USING foo
+               |""".stripMargin)
+        sql(s"INSERT INTO $t (id, c) VALUES (1, object('x', 'a'))")
+        sql(s"INSERT INTO $t VALUES (2, object('x', 'b'), object('a', 1), object('a', 2), " +
+          "array(object('a', 2)), '{1}', false)")
+        checkAnswer(sql(s"SELECT * FROM $t"), Seq(
+          Row(1, Row("a  "), Row(1), Row(1), Seq(Row(1)), "{1}", true),
+          Row(2, Row("b  "), Row(1), Row(2), Seq(Row(2)), "{1}", false)))
+        Seq("k" -> "object('a', 2)", "g" -> "object('a', 1)", "l" -> "array(object('a', 1))")
+          .foreach { case (column, value) =>
+            val e = intercept[Exception] {
+              sql(s"INSERT INTO $t (id, c, $column) VALUES (3, NULL, $value)")
+            }
+            assert(e.getMessage.contains("CHECK_CONSTRAINT_VIOLATION"), column)
+          }
       }
     }
 

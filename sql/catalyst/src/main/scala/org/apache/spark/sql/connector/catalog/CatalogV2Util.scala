@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, Literal, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.plans.logical.{SerdeInfo, TableSpec}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{GeneratedColumn, IdentityColumn, ObjectTypeEncoding}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, IdentityColumn, ObjectTypeEncoding}
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns._
 import org.apache.spark.sql.connector.catalog.TableChange._
@@ -845,15 +845,8 @@ private[sql] object CatalogV2Util {
   private def extractCurrentDefault(
       default: ColumnDefaultValue,
       columnType: DataType): (String, Option[Expression]) = {
-    val expr = Option(default.getExpression).flatMap(V2ExpressionUtils.toCatalyst).flatMap {
-      // The V2 expression has a STRUCT for an OBJECT. Fields are matched by exact name. If that
-      // leaves a STRUCT, because the default has other upper or lower case names, use the SQL text.
-      case Literal(value, dataType) if hasObjectType(columnType) =>
-        val restored = ObjectTypeEncoding.restoreTypes(dataType, columnType)
-        Option.when(dataType == NullType || Cast.canAssignDefaultValue(restored, columnType))(
-          Literal(value, restored))
-      case other => Some(other)
-    }
+    val expr = Option(default.getExpression).flatMap(V2ExpressionUtils.toCatalyst)
+      .flatMap(restoreObjectTypes(_, columnType))
     val sql = Option(default.getSql).orElse(expr.map(_.sql)).getOrElse {
       throw SparkException.internalError(
         s"Can't generate SQL for $default. The connector expression couldn't be " +
@@ -916,6 +909,22 @@ private[sql] object CatalogV2Util {
     } else {
       col
     }
+  }
+
+  /**
+   * Returns the default or generation expression `expr` of a column of the type `columnType`, read
+   * from its V2 expression, which has a STRUCT for an OBJECT (see `objectsAsStructs` of
+   * `V2ExpressionBuilder`). Returns None if a STRUCT is left where the column has an OBJECT,
+   * because the names differ in upper and lower case. The SQL text must be used then.
+   */
+  def restoreObjectTypes(expr: Expression, columnType: DataType): Option[Expression] = expr match {
+    case Literal(value, dataType) if hasObjectType(columnType) =>
+      val restored = ObjectTypeEncoding.restoreTypes(dataType, columnType)
+      // The value of a CHAR or VARCHAR attribute is a STRING.
+      val expected = CharVarcharUtils.replaceCharVarcharWithString(columnType)
+      Option.when(dataType == NullType || Cast.canAssignDefaultValue(restored, expected))(
+        Literal(value, restored))
+    case other => Some(other)
   }
 
   /**

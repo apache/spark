@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.analysis.TableOutputResolver.DefaultValueFi
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, V2WriteCommand}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, StoredExpressionText}
+import org.apache.spark.sql.connector.catalog.CatalogV2Util
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.{SchemaAlignmentConfig, SupportsConfigurableSchemaAlignment}
@@ -55,9 +56,9 @@ private[sql] object WriteOutputResolution {
     // or schema metadata. Reuse the readers when SQL text needs the session fallback pass.
     val generationExpressions: Map[String, GeneratedColumn.ExpressionReader] = v2Write.table match {
       case r: DataSourceV2Relation if GeneratedColumn.supportsGeneratedColumnsOnWrite(r.table) =>
-        r.table.columns().flatMap { col =>
+        CatalogV2Util.restoreObjectTypes(r.table.columns()).flatMap { col =>
           GeneratedColumn.columnGenerationExpression(col).map { expr =>
-            col.name -> new GeneratedColumn.ExpressionReader(r, col.name, expr)
+            col.name -> new GeneratedColumn.ExpressionReader(r, col.name, col.dataType, expr)
           }
         }.toMap
       case _ => Map.empty

@@ -21,12 +21,12 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.plans.logical.{ColumnDefinition, LogicalPlan}
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
-import org.apache.spark.sql.connector.catalog.{Column, GenerationExpression, Identifier, Table,
-  TableCapability, TableCatalog, TableCatalogCapability}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, GenerationExpression,
+  Identifier, Table, TableCapability, TableCatalog, TableCatalogCapability}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{Metadata, MetadataBuilder, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, Metadata, MetadataBuilder, StructField, StructType}
 
 /**
  * This object contains utility methods and values for Generated Columns
@@ -148,10 +148,12 @@ object GeneratedColumn {
    * Reads a generation expression for both auto-fill and validation. Convert the modeled expression
    * once, falling back to SQL text when it is absent or cannot be converted, as defaults and CHECK
    * constraints do. Conversion is deferred so presence checks do not read either form.
+   * `colType` is the type of the column with its OBJECT types restored.
    */
   private[sql] class ExpressionReader(
       relation: DataSourceV2Relation,
       colName: String,
+      colType: DataType,
       genExpr: GenerationExpression) {
     // TODO: A generated column defined before Spark 4.4 on decimals whose common type needs more
     // than 38 digits may have stored the rounding cast comparison as its modeled expression, so it
@@ -160,6 +162,7 @@ object GeneratedColumn {
     private lazy val modeledExpression = Option(genExpr.getExpression).flatMap { expression =>
       SQLConf.withExistingConf(StoredExpressionText.fixedConf(SQLConf.get)) {
         V2ExpressionUtils.toCatalyst(expression)
+          .flatMap(CatalogV2Util.restoreObjectTypes(_, colType))
       }
     }
 
@@ -190,7 +193,8 @@ object GeneratedColumn {
         inSession: => E,
         input: Seq[Attribute],
         analyzer: LogicalPlan => LogicalPlan): E = {
-      val inputWithTypes = CharVarcharUtils.withCharVarcharTypes(input, relation.table.columns())
+      val inputWithTypes = CharVarcharUtils.withCharVarcharTypes(
+        input, CatalogV2Util.restoreObjectTypes(relation.table.columns()))
       if (modeledExpression.isEmpty) {
         StoredExpressionText.analyze(expr, inSession, inputWithTypes, analyzer)
       } else {
