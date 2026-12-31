@@ -390,7 +390,8 @@ class ExternalAppendOnlyMapSuite extends SparkFunSuite
       mixed.insertAll(Seq[(Any, String)](
         (1, "i"), (2, "j"), (3, "k"), (1L, "l"), (2L, "m"), (3L, "n")).iterator)
       val mixedEntries = mixed.iterator.toSeq
-      assert(mixedEntries.length === 6, s"distinct numeric key types merged on spill: $mixedEntries")
+      assert(mixedEntries.length === 6,
+        s"distinct numeric key types merged on spill: $mixedEntries")
     } finally {
       TaskContext.setTaskContext(null)
       sc.stop()
