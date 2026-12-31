@@ -26,8 +26,9 @@ import org.apache.spark.sql.types.{DataType, StructField}
 
 /**
  * A [[java.sql.Struct]] backed by a STRUCT or OBJECT value materialized by the Spark Connect
- * client. Attributes are converted to standard JDBC objects on access (nested ARRAY/MAP/STRUCT
- * become [[java.sql.Array]] / [[java.util.Map]] / [[java.sql.Struct]]).
+ * client. Attributes are converted to standard JDBC objects on access (nested ARRAY becomes
+ * [[java.sql.Array]], MAP becomes [[java.util.Map]], and STRUCT and OBJECT become
+ * [[java.sql.Struct]]).
  */
 private[jdbc] class SparkConnectStruct(
     row: Row,
