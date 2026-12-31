@@ -51,6 +51,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
 import org.apache.spark.sql.errors.DataTypeErrors.cannotMergeIncompatibleDataTypesError
@@ -338,6 +339,19 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
       }
     }
 
+    /**
+     * The type to cast a column to, for the common type `dataType`. The common type of OBJECTs has
+     * no field metadata. A cast for which `castMetadata` keeps the metadata of the column also
+     * keeps the metadata of its fields, such as the declared CHAR/VARCHAR type of an attribute.
+     */
+    private[analysis] def castTarget(column: Attribute, dataType: DataType): DataType = {
+      if (hasObject(dataType) && Union.areTypesCompatible(column.dataType, dataType)) {
+        DataTypeUtils.withFieldMetadataOf(dataType, column.dataType)
+      } else {
+        dataType
+      }
+    }
+
     /** Build new children with the widest types for each attribute among all the children */
     private def buildNewChildrenWithWiderTypes(
         plan: LogicalPlan,
@@ -399,7 +413,8 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
             if hasObject(dt) && DataType.equalsIgnoreFieldMetadata(e.dataType, dt) => e
         case (e, Some(dt)) if e.dataType != dt =>
           changed = true
-          Alias(Cast.toCommonType(e, dt, Some(conf.sessionLocalTimeZone)), e.name)(
+          Alias(
+            Cast.toCommonType(e, castTarget(e, dt), Some(conf.sessionLocalTimeZone)), e.name)(
             explicitMetadata = castMetadata(e, dt, isUnion))
         case (e, _) => e
       }
