@@ -50,8 +50,7 @@ trait SparkCharVarcharUtils {
     } else if (!SqlApiConf.get.charVarcharAsString && hasCharVarchar(dt)) {
       throw DataTypeErrors.charOrVarcharTypeAsStringUnsupportedError()
     } else {
-      // Unlike `replaceCharVarcharWithString`, this also replaces the attributes of an OBJECT.
-      DataType.replaceCharVarcharWithCollationPreservingString(dt)
+      replaceCharVarcharWithString(dt)
     }
   }
 
