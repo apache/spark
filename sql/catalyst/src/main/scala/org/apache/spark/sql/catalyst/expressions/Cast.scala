@@ -386,7 +386,15 @@ object Cast extends QueryErrorsBase {
   private[sql] val BY_VARIABLE_ASSIGNMENT = TreeNodeTag[Unit]("by_variable_assignment")
 
   /**
-   * Whether an assignment or a user CAST compares the attribute names of an OBJECT
+   * Marks the cast of a query's column to the type stored for the column of a view, which adapts
+   * the view to a changed query. It converts from and to an OBJECT as a user CAST does. It is not
+   * tagged as one, because a user CAST also truncates to the length of a CHAR or VARCHAR and takes
+   * the default collation.
+   */
+  private[sql] val BY_VIEW_SCHEMA = TreeNodeTag[Unit]("by_view_schema")
+
+  /**
+   * Whether an assignment, a user CAST or a view compares the attribute names of an OBJECT
    * case-sensitively. It records the setting that the cast was analyzed under: a plan that
    * contains the cast, e.g. the body of a view, must stay valid when the cast is checked again
    * under another setting.
@@ -395,8 +403,8 @@ object Cast extends QueryErrorsBase {
 
   /** The tags that decide whether a cast from or to an OBJECT is valid. */
   private def objectCastTags: Seq[TreeNodeTag[_]] = Seq(
-    BY_TABLE_INSERTION, BY_VARIABLE_ASSIGNMENT, USER_SPECIFIED_CAST, OBJECT_COMPARISON,
-    OBJECT_CASE_SENSITIVE)
+    BY_TABLE_INSERTION, BY_VARIABLE_ASSIGNMENT, BY_VIEW_SCHEMA, USER_SPECIFIED_CAST,
+    OBJECT_COMPARISON, OBJECT_CASE_SENSITIVE)
 
   /** Marks `cast` as an assignment, by `BY_TABLE_INSERTION` or `BY_VARIABLE_ASSIGNMENT`. */
   private[sql] def tagAssignment(cast: Cast, tag: TreeNodeTag[Unit], conf: SQLConf): Cast = {
@@ -406,10 +414,10 @@ object Cast extends QueryErrorsBase {
   }
 
   /**
-   * Records the case sensitivity for a user CAST or a DECLARE default. Both analyzers call this
-   * when they give the cast its time zone, and a cast between types with an OBJECT is not resolved
-   * before. The parser is too early: it parses a whole SQL script before the statements in it can
-   * change the setting.
+   * Records the case sensitivity for a user CAST, a DECLARE default or the column of a view. Both
+   * analyzers call this when they give the cast its time zone, and a cast between types with an
+   * OBJECT is not resolved before. The parser is too early: it parses a whole SQL script before the
+   * statements in it can change the setting.
    */
   private[sql] def recordCaseSensitivity(expr: Expression, conf: SQLConf): Unit = expr match {
     case cast: Cast if lacksCaseSensitivity(cast) =>
@@ -419,7 +427,8 @@ object Cast extends QueryErrorsBase {
 
   private def lacksCaseSensitivity(cast: Cast): Boolean =
     !cast.containsTag(OBJECT_CASE_SENSITIVE) &&
-      (cast.containsTag(USER_SPECIFIED_CAST) || cast.containsTag(BY_VARIABLE_ASSIGNMENT)) &&
+      (cast.containsTag(USER_SPECIFIED_CAST) || cast.containsTag(BY_VARIABLE_ASSIGNMENT) ||
+        cast.containsTag(BY_VIEW_SCHEMA)) &&
       cast.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
 
   /** Marks `to`, a rebuilt copy of `from`, as written by the user if `from` is. */
@@ -730,6 +739,7 @@ object Cast extends QueryErrorsBase {
    * STRUCT with these fields could be cast. An assignment needs them in the same order, too. Only a
    * user CAST, for which `byUser` is true, reorders the attributes by name, converts a STRUCT to an
    * OBJECT in the same way, and converts an OBJECT to a STRUCT by position, whatever the names are.
+   * The cast of a column to the type stored for a view ([[BY_VIEW_SCHEMA]]) counts as a user CAST.
    * With `addFields`, each OBJECT in `to` can have attributes that `from` does not have, if they
    * are nullable.
    */
@@ -771,6 +781,17 @@ object Cast extends QueryErrorsBase {
     canCast(from, to) ||
       (containsObject(from, to) && objectsMatch(from, to) && canCastAsStructs)
   }
+
+  /**
+   * Whether a view that only accepts up-casts can read a column of type `from` as `to`: the
+   * attributes of each OBJECT have the same names in the same order, and up-casts convert their
+   * values.
+   */
+  private[sql] def canUpCastForView(
+      from: DataType,
+      to: DataType,
+      caseSensitive: Boolean): Boolean =
+    canCastMatchingObjects(from, to, caseSensitive, byUser = false, canUpCast)
 
   private def containsObject(from: DataType, to: DataType): Boolean =
     Seq(from, to).exists(_.existsRecursively(_.isInstanceOf[SqlObjectType]))
@@ -1818,8 +1839,8 @@ case class Cast(
   }
 
   // Whether this cast compares the attribute names of an OBJECT case-sensitively. A cast without
-  // the tag, e.g. of a column default, had its names compared before, or is a user CAST or DECLARE
-  // default that is not resolved yet.
+  // the tag, e.g. of a column default, had its names compared before, or is a user CAST, a DECLARE
+  // default or the cast of a view's column that is not resolved yet.
   private def comparesCase: Boolean =
     getTagValue(Cast.OBJECT_CASE_SENSITIVE).getOrElse(false)
 
@@ -1923,7 +1944,7 @@ case class Cast(
     } else if (containsTag(Cast.BY_VARIABLE_ASSIGNMENT)) {
       Cast.canCastMatchingObjects(
         child.dataType, dataType, comparesCase, byUser = false, canCastFn)
-    } else if (containsTag(Cast.USER_SPECIFIED_CAST)) {
+    } else if (containsTag(Cast.USER_SPECIFIED_CAST) || containsTag(Cast.BY_VIEW_SCHEMA)) {
       renameNestedReorder.isEmpty && Cast.canCastMatchingObjects(
         childType, dataType, comparesCase, byUser = true, canCastFn, addsFields)
     } else if (containsTag(Cast.OBJECT_COMPARISON)) {
@@ -1982,9 +2003,9 @@ case class Cast(
   }
 
   // When this cast involves TimeZone, it's only resolved if the timeZoneId is set, and when it is
-  // a user CAST or a variable assignment, such as a DECLARE default, that can match the attributes
-  // of an OBJECT by name, only once its case sensitivity is recorded. Otherwise behave like
-  // Expression.resolved.
+  // a user CAST, a variable assignment, such as a DECLARE default, or the cast of a view's column,
+  // that can match the attributes of an OBJECT by name, only once its case sensitivity is recorded.
+  // Otherwise behave like Expression.resolved.
   // A canonicalized cast to a type with NOT NULL nested values, which carries CANONICALIZED_FROM,
   // skips these checks: it is resolved when its children and the cast it comes from are resolved.
   override lazy val resolved: Boolean = childrenResolved &&
@@ -2840,11 +2861,12 @@ case class Cast(
           castArray(from.asInstanceOf[ArrayType].elementType, array.elementType,
             array.containsNull)
         case map: MapType => castMap(from.asInstanceOf[MapType], map)
-        // OBJECT values are struct-shaped rows. Only a user CAST (SPARK-62168), an assignment
-        // (SPARK-62167), the comparison coercion (SPARK-62160) or a change of field metadata or
-        // nullability, also of nested values (SPARK-62183), casts between OBJECTs, and
-        // `checkInputDataTypes` checks that the attributes match by name, and that only a user CAST
-        // changes their order (SPARK-62169) or casts between STRUCT and OBJECT (SPARK-62170).
+        // OBJECT values are struct-shaped rows. Only a user CAST (SPARK-62168), the stored type of
+        // a view (SPARK-63484), an assignment (SPARK-62167), the comparison coercion (SPARK-62160)
+        // or a change of field metadata or nullability, also of nested values (SPARK-62183), casts
+        // between OBJECTs, and `checkInputDataTypes` checks that the attributes match by name, and
+        // that only a user CAST or a view changes their order (SPARK-62169) or casts between STRUCT
+        // and OBJECT (SPARK-62170).
         case StructLike(_) =>
           castStruct(
             Cast.toStructType(from), Cast.toStructType(to), Cast.sourceOrdinals(from, to))

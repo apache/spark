@@ -1274,6 +1274,9 @@ class SessionCatalog(
       case SchemaTypeEvolution => col
       case other => throw SparkException.internalError("Unexpected ViewSchemaMode")
     }
+    if (schemaMode != SchemaTypeEvolution) {
+      cast.setTagValue(Cast.BY_VIEW_SCHEMA, ())
+    }
     // TODO: views stored before SPARK-60876 can lack the CHAR/VARCHAR type of an outer column
     // returned by a subquery, and views stored before SPARK-62512 can lack the CHAR/VARCHAR type
     // of a column that has a comment in the CREATE VIEW column list. The stored metadata wins here
