@@ -945,7 +945,10 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
 
     // If this is a Hive serde table created by Spark 2.1 or higher versions, we should restore its
     // schema from table properties.
-    val maybeSchemaFromTableProps = getSchemaFromTableProperties(table)
+    // A Hive serde table cannot have an OBJECT, so a marker in the schema is only a copy that a
+    // Spark version without the type made from the metadata of another table's column.
+    val maybeSchemaFromTableProps =
+      readSchemaFromTableProperties(table)(ObjectTypeEncoding.removeMarkers)
     if (maybeSchemaFromTableProps.isDefined) {
       val schemaFromTableProps = maybeSchemaFromTableProps.get
       val partColumnNames = getPartitionColumnsFromTableProperties(table)
@@ -974,10 +977,14 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
     }
   }
 
-  private def getSchemaFromTableProperties(table: CatalogTable): Option[StructType] = {
+  private def getSchemaFromTableProperties(table: CatalogTable): Option[StructType] =
+    readSchemaFromTableProperties(table)(ObjectTypeEncoding.decode(_, table.identifier.nameParts))
+
+  private def readSchemaFromTableProperties(table: CatalogTable)(
+      convertStored: StructType => StructType): Option[StructType] = {
     CatalogTable.readLargeTableProp(table.properties, DATASOURCE_SCHEMA).map { schemaJson =>
       val parsed = DataType.fromJson(schemaJson).asInstanceOf[StructType]
-      CharVarcharUtils.getRawSchema(ObjectTypeEncoding.decode(parsed, table.identifier.nameParts))
+      CharVarcharUtils.getRawSchema(convertStored(parsed))
     }
   }
 

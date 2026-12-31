@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, MetadataBuilder, StructType}
 
 /** Tests for OBJECT columns of data source tables in the Hive metastore. */
 class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingleton {
@@ -142,6 +142,40 @@ class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingl
           insert("ORC")
           checkAnswer(spark.read.orc(dir.getCanonicalPath).select("o.a"), Row(1))
         }
+      }
+    }
+  }
+
+  test("SPARK-63483: a Hive SerDe table with copied OBJECT markers has STRUCT columns") {
+    val key = HiveExternalCatalog.DATASOURCE_SCHEMA
+    // The second path does not fit the type.
+    Seq("", "element").foreach { path =>
+      withTable("t", "t2") {
+        sql("CREATE TABLE t (Id INT, Obj STRUCT<A: INT>) STORED AS PARQUET")
+        sql("INSERT INTO t VALUES (1, named_struct('A', 2))")
+        val expected = spark.table("t").schema
+        assert(expected.map(_.name) === Seq("Id", "Obj"))
+        // What a Spark version without the OBJECT type stores for a CREATE TABLE AS SELECT.
+        val marked = StructType(storedSchema("t").map {
+          case f if f.name == "Obj" =>
+            f.copy(metadata = new MetadataBuilder().withMetadata(f.metadata)
+              .putStringArray(ObjectTypeEncoding.OBJECTS_METADATA_KEY, Array(path)).build())
+          case f => f
+        })
+        val table = catalog.getRawTable("default", "t")
+        catalog.client.alterTable(table.copy(
+          properties = table.properties.filterNot(_._1.startsWith(key)) + (key -> marked.json)))
+        spark.sessionState.catalog.invalidateAllCachedTables()
+        assert(storedSchema("t") === marked)
+        val loaded = catalog.getTable("default", "t")
+        assert(loaded.schema === expected)
+        assert(loaded.schemaPreservesCase)
+        assert(spark.table("t").schema === expected)
+        checkAnswer(sql("SELECT Id, Obj.A FROM t"), Row(1, 2))
+        // The marker is not copied again.
+        sql("CREATE TABLE t2 USING parquet AS SELECT * FROM t")
+        assert(spark.table("t2").schema.apply("Obj").dataType ===
+          new StructType().add("A", IntegerType))
       }
     }
   }
