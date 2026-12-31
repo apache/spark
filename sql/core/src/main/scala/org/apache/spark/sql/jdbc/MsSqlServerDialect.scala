@@ -83,8 +83,8 @@ private case class MsSqlServerDialect() extends JdbcDialect with NoLegacyJDBCErr
     override protected def predicateToIntSQL(input: String): String =
       "IIF(" + input + ", 1, 0)"
 
-    // IIF(p, 1, 0) turns an UNKNOWN p into 0, so a value that holds an IN with a predicate operand,
-    // such as the boolean literals in `(f IN (true, false)) <=> false`, is left to Spark.
+    // IIF(p, 1, 0) turns an UNKNOWN p into 0, so a value holding an IN with a predicate operand is
+    // left to Spark. TODO: render p as CASE WHEN p THEN 1 WHEN NOT (p) THEN 0 END to push these.
     override protected def inputToSQLNoBool(input: Expression): String = input match {
       case p: Predicate if booleanInAsBit && hasInWithPredicateOperand(p) => visitUnexpectedExpr(p)
       case _ => super.inputToSQLNoBool(input)

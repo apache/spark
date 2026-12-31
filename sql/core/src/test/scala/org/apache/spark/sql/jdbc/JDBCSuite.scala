@@ -1417,9 +1417,9 @@ class JDBCSuite extends SharedSparkSession {
       // IIF(p, 1, 0) turns an UNKNOWN p into 0, so other operands leave the IN to Spark.
       val gt =
         new Predicate(">", Array[V2Expression](FieldReference("a"), LiteralValue(5, IntegerType)))
-      assert(msSqlServer.compileExpression(in(gt, new AlwaysTrue)).isEmpty)
       val boolCast = new V2Cast(FieldReference("n"), IntegerType, BooleanType)
-      assert(msSqlServer.compileExpression(in(boolCast, new AlwaysTrue)).isEmpty)
+      Seq(in(gt, new AlwaysTrue), in(boolCast, new AlwaysTrue), in(f, new AlwaysTrue, gt))
+        .foreach(e => assert(msSqlServer.compileExpression(e).isEmpty, e))
       // So does a value that holds such an IN.
       Seq(bitIn, new Predicate("AND", Array[V2Expression](gt, bitIn))).foreach { value =>
         val nullSafeFalse = new Predicate("<=>", Array[V2Expression](value, new AlwaysFalse))
