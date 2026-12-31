@@ -23,9 +23,9 @@ import org.scalatest.Tag
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Expression, Literal}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, Cast, Expression, Literal}
 import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.logical.{BinBy, BinByOutputAliases, Join, JoinHint, LocalRelation, LogicalPlan, SubqueryAlias, UnresolvedBinBy}
+import org.apache.spark.sql.catalyst.plans.logical.{BinBy, BinByOutputAliases, Join, JoinHint, LocalRelation, LogicalPlan, Project, SubqueryAlias, UnresolvedBinBy}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -401,6 +401,62 @@ class ResolveBinBySuite extends AnalysisTest {
       (b.scaledDistributeColumns ++ b.appendedAttributes).map(_.exprId))
     assert(producedExprIds.distinct.size == producedExprIds.size,
       "produced BinBy attributes must have distinct exprIds across the two join sides")
+  }
+
+  // A BinBy over two copies of `value` of a new relation, so that it scales both copies.
+  private def resolveOverTwoCopies(aliases: BinByOutputAliases = BinByOutputAliases.empty) = {
+    val relation = LocalRelation(Seq(tsStart, tsEnd, value, label).map(_.newInstance()))
+    val Seq(start, end, v, _) = relation.output
+    ResolveBinBy.apply(unresolved(
+      child = Project(Seq(start, end, v, v), relation),
+      rangeStart = start,
+      rangeEnd = end,
+      distribute = Seq(v),
+      aliases = aliases)).asInstanceOf[BinBy]
+  }
+
+  private def producedExprIds(binBy: BinBy) =
+    (binBy.scaledDistributeColumns ++ binBy.appendedAttributes).map(_.exprId)
+
+  test("BinBy plans resolved apart have the same result, whatever the appended column names") {
+    val binBy = resolveOverTwoCopies()
+    val renamed = resolveOverTwoCopies(BinByOutputAliases(Some("ws"), Some("we"), Some("frac")))
+    assert(producedExprIds(binBy).intersect(producedExprIds(renamed)).isEmpty)
+    assert(binBy.sameResult(renamed))
+    // A BinBy over one copy is not the same result.
+    val oneCopy = binBy.child.asInstanceOf[Project].child.output.take(3)
+    val overOneCopy = ResolveBinBy.apply(unresolved(
+      child = Project(oneCopy, binBy.child.asInstanceOf[Project].child),
+      rangeStart = oneCopy(0),
+      rangeEnd = oneCopy(1),
+      distribute = Seq(oneCopy(2)))).asInstanceOf[BinBy]
+    assert(!binBy.sameResult(overOneCopy))
+  }
+
+  test("withNewProducedExprIds gives new ExprIds to every scaled and appended column") {
+    val binBy = resolveOverTwoCopies()
+    val renewed = binBy.withNewProducedExprIds()
+    assert(producedExprIds(renewed).intersect(producedExprIds(binBy)).isEmpty)
+    assert(producedExprIds(renewed).distinct.size == producedExprIds(renewed).size)
+    // Both copies are scaled, with the new ExprId of the scaled column.
+    assert(renewed.outputColumns.collect { case a: Alias => a.exprId } ==
+      Seq.fill(2)(renewed.scaledDistributeColumns.head.exprId))
+    // The child columns keep their ExprIds, and every name stays.
+    assert(renewed.outputColumns.collect { case a: Attribute => a } ==
+      binBy.outputColumns.collect { case a: Attribute => a })
+    assert(renewed.output.map(_.name) == binBy.output.map(_.name))
+    assert(renewed.sameResult(binBy))
+  }
+
+  test("withAddedChildColumns passes the added columns through before the appended columns") {
+    val binBy = resolveOverTwoCopies()
+    val added = AttributeReference("added", StringType)()
+    val newChild = Project(binBy.child.output :+ added, LocalRelation(added))
+    val withAdded = binBy.withAddedChildColumns(newChild)
+    assert(withAdded.child eq newChild)
+    assert(withAdded.outputColumns == binBy.outputColumns :+ added)
+    assert(withAdded.output ==
+      binBy.output.dropRight(3) ++ Seq(added) ++ binBy.appendedAttributes)
   }
 
   // `super.test` escapes the suite-wide flag-on wrapper; pin the flag off explicitly.
