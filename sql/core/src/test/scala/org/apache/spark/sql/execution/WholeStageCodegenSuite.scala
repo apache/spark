@@ -4125,6 +4125,25 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-60047: a projection of many CASE WHENs stays JIT-compilable") {
+    // Split, the branches of a CASE WHEN still leave up to eight calls in its own code
+    // (`CodeGenerator.SPLIT_CALLS_PER_GROUP`), and those of 90 columns alone take the projection's
+    // method past the limit. So the code of each CASE WHEN moves into a method too, leaving one
+    // call per column. `try_mod` is nullable, which makes the branches as long as a nullable
+    // column of a table does.
+    withTempView("t") {
+      spark.range(1000).selectExpr("try_mod(id, 20) AS v").createOrReplaceTempView("t")
+      def query: DataFrame = sql((0 until 90).map(i => s"${caseWhenOverV(14, 100 * i)} AS c$i")
+        .mkString("SELECT ", ", ", " FROM t"))
+      val blocksOnly =
+        caseWhenBlocksOnly(query).map(CodeGenerator.compile(_)._2.maxMethodCodeSize).max
+      assert(blocksOnly > CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+      assert(movesIntoMethod(query, "CaseWhen"))
+      assert(maxStageMethodSize(query) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+      checkAnswer(query, withoutWholeStage(query))
+    }
+  }
+
   test("SPARK-60047: a copy of an OR moves only where it is past the limit, whichever comes " +
       "first") {
     // The projection below the join is generated first, into a method of its own, which its OR
