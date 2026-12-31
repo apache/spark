@@ -150,7 +150,7 @@ case class XmlFileFormat() extends TextBasedFileFormat with DataSourceRegister {
 
     case _: AtomicType => true
 
-    case st: StructType => st.forall { f => supportDataType(f.dataType) }
+    case StructLike(fields) => fields.forall { f => supportDataType(f.dataType) }
 
     case ArrayType(elementType, _) => supportDataType(elementType)
 
