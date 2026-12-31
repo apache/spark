@@ -21,7 +21,9 @@ import decimal
 import pandas as pd
 
 from pyspark import pandas as ps
+from pyspark.pandas.spark.utils import as_nullable_spark_type, force_decimal_precision_scale
 from pyspark.pandas.tests.data_type_ops.testing_utils import OpsTestBase
+from pyspark.sql.types import SqlObjectType
 from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
@@ -101,6 +103,28 @@ class ComplexOpsTestsMixin:
             "that_struct": ps.Index([("a", 2)]).to_series().reset_index(drop=True),
         }
         return ps.concat([psser.rename(name) for name, psser in pssers.items()], axis=1)
+
+    def test_object_type(self):
+        query = "SELECT id AS k, {}('a', CAST(id AS DECIMAL(3, 1)), 'b', 'x') AS o FROM range(3)"
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            obj, struct = [
+                self.spark.sql(query.format(f)).pandas_api() for f in ("object", "named_struct")
+            ]
+            self.assertEqual(obj["k"].sum(), 3)
+            self.assertEqual(obj["o"].dtype, struct["o"].dtype)
+            self.assertEqual(obj.to_pandas()["o"].tolist(), struct.to_pandas()["o"].tolist())
+            self.assert_eq((obj["o"] == obj["o"]).all(), True)
+            self.assertIn("a", dir(obj["o"]))
+
+            data_type = obj["o"].spark.data_type
+            self.assertIsInstance(data_type, SqlObjectType)
+            nullable = as_nullable_spark_type(data_type)
+            self.assertEqual(nullable.simpleString(), "object<a:decimal(3,1),b:string>")
+            self.assertTrue(all(f.nullable for f in nullable))
+            self.assertEqual(
+                force_decimal_precision_scale(data_type).simpleString(),
+                "object<a:decimal(38,18),b:string>",
+            )
 
     def test_add(self):
         pdf, psdf = self.array_pdf, self.array_psdf

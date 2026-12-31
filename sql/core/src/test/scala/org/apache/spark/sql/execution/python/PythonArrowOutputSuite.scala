@@ -471,7 +471,7 @@ class PythonArrowOutputSuite extends SparkFunSuite {
     }
   }
 
-  test("SPARK-63465: an OBJECT in the output of mapInArrow matches a declared STRUCT") {
+  test("SPARK-63465: an OBJECT in the output of mapInArrow matches a STRUCT") {
     def fields(aNullable: Boolean, names: String*): Array[StructField] =
       names.map(name => StructField(name, LongType, name != "a" || aNullable)).toArray
     def nested(dt: DataType): Seq[DataType] = Seq(
@@ -493,9 +493,11 @@ class PythonArrowOutputSuite extends SparkFunSuite {
     val notNull = fields(aNullable = false, "a", "b")
     Seq((nullable, nullable), (nullable, notNull), (notNull, notNull)).foreach {
       case (declared, actual) =>
-        nested(StructType(declared)).zip(nested(SqlObjectType(actual))).foreach {
-          case (withStruct, withObject) => check(withStruct, withObject)
-        }
+        for {
+          d <- Seq(StructType(declared), SqlObjectType(declared))
+          a <- Seq(StructType(actual), SqlObjectType(actual))
+          (declaredType, actualType) <- nested(d).zip(nested(a))
+        } check(declaredType, actualType)
     }
     // An OBJECT in an OBJECT.
     check(
@@ -507,17 +509,11 @@ class PythonArrowOutputSuite extends SparkFunSuite {
       nullable -> fields(aNullable = true, "a"),
       nullable -> fields(aNullable = true, "a", "b", "c"),
       notNull -> nullable).foreach { case (declared, actual) =>
-      nested(StructType(declared)).zip(nested(SqlObjectType(actual))).foreach {
-        case (withStruct, withObject) => checkMismatch(withStruct, withObject)
-      }
+      for {
+        d <- Seq(StructType(declared), SqlObjectType(declared))
+        a <- Seq(StructType(actual), SqlObjectType(actual))
+        (declaredType, actualType) <- nested(d).zip(nested(a))
+      } checkMismatch(declaredType, actualType)
     }
-
-    // The rule for a declared OBJECT does not change.
-    nested(SqlObjectType(nullable)).zip(nested(SqlObjectType(notNull))).foreach {
-      case (declared, actual) =>
-        check(declared, declared)
-        checkMismatch(declared, actual)
-    }
-    checkMismatch(SqlObjectType(nullable), StructType(nullable))
   }
 }
