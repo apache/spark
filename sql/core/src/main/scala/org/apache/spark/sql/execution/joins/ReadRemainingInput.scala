@@ -33,7 +33,7 @@ import org.apache.spark.sql.execution.streaming.operators.stateful.transformwith
  *
  * A join reads the rest of an input, as `StreamingLocalLimitExec` does, when a stateful
  * streaming operator is below that input, and before it releases the resources of the operators
- * below it. It reads no more of an input that has no such operator than it did.
+ * below it. It reads an input that has no such operator only as far as its result needs.
  */
 private[joins] object ReadRemainingInput {
 
@@ -41,8 +41,14 @@ private[joins] object ReadRemainingInput {
    * Whether a stateful streaming operator runs in the same task as `input`, below it, or is
    * `input`: one that is found up to an [[Exchange]], as for the cleaners of
    * `TaskResourceCleaner.inStage`. A join passes the input it would stop reading, so that it
-   * reads no more of another input than it did, and the operators of a batch query, which keep
-   * no state between executions, do not count.
+   * reads the rest of that input only, and the operators of a batch query, which keep no state
+   * between executions, do not count.
+   *
+   * TODO: The batch DataFrame of a `foreachBatch` function is planned as an `RDDScanExec` with no
+   * children, so this walk does not see the stateful operators of the micro-batch. A join over
+   * that DataFrame inside the function, which runs in the same task as those operators, can still
+   * stop reading an input and leave their state uncommitted in that partition, and the commit
+   * validation of the micro-batch rejects it.
    */
   def hasStreamingStateStoreWriter(input: SparkPlan): Boolean = input match {
     case _: Exchange => false

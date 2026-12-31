@@ -126,9 +126,12 @@ class GroupedApplyInPandasWithStateTestsMixin:
         self._test_apply_in_pandas_with_state_basic(func, check_results)
 
     def test_apply_in_pandas_with_state_below_sort_merge_join(self):
-        # SPARK-63433: a sort-merge join with a static left side does not read its right child in
-        # a shuffle partition in which the static side has no rows. The stateful operator must
-        # still process its input and commit its state, so that the next micro-batch succeeds.
+        # SPARK-63433: a compatibility test. A sort-merge join with a static left side does not
+        # read its right child in a shuffle partition in which the static side has no rows. The
+        # shuffle between the stateful operator and the join gives the operator its own stage here,
+        # so the test passes without the change of SPARK-63433. It keeps the result of this
+        # query shape checked: the stateful operator must still process its input and commit its
+        # state, so that the next micro-batch succeeds.
         output_type = StructType(
             [StructField("key", StringType()), StructField("countAsString", StringType())]
         )

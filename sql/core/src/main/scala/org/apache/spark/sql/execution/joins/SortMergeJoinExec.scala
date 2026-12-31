@@ -627,7 +627,7 @@ case class SortMergeJoinExec(
     val findNextJoinRows = s"$findNextJoinRowsFuncName($streamedInput, $bufferedInput)"
     // A stateful streaming operator below an input commits its state only when its output is read
     // to the end, so the rest of such an input is read before the resources of the operators
-    // below the join are released. An input without one is not read further than before.
+    // below the join are released. An input without one is read only as far as the result needs.
     def readRest(input: String, child: SparkPlan): String = {
       if (ReadRemainingInput.hasStreamingStateStoreWriter(child)) {
         s"while ($input.hasNext()) { $input.next(); }\n"

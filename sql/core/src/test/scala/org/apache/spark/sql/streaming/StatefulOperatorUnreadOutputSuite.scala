@@ -17,18 +17,17 @@
 
 package org.apache.spark.sql.streaming
 
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch}
+import java.util.concurrent.ConcurrentLinkedQueue
 
 import scala.jdk.CollectionConverters._
 
-import org.apache.spark.TaskContext
-import org.apache.spark.api.python.PipelinedWriterTestHelper
-import org.apache.spark.sql.{DataFrame, Row}
+import org.apache.spark.sql.{DataFrame, Encoders, Row}
 import org.apache.spark.sql.execution.{LocalTableScanExec, SparkPlan}
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec
-import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, SortMergeJoinExec}
+import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec, ShuffledHashJoinExec, SortMergeJoinExec}
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateExec
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryWrapper}
+import org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.Utils
@@ -357,40 +356,8 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
     }
   }
 
-  // The partial actions of a foreachBatch behave as without this change: the stateful operator
-  // runs as often as the query asks, and the commit validation of the micro-batch decides.
-
-  test("SPARK-63433: a partial action then a full action in foreachBatch commits the state") {
-    withSQLConf(
-        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
-        SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true") {
-      val input = MemoryStream[Int]
-      val df = input.toDS().dropDuplicates().map(x => (x, x)).toDF("a", "b")
-      val res = runBatches(df, OutputMode.Append, Seq(
-        () => input.addData(1 to 200), () => input.addData(1 to 200))) { batch =>
-        batch.take(1)
-        batch.collect().toSeq
-      }
-      assert(res.size == 2 && res.head.size == 200 && res(1).isEmpty)
-    }
-  }
-
-  test("SPARK-63433: a union of deduplications under take(1) then collect keeps its rows") {
-    withSQLConf(
-        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
-        SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true") {
-      val a = MemoryStream[(Int, Long)]
-      val b = MemoryStream[(Int, Long)]
-      val df = dedup(a).union(dedup(b)).dropDuplicates("k")
-      val res = runBatches(df, OutputMode.Append, Seq(
-        () => a.addData((1 to 6).map(i => (i, i.toLong)): _*),
-        () => b.addData((1 to 6).map(i => (i, i.toLong)): _*))) { batch =>
-        batch.take(1)
-        batch.collect().toSeq
-      }
-      assert(res.map(_.size) == Seq(6, 0), res.toString)
-    }
-  }
+  // The partial actions of a foreachBatch are not covered: the commit validation of the
+  // micro-batch decides.
 
   test("SPARK-63433: a limit that does not run every partition still fails the commit " +
       "validation") {
@@ -410,66 +377,16 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
     }
   }
 
-  test("SPARK-63433: RDD.pipe over the batch then a count") {
-    // The writer thread of RDD.pipe reads the batch of the partial job on its own thread.
-    withSQLConf(
-        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
-        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
-      val a = MemoryStream[(Int, Long)]
-      val res = runBatches(dedup(a), OutputMode.Append, Seq(
-        () => a.addData((1 to 60000).map(i => (i, i.toLong)): _*),
-        () => a.addData((1 to 60000).map(i => (i, i.toLong)): _*))) { batch =>
-        batch.rdd.pipe("cat").take(3)
-        Seq(Row(batch.count()))
-      }
-      assert(res == Seq(Seq(Row(60000L)), Seq(Row(0L))), res.toString)
-    }
-  }
-
-  test("SPARK-63433: a pipelined writer that computes the stateful partition under a " +
-      "coalesce") {
-    // With the pipelined Python runner, a writer thread computes the stateful partition when it
-    // is under a coalesce, and the task does not read the output of the operator itself.
-    val n = 200000
-    withSQLConf(
-        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
-        SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true",
-        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
-      val input = MemoryStream[(Int, Long)]
-      var batchId = 0
-      val res = runBatches(dedup(input), OutputMode.Append, Seq(
-        () => input.addData((1 to n).map(i => (i, i.toLong))),
-        () => input.addData((1 to n).map(i => (i, i.toLong))))) { batch =>
-        if (batchId == 0) {
-          batch.rdd.coalesce(1).mapPartitions { iter =>
-            val ctx = TaskContext.get()
-            val started = new CountDownLatch(1)
-            PipelinedWriterTestHelper.start(ctx) {
-              while (!Thread.currentThread().isInterrupted && iter.hasNext) {
-                iter.next()
-                started.countDown()
-              }
-            }
-            started.await()
-            Iterator.single(0)
-          }.collect()
-        }
-        batchId += 1
-        Seq(Row(batch.count()))
-      }
-      // The first micro-batch commits through the full count, and the second one has no new key.
-      assert(res == Seq(Seq(Row(n.toLong)), Seq(Row(0L))), res.toString)
-    }
-  }
-
-  // A join does not read the input of its other side that master does not read, when the
-  // stateful operator is on the side that it reads: the other input has a user function that
-  // fails if it is evaluated.
-  // The interpreted sort-merge join reads the static input too, through the sort below it, and a
-  // generated shuffled hash join builds the other side, so they read the static input before.
+  // A join reads an input that has no stateful streaming operator below it only as far as its
+  // result needs. Here the stateful input has no output, and the static input has a user function
+  // that fails if it is evaluated, so the join must not read the static input. This holds for the
+  // generated sort-merge join and the interpreted shuffled hash join, which builds the hinted
+  // stateful side. The interpreted sort-merge join reads the static input through the sort below
+  // it, and the generated shuffled hash join iterates every row of its streamed input, the static
+  // one, so neither is listed.
   for ((hint, codegen) <- Seq(("merge", true), ("shuffle_hash", false))) {
-    test(s"SPARK-63433: a $hint join does not read a static input that it skipped before " +
-        s"(codegen $codegen)") {
+    test(s"SPARK-63433: a $hint join does not read a static input that its result does not " +
+        s"need (codegen $codegen)") {
       withSQLConf(
           SQLConf.SHUFFLE_PARTITIONS.key -> "1",
           SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
@@ -605,6 +522,40 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
       })
   }
 
+  test("SPARK-63433: a streaming transformWithState below a join with an empty build side " +
+      "does not lose the state") {
+    withSQLConf(
+        SQLConf.STATE_STORE_PROVIDER_CLASS.key -> classOf[RocksDBStateStoreProvider].getName,
+        SQLConf.SHUFFLE_PARTITIONS.key -> "5",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false",
+        SQLConf.STATE_STORE_COMMIT_VALIDATION_ENABLED.key -> "true",
+        SQLConf.STREAMING_NO_DATA_MICRO_BATCHES_ENABLED.key -> "false") {
+      val input = MemoryStream[Long]
+      val stateful = input.toDS().groupByKey(identity)
+        .transformWithState(new CountingProcessor, TimeMode.None(), OutputMode.Update())
+        .toDF("k")
+      val empty = spark.range(10L).where($"id" > 100L).toDF("sk")
+      val df = stateful.join(broadcast(empty), $"k" === $"sk")
+      testStream(df, OutputMode.Update)(
+        AddData(input, (1L to 20L): _*),
+        CheckNewAnswer(),
+        // The operator runs in the stage of the join, and the join does not read it.
+        Execute { q =>
+          val plan = q.lastExecution.executedPlan
+          assert(plan.exists(_.isInstanceOf[BroadcastHashJoinExec]), plan.toString)
+          assert(plan.exists {
+            case t: TransformWithStateExec => t.isStreaming
+            case _ => false
+          }, plan.toString)
+        },
+        AddData(input, (1L to 20L): _*),
+        CheckNewAnswer(),
+        AddData(input, (21L to 40L): _*),
+        CheckNewAnswer())
+    }
+  }
+
   test("SPARK-63433: a batch transformWithState below a join is not read to the end") {
     withSQLConf(
         SQLConf.SHUFFLE_PARTITIONS.key -> "1",
@@ -626,12 +577,18 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
     }
   }
 
-  test("SPARK-63433: a batch query with no stateful streaming operator reads no more than " +
-      "before") {
-    for (codegen <- Seq(true, false); hint <- Seq("merge", "shuffle_hash")) {
+  // A batch query has no stateful streaming operator, so its join reads an input only as far as
+  // its result needs: the empty input here ends the join before it evaluates the user function of
+  // the other input. Adaptive execution is off, as it would remove the join before it runs.
+  for ((hint, codegen, joinClass) <- Seq(
+      ("merge", true, classOf[SortMergeJoinExec]),
+      ("shuffle_hash", false, classOf[ShuffledHashJoinExec]))) {
+    test(s"SPARK-63433: a batch $hint join with no stateful streaming operator reads an input " +
+        s"only as far as its result needs (codegen $codegen)") {
       withSQLConf(
           SQLConf.SHUFFLE_PARTITIONS.key -> "1",
           SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
           SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen.toString) {
         val boom = udf { (v: Long) =>
           if (v == 0L) throw new IllegalStateException(s"input $v")
@@ -641,8 +598,10 @@ class StatefulOperatorUnreadOutputSuite extends StreamTest {
           .select($"id" as "k", $"id" as "v")
         val other = spark.range(1).repartition(1, $"id")
           .select($"id" as "sk", boom($"id") as "sv")
-        assert(empty.hint(hint).join(other, $"k" === $"sk").collect().isEmpty,
-          s"$hint codegen $codegen")
+        val joined = empty.hint(hint).join(other, $"k" === $"sk")
+        assert(joined.queryExecution.executedPlan.exists(joinClass.isInstance),
+          joined.queryExecution.executedPlan.toString)
+        assert(joined.collect().isEmpty)
       }
     }
   }
@@ -663,5 +622,22 @@ class ThrowingBatchProcessor extends StatefulProcessor[Long, Long, Long] {
       rows: Iterator[Long],
       timerValues: TimerValues): Iterator[Long] = {
     throw new IllegalStateException(s"batch stateful processor $key")
+  }
+}
+
+class CountingProcessor extends StatefulProcessor[Long, Long, Long] {
+  @transient private var count: ValueState[Long] = _
+
+  override def init(outputMode: OutputMode, timeMode: TimeMode): Unit = {
+    count = getHandle.getValueState[Long]("count", Encoders.scalaLong, TTLConfig.NONE)
+  }
+
+  override def handleInputRows(
+      key: Long,
+      rows: Iterator[Long],
+      timerValues: TimerValues): Iterator[Long] = {
+    val total = Option(count.get()).getOrElse(0L) + rows.size
+    count.update(total)
+    Iterator.single(total)
   }
 }

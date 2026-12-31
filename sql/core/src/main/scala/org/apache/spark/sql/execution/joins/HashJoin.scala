@@ -378,7 +378,7 @@ trait HashJoin extends JoinCodegenSupport {
       streamedIter: Iterator[InternalRow],
       hashed: HashedRelation,
       numOutputRows: SQLMetric,
-      readRemaining: Boolean = false): Iterator[InternalRow] = {
+      readRemaining: Boolean): Iterator[InternalRow] = {
 
     val joinedIter = joinType match {
       case _: InnerLike =>
