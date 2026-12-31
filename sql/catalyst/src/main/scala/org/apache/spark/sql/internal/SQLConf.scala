@@ -10385,13 +10385,28 @@ object SQLConf {
         "when it is correlated or contains a correlated subquery; the NOT IN rewrite can leave " +
         "one in its anti-join condition; " +
         "one whose result can be unknown is rejected where that result is observable and it " +
-        "would otherwise be rewritten against the plan of the subquery it is nested in; and " +
-        "some nested IN subqueries keep their two-valued answer. When false, as " +
+        "would otherwise be rewritten against the plan of the subquery it is nested in; and, " +
+        "with spark.sql.optimizer.threeValuedInSubqueryRewrite.enabled false, some nested IN " +
+        "subqueries keep their two-valued answer. When false, as " +
         "before SPARK-59351, the EXISTS, NOT EXISTS and IN rewrites rewrite every such subquery " +
         "against the outer plan, which can fail with an internal error when it references the " +
         "plan of the subquery it is nested in; the NOT IN rewrite leaves such subqueries in its " +
         "anti-join condition; and a subquery carried into the condition of an existence join is " +
         "left there.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
+  val THREE_VALUED_IN_SUBQUERY_REWRITE =
+    buildConf("spark.sql.optimizer.threeValuedInSubqueryRewrite.enabled")
+      .internal()
+      .doc("When true, an IN or NOT IN subquery whose result can be NULL and is used beyond " +
+        "being tested for TRUE, e.g. in a projection or under IS NULL, <=> or COALESCE, and " +
+        "that is rewritten into an existence join keeps its NULL result: it is rewritten into " +
+        "two existence joins, one for a match and one for a match or an unknown comparison. " +
+        "When false, as before SPARK-59862, it is rewritten into one existence join whose " +
+        "result is FALSE where the IN is NULL.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf

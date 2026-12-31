@@ -21,13 +21,13 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, Cast, CheckInvariant, Coalesce, EqualTo, Exists, Expression, InSubquery, IsNull, ListQuery, Literal, Not, Or}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, Cast, CheckInvariant, Coalesce, EqualTo, Exists, Expression, If, InSubquery, IsNull, ListQuery, Literal, Not, Or}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, TreeNodeTag}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{BooleanType, LongType}
 
 
 class RewriteSubquerySuite extends PlanTest {
@@ -115,15 +115,31 @@ class RewriteSubquerySuite extends PlanTest {
     val relation1 = LocalRelation($"c1".int, $"c2".int, $"c3".int)
     val relation2 = LocalRelation($"col1".int, $"col2".int, $"col3".int)
     val plan = relation2.groupBy()(sum($"col2").in(ListQuery(relation1.select($"c3"))))
-    val optimized = Optimize.execute(plan.analyze)
+    val optimized = withSQLConf(
+        SQLConf.THREE_VALUED_IN_SUBQUERY_REWRITE.key -> "true",
+        SQLConf.LEGACY_IN_SUBQUERY_NULLABILITY.key -> "false") {
+      Optimize.execute(plan.analyze)
+    }
     val aggregate = relation2
       .select($"col2")
       .groupBy()(sum($"col2").as("_aggregateexpression"))
+    // The IN is returned and both of its sides are nullable, so it keeps its NULL result through
+    // a second existence join, over a copy of the list query, for a match or an unknown
+    // comparison (SPARK-59862).
+    val list = relation1.select(Cast(relation1.output(2), LongType).as("c3"))
+    val listCopy = {
+      val copy = relation1.newInstance()
+      copy.select(Cast(copy.output(2), LongType).as("c3"))
+    }
+    val matched = $"exists".boolean.withNullability(false)
+    val matchedOrUnknown = $"exists".boolean.withNullability(false)
+    val comparison = $"_aggregateexpression" === listCopy.output.head
     val correctAnswer = aggregate
-      .join(relation1.select(Cast($"c3", LongType).as("c3")),
-        ExistenceJoin($"exists".boolean.withNullability(false)),
-        Some($"_aggregateexpression" === $"c3"))
-      .select($"exists".as("(sum(col2) IN (listquery()))")).analyze
+      .join(list, ExistenceJoin(matched), Some($"_aggregateexpression" === list.output.head))
+      .join(listCopy, ExistenceJoin(matchedOrUnknown), Some(comparison || IsNull(comparison)))
+      .select(If(matched, Literal.TrueLiteral,
+        If(matchedOrUnknown, Literal.create(null, BooleanType), Literal.FalseLiteral))
+        .as("(sum(col2) IN (listquery()))")).analyze
     comparePlans(optimized, correctAnswer)
   }
 
