@@ -194,7 +194,7 @@ class ParseMemoryTests(unittest.TestCase):
                 self.assertEqual(_parse_memory(memory), expected)
 
     def test_invalid_memory(self):
-        for memory in ("", "2gs"):
+        for memory in ("", "2gs", "-1g", "nang", "infg", "-infg", "abcm"):
             with self.subTest(memory=memory):
                 with self.assertRaisesRegex(ValueError, "^invalid format: " + memory + "$"):
                     _parse_memory(memory)
