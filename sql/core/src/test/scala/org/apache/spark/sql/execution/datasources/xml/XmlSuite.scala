@@ -3897,6 +3897,35 @@ class XmlSuite
     }
   }
 
+  test("SPARK-63481: read a Dataset of XML strings, but not files, with a schema with OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val objectType = SqlObjectType(
+        Array(StructField("a", IntegerType), StructField("_k", IntegerType)))
+      val schema = new StructType()
+        .add("o", objectType)
+        .add("l", ArrayType(objectType))
+        .add("c", IntegerType)
+      val xml = """<ROW><o k="7"><a>1</a></o><l><a>4</a></l><l k="5"/><c>3</c></ROW>"""
+      val df = spark.read.schema(schema).option("mode", "FAILFAST")
+        .xml(spark.createDataset(Seq(xml))(Encoders.STRING))
+      assert(df.schema === schema)
+      checkAnswer(df, Row(Row(1, 7), Seq(Row(4, null), Row(null, 5)), 3))
+
+      withTempDir { dir =>
+        def checkUnsupported(operation: => Any): Unit = checkError(
+          exception = intercept[AnalysisException](operation),
+          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+          parameters = Map(
+            "columnName" -> "`o`",
+            "columnType" -> "\"OBJECT<a: INT, _k: INT>\"",
+            "format" -> "XML"))
+        checkUnsupported(
+          spark.read.schema(schema).option("rowTag", "ROW").xml(dir.getCanonicalPath).collect())
+        checkUnsupported(
+          df.write.option("rowTag", "ROW").xml(new File(dir, "out").getCanonicalPath))
+      }
+    }
+  }
 }
 
 class XmlSuiteWithLegacyParser extends XmlSuite {

@@ -5089,6 +5089,13 @@ Project [to_xml(cast(null as object<a:int>), Some(America/Los_Angeles)) AS to_xm
 
 
 -- !query
+SELECT to_xml(object('v', parse_json('{"a":1}')), map('singleVariantColumn', 'v'))
+-- !query analysis
+Project [to_xml((singleVariantColumn,v), object(v, parse_json({"a":1}, true)), Some(America/Los_Angeles)) AS to_xml(object(v, parse_json({"a":1})))#x]
++- OneRowRelation
+
+
+-- !query
 SELECT from_xml('<p><b>x</b><a>1</a><c>true</c></p>', 'OBJECT<a INT, b STRING>')
 -- !query analysis
 Project [from_xml(SqlObjectType(StructField(a,IntegerType,true),StructField(b,StringType,true)), <p><b>x</b><a>1</a><c>true</c></p>, Some(America/Los_Angeles)) AS from_xml(<p><b>x</b><a>1</a><c>true</c></p>)#x]
@@ -5142,6 +5149,21 @@ Project [from_xml(SqlObjectType(StructField(o,SqlObjectType(StructField(a,Intege
 SELECT from_xml('<p><d>31/12/2026</d></p>', 'OBJECT<d DATE>', map('dateFormat', 'dd/MM/yyyy'))
 -- !query analysis
 Project [from_xml(SqlObjectType(StructField(d,DateType,true)), (dateFormat,dd/MM/yyyy), <p><d>31/12/2026</d></p>, Some(America/Los_Angeles)) AS from_xml(<p><d>31/12/2026</d></p>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_xml('<p><o><a>1</a><b>2</b></o><c>3</c></p>',
+  'OBJECT<o OBJECT<a INT, xs_any STRING>, xs_any STRING>')
+-- !query analysis
+Project [from_xml(SqlObjectType(StructField(o,SqlObjectType(StructField(a,IntegerType,true),StructField(xs_any,StringType,true)),true),StructField(xs_any,StringType,true)), <p><o><a>1</a><b>2</b></o><c>3</c></p>, Some(America/Los_Angeles)) AS from_xml(<p><o><a>1</a><b>2</b></o><c>3</c></p>)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT from_xml('<p><O><A>1</A></O></p>', 'OBJECT<o OBJECT<a INT>>')
+-- !query analysis
+Project [from_xml(SqlObjectType(StructField(o,SqlObjectType(StructField(a,IntegerType,true)),true)), <p><O><A>1</A></O></p>, Some(America/Los_Angeles)) AS from_xml(<p><O><A>1</A></O></p>)#x]
 +- OneRowRelation
 
 

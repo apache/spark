@@ -2269,7 +2269,7 @@
       },
       "INVALID_XML_SCHEMA" : {
         "message" : [
-          "Input schema <schema> must be a struct or a variant."
+          "Input schema <schema> must be a struct, an object or a variant."
         ]
       },
       "IN_SUBQUERY_DATA_TYPE_MISMATCH" : {

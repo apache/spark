@@ -688,6 +688,7 @@ SELECT to_xml(object(
 SELECT to_xml(object('e', object(), 'n', CAST(NULL AS OBJECT<x INT>)));
 SELECT to_xml(object());
 SELECT to_xml(CAST(NULL AS OBJECT<a INT>));
+SELECT to_xml(object('v', parse_json('{"a":1}')), map('singleVariantColumn', 'v'));
 
 -- ASSERT: from_xml reads an OBJECT by attribute name, at any depth.
 SELECT from_xml('<p><b>x</b><a>1</a><c>true</c></p>', 'OBJECT<a INT, b STRING>');
@@ -699,6 +700,9 @@ SELECT from_xml('<p><o><a>1</a></o><o><a>2</a></o></p>', 'o ARRAY<OBJECT<a INT>>
 SELECT from_xml('<p><m><k><a>1</a></k></m></p>', 'm MAP<STRING, OBJECT<a INT>>');
 SELECT from_xml('<p><o/><n>x</n></p>', 'OBJECT<o OBJECT<a INT>, n OBJECT<_VALUE STRING>>');
 SELECT from_xml('<p><d>31/12/2026</d></p>', 'OBJECT<d DATE>', map('dateFormat', 'dd/MM/yyyy'));
+SELECT from_xml('<p><o><a>1</a><b>2</b></o><c>3</c></p>',
+  'OBJECT<o OBJECT<a INT, xs_any STRING>, xs_any STRING>');
+SELECT from_xml('<p><O><A>1</A></O></p>', 'OBJECT<o OBJECT<a INT>>');
 SELECT from_xml(CAST(NULL AS STRING), 'OBJECT<a INT>');
 SELECT typeof(from_xml(to_xml(object('a', 1)), 'OBJECT<a INT>'));
 -- ASSERT: the inferred schema stays a STRUCT.

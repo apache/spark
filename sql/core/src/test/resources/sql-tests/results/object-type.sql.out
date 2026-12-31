@@ -5559,6 +5559,16 @@ NULL
 
 
 -- !query
+SELECT to_xml(object('v', parse_json('{"a":1}')), map('singleVariantColumn', 'v'))
+-- !query schema
+struct<to_xml(object(v, parse_json({"a":1}))):string>
+-- !query output
+<ROW>
+    <a>1</a>
+</ROW>
+
+
+-- !query
 SELECT from_xml('<p><b>x</b><a>1</a><c>true</c></p>', 'OBJECT<a INT, b STRING>')
 -- !query schema
 struct<from_xml(<p><b>x</b><a>1</a><c>true</c></p>):object<a:int,b:string>>
@@ -5621,6 +5631,23 @@ SELECT from_xml('<p><d>31/12/2026</d></p>', 'OBJECT<d DATE>', map('dateFormat', 
 struct<from_xml(<p><d>31/12/2026</d></p>):object<d:date>>
 -- !query output
 {"d":2026-12-31}
+
+
+-- !query
+SELECT from_xml('<p><o><a>1</a><b>2</b></o><c>3</c></p>',
+  'OBJECT<o OBJECT<a INT, xs_any STRING>, xs_any STRING>')
+-- !query schema
+struct<from_xml(<p><o><a>1</a><b>2</b></o><c>3</c></p>):object<o:object<a:int,xs_any:string>,xs_any:string>>
+-- !query output
+{"o":{"a":1,"xs_any":"2"},"xs_any":"3"}
+
+
+-- !query
+SELECT from_xml('<p><O><A>1</A></O></p>', 'OBJECT<o OBJECT<a INT>>')
+-- !query schema
+struct<from_xml(<p><O><A>1</A></O></p>):object<o:object<a:int>>>
+-- !query output
+{"o":{"a":1}}
 
 
 -- !query
