@@ -290,6 +290,10 @@ public interface TableCatalog extends CatalogPlugin {
    * post-processing parameters are supplied through {@code context}. The complete user option
    * map is retained for {@link Changelog#newScanBuilder(CaseInsensitiveStringMap)}.
    * <p>
+   * {@link ChangelogContext#isStreaming()} tells whether the changelog is loaded for a batch or a
+   * streaming query. The returned changelog's schema and post-processing properties must describe
+   * that query; catalogs whose properties do not depend on the query mode can ignore it.
+   * <p>
    * The default implementation throws {@link UnsupportedOperationException} to indicate that
    * the catalog does not support CDC. Catalogs that support CDC must override this method.
    *

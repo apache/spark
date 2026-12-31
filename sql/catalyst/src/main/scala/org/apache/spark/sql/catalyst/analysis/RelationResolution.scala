@@ -625,6 +625,11 @@ class RelationResolution(
       throw QueryCompilationErrors.cdcUnsupportedOnRelationError(
         toSQLId(u.multipartIdentifier))
     }
+    if (ctx.isStreaming != u.isStreaming) {
+      throw SparkException.internalError(
+        s"The changelog context of ${u.multipartIdentifier.quoted} has isStreaming = " +
+          s"${ctx.isStreaming}, but its relation has isStreaming = ${u.isStreaming}.")
+    }
     expandIdentifier(u.multipartIdentifier) match {
       case CatalogAndIdentifier(catalog, ident) =>
         val tableCatalog = catalog.asTableCatalog

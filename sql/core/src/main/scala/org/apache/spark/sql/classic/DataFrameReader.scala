@@ -341,7 +341,7 @@ class DataFrameReader private[sql](sparkSession: SparkSession)
       sparkSession.sessionState.sqlParser.parseMultipartIdentifier(tableName)
     val options = new CaseInsensitiveStringMap(extraOptions.toMap.asJava)
     val changelogContext = ChangelogContextUtils.fromOptions(
-      options, sparkSession.sessionState.conf.sessionLocalTimeZone)
+      options, sparkSession.sessionState.conf.sessionLocalTimeZone, isStreaming = false)
     val relation = UnresolvedRelation(multipartIdentifier, options)
     Dataset.ofRows(sparkSession, RelationChanges(relation, changelogContext))
   }

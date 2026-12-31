@@ -3142,6 +3142,7 @@ class PlanParserSuite extends AnalysisTest {
       "SELECT * FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20")
     assert(info1.deduplicationMode() == ChangelogContext.DeduplicationMode.DROP_CARRYOVERS)
     assert(!info1.computeUpdates())
+    assert(!info1.isStreaming())
 
     // deduplicationMode = none
     val info2 = assertChangelogContext(
