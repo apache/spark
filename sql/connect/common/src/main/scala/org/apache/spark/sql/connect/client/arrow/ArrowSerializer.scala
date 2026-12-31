@@ -468,8 +468,10 @@ object ArrowSerializer {
           unsupportedCollectionType(tag.runtimeClass)
         }
 
-      case (RowEncoder(fields), StructVectors(struct, vectors)) =>
-        structSerializerFor(fields, struct, vectors) { (_, i) => r => r.asInstanceOf[Row].get(i) }
+      case (e: BaseRowEncoder, StructVectors(struct, vectors)) if e != UnboundRowEncoder =>
+        structSerializerFor(e.fields, struct, vectors) { (_, i) => r =>
+          r.asInstanceOf[Row].get(i)
+        }
 
       case (VariantEncoder, StructVectors(struct, vectors)) =>
         assert(vectors.exists(_.getName == "value"))
@@ -512,7 +514,7 @@ object ArrowSerializer {
             delegate.write(index, codec.encode(value))
         }
 
-      case (CalendarIntervalEncoder | UuidEncoder | _: UDTEncoder[_] | _: ObjectRowEncoder, _) =>
+      case (CalendarIntervalEncoder | UuidEncoder | _: UDTEncoder[_], _) =>
         throw ExecutionErrors.unsupportedDataTypeError(encoder.dataType)
 
       case _ =>

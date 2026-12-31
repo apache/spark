@@ -936,6 +936,36 @@ class SparkConnectJdbcDataTypeSuite extends ConnectFunSuite with RemoteSparkSess
     }
   }
 
+  test("SPARK-63466: get object type") {
+    withStatement { stmt =>
+      stmt.execute("SET spark.sql.objectType.enabled=true")
+      withExecuteQuery(stmt, "SELECT object('a', 1, 'b', array(object('c', 'x'))) AS o") { rs =>
+        assert(rs.next())
+        val value = rs.getObject(1)
+        assert(value.toString === """{"a":1,"b":[{"c":"x"}]}""")
+        assert(rs.getString(1) === value.toString)
+        val struct = value.asInstanceOf[Struct]
+        val typeName =
+          "OBJECT<a: INT NOT NULL, b: ARRAY<OBJECT<c: STRING NOT NULL>> NOT NULL>"
+        assert(struct.getSQLTypeName === typeName)
+        assert(struct.getAttributes()(0) === 1)
+        val elements =
+          struct.getAttributes()(1).asInstanceOf[java.sql.Array].getArray.asInstanceOf[Array[_]]
+        assert(elements(0).asInstanceOf[Struct].getAttributes === Array("x"))
+        assert(!rs.next())
+
+        val metaData = rs.getMetaData
+        assert(metaData.getColumnType(1) === Types.STRUCT)
+        assert(metaData.getColumnTypeName(1) === typeName)
+        assert(metaData.getColumnClassName(1) === "java.sql.Struct")
+        assert(metaData.isSigned(1) === false)
+        assert(metaData.getPrecision(1) === 0)
+        assert(metaData.getScale(1) === 0)
+        assert(metaData.getColumnDisplaySize(1) === Int.MaxValue)
+      }
+    }
+  }
+
   test("get nested array of struct type") {
     withExecuteQuery("SELECT array(named_struct('a', 1), named_struct('a', 2))") { rs =>
       assert(rs.next())
