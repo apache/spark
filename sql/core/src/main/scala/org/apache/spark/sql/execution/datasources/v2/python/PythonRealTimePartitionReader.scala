@@ -36,15 +36,14 @@ private[sql] class PythonRealTimePartitionReaderFactory(
     maxRecords: Int,
     batchDelayNs: Long,
     workerEnvVars: Map[String, String],
-    jobArtifactUUID: Option[String],
-    sessionUUID: Option[String] = None) extends PartitionReaderFactory {
+    jobArtifactUUID: Option[String]) extends PartitionReaderFactory {
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     val input = partition.asInstanceOf[PythonRealTimeInputPartition]
     new SupportsRealTimeBatchRead {
       override val partitionIndex: Int = input.index
       private val runner = new PythonRealTimeSourceRunner(
         function, schema, maxRecords, input.pickledPartition, input.index, jobArtifactUUID,
-        workerEnvVars, batchDelayNs, sessionUUID)
+        workerEnvVars, batchDelayNs)
       private var row: InternalRow = _
       try {
         runner.init()

@@ -55,8 +55,7 @@ class PythonRealTimeSourceRunner(
     partitionIndex: Int,
     jobArtifactUUID: Option[String],
     workerEnvVars: Map[String, String],
-    batchDelayNs: Long,
-    sessionUUID: Option[String] = None) extends Logging {
+    batchDelayNs: Long) extends Logging {
 
   import PythonStreamingSourceRunner._
 
@@ -121,8 +120,7 @@ class PythonRealTimeSourceRunner(
   }
 
   private[streaming] def createWorkerFactory(): PythonWorkerFactory =
-    new PythonWorkerFactory(pythonExec, workerModule, PythonWorkerFactory.defaultDaemonModule,
-      envVars.asScala.toMap, false, isRealTimeSourceWorker = true)
+    new PythonWorkerFactory(pythonExec, workerModule, envVars.asScala.toMap, false)
 
   def init(): Unit = {
     envVars.put("SPARK_LOCAL_DIRS",
@@ -159,10 +157,6 @@ class PythonRealTimeSourceRunner(
       envVars.put("SPARK_TRACEBACK_WITH_LOCALS", "1")
     }
 
-    sessionUUID match {
-      case Some(uuid) => envVars.put("PYSPARK_SPARK_SESSION_UUID", uuid)
-      case None => envVars.remove("PYSPARK_SPARK_SESSION_UUID")
-    }
     envVars.put(WORKER_ROLE_ENV_VAR, "executor")
     val factory = createWorkerFactory()
     workerFactory = Some(factory)
@@ -314,15 +308,6 @@ class PythonRealTimeSourceRunner(
       deadlineNs,
       () => stopWorker(factory))
     Option(stopError.get()).foreach(error => throw error)
-    def keepWaiting(): Boolean = !context.isFailed() && !context.isInterrupted()
-    if (keepWaiting()) {
-      val outputComplete = PythonRealTimeStopUtils.awaitOutput(
-        () => worker.forall(factory.awaitSimpleWorkerOutput(_, deadlineNs, () => keepWaiting())),
-        () => stopWorker(factory))
-      if (!outputComplete && keepWaiting()) {
-        logWarning("Python real-time reader output delivery is incomplete or unconfirmed")
-      }
-    }
   }
 
   private def closeArrowResources(): Unit = {
@@ -470,18 +455,6 @@ private[streaming] object PythonRealTimePollCompletion {
 }
 
 private[streaming] object PythonRealTimeStopUtils {
-  def awaitOutput(waitForOutput: () => Boolean, stopWorker: () => Unit): Boolean = {
-    try waitForOutput() catch {
-      case interrupted: InterruptedException =>
-        try stopWorker() catch {
-          case stopError: Throwable =>
-            if (stopError ne interrupted) interrupted.addSuppressed(stopError)
-        }
-        Thread.currentThread().interrupt()
-        throw interrupted
-    }
-  }
-
   def awaitThreadUntil(
       stopThread: Thread,
       deadlineNs: Long,

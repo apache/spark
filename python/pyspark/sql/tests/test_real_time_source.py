@@ -17,13 +17,11 @@
 
 import io
 import json
-import logging
 import os
 import sys
 import time
 import unittest
 from array import array
-from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from pyspark.errors import PySparkNotImplementedError
@@ -73,216 +71,6 @@ class RealTimeSourceTests(unittest.TestCase):
 
         def close(self):
             self.closed = True
-
-    def _output_capture_round_trip(self, enabled, fail=False, role="executor"):
-        from pyspark.accumulators import _accumulatorRegistry
-        from pyspark.core.files import SparkFiles
-        from pyspark.taskcontext import TaskContext
-
-        def emit(stage):
-            print(f"RTM output capture {stage} stdout")
-            print(f"RTM output capture {stage} stderr", file=sys.stderr)
-            logging.getLogger("rtm_output_capture").warning(f"RTM output capture {stage} warning")
-
-        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
-            def __init__(self):
-                self.calls = 0
-                emit("reader")
-
-            def planInputPartitions(self, start):
-                return [InputPartition(0)]
-
-            def open(self, partition):
-                emit("open")
-
-            def poll(self, timeout):
-                self.calls += 1
-                emit(f"poll{self.calls}")
-                if fail:
-                    raise ValueError("ordinary output capture error")
-                return iter([(self.calls,)]), self.calls
-
-            def close(self):
-                emit("close")
-
-        class Source(DataSource):
-            def __setstate__(self, state):
-                self.__dict__.update(state)
-                emit("deserialize")
-
-            def streamReader(self, schema):
-                return Reader()
-
-        request = io.BytesIO()
-        write_with_length(f"{sys.version_info.major}.{sys.version_info.minor}".encode(), request)
-        if role == "executor":
-            context = dict(
-                stageId=0,
-                partitionId=0,
-                attemptNumber=0,
-                taskAttemptId=0,
-                cpus=1,
-                resources={},
-                localProperties={},
-            )
-            write_with_length(json.dumps(context).encode(), request)
-        write_with_length(b"", request)
-        write_int(0, request)
-        if role == "executor":
-            request.write(b"\x00")  # No broadcast decryption server.
-            write_int(0, request)
-        pickleSer._write_with_length(Source({}), request)
-        write_with_length(StructType([StructField("id", LongType())]).json().encode(), request)
-        write_int(1, request)
-        if role == "executor":
-            write_long(0, request)
-            write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
-            pickleSer._write_with_length(InputPartition(0), request)
-            for _ in range(2):
-                write_int(worker.POLL_FUNC_ID, request)
-                write_long(1000, request)
-        write_int(worker.STOP_FUNC_ID, request)
-        write_int(SpecialLengths.END_OF_STREAM, request)
-        request.seek(0)
-        response, stdout, stderr = io.BytesIO(), io.StringIO(), io.StringIO()
-        old_root, old_path = SparkFiles._root_directory, sys.path[:]
-        old_running, old_context = SparkFiles._is_running_on_worker, TaskContext.get()
-        old_accumulators = _accumulatorRegistry.copy()
-        old_handlers = logging.getLogger().handlers[:]
-        environment = dict(os.environ)
-        environment.pop("PYSPARK_SPARK_SESSION_UUID", None)
-        environment.pop("PYSPARK_EXECUTOR_MEMORY_MB", None)
-        environment.pop("PYSPARK_PLANNER_MEMORY_MB", None)
-        if enabled:
-            environment["PYSPARK_SPARK_SESSION_UUID"] = "output-capture-owner"
-        try:
-            # The real worker mutates TaskContext's singleton; keep any caller's object separate.
-            TaskContext._setTaskContext(None)
-            # Select the requested worker role; buffer only its process/socket streams.
-            with (
-                patch.dict(os.environ, environment, clear=True),
-                patch.object(worker, "_WORKER_ROLE", role),
-                redirect_stdout(stdout),
-                redirect_stderr(stderr),
-            ):
-                if fail:
-                    with self.assertRaises(SystemExit) as error:
-                        worker.main(request, response)
-                    self.assertEqual(error.exception.code, -1)
-                else:
-                    worker.main(request, response)
-                self.assertIs(sys.stdout, stdout)
-                self.assertIs(sys.stderr, stderr)
-                self.assertEqual(logging.getLogger().handlers, old_handlers)
-        finally:
-            SparkFiles._root_directory = old_root
-            SparkFiles._is_running_on_worker = old_running
-            TaskContext._setTaskContext(old_context)
-            _accumulatorRegistry.clear()
-            _accumulatorRegistry.update(old_accumulators)
-            sys.path[:] = old_path
-        response.seek(0)
-        return response, stdout.getvalue(), stderr.getvalue()
-
-    def test_rtm_output_capture_preserves_existing_process_state(self):
-        """RTM output capture fixtures preserve existing task and accumulator objects."""
-        from pyspark.accumulators import INT_ACCUMULATOR_PARAM, Accumulator, _accumulatorRegistry
-        from pyspark.taskcontext import TaskContext
-
-        old_context = TaskContext.get()
-        old_accumulators = _accumulatorRegistry.copy()
-        try:
-            TaskContext._setTaskContext(None)
-            context = TaskContext(stageId=91, localProperties={"owner": "existing"})
-            attributes = context.__dict__.copy()
-            accumulator_id = min([0, *_accumulatorRegistry.keys()]) - 1
-            accumulator = Accumulator(accumulator_id, 7, INT_ACCUMULATOR_PARAM)
-            expected = _accumulatorRegistry.copy()
-            for role, fail in (("executor", False), ("executor", True), ("driver", False)):
-                with (
-                    self.subTest(role=role, fail=fail),
-                    patch.dict(
-                        os.environ,
-                        {
-                            "PYSPARK_PLANNER_MEMORY_MB": "inherited-limit-must-not-be-read",
-                            "PYSPARK_EXECUTOR_MEMORY_MB": "inherited-limit-must-not-be-read",
-                        },
-                    ),
-                ):
-                    self._output_capture_round_trip(enabled=True, fail=fail, role=role)
-                self.assertIs(TaskContext.get(), context)
-                self.assertEqual(context.__dict__, attributes)
-                self.assertEqual(context.stageId(), 91)
-                self.assertEqual(context.getLocalProperty("owner"), "existing")
-                self.assertEqual(_accumulatorRegistry, expected)
-                self.assertIs(_accumulatorRegistry[accumulator_id], accumulator)
-                self.assertEqual(accumulator.value, 7)
-        finally:
-            TaskContext._setTaskContext(old_context)
-            _accumulatorRegistry.clear()
-            _accumulatorRegistry.update(old_accumulators)
-
-    def test_rtm_output_capture_executor_lifetime_and_restore(self):
-        """RTM output capture includes deserialize, reader, open, polls and close once."""
-        response, stdout, stderr = self._output_capture_round_trip(enabled=True)
-        self.assertEqual([read_int(response), read_int(response)], [0, 0])
-        for position in (1, 2):
-            self.assertEqual(read_int(response), worker.POLL_RESULT)
-            arrow = self._read_arrow_frames(response)
-            self.assertEqual(read_int(arrow), worker.NON_EMPTY_PYARROW_RECORD_BATCHES)
-            self.assertEqual(read_int(arrow), SpecialLengths.START_ARROW_STREAM)
-            batches = list(ArrowStreamSerializer().load_stream(arrow))
-            self.assertEqual([row for b in batches for row in b.to_pylist()], [{"id": position}])
-            self.assertEqual(read_int(response), worker.POLL_COMPLETED)
-            self.assertEqual(json.loads(response.read(read_int(response))), position)
-        self.assertEqual(
-            [read_int(response), read_int(response)], [0, SpecialLengths.END_OF_STREAM]
-        )
-        self.assertEqual(response.read(), b"")
-        lines = stdout.splitlines()
-        records = [json.loads(line.split(":", 2)[2]) for line in lines if not line.endswith(":")]
-        self.assertEqual(sum(line.endswith(":") for line in lines), 1)
-        for stage in ("deserialize", "reader", "open", "poll1", "poll2", "close"):
-            for stream, level in (("stdout", "INFO"), ("stderr", "ERROR"), ("warning", "WARNING")):
-                message = f"RTM output capture {stage} {stream}"
-                self.assertEqual(
-                    [(r["level"], r["msg"]) for r in records if r["msg"] == message],
-                    [(level, message)],
-                )
-                if stream != "warning":
-                    self.assertEqual(stderr.count(message), 1)
-
-    def test_rtm_output_capture_ordinary_error_restores_and_closes(self):
-        """Streams and handlers are restored when the fixture catches the worker SystemExit."""
-        response, stdout, _ = self._output_capture_round_trip(enabled=True, fail=True)
-        self.assertEqual([read_int(response), read_int(response)], [0, 0])
-        self.assertEqual(read_int(response), worker.POLL_RESULT)
-        self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
-        self.assertIn("ordinary output capture error", response.read(read_int(response)).decode())
-        self.assertEqual(response.read(), b"")  # No successful accumulator/completion trailer.
-        records = [
-            json.loads(line.split(":", 2)[2])
-            for line in stdout.splitlines()
-            if not line.endswith(":")
-        ]
-        self.assertEqual(sum(line.endswith(":") for line in stdout.splitlines()), 1)
-        self.assertEqual(sum(r["msg"] == "RTM output capture close stdout" for r in records), 1)
-
-    def test_rtm_output_capture_disabled_delegates_raw_streams(self):
-        """RTM output capture disabled keeps raw output and both initialization statuses."""
-        response, stdout, stderr = self._output_capture_round_trip(enabled=False)
-        self.assertEqual([read_int(response), read_int(response)], [0, 0])
-        self.assertNotIn("PYTHON_WORKER_LOGGING", stdout + stderr)
-        for stage in ("deserialize", "reader", "open", "poll1", "poll2", "close"):
-            self.assertEqual(stdout.count(f"RTM output capture {stage} stdout"), 1)
-            self.assertEqual(stderr.count(f"RTM output capture {stage} stderr"), 1)
-
-    def test_rtm_output_capture_does_not_wrap_driver(self):
-        """RTM output capture leaves the driver branch unchanged even with a session UUID."""
-        response, stdout, stderr = self._output_capture_round_trip(enabled=True, role="driver")
-        self.assertEqual([read_int(response), read_int(response)], [0, 0])
-        self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
-        self.assertNotIn("PYTHON_WORKER_LOGGING", stdout + stderr)
 
     def test_stream_reader_read_is_optional(self):
         class BaseFirst(DataSourceStreamReader, SupportsRealTimeMode):
@@ -1662,8 +1450,6 @@ class RealTimeSourceTests(unittest.TestCase):
         old_root, old_path = SparkFiles._root_directory, sys.path[:]
         old_running, old_context = SparkFiles._is_running_on_worker, TaskContext.get()
         old_accumulators = _accumulatorRegistry.copy()
-        old_stdout, old_stderr = sys.stdout, sys.stderr
-        old_handlers = logging.getLogger().handlers[:]
         try:
             TaskContext._setTaskContext(None)
             # Observe the real source-created reader; startup and dispatch still run unchanged.
@@ -1678,17 +1464,12 @@ class RealTimeSourceTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as error:
                         worker.main(request, response)
                     self.assertEqual(error.exception.code, -1)
-                self.assertIs(sys.stdout, old_stdout)
-                self.assertIs(sys.stderr, old_stderr)
-                self.assertEqual(logging.getLogger().handlers, old_handlers)
         finally:
             SparkFiles._root_directory = old_root
             SparkFiles._is_running_on_worker = old_running
             TaskContext._setTaskContext(old_context)
             _accumulatorRegistry.clear()
             _accumulatorRegistry.update(old_accumulators)
-            sys.stdout, sys.stderr = old_stdout, old_stderr
-            logging.getLogger().handlers[:] = old_handlers
             sys.path[:] = old_path
         self.assertEqual(len(readers), 1)
         response.seek(0)

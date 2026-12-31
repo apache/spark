@@ -30,7 +30,6 @@ import org.apache.spark.sql.connector.read.streaming.{AcceptsLatestSeenOffset, M
 import org.apache.spark.sql.execution.datasources.v2.python.PythonMicroBatchStream.nextStreamId
 import org.apache.spark.sql.execution.python.PythonWorkerEnvironment
 import org.apache.spark.sql.execution.python.streaming.PythonStreamingSourceRunner
-import org.apache.spark.sql.execution.streaming.runtime.QueryExecutionThread
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -69,18 +68,8 @@ abstract class PythonMicroBatchStreamBase(
       } else {
         None
       }
-    // The session that started the query owns its worker logs.
-    val sessionUUID = Thread.currentThread() match {
-      case thread: QueryExecutionThread =>
-        thread.originatingSession.collect {
-          case session if session.sessionState.conf.pythonWorkerLoggingEnabled =>
-            session.sessionUUID
-        }
-      case _ => None
-    }
     realTimeReaderFactory = Some(new PythonRealTimePartitionReaderFactory(
-      function, outputSchema, maxRecords, batchDelayNs, workerEnvVars, jobArtifactUUID,
-      sessionUUID))
+      function, outputSchema, maxRecords, batchDelayNs, workerEnvVars, jobArtifactUUID))
   }
 
   protected var currentRealTimeOffset: Option[Offset] = None
