@@ -18,7 +18,10 @@
 import io
 import json
 import os
+import pickle
+import struct
 import sys
+import tempfile
 import time
 import unittest
 from array import array
@@ -2246,6 +2249,220 @@ class RealTimeSourceTests(unittest.TestCase):
                         "JSON" if isinstance(invalid, dict) else "DATA_SOURCE_TYPE_MISMATCH",
                         message,
                     )
+
+    def _exercise_reused_main(self, directory, values, failure=None):
+        from decimal import Decimal
+        from pathlib import Path
+
+        from pyspark.accumulators import Accumulator, AddingAccumulatorParam, _accumulatorRegistry
+        from pyspark.core.broadcast import _broadcastRegistry
+        from pyspark.core.files import SparkFiles
+        from pyspark.taskcontext import BarrierTaskContext, TaskContext
+
+        class Reader(DataSourceStreamReader, SupportsRealTimeMode):
+            def __init__(self, source_value):
+                self.source_value = source_value
+                self.closed = False
+
+            def planInputPartitions(self, start):
+                return [InputPartition(start)]
+
+            def open(self, partition):
+                from pyspark.accumulators import _accumulatorRegistry
+                from pyspark.core.broadcast import _broadcastRegistry
+
+                self.partition = partition.value
+                self.context = TaskContext.get()
+                self.registry_before = list(_accumulatorRegistry)
+                self.accumulator = Accumulator(
+                    8000 + partition.value, partition.value, AddingAccumulatorParam(0)
+                )
+                self.spark_root = SparkFiles.getRootDirectory()
+                self.broadcasts = {key: value.value for key, value in _broadcastRegistry.items()}
+
+            def poll(self, timeout):
+                return iter([]), self.partition
+
+            def close(self):
+                self.closed = True
+                self.close_context = TaskContext.get()
+                if failure == "close":
+                    raise RuntimeError("source close failed")
+
+        class Source(DataSource):
+            def streamReader(self, schema):
+                if failure == "init":
+                    raise RuntimeError("source init failed")
+                self.calls = getattr(self, "calls", 0) + 1
+                return Reader((self.options["value"], self.calls))
+
+        readers, acks, results = [], [], []
+        stream_reader = worker._streamReader
+
+        def record_reader(source, schema):
+            reader = stream_reader(source, schema)
+            readers.append(reader)
+            return reader
+
+        class Response(io.BytesIO):
+            def write(self, contents):
+                if contents == struct.pack("!i", SpecialLengths.END_OF_STREAM):
+                    acks.append(
+                        (TaskContext.get(), BarrierTaskContext._taskContext, readers[-1].closed)
+                    )
+                return super().write(contents)
+
+        old_context, old_barrier = TaskContext.get(), BarrierTaskContext._taskContext
+        old_root, old_running, old_path = (
+            SparkFiles._root_directory,
+            SparkFiles._is_running_on_worker,
+            sys.path[:],
+        )
+        old_accumulators, old_broadcasts = _accumulatorRegistry.copy(), _broadcastRegistry.copy()
+        try:
+            TaskContext._setTaskContext(None)
+            BarrierTaskContext._setTaskContext(None)
+            stale = TaskContext(cpuAmount=Decimal("7"))
+            TaskContext._setTaskContext(stale)
+            BarrierTaskContext._setTaskContext(stale)
+            _broadcastRegistry.clear()
+            for value in values:
+                request = io.BytesIO()
+                version = (
+                    "invalid"
+                    if failure == "version"
+                    else (f"{sys.version_info.major}.{sys.version_info.minor}")
+                )
+                write_with_length(version.encode(), request)
+                payload = dict(
+                    stageId=value,
+                    partitionId=value,
+                    attemptNumber=0,
+                    taskAttemptId=value + 100,
+                    cpus=1,
+                    resources={"gpu": {"name": "gpu", "addresses": [str(value)]}},
+                    localProperties={"invocation": str(value)},
+                )
+                write_with_length(json.dumps(payload).encode(), request)
+                root = Path(directory) / str(value)
+                root.mkdir()
+                write_with_length(str(root).encode(), request)
+                write_int(1, request)
+                write_with_length(f"task-{value}.zip".encode(), request)
+                request.write(b"\x00")
+                write_int(1 if not results else 2, request)
+                if results:
+                    write_long(-results[-1]["value"] - 7001, request)
+                broadcast = root / "broadcast"
+                with broadcast.open("wb") as stream:
+                    pickle.dump(value, stream)
+                write_long(7000 + value, request)
+                write_with_length(str(broadcast).encode(), request)
+                pickleSer._write_with_length(Source({"value": str(value)}), request)
+                write_with_length(
+                    StructType([StructField("id", LongType())]).json().encode(), request
+                )
+                write_int(1, request)
+                write_long(0, request)
+                write_int(worker.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID, request)
+                pickleSer._write_with_length(InputPartition(value), request)
+                if failure != "eof":
+                    write_int(worker.POLL_FUNC_ID, request)
+                    write_long(1000, request)
+                    write_int(worker.STOP_FUNC_ID, request)
+                    if failure != "tail-eof":
+                        write_int(
+                            99 if failure == "tail" else SpecialLengths.END_OF_STREAM, request
+                        )
+                request.seek(0)
+                response = Response()
+                with (
+                    patch.object(worker, "_WORKER_ROLE", "executor"),
+                    patch.object(worker, "_streamReader", side_effect=record_reader),
+                ):
+                    if failure == "accumulator":
+                        with patch.object(
+                            worker,
+                            "send_accumulator_updates",
+                            side_effect=RuntimeError("accumulator send failed"),
+                        ):
+                            with self.assertRaisesRegex(RuntimeError, "accumulator send failed"):
+                                worker.main(request, response)
+                    elif failure == "tail-eof":
+                        with self.assertRaises(EOFError):
+                            worker.main(request, response)
+                    elif failure:
+                        with self.assertRaises(SystemExit) as raised:
+                            worker.main(request, response)
+                        self.assertEqual(raised.exception.code, -1)
+                    else:
+                        worker.main(request, response)
+                self.assertIsNone(TaskContext.get())
+                self.assertIsNone(BarrierTaskContext._taskContext)
+                response.seek(0)
+                if failure in ("version", "init"):
+                    self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+                    response.read(read_int(response))
+                else:
+                    self.assertEqual([read_int(response), read_int(response)], [0, 0])
+                    if failure != "eof":
+                        self.assertEqual(read_int(response), worker.POLL_RESULT)
+                        arrow_data = self._read_arrow_frames(response)
+                        self.assertEqual(read_int(arrow_data), worker.EMPTY_PYARROW_RECORD_BATCHES)
+                        self.assertEqual(read_int(response), worker.POLL_COMPLETED)
+                        self.assertEqual(json.loads(response.read(read_int(response))), value)
+                    if failure in ("eof", "close"):
+                        self.assertEqual(read_int(response), SpecialLengths.PYTHON_EXCEPTION_THROWN)
+                        response.read(read_int(response))
+                    elif failure != "accumulator":
+                        self.assertEqual(read_int(response), 1)
+                        self.assertEqual(
+                            pickleSer._read_with_length(response), (8000 + value, value)
+                        )
+                        if failure == "tail":
+                            self.assertEqual(read_int(response), SpecialLengths.END_OF_DATA_SECTION)
+                        elif failure is None:
+                            self.assertEqual(read_int(response), SpecialLengths.END_OF_STREAM)
+                self.assertEqual(response.read(), b"")
+                if failure:
+                    self.assertEqual(acks, [])
+                else:
+                    reader = readers[-1]
+                    self.assertIs(reader.close_context, reader.context)
+                    self.assertEqual(reader.context.partitionId(), value)
+                    self.assertEqual(reader.context.taskAttemptId(), value + 100)
+                    self.assertEqual(reader.context.getLocalProperty("invocation"), str(value))
+                    self.assertEqual(reader.context.resources()["gpu"].addresses, [str(value)])
+                    self.assertIsNone(reader.context._cpuAmount)
+                    self.assertEqual(reader.source_value, (str(value), 1))
+                    self.assertEqual(reader.partition, value)
+                    self.assertEqual(reader.registry_before, [])
+                    self.assertEqual(reader.spark_root, str(root))
+                    self.assertIn(str(root / f"task-{value}.zip"), sys.path)
+                    self.assertEqual(reader.broadcasts, {7000 + value: value})
+                    results.append({"value": value, "reader": reader})
+            if not failure:
+                self.assertEqual(acks, [(None, None, True)] * len(values))
+                self.assertIsNot(results[0]["reader"], results[1]["reader"])
+                self.assertIsNot(results[0]["reader"].context, results[1]["reader"].context)
+        finally:
+            TaskContext._setTaskContext(old_context)
+            BarrierTaskContext._setTaskContext(old_barrier)
+            SparkFiles._root_directory, SparkFiles._is_running_on_worker = old_root, old_running
+            sys.path[:] = old_path
+            _accumulatorRegistry.clear()
+            _accumulatorRegistry.update(old_accumulators)
+            _broadcastRegistry.clear()
+            _broadcastRegistry.update(old_broadcasts)
+
+    def test_reused_executor_main_resets_invocations_and_acknowledges_after_close(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._exercise_reused_main(directory, [11, 22])
+
+    def test_reused_executor_main_resets_every_failure_exit_without_success_ack(self):
+        for failure in ("version", "init", "close", "accumulator", "tail", "tail-eof", "eof"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                self._exercise_reused_main(directory, [11], failure)
 
 
 if __name__ == "__main__":

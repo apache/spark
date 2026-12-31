@@ -32,11 +32,11 @@ import org.apache.arrow.vector.ipc.{ArrowStreamReader, ReadChannel}
 import org.apache.arrow.vector.ipc.message.{MessageChannelReader, MessageResult}
 
 import org.apache.spark.{SparkEnv, TaskContext}
-import org.apache.spark.api.python.{BasePythonRunner, PythonFunction, PythonWorker, PythonWorkerFactory, PythonWorkerUtils, SpecialLengths}
+import org.apache.spark.api.python.{BasePythonRunner, PythonFunction, PythonWorker, PythonWorkerFactory, PythonWorkerHandle, PythonWorkerUtils, SpecialLengths}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.TASK_ATTEMPT_ID
 import org.apache.spark.internal.config.{BUFFER_SIZE, EXECUTOR_CORES}
-import org.apache.spark.internal.config.Python.{PYSPARK_EXECUTOR_MEMORY, PYTHON_AUTH_SOCKET_TIMEOUT, PYTHON_TASK_KILL_TIMEOUT}
+import org.apache.spark.internal.config.Python.{PYSPARK_EXECUTOR_MEMORY, PYTHON_AUTH_SOCKET_TIMEOUT, PYTHON_DAEMON_MODULE, PYTHON_TASK_KILL_TIMEOUT, PYTHON_USE_DAEMON, PYTHON_WORKER_REUSE}
 import org.apache.spark.resource.ResourceProfile
 import org.apache.spark.resource.ResourceProfile.{EXECUTOR_CORES_LOCAL_PROPERTY, MAX_TASKS_PER_EXECUTOR_LOCAL_PROPERTY, PYSPARK_MEMORY_LOCAL_PROPERTY}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -46,6 +46,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
+import org.apache.spark.util.Utils
 
 class PythonRealTimeSourceRunner(
     func: PythonFunction,
@@ -70,11 +71,20 @@ class PythonRealTimeSourceRunner(
   private val pythonExec = func.pythonExec
   private val workerModule = "pyspark.sql.streaming.python_streaming_source_runner"
   private val stopped = new AtomicBoolean(false)
-  private val workerKillInitiated = new AtomicBoolean(false)
+  private val ownership = new Object
+  private var terminalClaimed = false
+  private var abort = false
+  private var consumptionComplete = false
+  private var consumptionVeto = false
+  private var frozenEnv = Map.empty[String, String]
+  private val useDaemon = conf.get(PYTHON_USE_DAEMON)
+  private val reuseWorker = conf.get(PYTHON_WORKER_REUSE)
+  private val daemonModule = conf.get(PYTHON_DAEMON_MODULE)
+    .getOrElse(PythonWorkerFactory.defaultDaemonModule)
+  private val effectiveDaemon = useDaemon && !Utils.isWindows
   private val arrowResourcesClosed = new AtomicBoolean(false)
   private var initialized = false
   private var worker: Option[PythonWorker] = None
-  private var workerFactory: Option[PythonWorkerFactory] = None
   private var dataOut: DataOutputStream = _
   private var dataIn: DataInputStream = _
   private var arrowRows: Option[IncrementalArrowRows] = None
@@ -85,44 +95,87 @@ class PythonRealTimeSourceRunner(
   private val allocator = ArrowUtils.rootAllocator.newChildAllocator(
     "Python real-time source reader", 0, Long.MaxValue)
 
-  private def startWorkerMonitor(pythonWorker: PythonWorker, factory: PythonWorkerFactory): Unit = {
+  private def hasTerminalClaim: Boolean = ownership.synchronized { terminalClaimed }
+
+  private def startWorkerMonitor(): Unit = {
     val monitor = new Thread(
       s"Python real-time source worker monitor for partition $partitionIndex") {
       setDaemon(true)
-      override def run(): Unit = monitorWorker(pythonWorker, factory)
+      override def run(): Unit = {
+        while (!context.isInterrupted() && !context.isCompleted() && !hasTerminalClaim) {
+          Thread.sleep(workerMonitorIntervalMs)
+        }
+        if (context.isInterrupted() && !hasTerminalClaim) {
+          Thread.sleep(taskKillTimeoutMs)
+          try {
+            logWarning(
+              log"Incomplete task interrupted. " +
+                log"Attempting to kill Python real-time reader worker. " +
+                log"taskAttemptId=${MDC(TASK_ATTEMPT_ID, context.taskAttemptId())}")
+            abortWorker()
+          } catch {
+            case NonFatal(exception) =>
+              logWarning("Error killing the Python real-time reader worker", exception)
+          }
+        }
+      }
     }
     monitor.start()
   }
 
-  private def monitorWorker(pythonWorker: PythonWorker, factory: PythonWorkerFactory): Unit = {
-    while (!context.isInterrupted() && !context.isCompleted() && !stopped.get()) {
-      Thread.sleep(workerMonitorIntervalMs)
-    }
-    if (context.isCompleted() || stopped.get() || !context.isInterrupted()) {
-      return
-    }
-    Thread.sleep(taskKillTimeoutMs)
-    if (
-      !context.isCompleted() &&
-      !stopped.get() &&
-      workerKillInitiated.compareAndSet(false, true)
-    ) {
-      try {
-        logWarning(
-          log"Incomplete task interrupted. Attempting to kill Python real-time reader worker. " +
-            log"taskAttemptId=${MDC(TASK_ATTEMPT_ID, context.taskAttemptId())}")
-        factory.stopWorker(pythonWorker)
-      } catch {
-        case NonFatal(exception) =>
-          logWarning("Error killing the Python real-time reader worker", exception)
+  private[streaming] def acquireWorker(
+      environment: Map[String, String]): (PythonWorker, Option[PythonWorkerHandle]) =
+    env.createPythonWorker(pythonExec, workerModule, daemonModule, environment, useDaemon)
+
+  private[streaming] def releaseWorker(pythonWorker: PythonWorker): Unit =
+    env.releasePythonWorker(pythonExec, workerModule, daemonModule, frozenEnv, pythonWorker)
+
+  private[streaming] def destroyWorker(pythonWorker: PythonWorker): Unit =
+    env.destroyPythonWorker(pythonExec, workerModule, daemonModule, frozenEnv, pythonWorker)
+
+  private[streaming] def workerEnvironment: Map[String, String] = frozenEnv
+
+  private[sql] def onBatchReadCompletion(successful: Boolean): Unit = ownership.synchronized {
+    if (successful) consumptionComplete = true else consumptionVeto = true
+  }
+
+  private def disposeWorker(release: Boolean): Unit = {
+    val claimed = ownership.synchronized {
+      if (terminalClaimed) {
+        None
+      } else {
+        worker.map { pythonWorker =>
+          terminalClaimed = true
+          val clean = release && reuseWorker && effectiveDaemon && initialized &&
+            consumptionComplete && !consumptionVeto && !abort && pollingStopped &&
+            arrowRows.isEmpty && responseInput == null && pollFailure.isEmpty &&
+            !context.isFailed() && !context.isInterrupted() &&
+            !Thread.currentThread().isInterrupted
+          (pythonWorker, clean)
+        }
       }
+    }
+    claimed.foreach { case (pythonWorker, clean) =>
+      if (clean) releaseWorker(pythonWorker) else destroyWorker(pythonWorker)
     }
   }
 
-  private[streaming] def createWorkerFactory(): PythonWorkerFactory =
-    new PythonWorkerFactory(pythonExec, workerModule, envVars.asScala.toMap, false)
+  private[streaming] def abortWorker(): Unit = {
+    ownership.synchronized { abort = true }
+    disposeWorker(release = false)
+  }
 
   def init(): Unit = {
+    try initialize() catch {
+      case error: Throwable =>
+        try abortWorker() catch {
+          case cleanup: Throwable if cleanup ne error => error.addSuppressed(cleanup)
+        }
+        throw error
+    }
+  }
+
+  private def initialize(): Unit = {
     envVars.put("SPARK_LOCAL_DIRS",
       env.blockManager.diskBlockManager.localDirs.map(_.getPath()).mkString(","))
     envVars.put("SPARK_AUTH_SOCKET_TIMEOUT", conf.get(PYTHON_AUTH_SOCKET_TIMEOUT).toString)
@@ -158,11 +211,24 @@ class PythonRealTimeSourceRunner(
     }
 
     envVars.put(WORKER_ROLE_ENV_VAR, "executor")
-    val factory = createWorkerFactory()
-    workerFactory = Some(factory)
-    val (pythonWorker, _) = factory.createSimpleWorker(blockingMode = true)
-    worker = Some(pythonWorker)
-    startWorkerMonitor(pythonWorker, factory)
+    if (reuseWorker) envVars.put("SPARK_REUSE_WORKER", "1")
+    else envVars.remove("SPARK_REUSE_WORKER")
+    frozenEnv = envVars.asScala.toMap
+    val (pythonWorker, _) = acquireWorker(frozenEnv)
+    val aborted = ownership.synchronized {
+      worker = Some(pythonWorker)
+      abort || stopped.get() || context.isFailed() || context.isInterrupted()
+    }
+    if (aborted) {
+      abortWorker()
+      throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+        "initialize real-time reader", "Task stopped during Python worker acquisition")
+    }
+    if (pythonWorker.selectionKey != null) pythonWorker.selectionKey.cancel()
+    if (pythonWorker.selector != null) pythonWorker.selector.close()
+    pythonWorker.channel.configureBlocking(true)
+    pythonWorker.refresh()
+    startWorkerMonitor()
 
     dataOut = new DataOutputStream(new BufferedOutputStream(
       Channels.newOutputStream(pythonWorker.channel), bufferSize))
@@ -272,15 +338,7 @@ class PythonRealTimeSourceRunner(
     responseInput = null
   }
 
-  private def stopWorker(factory: PythonWorkerFactory): Unit = {
-    worker.foreach { pythonWorker =>
-      if (workerKillInitiated.compareAndSet(false, true)) {
-        factory.stopWorker(pythonWorker)
-      }
-    }
-  }
-
-  private def stopGracefully(factory: PythonWorkerFactory): Unit = {
+  private def stopGracefully(): Unit = {
     val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WORKER_STOP_TIMEOUT_MS)
     val stopError = new AtomicReference[Throwable]()
     val stopThread = new Thread("python-real-time-partition-stop") {
@@ -306,11 +364,11 @@ class PythonRealTimeSourceRunner(
     PythonRealTimeStopUtils.awaitThreadUntil(
       stopThread,
       deadlineNs,
-      () => stopWorker(factory))
+      () => abortWorker())
     Option(stopError.get()).foreach(error => throw error)
   }
 
-  private def closeArrowResources(): Unit = {
+  private[streaming] def closeArrowResources(): Unit = {
     if (arrowResourcesClosed.compareAndSet(false, true)) {
       try {
         closeArrowResponse()
@@ -322,51 +380,34 @@ class PythonRealTimeSourceRunner(
 
   def stop(): Unit = {
     if (!stopped.compareAndSet(false, true)) return
-    var stopFailure: Throwable = null
-    def cleanupWorker(action: => Unit, message: String): Unit = {
+    var failure: Throwable = null
+    var protocolComplete = false
+    def attempt(action: => Unit): Unit = {
       try action catch {
         case error: Throwable =>
-          if (stopFailure != null) {
-            if (error ne stopFailure) stopFailure.addSuppressed(error)
-          } else if (!NonFatal(error)) {
-            throw error
-          }
-          if (NonFatal(error)) logWarning(message, error)
+          if (failure == null) failure = error
+          else if (error ne failure) failure.addSuppressed(error)
       }
     }
-    try {
-      if (
-        initialized &&
-        arrowRows.isEmpty &&
-        pollFailure.isEmpty &&
-        !context.isInterrupted() &&
-        !Thread.currentThread().isInterrupted
-      ) {
-        workerFactory.foreach(stopGracefully)
-      }
-    } catch {
-      case error: Throwable =>
-        stopFailure = error
-        if (NonFatal(error)) logWarning("Error stopping the Python real-time reader", error)
-        throw error
-    } finally {
-      try {
-        workerFactory.foreach { factory =>
-          try {
-            cleanupWorker(stopWorker(factory), "Error stopping the Python real-time reader worker")
-          } finally {
-            cleanupWorker(factory.stop(),
-              "Error stopping the Python real-time reader worker factory")
-          }
-        }
-      } finally {
-        try closeArrowResources() catch {
-          case error: Throwable if stopFailure != null =>
-            if (error ne stopFailure) stopFailure.addSuppressed(error)
-        }
+    if (initialized && arrowRows.isEmpty && pollFailure.isEmpty &&
+        !context.isInterrupted() && !Thread.currentThread().isInterrupted) {
+      attempt(stopGracefully())
+      protocolComplete = failure == null
+    }
+    if (failure != null) {
+      attempt(abortWorker())
+      attempt(closeArrowResources())
+    } else {
+      attempt(closeArrowResources())
+      if (failure != null) {
+        attempt(abortWorker())
+      } else {
+        attempt(disposeWorker(release = protocolComplete))
       }
     }
+    if (failure != null) throw failure
   }
+
 }
 
 private[streaming] final class PythonRealTimeArrowInput(

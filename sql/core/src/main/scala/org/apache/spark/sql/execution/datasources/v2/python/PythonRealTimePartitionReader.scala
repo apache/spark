@@ -54,7 +54,9 @@ private[sql] class PythonRealTimePartitionReaderFactory(
               if (!context.isFailed() && !context.isInterrupted()) throw error
             }
           })
-          runner.stop()
+          try runner.stop() catch {
+            case cleanup: Throwable if cleanup ne error => error.addSuppressed(cleanup)
+          }
           throw error
       }
       TaskContext.get().addTaskCompletionListener[Unit](_ => runner.stop())
@@ -70,6 +72,8 @@ private[sql] class PythonRealTimePartitionReaderFactory(
       override def hasPendingRecords: Boolean = runner.hasPendingRecords
       override def completedOffset: Option[PartitionOffset] =
         runner.getOffset().map(PythonStreamingSourcePartitionOffset)
+      override private[sql] def onBatchReadCompletion(successful: Boolean): Unit =
+        runner.onBatchReadCompletion(successful)
       override def close(): Unit = runner.stop()
     }
   }

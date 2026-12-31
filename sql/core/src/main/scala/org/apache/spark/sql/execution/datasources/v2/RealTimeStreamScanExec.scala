@@ -59,6 +59,7 @@ private[sql] trait SupportsRealTimeBatchRead extends PartitionReader[InternalRow
   def hasPendingRecords: Boolean
   def stopPolling(): Unit
   def completedOffset: Option[PartitionOffset]
+  private[sql] def onBatchReadCompletion(successful: Boolean): Unit = {}
 }
 
 private[sql] class RealTimeBatchReaderWrap(
@@ -80,6 +81,7 @@ private[sql] class RealTimeBatchReaderWrap(
     firstFailure.foreach(throw _)
     try body catch {
       case error: Throwable =>
+        reader.onBatchReadCompletion(successful = false)
         if (firstFailure.isEmpty) firstFailure = Some(error)
         throw error
     }
@@ -108,6 +110,7 @@ private[sql] class RealTimeBatchReaderWrap(
             offsets.add(PartitionOffsetWithIndex(reader.partitionIndex, offset))
           }
           finished = true
+          reader.onBatchReadCompletion(successful = true)
         }
       }
     }
@@ -143,8 +146,14 @@ private[sql] class RealTimeBatchReaderWrap(
   } {
     if (!closed) {
       closed = true
+      val context = TaskContext.get()
+      if (!finished || preparedRow || firstFailure.nonEmpty ||
+          context.isInterrupted() || context.isFailed()) {
+        reader.onBatchReadCompletion(successful = false)
+      }
       try reader.close() catch {
         case error: Throwable =>
+          reader.onBatchReadCompletion(successful = false)
           if (firstFailure.isEmpty) firstFailure = Some(error)
           throw error
       }

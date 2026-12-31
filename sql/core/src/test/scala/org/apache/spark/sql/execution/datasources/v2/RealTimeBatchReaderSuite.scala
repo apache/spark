@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution.datasources.v2
 
+import scala.collection.mutable.ArrayBuffer
+
 import org.apache.spark.{SparkException, SparkFunSuite, TaskContext, TaskContextImpl}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.read.streaming.PartitionOffset
@@ -43,6 +45,8 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
     var offsetReads = 0
     var closes = 0
     var stopped = false
+    val completions = ArrayBuffer.empty[Boolean]
+    override def onBatchReadCompletion(successful: Boolean): Unit = completions += successful
     override def readNext(deadlineMs: Long): Boolean = {
       calls += 1
       clock.setTime(20)
@@ -226,6 +230,7 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
         assert(reader.stopped == (!Set("failure", "cancel").contains(outcome)))
         assert(reader.closes == 1)
         assert(reader.offsetReads == 0)
+        assert(reader.completions.nonEmpty && !reader.completions.last)
         assert(reports.value.isEmpty)
       }
     }
@@ -250,6 +255,7 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
         assert(reader.gets == 3)
         assert(reader.closes == 1)
         assert(reader.offsetReads == 1)
+        assert(reader.completions.toSeq == Seq(true))
         assert(reports.value.size() == 1)
         assert(reports.value.get(0).partitionOffset == Position(3))
       }
@@ -283,6 +289,7 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
         assert(reader.gets == 0)
         assert(reader.offsetReads == 0)
         assert(reader.closes == 1)
+        assert(reader.completions.nonEmpty && !reader.completions.last)
         assert(reports.value.isEmpty)
       }
     }
@@ -337,6 +344,7 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
         assert(reader.calls == readsBeforeRetry)
         assert(reader.closes == 1)
         assert(reader.offsetReads == 0)
+        assert(reader.completions.nonEmpty && !reader.completions.last)
         assert(reports.value.isEmpty)
       }
     }
@@ -360,6 +368,7 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
         assert(reader.calls == 1)
         assert(reader.gets == 0)
         assert(reader.offsetReads == 0)
+        assert(reader.completions.nonEmpty && !reader.completions.last)
         assert(reports.value.isEmpty)
       }
     }
@@ -383,6 +392,7 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
         wrapper.close()
         assert(reader.calls == 4)
         assert(reader.closes == 1)
+        assert(reader.completions.nonEmpty && !reader.completions.last)
         assert(reports.value.isEmpty)
       }
     }
@@ -403,6 +413,69 @@ class RealTimeBatchReaderSuite extends SparkFunSuite {
       assert(intercept[IllegalStateException](wrapper.close()) eq cleanup)
       assert(reader.closes == 1)
       assert(cleanup.getSuppressed.isEmpty)
+      assert(reader.completions.toSeq == Seq(true, false))
+    }
+  }
+
+
+  test("finite consumption attestation follows offset reporting and a later get can veto it") {
+    withClock { clock =>
+      val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+      val failure = new IllegalStateException("late get")
+      var completed = false
+      val reader = new FiniteReader(clock) {
+        override def onBatchReadCompletion(successful: Boolean): Unit = {
+          if (successful) {
+            assert(reports.value.size() == 1)
+            completed = true
+          }
+          super.onBatchReadCompletion(successful)
+        }
+        override def get(): InternalRow = {
+          if (completed) throw failure
+          super.get()
+        }
+      }
+      val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+      while (wrapper.next()) wrapper.get()
+      assert(reader.completions.toSeq == Seq(true))
+      assert(intercept[IllegalStateException](wrapper.get()) eq failure)
+      assert(!reader.completions.last, "Failure callback must deliver false before cleanup")
+      assert(intercept[IllegalStateException](wrapper.close()) eq failure)
+      assert(!reader.completions.last)
+    }
+  }
+
+  Seq(false, true).foreach { interrupted =>
+    test(s"a task state change after finite completion vetoes reuse - cancel=$interrupted") {
+      withClock { clock =>
+        val reader = new FiniteReader(clock)
+        val reports = new CollectionAccumulator[PartitionOffsetWithIndex]
+        val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+        while (wrapper.next()) wrapper.get()
+        assert(reader.completions.toSeq == Seq(true))
+        val context = TaskContext.get().asInstanceOf[TaskContextImpl]
+        if (interrupted) context.markInterrupted("cancel after finish")
+        else context.markTaskFailed(new IllegalStateException("failure after finish"))
+        wrapper.close()
+        assert(reader.completions.toSeq == Seq(true, false))
+      }
+    }
+  }
+
+  test("an offset reporting failure vetoes finite consumption") {
+    withClock { clock =>
+      val failure = new IllegalStateException("report offset")
+      val reports = new CollectionAccumulator[PartitionOffsetWithIndex] {
+        override def add(value: PartitionOffsetWithIndex): Unit = throw failure
+      }
+      val reader = new FiniteReader(clock)
+      val wrapper = new RealTimeBatchReaderWrap(reader, 20L, reports)
+      (1 to 3).foreach { _ => assert(wrapper.next()); wrapper.get() }
+      assert(intercept[IllegalStateException](wrapper.next()) eq failure)
+      assert(intercept[IllegalStateException](wrapper.close()) eq failure)
+      assert(!reader.completions.contains(true))
+      assert(reader.completions.nonEmpty && !reader.completions.last)
     }
   }
 

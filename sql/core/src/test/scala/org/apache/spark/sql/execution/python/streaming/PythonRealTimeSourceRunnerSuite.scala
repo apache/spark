@@ -41,20 +41,20 @@ import scala.jdk.CollectionConverters._
 import org.apache.arrow.memory.BufferAllocator
 import org.apache.arrow.vector.VectorSchemaRoot
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
-import org.mockito.Mockito.{doAnswer, mock, verify, when}
-import org.mockito.invocation.InvocationOnMock
 
 import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite, TaskContext, TaskContextImpl}
-import org.apache.spark.api.python.{PythonWorker, PythonWorkerFactory, PythonWorkerUtils, SimplePythonFunction, SpecialLengths}
+import org.apache.spark.api.python.{PythonWorker, PythonWorkerHandle, PythonWorkerUtils, SimplePythonFunction, SpecialLengths}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.arrow.ArrowWriter
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.ArrowUtils
-import org.apache.spark.util.{CollectionAccumulator, ThreadUtils}
+import org.apache.spark.util.{CollectionAccumulator, ThreadUtils, Utils}
 
 class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkContext {
   private val schema = StructType.fromDDL("id INT")
   private val scriptedMonitors = ArrayBuffer.empty[Thread]
+
+  private def effectiveDaemon(useDaemon: Boolean): Boolean = useDaemon && !Utils.isWindows
 
   override def afterAll(): Unit = {
     try {
@@ -219,16 +219,16 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
 
   test("RTM runner invalid acknowledgement forces cleanup") {
     val killFailure = new IOException("forced worker cleanup failed")
-    val factoryFailure = new IOException("factory finally failed")
+    val arrowFailure = new IOException("Arrow cleanup failed")
     withStopRunner(
-      terminalStatus = 99,
+      response = StopResponse(terminalStatus = 99),
       cleanupFailure = Some(killFailure),
-      factoryFailure = Some(factoryFailure)) {
+      arrowFailure = Some(arrowFailure)) {
       (runner, _, events) =>
         runner.init()
         val error = checkProtocolError("stop", "Expected status -4, got 99")(runner.stop())
-        assert(error.getSuppressed.toSeq == Seq(killFailure, factoryFailure))
-        assert(events.asScala.toSeq == Seq("stop worker", "stop factory"))
+        assert(error.getSuppressed.toSeq == Seq(killFailure, arrowFailure))
+        assert(events.asScala.toSeq == Seq("stop worker", "close Arrow"))
     }
   }
 
@@ -240,27 +240,306 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
           if (state == "failed") context.markTaskFailed(new IOException("task already failed"))
           else context.markInterrupted("already cancelled")
           runner.stop()
-          assert(events.asScala.toSeq == Seq("stop worker", "stop factory"))
+          assert(events.asScala.toSeq == Seq("close Arrow", "stop worker"))
       }
     }
   }
 
-  private def withStopRunner(
+  Seq(Seq.empty[Boolean], Seq(false), Seq(true), Seq(false, true), Seq(true, false)).foreach {
+    signals =>
+      test(s"RTM release requires successful finite consumption - signals=$signals") {
+        if (signals == Seq(true)) assume(effectiveDaemon(useDaemon = true))
+        withStopRunner() { (runner, _, events) =>
+          runner.init()
+          runner.stopPolling()
+          signals.foreach(runner.onBatchReadCompletion)
+          runner.stop()
+          runner.stop()
+          val expected = if (signals == Seq(true)) "release worker" else "stop worker"
+          assert(events.asScala.toSeq == Seq("close Arrow", expected))
+        }
+      }
+  }
+
+  Seq("invalid ACK", "truncated ACK", "negative accumulators", "partial accumulator",
+    "end of data").foreach { mode =>
+    test(s"RTM unhealthy STOP destroys an otherwise eligible worker - $mode") {
+      withStopRunner(response = StopResponse(
+        terminalStatus = if (mode == "end of data") SpecialLengths.END_OF_DATA_SECTION else
+          if (mode == "invalid ACK") 99 else SpecialLengths.END_OF_STREAM,
+        accumulatorCount = if (mode == "negative accumulators") -1 else
+          if (mode == "partial accumulator") 1 else 0,
+        incompleteAccumulator = mode == "partial accumulator",
+        truncateAck = mode == "truncated ACK")) { (runner, _, events) =>
+        runner.init()
+        runner.stopPolling()
+        runner.onBatchReadCompletion(successful = true)
+        intercept[Exception](runner.stop())
+        assert(events.asScala.count(_ == "stop worker") == 1)
+        assert(!events.contains("release worker"))
+      }
+    }
+  }
+
+  test("RTM Arrow cleanup failure denies release and preserves the cleanup error") {
+    val original = new IOException("Arrow close failed")
+    withStopRunner(arrowFailure = Some(original)) { (runner, _, events) =>
+      runner.init()
+      runner.stopPolling()
+      runner.onBatchReadCompletion(successful = true)
+      assert(intercept[IOException](runner.stop()) eq original)
+      assert(events.asScala.toSeq == Seq("close Arrow", "stop worker"))
+    }
+  }
+
+  Seq(false, true).foreach { release =>
+    test("RTM throwing terminal API is never followed by the other disposition - " +
+        s"release=$release") {
+      if (release) assume(effectiveDaemon(useDaemon = true))
+      val original = new IOException("terminal API failed")
+      withStopRunner(cleanupFailure = if (release) None else Some(original),
+        releaseFailure = if (release) Some(original) else None) { (runner, _, events) =>
+        runner.init()
+        runner.stopPolling()
+        runner.onBatchReadCompletion(successful = release)
+        assert(intercept[IOException](runner.stop()) eq original)
+        runner.stop()
+        val expected = if (release) "release worker" else "stop worker"
+        assert(events.asScala.toSeq == Seq("close Arrow", expected))
+      }
+    }
+  }
+
+  test("RTM init failure before acquisition keeps the original error and has no disposition") {
+    val original = new IOException("acquisition failed")
+    withStopRunner(acquisitionHook = () => throw original) { (runner, _, events) =>
+      assert(intercept[IOException](runner.init()) eq original)
+      runner.stop()
+      assert(events.asScala.toSeq == Seq("close Arrow"))
+    }
+  }
+
+  test("RTM init failure after acquisition destroys once and suppresses cleanup failure") {
+    val cleanup = new IOException("init cleanup failed")
+    withStopRunner(response = StopResponse(readerInitStatus = 99), cleanupFailure = Some(cleanup)) {
+      (runner, _, events) =>
+        val error = intercept[SparkException](runner.init())
+        assert(error.getCondition == "PYTHON_STREAMING_DATA_SOURCE_RUNTIME_ERROR")
+        assert(error.getMessage.contains("Expected status 0, got 99"))
+        assert(error.getSuppressed.toSeq == Seq(cleanup))
+        runner.stop()
+        assert(events.asScala.toSeq == Seq("stop worker", "close Arrow"))
+    }
+  }
+
+  test("RTM acquisition returned after stop is destroyed without initializing") {
+    val acquired = new CountDownLatch(1)
+    val proceed = new CountDownLatch(1)
+    withStopRunner(acquisitionHook = () => {
+      acquired.countDown()
+      assert(proceed.await(10, TimeUnit.SECONDS))
+    }) { (runner, _, events) =>
+      val error = new AtomicReference[Throwable]()
+      val initializer = new Thread(() => {
+        try runner.init() catch { case failure: Throwable => error.set(failure) }
+      })
+      initializer.start()
+      try {
+        assert(acquired.await(10, TimeUnit.SECONDS))
+        runner.stop()
+      } finally {
+        proceed.countDown()
+        initializer.join(10000L)
+      }
+      assert(!initializer.isAlive)
+      assert(events.asScala.count(_ == "stop worker") == 1,
+        "Worker acquired after stop must be destroyed once")
+      assert(error.get().getMessage.contains("stopped during Python worker acquisition"))
+      assert(events.asScala.toSeq == Seq("close Arrow", "stop worker"))
+    }
+  }
+
+  test("RTM monitor loses after release claim and concurrent completion writes no second STOP") {
+    assume(effectiveDaemon(useDaemon = true))
+    val claimed = new CountDownLatch(1)
+    val proceed = new CountDownLatch(1)
+    withStopRunner(releaseHook = () => {
+      claimed.countDown()
+      assert(proceed.await(10, TimeUnit.SECONDS))
+    }) { (runner, context, events) =>
+      runner.init()
+      runner.stopPolling()
+      runner.onBatchReadCompletion(successful = true)
+      context.addTaskCompletionListener[Unit](_ => runner.stop())
+      val failure = new AtomicReference[Throwable]()
+      val stopper = new Thread(() => {
+        try runner.stop() catch { case error: Throwable => failure.set(error) }
+      })
+      stopper.start()
+      try {
+        assert(claimed.await(10, TimeUnit.SECONDS))
+        runner.abortWorker()
+        runner.stop()
+        context.markTaskCompleted(None)
+      } finally {
+        proceed.countDown()
+        stopper.join(10000L)
+      }
+      assert(!stopper.isAlive && failure.get() == null)
+      assert(events.asScala.toSeq == Seq("close Arrow", "release worker"))
+    }
+  }
+
+  test("RTM monitor destroys a cancelled worker blocked in a poll read") {
+    val entered = new CountDownLatch(1)
+    withStopRunner(pollStarted = Some(entered)) { (runner, context, events) =>
+      runner.init()
+      val failure = new AtomicReference[Throwable]()
+      val poller = new Thread(() => {
+        try runner.poll(System.currentTimeMillis() + 30000L) catch {
+          case error: Throwable => failure.set(error)
+        }
+      })
+      poller.start()
+      try {
+        assert(entered.await(10, TimeUnit.SECONDS))
+        context.markInterrupted("cancel blocked poll")
+        poller.join(10000L)
+        assert(!poller.isAlive && failure.get() != null)
+        val original = failure.get()
+        assert(intercept[Throwable](runner.poll(Long.MaxValue)) eq original)
+        assert(runner.getOffset().isEmpty)
+      } finally {
+        runner.abortWorker()
+        poller.join(10000L)
+      }
+      runner.stop()
+      assert(events.asScala.toSeq == Seq("stop worker", "close Arrow"))
+    }
+  }
+
+  test("RTM destruction while graceful STOP is in flight cannot subsequently release") {
+    val entered = new CountDownLatch(1)
+    val proceed = new CountDownLatch(1)
+    withStopRunner(stopBarrier = Some((entered, proceed))) { (runner, _, events) =>
+      runner.init()
+      runner.stopPolling()
+      runner.onBatchReadCompletion(successful = true)
+      val failure = new AtomicReference[Throwable]()
+      val stopper = new Thread(() => {
+        try runner.stop() catch { case error: Throwable => failure.set(error) }
+      })
+      stopper.start()
+      try {
+        assert(entered.await(10, TimeUnit.SECONDS))
+        runner.abortWorker()
+      } finally {
+        proceed.countDown()
+        stopper.join(10000L)
+      }
+      assert(!stopper.isAlive && failure.get() != null)
+      assert(!events.contains("release worker"))
+      assert(events.asScala.count(_ == "stop worker") == 1)
+    }
+  }
+
+  test("RTM STOP timeout destroys exactly once and never releases") {
+    val entered = new CountDownLatch(1)
+    val proceed = new CountDownLatch(1)
+    withStopRunner(stopBarrier = Some((entered, proceed))) { (runner, _, events) =>
+      runner.init()
+      runner.stopPolling()
+      runner.onBatchReadCompletion(successful = true)
+      val failure = new AtomicReference[Throwable]()
+      val stopper = new Thread(() => {
+        try runner.stop() catch { case error: Throwable => failure.set(error) }
+      })
+      stopper.start()
+      try {
+        assert(entered.await(10, TimeUnit.SECONDS))
+        stopper.join(15000L)
+        assert(!stopper.isAlive)
+        assert(failure.get().isInstanceOf[java.util.concurrent.TimeoutException])
+        assert(events.asScala.toSeq == Seq("stop worker", "close Arrow"))
+      } finally {
+        proceed.countDown()
+        runner.abortWorker()
+        stopper.join(10000L)
+      }
+    }
+  }
+
+  test("RTM ten pooled tasks use one factory and complete blocking cycles") {
+    import org.apache.spark.SparkEnv
+    import org.apache.spark.sql.IntegratedUDFTestUtils.shouldTestPandasUDFs
+    import scala.util.Try
+
+    assume(shouldTestPandasUDFs)
+    assume(effectiveDaemon(useDaemon = true))
+    sc = new SparkContext(new SparkConf().setMaster("local[1]")
+      .setAppName("RTM shared factory").set("spark.ui.enabled", "false")
+      .set("spark.python.worker.reuse", "true").set("spark.python.use.daemon", "true"))
+    val (function, partitions) = PythonRealTimeReuseTest.prepare(1 to 10)
+    val marker = java.util.UUID.randomUUID().toString
+    val results = partitions.zipWithIndex.map { case (partition, index) =>
+      val result = Try(PythonRealTimeReuseTest.run(sc, function, partition, index + 1, marker))
+      assert(result.isSuccess, s"Blocking RTM cycle must succeed: $result")
+      result.get
+    }
+    assert(results.forall(result => result.blocking && result.error.isEmpty))
+    assert(results.map(_.pid).distinct.size == 1)
+    val field = classOf[SparkEnv].getDeclaredFields.find(_.getName == "pythonWorkers").get
+    field.setAccessible(true)
+    val factories = field.get(SparkEnv.get).asInstanceOf[scala.collection.Map[Any, Any]]
+      .filter { case (key, _) =>
+        key.asInstanceOf[Product].productElement(3).asInstanceOf[Map[String, String]]
+          .get("SPARK_RTM_REUSE_TEST").contains(marker)
+      }
+    assert(factories.size == 1)
+    val factory = factories.values.head.asInstanceOf[AnyRef]
+    val monitors = Thread.getAllStackTraces.keySet().asScala.filter { thread =>
+      thread.getName.startsWith("Idle Worker Monitor for ") &&
+        thread.getClass.getDeclaredFields.exists { outer =>
+          outer.setAccessible(true)
+          outer.get(thread) eq factory
+        }
+    }
+    assert(monitors.size == 1)
+    info(s"RTM key factory entries=${factories.size}, owned monitors=${monitors.size}")
+  }
+
+  private case class StopResponse(
       terminalStatus: Int = SpecialLengths.END_OF_STREAM,
+      accumulatorCount: Int = 0,
+      incompleteAccumulator: Boolean = false,
+      truncateAck: Boolean = false,
+      readerInitStatus: Int = 0)
+
+  private def withStopRunner(
+      response: StopResponse = StopResponse(),
       cleanupFailure: Option[Throwable] = None,
-      factoryFailure: Option[Throwable] = None)(
+      arrowFailure: Option[Throwable] = None,
+      releaseFailure: Option[Throwable] = None,
+      acquisitionHook: () => Unit = () => (),
+      releaseHook: () => Unit = () => (),
+      pollStarted: Option[CountDownLatch] = None,
+      stopBarrier: Option[(CountDownLatch, CountDownLatch)] = None)(
       check: (PythonRealTimeSourceRunner, TaskContextImpl,
         ConcurrentLinkedQueue[String]) => Unit): Unit = {
+    import response._
+
     sc = new SparkContext(new SparkConf().setMaster("local[1]")
-      .setAppName("RTM stop control").set("spark.ui.enabled", "false"))
+      .setAppName("RTM stop control").set("spark.ui.enabled", "false")
+      .set("spark.python.worker.reuse", "true").set("spark.python.use.daemon", "true")
+      .set("spark.python.task.killTimeout", "0ms"))
     val previousContext = TaskContext.get()
     val previousThreads = Thread.getAllStackTraces.keySet().asScala.toSet
     val channels = ArrayBuffer.empty[Channel]
     val context = TaskContext.empty()
     val events = new ConcurrentLinkedQueue[String]()
     var runner: PythonRealTimeSourceRunner = null
-    var factory: PythonWorkerFactory = null
     var worker: PythonWorker = null
+    var acquired = false
     var peerThread: Thread = null
     val peerFailure = new AtomicReference[Throwable]()
     var failure: Throwable = null
@@ -282,27 +561,34 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
       channels += peer
       peer.socket().setSoTimeout(5000)
       worker = PythonWorker(channel)
-      // The runner and its socket bytes are real. A mocked factory controls worker launch.
-      factory = mock(classOf[PythonWorkerFactory])
-      when(factory.createSimpleWorker(blockingMode = true)).thenReturn((worker, None))
-      doAnswer { _: InvocationOnMock =>
-        events.add("stop worker")
-        worker.stop()
-        cleanupFailure.foreach(error => throw error)
-        null
-      }.when(factory).stopWorker(worker)
-      doAnswer { _: InvocationOnMock =>
-        events.add("stop factory")
-        factoryFailure.foreach(error => throw error)
-        null
-      }.when(factory).stop()
       val function = SimplePythonFunction(Seq.empty, new HashMap[String, String],
         new ArrayList[String], "unused", "3.12", new ArrayList,
         new CollectionAccumulator[Array[Byte]])
       TaskContext.setTaskContext(context)
       runner = new PythonRealTimeSourceRunner(
         function, schema, 100, Array.emptyByteArray, 0, None, Map.empty, 0L) {
-        override private[streaming] def createWorkerFactory(): PythonWorkerFactory = factory
+        // Only acquisition/disposition are substituted; runner protocol and ownership are real.
+        override private[streaming] def acquireWorker(
+            environment: Map[String, String]): (PythonWorker, Option[PythonWorkerHandle]) = {
+          acquisitionHook()
+          acquired = true
+          (worker, None)
+        }
+        override private[streaming] def releaseWorker(pythonWorker: PythonWorker): Unit = {
+          events.add("release worker")
+          releaseHook()
+          releaseFailure.foreach(error => throw error)
+        }
+        override private[streaming] def destroyWorker(pythonWorker: PythonWorker): Unit = {
+          events.add("stop worker")
+          pythonWorker.stop()
+          cleanupFailure.foreach(error => throw error)
+        }
+        override private[streaming] def closeArrowResources(): Unit = {
+          super.closeArrowResources()
+          events.add("close Arrow")
+          arrowFailure.foreach(error => throw error)
+        }
       }
       peerThread = new Thread(() => {
         try {
@@ -320,20 +606,40 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
           assert(PythonWorkerUtils.readUTF(input) == schema.json)
           assert(input.readInt() == 100)
           assert(input.readLong() == 0L)
-          output.writeInt(0)
+          output.writeInt(readerInitStatus)
           output.flush()
           assert(input.readInt() ==
             PythonStreamingSourceRunner.INITIALIZE_REAL_TIME_PARTITION_FUNC_ID)
           assert(PythonWorkerUtils.readBytes(input).isEmpty)
           output.writeInt(0)
           output.flush()
-          assert(input.readInt() == PythonStreamingSourceRunner.STOP_FUNC_ID)
-          assert(input.readInt() == SpecialLengths.END_OF_STREAM)
-          output.writeInt(0) // Accumulator update count
-          output.writeInt(terminalStatus)
-          output.flush()
+          val command = input.readInt()
+          if (command == PythonStreamingSourceRunner.POLL_FUNC_ID && pollStarted.nonEmpty) {
+            assert(input.readLong() > 0L)
+            pollStarted.get.countDown()
+            assert(input.read() == -1)
+          } else {
+            assert(command == PythonStreamingSourceRunner.STOP_FUNC_ID)
+            assert(input.readInt() == SpecialLengths.END_OF_STREAM)
+            stopBarrier.foreach { case (entered, proceed) =>
+              entered.countDown()
+              assert(proceed.await(20, TimeUnit.SECONDS))
+            }
+            output.writeInt(accumulatorCount)
+            if (incompleteAccumulator) {
+              output.writeInt(20)
+              output.write(Array[Byte](1, 2))
+            } else if (!truncateAck) {
+              output.writeInt(terminalStatus)
+            }
+            output.flush()
+            if (!truncateAck && !incompleteAccumulator) {
+              assert(input.read() == -1, "A second STOP was written")
+            }
+          }
         } catch {
-          case _: EOFException if context.isInterrupted() => ()
+          case _: IOException if !acquired || context.isInterrupted() ||
+              events.contains("stop worker") || events.contains("release worker") => ()
           case error: Throwable => peerFailure.set(error)
         } finally {
           // End the runner's read even if the peer rejected an initialization frame.
@@ -368,9 +674,10 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
         thread.join(5000L)
         assert(!thread.isAlive)
       } }
-      if (worker != null && factory != null) {
-        cleanup(verify(factory).stopWorker(worker))
-        cleanup(verify(factory).stop())
+      if (worker != null) {
+        cleanup(assert(events.asScala.count(event =>
+          event == "stop worker" || event == "release worker") == (if (acquired) 1 else 0)))
+        cleanup(assert(events.asScala.count(_ == "close Arrow") == 1))
         cleanup(assert(!worker.channel.isOpen))
       }
     }
@@ -876,10 +1183,11 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
     val fixtureMonitors = ArrayBuffer.empty[Thread]
     var context: org.apache.spark.TaskContextImpl = null
     var runner: PythonRealTimeSourceRunner = null
-    var factory: PythonWorkerFactory = null
     var worker: PythonWorker = null
     var contextInstalled = false
     var workerCreated = false
+    var destroys = 0
+    var releases = 0
     var failure: Throwable = null
     def cleanup(action: => Unit): Unit = {
       try action catch {
@@ -901,19 +1209,25 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
       val accumulator = new CollectionAccumulator[Array[Byte]]
       val function = SimplePythonFunction(Seq.empty, new HashMap[String, String],
         new ArrayList[String], "unused", "3.12", new ArrayList, accumulator)
-      // Socket exchanges are real; process launch and factory shutdown are mocked.
-      // The fixture closes its real channels after stopping the runner.
-      factory = mock(classOf[PythonWorkerFactory])
+      // Socket exchanges and ownership are real; the seam substitutes process launch only.
       worker = PythonWorker(channel)
-      when(factory.createSimpleWorker(blockingMode = true)).thenAnswer { _ =>
-        workerCreated = true
-        (worker, None)
-      }
       contextInstalled = true
       TaskContext.setTaskContext(context)
       runner = new PythonRealTimeSourceRunner(
         function, schema, 100, Array.emptyByteArray, 0, None, Map.empty, 0L) {
-        override private[streaming] def createWorkerFactory(): PythonWorkerFactory = factory
+        override private[streaming] def acquireWorker(
+            environment: Map[String, String]): (PythonWorker, Option[PythonWorkerHandle]) = {
+          workerCreated = true
+          (worker, None)
+        }
+        override private[streaming] def releaseWorker(pythonWorker: PythonWorker): Unit = {
+          releases += 1
+        }
+        override private[streaming] def destroyWorker(pythonWorker: PythonWorker): Unit = {
+          destroys += 1
+          assert(destroys == 1)
+          pythonWorker.stop()
+        }
 
         override def init(): Unit = {
           try super.init() finally cleanup {
@@ -948,9 +1262,9 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
         else TaskContext.setTaskContext(previousContext)
       }
       channels.reverseIterator.foreach(channel => cleanup(channel.close()))
-      if (workerCreated) {
-        cleanup(verify(factory).stopWorker(worker))
-        cleanup(verify(factory).stop())
+      if (workerCreated) cleanup {
+        assert(destroys == 1 && releases == 0,
+          "An unhealthy scripted worker must be destroyed once without release")
       }
     }
     if (failure != null) throw failure
@@ -1017,6 +1331,35 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
           }
         }
       }
+    }
+  }
+
+  test("RTM pending Arrow data cannot become reusable when Arrow cleanup clears it") {
+    import PythonStreamingSourceRunner._
+    sc = new SparkContext(new SparkConf().setMaster("local[1]")
+      .setAppName("RTM pending response").set("spark.ui.enabled", "false")
+      .set("spark.python.worker.reuse", "true").set("spark.python.use.daemon", "true"))
+    withScriptedRunner { out =>
+      out.writeInt(0)
+      out.writeInt(0)
+      out.writeInt(POLL_RESULT)
+      val body = new ByteArrayOutputStream()
+      val bodyOut = new DataOutputStream(body)
+      bodyOut.writeInt(NON_EMPTY_PYARROW_RECORD_BATCHES)
+      bodyOut.writeInt(SpecialLengths.START_ARROW_STREAM)
+      body.write(arrowStreamBytes(Seq(Seq(8, 9))))
+      out.writeInt(POLL_DATA)
+      PythonWorkerUtils.writeBytes(body.toByteArray, out)
+      out.writeInt(POLL_DATA_END)
+      writeSuccessTrailer(out, "3")
+    } { (runner, _) =>
+      runner.init()
+      assert(runner.poll(Long.MaxValue).get.getInt(0) == 8)
+      assert(runner.hasPendingRecords)
+      runner.stopPolling()
+      runner.onBatchReadCompletion(successful = true)
+      runner.stop()
+      assert(runner.getOffset().isEmpty)
     }
   }
 
@@ -1196,4 +1539,5 @@ class PythonRealTimeSourceRunnerSuite extends SparkFunSuite with LocalSparkConte
       super.close()
     }
   }
+
 }

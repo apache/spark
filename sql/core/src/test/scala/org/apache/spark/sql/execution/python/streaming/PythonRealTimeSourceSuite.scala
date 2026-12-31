@@ -1143,7 +1143,13 @@ class PythonRealTimeSourceSuite extends PythonDataSourceSuiteBase {
         sourceScript.replace("import time", "import time\nimport sys")
           .replace(s"class $sourceName(DataSource):", s"""
             |    def close(self):
-            |        worker = sys.modules["__main__"]
+            |        worker = sys.modules.get(
+            |            "pyspark.sql.streaming.python_streaming_source_runner",
+            |            sys.modules["__main__"])
+            |        frame = sys._getframe()
+            |        while frame is not None and frame.f_code is not worker.main.__code__:
+            |            frame = frame.f_back
+            |        assert frame is not None and frame.f_globals is worker.__dict__
             |        original = worker.write_int
             |        def write(value, stream):
             |            original(99 if value == worker.SpecialLengths.END_OF_STREAM else value,
