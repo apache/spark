@@ -41,7 +41,7 @@ import org.apache.spark.sql.catalyst.util.{DateTimeUtils, GenericArrayData}
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, Decimal, FileType, IntegerType, NullType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, Decimal, FileType, IntegerType, NullType, SqlObjectType, StringType, StructField, StructType, TimestampLTZNanosType, TimestampNTZNanosType}
 import org.apache.spark.sql.util.{AbstractMessageIterator, ArrowUtils, ConcatenatingArrowStreamReader}
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 import org.apache.spark.util.Utils
@@ -1951,6 +1951,31 @@ class ArrowConvertersSuite extends SharedSparkSession {
         assert(iterator.totalRowsProcessed == 0)
       }
     }
+  }
+
+  test("SPARK-63465: the schema of an IPC stream keeps OBJECT") {
+    val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
+    val schema = new StructType()
+      .add("o", objectType)
+      .add("arr", ArrayType(objectType))
+      .add("s", new StructType().add("a", IntegerType))
+    val ctx = TaskContext.empty()
+    val row = InternalRow(InternalRow(1), new GenericArrayData(Array[Any](InternalRow(2), null)),
+      InternalRow(3))
+    val proj = UnsafeProjection.create(schema)
+    val expected = Seq(proj(row).copy(), proj(InternalRow(null, null, null)).copy())
+
+    val bytes = ArrowConverters.toBatchWithSchemaIterator(
+      expected.iterator, schema, 10, Long.MaxValue, "UTC", true, false).toSeq
+    val (streamRows, streamSchema) = ArrowConverters.fromIPCStream(bytes.head)
+    assert(streamSchema === schema)
+    assert(streamRows.map(proj(_).copy()).toSeq === expected)
+
+    val (batchRows, batchSchema) =
+      ArrowConverters.fromBatchWithSchemaIterator(bytes.iterator, ctx)
+    assert(batchSchema === schema)
+    assert(batchRows.map(proj(_).copy()).toSeq === expected)
+    ctx.markTaskCompleted(None)
   }
 
   test("empty IPC stream") {

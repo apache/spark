@@ -615,6 +615,56 @@ DropTable false, false
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_xml_sink
+-- !query analysis
+DropTable true, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_xml_sink
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_xml_sink (a INT, shape STRING) USING parquet
+-- !query analysis
+CreateDataSourceTableCommand `spark_catalog`.`default`.`streaming_sql_golden_object_xml_sink`, false
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_xml_flow AS
+INSERT INTO streaming_sql_golden_object_xml_sink BY NAME
+SELECT o.n.a AS a, typeof(o) AS shape
+FROM (
+  SELECT from_xml(to_xml(object('n', object('a', v))), 'OBJECT<n OBJECT<a INT>>') AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source))
+-- !query analysis
+~Project [o#x.n.a AS a#x, typeof(o#x) AS shape#x]
++- ~SubqueryAlias __auto_generated_subquery_name
+   +- ~Project [from_xml(SqlObjectType(StructField(n,SqlObjectType(StructField(a,IntegerType,true)),true)), to_xml(object(n, object(a, v#x)), Some(America/Los_Angeles)), Some(America/Los_Angeles)) AS o#x]
+      +- ~SubqueryAlias spark_catalog.default.streaming_sql_golden_object_enabled_source
+         +- StreamingRelation FileSource[file:[not included in comparison]/{warehouse_dir}/streaming_sql_golden_object_enabled_source], [v#x], name=<Unassigned>
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_xml_flow
+-- !query analysis
+
+
+
+-- !query
+SELECT a, shape FROM streaming_sql_golden_object_xml_sink ORDER BY a
+-- !query analysis
+Sort [a#x ASC NULLS FIRST], true
++- Project [a#x, shape#x]
+   +- SubqueryAlias spark_catalog.default.streaming_sql_golden_object_xml_sink
+      +- Relation spark_catalog.default.streaming_sql_golden_object_xml_sink[a#x,shape#x] parquet
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_xml_sink
+-- !query analysis
+DropTable false, false
++- ResolvedIdentifier V2SessionCatalog(spark_catalog), default.streaming_sql_golden_object_xml_sink
+
+
+-- !query
 DROP TABLE IF EXISTS streaming_sql_golden_object_group_source
 -- !query analysis
 DropTable true, false
