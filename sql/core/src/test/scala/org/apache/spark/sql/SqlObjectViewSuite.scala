@@ -19,7 +19,8 @@ package org.apache.spark.sql
 
 import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.catalyst.expressions.Cast
-import org.apache.spark.sql.connector.catalog.InMemoryRelationCatalog
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRelationCatalog}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{SharedSparkSession, SQLTestUtils}
 
@@ -336,29 +337,57 @@ class SqlObjectViewSuite extends SqlObjectViewSuiteBase with SharedSparkSession 
     }
   }
 
-  test("SPARK-63484: a v2 view does not cast an unchanged OBJECT built from CHAR columns") {
+  /** Checks that reading the view `name` does not cast a value, except for its nullability. */
+  private def checkNoCast(name: String, filter: String, expected: Seq[Row]): Unit = {
+    val df = sql(s"SELECT o FROM $name WHERE $filter")
+    assert(df.collect().toSeq === expected)
+    val casts = df.queryExecution.analyzed.flatMap(_.expressions).flatMap(_.collect {
+      case c: Cast if !DataTypeUtils.equalsIgnoreAllNullability(c.child.dataType, c.dataType) =>
+        c.sql
+    })
+    assert(casts === Nil)
+  }
+
+  test("SPARK-63484: a v2 view does not cast an unchanged OBJECT with CHAR attributes") {
     val view = "test_view_catalog.ns.v"
+    val v2Table = "test_table_catalog.ns.t"
     withSQLConf(
       SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
-      "spark.sql.catalog.test_view_catalog" -> classOf[InMemoryRelationCatalog].getName) {
-      Seq("named_struct", "object").foreach { function =>
-        withTempPath { path =>
-          withTable("t") {
-            // The value is longer than the type of the table allows. A read does not check this.
-            sql("SELECT 'toolong' AS c").write.parquet(path.getCanonicalPath)
-            sql(s"CREATE TABLE t (c CHAR(3)) USING parquet LOCATION '${path.toURI}'")
-            try {
-              sql(s"CREATE VIEW $view AS SELECT $function('a', c) AS o FROM t")
-              withBothAnalyzers {
-                val df = sql(s"SELECT o FROM $view WHERE o.a = 'toolong'")
-                assert(df.collect() === Array(Row(Row("toolong"))), function)
-                val casts = df.queryExecution.analyzed.flatMap(_.expressions).flatMap(_.collect {
-                  case c: Cast if c.child.dataType != c.dataType => c
-                })
-                assert(casts.isEmpty, function)
+      "spark.sql.catalog.test_view_catalog" -> classOf[InMemoryRelationCatalog].getName,
+      "spark.sql.catalog.test_table_catalog" -> classOf[InMemoryCatalog].getName) {
+      Seq("STRUCT" -> "named_struct", "OBJECT" -> "object").foreach { case (kind, function) =>
+        withClue(s"$kind: ") {
+          withTempPath { path =>
+            withTable("t", v2Table) {
+              // The value is longer than the type of the table allows. A read does not check this.
+              sql("SELECT 'toolong' AS c, 1 AS n").write.parquet(path.getCanonicalPath)
+              sql(s"CREATE TABLE t (c CHAR(3), n INT) USING parquet LOCATION '${path.toURI}'")
+              // The scan of this table keeps the NOT NULL, which the type string does not have.
+              sql(s"CREATE TABLE $v2Table (o $kind<a: CHAR(3), n: INT NOT NULL>)")
+              sql(s"INSERT INTO $v2Table VALUES ($function('a', 'ab', 'n', 1))")
+              val row = Row(Row("toolong", 1))
+              Seq(
+                (s"SELECT $function('a', c, 'n', n) AS o FROM t", "o.a = 'toolong'", Seq(row)),
+                // The attribute n is NOT NULL in only one of the branches.
+                (s"SELECT $function('a', c, 'n', 1) AS o FROM t UNION ALL " +
+                  s"SELECT $function('a', c, 'n', n) AS o FROM t",
+                  "o.a = 'toolong'", Seq(row, row)),
+                (s"SELECT o FROM $v2Table", "o.n = 1", Seq(Row(Row("ab ", 1))))
+              ).foreach { case (query, filter, expected) =>
+                withClue(s"$query: ") {
+                  try {
+                    sql(s"CREATE VIEW $view AS $query")
+                    if (query.contains(v2Table)) {
+                      // The single-pass analyzer does not support tables of a v2 catalog.
+                      checkNoCast(view, filter, expected)
+                    } else {
+                      withBothAnalyzers(checkNoCast(view, filter, expected))
+                    }
+                  } finally {
+                    sql(s"DROP VIEW IF EXISTS $view")
+                  }
+                }
               }
-            } finally {
-              sql(s"DROP VIEW IF EXISTS $view")
             }
           }
         }
