@@ -70,6 +70,9 @@ object OrcUtils extends Logging {
 
   val CATALYST_TYPE_ATTRIBUTE_NAME = "spark.sql.catalyst.type"
 
+  // The value of the attribute for a struct that stores an OBJECT. The fields have the attributes.
+  private val OBJECT_TYPE_NAME = "object"
+
   def listOrcFiles(pathStr: String, conf: Configuration): Seq[Path] = {
     val origPath = new Path(pathStr)
     val fs = origPath.getFileSystem(conf)
@@ -140,7 +143,13 @@ object OrcUtils extends Logging {
 
     def toCatalystType(orcType: TypeDescription): DataType = {
       orcType.getCategory match {
-        case Category.STRUCT => toStructType(orcType)
+        case Category.STRUCT =>
+          val struct = toStructType(orcType)
+          if (orcType.getAttributeValue(CATALYST_TYPE_ATTRIBUTE_NAME) == OBJECT_TYPE_NAME) {
+            SqlObjectType(struct.fields)
+          } else {
+            struct
+          }
         case Category.LIST => toArrayType(orcType)
         case Category.MAP => toMapType(orcType)
         // A Spark TIMESTAMP_LTZ column (catalyst type attribute `timestamp`) and a foreign ORC
@@ -501,6 +510,10 @@ object OrcUtils extends Logging {
             case Some(t) => result.addField(f.name, t)
             case None => result.addField(f.name, orcTypeDescription(f.dataType))
           }
+        }
+        // Spark versions without the OBJECT type ignore the attribute of a struct.
+        if (dt.isInstanceOf[SqlObjectType]) {
+          result.setAttribute(CATALYST_TYPE_ATTRIBUTE_NAME, OBJECT_TYPE_NAME)
         }
         result
       case a: ArrayType =>

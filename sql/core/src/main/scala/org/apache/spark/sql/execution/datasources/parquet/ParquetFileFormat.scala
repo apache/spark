@@ -40,13 +40,13 @@ import org.apache.parquet.schema.MessageType
 import org.apache.spark.{SparkContext, SparkEnv, TaskContext}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{PATH, SCHEMA}
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.{FileSourceOptions, InternalRow}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateUnsafeProjection
 import org.apache.spark.sql.catalyst.parser.LegacyTypeStringParser
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, DateTimeUtils, RebaseDateTime}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, DateTimeUtils, ObjectTypeEncoding, RebaseDateTime}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeOps
@@ -802,6 +802,14 @@ object ParquetFileFormat extends Logging {
     Option(fileMetaData.getKeyValueMetaData.get(ParquetReadSupport.SPARK_METADATA_KEY))
       .flatMap(deserializeSchemaString)
       .map(converter.reconcileUuidTypes(_, fileMetaData.getSchema))
+      .map { schema =>
+        // A schema that can't be parsed is ignored, but not a marker for OBJECT types that is
+        // wrong: the columns would be STRUCTs, which are matched by position, not by name.
+        try ObjectTypeEncoding.decode(schema) catch {
+          case e: AnalysisException =>
+            throw QueryExecutionErrors.cannotReadFooterForFileError(footer.getFile, e)
+        }
+      }
       .getOrElse(converter.convert(fileMetaData.getSchema))
   }
 

@@ -1,0 +1,194 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql
+
+import java.io.File
+import java.util.Collections
+
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.hadoop.ParquetFileReader
+import org.apache.parquet.hadoop.example.ExampleParquetWriter
+import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.schema.MessageTypeParser
+
+import org.apache.spark.SparkException
+import org.apache.spark.sql.execution.datasources.parquet.ParquetReadSupport
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{DataType, Metadata, StructField, StructType}
+
+/** Tests for the OBJECT type of columns in files that are read by path, without a catalog. */
+class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
+
+  private val columns = "id INT, o OBJECT<a: INT, `b.c`: ARRAY<OBJECT<x: STRING>>>, " +
+    "m MAP<STRING, OBJECT<y: INT>>, s STRUCT<p: OBJECT<z: INT>, q: STRUCT<z: INT>>"
+  private val asStructs = columns.replace("OBJECT", "STRUCT")
+
+  private val data = """SELECT 1 AS id,
+    |  object('a', 1, 'b.c', array(object('x', 'v'), NULL)) AS o, map('k', object('y', 2)) AS m,
+    |  named_struct('p', object('z', 3), 'q', named_struct('z', 4)) AS s""".stripMargin
+  private val row = Row(1, Row(1, Seq(Row("v"), null)), Map("k" -> Row(2)), Row(Row(3), Row(4)))
+
+  private def withObjectType[T](enabled: Boolean = true)(f: => T): T =
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> enabled.toString)(f)
+
+  // The parser only accepts OBJECT if the type is enabled.
+  private lazy val objectSchema = withObjectType()(StructType.fromDDL(columns))
+  private lazy val structSchema = StructType.fromDDL(asStructs)
+
+  private def withV1AndV2(f: => Unit): Unit = Seq("json,orc,parquet", "").foreach { v1Sources =>
+    withClue(s"V1 sources '$v1Sources': ") {
+      withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> v1Sources)(f)
+    }
+  }
+
+  /** The schema that Spark wrote to the footer of the first Parquet file in the directory. */
+  private def parquetSchema(path: String): String = {
+    val file = new File(path).listFiles().filter(_.getName.endsWith(".parquet")).head
+    val input = HadoopInputFile.fromPath(
+      new Path(file.getCanonicalPath), spark.sessionState.newHadoopConf())
+    val reader = ParquetFileReader.open(input)
+    try {
+      reader.getFileMetaData.getKeyValueMetaData.get(ParquetReadSupport.SPARK_METADATA_KEY)
+    } finally {
+      reader.close()
+    }
+  }
+
+  Seq("parquet", "orc", "json").foreach { format =>
+    test(s"SPARK-63485: read OBJECT columns of $format files by path") {
+      withV1AndV2 {
+        withTempPath { dir =>
+          val path = dir.getCanonicalPath
+          withObjectType()(sql(data).write.format(format).save(path))
+          Seq(true, false).foreach { enabled =>
+            withObjectType(enabled) {
+              val df = spark.read.format(format).load(path)
+              if (format != "json") {
+                assert(df.schema === objectSchema)
+                checkAnswer(df, row)
+                checkAnswer(df.where("o.a = 1").selectExpr("o.`b.c`[0].x", "s.p.z"), Row("v", 3))
+              } else {
+                // JSON files have no schema.
+                assert(df.schema("s").dataType.simpleString ===
+                  "struct<p:struct<z:bigint>,q:struct<z:bigint>>")
+              }
+            }
+          }
+          // A schema of the user wins, also with STRUCT instead of OBJECT.
+          Seq(objectSchema, structSchema).foreach { schema =>
+            val df = spark.read.schema(schema).format(format).load(path)
+            assert(df.schema === schema)
+            checkAnswer(df, row)
+          }
+        }
+      }
+    }
+  }
+
+  Seq("parquet", "orc").foreach { format =>
+    test(s"SPARK-63485: merge the schemas of $format files with OBJECT columns") {
+      withObjectType() {
+        withV1AndV2 {
+          def read(path: String): DataFrame =
+            spark.read.option("mergeSchema", "true").format(format).load(path)
+          withTempPath { dir =>
+            val path = dir.getCanonicalPath
+            sql("SELECT object('a', 1) AS o").write.format(format).save(s"$path/p=1")
+            sql("SELECT object('a', 2) AS o, object('b', 3) AS q").write.format(format)
+              .save(s"$path/p=2")
+            assert(read(path).schema ===
+              StructType.fromDDL("o OBJECT<a: INT>, q OBJECT<b: INT>, p INT"))
+            checkAnswer(read(path), Seq(Row(Row(1), null, 1), Row(Row(2), Row(3), 2)))
+          }
+          // The files do not agree on the type, and STRUCT and OBJECT match their fields in
+          // different ways.
+          withTempPath { dir =>
+            val path = dir.getCanonicalPath
+            sql("SELECT object('a', 1) AS o").write.format(format).save(s"$path/p=1")
+            sql("SELECT named_struct('a', 2) AS o").write.format(format).save(s"$path/p=2")
+            val e = intercept[SparkException](read(path))
+            assert(e.getCondition === "CANNOT_MERGE_SCHEMAS")
+            checkAnswer(
+              spark.read.schema("o OBJECT<a: INT>").format(format).load(path).select("o"),
+              Seq(Row(Row(1)), Row(Row(2))))
+          }
+        }
+      }
+    }
+
+    test(s"SPARK-63485: a table takes the OBJECT columns of existing $format files") {
+      withTempPath { dir =>
+        withObjectType()(sql(data).write.format(format).save(dir.getCanonicalPath))
+        Seq(true, false).foreach { enabled =>
+          withObjectType(enabled) {
+            withTable("t") {
+              sql(s"CREATE TABLE t USING $format LOCATION '${dir.toURI}'")
+              assert(spark.table("t").schema === objectSchema)
+              checkAnswer(spark.table("t"), row)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63485: Spark versions without the OBJECT type can parse the Parquet schema") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      withObjectType()(sql(data).write.parquet(path))
+      val stored = DataType.fromJson(parquetSchema(path)).asInstanceOf[StructType]
+      assert(stored.map(_.dataType.asNullable) ===
+        structSchema.map(_.dataType))
+      assert(stored("o").metadata.json ===
+        """{"__OBJECTS":[{"path":["o"]},{"path":["o","b.c","element"]}]}""")
+      assert(stored("id").metadata === Metadata.empty)
+    }
+  }
+
+  test("SPARK-63485: a wrong marker in the schema of a Parquet file is an error") {
+    withTempDir { dir =>
+      val file = new Path(dir.getCanonicalPath, "f.parquet")
+      val schema = StructType(Seq(StructField("s", StructType.fromDDL("a INT"),
+        metadata = Metadata.fromJson("""{"__OBJECTS":[{"path":["s","x"]}]}"""))))
+      ExampleParquetWriter.builder(file)
+        .withType(MessageTypeParser.parseMessageType(
+          "message spark_schema { optional group s { optional int32 a; } }"))
+        .withExtraMetaData(
+          Collections.singletonMap(ParquetReadSupport.SPARK_METADATA_KEY, schema.json))
+        .build().close()
+      withV1AndV2 {
+        val e = intercept[SparkException](spark.read.parquet(file.toString))
+        assert(e.getCondition === "FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER")
+        assert(e.getCause.asInstanceOf[AnalysisException].getCondition ===
+          "INVALID_OBJECT_TYPE_METADATA.UNRESOLVED_PATH")
+        assert(spark.read.schema("s STRUCT<a: INT>").parquet(file.toString).collect().isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-63485: a Parquet file does not get the marker of a column without an OBJECT") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      val marker = Metadata.fromJson("""{"__OBJECTS":[{"path":["s","x"]}]}""")
+      val df = spark.range(1).selectExpr("named_struct('a', id) AS s")
+      df.select(df("s").as("s", marker)).write.parquet(path)
+      assert(!parquetSchema(path).contains("__OBJECTS"))
+    }
+  }
+}
