@@ -232,6 +232,49 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
       .toSeq.last
   }
 
+  test("SPARK-63483: CHAR attributes with spark.sql.charAsVarchar") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.CHAR_AS_VARCHAR.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (o OBJECT<c CHAR(3)>, l ARRAY<OBJECT<c CHAR(3)>>) USING parquet")
+        assert(columnTypes("t") ===
+          Map("o" -> "object<c:varchar(3)>", "l" -> "array<object<c:varchar(3)>>"))
+        sql("INSERT INTO t VALUES (object('c', 'a'), array(object('c', 'b')))")
+        checkAnswer(sql("SELECT * FROM t"), Row(Row("a"), Seq(Row("b"))))
+        Seq("object('c', 'abcd'), NULL", "NULL, array(object('c', 'abcd'))").foreach { values =>
+          assert(errorCondition(sql(s"INSERT INTO t VALUES ($values)")) === "EXCEED_LIMIT_LENGTH")
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: a view over an OBJECT whose attribute became CHAR") {
+    withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
+      for ((rowType, create) <- rowTypes; mode <- Seq("BINDING", "COMPENSATION")) {
+        withClue(s"$rowType, $mode: ") {
+          withObjectType() {
+            withTable("t") {
+              withView("v") {
+                def createTable(a: String): Unit = sql(s"CREATE TABLE t (" +
+                  s"o $rowType<a: $a, b: CHAR(3)>, l ARRAY<$rowType<a: $a, b: CHAR(3)>>) " +
+                  "USING parquet")
+                createTable("STRING")
+                sql(s"CREATE VIEW v WITH SCHEMA $mode AS SELECT * FROM t")
+                sql("DROP TABLE t")
+                createTable("CHAR(3)")
+                val value = s"$create('a', 'x', 'b', 'y')"
+                sql(s"INSERT INTO t VALUES ($value, array($value))")
+                checkAnswer(
+                  sql("SELECT * FROM v"), Row(Row("x  ", "y  "), Seq(Row("x  ", "y  "))))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-63483: reads pad CHAR attributes that the files don't have padded") {
     Seq("true", "false").foreach { inScan =>
       Seq("true", "false").foreach { vectorized =>
@@ -288,25 +331,32 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
     }
   }
 
-  test("SPARK-63483: NOT NULL attributes with enforceNotNull") {
+  /** `charType` and `charValue` add an attribute to each STRUCT and OBJECT. */
+  protected def checkNotNullEnforced(charType: String, charValue: String): Unit = {
     withSQLConf(SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL.key -> "true") {
       rowTypes.foreach { case (rowType, create) =>
         withClue(s"$rowType: ") {
           withObjectType() {
             withTable("t") {
-              sql(s"CREATE TABLE t (o $rowType<a: INT NOT NULL>, " +
-                s"l ARRAY<$rowType<a: INT NOT NULL>>) USING parquet")
-              sql(s"INSERT INTO t VALUES ($create('a', 1), array($create('a', 1)))")
-              val nullField = s"$create('a', CAST(NULL AS INT))"
+              sql(s"CREATE TABLE t (o $rowType<a: INT NOT NULL$charType>, " +
+                s"l ARRAY<$rowType<a: INT NOT NULL$charType>>) USING parquet")
+              val value = s"$create('a', 1$charValue)"
+              sql(s"INSERT INTO t VALUES ($value, array($value))")
+              val nullField = s"$create('a', CAST(NULL AS INT)$charValue)"
               Seq(s"$nullField, NULL", s"NULL, array($nullField)").foreach { values =>
                 assert(errorCondition(sql(s"INSERT INTO t VALUES ($values)")) ===
                   "NOT_NULL_ASSERT_VIOLATION")
               }
+              checkAnswer(sql("SELECT o.a, l[0].a FROM t"), Row(1, 1))
             }
           }
         }
       }
     }
+  }
+
+  test("SPARK-63483: NOT NULL attributes with enforceNotNull") {
+    checkNotNullEnforced("", "")
   }
 
   test("SPARK-63483: OBJECT columns are checked like STRUCT columns") {
@@ -418,4 +468,12 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
   }
 }
 
-class SqlObjectTableSuite extends SqlObjectTableSuiteBase with SharedSparkSession
+class SqlObjectTableSuite extends SqlObjectTableSuiteBase with SharedSparkSession {
+
+  // Not in the base class: a table with a CHAR attribute that is loaded from the Hive metastore
+  // has no nested NOT NULL, because `CharVarcharUtils.getRawSchema` takes the type from the type
+  // string. This is the same for a STRUCT.
+  test("SPARK-63483: NOT NULL attributes with enforceNotNull beside a CHAR attribute") {
+    checkNotNullEnforced(", c: CHAR(3)", ", 'c', 'x'")
+  }
+}
