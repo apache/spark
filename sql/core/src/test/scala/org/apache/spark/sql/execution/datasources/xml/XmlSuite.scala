@@ -3924,11 +3924,13 @@ class XmlSuite
         assert(inferred.schema("o").dataType.simpleString === "struct<_k:bigint,a:bigint>")
       }
       withTable("t") {
-        sql("CREATE TABLE t (o OBJECT<a: INT, _k: INT>) USING xml OPTIONS (rowTag 'ROW')")
-        sql("INSERT INTO t VALUES (object('a', 1, '_k', 7)), (NULL)")
+        // The legacy parser skips an empty row, so the row with the NULL needs another column.
+        sql("CREATE TABLE t (o OBJECT<a: INT, _k: INT>, id INT) USING xml " +
+          "OPTIONS (rowTag 'ROW')")
+        sql("INSERT INTO t VALUES (object('a', 1, '_k', 7), 1), (NULL, 2)")
         assert(spark.table("t").schema("o").dataType === objectType)
-        checkAnswer(spark.table("t").where("o IS NOT NULL"), Row(Row(1, 7)))
-        checkAnswer(spark.table("t").selectExpr("o.a"), Seq(Row(1), Row(null)))
+        checkAnswer(spark.table("t").where("o IS NOT NULL"), Row(Row(1, 7), 1))
+        checkAnswer(spark.table("t").selectExpr("o.a", "id"), Seq(Row(1, 1), Row(null, 2)))
       }
     }
   }
