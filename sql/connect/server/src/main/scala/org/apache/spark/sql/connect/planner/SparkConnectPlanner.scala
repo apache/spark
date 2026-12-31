@@ -1759,7 +1759,9 @@ class SparkConnectPlanner private (
 
   private def normalizeLocalRelationType(dt: DataType): DataType = dt match {
     case udt: UserDefinedType[_] => normalizeLocalRelationType(udt.sqlType)
-    case StructType(fields) =>
+    // An OBJECT is handled as a STRUCT here. restoreRequestedLogicalType restores it if the
+    // requested schema has an OBJECT, whether the uploaded data is marked as one or not.
+    case StructLike(fields) =>
       val newFields = fields.zipWithIndex.map {
         case (StructField(_, dataType, nullable, metadata), i) =>
           StructField(s"col_$i", normalizeLocalRelationType(dataType), nullable, metadata)
@@ -1792,12 +1794,16 @@ class SparkConnectPlanner private (
             !requestedString.isInstanceOf[VarcharType] &&
             DataType.equalsIgnoreCompatibleCollation(actualString, requestedString) =>
         requestedString
-      case (StructType(actualFields), StructType(requestedFields)) =>
-        StructType(actualFields.zip(requestedFields).map { case (actualField, requestedField) =>
+      case (StructType(actualFields), StructLike(requestedFields)) =>
+        val fields = actualFields.zip(requestedFields).map { case (actualField, requestedField) =>
           actualField.copy(
             name = requestedField.name,
             dataType = restoreRequestedLogicalType(actualField.dataType, requestedField.dataType))
-        })
+        }
+        requested match {
+          case _: SqlObjectType => SqlObjectType(fields)
+          case _ => StructType(fields)
+        }
       case (ArrayType(actualElement, containsNull), ArrayType(requestedElement, _)) =>
         ArrayType(restoreRequestedLogicalType(actualElement, requestedElement), containsNull)
       case (
@@ -1823,6 +1829,7 @@ class SparkConnectPlanner private (
     (structType +: schemaOpt.toSeq).foreach { schema =>
       TypeUtils.failIfFileTypeDisabled(schema, conf)
       UuidTypeOps.checkArrowInput(schema, conf)
+      TypeUtils.checkObjectTypes(schema, conf)
     }
     schemaOpt.foreach(TypeUtils.failIfVectorTypeDisabled(_, conf))
 

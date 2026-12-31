@@ -15,13 +15,16 @@
 # limitations under the License.
 #
 
+import unittest
 
 from pyspark.sql.tests.arrow.test_arrow_map import MapInArrowTestsMixin
 from pyspark.testing.connectutils import ReusedConnectTestCase
 
 
 class ArrowMapParityTests(MapInArrowTestsMixin, ReusedConnectTestCase):
-    pass
+    @unittest.skip("SPARK-63466: Spark Connect does not support the OBJECT type yet.")
+    def test_return_object_input_as_struct(self):
+        super().test_return_object_input_as_struct()
 
 
 if __name__ == "__main__":
