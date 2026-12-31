@@ -494,4 +494,55 @@ class VariantShreddingSuite extends SharedSparkSession with ParquetTest {
       }
     }
   }
+
+  test("SPARK-62175: read a VARIANT from Parquet as an OBJECT") {
+    // The last row holds values of other types than the targets.
+    val rows = Seq(
+      """{"a":1,"n":{"y":2},"arr":[{"y":3}]}""",
+      """{"a":4,"n":{},"arr":[]}""",
+      """{"a":"x","n":5,"arr":{"y":6}}""")
+    def exprs(tpe: String): Seq[String] = Seq(
+      s"try_cast(v as $tpe<a int, missing int, n $tpe<y int>>)",
+      s"try_variant_get(v, '$$', '$tpe<a int>')",
+      s"try_variant_get(v, '$$.n', '$tpe<y int>')",
+      s"try_variant_get(v, '$$.arr', 'array<$tpe<y int>>')")
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      // Both files where the fields are shredded and files where they are not.
+      Seq(true, false).foreach { shred =>
+        withSQLConf(
+            SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> "true",
+            SQLConf.VARIANT_INFER_SHREDDING_SCHEMA.key -> "false",
+            SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key ->
+              (if (shred) "a int, n struct<y int>, arr array<struct<y int>>" else "")) {
+          withTempDir { dir =>
+            val path = new File(dir, "t").getCanonicalPath
+            // Only rows that fit the targets: a cast pushed into the scan reads every row.
+            val validPath = new File(dir, "valid").getCanonicalPath
+            import testImplicits._
+            Seq(path -> rows, validPath -> rows.init).foreach { case (p, r) =>
+              r.toDF("j").selectExpr("parse_json(j) as v").coalesce(1).write.parquet(p)
+            }
+            withAllParquetReaders {
+              withPushConfigs() {
+                val df = spark.read.parquet(path)
+                val expected = df.selectExpr(exprs("struct"): _*).collect().toSeq
+                checkAnswer(df.selectExpr(exprs("object"): _*), expected)
+                checkAnswer(
+                  spark.read.parquet(validPath)
+                    .selectExpr("cast(v as object<a int, n object<y int>>)"),
+                  Seq(Row(Row(1, Row(2))), Row(Row(4, Row(null)))))
+                val e = intercept[Exception] {
+                  df.selectExpr("cast(v as object<a int>)").collect()
+                }
+                assert(Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null).exists {
+                  case t: SparkThrowable => t.getCondition == "INVALID_VARIANT_CAST"
+                  case _ => false
+                })
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }

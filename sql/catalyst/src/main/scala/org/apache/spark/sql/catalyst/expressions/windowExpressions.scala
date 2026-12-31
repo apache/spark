@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateFunction, D
 import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
 import org.apache.spark.sql.catalyst.trees.{BinaryLike, LeafLike, TernaryLike, UnaryLike}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{TreePattern, UNRESOLVED_WINDOW_EXPRESSION, WINDOW_EXPRESSION}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.{DataTypeErrorsBase, QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.DayTimeIntervalType.DAY
@@ -499,10 +500,31 @@ sealed abstract class FrameLessOffsetWindowFunction
     }
   }
 
-  override def dataType: DataType = input.dataType
+  // The result is a value of `input` or of `default`, so a field, an array element or a map value
+  // in it is nullable if it is nullable in either of them. The types differ if `default` is NULL,
+  // or before it is cast to the type of `input`.
+  // As in `nullable`, `default` counts at every offset, also at offset 0, which never returns it.
+  // There, a nested position can be nullable that never holds a NULL, so the code that reads it
+  // keeps a NULL check. With the type of `input` for offset 0, the type would rely on the window
+  // frames never returning `default` for that offset.
+  @transient private lazy val resultType: DataType = {
+    if (DataTypeUtils.equalsStructurallyAsNullable(input.dataType, default.dataType)) {
+      StructType.unionLikeMerge(input.dataType, default.dataType)
+    } else {
+      input.dataType
+    }
+  }
 
-  override def inputTypes: Seq[AbstractDataType] =
-    Seq(AnyDataType, IntegerType, TypeCollection(input.dataType, NullType))
+  override def dataType: DataType = resultType
+
+  override def inputTypes: Seq[AbstractDataType] = {
+    // A default that differs only in nullability or field metadata, or, when analysis is
+    // case-insensitive, in the case of STRUCT field names outside an OBJECT, needs no cast.
+    val defaultType =
+      if (DataTypeUtils.sameTypeAsNullable(input.dataType, default.dataType)) default.dataType
+      else dataType
+    Seq(AnyDataType, IntegerType, TypeCollection(defaultType, NullType))
+  }
 
   override def toString: String = s"$prettyName($input, $offset, $default)"
 }
@@ -1260,16 +1282,8 @@ case class GapFillNeighbors(
     (timeColumn +: valueColumns) ++
       (binWidth +: alignTo +: (rangeStart ++ rangeEnd ++ maxGap).toSeq)
 
-  override def dataType: StructType = {
-    val timeType = timeColumn.dataType
-    val fields = valueColumns.zip(fillMethods).zipWithIndex.flatMap {
-      case ((column, method), columnIndex) =>
-        GapFillNeighbors.valueFields(method, columnIndex, column.dataType, timeType)
-    }
-    // The positions of these fields are named in the companion object.
-    StructType(StructField("next_time", timeType) +:
-      StructField("first", BooleanType, nullable = false) +: fields)
-  }
+  override def dataType: StructType =
+    GapFillNeighbors.structType(timeColumn.dataType, valueColumns.map(_.dataType), fillMethods)
 
   override def nullable: Boolean = false
 
@@ -1302,11 +1316,41 @@ object GapFillNeighbors {
   /** The field of the [[GapFillNeighbors]] struct that says whether the row before has no time. */
   val FIRST_FIELD: Int = 1
 
+  /** The first field of the [[GapFillNeighbors]] struct with a value, right after `first`. */
+  val FIRST_VALUE_FIELD: Int = FIRST_FIELD + 1
+
+  /** The offset of `last_time_k` from the first field of a LINEAR column, `last_k`. */
+  val LAST_TIME_OFFSET: Int = 1
+
+  /** The offset of `next_k` from the first field of a LINEAR column. */
+  val NEXT_OFFSET: Int = 2
+
+  /** The offset of `next_time_k` from the first field of a LINEAR column. */
+  val NEXT_TIME_OFFSET: Int = 3
+
+  /**
+   * Returns the type of the [[GapFillNeighbors]] struct of value columns of types `valueTypes`,
+   * which `fillMethods` fill, with times of type `timeType`.
+   */
+  def structType(
+      timeType: DataType,
+      valueTypes: Seq[DataType],
+      fillMethods: Seq[GapFillMethod]): StructType = {
+    val fields = valueTypes.zip(fillMethods).zipWithIndex.flatMap {
+      case ((valueType, method), columnIndex) =>
+        valueFields(method, columnIndex, valueType, timeType)
+    }
+    // The positions of these fields are named in this object.
+    StructType(StructField("next_time", timeType) +:
+      StructField("first", BooleanType, nullable = false) +: fields)
+  }
+
   /**
    * Returns the fields in the [[GapFillNeighbors]] struct of the value column at `columnIndex`,
    * which `method` fills and which has the type `valueType`, with times of type `timeType`. The
    * field names end in `columnIndex`. A NULL or CONSTANT column reads no value around its row, so
-   * it has no field.
+   * it has no field. Each field of a LINEAR column is placed at its offset from `last_k`,
+   * [[LAST_TIME_OFFSET]], [[NEXT_OFFSET]] or [[NEXT_TIME_OFFSET]], so those offsets set the order.
    */
   private def valueFields(
       method: GapFillMethod,
@@ -1315,11 +1359,13 @@ object GapFillNeighbors {
       timeType: DataType): Seq[StructField] = method match {
     case GapFillMethod.ForwardFill => Seq(StructField(s"last_$columnIndex", valueType))
     case GapFillMethod.BackwardFill => Seq(StructField(s"next_$columnIndex", valueType))
-    case GapFillMethod.Linear => Seq(
-      StructField(s"last_$columnIndex", valueType),
-      StructField(s"last_time_$columnIndex", timeType),
-      StructField(s"next_$columnIndex", valueType),
-      StructField(s"next_time_$columnIndex", timeType))
+    case GapFillMethod.Linear =>
+      val fields = new Array[StructField](NEXT_TIME_OFFSET + 1)
+      fields(0) = StructField(s"last_$columnIndex", valueType)
+      fields(LAST_TIME_OFFSET) = StructField(s"last_time_$columnIndex", timeType)
+      fields(NEXT_OFFSET) = StructField(s"next_$columnIndex", valueType)
+      fields(NEXT_TIME_OFFSET) = StructField(s"next_time_$columnIndex", timeType)
+      fields.toSeq
     case GapFillMethod.Null | _: GapFillMethod.Constant => Seq.empty
   }
 
@@ -1331,7 +1377,8 @@ object GapFillNeighbors {
    * that has fields, or one past the last field when no such column comes after it.
    */
   def firstValueFields(fillMethods: Seq[GapFillMethod]): Array[Int] =
-    fillMethods.scanLeft(FIRST_FIELD + 1)((field, method) => field + numFields(method)).init.toArray
+    fillMethods.scanLeft(FIRST_VALUE_FIELD)((field, method) => field + numFields(method))
+      .init.toArray
 
   /**
    * Whether a value column that `method` fills has fields in the [[GapFillNeighbors]] struct, so

@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.connector.catalog.CatalogV2Util
 import org.apache.spark.sql.connector.catalog.Column
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy.{ANSI, STRICT}
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig.AnsiStoreAssignmentCastCheck
@@ -36,6 +37,54 @@ object DataTypeUtils {
    * (`StructField.nullable`, `ArrayType.containsNull`, and `MapType.valueContainsNull`).
    */
   def sameType(left: DataType, right: DataType): Boolean = left.sameType(right)
+
+  /**
+   * Like [[sameType]], but also ignores the nullability of OBJECT attributes. `sameType` compares
+   * it because assignments rely on that.
+   */
+  def sameTypeAsNullable(left: DataType, right: DataType): Boolean = {
+    val ignoreCase = !SQLConf.get.caseSensitiveAnalysis
+    equalsAsNullable(left, right, (l, r) => if (ignoreCase) l.equalsIgnoreCase(r) else l == r)
+  }
+
+  /**
+   * Like [[DataType.equalsStructurally]] without nullability, but also ignores the nullability of
+   * OBJECT attributes.
+   */
+  def equalsStructurallyAsNullable(left: DataType, right: DataType): Boolean =
+    equalsAsNullable(left, right, (_, _) => true)
+
+  /**
+   * Like [[equalsIgnoreNullability]], but also ignores the nullability of OBJECT attributes.
+   */
+  def equalsIgnoreAllNullability(left: DataType, right: DataType): Boolean =
+    equalsAsNullable(left, right, _ == _)
+
+  /**
+   * Whether the types are equal except for nullability and field metadata. `sameName` compares the
+   * field names of STRUCTs. In an OBJECT, all names must be equal, as for
+   * [[DataType.equalsIgnoreFieldMetadata]].
+   */
+  private def equalsAsNullable(
+      left: DataType,
+      right: DataType,
+      sameName: (String, String) => Boolean): Boolean = {
+    def sameFields(
+        l: Array[StructField],
+        r: Array[StructField],
+        sameName: (String, String) => Boolean): Boolean =
+      l.length == r.length && l.indices.forall { i =>
+        sameName(l(i).name, r(i).name) && equalsAsNullable(l(i).dataType, r(i).dataType, sameName)
+      }
+    (left, right) match {
+      case (ArrayType(l, _), ArrayType(r, _)) => equalsAsNullable(l, r, sameName)
+      case (MapType(lKey, lValue, _), MapType(rKey, rValue, _)) =>
+        equalsAsNullable(lKey, rKey, sameName) && equalsAsNullable(lValue, rValue, sameName)
+      case (StructType(l), StructType(r)) => sameFields(l, r, sameName)
+      case (SqlObjectType(l), SqlObjectType(r)) => sameFields(l, r, _ == _)
+      case _ => left == right
+    }
+  }
 
   /**
    * Compares two types, ignoring nullability of ArrayType, MapType, StructType.
@@ -81,6 +130,43 @@ object DataTypeUtils {
   private def isSparkGeneratedName(name: String): Boolean = name match {
     case SparkGeneratedName(_*) => true
     case _ => false
+  }
+
+  /**
+   * Checks that the fields of every STRUCT inside an OBJECT have the names that `read` declares, as
+   * [[canWrite]] does for a write that matches columns by name. The LEGACY store assignment policy
+   * does not call [[canWrite]], and the cast of an OBJECT converts such a STRUCT by position.
+   * No types are compared. The names of the OBJECT attributes are left to the assignment cast.
+   */
+  def checkStructNamesInObjects(
+      tableName: String,
+      write: DataType,
+      read: DataType,
+      resolver: Resolver,
+      context: String,
+      inObject: Boolean = false): Unit = {
+    def check(w: DataType, r: DataType, name: String, inObject: Boolean): Unit =
+      checkStructNamesInObjects(tableName, w, r, resolver, s"$context.$name", inObject)
+
+    (write, read) match {
+      case (ArrayType(w, _), ArrayType(r, _)) => check(w, r, "element", inObject)
+      case (MapType(wKey, wValue, _), MapType(rKey, rValue, _)) =>
+        check(wKey, rKey, "key", inObject)
+        check(wValue, rValue, "value", inObject)
+      case (SqlObjectType(writeFields), SqlObjectType(readFields)) =>
+        writeFields.zip(readFields).foreach { case (w, r) =>
+          check(w.dataType, r.dataType, r.name, inObject = true)
+        }
+      case (StructType(writeFields), StructType(readFields)) =>
+        writeFields.zip(readFields).zipWithIndex.foreach { case ((w, r), i) =>
+          if (inObject && !resolver(w.name, r.name) && !isSparkGeneratedName(w.name)) {
+            throw QueryCompilationErrors.incompatibleDataToTableUnexpectedColumnNameError(
+              tableName, context, i, r.name, w.name)
+          }
+          check(w.dataType, r.dataType, r.name, inObject)
+        }
+      case _ =>
+    }
   }
 
   /**
@@ -150,6 +236,18 @@ object DataTypeUtils {
         } else {
           keyCompatible && valueCompatible
         }
+
+      // The attribute names of an OBJECT are checked also when the columns are matched by position.
+      case (SqlObjectType(writeFields), SqlObjectType(readFields)) =>
+        writeFields.zip(readFields).zipWithIndex.foreach { case ((wField, rField), i) =>
+          if (!resolver(wField.name, rField.name)) {
+            throw QueryCompilationErrors.incompatibleDataToTableUnexpectedColumnNameError(
+              tableName, context, i, rField.name, wField.name)
+          }
+        }
+        canWrite(
+          tableName, StructType(writeFields), StructType(readFields), byName, resolver, context,
+          storeAssignmentPolicy, addError, ansiStoreAssignmentCastCheck)
 
       case (StructType(writeFields), StructType(readFields)) =>
         var fieldCompatible = true
@@ -240,7 +338,7 @@ object DataTypeUtils {
           // - Long/decimal -> timestamp can silently overflow.
           // - Variant -> complex types doesn't enforce nested field non-nullability.
           case (LongType | _: DecimalType, TimestampType) |
-               (VariantType, _: StructType | _: ArrayType | _: MapType) =>
+               (VariantType, StructLike(_) | _: ArrayType | _: MapType) =>
             throw QueryCompilationErrors.incompatibleDataToTableCannotSafelyCastError(
               tableName, context, w.catalogString, r.catalogString)
           // - Building a variant from TIME or nanosecond timestamps isn't supported, whether the

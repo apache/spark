@@ -779,6 +779,20 @@ abstract class ExternalCatalogSuite extends SparkFunSuite {
     assert(catalog.listFunctions("mydb", "*").toSet == Set("myfunc"))
   }
 
+  test("list routine class markers by database and pattern") {
+    val catalog = newEmptyCatalog()
+    catalog.createDatabase(newDb("db1"), ignoreIfExists = false)
+    catalog.createDatabase(newDb("db2"), ignoreIfExists = false)
+    catalog.createFunction("db1", newFunc("proc", Some("db1"))
+      .copy(className = StoredProcedure.CLASS_NAME))
+    catalog.createFunction("db1", newFunc("ordinary", Some("db1")))
+    catalog.createFunction("db2", newFunc("proc", Some("db2")))
+    assert(catalog.listFunctionsWithClass("db1", "pr*") ==
+      Seq("proc" -> StoredProcedure.CLASS_NAME))
+    assert(catalog.listFunctionsWithClass("db2", "pr*") == Seq("proc" -> funcClass))
+    assert(catalog.listFunctionsWithClass("db1", "missing*").isEmpty)
+  }
+
   test("create function when database does not exist") {
     val catalog = newBasicCatalog()
     intercept[NoSuchDatabaseException] {

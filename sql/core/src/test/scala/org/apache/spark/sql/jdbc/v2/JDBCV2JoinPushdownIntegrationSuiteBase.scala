@@ -17,8 +17,8 @@
 
 package org.apache.spark.sql.jdbc.v2
 
-import java.sql.{Connection, DriverManager}
-import java.util.Properties
+import java.sql.{Connection, DriverManager, SQLException}
+import java.util.{Locale, Properties}
 
 import org.apache.spark.SparkConf
 import org.apache.spark.sql.Row
@@ -228,6 +228,42 @@ trait JDBCV2JoinPushdownIntegrationSuiteBase
   protected val supportsOffsetPushdown: Boolean = true
 
   protected val supportsColumnPruning: Boolean = true
+
+  // Override with a def so the value is available during test registration.
+  protected def supportsConflictingCollationJoin: Boolean = false
+
+  /** Prepares tables and returns Spark and remote queries joining conflicting collations. */
+  protected def prepareConflictingCollationJoin(): (String, String) = {
+    throw new UnsupportedOperationException
+  }
+
+  if (supportsConflictingCollationJoin) {
+    test("Join validation falls back on conflicting collations") {
+      val (sqlQuery, remoteQuery) = prepareConflictingCollationJoin()
+      val error = intercept[SQLException] {
+        withConnection { conn =>
+          conn.prepareStatement(remoteQuery).executeQuery()
+        }
+      }
+      assert(error.getMessage.toLowerCase(Locale.ROOT).contains("collation"))
+
+      val expected = withSQLConf(SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "false") {
+        sql(sqlQuery).collect().toSeq
+      }
+      withSQLConf(
+          SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "true",
+          SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION.key -> "true") {
+        val df = sql(sqlQuery)
+        checkJoinNotPushed(df)
+        checkAnswer(df, expected)
+      }
+      withSQLConf(
+          SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "true",
+          SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION.key -> "false") {
+        checkJoinPushed(sql(sqlQuery))
+      }
+    }
+  }
 
   // Condition-less joins are not supported in join pushdown
   test("Test that 2-way join without condition should not have join pushed down") {

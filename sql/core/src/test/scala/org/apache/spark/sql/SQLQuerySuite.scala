@@ -129,10 +129,13 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
     val excludedBuiltins = Seq("cube", "grouping", "grouping_id", "rollup").map { name =>
       s"${CatalogManager.SYSTEM_CATALOG_NAME}.${CatalogManager.BUILTIN_NAMESPACE}.$name"
     }
-    for (f <- spark.sessionState.functionRegistry.listFunction()) {
-      if (!excludedBuiltins.contains(f.unquotedString)) {
-        // Use quotedString so special characters (e.g. ^) in function names are valid in SQL.
-        checkKeywordsNotExist(sql(s"describe function ${f.quotedString}"), "N/A.")
+    // DESCRIBE FUNCTION does not find the OBJECT constructor while the type is disabled.
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      for (f <- spark.sessionState.functionRegistry.listFunction()) {
+        if (!excludedBuiltins.contains(f.unquotedString)) {
+          // Use quotedString so special characters (e.g. ^) in function names are valid in SQL.
+          checkKeywordsNotExist(sql(s"describe function ${f.quotedString}"), "N/A.")
+        }
       }
     }
   }
@@ -3976,6 +3979,64 @@ class SQLQuerySuite extends SharedSparkSession with AdaptiveSparkPlanHelper
       val sharedQuery = "select id in (id, 1 / id), id in (id, 1 / id, 7) " +
         "from range(0, 1, 1, 1)"
       checkAnswer(sql(sharedQuery), Row(true, true))
+    }
+  }
+
+  test("SPARK-62196: signed zero literals in subexpression elimination") {
+    withTempView("signed_zero_input") {
+      sql("""
+        |CREATE OR REPLACE TEMP VIEW signed_zero_input AS
+        |SELECT CAST(id % 7 - 3 AS DOUBLE) AS x,
+        |       CAST(id % 5 - 2 AS DOUBLE) AS y
+        |FROM range(35)
+        |""".stripMargin)
+
+      val expected = (0 until 35).map { id =>
+        val x = (id % 7 - 3).toDouble
+        val y = (id % 5 - 2).toDouble
+        Row(x, y, x < y, x > y, x != y,
+          if (x < y) "lt" else "no")
+      }
+
+      Seq("true", "false").foreach { enabled =>
+        withSQLConf(SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> enabled) {
+          checkAnswer(
+            sql("""
+              |SELECT x, y,
+              |       x < y + -0.0D AS lt,
+              |       x > y + 0.0D AS gt,
+              |       (x < y + -0.0D) OR (x > y + 0.0D) AS ne,
+              |       CASE
+              |         WHEN (x < y + -0.0D) IS NULL THEN 'null'
+              |         WHEN x < y + -0.0D THEN 'lt'
+              |         ELSE 'no'
+              |       END AS p
+              |FROM signed_zero_input
+              |""".stripMargin),
+            expected)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62196: signed zero literals in AND predicates") {
+    Seq("true", "false").foreach { wholeStage =>
+      withSQLConf(
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+          SQLConf.SUBEXPRESSION_ELIMINATION_ENABLED.key -> "true") {
+        checkAnswer(
+          sql("""
+            |SELECT id FROM (
+            |  SELECT id, IF(id = 0, CAST(NULL AS DOUBLE), CAST(id AS DOUBLE)) AS y
+            |  FROM range(2)
+            |) t
+            |WHERE concat(CAST(coalesce(y, -0.0D) AS STRING),
+            |             CAST(coalesce(y, 0.0D) AS STRING)) = '-0.00.0'
+            |  AND concat(CAST(coalesce(y, 0.0D) AS STRING),
+            |             CAST(coalesce(y, -0.0D) AS STRING)) = '0.0-0.0'
+            |""".stripMargin),
+          Row(0L))
+      }
     }
   }
 

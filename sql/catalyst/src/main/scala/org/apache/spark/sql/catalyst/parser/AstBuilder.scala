@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.analysis.FunctionRegistry.FUNC_ALIAS
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogStorageFormat, ClusterBySpec}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AnyValue, First, Last}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.expressions.variant.{ObjectExtraction, VariantPathParser}
 import org.apache.spark.sql.catalyst.parser.SqlBaseParser._
 import org.apache.spark.sql.catalyst.plans._
@@ -45,7 +46,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin}
 import org.apache.spark.sql.catalyst.trees.TreePattern.{PARAMETER, UNRESOLVED_IDENTIFIER}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, CollationFactory, DateTimeConstants, DateTimeUtils, EvaluateUnresolvedInlineTable, IntervalUtils, WriteDistributionAndOrdering}
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, CollationFactory, DateTimeConstants, DateTimeUtils, EvaluateUnresolvedInlineTable, IntervalUtils, UuidUtils, WriteDistributionAndOrdering}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{convertSpecialDate, convertSpecialTimestamp, convertSpecialTimestampNTZ, fractionalSecondsDigits, getZoneId, stringToDate, stringToTime, stringToTimestamp, stringToTimestampLTZNanos, stringToTimestampNTZNanos, stringToTimestampWithoutTimeZone}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, ChangelogContext, PathElement, SupportsNamespaces, TableCatalog, TableWritePrivilege, WriteDistributionMode}
 import org.apache.spark.sql.connector.catalog.ChangelogRange.{TimestampRange, UnboundedRange, VersionRange}
@@ -395,7 +396,7 @@ class AstBuilder extends DataTypeAstBuilder
     CompoundBody(buff.toSeq, label, isScope, handlers.toSeq, currentConditions)
   }
 
-  private def visitBeginEndCompoundBlockImpl(
+  protected def visitBeginEndCompoundBlockImpl(
       ctx: BeginEndCompoundBlockContext,
       parsingCtx: SqlScriptingParsingContext): CompoundBody = {
     val labelText =
@@ -639,7 +640,9 @@ class AstBuilder extends DataTypeAstBuilder
       val labelText = getIdentifierText(ctx.strictIdentifier()).toLowerCase(Locale.ROOT)
       var parentCtx = ctx.parent
 
-      while (Option(parentCtx).isDefined) {
+      // A label is only visible inside the procedure body that contains the statement:
+      // do not follow the parse tree into the script around a CREATE PROCEDURE.
+      while (Option(parentCtx).isDefined && !parentCtx.isInstanceOf[CreateProcedureContext]) {
         if (leaveOrIterateContextHasLabel(parentCtx, labelText, isIterate = false)) {
           return LeaveStatement(labelText)
         }
@@ -655,7 +658,9 @@ class AstBuilder extends DataTypeAstBuilder
       val labelText = getIdentifierText(ctx.strictIdentifier()).toLowerCase(Locale.ROOT)
       var parentCtx = ctx.parent
 
-      while (Option(parentCtx).isDefined) {
+      // A label is only visible inside the procedure body that contains the statement:
+      // do not follow the parse tree into the script around a CREATE PROCEDURE.
+      while (Option(parentCtx).isDefined && !parentCtx.isInstanceOf[CreateProcedureContext]) {
         if (leaveOrIterateContextHasLabel(parentCtx, labelText, isIterate = true)) {
           return IterateStatement(labelText)
         }
@@ -4271,16 +4276,26 @@ class AstBuilder extends DataTypeAstBuilder
    * Create a [[Cast]] expression.
    */
   override def visitCast(ctx: CastContext): Expression = withOrigin(ctx) {
-    val rawDataType = typedVisit[DataType](ctx.dataType())
+    val rawDataType = typedVisit[DataType](ctx.castTarget.dataType)
     val dataType = CharVarcharUtils.replaceCharVarcharWithStringForCast(rawDataType)
+    val modifier = if (ctx.castTarget.ADD != null) {
+      Some(CastModifier.ADD_FIELDS)
+    } else {
+      Option.when(ctx.castTarget.RENAME != null)(CastModifier.RENAME_FIELDS)
+    }
+    if (modifier.isDefined && !dataType.isInstanceOf[SqlObjectType]) {
+      throw QueryParsingErrors.castModifierWithoutObjectError(
+        modifier.get.toString, rawDataType, ctx)
+    }
     ctx.name.getType match {
       case SqlBaseParser.CAST =>
-        val cast = Cast(expression(ctx.expression), dataType)
+        val cast = Cast(expression(ctx.expression), dataType, modifier = modifier)
         cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
         cast
 
       case SqlBaseParser.TRY_CAST =>
-        val cast = Cast(expression(ctx.expression), dataType, evalMode = EvalMode.TRY)
+        val cast = Cast(
+          expression(ctx.expression), dataType, evalMode = EvalMode.TRY, modifier = modifier)
         cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
         cast
     }
@@ -4302,6 +4317,18 @@ class AstBuilder extends DataTypeAstBuilder
    */
   override def visitStruct(ctx: StructContext): Expression = withOrigin(ctx) {
     CreateStruct.create(ctx.argument.asScala.map(expression).toSeq)
+  }
+
+  override def visitObjectConstructor(ctx: ObjectConstructorContext): Expression = withOrigin(ctx) {
+    val constructor = ctx.objectConstructorExpression
+    val values = constructor.values.asScala.map(expression).toSeq
+    if (values.exists(_.isInstanceOf[Star])) {
+      operationNotAllowed("Star is not allowed in OBJECT constructors", ctx)
+    }
+    val names = constructor.names.asScala.map(getIdentifierText).toSeq
+    val args = names.zip(values).flatMap { case (name, value) => Seq(Literal(name), value) }
+    // Resolve the built-in under the active session rather than validating during parsing.
+    UnresolvedFunction(Seq("system", "builtin", "object"), args, isDistinct = false)
   }
 
   /**
@@ -4674,14 +4701,26 @@ class AstBuilder extends DataTypeAstBuilder
       case expressions =>
         expressions
     }
-    val order = ctx.sortItem.asScala.map(visitSortItem)
+    // ORDER BY in the argument list, as in array_agg(x ORDER BY y), is a shorthand for
+    // WITHIN GROUP (ORDER BY ...).
+    val argumentOrder = Option(ctx.functionArgumentOrder)
+    val isOrderingInArguments = argumentOrder.isDefined
+    if (isOrderingInArguments && !ctx.sortItem.isEmpty) {
+      throw QueryParsingErrors.orderByInArgumentsAndWithinGroupError(name, ctx)
+    }
+    val order = argumentOrder.map(_.sortItem).getOrElse(ctx.sortItem)
+      .asScala.map(visitSortItem)
     val filter = Option(ctx.where).map(expression(_))
     val ignoreNulls =
       Option(ctx.nullsOption).map(_.getType == SqlBaseParser.IGNORE)
 
-    // Is this an IDENTIFIER clause instead of a function call?
+    // Is this an IDENTIFIER clause instead of a function call? The legacy setting ignores a
+    // WITHIN GROUP clause here.
     if (ctx.functionName.identFunc != null &&
       arguments.length == 1 && // One argument
+      (order.isEmpty || // No ORDER BY, in the arguments or in WITHIN GROUP
+        (!isOrderingInArguments &&
+          conf.getConf(SQLConf.LEGACY_IDENTIFIER_CLAUSE_IGNORE_WITHIN_GROUP))) &&
       ctx.setQuantifier == null && // No other clause
       ctx.where == null &&
       ctx.nullsOption == null &&
@@ -4701,7 +4740,8 @@ class AstBuilder extends DataTypeAstBuilder
           } else {
             None
           }
-          UnresolvedFunction(ident, args, isDistinct, filterExpr, ignoreNulls, orderings)
+          UnresolvedFunction(ident, args, isDistinct, filterExpr, ignoreNulls, orderings,
+            isOrderingInArguments = isOrderingInArguments)
         }
       )
 
@@ -5078,7 +5118,6 @@ class AstBuilder extends DataTypeAstBuilder
    * {{{
    *   [TYPE] '[VALUE]'
    * }}}
-   * Currently Date, Timestamp, Interval and Binary typed literals are supported.
    */
   override def visitTypeConstructor(ctx: TypeConstructorContext): Literal = withOrigin(ctx) {
     // Type constructor uses a single string literal (no coalescing, no parameter markers)
@@ -5200,6 +5239,8 @@ class AstBuilder extends DataTypeAstBuilder
         } else {
           Literal(interval, CalendarIntervalType)
         }
+      case UUID if conf.isUuidTypeEnabled =>
+        toLiteral(UuidUtils.parseOptional, UuidType)
       case BINARY_HEX =>
         try {
           Literal(Hex.unhex(value), BinaryType)
@@ -5210,10 +5251,11 @@ class AstBuilder extends DataTypeAstBuilder
             throw ex
         }
       case _ =>
+        val supportedTypes =
+          Seq("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME")
         throw QueryParsingErrors.literalValueTypeUnsupportedError(
           unsupportedType = ctx.literalType.getText,
-          supportedTypes =
-            Seq("DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME"),
+          supportedTypes = if (conf.isUuidTypeEnabled) supportedTypes :+ "UUID" else supportedTypes,
           ctx)
     }
   }
@@ -8421,7 +8463,15 @@ class AstBuilder extends DataTypeAstBuilder
       DefaultValueExpression(Literal(null, dataTypeOpt.get), "null")
     } else {
       val default = visitVariableDefaultExpression(ctx.variableDefaultExpression())
-      dataTypeOpt.map { dt => default.copy(child = Cast(default.child, dt)) }.getOrElse(default)
+      dataTypeOpt.map { dt =>
+        val value = AssertNestedNotNull.assign(dt, path = Nil) { nullableType =>
+          val cast = Cast(default.child, nullableType)
+          // The analyzer adds the case sensitivity, see `Cast.recordCaseSensitivity`.
+          cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+          cast
+        }
+        default.copy(child = value)
+      }.getOrElse(default)
     }
     CreateVariable(
       ctx.identifierReferences.asScala.map { identifierReference =>
@@ -8432,7 +8482,8 @@ class AstBuilder extends DataTypeAstBuilder
           withOrigin(identifierReference) { UnresolvedIdentifier(parts) })
       }.toSeq,
       defaultExpression,
-      ctx.REPLACE() != null
+      ctx.REPLACE() != null,
+      isTypeInferred = dataTypeOpt.isEmpty
     )
   }
 

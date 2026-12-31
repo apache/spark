@@ -18,6 +18,7 @@
 package org.apache.spark.sql.catalyst.plans.logical
 
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.MultiInstanceRelation
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.QueryPlan
 import org.apache.spark.sql.catalyst.plans.logical.statsEstimation.EstimationUtils
@@ -36,8 +37,22 @@ case class CommandResult(
     @transient commandLogicalPlan: LogicalPlan,
     @transient commandPhysicalPlan: SparkPlan,
     @transient rows: Seq[InternalRow]) extends LeafNode {
+
   override def innerChildren: Seq[QueryPlan[_]] = Seq(commandLogicalPlan)
 
   override def computeStats(): Statistics =
     Statistics(sizeInBytes = EstimationUtils.getSizePerRow(output) * rows.length)
+}
+
+/** A CALL result may be reused on both sides of a join without invoking the procedure again. */
+private[sql] class CallResult(
+    output: Seq[Attribute],
+    commandLogicalPlan: LogicalPlan,
+    commandPhysicalPlan: SparkPlan,
+    rows: Seq[InternalRow])
+  extends CommandResult(output, commandLogicalPlan, commandPhysicalPlan, rows)
+    with MultiInstanceRelation {
+
+  override def newInstance(): CallResult =
+    new CallResult(output.map(_.newInstance()), commandLogicalPlan, commandPhysicalPlan, rows)
 }

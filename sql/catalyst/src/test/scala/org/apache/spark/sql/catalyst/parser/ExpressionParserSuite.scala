@@ -20,13 +20,19 @@ import java.sql.{Date, Timestamp}
 import java.time.{Duration, LocalDateTime, LocalTime, Period, ZoneOffset}
 import java.util.concurrent.TimeUnit
 
+import scala.jdk.CollectionConverters._
 import scala.language.implicitConversions
+
+import org.antlr.v4.runtime.{CharStreams, Token}
+import org.codehaus.janino.util.ClassFile
+import org.codehaus.janino.util.ClassFile.CodeAttribute
 
 import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, _}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AnyValue, First, Last}
+import org.apache.spark.sql.catalyst.expressions.codegen.CodeGenerator
 import org.apache.spark.sql.catalyst.plans.logical.{OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.{DateTimeTestUtils, IntervalUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
@@ -35,6 +41,7 @@ import org.apache.spark.sql.internal.SQLConf.TimestampTypes
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.types.{DayTimeIntervalType => DT, YearMonthIntervalType => YM}
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
+import org.apache.spark.util.Utils
 
 /**
  * Test basic expression parsing.
@@ -117,6 +124,28 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("a or b or c or d or e or f", (($"a" || $"b") || $"c") || (($"d" || $"e") || $"f"))
     assertEqual("a and b and c and d and e and f", (($"a" && $"b") && $"c")
       && (($"d" && $"e") && $"f"))
+  }
+
+  test("SPARK-62157: OBJECT constructor forms") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assertEqual("object('a', 1)",
+        UnresolvedFunction("object", Seq(Literal("a"), Literal(1)), isDistinct = false))
+      assertEqual("object()", UnresolvedFunction("object", Nil, isDistinct = false))
+      assertEqual("object(1 AS a, 2 AS b)",
+        UnresolvedFunction(Seq("system", "builtin", "object"),
+          Seq(Literal("a"), Literal(1), Literal("b"), Literal(2)), isDistinct = false))
+      Seq("object(1 AS a, 2)", "object('a', 1 AS b)", "object(1 AS (a, b))",
+        "object(* AS a)").foreach(parseException)
+    }
+  }
+
+  test("SPARK-62157: the resolver, not the parser, handles a star in a call of object") {
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> enabled) {
+        assertEqual("object(*)",
+          UnresolvedFunction("object", Seq(UnresolvedStar(None)), isDistinct = false))
+      }
+    }
   }
 
   test("long binary logical expressions") {
@@ -407,6 +436,199 @@ class ExpressionParserSuite extends AnalysisTest {
     assertEqual("cast(a as timestamp)", $"a".cast(TimestampType))
     assertEqual("cast(a as array<int>)", $"a".cast(ArrayType(IntegerType)))
     assertEqual("cast(cast(a as int) as long)", $"a".cast(IntegerType).cast(LongType))
+  }
+
+  test("SPARK-62155: CAST to OBJECT and OBJECT in the lexer") {
+    val y = SqlObjectType(Array(StructField("y", IntegerType)))
+    val nested = SqlObjectType(Array(StructField("o", y)))
+    def hasShiftRight(sql: String): Unit = {
+      assert(defaultParser.parseExpression(sql).exists(_.isInstanceOf[ShiftRight]), sql)
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assertEqual("cast(a as object<y int>)", $"a".cast(y))
+      assertEqual("a::object<y: int>", $"a".cast(y))
+      assertEqual("try_cast(a as object<o object<y int>>)",
+        Cast($"a", nested, evalMode = EvalMode.TRY))
+      // Nested '>>' and '>>>' close OBJECT types, also with comments before '<'.
+      assertEqual("cast(a as object /* c */ <o object -- c\n <y int>>)", $"a".cast(nested))
+      assertEqual("cast(a as object<o array<object<y int>>>)",
+        $"a".cast(SqlObjectType(Array(StructField("o", ArrayType(y))))))
+      // OBJECT<>, EMPTY OBJECT and OBJECT as an identifier leave '>>' a shift operator, except for
+      // an identifier compared with '<' when no '>' comparison follows it before the '>>'.
+      hasShiftRight("cast(a as object<>) is null or 2 >> 1 = 1")
+      hasShiftRight("cast(a as object<o object<>>) is null or 2 >> 1 = 1")
+      assertEqual("object >> 1", ShiftRight($"object", Literal(1)))
+      assertEqual("object > 1 or 2 >> 1 = 1",
+        $"object" > 1 || ShiftRight(Literal(2), Literal(1)) === 1)
+      assertEqual("object.object >> 1", ShiftRight($"object.object", Literal(1)))
+      hasShiftRight("json_query(a, '$.b' EMPTY OBJECT ON EMPTY) is null or 2 >> 1 = 1")
+      hasShiftRight("object <= 1 or 2 >> 1 = 1")
+      hasShiftRight("object <=> 1 or 2 >> 1 = 1")
+      hasShiftRight("object << 1 or 2 >> 1 = 1")
+      hasShiftRight("object < 1 and x > 2 or 3 >> 1 = 1")
+      // A '<' inside a comment after OBJECT, or one with other tokens between it and OBJECT, is
+      // not the token after OBJECT.
+      Seq(
+        "select object /* a /* b */ < c */ , 2 >> 1 from t",
+        "select object -- c \\\n<- arrow\n, 2 >> 1 from t",
+        "select object -- c\r, 2\n< 3, 4 >> 1 from t").foreach { sql =>
+        val plan = defaultParser.parsePlan(sql)
+        assert(plan.expressions.exists(_.exists(_.isInstanceOf[ShiftRight])), sql)
+      }
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      checkError(
+        exception = intercept[SparkException](
+          defaultParser.parseExpression("cast(a as object<y int>)")),
+        condition = "FEATURE_NOT_ENABLED",
+        parameters = Map(
+          "featureName" -> "OBJECT type",
+          "configKey" -> "spark.sql.objectType.enabled",
+          "configValue" -> "true"))
+      assertEqual("object >> 1", ShiftRight($"object", Literal(1)))
+    }
+  }
+
+  test("SPARK-62172: CAST to OBJECT with ADD FIELDS") {
+    val to = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", IntegerType)))
+    val modifier = Some(CastModifier.ADD_FIELDS)
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assertEqual("cast(x as object<a int, b int> add fields)",
+        Cast($"x", to, modifier = modifier))
+      assertEqual("try_cast(x as object<a int, b int> add fields)",
+        Cast($"x", to, evalMode = EvalMode.TRY, modifier = modifier))
+      assertEqual("cast(x as object<a int, b int>)", Cast($"x", to))
+      // The text of the expression has the modifier, too.
+      Seq("CAST", "TRY_CAST").foreach { name =>
+        val text = s"$name(x AS OBJECT<a: INT, b: INT> ADD FIELDS)"
+        assert(defaultParser.parseExpression(text).sql == text)
+      }
+      // ADD and FIELDS are still names.
+      assertEqual("cast(add as int) + fields", $"add".cast(IntegerType) + $"fields")
+
+      Seq(
+        "struct<a: int>" -> "\"STRUCT<a: INT>\"",
+        "array<object<a int>>" -> "\"ARRAY<OBJECT<a: INT>>\"",
+        "int" -> "\"INT\"",
+        "varchar(3)" -> "\"VARCHAR(3)\"").foreach { case (target, targetType) =>
+        Seq("cast", "try_cast").foreach { name =>
+          val text = s"$name(x as $target add fields)"
+          checkError(
+            exception = parseException(text),
+            condition = "INVALID_SQL_SYNTAX.CAST_MODIFIER_WITHOUT_OBJECT",
+            parameters = Map("modifier" -> "ADD FIELDS", "targetType" -> targetType),
+            context = ExpectedContext(text, 0, text.length - 1))
+        }
+      }
+      Seq(
+        "cast(x as object<a int> add)",
+        "cast(x as object<a int> fields)",
+        "cast(x as object<a int> add fields add fields)",
+        "cast(x as object<a int add fields>)",
+        // The attributes need a type.
+        "cast(x as object<a, b> add fields)",
+        "x :: object<a int> add fields").foreach { text =>
+        assert(parseException(text).getCondition.startsWith("PARSE_SYNTAX_ERROR"), text)
+      }
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val e = intercept[SparkException](
+        defaultParser.parseExpression("cast(x as object<a int> add fields)"))
+      assert(e.getCondition == "FEATURE_NOT_ENABLED")
+    }
+  }
+
+  test("SPARK-62173: CAST to OBJECT with RENAME FIELDS") {
+    val to = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", IntegerType)))
+    val modifier = Some(CastModifier.RENAME_FIELDS)
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assertEqual("cast(x as object<a int, b int> rename fields)",
+        Cast($"x", to, modifier = modifier))
+      assertEqual("try_cast(x as object<a int, b int> rename fields)",
+        Cast($"x", to, evalMode = EvalMode.TRY, modifier = modifier))
+      // The text of the expression has the modifier, too.
+      Seq("CAST", "TRY_CAST").foreach { name =>
+        val text = s"$name(x AS OBJECT<a: INT, b: INT> RENAME FIELDS)"
+        assert(defaultParser.parseExpression(text).sql == text)
+      }
+      // RENAME is still a name.
+      assertEqual("cast(rename as int) + fields", $"rename".cast(IntegerType) + $"fields")
+
+      Seq(
+        "struct<a: int>" -> "\"STRUCT<a: INT>\"",
+        "array<object<a int>>" -> "\"ARRAY<OBJECT<a: INT>>\"",
+        "int" -> "\"INT\"").foreach { case (target, targetType) =>
+        Seq("cast", "try_cast").foreach { name =>
+          val text = s"$name(x as $target rename fields)"
+          checkError(
+            exception = parseException(text),
+            condition = "INVALID_SQL_SYNTAX.CAST_MODIFIER_WITHOUT_OBJECT",
+            parameters = Map("modifier" -> "RENAME FIELDS", "targetType" -> targetType),
+            context = ExpectedContext(text, 0, text.length - 1))
+        }
+      }
+      // A cast has at most one modifier. The error is at the second one.
+      Seq("add fields rename fields" -> "'rename'", "rename fields add fields" -> "'add'",
+        "rename fields rename fields" -> "'rename'").foreach { case (modifiers, token) =>
+        checkError(
+          exception = parseException(s"cast(x as object<a int> $modifiers)"),
+          condition = "PARSE_SYNTAX_ERROR",
+          parameters = Map("error" -> token, "hint" -> ": missing ')'"))
+      }
+      Seq(
+        "cast(x as object<a int> rename)",
+        "cast(x as object<a int> add rename fields)",
+        "cast(x as object<a int rename fields>)",
+        // The attributes need a type.
+        "cast(x as object<a, b> rename fields)",
+        "x :: object<a int> rename fields").foreach { text =>
+        assert(parseException(text).getCondition.startsWith("PARSE_SYNTAX_ERROR"), text)
+      }
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val e = intercept[SparkException](
+        defaultParser.parseExpression("cast(x as object<a int> rename fields)"))
+      assert(e.getCondition == "FEATURE_NOT_ENABLED")
+    }
+  }
+
+  test("SPARK-62172: the JIT compiler accepts the method that parses primary expressions") {
+    // This reads the class file, so an agent that changes the loaded class does not matter.
+    val classFile = Utils.tryWithResource(
+      classOf[SqlBaseParser].getResourceAsStream("SqlBaseParser.class"))(new ClassFile(_))
+    // The method without an argument only calls the one with the precedence.
+    val size = classFile.methodInfos.asScala.filter(_.getName == "primaryExpression")
+      .flatMap(_.getAttributes.collect { case code: CodeAttribute => code.code.length }).max
+    val limit = CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT
+    assert(size <= limit,
+      s"The generated method SqlBaseParser.primaryExpression has $size bytes of bytecode. " +
+        s"HotSpot never compiles a method with more than $limit bytes, so all parsing is slower. " +
+        "Move alternatives of `primaryExpression` in SqlBaseParser.g4 to their own rule.")
+  }
+
+  test("SPARK-62155: a leading OBJECT lexes the same whenever the lexer is configured") {
+    def tokenTypes(configureFirst: Boolean): Seq[Int] = {
+      val lexer = new SqlBaseLexer(
+        new UpperCaseCharStream(CharStreams.fromString("object < 1 or 2 >> 1 = 1")))
+      if (configureFirst) AbstractParser.configureLexer(lexer, SQLConf.get)
+      val first = lexer.nextToken().getType
+      if (!configureFirst) AbstractParser.configureLexer(lexer, SQLConf.get)
+      first +: Iterator.continually(lexer.nextToken().getType).takeWhile(_ != Token.EOF).toSeq
+    }
+    Seq("true", "false").foreach { enabled =>
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> enabled) {
+        val types = tokenTypes(configureFirst = true)
+        assert(types === tokenTypes(configureFirst = false))
+        assert(types.contains(SqlBaseLexer.SHIFT_RIGHT) === (enabled == "false"))
+      }
+    }
+  }
+
+  test("SPARK-62155: preserve shift parsing with OBJECT types disabled") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      assertEqual("object < 1 or 2 >> 1 = 1",
+        $"object" < 1 || ShiftRight(Literal(2), Literal(1)) === 1)
+    }
   }
 
   test("SPARK-57164: CAST / TRY_CAST to nanos timestamp types") {
@@ -984,17 +1206,24 @@ class ExpressionParserSuite extends AnalysisTest {
         start = 0,
         stop = 6))
 
-    checkError(
-      exception = parseException("GEO '(10,-6)'"),
-      condition = "UNSUPPORTED_TYPED_LITERAL",
-      parameters = Map(
-        "unsupportedType" -> "\"GEO\"",
-        "supportedTypes" ->
-        """"DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME""""),
-      context = ExpectedContext(
-        fragment = "GEO '(10,-6)'",
-        start = 0,
-        stop = 12))
+    val supportedTypes =
+      """"DATE", "TIMESTAMP_NTZ", "TIMESTAMP_LTZ", "TIMESTAMP", "INTERVAL", "X", "TIME""""
+    for ((enabled, expected) <- Seq(
+        "false" -> supportedTypes,
+        "true" -> (supportedTypes + ", \"UUID\""))) {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> enabled) {
+        checkError(
+          exception = parseException("GEO '(10,-6)'"),
+          condition = "UNSUPPORTED_TYPED_LITERAL",
+          parameters = Map(
+            "unsupportedType" -> "\"GEO\"",
+            "supportedTypes" -> expected),
+          context = ExpectedContext(
+            fragment = "GEO '(10,-6)'",
+            start = 0,
+            stop = 12))
+      }
+    }
   }
 
   test("literals") {

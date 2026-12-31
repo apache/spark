@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, PlanTest}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types._
 
 class LogicalPlanIntegritySuite extends PlanTest {
   import LogicalPlanIntegrity._
@@ -62,6 +62,36 @@ class LogicalPlanIntegritySuite extends PlanTest {
     assert(checkIfSameExprIdNotReused(t.select(Alias(a + b, "ab")())).isEmpty)
     assert(checkIfSameExprIdNotReused(t.select(Alias(a + b, "ab")(exprId = a.exprId))).isDefined)
     assert(checkIfSameExprIdNotReused(t.select(Alias(a + b, "ab")(exprId = b.exprId))).isDefined)
+  }
+
+  test("SPARK-62177: the schema check ignores nullability and metadata, but not names or types") {
+    def plan(dataType: DataType, name: String = "c"): LogicalPlan =
+      LocalRelation(AttributeReference(name, dataType)())
+    def field(name: String, dataType: DataType, nullable: Boolean, comment: String): StructField =
+      StructField(name, dataType, nullable,
+        new MetadataBuilder().putString("comment", comment).build())
+    val kinds = Seq[Array[StructField] => DataType](StructType(_), SqlObjectType(_))
+    for (outer <- kinds; inner <- kinds) {
+      def nested(
+          nullable: Boolean = true,
+          outerName: String = "o",
+          innerName: String = "i",
+          dataType: DataType = LongType): DataType = {
+        val fields = inner(Array(field(innerName, dataType, nullable, s"inner $nullable")))
+        outer(Array(field(outerName,
+          MapType(StringType, ArrayType(fields, nullable), nullable), nullable, s"$nullable")))
+      }
+      val previous = plan(nested())
+      Seq(nested(), nested(nullable = false)).foreach { dt =>
+        assert(validateSchemaOutput(previous, plan(dt)).isEmpty)
+        assert(validateSchemaOutput(plan(dt), previous).isEmpty)
+      }
+      Seq(nested(outerName = "O"), nested(innerName = "I"), nested(innerName = "x"),
+          nested(dataType = IntegerType)).foreach { dt =>
+        assert(validateSchemaOutput(previous, plan(dt)).isDefined)
+      }
+      assert(validateSchemaOutput(previous, plan(nested(), name = "C")).isDefined)
+    }
   }
 
   test("Checks if an attribute is referenced as non-nullable over a nullable child") {

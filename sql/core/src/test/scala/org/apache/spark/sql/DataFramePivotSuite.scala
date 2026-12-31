@@ -20,7 +20,11 @@ package org.apache.spark.sql
 import java.time.LocalDateTime
 import java.util.Locale
 
-import org.apache.spark.sql.catalyst.expressions.aggregate.PivotFirst
+import org.apache.spark.sql.catalyst.expressions.{Attribute, EqualNullSafe, Expression, If, InSet,
+  Or}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, PivotFirst}
+import org.apache.spark.sql.catalyst.plans.logical.Expand
+import org.apache.spark.sql.expressions.Aggregator
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -32,6 +36,11 @@ class DataFramePivotSuite extends SharedSparkSession {
   private def usesPivotFirst(df: DataFrame): Boolean = {
     df.queryExecution.analyzed.exists(_.expressions.exists(_.exists(_.isInstanceOf[PivotFirst])))
   }
+
+  private def pivotAggregates(df: DataFrame): Seq[AggregateExpression] =
+    df.queryExecution.analyzed.flatMap(_.expressions.flatMap(_.collect {
+      case aggregate: AggregateExpression => aggregate
+    }))
 
   test("pivot courses") {
     val expected = Row(2012, 15000.0, 20000.0) :: Row(2013, 48000.0, 30000.0) :: Nil
@@ -257,6 +266,264 @@ class DataFramePivotSuite extends SharedSparkSession {
         .withColumn("b", expr("array(a, 7)"))
         .groupBy($"a").pivot("a").agg(min($"b")),
       Row(null, Seq(null, 7), null) :: Row(1, null, Seq(1, 7)) :: Nil)
+  }
+
+  test("SPARK-62803: any_value respecting NULLs sees only the rows of its pivot value") {
+    // One partition, so that any_value returns its value for the first row (1, "a").
+    withSQLConf(
+        SQLConf.LEAF_NODE_DEFAULT_PARALLELISM.key -> "1",
+        SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false") {
+      def pivoted(aggregate: String): DataFrame =
+        Seq((1, "a"), (2, "b")).toDF("k", "v").groupBy().pivot("k", Seq(1, 2))
+          .agg(expr(aggregate))
+      checkAnswer(pivoted("any_value(v)"), Row("a", "b"))
+      checkAnswer(pivoted("any_value(v, true)"), Row("a", "b"))
+      withSQLConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "true") {
+        // Pivot value 2 gets the NULL of the first row, whose pivot value is 1.
+        checkAnswer(pivoted("any_value(v)"), Row("a", null))
+        checkAnswer(pivoted("any_value(v, true)"), Row("a", "b"))
+      }
+    }
+  }
+
+  test("SPARK-62803: an aggregate with a constant argument works in a PIVOT that wraps inputs") {
+    val pivoted = Seq((1, 1.0), (1, 2.0), (2, 3.0)).toDF("k", "v").groupBy()
+      .pivot("k", Seq(1, 2)).agg(expr("histogram_numeric(v, 2)"))
+    // histogram_numeric returns an array, so that PIVOT does not take the PivotFirst path.
+    assert(!usesPivotFirst(pivoted))
+    checkAnswer(pivoted, Row(Seq(Row(1.0, 1.0), Row(2.0, 1.0)), Seq(Row(3.0, 1.0))))
+    assert(pivotAggregates(pivoted).map(_.filter.isDefined) == Seq(true, true))
+  }
+
+  test("SPARK-62803: a user-defined aggregate sees only the rows of its pivot value") {
+    val countInputs = udaf(CountInputsAggregator, Encoders.STRING)
+    def pivoted(): DataFrame = Seq((1, "a"), (1, "b"), (2, "c")).toDF("k", "v").groupBy()
+      .pivot("k", Seq(1, 2)).agg(countInputs($"v"))
+    // The aggregate returns a string, so that PIVOT does not take the PivotFirst path.
+    assert(!usesPivotFirst(pivoted()))
+    withSQLConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false") {
+      checkAnswer(pivoted(), Row("2", "1"))
+      assert(pivotAggregates(pivoted()).map(_.filter.isDefined) == Seq(true, true))
+    }
+    withSQLConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "true") {
+      // Each pivot value also counts the NULL input of each row of the other one.
+      checkAnswer(pivoted(), Row("3", "3"))
+      assert(pivotAggregates(pivoted()).map(_.filter.isDefined) == Seq(false, false))
+    }
+  }
+
+  test("SPARK-62803: aggregates that PIVOT does not restrict by FILTER keep the IF") {
+    val pivoted = Seq((1, 1.0), (2, 2.0)).toDF("k", "v").groupBy().pivot("k", Seq(1, 2)).agg(
+      expr("collect_list(v)"), expr("approx_percentile(v, 0.5)"), expr("first(v)"),
+      expr("last(v)"), expr("count(*)"), expr("count(1)"), expr("sum(v)"))
+    // collect_list returns an array, so that PIVOT does not take the PivotFirst path.
+    assert(!usesPivotFirst(pivoted))
+    val aggregates = pivotAggregates(pivoted)
+    assert(aggregates.size == 14)
+    aggregates.foreach { aggregate =>
+      assert(aggregate.filter.isEmpty, aggregate)
+      assert(aggregate.aggregateFunction.exists(_.isInstanceOf[If]), aggregate)
+    }
+    checkAnswer(pivoted, Row(Seq(1.0), 1.0, 1.0, 1.0, 1L, 1L, 1.0, Seq(2.0), 2.0, 2.0, 2.0, 1L,
+      1L, 2.0))
+  }
+
+  test("SPARK-62803: PIVOT evaluates an argument that can fail only on rows of the listed " +
+      "pivot values") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false",
+        SQLConf.LISTAGG_ALLOW_DISTINCT_CAST_WITH_ORDER.key -> "true") {
+      // The row of k = 3, which is not a pivot value, divides by zero.
+      val df = Seq((1, 4, 2, "x"), (2, 9, 3, "y"), (3, 1, 0, "z")).toDF("k", "a", "b", "s")
+      def pivoted(aggregates: String*): DataFrame =
+        df.groupBy().pivot("k", Seq(1, 2)).agg(expr(aggregates.head), aggregates.tail.map(expr): _*)
+      checkAnswer(pivoted("collect_list(DISTINCT a DIV b) RESPECT NULLS"), Row(Seq(2L), Seq(3L)))
+      checkAnswer(pivoted("count(DISTINCT a)", "collect_list(a DIV b) RESPECT NULLS"),
+        Row(1L, Seq(2L), 1L, Seq(3L)))
+      checkAnswer(pivoted("any_value(a DIV b)", "max(s)"), Row(2L, "x", 3L, "y"))
+      checkAnswer(pivoted("array_agg(DISTINCT a DIV b ORDER BY a DIV b)"), Row(Seq(2L), Seq(3L)))
+      checkAnswer(pivoted("listagg(DISTINCT a DIV b, ',') WITHIN GROUP (ORDER BY a DIV b)"),
+        Row("2", "3"))
+      // An argument that cannot fail is not wrapped.
+      pivotAggregates(pivoted("collect_list(a) RESPECT NULLS")).foreach { aggregate =>
+        assert(aggregate.filter.isDefined, aggregate)
+        assert(!aggregate.aggregateFunction.exists(_.isInstanceOf[If]), aggregate)
+      }
+      def guards(df: DataFrame): Seq[Expression] =
+        pivotAggregates(df).flatMap(_.aggregateFunction.collect { case i: If => i.predicate })
+      // The DISTINCT copies share the guard of the listed pivot values, so one distinct group.
+      val distinct = pivoted("collect_list(DISTINCT a DIV b) RESPECT NULLS")
+      assert(guards(distinct).map(_.getClass) == Seq(classOf[InSet], classOf[InSet]))
+      assert(distinct.queryExecution.optimizedPlan.collect {
+        case e: Expand => e.projections.size
+      } == Seq(1))
+      // One InSet, whatever the number of pivot values.
+      val manyValues = 1 +: 2 +: (4 to 100)
+      val many = df.groupBy().pivot("k", manyValues)
+        .agg(expr("collect_list(DISTINCT a DIV b) RESPECT NULLS"))
+      assert(guards(many).forall {
+        case InSet(_, values) => values.size == manyValues.size
+        case _ => false
+      })
+      checkAnswer(many, Row(Seq(2L) +: Seq(3L) +: Seq.fill(manyValues.size - 2)(Seq.empty): _*))
+      // A DISTINCT copy also guards an argument that cannot fail, whatever the optimizer guards.
+      val safe = "collect_list(DISTINCT a) RESPECT NULLS"
+      Seq("true", "false").foreach { enabled =>
+        withSQLConf(SQLConf.REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED.key -> enabled) {
+          assert(guards(pivoted(safe)).map(_.getClass) == Seq(classOf[InSet], classOf[InSet]))
+          assert(pivoted(safe).queryExecution.optimizedPlan.collect {
+            case e: Expand => e.projections.size
+          } == Seq(1))
+          checkAnswer(pivoted(safe), Row(Seq(4), Seq(9)))
+        }
+      }
+      // A non-distinct copy, and a single pivot value, keep the copy's own pivot value.
+      assert(guards(pivoted("collect_list(a DIV b) RESPECT NULLS")).map(_.getClass) ==
+        Seq(classOf[EqualNullSafe], classOf[EqualNullSafe]))
+      val single = df.groupBy().pivot("k", Seq(1))
+        .agg(expr("collect_list(DISTINCT a DIV b) RESPECT NULLS"))
+      assert(guards(single).map(_.getClass) == Seq(classOf[EqualNullSafe]))
+      checkAnswer(single, Row(Seq(2L)))
+      // The shared guard keeps the rows of a NULL pivot value.
+      val withNull = Seq[(Integer, Int, Int)]((1, 4, 2), (null, 9, 3), (3, 1, 0))
+        .toDF("k", "a", "b")
+      val withNullPivoted = withNull.groupBy().pivot("k", Seq(1, null))
+        .agg(expr("collect_list(DISTINCT a DIV b) RESPECT NULLS"))
+      assert(guards(withNullPivoted).map(_.getClass) == Seq(classOf[Or], classOf[Or]))
+      checkAnswer(withNullPivoted, Row(Seq(2L), Seq(3L)))
+    }
+  }
+
+  test("SPARK-62803: PIVOT guards a cast of an ORDER BY key that holds an alias") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.LISTAGG_ALLOW_DISTINCT_CAST_WITH_ORDER.key -> "true") {
+      // The row of k = 3, which is not a pivot value, fails the cast to INT.
+      val df = Seq((1, """{"a": 2}"""), (2, """{"a": 3}"""), (3, """{"a": "x"}"""))
+        .toDF("k", "j").select($"k", parse_json($"j").as("v"))
+      // Each v:a is an alias with its own expression ID.
+      val listagg = expr(
+        "listagg(DISTINCT CAST((v:a)::int AS STRING)) WITHIN GROUP (ORDER BY (v:a)::int)")
+      checkAnswer(df.groupBy().pivot("k", Seq(1, 2)).agg(listagg), Row("2", "3"))
+    }
+  }
+
+  test("SPARK-62803: a non-deterministic pivot column keeps the IF") {
+    // The FILTERs would evaluate the pivot column once per pivot value.
+    val countInputs = udaf(CountInputsAggregator, Encoders.STRING)
+    val random = udf(() => scala.util.Random.nextDouble()).asNondeterministic()
+    val df = Seq((1, "a", 1), (2, "b", 2)).toDF("g", "v", "ts")
+    def pivoted(aggregate: Column): DataFrame =
+      df.groupBy("g").pivot(when(random() > 0.5, "x").otherwise("y"), Seq("x", "y")).agg(aggregate)
+    val isX = "(CASE WHEN (UDF() > 0.5) THEN x ELSE y END <=> x)"
+    val v = s"(IF($isX, v, NULL))"
+    val ts = s"(IF($isX, ts, NULL))"
+    val delimiter = s"(IF($isX, ,, NULL))"
+    withSQLConf(SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false") {
+      checkError(
+        exception = intercept[AnalysisException](pivoted(countInputs($"v"))),
+        condition = "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION",
+        parameters = Map("sqlExpr" -> ("\"countinputsaggregator$(" + v + ")\"")),
+        context = ExpectedContext(
+          fragment = "apply",
+          callSitePattern = getCurrentClassCallSitePattern))
+      // The IF goes inside the ORDER BY keys, which stay sort orders.
+      checkError(
+        exception = intercept[AnalysisException](pivoted(expr("array_agg(v ORDER BY ts)"))),
+        condition = "AGGREGATE_FUNCTION_WITH_NONDETERMINISTIC_EXPRESSION",
+        parameters = Map(
+          "sqlExpr" -> s"\"collect_list($v) WITHIN GROUP (ORDER BY $ts ASC NULLS FIRST)\""),
+        context = ExpectedContext(fragment = "array_agg(v ORDER BY ts)", start = 0, stop = 23))
+      val listagg = "listagg(v, ',') WITHIN GROUP (ORDER BY ts)"
+      checkError(
+        exception = intercept[AnalysisException](pivoted(expr(listagg))),
+        condition = "DATATYPE_MISMATCH.NON_FOLDABLE_INPUT",
+        parameters = Map(
+          "inputName" -> "`delimiter`",
+          "inputType" -> "\"STRING\"",
+          "inputExpr" -> ("\"" + delimiter + "\""),
+          "sqlExpr" -> s"\"listagg($v, $delimiter, $ts ASC NULLS FIRST)\""),
+        context = ExpectedContext(fragment = listagg, start = 0, stop = 41))
+    }
+  }
+
+  test("SPARK-62803: PIVOT guards the DISTINCT key where the optimizer cannot") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false",
+        SQLConf.REWRITE_COUNT_DISTINCT_CONDITIONAL_ENABLED.key -> "true") {
+      // The row of k = 3, which is not a pivot value, overflows b + 1.
+      val df = Seq((1, 10, 1), (1, 10, 1), (2, 20, 2), (3, 30, Int.MaxValue)).toDF("k", "a", "b")
+      def guardsA(pivoted: DataFrame): Boolean = pivoted.queryExecution.optimizedPlan.exists {
+        case e: Expand => e.projections.flatten.exists {
+          case If(_: InSet, a: Attribute, _) => a.name == "a"
+          case _ => false
+        }
+        case _ => false
+      }
+      withUserDefinedFunction("count_pairs" -> true) {
+        spark.udf.register("count_pairs", udaf(CountPairsAggregator))
+        // The optimizer does not guard a key beside one that can fail, b + 1.
+        val mixed = df.groupBy().pivot("k", Seq(1, 2)).agg(expr("count_pairs(DISTINCT a, b + 1)"))
+        assert(guardsA(mixed))
+        checkAnswer(mixed, Row("1", "1"))
+      }
+      withTempView("t") {
+        df.createOrReplaceTempView("t")
+        // Nor a key whose FILTER holds a subquery.
+        val subquery = sql("SELECT * FROM (SELECT k, a FROM t) PIVOT (collect_list(DISTINCT a) " +
+          "FILTER (WHERE a >= (SELECT min(a) FROM t)) RESPECT NULLS FOR k IN (1, 2))")
+        assert(guardsA(subquery))
+        checkAnswer(subquery, Row(Seq(10), Seq(20)))
+      }
+    }
+  }
+
+  test("SPARK-62803: the DISTINCT PIVOT guard keeps the rows of a CHAR pivot column") {
+    withTable("t") {
+      sql("CREATE TABLE t (k CHAR(3), v STRING) USING parquet")
+      sql("INSERT INTO t VALUES ('a', 'x'), ('b', 'y'), ('ab', 'z')")
+      def pivoted(aggregate: String, values: String = "'a', 'b'"): DataFrame =
+        sql(s"SELECT * FROM t PIVOT ($aggregate FOR k IN ($values))")
+      val keepNulls = SQLConf.LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES.key -> "false"
+      Seq(
+        Seq(SQLConf.READ_SIDE_CHAR_PADDING.key -> "true"),
+        Seq(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"),
+        Seq(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true")).foreach { charConfs =>
+        withSQLConf(charConfs :+ keepNulls: _*) {
+          checkAnswer(pivoted("listagg(DISTINCT v, ',')"), Row("x", "y"))
+          checkAnswer(pivoted("array_agg(DISTINCT v ORDER BY v)"), Row(Seq("x"), Seq("y")))
+          checkAnswer(pivoted("listagg(DISTINCT v, ',')", "'a', NULL"), Row("x", null))
+          // A listed value longer than CHAR(3) pads the column in the guard too.
+          checkAnswer(pivoted("listagg(DISTINCT v, ',')", "'ab  ', 'b'"), Row("z", "y"))
+          checkAnswer(pivoted("collect_list(DISTINCT v) RESPECT NULLS", "'ab  ', 'b'"),
+            Row(Seq("z"), Seq("y")))
+          // The copies' padded guards stay equal, so one distinct group.
+          val collected = pivoted("collect_list(DISTINCT v) RESPECT NULLS")
+          checkAnswer(collected, Row(Seq("x"), Seq("y")))
+          assert(collected.queryExecution.optimizedPlan.collect {
+            case e: Expand => e.projections.size
+          } == Seq(1), charConfs)
+        }
+      }
+    }
+  }
+
+  test("SPARK-62803: a declarative aggregate with a constant argument keeps the IF") {
+    // A FILTER would make the DISTINCT aggregate of a single pivot value plan an Expand.
+    val df = Seq((1, 10, "x"), (1, 10, "y"), (1, 20, "z")).toDF("k", "a", "b")
+    // regr_count becomes count only in the optimizer.
+    Seq("count(DISTINCT a, 1)", "regr_count(DISTINCT a, 1)").foreach { aggregate =>
+      val pivoted = df.groupBy().pivot("k", Seq(1))
+        .agg(expr(aggregate), expr("sort_array(collect_list(b))"))
+      assert(!usesPivotFirst(pivoted))
+      assert(pivotAggregates(pivoted).map(_.filter.isDefined) == Seq(false, false), aggregate)
+      assert(pivoted.queryExecution.optimizedPlan.collectFirst { case e: Expand => e }.isEmpty,
+        aggregate)
+      checkAnswer(pivoted, Row(2L, Seq("x", "y", "z")))
+    }
   }
 
   test("pivot with timestamp and count should not print internal representation") {
@@ -748,4 +1015,24 @@ class DataFramePivotSuite extends SharedSparkSession {
       checkAnswer(pivoted, Row("x", null, 1L) :: Row("y", 1L, null) :: Nil)
     }
   }
+}
+
+/** Counts its input pairs and returns the count as a string. */
+private object CountPairsAggregator extends Aggregator[(Int, Int), Long, String] {
+  override def zero: Long = 0L
+  override def reduce(count: Long, input: (Int, Int)): Long = count + 1
+  override def merge(count1: Long, count2: Long): Long = count1 + count2
+  override def finish(count: Long): String = count.toString
+  override def bufferEncoder: Encoder[Long] = Encoders.scalaLong
+  override def outputEncoder: Encoder[String] = Encoders.STRING
+}
+
+/** Counts every input, NULLs included, and returns the count as a string. */
+private object CountInputsAggregator extends Aggregator[String, Long, String] {
+  override def zero: Long = 0L
+  override def reduce(count: Long, input: String): Long = count + 1
+  override def merge(count1: Long, count2: Long): Long = count1 + count2
+  override def finish(count: Long): String = count.toString
+  override def bufferEncoder: Encoder[Long] = Encoders.scalaLong
+  override def outputEncoder: Encoder[String] = Encoders.STRING
 }

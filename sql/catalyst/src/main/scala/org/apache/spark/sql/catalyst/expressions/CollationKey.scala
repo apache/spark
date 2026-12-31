@@ -68,8 +68,8 @@ object CollationKey {
       case _: StringType =>
         CollationKey(expr)
 
-      // Recursively process struct fields for non-binary structs.
-      case StructType(fields) =>
+      // Recursively process struct fields for non-binary structs. The key of an OBJECT is a STRUCT.
+      case StructLike(fields) =>
         val transformed = fields.zipWithIndex.map { case (f, i) =>
           val originalField = GetStructField(expr, i, Some(f.name))
           val injected = injectCollationKey(originalField, f.dataType)

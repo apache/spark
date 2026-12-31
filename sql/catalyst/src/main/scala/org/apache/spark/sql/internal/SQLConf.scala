@@ -696,14 +696,16 @@ object SQLConf {
     .internal()
     .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
     .doc(s"How ${AVOID_DOUBLE_FILTER_EVAL.key} decides whether a LIKE or RLIKE expression is " +
-      "expensive. 0: every LIKE and RLIKE expression is expensive, as in 4.2.0 for a subject " +
-      "that is not a literal. 1: only one whose pattern is likely to be expensive to match. A " +
-      "streaming query keeps the version recorded in its checkpoint, and one restarted from a " +
-      "checkpoint without it uses 0.")
+      "expensive, and whether RLIKE literal simplification is allowed. 0: every LIKE and RLIKE " +
+      "expression is expensive, as in 4.2.0 for a subject that is not a literal. 1: only one " +
+      "whose pattern is likely to be expensive to match. 2: as 1, and RLIKE literal " +
+      "simplification is allowed when its own enablement setting is true. A streaming query " +
+      "keeps the version recorded in its checkpoint, and one restarted from a checkpoint " +
+      "without it uses 0.")
     .version("4.2.2")
     .intConf
     .checkValue(_ >= 0, "The version of the regex pattern cost estimate must be nonnegative.")
-    .createWithDefault(1)
+    .createWithDefault(2)
 
   val AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF =
     buildConf("spark.sql.optimizer.avoidDoubleFilterEvalForPythonUDF")
@@ -716,6 +718,29 @@ object SQLConf {
     .version("4.4.0")
     .booleanConf
     .createWithDefault(true)
+
+  val RLIKE_SIMPLIFICATION_ENABLED =
+    buildConf("spark.sql.optimizer.rlikeSimplification.enabled")
+    .doc("When true, Spark rewrites a non-null constant RLIKE pattern on a " +
+      "UTF8_BINARY value into containment checks. A leading or trailing .* " +
+      "on the pattern or on one alternative, and a plain outer group of " +
+      "parentheses, are removed, and | separates literal alternatives. " +
+      "Escapes, anchors, empty alternatives, and other constructs stay " +
+      "regular expressions, as does a non-null pattern on any other " +
+      "collation. Null patterns are not converted to containment checks. " +
+      "Patterns over 4096 UTF-16 code units or with more than " +
+      "64 alternatives stay regular expressions to bound expression and " +
+      "generated-code growth. Several alternatives read " +
+      "the value again, so only deterministic inputs that are cheap to " +
+      "duplicate are rewritten. The rewrite also " +
+      "requires spark.sql.optimizer.regexPatternCostEstimateVersion to be at " +
+      "least 2, so a streaming query restarted from a checkpoint with an " +
+      "earlier version keeps RLIKE. When false (default), RLIKE literal " +
+      "simplification is disabled.")
+    .version("4.5.0")
+    .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+    .booleanConf
+    .createWithDefault(false)
 
   val ATTEMPT_TRANSPILATION_OF_PYTHON_UDFS =
     buildConf("spark.sql.experimental.optimizer.transpilePyUDFs")
@@ -916,7 +941,8 @@ object SQLConf {
       .internal()
       .doc("When true, the FILE data type is supported. This is a preview feature under " +
         "SPARK-59132 and may change in future releases. The default is false in production; " +
-        "tests enable it by default via Utils.isTesting. It also decides whether the Parquet " +
+        "tests enable it by default via Utils.isTesting. This setting does not gate the JVM " +
+        "FileRef I/O methods. It also decides whether the Parquet " +
         "data sources store FILE columns. For a Parquet table whose data schema holds a FILE, " +
         "V2 aggregate pushdown answers an aggregation from the file footers only when every " +
         "aggregate is COUNT(*), and otherwise computes the aggregates over the scan. A cast of " +
@@ -939,20 +965,27 @@ object SQLConf {
         "file once, sort or join on a materialized column that holds the read. A global sort " +
         "into multiple ranges samples its input in a separate job, so a read below it is " +
         "evaluated twice; reading after the sort avoids this. A sort on a read evaluates it " +
-        "again on both rows of each comparison with tied 8-byte prefixes. A runtime filter " +
-        "of a join key computed by a projection with a read reads that side again. A read in " +
-        "a non-equi join condition is evaluated for each pair of rows compared. The planner " +
+        "again on both rows of each comparison with tied 8-byte prefixes. A read in a " +
+        "non-equi join condition is evaluated for each pair of rows compared. The planner " +
         "estimates a read at the default size of a BINARY or STRING value, whatever the size " +
         "of the file, so a join can broadcast a side that projects one; reading the file after " +
-        "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter with " +
-        "such a cast over a local relation is evaluated by a job instead of on the driver. A " +
-        "filter that reads a file is not used to prune partitions, so such a filter on a " +
+        "the join, or the SHUFFLE_MERGE join hint, avoids that. A projection or filter over a " +
+        "local relation with such a cast or with a Scala or Java UDF whose arguments or result " +
+        "hold a FILE is evaluated by a job instead of on the driver. A filter that reads a " +
+        "file is not used to prune partitions, so such a filter on a " +
         "partition column scans every partition the other filters keep and is evaluated for " +
         "each row. A condition that reads a file is not used to turn an outer join into an " +
-        "inner join, and a join gets no runtime filter from a side whose filter, or join key " +
-        "in the join condition, reads a file. With spark.sql.optimizer.metadataOnly on, an " +
+        "inner join. A runtime bloom filter is not built from a side whose filter or join key " +
+        "reads a file, even when a projection computes the key. With " +
+        "spark.sql.optimizer.metadataOnly on, an " +
         "aggregate whose filter or projection reads a file is computed from the scan, not from " +
-        "the partition metadata. Enabling this flag does not guarantee full " +
+        "the partition metadata. TO_FILE and TRY_TO_FILE, which make a FILE value from a " +
+        "path, look up the metadata of the file where they are evaluated. A sort or join key " +
+        "looks up the file each time it is evaluated, including on the driver for broadcast " +
+        "build keys. While this flag is off, user functions named to_file or try_to_file " +
+        "resolve in place of these builtins. The planner treats the builtins as it treats a " +
+        "cast that reads a file, so they never look up a file " +
+        "while a query is planned. Enabling this flag does not guarantee full " +
         "SQL support: casts and other operations may still fail until their respective features " +
         "are implemented.")
       .version("4.4.0")
@@ -967,21 +1000,26 @@ object SQLConf {
         "from a file. The limit bounds the bytes that the value asks for, which are its range, " +
         "or the whole file when it has no size. A larger request fails the cast, or gives NULL " +
         "for TRY_CAST, before any byte is read, and a range of a larger file that fits is read. " +
-        "The value must be positive and at most 2147483632 bytes, the largest byte array that " +
-        "Spark supports, which is also the default. The bytes that a FILE value stores inline " +
+        "A value above 2147483632 bytes, the largest byte array that Spark supports, which is " +
+        "also the default, is capped to it. With 0 only an empty file or range is read, and a " +
+        "negative value fails every read of a file. The bytes that a FILE value stores inline " +
         "are not limited.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
-      .checkValue(v => v > 0 && v <= ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH,
-        "The value must be positive and at most the largest byte array, " +
-          s"${ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH} bytes.")
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
 
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
-      .doc("When true, enables creation of OBJECT values.")
+      .doc("When true, enables the object constructor function, the object_append, " +
+        "object_delete and object_pick functions, and OBJECT in SQL type declarations, CAST " +
+        "targets and schema strings written as DDL or JSON. This setting does not affect reading " +
+        "a stored schema from its JSON form. While it is off, a user function named object, " +
+        "object_append, object_delete or object_pick takes precedence over the builtin. While " +
+        "it is on, the lexer treats a '<' after OBJECT as opening a type list, so SQL that " +
+        "compares an identifier named object with '<' and later uses a shift '>>' or '>>>', " +
+        "with no '>' comparison in between, fails to parse.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -990,10 +1028,18 @@ object SQLConf {
   val UUID_TYPE_ENABLED =
     buildConf("spark.sql.uuidType.enabled")
       .internal()
-      .doc("When true, enables preview UUID schema definitions. Only schema definitions and " +
-        "metadata round trips are supported; UUID values, SQL operations, and data source " +
-        "read/write support are not yet implemented. Schema JSON can always be decoded, " +
-        "regardless of this setting.")
+      .doc("When true, enables the SQL functions uuidv4, uuidv7, uuid_extract_version and " +
+        "uuid_extract_timestamp. The preview supports explicit casts between UUID and VARIANT, " +
+        "UUID extraction with variant_get and try_variant_get, and UUID values in " +
+        "to_variant_object, variant_from_arrays, variant_from_entries, variant_insert, " +
+        "variant_set, variant_array_append, try_variant_insert, try_variant_set and " +
+        "try_variant_array_append. A stored existence default containing native VARIANT UUIDs " +
+        "can be decoded regardless of this setting if the column type contains VARIANT " +
+        "and declares no UUID. It also enables UUID schemas, JVM values, SQL typed literals " +
+        "and explicit character casts. Only Parquet and JSON support UUID data columns. " +
+        "Spark file tables support UUID directory partitions regardless of file format. " +
+        "Hive SerDe tables do not support UUID partition columns. " +
+        "Schema JSON can always be decoded, regardless of this setting.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -1741,7 +1787,7 @@ object SQLConf {
         "due to executor loss or a shuffle fetch failure, Spark falls back to ordinary shuffle " +
         "and reruns the query once. Task and user errors abort the group and fail the query " +
         "without retry. Experimental.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -2224,7 +2270,12 @@ object SQLConf {
         "codegen, a check is evaluated just before the first conjunct that references its " +
         "column, or after all conjuncts, except after a conjunct that can be NULL (see " +
         s"${LEGACY_FILTER_SHORT_CIRCUIT_ON_NULL_CONJUNCT.key}), so a conjunct before that " +
-        "position can raise an error on a row that the check rejects.")
+        "position can raise an error on a row that the check rejects. Either way, an " +
+        "`isnotnull` inferred over a column that can raise an error and that the projection " +
+        "right below the filter computes with an expensive expression, e.g. a user-defined " +
+        "function, is placed just before the first conjunct at which the conjuncts so far " +
+        "imply it, which needs the constraints of prefixes only when the first conjunct that " +
+        "reads the column does not imply it alone.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -2257,7 +2308,14 @@ object SQLConf {
         "query does not evaluate the expression on, so the query can raise an error that it " +
         "does not raise without the filter. When false, only a filter that `ExprUtils." +
         "canEvaluateUnconditionally` accepts is inferred, which also leaves out some " +
-        "expressions that cannot fail, such as `upper(s) = 'A'`.")
+        "expressions that cannot fail, such as `upper(s) = 'A'`. Either way, from the condition " +
+        "of a filter right above a projection, nothing is inferred over a column that the " +
+        "projection computes with a deterministic expression that can fail or with a " +
+        "deterministic user-defined function, " +
+        "except, when false, an `isnotnull` check in some cases, which keeps the filter above " +
+        "the projection so that the projection evaluates such a function only once. So when " +
+        "true, a filter such as `u >= 0` on `f(id) AS u` over a scan evaluates the " +
+        "user-defined function `f` twice for each row that passes it.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -2993,10 +3051,8 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .doc("When true, a streaming query plans its external lookup joins once when its " +
         "execution starts, including the planning calls to their connectors. A planning error " +
-        "of a lookup join or of its connector contract, of the error class " +
-        "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED, DATA_SOURCE_INVALID_EXTERNAL_LOOKUP or " +
-        "DATA_SOURCE_EXTERNAL_LOOKUP_NOT_SUPPORTED, then stops the query before its first " +
-        "micro-batch, also without data. Any other planning error is left to the first " +
+        "of a lookup join or of its connector contract then stops the query before its " +
+        "first micro-batch, also without data. Any other planning error is left to the first " +
         "micro-batch, such as one that an ordinary join raises too, or an exception that the " +
         "connector throws while Spark plans the lookup. When false, those lookup join errors " +
         "fail the first micro-batch that runs.")
@@ -3143,6 +3199,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(Utils.isTesting)
 
+  val DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION =
+    buildConf("spark.sql.optimizer.datasourceV2JoinPushdown.validation.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .version("4.5.0")
+      .doc("When true, Spark validates pushed-down JDBC joins if the dialect provides a " +
+        "zero-row query, and runs the join itself if validation throws an error. SQL Server " +
+        "joins with a nonempty prepareQuery are then not pushed down.")
+      .booleanConf
+      .createWithDefault(true)
+
   val LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE =
     buildConf("spark.sql.legacy.dataSource.pushDownDatetimeIgnoringTimeZone")
       .internal()
@@ -3154,6 +3221,22 @@ object SQLConf {
         "row-level operations or an overwrite by condition (DataFrameWriterV2.overwrite, " +
         "INSERT INTO ... REPLACE WHERE), fails to plan with the cannot-translate-expression " +
         "error when the session time zone keeps such an expression from being pushed.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_PUSH_DOWN_DECIMAL_ARITHMETIC_IGNORING_RESULT_SCALE =
+    buildConf("spark.sql.legacy.dataSource.pushDownDecimalArithmeticIgnoringResultScale")
+      .internal()
+      .doc("When true (legacy behavior), the Data Source V2 push-down framework pushes decimal " +
+        "division, and decimal addition, subtraction and multiplication whose result Spark " +
+        "rounds to a smaller scale, without their result type, so a source computes them with " +
+        "its own scale. When false, Spark evaluates them. A command whose condition has to " +
+        "reach the source, a DELETE on a Data Source V2 table without row-level operations or " +
+        "an overwrite by condition (DataFrameWriterV2.overwrite, INSERT INTO ... REPLACE WHERE), " +
+        "fails to plan with the cannot-translate-expression error when its condition contains " +
+        "such arithmetic.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
@@ -4936,7 +5019,7 @@ object SQLConf {
         "is stored in the ordinary input row. The checkpoint pins the value across restarts. " +
         "Existing checkpoints without this setting use false to preserve their " +
         "state schemas and pruning behavior.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(true)
@@ -5539,6 +5622,48 @@ object SQLConf {
         "such a function fails or calls another function of the same name.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_V2_FUNCTIONS_IGNORE_ORDERING =
+    buildConf("spark.sql.legacy.v2Functions.ignoreOrdering")
+      .internal()
+      .doc("When true, a scalar or aggregate function of a DataSource V2 function catalog " +
+        "ignores WITHIN GROUP (ORDER BY ...), as before Spark 4.5. When false, such a call " +
+        "fails with INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX, because these " +
+        "functions cannot order their input; removing the clause gives the previous result. An " +
+        "ORDER BY in the argument list, which earlier versions did not parse, always fails.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_IDENTIFIER_CLAUSE_IGNORE_WITHIN_GROUP =
+    buildConf("spark.sql.legacy.identifierClause.ignoreWithinGroup")
+      .internal()
+      .doc("When true, IDENTIFIER(expr) followed only by WITHIN GROUP (ORDER BY ...) is read " +
+        "as an identifier clause and the WITHIN GROUP clause is ignored, as before Spark 4.5. " +
+        "When false, it is a call of a function named IDENTIFIER, which fails with " +
+        "UNRESOLVED_ROUTINE, as with DISTINCT, FILTER, IGNORE NULLS, RESPECT NULLS or OVER; " +
+        "removing the clause gives the previous result.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_PIVOT_KEEP_NULLS_OF_OTHER_PIVOT_VALUES =
+    buildConf("spark.sql.legacy.pivot.keepNullsOfOtherPivotValues")
+      .internal()
+      .doc("When true, array_agg, collect_list and collect_set with RESPECT NULLS and " +
+        "without an ordering, any_value without IGNORE NULLS, and user-defined and DataSource " +
+        "V2 aggregate functions see a NULL for each row of another pivot value in a PIVOT " +
+        "clause or Dataset.groupBy(...).pivot(...) that wraps the aggregate inputs in IF, as " +
+        "before Spark 4.5. PIVOT does so when some aggregate returns a value that is not " +
+        "numeric or boolean; when every aggregate returns a numeric or boolean value, PIVOT " +
+        "first aggregates by pivot value and the setting has no effect. When false, they see " +
+        "only the values of the rows of their pivot value.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
@@ -7292,6 +7417,16 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val SQL_STORED_PROCEDURES_NESTED_CALLS_LIMIT =
+    buildConf("spark.sql.sqlStoredProcedure.nestedCallsLimit")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("Maximum nested SQL procedure calls. Values from 1 to 64 set the limit; " +
+        "non-positive values and values above 64 use the hard limit of 64 calls.")
+      .version("4.5.0")
+      .intConf
+      .createWithDefault(64)
+
   val SQL_SCRIPTING_CONTINUE_HANDLER_ENABLED =
     buildConf("spark.sql.scripting.continueHandlerEnabled")
       .internal()
@@ -7307,6 +7442,18 @@ object SQLConf {
       .doc("SQL Scripting CURSOR feature enables declarative cursors with " +
         "DECLARE CURSOR, OPEN, FETCH, and CLOSE statements.")
       .version("4.2.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val SQL_STORED_PROCEDURE_ENABLED =
+    buildConf("spark.sql.sqlStoredProcedure.enabled")
+      .internal()
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .doc("When true, CREATE PROCEDURE and DROP PROCEDURE are parsed into logical plans; " +
+        "CREATE PROCEDURE also requires spark.sql.scripting.enabled. Running either " +
+        "statement fails because executing the plans is not implemented yet. When false, " +
+        "both statements fail with an error that SQL stored procedures are not supported.")
+      .version("4.5.0")
       .booleanConf
       .createWithDefault(false)
 
@@ -7589,8 +7736,7 @@ object SQLConf {
   val GAP_FILL_ENABLED =
     buildConf("spark.sql.gapFillRelationOperator.enabled")
       .doc("Gate for the GAP FILL relation operator, which is under development. When false, " +
-        "GAP FILL queries are rejected during analysis. When true, a GAP FILL with a BFILL or " +
-        "LINEAR column is still rejected when it is planned.")
+        "GAP FILL queries are rejected during analysis.")
       .internal()
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -8081,10 +8227,63 @@ object SQLConf {
         "join below a streaming Union, which plans one stateful join per Union child. This " +
         "flag restores the prior behavior: a streaming query restarted from a checkpoint " +
         "written before this flag existed reads it as true.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
+
+  val REMOVE_NOOP_UNION_CAN_REMOVE_STATEFUL_STREAMING_CHILDREN =
+    buildConf("spark.sql.optimizer.removeNoopUnionCanRemoveStatefulStreamingChildren")
+      .internal()
+      .doc("Allow RemoveNoopUnion to remove a child of a streaming Union that holds a stateful " +
+        "operator because it equals another child in a micro-batch in which the sources that " +
+        "the two do not share have no data. Each such child owns its own state, so the " +
+        "stateful operators of the query then change from one micro-batch to the next. When " +
+        "false, the plan that " +
+        "replaces a source without data in a micro-batch names its source, so that children " +
+        "over different sources are not equal. This also keeps stateless children over " +
+        "different sources from being merged, which does not change the rows, but can add " +
+        "scans of a static table that they join. This flag " +
+        "restores the prior behavior: a streaming query restarted from a checkpoint written " +
+        "before this flag existed reads it as true.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
+  val CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION =
+    buildConf("spark.sql.optimizer.canPushStatefulLeftSemiJoinThroughStreamingUnion")
+      .internal()
+      .doc("Allow PushDownLeftSemiAntiJoin to push a stream-stream left semi join below a " +
+        "streaming Union of the user's plan, which plans one stateful join per Union child, " +
+        "as Spark 4.3 does. Each join then drops late rows of its Union child, and evicts its " +
+        "state, by that child's own watermark. A new query records false, and keeps one join, " +
+        "when the right input of such a join can give different rows in each copy that the " +
+        "joins would read, apart from the cases that Spark 4.3 also lets differ, such as a " +
+        "limit, a sample or an order-dependent aggregate, which record true, or when a Union " +
+        "input holds a stream-stream inner, left outer, right outer or full outer join, or a " +
+        "static relation, also inside a subquery such as a LATERAL subquery, or a grouped " +
+        "streaming aggregation, " +
+        "including DISTINCT, while " +
+        s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key} is true, or when " +
+        s"${PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key} is true, which " +
+        "removes a Union input without data in a micro-batch, or when the query has a " +
+        "real-time trigger, or when the output watermark check of stream-stream joins " +
+        "(STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF), which the first micro-batch runs " +
+        "and which the query also runs on the plan that splits the join when it starts, " +
+        "rejects that plan; when that check rejects the single join too, the first " +
+        "micro-batch still fails. A split join that the watermark direction check of " +
+        "stream-stream joins (STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE) rejects " +
+        "does not keep one join: the query fails. A query restarted from a checkpoint that " +
+        "has a committed batch keeps the value that the checkpoint records, also with a " +
+        "real-time trigger. A streaming query " +
+        "restarted from a checkpoint written before this flag existed reads it as false and " +
+        "keeps the plan that " +
+        s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key} gives it.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
 
   object Deprecated {
     val MAPRED_REDUCE_TASKS = "mapred.reduce.tasks"
@@ -8553,6 +8752,18 @@ object SQLConf {
         "key collation can make distinct strings equal, such as UTF8_LCASE, and for " +
         "variant_get and try_variant_get with such a map type: when true, they can return " +
         "duplicate keys.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_KEEP_NESTED_NOT_NULL_IN_INFERRED_VARIABLE_TYPE =
+    buildConf("spark.sql.legacy.keepNestedNotNullInInferredVariableType")
+      .internal()
+      .doc("When true, a variable that is declared without a data type, and a variable of a FOR " +
+        "loop, keeps the NOT NULL fields, array elements and map values of the type of its " +
+        "default or column. Assigning a value with a NULL there fails. When false, all fields, " +
+        "array elements and map values of such a variable can be NULL.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -9672,6 +9883,21 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_NO_CHAR_PADDING_IN_MIXED_IN_LIST =
+    buildConf("spark.sql.legacy.noCharPaddingInMixedInList")
+      .internal()
+      .doc("When true, `value IN (list)` whose value is a CHAR column, or a struct or array " +
+        "column whose type contains CHAR, is padded as Spark 4.3 pads it, apart from the fixes " +
+        "of SPARK-59278 to the padding of struct values, if its comparisons with the elements " +
+        "of the list pad them in different ways, e.g. if the list mixes a CHAR column of " +
+        "another length with a STRING column or a string literal, in which case it is not " +
+        "padded at all. It can then return other results than `value = e1 OR value = e2 OR " +
+        "...`.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS =
     buildConf("spark.sql.legacy.keepCharVarcharTypesInV2Views")
       .internal()
@@ -9838,6 +10064,19 @@ object SQLConf {
         "When set to true, it restores the legacy behavior of allow reading the data in the" +
         " format, which may return incorrect results.")
       .version("3.5.1")
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_AVRO_DERIVE_SCHEMA_FROM_OPTIMIZED_INPUT =
+    buildConf("spark.sql.legacy.avro.deriveSchemaFromOptimizedInput")
+      .internal()
+      .doc("When true, to_avro without a schema derives its Avro schema from the type its " +
+        "input has after query optimization, so positions that the optimizer or the physical " +
+        "plan makes non-nullable are written without a null union. When false, the schema " +
+        "follows the type and nullability of the input at analysis. The value when to_avro is " +
+        "analyzed applies.")
+      .version("4.4.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
@@ -10136,6 +10375,28 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN =
+    buildConf("spark.sql.optimizer.rewriteNestedSubqueriesAgainstOwningPlan.enabled")
+      .internal()
+      .doc("When true, an EXISTS or IN subquery nested in the correlated condition of another " +
+        "predicate subquery is rewritten against the plan that produces the attributes it " +
+        "references, which is the plan of the subquery it is nested in when it references only " +
+        "that one. One that references both plans is left in the join condition, or rejected " +
+        "when it is correlated or contains a correlated subquery; the NOT IN rewrite can leave " +
+        "one in its anti-join condition; " +
+        "one whose result can be unknown is rejected where that result is observable and it " +
+        "would otherwise be rewritten against the plan of the subquery it is nested in; and " +
+        "some nested IN subqueries keep their two-valued answer. When false, as " +
+        "before SPARK-59351, the EXISTS, NOT EXISTS and IN rewrites rewrite every such subquery " +
+        "against the outer plan, which can fail with an internal error when it references the " +
+        "plan of the subquery it is nested in; the NOT IN rewrite leaves such subqueries in its " +
+        "anti-join condition; and a subquery carried into the condition of an existence join is " +
+        "left there.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
   val EXCLUDE_SUBQUERY_EXP_REFS_FROM_REMOVE_REDUNDANT_ALIASES =
     buildConf("spark.sql.optimizer.excludeSubqueryRefsFromRemoveRedundantAliases.enabled")
       .internal()
@@ -10252,6 +10513,23 @@ object SQLConf {
         "optimizer folds the argument into a constant, as it does for a one-row subquery such " +
         "as (SELECT 5). When false, any subquery in an argument of a CALL statement fails the " +
         "analysis.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_RUN_CALL_DURING_ANALYSIS =
+    buildConf("spark.sql.legacy.runCallDuringAnalysis")
+      .internal()
+      .doc("When true (legacy behavior), the analysis of a CALL statement invokes the procedure " +
+        "and replaces the CALL with its result, so the analysis of the statement runs the " +
+        "procedure, except for EXPLAIN and parse_sql ANALYZE. When false, a CALL runs when the " +
+        "statement executes, once per statement, except that EXECUTE IMMEDIATE ... INTO runs " +
+        "its CALL during analysis, and a Spark Connect SCHEMA or TREE_STRING request runs an " +
+        "unexecuted CALL to report its columns. With either value, EXPLAIN does not run a " +
+        "CALL, except that a Spark Connect EXPLAIN of SQL with references whose root or a " +
+        "reference runs a command or SQL script runs the request with its CALLs, and a SQL " +
+        "script that a Spark Connect EXPLAIN runs runs a CALL that it assigns INTO variables.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
@@ -10421,6 +10699,37 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
+
+  val COLLECT_LIMIT_ORDERED_GATHER_ENABLED =
+    buildConf("spark.sql.execution.collectLimit.orderedGather.enabled")
+      .internal()
+      .doc("When true, the executor-side CollectLimitExec gather returns the child partitions in " +
+        "partition index order before applying LIMIT and OFFSET when the child is a global sort, " +
+        "a cached global sort, or a range-partitioned sorted input, through order-keeping " +
+        "operators, as for a non-root LIMIT/OFFSET. Each non-empty map output is read by its " +
+        "own shuffle reader, and the next map outputs are fetched while one is returned: up to " +
+        "spark.reducer.maxSizeInFlight bytes ahead of it, and up to " +
+        "spark.sql.execution.collectLimit.orderedGather.maxMapOutputsInFlight map outputs. " +
+        "Only used with the sort shuffle manager. With another shuffle manager, such as a " +
+        "shuffle plugin, the gather returns the partitions in arrival order, as when this is " +
+        "false, and logs a warning once.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
+
+  val COLLECT_LIMIT_ORDERED_GATHER_MAX_MAP_OUTPUTS_IN_FLIGHT =
+    buildConf("spark.sql.execution.collectLimit.orderedGather.maxMapOutputsInFlight")
+      .internal()
+      .doc("The maximum number of map outputs that the ordered CollectLimitExec gather reads at " +
+        "a time, counting the one being returned. Each is read with at most one request, so " +
+        "spark.reducer.maxReqsInFlight also caps it. spark.reducer.maxBlocksInFlightPerAddress " +
+        "is not applied across them.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .intConf
+      .checkValue(_ > 0, "value should be positive")
+      .createWithDefault(100)
 
   val LAZY_SET_OPERATOR_OUTPUT = buildConf("spark.sql.lazySetOperatorOutput.enabled")
     .internal()
@@ -11342,6 +11651,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   override def isVectorTypeEnabled: Boolean = getConf(VECTOR_TYPE_ENABLED)
 
+  override def objectTypeEnabled: Boolean = getConf(OBJECT_TYPE_ENABLED)
+
   override def isFileTypeEnabled: Boolean = getConf(FILE_TYPE_ENABLED)
 
   override def isUuidTypeEnabled: Boolean = getConf(UUID_TYPE_ENABLED)
@@ -11349,6 +11660,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   override def optionalReferencesEnabled: Boolean = getConf(OPTIONAL_REFERENCES_ENABLED)
 
   def dataSourceV2JoinPushdown: Boolean = getConf(DATA_SOURCE_V2_JOIN_PUSHDOWN)
+
+  def dataSourceV2JoinPushdownValidation: Boolean =
+    getConf(DATA_SOURCE_V2_JOIN_PUSHDOWN_VALIDATION)
 
   def dynamicPartitionPruningEnabled: Boolean = getConf(DYNAMIC_PARTITION_PRUNING_ENABLED)
 

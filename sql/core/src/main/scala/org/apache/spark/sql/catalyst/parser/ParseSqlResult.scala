@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.{SqlScriptingContextManager, TableIdentifie
 import org.apache.spark.sql.catalyst.analysis._
 import org.apache.spark.sql.catalyst.catalog.{HiveTableRelation, SessionCatalog}
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNestedNotNull
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext}
 import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUtils}
@@ -252,7 +253,7 @@ object ParseSqlResult {
     // The batch is analyzed on its own: a SQL script that calls parse_sql does
     // not lend it its locals or cursors, and CALL is not run.
     SqlScriptingContextManager.create(null).runWith {
-      InvokeProcedures.withoutInvocation {
+      CallAnalysis.withoutExecution {
         inCallConf(callConf) {
           JArray(parsed.zip(spans).map {
             case (ParseFailed(errorObj), _) => errorObj
@@ -711,6 +712,8 @@ object ParseSqlResult {
                   case _: Literal => true
                   case c: Cast if c.child.isInstanceOf[Literal] =>
                     Cast.canUpCast(c.child.dataType, c.dataType)
+                  // A NULL has no nested fields to check.
+                  case AssertNestedNotNull(Cast(Literal(null, _), _, _, _), _, _, _) => true
                   case _ => false
                 }
               case _ => inSafeHeader = false
@@ -779,7 +782,9 @@ object ParseSqlResult {
       case f: ForStatement =>
         val analyzed = statement(f.query.parsedPlan, f.query.origin, scopes)
         val loopScope = new LocalScope(f.variableName.getOrElse(UUID.randomUUID().toString))
-        analyzed.foreach(_.output.foreach(a => loopScope.declare(a.name, a.dataType)))
+        analyzed.foreach(_.output.foreach { a =>
+          loopScope.declare(a.name, CreateVariable.inferredType(a.dataType))
+        })
         restore(stableDuring { walk(f.body, loopScope :: scopes) })
         joinJumps(f.label)
       case l: LeaveStatement => jump(l.label)
@@ -1091,7 +1096,7 @@ object ParseSqlResult {
         if (!seen.add(name)) reject("DUPLICATE_VARIABLE_NAME_INSIDE_DECLARE", name)
         if (!c.replace && exists(name)) reject("VARIABLE_ALREADY_EXISTS", name)
       }
-      val dataType = c.defaultExpr.child.dataType
+      val dataType = c.variableType
       scope match {
         case Some(local) => names.foreach(local.declare(_, dataType))
         case None =>

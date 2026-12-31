@@ -113,6 +113,12 @@
     ],
     "sqlState": "42K09"
   },
+  "CANNOT_INFER_TYPE_FOR_MIXED_VALUES": {
+    "message": [
+      "Cannot infer a Spark data type for column `<column_name>` because it contains values of mixed types: <data_types>. All values in a column or an index must be compatible with a single data type. Convert them to a common type first, for example with pandas' astype()."
+    ],
+    "sqlState": "42K09"
+  },
   "CANNOT_MERGE_TYPE": {
     "message": [
       "Can not merge type `<data_type1>` and `<data_type2>`."
