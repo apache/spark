@@ -108,6 +108,15 @@ final class DataFrameNaFunctions private[sql](df: DataFrame)
       case (k, v) => (convertToDouble(k), convertToDouble(v))
     }
 
+    // Resolution uses the requested spelling. In case-sensitive mode, two copies of the same
+    // attribute can still have different names if the mode changed after the projection.
+    val isTarget: Attribute => Boolean =
+      if (df.sparkSession.sessionState.conf.caseSensitiveAnalysis) {
+        attrs.contains(_)
+      } else {
+        AttributeSet(attrs).contains
+      }
+
     // targetColumnType is either DoubleType, StringType or BooleanType,
     // depending on the type of first key in replacement map.
     // Only fields of targetColumnType will perform replacement.
@@ -119,7 +128,7 @@ final class DataFrameNaFunctions private[sql](df: DataFrame)
 
     val output = df.queryExecution.analyzed.output
     val projections = output.map { attr =>
-      if (attrs.contains(attr) && (attr.dataType == targetColumnType ||
+      if (isTarget(attr) && (attr.dataType == targetColumnType ||
         (attr.dataType.isInstanceOf[NumericType] && targetColumnType == DoubleType))) {
         replaceCol(attr, replacementMap)
       } else {
