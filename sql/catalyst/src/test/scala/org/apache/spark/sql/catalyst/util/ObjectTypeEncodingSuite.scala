@@ -20,7 +20,6 @@ package org.apache.spark.sql.catalyst.util
 import org.apache.spark.{SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding.{decode, encode, OBJECTS_METADATA_KEY}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, TableChange}
 import org.apache.spark.sql.internal.SQLConf
@@ -51,6 +50,12 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
       Nil
     }
     own ++ nested(field.dataType)
+  }
+
+  /** Returns `dataType` with a STRUCT of the same fields for every OBJECT in it, at any depth. */
+  private def objectsAsStructs(dataType: DataType): DataType = dataType.transformRecursively {
+    case SqlObjectType(fields) =>
+      StructType(fields.map(f => f.copy(dataType = objectsAsStructs(f.dataType))))
   }
 
   private def withoutMetadata(dataType: DataType): DataType = dataType.transformRecursively {
@@ -169,7 +174,7 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
             case u: ExampleObjectUDT => u.sqlType
           }
           assert(CharVarcharUtils.getRawType(column.dataType, column.metadata)
-            .map(withoutMetadata).contains(DataTypeUtils.objectsAsStructs(expected)))
+            .map(withoutMetadata).contains(objectsAsStructs(expected)))
         }
       }
       Seq("true", "false").foreach { enabled =>
@@ -442,6 +447,9 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
       ("c OBJECT<n INT, l ARRAY<OBJECT<a STRING>>, m MAP<STRING, STRING>>",
         "object<l:array<object<a:char(3)>>,m:map<varchar(4),char(5)>>",
         Some("object<n:int,l:array<object<a:char(3)>>,m:map<varchar(4),char(5)>>")),
+      // It is not clear which of the declarations belongs to the field.
+      ("c STRUCT<a: STRING, o: OBJECT<b INT>, n: INT>", "struct<a:char(3),a:int,o:object<b:int>>",
+        None),
       // The field or its STRING is gone.
       ("c OBJECT<x STRING, b INT>", "object<a:char(3),b:int>", None),
       ("c OBJECT<a INT, b INT>", "object<a:char(3),b:int>", None),
