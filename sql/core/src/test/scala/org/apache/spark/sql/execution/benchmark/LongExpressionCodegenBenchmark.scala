@@ -40,12 +40,14 @@ import org.apache.spark.sql.internal.SQLConf
  * the split made always, and whole stage codegen off. Each rung prints the largest method of its
  * stages under the default, split always, and not split.
  *
- * The shapes: a filter of an OR of 8 to 600 predicates, which the SQL parser builds as a balanced
+ * The shapes: a filter of an OR of 8 to 300 predicates, which the SQL parser builds as a balanced
  * tree, where the small rungs price a call per method against code kept in the stage's method,
- * and the large ones the stage's method staying under the 8000 bytes HotSpot compiles against one
- * past it; a left-deep OR of 600 predicates, as a DataFrame's `reduce` builds it, whose every
- * level holds the code below it; a projection of a left-deep sum of 64 and 200 terms; and an OR
- * in a keyed aggregate.
+ * and the large one the stage's method staying under the 8000 bytes HotSpot compiles against one
+ * past it; a left-deep OR of 150 predicates, as a DataFrame's `reduce` builds it, whose every
+ * level holds the code below it; a projection of a left-deep sum of 64 and 150 terms; and an OR
+ * in a keyed aggregate. The ORs read a nullable column, as most columns of a table are. The
+ * left-deep trees are not deeper because `spark-submit` builds and plans them in the main thread,
+ * whose stack is smaller than the one the tests run with.
  *
  * To run this benchmark:
  * {{{
@@ -59,7 +61,10 @@ import org.apache.spark.sql.internal.SQLConf
  */
 object LongExpressionCodegenBenchmark extends SqlBasedBenchmark {
 
-  private val rows = 2L * 1000 * 1000
+  private val rows = 1000L * 1000
+
+  /** A nullable column of the values 0 to `n` - 1, none of them NULL. */
+  private def upTo(n: Int): String = s"try_mod(id, $n)"
 
   /** `(v = 0 OR v = 1 ... OR v = n - 1)`. */
   private def or(n: Int): String = (0 until n).map(k => s"v = $k").mkString("(", " OR ", ")")
@@ -114,28 +119,28 @@ object LongExpressionCodegenBenchmark extends SqlBasedBenchmark {
 
   override def runBenchmarkSuite(mainArgs: Array[String]): Unit = {
     // Half of the rows pass: `v` runs over twice the predicates.
-    Seq(8, 64, 600).foreach { n =>
+    Seq(8, 64, 300).foreach { n =>
       runBenchmark(s"a filter of an OR of $n predicates") {
         rung(s"a filter of an OR of $n predicates", spark.sql(
-          s"SELECT v FROM (SELECT id % ${2 * n} AS v FROM range($rows)) WHERE ${or(n)}"))
+          s"SELECT v FROM (SELECT ${upTo(2 * n)} AS v FROM range($rows)) WHERE ${or(n)}"))
       }
     }
-    runBenchmark("a filter of a left-deep OR of 600 predicates") {
-      rung("a filter of a left-deep OR of 600 predicates",
-        spark.range(rows).select((col("id") % 1200).as("v"))
-          .where((0 until 600).map(k => col("v") === k).reduce(_ || _)))
+    runBenchmark("a filter of a left-deep OR of 150 predicates") {
+      rung("a filter of a left-deep OR of 150 predicates",
+        spark.range(rows).selectExpr(s"${upTo(300)} AS v")
+          .where((0 until 150).map(k => col("v") === k).reduce(_ || _)))
     }
-    Seq(64, 200).foreach { n =>
+    Seq(64, 150).foreach { n =>
       runBenchmark(s"a projection of a left-deep sum of $n terms") {
         rung(s"a projection of a left-deep sum of $n terms",
           spark.range(rows).select((1 to n).map(k => col("id") % k).reduce(_ + _).as("s")))
       }
     }
-    Seq(64, 600).foreach { n =>
+    Seq(64, 300).foreach { n =>
       runBenchmark(s"an OR of $n predicates in a keyed aggregate") {
         rung(s"an OR of $n predicates in a keyed aggregate", spark.sql(
           s"SELECT k, sum(IF(${or(n)}, v, 0)) FROM " +
-            s"(SELECT id % 100 AS k, id % ${2 * n} AS v FROM range($rows)) GROUP BY k"))
+            s"(SELECT id % 100 AS k, ${upTo(2 * n)} AS v FROM range($rows)) GROUP BY k"))
       }
     }
   }
