@@ -310,6 +310,7 @@ private[spark] class AppStatusStore(
         peakExecutionMemory = toValues(_.peakExecutionMemory),
         memoryBytesSpilled = toValues(_.memoryBytesSpilled),
         diskBytesSpilled = toValues(_.diskBytesSpilled),
+        diskSpillWriteTime = toValues(_.diskSpillWriteTime),
         inputMetrics = new v1.InputMetricDistributions(
           toValues(_.bytesRead),
           toValues(_.recordsRead)),
@@ -401,6 +402,9 @@ private[spark] class AppStatusStore(
       peakExecutionMemory = scanTasks(TaskIndexNames.PEAK_MEM) { t => t.peakExecutionMemory },
       memoryBytesSpilled = scanTasks(TaskIndexNames.MEM_SPILL) { t => t.memoryBytesSpilled },
       diskBytesSpilled = scanTasks(TaskIndexNames.DISK_SPILL) { t => t.diskBytesSpilled },
+      diskSpillWriteTime = scanTasks(TaskIndexNames.DISK_SPILL_WRITE_TIME) { t =>
+        t.diskSpillWriteTime
+      },
       inputMetrics = new v1.InputMetricDistributions(
         scanTasks(TaskIndexNames.INPUT_SIZE) { t => t.inputBytesRead },
         scanTasks(TaskIndexNames.INPUT_RECORDS) { t => t.inputRecordsRead }),
@@ -476,6 +480,7 @@ private[spark] class AppStatusStore(
           peakExecutionMemory = computedQuantiles.peakExecutionMemory(idx),
           memoryBytesSpilled = computedQuantiles.memoryBytesSpilled(idx),
           diskBytesSpilled = computedQuantiles.diskBytesSpilled(idx),
+          diskSpillWriteTime = computedQuantiles.diskSpillWriteTime(idx),
 
           bytesRead = computedQuantiles.inputMetrics.bytesRead(idx),
           recordsRead = computedQuantiles.inputMetrics.recordsRead(idx),
@@ -691,6 +696,7 @@ private[spark] class AppStatusStore(
         resultSerializationTime = stage.resultSerializationTime,
         memoryBytesSpilled = stage.memoryBytesSpilled,
         diskBytesSpilled = stage.diskBytesSpilled,
+        diskSpillWriteTime = stage.diskSpillWriteTime,
         peakExecutionMemory = stage.peakExecutionMemory,
         inputBytes = stage.inputBytes,
         inputRecords = stage.inputRecords,
@@ -766,6 +772,8 @@ private[spark] class AppStatusStore(
           getQuantilesValue(values.map(_.memoryBytesSpilled.toDouble).sorted, quantiles),
         diskBytesSpilled =
           getQuantilesValue(values.map(_.diskBytesSpilled.toDouble).sorted, quantiles),
+        diskSpillWriteTime =
+          getQuantilesValue(values.map(_.diskSpillWriteTime.toDouble).sorted, quantiles),
         peakMemoryMetrics =
           new v1.ExecutorPeakMetricsDistributions(quantiles.toImmutableArraySeq,
             values.flatMap(_.peakMemoryMetrics))
@@ -849,7 +857,8 @@ private[spark] class AppStatusStore(
 
 private[spark] object AppStatusStore extends Logging {
 
-  val CURRENT_VERSION = 2L
+  // Version 3 rebuilds disk stores that lack the disk spill write time index and quantiles.
+  val CURRENT_VERSION = 3L
 
   /**
    * Create an in-memory store for a live application.

@@ -18,12 +18,17 @@
 package org.apache.spark.network.client;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
@@ -34,7 +39,9 @@ import org.junit.jupiter.api.Test;
 import org.apache.spark.network.TestUtils;
 import org.apache.spark.network.TransportContext;
 import org.apache.spark.network.server.NoOpRpcHandler;
+import org.apache.spark.network.server.OneForOneStreamManager;
 import org.apache.spark.network.server.RpcHandler;
+import org.apache.spark.network.server.StreamManager;
 import org.apache.spark.network.server.TransportServer;
 import org.apache.spark.network.util.ConfigProvider;
 import org.apache.spark.network.util.MapConfigProvider;
@@ -313,6 +320,64 @@ public class TransportClientFactorySuite {
         () -> factory.createClient(TestUtils.getLocalHost(), server1.getPort()));
 
       assertSame(deadGroup, factory.getWorkerGroup());
+    }
+  }
+
+  @Test
+  public void createUnmanagedClientWithHandlerRunsBootstrapsBeforeReturning() throws Exception {
+    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    CountDownLatch inboundHandled = new CountDownLatch(1);
+
+    RpcHandler echoServerHandler = new RpcHandler() {
+      private final StreamManager streamManager = new OneForOneStreamManager();
+
+      @Override
+      public void receive(
+          TransportClient client,
+          ByteBuffer message,
+          RpcResponseCallback callback) {
+        callback.onSuccess(ByteBuffer.allocate(0));
+        client.send(ByteBuffer.wrap(new byte[] { 42 }));
+      }
+
+      @Override
+      public StreamManager getStreamManager() {
+        return streamManager;
+      }
+    };
+
+    TransportClientBootstrap bootstrap = (client, channel) -> {
+      client.sendRpcSync(ByteBuffer.allocate(0), 5000);
+      events.add("bootstrap");
+    };
+
+    RpcHandler inboundHandler = new NoOpRpcHandler() {
+      @Override
+      public void channelActive(TransportClient client) {
+        events.add("channelActive");
+      }
+
+      @Override
+      public void receive(
+          TransportClient client,
+          ByteBuffer message,
+          RpcResponseCallback callback) {
+        if (message.remaining() == 1 && message.get() == 42) {
+          inboundHandled.countDown();
+        }
+      }
+    };
+
+    try (TransportContext serverCtx = new TransportContext(conf, echoServerHandler);
+         TransportServer server = serverCtx.createServer();
+         TransportContext clientCtx = new TransportContext(conf, new NoOpRpcHandler(), false, true);
+         TransportClientFactory factory = clientCtx.createClientFactory(List.of(bootstrap));
+         TransportClient client = factory.createUnmanagedClient(
+           TestUtils.getLocalHost(), server.getPort(), inboundHandler)) {
+      events.add("returned");
+      assertTrue(client.isActive());
+      assertEquals(List.of("channelActive", "bootstrap", "returned"), events);
+      assertTrue(inboundHandled.await(5, TimeUnit.SECONDS));
     }
   }
 }

@@ -22,7 +22,15 @@ import numpy as np
 from pyspark.ml.functions import array_to_vector, predict_batch_udf, vector_to_array
 from pyspark.ml.linalg import DenseVector
 from pyspark.sql.functions import array, col, struct
-from pyspark.sql.types import ArrayType, DoubleType, FloatType, IntegerType, StructField, StructType
+from pyspark.sql.types import (
+    ArrayType,
+    DoubleType,
+    FloatType,
+    IntegerType,
+    SqlObjectType,
+    StructField,
+    StructType,
+)
 from pyspark.testing.sqlutils import ReusedSQLTestCase
 from pyspark.testing.utils import (
     have_pandas,
@@ -504,6 +512,26 @@ class PredictBatchUDFTestsMixin:
         )
         preds = self.df.withColumn("preds", multiples_row("a")).select("a", "preds.*").toPandas()
 
+        self.assertTrue(np.array_equal(self.data[:, 0] * 2, preds["x2"].to_numpy()))
+        self.assertTrue(np.array_equal(self.data[:, 0] * 3, preds["x3"].to_numpy()))
+
+    def test_return_object(self):
+        def multiples_fn():
+            return lambda x: {"x2": x * 2, "x3": x * 3}
+
+        multiples = predict_batch_udf(
+            multiples_fn,
+            return_type=SqlObjectType(
+                [StructField("x2", DoubleType()), StructField("x3", DoubleType())]
+            ),
+            batch_size=5,
+        )
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            preds = (
+                self.df.withColumn("preds", multiples("a"))
+                .select("preds.x2", "preds.x3")
+                .toPandas()
+            )
         self.assertTrue(np.array_equal(self.data[:, 0] * 2, preds["x2"].to_numpy()))
         self.assertTrue(np.array_equal(self.data[:, 0] * 3, preds["x3"].to_numpy()))
 

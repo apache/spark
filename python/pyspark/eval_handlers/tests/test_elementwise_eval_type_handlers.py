@@ -47,6 +47,7 @@ from pyspark.sql.types import (
     MapType,
     Row,
     ShortType,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -452,21 +453,22 @@ class PickledResultCoercerTests(PySparkBaseTestCase):
                 ("a", None),
             ],
         )
-        struct = StructType([StructField("a", IntegerType()), StructField("b", StringType())])
-        self._check(
-            struct,
-            [
-                ((1.5, 2), (None, "2")),
-                ([1, "x"], (1, "x")),
-                ({"a": 1, "b": 2.5}, (1, "2.5")),
-                (Row(a=1, b="x"), (1, "x")),
-                (None, None),
-            ],
-        )
-        with self.assertRaises(PySparkValueError):
-            _pickled_result_coercer(struct)((1, 2, 3))
-        with self.assertRaises(PySparkValueError):
-            _pickled_result_coercer(struct)(5)
+        fields = [StructField("a", IntegerType()), StructField("b", StringType())]
+        for struct in (StructType(fields), SqlObjectType(fields)):
+            self._check(
+                struct,
+                [
+                    ((1.5, 2), (None, "2")),
+                    ([1, "x"], (1, "x")),
+                    ({"a": 1, "b": 2.5}, (1, "2.5")),
+                    (Row(a=1, b="x"), (1, "x")),
+                    (None, None),
+                ],
+            )
+            with self.assertRaises(PySparkValueError):
+                _pickled_result_coercer(struct)((1, 2, 3))
+            with self.assertRaises(PySparkValueError):
+                _pickled_result_coercer(struct)(5)
         self._check(
             ArrayType(StructType([StructField("a", ArrayType(IntegerType()))])),
             [([([1, 1.5],)], [([1, None],)])],

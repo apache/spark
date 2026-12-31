@@ -37,7 +37,10 @@ object MimaExcludes {
   lazy val v50excludes: Seq[Problem => Boolean] = v45excludes ++ Seq(
     // [SPARK-62387][R] Remove SparkR
     ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner"),
-    ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner$")
+    ProblemFilters.exclude[MissingClassProblem]("org.apache.spark.deploy.RRunner$"),
+    // [SPARK-62807][CORE] The internal streaming shuffle writer now takes an ACK wait interval.
+    ProblemFilters.exclude[DirectMissingMethodProblem](
+      "org.apache.spark.shuffle.streaming.StreamingShuffleWriter.this")
   )
 
   // Exclude rules for 4.5.x from 4.4.0 (add 4.5-specific filters below as needed).

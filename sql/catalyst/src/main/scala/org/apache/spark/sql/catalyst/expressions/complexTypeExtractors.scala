@@ -86,8 +86,9 @@ object ExtractValue {
    * `FileType.FIELDS` or of the OBJECT's attributes: `GetStructField.childSchema` unwraps it, so
    * evaluation and code generation handle it as a struct. Neither is pruned to the fields that are
    * read, so code that walks GetStructField chains and assumes or builds a struct child, such as
-   * schema pruning, nested column aliasing and star EXCEPT, needs a FileType case and a
-   * SqlObjectType case that keep the FILE or OBJECT whole.
+   * schema pruning and nested column aliasing, needs a FileType case and a SqlObjectType case that
+   * keep the FILE or OBJECT whole. Star EXCEPT rejects a field of a FILE, and rebuilds an OBJECT
+   * without the attribute.
    */
   def extractValue(
       child: Expression,

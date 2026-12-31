@@ -40,6 +40,7 @@ from pyspark.sql.types import (
     IntegerType,
     LongType,
     MapType,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -1358,6 +1359,17 @@ class UtilsTestsMixin:
             [StructField("names", StructType([StructField("age", IntegerType(), False)]), False)]
         )
         assertSchemaEqual(s1, s2)
+
+    def test_schema_ignore_nullable_object(self):
+        def schema(name, nullable):
+            obj = SqlObjectType([StructField(name, IntegerType(), nullable)])
+            return StructType([StructField("o", obj, nullable)])
+
+        assertSchemaEqual(schema("a", True), schema("a", False))
+        with self.assertRaises(PySparkAssertionError):
+            assertSchemaEqual(schema("a", True), schema("a", False), ignoreNullable=False)
+        with self.assertRaises(PySparkAssertionError):
+            assertSchemaEqual(schema("a", True), schema("b", True))
 
     def test_schema_array_unequal(self):
         s1 = StructType([StructField("names", ArrayType(IntegerType(), True), True)])

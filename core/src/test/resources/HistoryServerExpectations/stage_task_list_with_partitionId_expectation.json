@@ -16,6 +16,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 48671000,
     "executorDeserializeCpuTime" : 142074000,
     "executorDeserializeTime" : 277,
@@ -78,6 +79,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 52706000,
     "executorDeserializeCpuTime" : 141303000,
     "executorDeserializeTime" : 277,
@@ -140,6 +142,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 47904000,
     "executorDeserializeCpuTime" : 144165000,
     "executorDeserializeTime" : 277,
@@ -202,6 +205,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 50624000,
     "executorDeserializeCpuTime" : 81219000,
     "executorDeserializeTime" : 277,
@@ -264,6 +268,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 42837000,
     "executorDeserializeCpuTime" : 143825000,
     "executorDeserializeTime" : 277,
@@ -326,6 +331,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 60658000,
     "executorDeserializeCpuTime" : 156363000,
     "executorDeserializeTime" : 277,
@@ -388,6 +394,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 75295000,
     "executorDeserializeCpuTime" : 131261000,
     "executorDeserializeTime" : 277,
@@ -450,6 +457,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 42833000,
     "executorDeserializeCpuTime" : 145865000,
     "executorDeserializeTime" : 277,

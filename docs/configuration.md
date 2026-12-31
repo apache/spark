@@ -888,11 +888,11 @@ Apart from these, the following properties are also available, and may be useful
     <br /><br />
     On Spark Connect a variable cannot be read back through <code>spark.conf.get</code> when
     <em>either</em> its name or its value matches <code>spark.redaction.regex</code> -- which by
-    default covers <code>secret</code>, <code>password</code>, <code>token</code> and
-    <code>access key</code> -- because the Spark Connect configuration RPC withholds such entries on
-    every read. So a variable named <code>MY_TOKEN</code> is hidden, and so is one whose value
-    merely contains <code>password</code>. The variable still reaches the worker. Classic Spark
-    returns the value.
+    default covers <code>secret</code>, <code>password</code>, <code>token</code>,
+    <code>access key</code>, <code>credential</code> and <code>api key</code> -- because the Spark
+    Connect configuration RPC withholds such entries on every read. So a variable named
+    <code>MY_TOKEN</code> is hidden, and so is one whose value merely contains
+    <code>password</code>. The variable still reaches the worker. Classic Spark returns the value.
     <br /><br />
     A variable name must match <code>[A-Za-z_][A-Za-z0-9_]*</code>, and a value must not contain a
     NUL character, which a process environment cannot carry. The number of variables and the total
@@ -910,7 +910,7 @@ Apart from these, the following properties are also available, and may be useful
 </tr>
 <tr>
   <td><code>spark.redaction.regex</code></td>
-  <td>(?i)secret|password|token|access[.]?key|credential</td>
+  <td>(?i)secret|password|token|access[.]?key|credential|api[._-]?key</td>
   <td>
     Regex to decide which Spark configuration properties and environment variables in driver and
     executor environments contain sensitive information. When this regex matches a property key or

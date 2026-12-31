@@ -1317,6 +1317,39 @@ abstract class FsHistoryProviderSuite extends SparkFunSuite with Matchers with P
     assert(mismatchedVersionProvider.listing.count(classOf[ApplicationInfoWrapper]) === 0)
   }
 
+  test("discard version 2 UI stores without the disk spill write time index") {
+    withTempDir { storeDir =>
+      val conf = createTestConf(inMemory = true).set(LOCAL_STORE_DIR, storeDir.getAbsolutePath)
+      val appId = "app1"
+      val apps = new File(storeDir, "apps")
+      val oldProvider = new FsHistoryProvider(conf)
+      try {
+        writeFile(newLogFile(appId, None, inProgress = false), None,
+          SparkListenerApplicationStart(appId, Some(appId), 1L, "test", None),
+          SparkListenerApplicationEnd(5L))
+        oldProvider.checkForLogs()
+        val ui = oldProvider.getAppUI(appId, None).get.ui
+        oldProvider.onUIDetached(appId, None, ui)
+        assert(apps.list().exists(_.startsWith(appId)))
+
+        // Only the UI store version differs. The log directory and listing version still match.
+        val metadata = oldProvider.listing.getMetadata(classOf[FsHistoryProviderMetadata])
+        oldProvider.listing.setMetadata(metadata.copy(uiVersion = 2L))
+      } finally {
+        oldProvider.stop()
+      }
+
+      val provider = new FsHistoryProvider(conf)
+      try {
+        assert(!apps.exists() || !apps.list().exists(_.startsWith(appId)))
+        provider.checkForLogs()
+        assert(provider.getAppUI(appId, None).isDefined)
+      } finally {
+        provider.stop()
+      }
+    }
+  }
+
   test("invalidate cached UI") {
     val provider = new FsHistoryProvider(createTestConf())
     val appId = "new1"

@@ -18,6 +18,7 @@
 package org.apache.spark.util
 
 import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.atomic.AtomicInteger
 
 import org.apache.spark.SparkFunSuite
 
@@ -131,5 +132,25 @@ class ErrorNotifierSuite extends SparkFunSuite {
     assert(first.getSuppressed.length === 1)
     assert(errors.contains(first.getSuppressed.head))
     assert(!SparkErrorUtils.stackTraceToString(first).contains("CIRCULAR REFERENCE"))
+  }
+
+  test("addListener notifies listeners registered before and after markError") {
+    val notifier = new ErrorNotifier
+    val preErrorCalls = new AtomicInteger(0)
+    val postErrorCalls = new AtomicInteger(0)
+
+    notifier.addListener(() => preErrorCalls.incrementAndGet())
+    assert(preErrorCalls.get() === 0)
+
+    notifier.markError(new RuntimeException("first"))
+    assert(preErrorCalls.get() === 1)
+
+    // Subsequent errors attach as suppressed without re-firing first-error listeners.
+    notifier.markError(new RuntimeException("second"))
+    assert(preErrorCalls.get() === 1)
+
+    // A listener added after an error has already been recorded runs immediately.
+    notifier.addListener(() => postErrorCalls.incrementAndGet())
+    assert(postErrorCalls.get() === 1)
   }
 }

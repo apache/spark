@@ -40,6 +40,7 @@ private[protobuf] class CachedQuantileSerializer extends ProtobufSerDe[CachedQua
       .setPeakExecutionMemory(data.peakExecutionMemory)
       .setMemoryBytesSpilled(data.memoryBytesSpilled)
       .setDiskBytesSpilled(data.diskBytesSpilled)
+      .setDiskSpillWriteTime(data.diskSpillWriteTime)
       .setBytesRead(data.bytesRead)
       .setRecordsRead(data.recordsRead)
       .setBytesWritten(data.bytesWritten)
@@ -89,6 +90,7 @@ private[protobuf] class CachedQuantileSerializer extends ProtobufSerDe[CachedQua
       peakExecutionMemory = binary.getPeakExecutionMemory,
       memoryBytesSpilled = binary.getMemoryBytesSpilled,
       diskBytesSpilled = binary.getDiskBytesSpilled,
+      diskSpillWriteTime = binary.getDiskSpillWriteTime,
       bytesRead = binary.getBytesRead,
       recordsRead = binary.getRecordsRead,
       bytesWritten = binary.getBytesWritten,

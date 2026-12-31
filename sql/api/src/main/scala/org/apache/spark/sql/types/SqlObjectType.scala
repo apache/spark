@@ -54,6 +54,9 @@ case class SqlObjectType(fields: Array[StructField]) extends DataType {
     }
   }
 
+  /** A STRUCT with the same fields, which is the schema of a `Row` with a value of this type. */
+  @transient private[sql] lazy val toStructType: StructType = StructType(fields)
+
   private lazy val nameToIndex: Map[String, Int] = fields.map(_.name).zipWithIndex.toMap
 
   /** Returns the index of the attribute with exactly the given name, if there is one. */
