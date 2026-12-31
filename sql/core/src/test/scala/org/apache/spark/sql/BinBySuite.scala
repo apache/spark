@@ -24,6 +24,7 @@ import scala.concurrent.duration._
 
 import org.apache.spark.{SparkArithmeticException, SparkConf, SparkException, SparkThrowable}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
+import org.apache.spark.sql.catalyst.plans.logical.{BinBy, LogicalPlan, UnresolvedBinBy}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.execution.{BinByExec, FilterExec, InputAdapter, ProjectExec, RangeExec, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.aggregate.HashAggregateExec
@@ -54,6 +55,27 @@ class BinBySuite extends QueryTest with SharedSparkSession {
   private def thirdAndFourthColumn(df: DataFrame): Seq[Seq[Any]] =
     df.queryExecution.executedPlan.executeCollectPublic().toSeq
       .map(row => Seq(row.get(2), row.get(3)))
+
+  // Runs `f` with the fixed-point analyzer, and then with the single-pass analyzer.
+  private def withEachAnalyzer(f: Boolean => Unit): Unit = {
+    Seq(false, true).foreach { singlePass =>
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        withClue(s"singlePass=$singlePass: ") {
+          f(singlePass)
+        }
+      }
+    }
+  }
+
+  // The BIN BY of an analyzed plan, which must keep the plan id that Spark Connect puts on it.
+  private def assertBinByKeepsPlanId(analyzed: LogicalPlan, planId: Long): Unit = {
+    val binBy = analyzed.collectFirst { case b: BinBy => b }
+      .getOrElse(fail(s"No BinBy in plan:\n$analyzed"))
+    assert(binBy.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(planId), analyzed)
+  }
 
   private def checkBinByDatetimeOverflow(
       rangeStart: LocalDateTime,
@@ -266,6 +288,14 @@ class BinBySuite extends QueryTest with SharedSparkSession {
         val df = sql(readTwice("(SELECT ts_start, ts_end, value, VALUE FROM metrics)"))
         assert(thirdAndFourthColumn(df) == Seq.fill(4)(Seq(50.0, 50.0)))
       }
+      // The same rows inline, which both analyzers resolve.
+      withEachAnalyzer { _ =>
+        val df = sql(readTwice(
+          """(SELECT ts_start, ts_end, value, VALUE FROM VALUES
+            |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D)
+            |  AS t(ts_start, ts_end, value))""".stripMargin))
+        assert(thirdAndFourthColumn(df) == Seq.fill(4)(Seq(50.0, 50.0)))
+      }
     }
   }
 
@@ -306,6 +336,9 @@ class BinBySuite extends QueryTest with SharedSparkSession {
       df.queryExecution.executedPlan)
   }
 
+  // Master gives the right result here: its RemoveRedundantAliases removes the aliases of the
+  // copies, so the two inputs differ. The test guards against a fix that keeps those aliases.
+  // The renamed case below is the one that is wrong on master.
   test("BIN BY over two copies of a column does not reuse the exchange of a new column") {
     Seq("true", "false").foreach { adaptive =>
       withSQLConf(
@@ -384,11 +417,44 @@ class BinBySuite extends QueryTest with SharedSparkSession {
           |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D, 2),
           |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:05:00', 10.0D, 1)
           |  AS t(ts_start, ts_end, value, id)""".stripMargin)
-      // `id` is not in the input of BIN BY, so the analyzer adds it below BIN BY.
-      val df = input.select($"ts_start", $"ts_end", $"value")
+      // `id` is not in the input of BIN BY, so the analyzer adds it below BIN BY. The
+      // single-pass analyzer does not resolve a DataFrame over an analyzed BIN BY.
+      val binned = input.select($"ts_start", $"ts_end", $"value")
         .binBy($"ts_start", $"ts_end", expr("INTERVAL '5' MINUTE"), Array($"value"))
-        .orderBy(input("id"), $"bin_start")
+      binned.logicalPlan.setTagValue(LogicalPlan.PLAN_ID_TAG, 7L)
+      val df = binned.orderBy(input("id"), $"bin_start")
+      assertBinByKeepsPlanId(df.queryExecution.analyzed, planId = 7L)
       checkAnswer(df.select($"value"), Seq(Row(10.0), Row(50.0), Row(50.0)))
+    }
+  }
+
+  test("BIN BY passes through a hidden column that ORDER BY reads") {
+    withEachAnalyzer { _ =>
+      withSQLConf(
+          SQLConf.BIN_BY_ENABLED.key -> "true",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        // `b.k` is the hidden right key of the USING join, so the analyzer adds it below BIN BY.
+        val query =
+          """SELECT bin_start, value
+            |FROM VALUES
+            |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D, 1),
+            |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:05:00', 10.0D, 2)
+            |  AS a(ts_start, ts_end, value, k)
+            |JOIN VALUES (1), (2) AS b(k) USING (k)
+            |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
+            |  DISTRIBUTE UNIFORM (value))
+            |ORDER BY b.k DESC, bin_start""".stripMargin
+        // Spark Connect puts the plan id of a DataFrame on its parsed plan.
+        val plan = spark.sessionState.sqlParser.parsePlan(query)
+        plan.collectFirst { case b: UnresolvedBinBy => b }.get
+          .setTagValue(LogicalPlan.PLAN_ID_TAG, 7L)
+        val df = classic.Dataset.ofRows(spark, plan)
+        assertBinByKeepsPlanId(df.queryExecution.analyzed, planId = 7L)
+        assert(df.collect().toSeq == Seq(
+          Row(tsAt("2024-01-01 00:00:00"), 10.0),
+          Row(tsAt("2024-01-01 00:00:00"), 50.0),
+          Row(tsAt("2024-01-01 00:05:00"), 50.0)))
+      }
     }
   }
 
@@ -1177,6 +1243,14 @@ class BinBySuite extends QueryTest with SharedSparkSession {
         checkAnswer(
           spark.sql(s"SELECT bin_start, _metadata.file_size > 0 FROM $binBy"),
           Seq(Row(tsAt("2024-01-01 00:00:00"), true), Row(tsAt("2024-01-01 00:05:00"), true)))
+
+        // BIN BY keeps the plan id that Spark Connect puts on it when the metadata column is
+        // added below it.
+        val plan = spark.sessionState.sqlParser.parsePlan(
+          s"SELECT bin_start, _metadata.file_size FROM $binBy")
+        plan.collectFirst { case b: UnresolvedBinBy => b }.get
+          .setTagValue(LogicalPlan.PLAN_ID_TAG, 7L)
+        assertBinByKeepsPlanId(classic.Dataset.ofRows(spark, plan).queryExecution.analyzed, 7L)
       }
     }
   }

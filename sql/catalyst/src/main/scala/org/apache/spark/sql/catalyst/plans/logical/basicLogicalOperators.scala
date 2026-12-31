@@ -2151,12 +2151,12 @@ case class UnresolvedBinBy(
  * @param rangeEnd            Resolved attribute holding each row's window-end timestamp.
  * @param originMicros        Alignment anchor in microseconds since the epoch: the folded value of
  *                            `ALIGN TO`, or the type-specific default when the clause is omitted.
- * @param distributeColumns   Resolved input columns to proportionally redistribute. Read by the
- *                            operator to compute the rescaled values; not part of `output`.
+ * @param distributeColumns   Resolved input columns to proportionally redistribute, as the clause
+ *                            lists them. The scaled entries of `outputColumns` read them.
  * @param scaledDistributeColumns
- *                            Produced output attributes holding the rescaled values (fresh
- *                            `ExprId`s, same names/types as `distributeColumns`); they replace
- *                            `distributeColumns` in `output`.
+ *                            Produced attributes for the rescaled values, one for each column of
+ *                            `distributeColumns` (fresh `ExprId`s, same names/types). The scaled
+ *                            entries of `outputColumns` output them.
  * @param outputColumns       The output columns before the appended ones, one for each child
  *                            column at analysis time: a child column that passes through, or an
  *                            [[Alias]] of a [[BinByScaledColumn]] with the `ExprId` of a scaled
@@ -2199,6 +2199,23 @@ case class BinBy(
     "BinBy output columns must be child columns or scaled columns, got " +
       outputColumns.mkString("[", ", ", "]"))
 
+  // Each scaled entry of `outputColumns` has the ExprId of a scaled column and reads its
+  // DISTRIBUTE column. `doCanonicalize` keeps this true. A scaled column can have no entry, when
+  // its DISTRIBUTE column is a hidden column of the child, such as the right key of a USING join.
+  assert({
+      val inputs = scaledDistributeColumns.map(_.exprId).zip(distributeColumns.map(_.exprId)).toMap
+      outputColumns.forall {
+        case a @ Alias(BinByScaledColumn(input: Attribute), _) =>
+          inputs.get(a.exprId).contains(input.exprId)
+        case _: Alias => false
+        case _ => true
+      }
+    },
+    "BinBy scaled output columns must match the DISTRIBUTE columns " +
+      s"${distributeColumns.mkString("[", ", ", "]")} and the scaled columns " +
+      s"${scaledDistributeColumns.mkString("[", ", ", "]")}, got " +
+      outputColumns.mkString("[", ", ", "]"))
+
   override def output: Seq[Attribute] = outputColumns.map(_.toAttribute) ++ appendedAttributes
 
   override def producedAttributes: AttributeSet =
@@ -2221,6 +2238,32 @@ case class BinBy(
   override protected def withNewChildInternal(newChild: LogicalPlan): BinBy =
     copy(child = newChild)
 
+  // The default canonical form numbers each produced ExprId on its own, so a scaled column would
+  // get one ExprId in `scaledDistributeColumns` and others in `outputColumns`. This one gives a
+  // scaled column the same ExprId in both, so the checks above hold for the canonical plan too.
+  override protected def doCanonicalize(): LogicalPlan = {
+    val input = allAttributes
+    def normalize[T <: Expression](e: T): T = QueryPlan.normalizeExpressions(e, input)
+    val scaledIds = scaledDistributeColumns.map(_.exprId).zipWithIndex.toMap
+    def produced(attribute: Attribute, id: Int): Attribute =
+      attribute.withExprId(ExprId(id)).canonicalized.asInstanceOf[Attribute]
+    copy(
+      rangeStart = normalize(rangeStart),
+      rangeEnd = normalize(rangeEnd),
+      distributeColumns = distributeColumns.map(normalize(_)),
+      scaledDistributeColumns = scaledDistributeColumns.zipWithIndex.map {
+        case (attribute, i) => produced(attribute, i)
+      },
+      outputColumns = outputColumns.map {
+        case a: Alias => Alias(normalize(a.child), "")(ExprId(scaledIds(a.exprId)))
+        case column => normalize(column)
+      },
+      appendedAttributes = appendedAttributes.zipWithIndex.map {
+        case (attribute, i) => produced(attribute, scaledIds.size + i)
+      },
+      child = child.canonicalized)
+  }
+
   /** A copy with new `ExprId`s for the scaled columns and the appended columns. */
   def withNewProducedExprIds(): BinBy = {
     val newScaledColumns = scaledDistributeColumns.map(_.newInstance())
@@ -2241,7 +2284,9 @@ case class BinBy(
    */
   def withAddedChildColumns(newChild: LogicalPlan): BinBy = {
     val addedColumns = newChild.output.filterNot(child.outputSet.contains)
-    copy(outputColumns = outputColumns ++ addedColumns, child = newChild)
+    val newBinBy = copy(outputColumns = outputColumns ++ addedColumns, child = newChild)
+    newBinBy.copyTagsFrom(this)
+    newBinBy
   }
 }
 

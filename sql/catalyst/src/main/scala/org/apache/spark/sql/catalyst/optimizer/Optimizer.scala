@@ -1716,9 +1716,11 @@ object ColumnPruning extends Rule[LogicalPlan] {
     // of BinBy that pass them through.
     case p @ Project(_, b: BinBy) if !b.child.outputSet.subsetOf(binByReferences(b, p)) =>
       val references = binByReferences(b, p)
-      val newBinBy =
-        b.copy(outputColumns = b.outputColumns.filter(_.references.subsetOf(references)))
-      p.copy(child = newBinBy.withNewChildren(Seq(prunedChild(b.child, references))))
+      val newBinBy = b.copy(
+        outputColumns = b.outputColumns.filter(_.references.subsetOf(references)),
+        child = prunedChild(b.child, references))
+      newBinBy.copyTagsFrom(b)
+      p.copy(child = newBinBy)
 
     // Prune and drop AttachDistributedSequence if the produced attribute is not referred.
     case p @ Project(_, a @ AttachDistributedSequence(_, grandChild, _))
