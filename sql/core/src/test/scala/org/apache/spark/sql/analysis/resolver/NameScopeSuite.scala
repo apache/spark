@@ -48,6 +48,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.plans.logical.{OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
@@ -719,6 +720,18 @@ class NameScopeSuite extends SharedSparkSession {
           output = Seq(col1Integer)
         )
       )
+    }
+  }
+
+  test("SPARK-63413: repeated hidden columns match once after case-insensitive resolution") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val stack = newNameScopeStack()
+      stack.overwriteCurrent(
+        output = Some(Seq(col2Integer)),
+        hiddenOutput = Some(Seq(col1Integer, col1Integer.withName("COL1")))
+      )
+      stack.current.markScopeForHiddenOutputResolution()
+      assert(stack.resolveMultipartName(Seq("col1")).candidates == Seq(col1Integer))
     }
   }
 
