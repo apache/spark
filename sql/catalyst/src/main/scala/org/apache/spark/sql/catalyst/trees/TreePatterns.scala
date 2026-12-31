@@ -96,6 +96,8 @@ object TreePattern extends Enumeration  {
   val REGEXP_EXTRACT_FAMILY: Value = Value
   val REGEXP_REPLACE: Value = Value
   val RESOLVED_STAR: Value = Value
+  val RLIKE: Value = Value
+  val ROW_VALUE_PREDICATE: Value = Value
   val RUNTIME_REPLACEABLE: Value = Value
   val SEMI_STRUCTURED_EXTRACT: Value = Value
   val SCALAR_SUBQUERY: Value = Value
@@ -109,6 +111,7 @@ object TreePattern extends Enumeration  {
   val TEMP_RESOLVED_COLUMN: Value = Value
   val TIME_WINDOW: Value = Value
   val TIME_ZONE_AWARE_EXPRESSION: Value = Value
+  val TO_FILE: Value = Value
   val TRANSPILED_PYTHON_UDF: Value = Value
   val TRANSPILED_UDF_PARAMETER: Value = Value
   val TRUE_OR_FALSE_LITERAL: Value = Value
@@ -153,6 +156,7 @@ object TreePattern extends Enumeration  {
   val APPEND_COLUMNS: Value = Value
   val AS_OF_JOIN: Value = Value
   val BIN_BY: Value = Value
+  val CALL: Value = Value
   val COLLECT_METRICS: Value = Value
   val COMMAND: Value = Value
   val CTE: Value = Value

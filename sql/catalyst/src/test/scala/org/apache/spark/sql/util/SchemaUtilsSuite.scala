@@ -22,7 +22,7 @@ import java.util.Locale
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.analysis._
-import org.apache.spark.sql.types.{ArrayType, LongType, MapType, StructType}
+import org.apache.spark.sql.types.{ArrayType, LongType, MapType, SqlObjectType, StructField, StructType}
 
 class SchemaUtilsSuite extends SparkFunSuite {
 
@@ -109,5 +109,33 @@ class SchemaUtilsSuite extends SparkFunSuite {
         condition = "COLUMN_ALREADY_EXISTS",
         parameters = Map("columnName" -> "`camelcase`"))
     }
+  }
+
+  test("SPARK-62156: duplicated attributes in nested OBJECT types") {
+    val mixed = SqlObjectType(Array(StructField("a", LongType), StructField("A", LongType)))
+    Seq(
+      mixed,
+      SqlObjectType(Array(StructField("o", mixed))),
+      ArrayType(mixed),
+      MapType(LongType, mixed),
+      new StructType().add("o", mixed)).foreach { dataType =>
+      SchemaUtils.checkSchemaColumnNameDuplication(dataType, caseSensitiveAnalysis = true)
+      checkError(
+        exception = intercept[AnalysisException] {
+          SchemaUtils.checkSchemaColumnNameDuplication(dataType, caseSensitiveAnalysis = false)
+        },
+        condition = "OBJECT_DUPLICATE_ATTRIBUTE",
+        parameters = Map(
+          "attributeName" -> "`A`", "objectType" -> "\"OBJECT<a: BIGINT, A: BIGINT>\""))
+    }
+    // A STRUCT inside an OBJECT is checked like any other STRUCT.
+    val struct = new StructType().add("a", LongType).add("A", LongType)
+    checkError(
+      exception = intercept[AnalysisException] {
+        SchemaUtils.checkSchemaColumnNameDuplication(
+          SqlObjectType(Array(StructField("s", struct))), caseSensitiveAnalysis = false)
+      },
+      condition = "COLUMN_ALREADY_EXISTS",
+      parameters = Map("columnName" -> "`a`"))
   }
 }

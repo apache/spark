@@ -28,7 +28,11 @@ private[sql] object UpCastRule {
   /**
    * Returns true iff we can safely up-cast the `from` type to `to` type without any truncating or
    * precision lose or possible runtime failures. For example, long to int, string to int are not
-   * up-casts.
+   * up-casts. Some up-casts can still fail at runtime, also inside an array, map or struct: a
+   * DATE far from the epoch cast to a timestamp type, a conversion between the TIMESTAMP and
+   * TIMESTAMP_NTZ families, at any fractional-second precision, near an end of their range, and a
+   * map up-cast whose key cast can merge distinct keys, e.g. MAP<BIGINT, INT> to MAP<DOUBLE,
+   * INT>, on a duplicate map key under `spark.sql.mapKeyDedupPolicy`.
    */
   def canUpCast(from: DataType, to: DataType): Boolean = (from, to) match {
     case _ if from == to => true
@@ -52,6 +56,7 @@ private[sql] object UpCastRule {
       true
 
     case (s1: StringType, s2: StringType) => StringHelper.isMoreConstrained(s1, s2)
+    case (UuidType, _) => false
     // TODO: allow upcast from int/double/decimal to char/varchar of sufficient length
     case (_: AtomicType, s: StringType) => StringHelper.isPlainString(s)
     case (_: CalendarIntervalType, s: StringType) => StringHelper.isPlainString(s)
@@ -74,6 +79,8 @@ private[sql] object UpCastRule {
         resolvableNullability(f1.nullable, f2.nullable) && canUpCast(f1.dataType, f2.dataType)
       }
 
+    case (_: SqlObjectType, _: SqlObjectType) => onlyWidensNullability(from, to)
+
     case (_: DayTimeIntervalType, _: DayTimeIntervalType) => true
     case (_: YearMonthIntervalType, _: YearMonthIntervalType) => true
 
@@ -84,6 +91,36 @@ private[sql] object UpCastRule {
     case (_: FileType, FileType(FileTypeMode.UNKNOWN)) => true
 
     case _ => false
+  }
+
+  /**
+   * Whether `from` and `to` differ only in field metadata and in nested values that are nullable
+   * in `to` but not in `from`, so that a cast does not change the value. This is the only up-cast
+   * of an OBJECT. A view needs it: its text can give an attribute that is NOT NULL where the type
+   * of the view is nullable.
+   *
+   * `DataType.equalsIgnoreCompatibleNullability` is the same check, except that it accepts two
+   * OBJECT types only if they differ in nothing but field metadata, because table writes rely on
+   * that.
+   */
+  def onlyWidensNullability(from: DataType, to: DataType): Boolean = {
+    def fieldsMatch(fromFields: Array[StructField], toFields: Array[StructField]): Boolean =
+      fromFields.length == toFields.length &&
+        fromFields.zip(toFields).forall { case (f1, f2) =>
+          f1.name == f2.name && resolvableNullability(f1.nullable, f2.nullable) &&
+          onlyWidensNullability(f1.dataType, f2.dataType)
+        }
+    (from, to) match {
+      case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
+        resolvableNullability(fn, tn) && onlyWidensNullability(fromType, toType)
+      case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
+        resolvableNullability(fn, tn) && onlyWidensNullability(fromKey, toKey) &&
+        onlyWidensNullability(fromValue, toValue)
+      case (StructType(fromFields), StructType(toFields)) => fieldsMatch(fromFields, toFields)
+      case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
+        fieldsMatch(fromFields, toFields)
+      case _ => from == to
+    }
   }
 
   def legalNumericPrecedence(from: DataType, to: DataType): Boolean = {

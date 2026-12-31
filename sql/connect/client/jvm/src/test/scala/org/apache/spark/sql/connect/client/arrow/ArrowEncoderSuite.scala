@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.connect.client.arrow
 
-import java.io.{ByteArrayOutputStream, File}
+import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File}
 import java.math.BigInteger
 import java.net.URLClassLoader
 import java.time.{Duration, LocalTime, Period, ZoneOffset}
@@ -33,7 +33,7 @@ import scala.reflect.runtime.{universe => ru}
 
 import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
 import org.apache.arrow.vector.{BaseVariableWidthViewVector, FieldVector, VarBinaryVector, VectorSchemaRoot, ViewVarBinaryVector, ViewVarCharVector}
-import org.apache.arrow.vector.ipc.ArrowStreamWriter
+import org.apache.arrow.vector.ipc.{ArrowStreamReader, ArrowStreamWriter}
 
 import org.apache.spark.{SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.connect.proto
@@ -47,12 +47,13 @@ import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_SECOND
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
 import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils._
 import org.apache.spark.sql.catalyst.util.SparkIntervalUtils._
+import org.apache.spark.sql.connect.client.SparkResult
 import org.apache.spark.sql.connect.client.arrow.FooEnum.FooEnum
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.common.types.ops.ConnectTypeOps
 import org.apache.spark.sql.connect.test.ConnectFunSuite
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, FileRef, FileRefInternals, FileType, FileTypeMode, Geography, Geometry, IntegerType, MapType, Metadata, SQLUserDefinedType, StringType, StructType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
-import org.apache.spark.sql.util.CloseableIterator
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, FileRef, FileRefInternals, FileType, FileTypeMode, Geography, Geometry, IntegerType, MapType, Metadata, SqlObjectType, SQLUserDefinedType, StringType, StructField, StructType, TimeType, UserDefinedType, UuidType, VarcharType, YearMonthIntervalType}
+import org.apache.spark.sql.util.{ArrowUtils, CloseableIterator}
 import org.apache.spark.unsafe.types.VariantVal
 import org.apache.spark.util.{MaybeNull, SparkStringUtils}
 
@@ -1441,6 +1442,87 @@ class ArrowEncoderSuite extends ConnectFunSuite {
     // UDT
     val udtEncoder = UDTEncoder(new UDTNotSupported, classOf[UDTNotSupported])
     intercept[SparkUnsupportedOperationException](ArrowSerializer.serializerFor(udtEncoder, data))
+  }
+
+  test("SPARK-62609: UUID uploads and results report the unsupported type") {
+    val id = new java.util.UUID(0L, 1L)
+    def check(f: => Any): Unit = {
+      val error = intercept[SparkUnsupportedOperationException](f)
+      assert(error.getCondition == "UNSUPPORTED_DATATYPE")
+      assert(error.getMessageParameters.get("typeName") == "\"UUID\"")
+    }
+
+    withAllocator { allocator =>
+      Seq((UuidType, Row(id)), (ArrayType(UuidType), Row(Seq(id)))).foreach { case (dt, row) =>
+        val schema = new StructType().add("id", dt)
+        val encoder = toRowEncoder(schema)
+        check(ArrowSerializer.serialize(Iterator(row), encoder, allocator, "UTC", false))
+
+        val root =
+          VectorSchemaRoot.create(ArrowUtils.toArrowSchema(schema, "UTC", true, false), allocator)
+        try {
+          check(ArrowDeserializers.deserializerFor(encoder, root, "UTC"))
+        } finally {
+          root.close()
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: a Connect result rejects an ordinary type change between batches") {
+    withAllocator { allocator =>
+      def response[T](value: T, encoder: AgnosticEncoder[T]): proto.ExecutePlanResponse = {
+        val data = ArrowSerializer.serialize(Iterator(value), encoder, allocator, "UTC", false)
+        proto.ExecutePlanResponse
+          .newBuilder()
+          .setArrowBatch(
+            proto.ExecutePlanResponse.ArrowBatch.newBuilder().setData(data).setRowCount(1))
+          .build()
+      }
+      val batches = Iterator(response(1, PrimitiveIntEncoder), response(2L, PrimitiveLongEncoder))
+      val result =
+        new SparkResult(CloseableIterator(batches), allocator, PrimitiveIntEncoder, "UTC")
+      try {
+        val error = intercept[IllegalStateException](result.toArray)
+        assert(error.getMessage.contains("Schema Mismatch"))
+      } finally {
+        result.close()
+      }
+    }
+  }
+
+  test("SPARK-63466: OBJECT fields") {
+    val point = SqlObjectType(Array(StructField("x", IntegerType), StructField("y", StringType)))
+    val line =
+      SqlObjectType(Array(StructField("start", point), StructField("ends", ArrayType(point))))
+    val schema = new StructType()
+      .add("p", point)
+      .add("l", line)
+      .add("m", MapType(StringType, point))
+      .add("s", new StructType().add("p", point, nullable = false))
+    val inspector = new CountingBatchInspector {
+      override def apply(batch: Array[Byte]): Unit = {
+        super.apply(batch)
+        withAllocator { allocator =>
+          val reader = new ArrowStreamReader(new ByteArrayInputStream(batch), allocator)
+          try {
+            assert(ArrowUtils.fromArrowSchema(reader.getVectorSchemaRoot.getSchema) == schema)
+          } finally {
+            reader.close()
+          }
+        }
+      }
+    }
+    roundTripAndCheckIdentical(toRowEncoder(schema), inspectBatch = inspector) { () =>
+      Iterator(
+        Row(
+          Row(1, "a"),
+          Row(Row(2, null), Seq(Row(3, "c"), null)),
+          Map("k" -> Row(4, "d"), "n" -> null),
+          Row(Row(5, "e"))),
+        Row(null, Row(null, null), null, null))
+    }
+    assert(inspector.numBatches == 1)
   }
 
   test("unsupported encoder/vector combinations") {

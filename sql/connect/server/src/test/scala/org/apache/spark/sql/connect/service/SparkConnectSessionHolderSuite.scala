@@ -33,7 +33,10 @@ import org.scalatest.time.SpanSugar._
 import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
-import org.apache.spark.sql.IntegratedUDFTestUtils
+import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, IsNull, LeafExpression, Literal, ScalarSubquery, Unevaluable}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalRelation, LogicalPlan, Project, SubqueryAlias, UnresolvedCTERelation, UnresolvedWith}
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.{PythonTestDepsChecker, SparkConnectTestUtils}
 import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.config.Connect
@@ -44,6 +47,7 @@ import org.apache.spark.sql.pipelines.graph.{DataflowGraph, PipelineUpdateContex
 import org.apache.spark.sql.pipelines.logging.PipelineEvent
 import org.apache.spark.sql.streaming.StreamingQueryListener
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.{BooleanType, DataType, LongType}
 import org.apache.spark.util.ArrayImplicits._
 
 class SparkConnectSessionHolderSuite extends SharedSparkSession {
@@ -509,6 +513,107 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62609: skip only previously checked plan instances in the UUID cache check") {
+    var reads = 0
+    case class CountingPredicate(unreadable: Boolean = false)
+        extends LeafExpression
+        with Unevaluable {
+      override def nullable: Boolean = false
+      override def dataType: DataType = {
+        if (unreadable) throw new UnsupportedOperationException("No data type")
+        reads += 1
+        BooleanType
+      }
+    }
+
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+        val filter = Filter(CountingPredicate(), LocalRelation())
+        holder.usePlanCache(buildRelation("filter"), cachePlan = true)(_ => filter)
+        assert(reads > 0)
+        val first = reads
+        holder.usePlanCache(buildRelation("limit"), cachePlan = true) { _ =>
+          GlobalLimit(Literal(1), filter)
+        }
+        assert(reads == first)
+
+        val copy = filter.copy(condition = CountingPredicate())
+        assert(copy == filter && !(copy eq filter))
+        val beforeCopy = reads
+        holder.usePlanCache(buildRelation("copy"), cachePlan = true) { _ =>
+          GlobalLimit(Literal(1), copy)
+        }
+        assert(reads > beforeCopy)
+
+        // The shared filter is never a cache entry, as with a view or a server-side DataFrame.
+        def checkSharedFilter(wrap: Filter => LogicalPlan): Unit = {
+          val shared = Filter(CountingPredicate(), LocalRelation())
+          val before = reads
+          holder.usePlanCache(buildRelation("first"), cachePlan = true)(_ => wrap(shared))
+          assert(reads > before)
+          val afterFirst = reads
+          holder.usePlanCache(buildRelation("second"), cachePlan = true) { _ =>
+            GlobalLimit(Literal(2), shared)
+          }
+          assert(reads == afterFirst)
+        }
+
+        checkSharedFilter(child => GlobalLimit(Literal(1), child))
+        checkSharedFilter { child =>
+          val query = Project(Seq(Alias(Literal(1), "i")()), child)
+          Project(Seq(Alias(ScalarSubquery(query), "nested")()), LocalRelation())
+        }
+        checkSharedFilter { child =>
+          val cte = UnresolvedCTERelation("v", SubqueryAlias("v", child))
+          UnresolvedWith(LocalRelation(), Seq(cte))
+        }
+
+        // A failed walk must not publish even the subtree visited before the failure.
+        val ordinary = Filter(CountingPredicate(), LocalRelation())
+        val bad = Filter(CountingPredicate(unreadable = true), LocalRelation())
+        val cte = UnresolvedCTERelation("bad", SubqueryAlias("bad", bad))
+        val plan = UnresolvedWith(ordinary, Seq(cte))
+        val rel = buildRelation("unreadable")
+        val before = reads
+        holder.usePlanCache(rel, cachePlan = true)(_ => plan)
+        assert(reads > before)
+        val afterFailure = reads
+        assert(holder.usePlanCache(rel, cachePlan = true)(_ => ordinary) eq ordinary)
+        assert(reads > afterFailure)
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
+  test("SPARK-62609: check new UUID expressions and subqueries above a cached child") {
+    val holder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    try {
+      val flag = SQLConf.UUID_TYPE_ENABLED.key
+      val id = withSQLConf(flag -> "true") { Literal(new java.util.UUID(0L, 1L)) }
+      withSQLConf(flag -> "false") {
+        val child = LocalRelation()
+        holder.usePlanCache(buildRelation("child"), cachePlan = true)(_ => child)
+        val direct = Project(Seq(Alias(IsNull(id), "missing")()), child)
+        val nested = Project(Seq(Alias(ScalarSubquery(direct), "nested")()), child)
+        val directRel = buildRelation("direct")
+        val nestedRel = buildRelation("nested")
+        val limitRel = buildRelation("limit")
+        holder.usePlanCache(directRel, cachePlan = true)(_ => direct)
+        holder.usePlanCache(nestedRel, cachePlan = true)(_ => nested)
+        holder.usePlanCache(limitRel, cachePlan = true)(_ => GlobalLimit(Literal(1), direct))
+        // The child is itself cached, but its tag requires the preview.
+        Seq(directRel, nestedRel, limitRel).foreach { rel =>
+          val replacement = LocalRelation()
+          assert(holder.usePlanCache(rel, cachePlan = true)(_ => replacement) eq replacement)
+        }
+      }
+    } finally {
+      holder.close()
+    }
+  }
+
   test("Test session plan cache") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     try {
@@ -605,6 +710,64 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       assertPlanCache(sessionHolder, Some(Set()))
     } finally {
       sessionHolder.session.conf.set(Connect.CONNECT_SESSION_PLAN_CACHE_ENABLED, true)
+    }
+  }
+
+  test(
+    "SPARK-62941: Self-join of a cached plan whose HAVING is re-resolved to an alias with a " +
+      "correlated subquery") {
+    // The session plan cache gives both sides of the self-join the same unresolved plan, so
+    // `DeduplicateRelations` renews the attribute that the subquery correlates on, on one side,
+    // after the analyzer records the HAVING condition before type coercion.
+    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false") {
+      val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+      val planner = new SparkConnectPlanner(sessionHolder)
+      val relation = buildRelation(
+        "SELECT k, w, CAST(k AS DOUBLE) AS v " +
+          "FROM (SELECT k, v, k + 1 AS w FROM VALUES (1, 2), (1, 3), (2, 4) AS t(k, v)) s " +
+          "GROUP BY k, w " +
+          "HAVING v >= 1.5 AND EXISTS (SELECT 1 FROM VALUES (2), (3) AS x(b) WHERE x.b = w)")
+      // The client runs the DataFrame first, which caches its plan.
+      val df = Dataset.ofRows(spark, planner.transformRelation(relation, cachePlan = true))
+      assert(df.collect().toSeq === Seq(Row(2, 3, 2.0)))
+
+      def alias(name: String): proto.Relation = proto.Relation
+        .newBuilder()
+        .setSubqueryAlias(proto.SubqueryAlias.newBuilder().setInput(relation).setAlias(name))
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(Random.nextLong()))
+        .build()
+      val join = proto.Relation
+        .newBuilder()
+        .setJoin(
+          proto.Join
+            .newBuilder()
+            .setLeft(alias("a"))
+            .setRight(alias("b"))
+            .setJoinType(proto.Join.JoinType.JOIN_TYPE_INNER)
+            .addUsingColumns("k"))
+        .setCommon(proto.RelationCommon.newBuilder().setPlanId(Random.nextLong()))
+        .build()
+      val joinPlan = planner.transformRelation(join, cachePlan = true)
+      joinPlan match {
+        case Join(SubqueryAlias(_, left), SubqueryAlias(_, right), _, _, _) =>
+          assert(left eq right, joinPlan)
+        case _ => fail(s"Unexpected plan: $joinPlan")
+      }
+      val joined = Dataset.ofRows(spark, joinPlan)
+      assert(joined.collect().toSeq === Seq(Row(2, 3, 2.0, 3, 2.0)))
+      // Both sides went back, so the HAVING conditions compare the DOUBLE alias.
+      val conditions = joined.queryExecution.analyzed.collect {
+        case Filter(condition, _: Aggregate) => condition
+      }
+      assert(conditions.length == 2, joined.queryExecution.analyzed)
+      conditions.foreach { condition =>
+        assert(
+          !condition.exists {
+            case Cast(_, LongType, _, _) => true
+            case _ => false
+          },
+          condition)
+      }
     }
   }
 

@@ -27,8 +27,8 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.PartitionOverwriteMode
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType}
-import org.apache.spark.sql.util.SchemaUtils
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructField, StructType, UuidType}
+import org.apache.spark.sql.util.{PartitioningUtils, SchemaUtils}
 import org.apache.spark.util.ArrayImplicits._
 
 /** Resolves the query projection and write mode of INSERT statements. */
@@ -360,8 +360,13 @@ private[sql] object InsertionResolution {
               // values but not completely follow because we can't do static type checking due to
               // the reason that the parser has erased the type info of static partition values
               // and converted them to string.
-              val cast = Cast(Literal(staticValue), col.dataType, ansiEnabled = true)
-              cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+              val cast = if (col.dataType == UuidType) {
+                PartitioningUtils.castPartitionSpec(staticValue, UuidType, conf)
+              } else {
+                val assignment = Cast(Literal(staticValue), col.dataType, ansiEnabled = true)
+                assignment.setTagValue(Cast.BY_TABLE_INSERTION, ())
+                assignment
+              }
               Some(Alias(cast, col.name)())
             case _ if queryColumns.hasNext =>
               Some(queryColumns.next())

@@ -3779,7 +3779,7 @@ object functions {
    * Returns the current time at the start of query evaluation.
    *
    * @param precision
-   *   An integer literal in the range [0..6], indicating how many fractional digits of seconds to
+   *   An integer literal in the range [0..9], indicating how many fractional digits of seconds to
    *   include in the result. A column that evaluates to an integer. Must be a constant.
    * @return
    *   A time. Returns a column that evaluates to a time.
@@ -13548,7 +13548,8 @@ object functions {
   }
 
   /**
-   * Creates a TIME from the number of seconds since midnight.
+   * Creates a TIME from the number of seconds since midnight. Fractional seconds are rounded half
+   * up to microseconds.
    *
    * @param e
    *   seconds since midnight (0 to 86399.999999). A column that evaluates to a numeric.
@@ -15507,7 +15508,10 @@ object functions {
    *   a variant column. A column that evaluates to a variant.
    * @param path
    *   the extraction path. A valid path should start with `$` and is followed by zero or more
-   *   segments like `[123]`, `.name`, `['name']`, or `["name"]`. A string. Must be a constant.
+   *   segments like `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]` segment matches
+   *   every element of an array: the sub-variant is then an array of all the values the path
+   *   matches, which is empty if no value matches, and `targetType` applies to that whole array.
+   *   The result is null if there is no array at the first `[*]`. A string. Must be a constant.
    * @param targetType
    *   the target data type to cast into, in a DDL-formatted string. A string. Must be a constant.
    * @group variant_funcs
@@ -15517,6 +15521,7 @@ object functions {
    *
    * @note
    *   Affected by these public SQL configurations:
+   *   - `spark.sql.mapKeyDedupPolicy`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
    */
@@ -15531,8 +15536,11 @@ object functions {
    *   a variant column. A column that evaluates to a variant.
    * @param path
    *   the column containing the extraction path strings. A valid path string should start with
-   *   `$` and is followed by zero or more segments like `[123]`, `.name`, `['name']`, or
-   *   `["name"]`. A column that evaluates to a string.
+   *   `$` and is followed by zero or more segments like `[123]`, `[*]`, `.name`, `['name']`, or
+   *   `["name"]`. A `[*]` segment matches every element of an array: the sub-variant is then an
+   *   array of all the values the path matches, which is empty if no value matches, and
+   *   `targetType` applies to that whole array. The result is null if there is no array at the
+   *   first `[*]`. A column that evaluates to a string.
    * @param targetType
    *   the target data type to cast into, in a DDL-formatted string. A string. Must be a constant.
    * @group variant_funcs
@@ -15542,6 +15550,7 @@ object functions {
    *
    * @note
    *   Affected by these public SQL configurations:
+   *   - `spark.sql.mapKeyDedupPolicy`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
    */
@@ -15556,7 +15565,10 @@ object functions {
    *   a variant column. A column that evaluates to a variant.
    * @param path
    *   the extraction path. A valid path should start with `$` and is followed by zero or more
-   *   segments like `[123]`, `.name`, `['name']`, or `["name"]`. A string. Must be a constant.
+   *   segments like `[123]`, `[*]`, `.name`, `['name']`, or `["name"]`. A `[*]` segment matches
+   *   every element of an array: the sub-variant is then an array of all the values the path
+   *   matches, which is empty if no value matches, and `targetType` applies to that whole array.
+   *   The result is null if there is no array at the first `[*]`. A string. Must be a constant.
    * @param targetType
    *   the target data type to cast into, in a DDL-formatted string. A string. Must be a constant.
    * @group variant_funcs
@@ -15566,6 +15578,7 @@ object functions {
    *
    * @note
    *   Affected by these public SQL configurations:
+   *   - `spark.sql.mapKeyDedupPolicy`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
    */
@@ -15580,8 +15593,11 @@ object functions {
    *   a variant column. A column that evaluates to a variant.
    * @param path
    *   the column containing the extraction path strings. A valid path string should start with
-   *   `$` and is followed by zero or more segments like `[123]`, `.name`, `['name']`, or
-   *   `["name"]`. A column that evaluates to a string.
+   *   `$` and is followed by zero or more segments like `[123]`, `[*]`, `.name`, `['name']`, or
+   *   `["name"]`. A `[*]` segment matches every element of an array: the sub-variant is then an
+   *   array of all the values the path matches, which is empty if no value matches, and
+   *   `targetType` applies to that whole array. The result is null if there is no array at the
+   *   first `[*]`. A column that evaluates to a string.
    * @param targetType
    *   the target data type to cast into, in a DDL-formatted string. A string. Must be a constant.
    * @group variant_funcs
@@ -15591,6 +15607,7 @@ object functions {
    *
    * @note
    *   Affected by these public SQL configurations:
+   *   - `spark.sql.mapKeyDedupPolicy`
    *   - `spark.sql.session.timeZone`
    *   - `spark.sql.timestampType`
    */

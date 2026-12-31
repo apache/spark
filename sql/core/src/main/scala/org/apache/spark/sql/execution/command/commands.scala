@@ -23,10 +23,10 @@ import scala.util.control.NonFatal
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
-import org.apache.spark.sql.catalyst.analysis.InvokeProcedures
+import org.apache.spark.sql.catalyst.analysis.CallAnalysis
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.catalyst.plans.QueryPlan
-import org.apache.spark.sql.catalyst.plans.logical.{Command, ExecutableDuringAnalysis, LogicalPlan, SupervisingCommand}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, LogicalPlan, SupervisingCommand}
 import org.apache.spark.sql.catalyst.trees.{LeafLike, UnaryLike}
 import org.apache.spark.sql.connector.ExternalCommandRunner
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -169,7 +169,7 @@ case class ExplainCommand(
   // Run through the optimizer to generate the physical plan.
   override def run(sparkSession: SparkSession): Seq[Row] = try {
     // stageForAnalysis cannot reach a CALL that EXECUTE IMMEDIATE parses during analysis.
-    val outputString = InvokeProcedures.withoutInvocation {
+    val outputString = CallAnalysis.withoutExecution {
       val stagedLogicalPlan = stageForAnalysis(logicalPlan)
       val qe = sparkSession.sessionState.executePlan(stagedLogicalPlan, CommandExecutionMode.SKIP)
       qe.explainString(mode)
@@ -180,9 +180,9 @@ case class ExplainCommand(
       .map(Row(_)).toImmutableArraySeq
   }
 
-  private def stageForAnalysis(plan: LogicalPlan): LogicalPlan = plan transform {
-    case p: ExecutableDuringAnalysis => p.stageForExplain()
-  }
+  // A CALL is not executed during analysis; stage it so EXPLAIN renders the call without
+  // invoking the procedure (the strategy maps a non-executing `Call` to `ExplainOnlySparkPlan`).
+  private def stageForAnalysis(plan: LogicalPlan): LogicalPlan = CallAnalysis.stageCalls(plan)
 
   def withTransformedSupervisedPlan(transformer: LogicalPlan => LogicalPlan): LogicalPlan =
     copy(logicalPlan = transformer(logicalPlan))

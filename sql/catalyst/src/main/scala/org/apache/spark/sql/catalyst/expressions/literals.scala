@@ -47,7 +47,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.trees.TreePattern
 import org.apache.spark.sql.catalyst.trees.TreePattern.{LITERAL, NULL_LITERAL, TRUE_OR_FALSE_LITERAL}
 import org.apache.spark.sql.catalyst.types._
-import org.apache.spark.sql.catalyst.types.ops.TypeOps
+import org.apache.spark.sql.catalyst.types.ops.{TypeOps, UuidTypeOps}
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{instantToMicros, localTimeToNanos}
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
@@ -66,6 +66,9 @@ object Literal {
   val FalseLiteral: Literal = Literal(false, BooleanType)
 
   def apply(v: Any): Literal = v match {
+    case u: java.util.UUID =>
+      UuidTypeOps.checkEnabled()
+      Literal(UuidTypeOps.toCatalyst(u), UuidType)
     case i: Int => Literal(i, IntegerType)
     case l: Long => Literal(l, LongType)
     case d: Double => Literal(d, DoubleType)
@@ -125,6 +128,7 @@ object Literal {
     case JavaChar.TYPE => StringType
 
     // java classes
+    case _ if clz == classOf[java.util.UUID] => UuidType
     case _ if clz == classOf[LocalDate] => DateType
     case _ if clz == classOf[Date] => DateType
     case _ if clz == classOf[LocalTime] => TimeType()
@@ -166,6 +170,7 @@ object Literal {
 
   def create(v: Any, dataType: DataType): Literal = {
     dataType match {
+      case UuidType if v.isInstanceOf[java.util.UUID] => Literal(v)
       case _: YearMonthIntervalType if v.isInstanceOf[Period] =>
         Literal(CatalystTypeConverters.createToCatalystConverter(dataType)(v), dataType)
       case _: DayTimeIntervalType if v.isInstanceOf[Duration] =>
@@ -240,9 +245,8 @@ object Literal {
     case CalendarIntervalType => Literal(new CalendarInterval(0, 0, 0))
     case arr: ArrayType => create(Array(), arr)
     case map: MapType => create(Map(), map)
-    case struct: StructType =>
-      create(new GenericInternalRow(
-        struct.fields.map(f => default(f.dataType).value)), struct)
+    case StructLike(fields) =>
+      create(new GenericInternalRow(fields.map(f => default(f.dataType).value)), dataType)
     case udt: UserDefinedType[_] => Literal(default(udt.sqlType).value, udt)
     case VariantType =>
       create(VariantExpressionEvalUtils.castToVariant(0, IntegerType), VariantType)
@@ -254,6 +258,7 @@ object Literal {
     def doValidate(v: Any, dataType: DataType): Boolean = dataType match {
       case _ if v == null => true
       case ObjectType(cls) => cls.isInstance(v)
+      case UuidType => v.isInstanceOf[Array[Byte]] && v.asInstanceOf[Array[Byte]].length == 16
       case udt: UserDefinedType[_] => doValidate(v, udt.sqlType)
       case dt => PhysicalDataType(dataType) match {
         case PhysicalArrayType(et, _) =>
@@ -537,6 +542,7 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
 
   override def toString: String = value match {
     case null => "null"
+    case _ if dataType == UuidType => TypeOps(UuidType).get.format(value)
     case binary: Array[Byte] => "0x" + HexFormat.of().withUpperCase().formatHex(binary)
     case d: ArrayBasedMapData => s"map(${d.toString})"
     case other =>
@@ -586,8 +592,9 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
         case (a: Array[Byte], b: Array[Byte]) => util.Arrays.equals(a, b)
         case (a: ArrayBasedMapData, b: ArrayBasedMapData) =>
           a.keyArray == b.keyArray && a.valueArray == b.valueArray
-        case (a: Double, b: Double) if a.isNaN && b.isNaN => true
-        case (a: Float, b: Float) if a.isNaN && b.isNaN => true
+        // Match the boxed hash codes: distinguish signed zeros and canonicalize NaNs.
+        case (a: Double, b: Double) => java.lang.Double.compare(a, b) == 0
+        case (a: Float, b: Float) => java.lang.Float.compare(a, b) == 0
         case (a, b) => a != null && a == b
       }
     case _ => false
@@ -735,6 +742,10 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
           kv => s"'${kv._1}', ${kv._2}"
         }
       s"NAMED_STRUCT(${structFields.mkString(", ")})"
+    case (row: GenericInternalRow, objectType: SqlObjectType) =>
+      objectType.fields.zip(row.values).map { case (field, value) =>
+        s"${Literal(field.name).sql}, ${Literal(value, field.dataType).sql}"
+      }.mkString("OBJECT(", ", ", ")")
     case (data: ArrayBasedMapData, mapType: MapType) =>
       val keyData = data.keyArray.asInstanceOf[GenericArrayData]
       val valueData = data.valueArray.asInstanceOf[GenericArrayData]
@@ -746,6 +757,7 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
     case (v: VariantVal, variantType: VariantType) => s"PARSE_JSON('${v.toJson(timeZoneId)}')"
     // FILE has no literal syntax; render the form of its SQL value, as for display.
     case (_, ft: FileType) => TypeOps(ft).get.toSQLValue(value)
+    case (_, UuidType) => TypeOps(UuidType).get.toSQLValue(value)
     case _ => value.toString
   }
 }

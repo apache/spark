@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 
-
 from pyspark.sql.tests.arrow.test_arrow_map import MapInArrowTestsMixin
 from pyspark.testing.connectutils import ReusedConnectTestCase
 

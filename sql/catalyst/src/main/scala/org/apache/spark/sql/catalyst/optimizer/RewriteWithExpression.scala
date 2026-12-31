@@ -94,15 +94,15 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // A command's own expressions are mostly stored as metadata or turned into source
       // predicates, which cannot hold a memoized value, and a definition hoisted into a child would
       // leave them reading a column only that `Project` produces, or leave the command over a child
-      // its planner does not expect. A `Call` evaluates its arguments, but `InvokeProcedures`
-      // needs them to fold to literals over its procedure, which neither a `With` nor a `Project`
+      // its planner does not expect. A `Call` evaluates its arguments, but its validator needs
+      // them to fold to literals over its procedure, which neither a `With` nor a `Project`
       // under it allows. So a deterministic definition is substituted whatever it costs (see
       // `canSubstitute`), and the copies compound with nesting, as with
       // `spark.sql.alwaysInlineCommonExpr`. Each copy is evaluated wherever the expression is: a
       // CHECK predicate stored by ALTER TABLE at every later write, and a `Call` argument when it
       // is folded, so an impure foldable such as `aes_encrypt` over literals is folded per copy.
       // Of commands, analysis lets only `CreateVariable` hold a nondeterministic expression; a
-      // `Call` can hold one too, and `InvokeProcedures` rejects one that is left after
+      // `Call` can hold one too, and `CallExec` rejects one that is left after
       // optimization as not foldable. A nondeterministic definition read more than once keeps
       // its `With`. `CreateVariable` is matched above instead: its default is evaluated and need
       // not fold, so a definition there worth memoizing keeps its `With`.
@@ -312,11 +312,19 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
     counts.filter(_._2 > 1).keys.toSet
   }
 
-  /** `e` with `inlineDefsThatGainNothing` applied to every `With`, bottom-up for nested ones. */
+  /**
+   * `e` with `inlineDefsThatGainNothing` applied to every `With`, bottom-up for nested ones, and
+   * without the [[KeepWithInPlace]] markers that no `With` is left in.
+   */
   private def inlineWithsThatGainNothing(e: Expression): Expression =
     e.transformUpWithPruning(_.containsPattern(WITH_EXPRESSION)) {
       case w: With => inlineDefsThatGainNothing(w)
+      case inPlace: KeepWithInPlace => dropEmptyMarker(inPlace)
     }
+
+  /** The child of `inPlace` once no `With` is left in it, which a marker then only hides. */
+  private def dropEmptyMarker(inPlace: KeepWithInPlace): Expression =
+    if (inPlace.child.containsPattern(WITH_EXPRESSION)) inPlace else inPlace.child
 
   /**
    * The `condition` and `groupFilterCondition` of a row-level write rewritten as `apply` explains,
@@ -341,6 +349,7 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       case w: With =>
         lazy val multiplyReferenced = multiplyReferencedIds(w.child, w.defs)
         inlineDefs(w)(d => canSubstitute(d.child, d.id, multiplyReferenced, requireCheap = false))
+      case inPlace: KeepWithInPlace => dropEmptyMarker(inPlace)
     }
 
   /**
@@ -391,9 +400,13 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       // A Variant canonicalization shares its input only within itself. Keep that scope: its
       // consumer may be a filtered aggregate or a lambda that evaluates it only for some rows.
       case canonicalized: KnownVariantCanonicalized => inlineWithsThatGainNothing(canonicalized)
-
-      case w: With if w.getTagValue(MemoizeSimpleCaseOperand.READ_IN_PLACE).isDefined =>
-        inlineWithsThatGainNothing(w)
+      // A row value comparison reads its nondeterministic fields in place, where the comparison
+      // reaches them (see `RowValueComparison`), and `object_append`, `object_delete` and
+      // `object_pick` read their input where the call is evaluated (see
+      // `RowValueReadInPlace.forInput`).
+      case inPlace: RowValueReadInPlace => inlineWithsThatGainNothing(inPlace)
+      // The `With`s under this marker stay where they are, as the marker documents.
+      case inPlace: KeepWithInPlace => inlineWithsThatGainNothing(inPlace)
       // Do not handle nested With in one pass. Leave it to the next rule executor batch.
       case w: With if !isNestedWith =>
         // Rewrite nested With expressions first

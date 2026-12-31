@@ -38,7 +38,7 @@ import org.apache.spark.sql.execution.{CommandExecutionMode, LocalLimitExec, Que
 import org.apache.spark.sql.execution.aggregate.{HashAggregateExec, MergingSessionsExec, ObjectHashAggregateExec, SortAggregateExec, UpdatingSessionsExec}
 import org.apache.spark.sql.execution.datasources.v2.RealTimeStreamScanExec
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
-import org.apache.spark.sql.execution.exchange.{ShuffleExchangeExec, ShuffleExchangeLike}
+import org.apache.spark.sql.execution.exchange.{ORDERED_LIMIT, ShuffleExchangeExec, ShuffleExchangeLike}
 import org.apache.spark.sql.execution.python.streaming.{FlatMapGroupsInPandasWithStateExec, TransformWithStateInPySparkExec}
 import org.apache.spark.sql.execution.streaming.{ProjectAggregationBufferExec, StatefulStreamlineAggregateExec, StreamingErrors, StreamingQueryPlanTraverseHelper}
 import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, OffsetSeqMetadata, OffsetSeqMetadataBase}
@@ -308,8 +308,29 @@ class IncrementalExecution(
             } else {
               None
             }
+            // The schema validation above reads the record at this batch, which an earlier attempt
+            // of the batch may have left, and a record that replaces it must list the schema
+            // files from there, or a later restart could find none that it can read. In real-time
+            // mode the validation reads the record before the batch, as oldMetadata does.
+            val metadataOfSchemas = if (isFirstBatch && currentBatchId != 0 && !isRealTimeMode &&
+                ssw.replacesUncommittedOperatorMetadata) {
+              try {
+                OperatorStateMetadataReader.createReader(
+                  new Path(checkpointLocation, ssw.getStateInfo.operatorId.toString),
+                  hadoopConf, ssw.operatorStateMetadataVersion, currentBatchId).read()
+              } catch {
+                // Not expected: the validation above reads this same record and fails the batch
+                // when it cannot. The record before the batch is what the list came from before.
+                case e: Exception =>
+                  logDebug(log"Cannot read the metadata of this batch for a stateful operator: " +
+                    log"${MDC(ERROR, e.getMessage)}")
+                  oldMetadata
+              }
+            } else {
+              oldMetadata
+            }
             val stateSchemaList = ssw.stateSchemaList(schemaValidationResult,
-              oldMetadata)
+              metadataOfSchemas)
             val metadata = ssw.operatorStateMetadata(stateSchemaList)
             oldMetadata match {
               case Some(oldMetadata) =>
@@ -349,6 +370,14 @@ class IncrementalExecution(
     }
   }
 
+  /**
+   * Writes the operator metadata of the first micro-batch of a run. A record that already exists
+   * for this batch comes from an earlier attempt of it that never committed, and is kept, as
+   * records are written once, unless the operator replaces it (see
+   * [[StateStoreWriter.replacesUncommittedOperatorMetadata]]). If the driver stops between
+   * removing the record and writing the new one, the batch has no record; that is safe only
+   * because the batch has not committed, so the next run writes it again.
+   */
   private def writeStateMetadata(
       stateStoreWriter: StateStoreWriter,
       metadata: OperatorStateMetadata): Unit = {
@@ -356,7 +385,8 @@ class IncrementalExecution(
       new Path(checkpointLocation, stateStoreWriter.getStateInfo.operatorId.toString),
       hadoopConf,
       metadata.version,
-      Some(currentBatchId))
+      Some(currentBatchId),
+      stateStoreWriter.replacesUncommittedOperatorMetadata)
     metadataWriter.write(metadata)
   }
 
@@ -634,7 +664,7 @@ class IncrementalExecution(
           stateWatermarkPredicates =
             StreamingSymmetricHashJoinHelper.getStateWatermarkPredicates(
               j.left.output, j.right.output, j.leftKeys, j.rightKeys, j.condition.full,
-              iwEviction, prevBatchLateEventsWm, j.evictionRules)
+              iwEviction, prevBatchLateEventsWm, j.evictionRules, j.watermarkReadsWindowEnd)
         )
     }
   }
@@ -864,6 +894,9 @@ class IncrementalExecution(
         val onStreamingPath = results.exists(_._2)
         val newPlan = p.withNewChildren(results.map(_._1))
         newPlan match {
+          case s: ShuffleExchangeExec if onStreamingPath && s.shuffleOrigin == ORDERED_LIMIT =>
+            // Left unpipelined: it needs a blocking read, and the allowlist rejects it.
+            (s, true)
           case s: ShuffleExchangeExec if onStreamingPath && !s.pipelined =>
             // A bare case-class copy does not carry the node's tags, which is where the logical
             // link lives, so copy them over the way the tree transforms do.

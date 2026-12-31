@@ -256,6 +256,11 @@ object UnsupportedOperationChecker extends Logging {
         val keepsRunning = "The query keeps running, as it restarted from a checkpoint written " +
           "before Spark checked for this. To fix it, change the query as described and start it " +
           "from a new checkpoint location."
+        // TODO(SPARK-63061): The advice follows the rules that the checkpoint restores, which can
+        //  give no cutoff through unix time functions or take conjuncts of any sign. For an input
+        //  that a new checkpoint would evict by the rules of this version, it asks for a change
+        //  that a new checkpoint alone makes. Fixing it needs a second set of rules here, for a
+        //  remedy that only changes the text of this warning.
         logWarning(log"${MDC(ANALYSIS_ERROR, e.message)} ${MDC(MESSAGE, keepsRunning)};\n" +
           log"${MDC(QUERY_PLAN, plan)}", e)
     }
@@ -1156,6 +1161,8 @@ object UnsupportedOperationChecker extends Logging {
           case e: AnalysisException if !failWhenDetected =>
             // The join's state stores its rows by the values of its keys, so a query changed as
             // the message says matches stored rows only from a new checkpoint.
+            // TODO(SPARK-63061): The advice follows the rules that the checkpoint restores, as
+            //  that of the join output watermark check does, see there.
             logWarning(log"${MDC(ANALYSIS_ERROR, e.message)} The query keeps running as in " +
               log"earlier versions. Changing the join as described changes how it stores and " +
               log"matches its state, so start the changed query from a new checkpoint.;\n" +
@@ -1198,10 +1205,11 @@ object UnsupportedOperationChecker extends Logging {
    *
    * TODO: [SPARK-62794] Decide the other forms of the other input's side of the equality, such as
    *  a column that the other input computes from its event time before the join.
-   * TODO: [SPARK-62002] [SPARK-62883] [SPARK-61990] The check still accepts, as earlier versions
-   *  did, joins whose eviction can lose matches or never output unmatched rows: an input without
-   *  its own watermark, whose state the other input's watermarked key evicts while its own later
-   *  rows are not filtered, or, without such a key, is never evicted; a key at the eviction
+   * TODO: [SPARK-62002] [SPARK-62883] The check still accepts, as earlier versions did, joins
+   *  whose eviction can lose matches or never output unmatched rows: an input without its own
+   *  watermark, whose state the other input's watermarked key evicts while its own later rows
+   *  are not filtered, or, without such a key and without a range condition that bounds it by
+   *  the other input's watermark, is never evicted; a key at the eviction
    *  ordinal that its own input's watermark does not bound, such as `lt - INTERVAL 10 SECONDS =
    *  rt`; and, without a watermarked key, a range condition on a column other than the
    *  watermarked one, which eviction does not compare.
@@ -1246,7 +1254,8 @@ object UnsupportedOperationChecker extends Logging {
         // As in checkForStreamStreamJoinWatermark, only whether a cutoff exists matters, and the
         // conf is the one that the run restores from the checkpoint. As there, every conjunct
         // counts: an outer join whose input only a conjunct that does not rise bounds fails at
-        // its first micro-batch, see StreamingSymmetricHashJoinExec.checkStateEviction.
+        // its first micro-batch when that input has a watermark of its own, and logs a warning
+        // when it has none, see StreamingSymmetricHashJoinExec.checkStateEviction.
         case None if StreamingJoinHelper.getStateValueWatermark(
             state.outputSet, other.outputSet, join.condition, Some(1000000),
             inexactTermsAsExact = false,

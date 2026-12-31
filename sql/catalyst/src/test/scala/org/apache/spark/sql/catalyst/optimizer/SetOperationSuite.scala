@@ -352,6 +352,29 @@ class SetOperationSuite extends PlanTest {
     comparePlans(unionOptimized2, unionCorrectAnswer2, false)
   }
 
+  test("SPARK-62903: CombineUnions keeps a streaming Union of a source below the user's Union") {
+    val left = testRelation.copy(isStreaming = true)
+    val right = testRelation2.copy(isStreaming = true)
+    // A streaming Union that a source returns in the plan of a micro-batch.
+    val sourceUnion = Union(left :: left :: Nil)
+    def userUnion(children: LogicalPlan*): Union = {
+      val union = Union(children)
+      union.setTagValue(PushDownLeftSemiAntiJoin.USER_STREAMING_UNION, true)
+      union
+    }
+    // The number of its children does not change the number of children of the user's Union.
+    comparePlans(Optimize.execute(userUnion(sourceUnion, right)),
+      userUnion(sourceUnion, right), false)
+    // A Union of the user's plan, and a batch Union, are flattened as before.
+    comparePlans(Optimize.execute(userUnion(userUnion(left, left), right)),
+      userUnion(left, left, right), false)
+    comparePlans(Optimize.execute(userUnion(Union(testRelation :: testRelation :: Nil), right)),
+      userUnion(testRelation, testRelation, right), false)
+    // Without the tag, the Unions are flattened as before.
+    comparePlans(Optimize.execute(Union(sourceUnion :: right :: Nil)),
+      Union(left :: left :: right :: Nil), false)
+  }
+
   test("SPARK-37915: combine unions if there is a project between them") {
     val relation1 = LocalRelation($"a".decimal(18, 1), $"b".int)
     val relation2 = LocalRelation($"a".decimal(18, 2), $"b".int)

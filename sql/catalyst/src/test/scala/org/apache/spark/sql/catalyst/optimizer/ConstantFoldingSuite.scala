@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Unresol
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
+import org.apache.spark.sql.catalyst.expressions.objects.{AssertNestedNotNull, Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -505,6 +505,126 @@ class ConstantFoldingSuite extends PlanTest {
         assert(failedToEvaluated.size == 1)
         comparePlans(query.analyze, optimized)
       }
+    }
+  }
+
+  test("SPARK-63364: Remove AssertNestedNotNull if the value cannot fail the check") {
+    val target = new StructType().add("a", IntegerType, nullable = false)
+    def optimize(e: Expression, target: DataType = target): Expression = {
+      val check = AssertNestedNotNull(e, target)
+      NullPropagation(testRelation.select(check.as("c"))).expressions.head.children.head
+    }
+    Seq(null, Row(1)).foreach { value =>
+      val literal = Literal.create(value, target.asNullable)
+      assert(optimize(literal) == Literal(literal.value, target))
+    }
+    val notNull = CreateNamedStruct(Seq(Literal("a"), Coalesce(Seq($"a".int, Literal(1)))))
+    assert(optimize(notNull) == notNull)
+    // The type of the value is stricter than the target.
+    val twoFields = target.add("b", IntegerType)
+    val stricter = CreateNamedStruct(notNull.children ++ Seq(Literal("b"), Literal(1)))
+    assert(optimize(stricter, twoFields) == stricter)
+
+    // A cast to the target is enough if it never returns NULL.
+    def castTo(fieldType: DataType, ansi: Boolean, value: Expression): (Cast, DataType) = {
+      val target = ArrayType(new StructType().add("a", fieldType, nullable = false))
+      val array = CreateArray(Seq(CreateNamedStruct(Seq(Literal("a"), value))))
+      Cast(array, target.asNullable, Some("UTC"), ansi) -> target
+    }
+    val notNullInt = Coalesce(Seq($"a".int, Literal(1)))
+    for (ansi <- Seq(true, false); fieldType <- Seq(IntegerType, LongType, StringType)) {
+      val (cast, target) = castTo(fieldType, ansi, notNullInt)
+      cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+      val optimized = optimize(cast, target)
+      assert(optimized == cast.copy(dataType = target))
+      assert(optimized.containsTag(Cast.BY_VARIABLE_ASSIGNMENT))
+    }
+    // These casts can return NULL for a value that is not NULL, some of them also in ANSI mode.
+    for {
+      ansi <- Seq(true, false)
+      (fieldType, value) <- Seq(
+        CalendarIntervalType -> Cast(notNullInt, StringType),
+        DecimalType(5, 2) -> Cast(notNullInt, DoubleType),
+        IntegerType -> Cast(notNullInt, StringType))
+    } {
+      val (cast, target) = castTo(fieldType, ansi, value)
+      assert(optimize(cast, target) == AssertNestedNotNull(cast, target))
+    }
+    // With a NOT NULL field, a TRY_CAST that fails returns NULL instead of the array.
+    val (ansiCast, longTarget) = castTo(LongType, ansi = true, notNullInt)
+    val tryCast = ansiCast.copy(evalMode = EvalMode.TRY)
+    assert(optimize(tryCast, longTarget) == AssertNestedNotNull(tryCast, longTarget))
+    // An ANSI cast to a type with a NOT NULL VARIANT field is invalid, unless the types are equal.
+    val variantTarget = new StructType()
+      .add("v", VariantType, nullable = false)
+      .add("a", LongType, nullable = false)
+    val variantStruct =
+      CreateNamedStruct(Seq(Literal("v"), Cast(Literal(1), VariantType), Literal("a"), notNullInt))
+    val variantCast = Cast(variantStruct, variantTarget.asNullable, Some("UTC"), ansiEnabled = true)
+    assert(optimize(variantCast, variantTarget) == AssertNestedNotNull(variantCast, variantTarget))
+    // A cast from VARIANT returns NULL for a missing key, also if a config allows the target.
+    Seq(true, false).foreach { allowed =>
+      withSQLConf(SQLConf.LEGACY_VARIANT_CAST_ALLOW_NON_NULLABLE_TARGET.key -> allowed.toString) {
+        val variant = AttributeReference("v", VariantType)()
+        val cast = Cast(variant, target.asNullable, Some("UTC"), ansiEnabled = true)
+        assert(cast.copy(dataType = target).checkInputDataTypes().isSuccess == allowed)
+        assert(optimize(cast) == AssertNestedNotNull(cast, target))
+      }
+    }
+
+    // These can fail, which must only happen at run time.
+    Seq(
+      Literal.create(Row(null), target.asNullable),
+      CreateNamedStruct(Seq(Literal("a"), testRelation.output.head))
+    ).foreach { e =>
+      assert(optimize(e) == AssertNestedNotNull(e, target))
+    }
+  }
+
+  test("SPARK-62181: Remove AssertNestedNotNull of an OBJECT, but keep its type") {
+    def objectType(dataType: DataType): SqlObjectType =
+      SqlObjectType(Array(StructField("a", dataType, nullable = false)))
+    val target = objectType(LongType)
+    def optimize(check: AssertNestedNotNull): Expression =
+      NullPropagation(testRelation.select(check.as("c"))).expressions.head.children.head
+    def castTo(target: SqlObjectType, value: Expression): Cast = {
+      val source = StructToObject(CreateNamedStruct(Seq(Literal("a"), value)), Seq(Metadata.empty))
+      val cast = Cast(source, target.asNullable, Some("UTC"), ansiEnabled = true)
+      cast.setTagValue(Cast.BY_VARIABLE_ASSIGNMENT, ())
+      cast
+    }
+    val notNullInt = Coalesce(Seq($"a".int, Literal(1)))
+    val cast = castTo(target, notNullInt)
+    val literal = Literal.create(Row(1L), target.asNullable)
+    // The type is nullable if the analyzer could not rule out a NULL.
+    Seq(false -> target, true -> target.asNullable).foreach { case (nestedNullable, dataType) =>
+      def check(child: Expression): AssertNestedNotNull =
+        AssertNestedNotNull(child, target, nestedNullable = Some(nestedNullable))
+      assert(check(cast).dataType == dataType)
+      assert(optimize(check(cast)) == cast.copy(dataType = dataType))
+      assert(optimize(check(literal)) == Literal(literal.value, dataType))
+    }
+    // These can fail, which must only happen at run time.
+    Seq(
+      AssertNestedNotNull(Literal.create(Row(null), target.asNullable), target),
+      AssertNestedNotNull(castTo(target, testRelation.output.head), target),
+      AssertNestedNotNull(
+        castTo(objectType(DecimalType(5, 2)), Cast(notNullInt, DoubleType)),
+        objectType(DecimalType(5, 2)))
+    ).foreach(check => assert(optimize(check) == check))
+
+    // A user CAST matches the attributes by name. Only by position, no conversion returns NULL.
+    val source = StructToObject(
+      CreateNamedStruct(Seq(Literal("a"), Cast(notNullInt, DoubleType), Literal("b"), notNullInt)),
+      Seq(Metadata.empty, Metadata.empty))
+    Seq((DecimalType(10, 0), DoubleType, false), (DoubleType, DecimalType(10, 0), true)).foreach {
+      case (a, b, redundant) =>
+        val reordered = SqlObjectType(Array(
+          StructField("b", b, nullable = false), StructField("a", a, nullable = false)))
+        val userCast = Cast(source, reordered.asNullable, Some("UTC"), ansiEnabled = true)
+        userCast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+        val check = AssertNestedNotNull(userCast, reordered)
+        assert(optimize(check) == (if (redundant) userCast.copy(dataType = reordered) else check))
     }
   }
 
