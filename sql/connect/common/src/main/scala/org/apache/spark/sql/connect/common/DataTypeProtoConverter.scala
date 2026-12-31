@@ -74,6 +74,7 @@ object DataTypeProtoConverter {
         }
         VectorDataType(toCatalystType(vector.getElementType), vector.getDimension)
       case proto.DataType.KindCase.STRUCT => toCatalystStructType(t.getStruct)
+      case proto.DataType.KindCase.OBJECT => toCatalystObjectType(t.getObject)
       case proto.DataType.KindCase.MAP => toCatalystMapType(t.getMap)
       case proto.DataType.KindCase.VARIANT => VariantType
 
@@ -138,8 +139,15 @@ object DataTypeProtoConverter {
     ArrayType(toCatalystType(t.getElementType), t.getContainsNull)
   }
 
-  private[common] def toCatalystStructType(t: proto.DataType.Struct): StructType = {
-    val fields = t.getFieldsList.asScala.toSeq.map { protoField =>
+  private[common] def toCatalystStructType(t: proto.DataType.Struct): StructType =
+    StructType(toCatalystStructFields(t.getFieldsList))
+
+  private def toCatalystObjectType(t: proto.DataType.Object): SqlObjectType =
+    SqlObjectType(toCatalystStructFields(t.getFieldsList))
+
+  private def toCatalystStructFields(
+      protoFields: java.util.List[proto.DataType.StructField]): Array[StructField] = {
+    protoFields.asScala.map { protoField =>
       val metadata = if (protoField.hasMetadata) {
         Metadata.fromJson(protoField.getMetadata)
       } else {
@@ -150,8 +158,7 @@ object DataTypeProtoConverter {
         dataType = toCatalystType(protoField.getDataType),
         nullable = protoField.getNullable,
         metadata = metadata)
-    }
-    StructType.apply(fields)
+    }.toArray
   }
 
   private def toCatalystMapType(t: proto.DataType.Map): MapType = {
@@ -319,36 +326,23 @@ object DataTypeProtoConverter {
             .build()
         }
 
-      case StructType(fields: Array[StructField]) =>
-        val protoFields = fields.toImmutableArraySeq.map {
-          case StructField(
-                name: String,
-                dataType: DataType,
-                nullable: Boolean,
-                metadata: Metadata) =>
-            if (metadata.equals(Metadata.empty)) {
-              proto.DataType.StructField
-                .newBuilder()
-                .setName(name)
-                .setDataType(toConnectProtoTypeInternal(dataType, bytesToBinary))
-                .setNullable(nullable)
-                .build()
-            } else {
-              proto.DataType.StructField
-                .newBuilder()
-                .setName(name)
-                .setDataType(toConnectProtoTypeInternal(dataType, bytesToBinary))
-                .setNullable(nullable)
-                .setMetadata(metadata.json)
-                .build()
-            }
-        }
+      case StructType(fields) =>
         proto.DataType
           .newBuilder()
           .setStruct(
             proto.DataType.Struct
               .newBuilder()
-              .addAllFields(protoFields.asJava)
+              .addAllFields(toConnectProtoStructFields(fields, bytesToBinary))
+              .build())
+          .build()
+
+      case SqlObjectType(fields) =>
+        proto.DataType
+          .newBuilder()
+          .setObject(
+            proto.DataType.Object
+              .newBuilder()
+              .addAllFields(toConnectProtoStructFields(fields, bytesToBinary))
               .build())
           .build()
 
@@ -433,5 +427,21 @@ object DataTypeProtoConverter {
           "CONNECT_INVALID_PLAN.DATA_TYPE_UNSUPPORTED_CATALYST_TO_PROTO",
           Map("typeName" -> t.typeName))
     }
+  }
+
+  private def toConnectProtoStructFields(
+      fields: Array[StructField],
+      bytesToBinary: Boolean): java.util.List[proto.DataType.StructField] = {
+    fields.toImmutableArraySeq.map { field =>
+      val builder = proto.DataType.StructField
+        .newBuilder()
+        .setName(field.name)
+        .setDataType(toConnectProtoTypeInternal(field.dataType, bytesToBinary))
+        .setNullable(field.nullable)
+      if (field.metadata != Metadata.empty) {
+        builder.setMetadata(field.metadata.json)
+      }
+      builder.build()
+    }.asJava
   }
 }

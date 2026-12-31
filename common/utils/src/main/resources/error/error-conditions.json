@@ -144,6 +144,12 @@
     ],
     "sqlState" : "22003"
   },
+  "ARROW_OBJECT_MARKER_ON_NON_STRUCT" : {
+    "message" : [
+      "The Arrow field <fieldName> is marked as an OBJECT, but its Arrow type is <arrowType> and not a struct."
+    ],
+    "sqlState" : "42000"
+  },
   "ARROW_SCHEMA_FIELD_COUNT_MISMATCH" : {
     "message" : [
       "Arrow schema mismatch: encoder has <encoderFieldCount> fields but Arrow data only has <arrowColumnCount> columns."
@@ -2320,6 +2326,21 @@
       "NULL_TYPE" : {
         "message" : [
           "Null typed values cannot be used as arguments of <functionName>."
+        ]
+      },
+      "OBJECT_ADD_FIELD_NOT_NULLABLE" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType> with ADD FIELDS, because the new attribute <attributeName> is NOT NULL. An attribute that ADD FIELDS adds is NULL, so it must be nullable. Remove NOT NULL from <attributeName>."
+        ]
+      },
+      "OBJECT_RENAME_DEGREE_MISMATCH" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType> with RENAME FIELDS, because the number of fields differs: <srcNum> and <targetNum>."
+        ]
+      },
+      "OBJECT_RENAME_NESTED_REORDER" : {
+        "message" : [
+          "cannot cast <srcType> to <targetType> with RENAME FIELDS, because the nested OBJECT <objectPath> only has the attribute names of its source in another order. It is ambiguous whether to match them by position or by name. Keep the order of the nested attributes in the cast with RENAME FIELDS, and reorder them by name with another CAST."
         ]
       },
       "PARAMETER_CONSTRAINT_VIOLATION" : {
@@ -6244,6 +6265,11 @@
       "ANALYZE_TABLE_UNEXPECTED_NOSCAN" : {
         "message" : [
           "ANALYZE TABLE(S) ... COMPUTE STATISTICS ... <ctx> must be either NOSCAN or empty."
+        ]
+      },
+      "CAST_MODIFIER_WITHOUT_OBJECT" : {
+        "message" : [
+          "<modifier> is only allowed in a cast to an OBJECT type, but the target type is <targetType>."
         ]
       },
       "COMMENT_ON_COLUMN_INCORRECT_IDENTIFIER" : {

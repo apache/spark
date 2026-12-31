@@ -343,6 +343,60 @@ SELECT TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
 SELECT TRY_CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>);
 SELECT TRY_CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
 SELECT TRY_CAST(object('a', true) AS OBJECT<a DATE>);
+-- ADD FIELDS: the attributes that the source does not have are NULL, also in nested OBJECTs.
+SELECT CAST(object('a', '1', 'b', 2) AS OBJECT<x STRING, b INT, y INT, A INT> ADD FIELDS);
+SELECT CAST(named_struct('a', '1', 'b', 2) AS OBJECT<x STRING, b INT, y INT, A INT> ADD FIELDS);
+SELECT CAST(object('o', named_struct('x', '3'), 'l', array(object('z', 4)))
+  AS OBJECT<l ARRAY<OBJECT<w INT, z INT>>, n INT, o OBJECT<y INT, x INT>> ADD FIELDS);
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT> ADD FIELDS);
+SELECT CAST(object() AS OBJECT<a INT> ADD FIELDS);
+SELECT CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<b INT, a INT> ADD FIELDS);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<c INT, b INT, a INT> ADD FIELDS);
+-- ASSERT ERROR: a source attribute is missing in the target, repeated, or has no cast.
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<a INT, c INT, d INT> ADD FIELDS);
+SELECT CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT, c INT> ADD FIELDS);
+SELECT CAST(object('a', true) AS OBJECT<a DATE, b INT> ADD FIELDS);
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<a INT> ADD FIELDS);
+-- ASSERT ERROR: a new attribute is NOT NULL.
+SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT NOT NULL> ADD FIELDS);
+SELECT TRY_CAST(object('l', array(object('a', 1)))
+  AS OBJECT<l ARRAY<OBJECT<a INT, b INT NOT NULL>>> ADD FIELDS);
+-- ASSERT ERROR: ADD FIELDS needs an OBJECT as the target, and an OBJECT or STRUCT as the source.
+SELECT CAST(object('a', 1) AS STRUCT<a: INT, b: INT> ADD FIELDS);
+SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT, b INT>> ADD FIELDS);
+SELECT CAST(parse_json('{"a":1}') AS OBJECT<a INT, b INT> ADD FIELDS);
+-- ASSERT ERROR: the attributes need a type, and `::` has no modifier.
+SELECT CAST(object('a', 1) AS OBJECT<a, b> ADD FIELDS);
+SELECT object('a', 1) :: OBJECT<a INT, b INT> ADD FIELDS;
+-- RENAME FIELDS: the attributes are matched by position, also in nested OBJECTs.
+SELECT CAST(object('a', '1', 'b', 2) AS OBJECT<x INT, y STRING> RENAME FIELDS);
+SELECT CAST(object('a', '1', 'b', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
+SELECT CAST(struct('1', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
+SELECT CAST(named_struct('a', '1', 'a', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
+SELECT CAST(object('o', named_struct('x', '3', 'y', 4), 'l', array(object('z', 5)))
+  AS OBJECT<l OBJECT<y INT, z INT>, o ARRAY<OBJECT<w INT>>> RENAME FIELDS);
+SELECT CAST(object() AS OBJECT<> RENAME FIELDS);
+SELECT CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<b INT> RENAME FIELDS);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<b INT, a INT> RENAME FIELDS);
+-- ASSERT ERROR: another number of attributes, also in a nested OBJECT.
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<x INT> RENAME FIELDS);
+SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT> RENAME FIELDS);
+SELECT TRY_CAST(object('l', array(object('a', 1))) AS OBJECT<l ARRAY<OBJECT<a INT, b INT>>>
+  RENAME FIELDS);
+-- ASSERT ERROR: a nested OBJECT has the same names in another order.
+SELECT CAST(object('k', 1, 'l', array(object('lat', 1.5D, 'lon', 2.5D)))
+  AS OBJECT<key BIGINT, l ARRAY<OBJECT<lon DOUBLE, lat DOUBLE>>> RENAME FIELDS);
+-- ASSERT ERROR: no cast of an attribute, or a NULL into a NOT NULL attribute.
+SELECT CAST(object('a', true) AS OBJECT<b DATE> RENAME FIELDS);
+SELECT CAST(object('a', CAST(NULL AS INT)) AS OBJECT<b INT NOT NULL> RENAME FIELDS);
+-- ASSERT ERROR: RENAME FIELDS needs an OBJECT as the target, and an OBJECT or STRUCT as the source.
+SELECT CAST(object('a', 1) AS STRUCT<b: INT> RENAME FIELDS);
+SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<b INT>> RENAME FIELDS);
+SELECT CAST(parse_json('{"a":1}') AS OBJECT<b INT> RENAME FIELDS);
+-- ASSERT ERROR: a CAST has at most one modifier, and `::` has none.
+SELECT CAST(object('a', 1) AS OBJECT<b INT, c INT> ADD FIELDS RENAME FIELDS);
+SELECT CAST(object('a', 1) AS OBJECT<b INT, c INT> RENAME FIELDS ADD FIELDS);
+SELECT object('a', 1) :: OBJECT<b INT> RENAME FIELDS;
 
 -- Optimizer nullability changes on one side of an OBJECT equality keep the plan valid.
 SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))
