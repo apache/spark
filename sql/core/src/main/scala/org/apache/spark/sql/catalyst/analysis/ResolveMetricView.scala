@@ -319,7 +319,9 @@ sealed trait MetricViewColumn {
   def exprId: ExprId
   def dataType: DataType
   def namedExpr: NamedExpression = {
-    Alias(UpCast(expr, dataType), name)(exprId = exprId)
+    val upCast = UpCast(expr, dataType)
+    upCast.setTagValue(Cast.BY_VIEW_SCHEMA, ())
+    Alias(upCast, name)(exprId = exprId)
   }
 }
 

@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   AttributeSet,
   Cast,
   CreateNamedStruct,
+  CreateSqlObject,
   Expression,
   NamedExpression
 }
@@ -66,7 +67,7 @@ import org.apache.spark.sql.types.{
   MetadataBuilder,
   NullType,
   StringType,
-  StructType,
+  StructLike,
   VarcharType
 }
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -176,7 +177,7 @@ object ViewResolution {
   }
 
   private def hasNestedCharVarcharMetadata(dt: DataType): Boolean = dt match {
-    case StructType(fields) =>
+    case StructLike(fields) =>
       fields.exists { f =>
         CharVarcharUtils.getRawTypeString(f.metadata).isDefined ||
           hasNestedCharVarcharMetadata(f.dataType)
@@ -227,7 +228,12 @@ object ViewResolution {
     }
     // The inner cast enforces the declared bound; the outer one keeps the view's STRING
     // representation, including field metadata and nullability for complex types.
-    alias.withNewChild(cast.copy(child = cast.copy(dataType = target)))
+    val toTarget = cast.copy(dataType = target)
+    val toStored = cast.copy(child = toTarget)
+    // The tags decide whether a cast from or to an OBJECT is valid.
+    toTarget.copyTagsFrom(cast)
+    toStored.copyTagsFrom(cast)
+    alias.withNewChild(toStored)
   }
 
   // Under `WITH SCHEMA BINDING`, `SessionCatalog` emitted `UpCast(col, StringType)` because the
@@ -239,7 +245,8 @@ object ViewResolution {
   private def canUpCastToBound(from: DataType, bound: DataType): Boolean = (from, bound) match {
     case (NullType, _) => true
     case (_: StringType, _: CharType | _: VarcharType) => true
-    case (StructType(fromFields), StructType(toFields)) =>
+    // The `UpCast` to the type with STRING has already compared the attribute names of an OBJECT.
+    case (StructLike(fromFields), StructLike(toFields)) =>
       fromFields.length == toFields.length &&
         fromFields.zip(toFields).forall { case (f1, f2) =>
           (!f1.nullable || f2.nullable) && canUpCastToBound(f1.dataType, f2.dataType)
@@ -285,6 +292,21 @@ object ViewResolution {
           a.explicitMetadata.isDefined && isReadSidePaddingExpr(expr, p.child.outputSet)
         case _ => false
       }
+    }
+
+    def valuesSatisfyBound(
+        values: Seq[Expression],
+        expected: DataType,
+        child: LogicalPlan,
+        cteDefs: Map[Long, LogicalPlan]): Boolean = expected match {
+      case StructLike(fields) if values.length == fields.length =>
+        values.zip(fields).forall { case (value, field) =>
+          !CharVarcharUtils.hasCharVarchar(field.dataType) || (value match {
+            case attr: Attribute => check(attr, field.dataType, child, cteDefs)
+            case _ => false
+          })
+        }
+      case _ => false
     }
 
     def check(
@@ -342,17 +364,10 @@ object ViewResolution {
                 CharVarcharUtils.hasCharVarchar(innerTarget) &&
                 DataType.equalsIgnoreNullability(expected, innerTarget) =>
             true
-          case Some(Alias(cns: CreateNamedStruct, _)) =>
-            expected match {
-              case StructType(fields) if cns.valExprs.length == fields.length =>
-                cns.valExprs.zip(fields).forall { case (valExpr, field) =>
-                  !CharVarcharUtils.hasCharVarchar(field.dataType) || (valExpr match {
-                    case attr: Attribute => check(attr, field.dataType, p.child, cteDefs)
-                    case _ => false
-                  })
-                }
-              case _ => false
-            }
+          case Some(Alias(struct: CreateNamedStruct, _)) =>
+            valuesSatisfyBound(struct.valExprs, expected, p.child, cteDefs)
+          case Some(Alias(obj: CreateSqlObject, _)) =>
+            valuesSatisfyBound(obj.valExprs, expected, p.child, cteDefs)
           case _ => false
         }
       case a: Aggregate =>
