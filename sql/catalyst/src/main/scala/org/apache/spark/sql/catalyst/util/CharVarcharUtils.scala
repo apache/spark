@@ -410,36 +410,56 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   // left alone.
   private def quoteRawFieldNames(dataType: => DataType, raw: String): String = {
     if (!raw.contains("struct<") && !raw.contains("object<")) return raw
-    respellRawType(dataType, raw, _.typeName, _.typeName, QuotingUtils.quoteIdentifier)
+    respellRawType(
+      dataType, raw, _.typeName, _.typeName, QuotingUtils.quoteIdentifier, (_, token) => token)
       .getOrElse(raw)
   }
 
   /**
    * Writes "struct" for each OBJECT in the type string `raw` of a column or field of type
-   * `dataType`. Returns None if `raw` does not describe `dataType`. See [[ObjectTypeEncoding]].
+   * `dataType`, and corrects the string types in it (see `currentStringType`). Returns None if
+   * `raw` does not match the structure of `dataType`, as `respellRawType` checks it. See
+   * [[ObjectTypeEncoding]].
    */
   private[util] def replaceObjectInRawType(dataType: DataType, raw: String): Option[String] =
-    respellRawType(dataType, raw, _.typeName, _ => "struct", identity[String])
+    respellRawType(
+      dataType, raw, _.typeName, _ => "struct", identity[String], currentStringType)
 
   /**
    * The inverse of [[replaceObjectInRawType]]. `dataType` has the OBJECTs. Also accepts a type
    * string that has them already.
    */
   private[util] def restoreObjectInRawType(dataType: DataType, raw: String): Option[String] =
-    respellRawType(dataType, raw, _ => "struct", _.typeName, identity[String])
-      .orElse(respellRawType(dataType, raw, _.typeName, _.typeName, identity[String]))
+    respellRawType(
+      dataType, raw, _ => "struct", _.typeName, identity[String], currentStringType)
+      .orElse(respellRawType(
+        dataType, raw, _.typeName, _.typeName, identity[String], currentStringType))
 
   /**
-   * Rewrites the type string `raw`, which is the `catalogString` of `dt` except for CHAR/VARCHAR.
-   * `from` and `to` give the name of a STRUCT or OBJECT type in `raw` and in the result, and
-   * `fieldName` rewrites the field names. Returns None for any other string.
+   * The type that a type string should have for `dt`, where it now has `token`. A CHAR or VARCHAR
+   * in the type is up to date. A STRING can stand for a CHAR or VARCHAR that only the type string
+   * declares.
+   */
+  private def currentStringType(dt: StringType, token: String): String = {
+    val declaresString = Seq("string", "char(", "varchar(").exists(token.startsWith)
+    if (hasCharVarchar(dt) || !declaresString) dt.catalogString else token
+  }
+
+  /**
+   * Rewrites the type string `raw`, which is the `catalogString` of `dt` except for the types at
+   * the positions of STRING, CHAR and VARCHAR: there, any text up to the next ',' or '>' is
+   * accepted, because the string can declare a CHAR or VARCHAR where `dt` has STRING. `from` and
+   * `to` give the name of a STRUCT or OBJECT type in `raw` and in the result, `fieldName` rewrites
+   * the field names, and `stringType` rewrites the text at the positions above. Returns None if
+   * the nesting, the field names or the other types of `raw` do not match `dt`.
    */
   private def respellRawType(
       dt: DataType,
       raw: String,
       from: DataType => String,
       to: DataType => String,
-      fieldName: String => String): Option[String] = {
+      fieldName: String => String,
+      stringType: (StringType, String) => String): Option[String] = {
     val result = new java.lang.StringBuilder(raw.length)
     var pos = 0
     def take(token: String, spelling: String): Boolean = {
@@ -460,11 +480,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       case ArrayType(et, _) => copy("array<") && visit(et) && copy(">")
       case MapType(kt, vt, _) => copy("map<") && visit(kt) && copy(",") && visit(vt) && copy(">")
       case u: UserDefinedType[_] => visit(u.sqlType)
-      case _: StringType =>
-        // The annotation can have CHAR(n) or VARCHAR(n) where the physical type is STRING.
+      case s: StringType =>
         val start = pos
         while (pos < raw.length && raw(pos) != ',' && raw(pos) != '>') pos += 1
-        result.append(raw, start, pos)
+        result.append(stringType(s, raw.substring(start, pos)))
         pos > start
       case other => copy(other.catalogString)
     }

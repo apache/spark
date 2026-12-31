@@ -22,6 +22,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding.{decode, encode, OBJECTS_METADATA_KEY}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, TableChange}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
@@ -157,6 +158,21 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
     val stored = checkRoundTrip(schema)
     val field = stored("s").dataType.asInstanceOf[StructType]("o")
     assert(CharVarcharUtils.getRawTypeString(field.metadata).contains("struct<a:char(3)>"))
+
+    // The same at any depth, for a field whose CHAR is only in the type string.
+    val fields = this.column("o OBJECT<a STRING>", "object<a:char(3)>")
+    def storedField(dataType: DataType)(find: DataType => DataType): StructField =
+      find(checkRoundTrip(new StructType().add("c", dataType)).head.dataType)
+        .asInstanceOf[StructType]("o")
+    Seq(
+      storedField(ArrayType(fields))(_.asInstanceOf[ArrayType].elementType),
+      storedField(MapType(IntegerType, fields))(_.asInstanceOf[MapType].valueType),
+      storedField(MapType(fields, IntegerType))(_.asInstanceOf[MapType].keyType),
+      storedField(SqlObjectType(fields.fields))(identity)
+    ).foreach { f =>
+      assert(f.dataType === schemaOf("o STRUCT<a: STRING>").head.dataType)
+      assert(CharVarcharUtils.getRawTypeString(f.metadata).contains("struct<a:char(3)>"))
+    }
   }
 
   test("SPARK-63482: the marker works with collations") {
@@ -287,15 +303,16 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
     checkRoundTrip(new StructType().add("c", unrelated))
   }
 
+  private def column(ddl: String, typeString: String): StructType = {
+    StructType(schemaOf(ddl).map(_.copy(metadata = new MetadataBuilder()
+      .putString("__CHAR_VARCHAR_TYPE_STRING", typeString).build())))
+  }
+
+  private def typeStringOf(schema: StructType): Option[String] =
+    CharVarcharUtils.getRawTypeString(schema.head.metadata)
+
   test("SPARK-63482: the type decides if the type string is out of date") {
     // After ALTER TABLE changes a nested field, a V2 catalog has the new type with the old string.
-    def column(ddl: String, typeString: String): StructType = {
-      StructType(schemaOf(ddl).map(_.copy(metadata = new MetadataBuilder()
-        .putString("__CHAR_VARCHAR_TYPE_STRING", typeString).build())))
-    }
-    def typeStringOf(schema: StructType): Option[String] =
-      CharVarcharUtils.getRawTypeString(schema.head.metadata)
-
     val before = "object<a:char(3),b:int>"
     Seq(
       "c OBJECT<a CHAR(3), b BIGINT>" -> Some("object<a:char(3),b:bigint>"),
@@ -323,5 +340,83 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
         }
       }
     }
+  }
+
+  test("SPARK-63482: a change of only a CHAR or VARCHAR makes the type string out of date") {
+    Seq(
+      ("c OBJECT<a VARCHAR(10), b INT>", "object<a:varchar(5),b:int>",
+        "object<a:varchar(10),b:int>"),
+      ("c OBJECT<a VARCHAR(5), b INT>", "object<a:char(3),b:int>", "object<a:varchar(5),b:int>"),
+      ("c OBJECT<a CHAR(3), b STRING>", "object<a:char(3),b:int>", "object<a:char(3),b:string>"),
+      ("c STRUCT<a: VARCHAR(9), o: OBJECT<b INT>>", "struct<a:string,o:object<b:int>>",
+        "struct<a:varchar(9),o:object<b:int>>")
+    ).foreach { case (ddl, before, expected) =>
+      withClue(s"$ddl: ") {
+        val stored = encode(column(ddl, before))
+        assert(typeStringOf(stored) === Some(expected.replace("object<", "struct<")))
+        assert(typeStringOf(decode(stored)) === Some(expected))
+        // The same change by a Spark version without the OBJECT type.
+        val changed = StructType(stored.map(c => c.copy(metadata = new MetadataBuilder()
+          .withMetadata(c.metadata)
+          .putString("__CHAR_VARCHAR_TYPE_STRING", before.replace("object<", "struct<"))
+          .build())))
+        assert(typeStringOf(decode(changed)) === Some(expected))
+      }
+    }
+  }
+
+  test("SPARK-63482: declarations that only the type string has are kept") {
+    // Readers replace CHAR and VARCHAR with STRING and keep the types in the type string.
+    val read = CharVarcharUtils.charVarcharSchema(
+      schemaOf("c STRUCT<a: CHAR(3), o: OBJECT<b CHAR(5)>>"), firstClassTypes = false)
+    assert(typeStringOf(checkRoundTrip(read)) === Some("struct<a:char(3),o:struct<b:char(5)>>"))
+
+    Seq(
+      ("c STRUCT<a: STRING, o: OBJECT<b INT>, n: INT>", "struct<a:char(3),o:object<b:int>>",
+        Some("struct<a:char(3),o:object<b:int>,n:int>")),
+      // The CHAR in the type is up to date, and the other one is only in the type string.
+      ("c STRUCT<a: STRING, o: OBJECT<b CHAR(5)>>", "struct<a:char(3),o:object<b:char(5)>>",
+        Some("struct<a:char(3),o:object<b:char(5)>>")),
+      ("c STRUCT<a: STRING, o: OBJECT<b CHAR(7)>, n: INT>", "struct<a:char(3),o:object<b:char(5)>>",
+        Some("struct<a:char(3),o:object<b:char(7)>,n:int>")),
+      ("c OBJECT<n INT, l ARRAY<OBJECT<a STRING>>, m MAP<STRING, STRING>>",
+        "object<l:array<object<a:char(3)>>,m:map<varchar(4),char(5)>>",
+        Some("object<n:int,l:array<object<a:char(3)>>,m:map<varchar(4),char(5)>>")),
+      // The field or its STRING is gone.
+      ("c OBJECT<x STRING, b INT>", "object<a:char(3),b:int>", None),
+      ("c OBJECT<a INT, b INT>", "object<a:char(3),b:int>", None),
+      ("c OBJECT<a STRING COLLATE UNICODE, n INT>", "object<a:char(3)>", None),
+      // This cannot be parsed without the type that it was written for.
+      ("c OBJECT<`a b` STRING, n INT>", "object<a b:char(3)>", None)
+    ).foreach { case (ddl, before, expected) =>
+      withClue(s"$ddl: ") {
+        val stored = encode(column(ddl, before))
+        assert(typeStringOf(stored) === expected.map(_.replace("object<", "struct<")))
+        assert(typeStringOf(decode(stored)) === expected)
+      }
+    }
+  }
+
+  test("SPARK-63482: a Spark version without the OBJECT type changes a nested field") {
+    val stored = encode(CharVarcharUtils.charVarcharSchema(
+      schemaOf("c OBJECT<a CHAR(3), b INT>"), firstClassTypes = true))
+    // Such a version has STRING instead of CHAR in the STRUCT.
+    val read = CharVarcharUtils.charVarcharSchema(stored, firstClassTypes = false)
+    assert(read.head.dataType === schemaOf("c STRUCT<a: STRING, b: INT>").head.dataType)
+    val changed = CatalogV2Util.applySchemaChanges(
+      read,
+      Seq(TableChange.updateColumnType(Array("c", "b"), LongType)),
+      tableProvider = None,
+      statementType = "ALTER TABLE")
+    val decoded = decode(changed)
+    assert(decoded.head.dataType === schemaOf("c OBJECT<a STRING, b BIGINT>").head.dataType)
+    assert(typeStringOf(decoded) === Some("object<a:char(3),b:bigint>"))
+  }
+
+  test("SPARK-63482: the type string of a column without OBJECT is not changed") {
+    // Reading a STRUCT column accepts such a string.
+    val schema = column("c STRUCT<a: STRING, b: BIGINT>", "struct<a:char(3),b:int>")
+    assert(encode(schema) === schema)
+    assert(decode(schema) === schema)
   }
 }
