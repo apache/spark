@@ -619,6 +619,45 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
     checkDatasetUnorderly(getTable(fullyQualifiedIdentifier("input_table")), 1L, 2L)
   }
 
+  test("SPARK-63327: full refresh clears a partitioned streaming table") {
+    spark.sql("CREATE TABLE src (id INT, day STRING) USING parquet")
+    spark.sql("INSERT INTO src VALUES (1, 'mon'), (2, 'tue')")
+
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "by_day",
+        query = Option(dfFlowFunc(spark.readStream.table("src"))),
+        partitionCols = Option(Seq("day"))
+      )
+    }
+    val graph = pipelineDef.toDataflowGraph
+    val byDay = fullyQualifiedIdentifier("by_day").toString
+
+    def runUpdate(fullRefresh: Boolean): Unit = {
+      val ctx = TestPipelineUpdateContext(
+        spark,
+        graph,
+        storageRoot,
+        fullRefreshTables = if (fullRefresh) AllTables else NoTables
+      )
+      ctx.pipelineExecution.runPipeline()
+      ctx.pipelineExecution.awaitCompletion()
+    }
+
+    runUpdate(fullRefresh = false)
+    checkAnswer(spark.read.table(byDay), Seq(Row(1, "mon"), Row(2, "tue")))
+
+    // The old rows must be gone and the new one must be read.
+    spark.sql("INSERT OVERWRITE src VALUES (3, 'tue')")
+    runUpdate(fullRefresh = true)
+    checkAnswer(spark.read.table(byDay), Seq(Row(3, "tue")))
+
+    // Later incremental updates still append.
+    spark.sql("INSERT INTO src VALUES (4, 'wed')")
+    runUpdate(fullRefresh = false)
+    checkAnswer(spark.read.table(byDay), Seq(Row(3, "tue"), Row(4, "wed")))
+  }
+
   test("two hop pipeline with partitioned graph") {
     val session = spark
     import session.implicits._
