@@ -56,7 +56,7 @@ SELECT * FROM (SELECT object('c', c) AS x, object('c', s) AS y, 1 AS p, 2L AS q 
   UNPIVOT ((o, n) FOR k IN ((x, p), (y, q)));
 -- ASSERT: OBJECT types that differ only in metadata can also be compared.
 SELECT arrays_overlap(array(object('c', c)), array(object('c', s))) FROM object_char;
--- ASSERT ERROR: a difference in nullability is still an error.
+-- ASSERT: OBJECT types that differ in nullability get a common type.
 SELECT array(object('c', c), object('c', 'x')) FROM object_char;
 DROP TABLE object_char;
 

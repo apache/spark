@@ -343,6 +343,60 @@ SELECT TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, c INT>);
 SELECT TRY_CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT>);
 SELECT TRY_CAST(object('a', 1, 'b', 2) AS STRUCT<a: INT>);
 SELECT TRY_CAST(object('a', true) AS OBJECT<a DATE>);
+-- ADD FIELDS: the attributes that the source does not have are NULL, also in nested OBJECTs.
+SELECT CAST(object('a', '1', 'b', 2) AS OBJECT<x STRING, b INT, y INT, A INT> ADD FIELDS);
+SELECT CAST(named_struct('a', '1', 'b', 2) AS OBJECT<x STRING, b INT, y INT, A INT> ADD FIELDS);
+SELECT CAST(object('o', named_struct('x', '3'), 'l', array(object('z', 4)))
+  AS OBJECT<l ARRAY<OBJECT<w INT, z INT>>, n INT, o OBJECT<y INT, x INT>> ADD FIELDS);
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<b INT, a INT> ADD FIELDS);
+SELECT CAST(object() AS OBJECT<a INT> ADD FIELDS);
+SELECT CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<b INT, a INT> ADD FIELDS);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<c INT, b INT, a INT> ADD FIELDS);
+-- ASSERT ERROR: a source attribute is missing in the target, repeated, or has no cast.
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<a INT, c INT, d INT> ADD FIELDS);
+SELECT CAST(named_struct('a', 1, 'a', 2) AS OBJECT<a INT, b INT, c INT> ADD FIELDS);
+SELECT CAST(object('a', true) AS OBJECT<a DATE, b INT> ADD FIELDS);
+SELECT TRY_CAST(object('a', 1, 'b', 2) AS OBJECT<a INT> ADD FIELDS);
+-- ASSERT ERROR: a new attribute is NOT NULL.
+SELECT CAST(object('a', 1) AS OBJECT<a INT, b INT NOT NULL> ADD FIELDS);
+SELECT TRY_CAST(object('l', array(object('a', 1)))
+  AS OBJECT<l ARRAY<OBJECT<a INT, b INT NOT NULL>>> ADD FIELDS);
+-- ASSERT ERROR: ADD FIELDS needs an OBJECT as the target, and an OBJECT or STRUCT as the source.
+SELECT CAST(object('a', 1) AS STRUCT<a: INT, b: INT> ADD FIELDS);
+SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<a INT, b INT>> ADD FIELDS);
+SELECT CAST(parse_json('{"a":1}') AS OBJECT<a INT, b INT> ADD FIELDS);
+-- ASSERT ERROR: the attributes need a type, and `::` has no modifier.
+SELECT CAST(object('a', 1) AS OBJECT<a, b> ADD FIELDS);
+SELECT object('a', 1) :: OBJECT<a INT, b INT> ADD FIELDS;
+-- RENAME FIELDS: the attributes are matched by position, also in nested OBJECTs.
+SELECT CAST(object('a', '1', 'b', 2) AS OBJECT<x INT, y STRING> RENAME FIELDS);
+SELECT CAST(object('a', '1', 'b', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
+SELECT CAST(struct('1', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
+SELECT CAST(named_struct('a', '1', 'a', 2) AS OBJECT<b INT, a STRING> RENAME FIELDS);
+SELECT CAST(object('o', named_struct('x', '3', 'y', 4), 'l', array(object('z', 5)))
+  AS OBJECT<l OBJECT<y INT, z INT>, o ARRAY<OBJECT<w INT>>> RENAME FIELDS);
+SELECT CAST(object() AS OBJECT<> RENAME FIELDS);
+SELECT CAST(CAST(NULL AS OBJECT<a STRING>) AS OBJECT<b INT> RENAME FIELDS);
+SELECT TRY_CAST(object('a', 'x', 'b', '2') AS OBJECT<b INT, a INT> RENAME FIELDS);
+-- ASSERT ERROR: another number of attributes, also in a nested OBJECT.
+SELECT CAST(object('a', 1, 'b', 2) AS OBJECT<x INT> RENAME FIELDS);
+SELECT CAST(named_struct('a', 1) AS OBJECT<a INT, b INT> RENAME FIELDS);
+SELECT TRY_CAST(object('l', array(object('a', 1))) AS OBJECT<l ARRAY<OBJECT<a INT, b INT>>>
+  RENAME FIELDS);
+-- ASSERT ERROR: a nested OBJECT has the same names in another order.
+SELECT CAST(object('k', 1, 'l', array(object('lat', 1.5D, 'lon', 2.5D)))
+  AS OBJECT<key BIGINT, l ARRAY<OBJECT<lon DOUBLE, lat DOUBLE>>> RENAME FIELDS);
+-- ASSERT ERROR: no cast of an attribute, or a NULL into a NOT NULL attribute.
+SELECT CAST(object('a', true) AS OBJECT<b DATE> RENAME FIELDS);
+SELECT CAST(object('a', CAST(NULL AS INT)) AS OBJECT<b INT NOT NULL> RENAME FIELDS);
+-- ASSERT ERROR: RENAME FIELDS needs an OBJECT as the target, and an OBJECT or STRUCT as the source.
+SELECT CAST(object('a', 1) AS STRUCT<b: INT> RENAME FIELDS);
+SELECT CAST(array(object('a', 1)) AS ARRAY<OBJECT<b INT>> RENAME FIELDS);
+SELECT CAST(parse_json('{"a":1}') AS OBJECT<b INT> RENAME FIELDS);
+-- ASSERT ERROR: a CAST has at most one modifier, and `::` has none.
+SELECT CAST(object('a', 1) AS OBJECT<b INT, c INT> ADD FIELDS RENAME FIELDS);
+SELECT CAST(object('a', 1) AS OBJECT<b INT, c INT> RENAME FIELDS ADD FIELDS);
+SELECT object('a', 1) :: OBJECT<b INT> RENAME FIELDS;
 
 -- Optimizer nullability changes on one side of an OBJECT equality keep the plan valid.
 SELECT object('a', r.id) = object('a', IF(l.id = 1, NULL, l.id))
@@ -407,6 +461,51 @@ SELECT object('a', 1) UNION ALL SELECT named_struct('a', 1);
 SET spark.sql.caseSensitive=true;
 -- ASSERT ERROR: the names differ in case.
 SELECT object('A', 1) UNION ALL SELECT object('a', 1);
+SET spark.sql.caseSensitive=false;
+
+-- Expressions with several values combine them attribute by attribute (SPARK-62177). lag and
+-- lead cast their default to the type of the input apart from nullability, and nullif keeps the
+-- type of its first argument.
+SELECT o, typeof(o) FROM (
+  SELECT IF(v = 1, object('a', v, 'b', 2L), object('a', 3L, 'b', NULL)) AS o FROM object_groups);
+SELECT CASE v WHEN 1 THEN object('a', v) WHEN 2 THEN NULL ELSE object('a', 1.5) END FROM object_groups;
+SELECT coalesce(object('a', 1), object('a', 2L)), nvl(NULL, object('a', NULL)),
+  nullif(object('a', 1), object('a', 1L)), nvl2(NULL, object('a', 1), object('a', 2.5));
+SELECT o, typeof(o) FROM VALUES (object('a', 1)), (object('a', 2L)), (object('a', NULL)), (NULL) AS t(o);
+SELECT array(object('a', 1), object('a', NULL), object('a', 2L)), map(1, object('a', 1), 2, object('a', 2L));
+SELECT map(object('a', 1), 'x', object('a', 2L), 'y');
+SELECT greatest(object('a', 1), object('a', 2L)), least(object('a', 1), object('a', 2L));
+SELECT object('a', v) IN (object('a', 1L), object('a', NULL)) FROM object_groups;
+SELECT object('a', v) IN (SELECT object('a', 1L)) FROM object_groups;
+SELECT lag(object('a', v), 1, object('a', 0L)) OVER (ORDER BY v) FROM object_groups;
+SELECT array_contains(array(object('a', 1)), object('a', 1L)),
+  array_position(array(object('a', 1)), object('a', 1L)),
+  array_append(array(object('a', 1)), object('a', NULL)),
+  array_insert(array(object('a', 1)), 1, object('a', 2L));
+SELECT concat(array(object('a', 1)), array(object('a', 2L))),
+  array_union(array(object('a', 1)), array(object('a', 1L), object('a', NULL))),
+  map_concat(map('k', object('a', 1)), map('l', object('a', 2L)));
+SELECT typeof(coalesce(array(object('a', 1)), array(object('a', 2L)))),
+  typeof(coalesce(named_struct('o', object('a', 1)), named_struct('o', object('a', 2L)))),
+  typeof(coalesce(object('o', object('a', 1)), object('o', object('a', 2L)))),
+  typeof(coalesce(object('A', 1), object('a', 2L)));
+-- count(DISTINCT) over an IF of two OBJECT values.
+SELECT count(DISTINCT IF(id > 1, object('a', id), object('a', 1L))) FROM range(4);
+-- The attribute is NOT NULL in only one of the values, or becomes it when the query is optimized.
+SELECT coalesce(object('a', v), object('a', length(o.s))) FROM object_groups WHERE v > 1;
+SELECT object('a', nullif(id, NULL)) FROM range(2);
+-- ASSERT ERROR: the names, order and number of the attributes must match.
+SELECT coalesce(object('a', 1), object('b', 1));
+SELECT IF(true, object('a', 1, 'b', 2), object('b', 2, 'a', 1));
+SELECT CASE WHEN true THEN object('a', 1) ELSE object('a', 1, 'b', 2) END;
+SELECT * FROM VALUES (object('a', 1)), (object('b', 1)) AS t(o);
+SELECT object('a', 1) IN (object('b', 1));
+SELECT array_append(array(object('a', 1)), object('b', 1));
+-- ASSERT ERROR: an OBJECT is not converted to a STRUCT.
+SELECT array(object('a', 1), named_struct('a', 1));
+SET spark.sql.caseSensitive=true;
+-- ASSERT ERROR: the names differ in case.
+SELECT coalesce(object('A', 1), object('a', 1));
 SET spark.sql.caseSensitive=false;
 
 -- PARTITION BY has the same groups as GROUP BY.
@@ -536,7 +635,7 @@ SELECT o.s = c
 SELECT arr[0].s = 'a', element_at(arr, 1).s = 'a', coalesce(arr[0], arr[0]).s = 'a'
   FROM (SELECT array(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE))) AS arr);
 
--- ASSERT ERROR: combining whole OBJECT values with different collations reports the operator mismatch.
+-- ASSERT: whole OBJECT values with different collations follow the precedence rules of STRING.
 SELECT coalesce(object('s', CAST('A' AS STRING COLLATE UTF8_LCASE)), object('s', 'x'));
 
 -- ASSERT: OBJECT casts to STRING like a STRUCT.
