@@ -20,13 +20,25 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeSet, Expression, Expr
 import org.apache.spark.sql.catalyst.plans.{AliasAwareOutputExpression, AliasAwareQueryOutputOrdering}
 import org.apache.spark.sql.catalyst.plans.physical.{KeyedPartitioning, Partitioning, PartitioningCollection, UnknownPartitioning}
 import org.apache.spark.sql.catalyst.trees.MultiTransform
+import org.apache.spark.sql.internal.SQLConf
+
+/**
+ * Reads the alias candidate limit from the preparation's [[PreparationConfSnapshot]], so that a
+ * copy rebuilt after the conf changed, such as one AQE makes when it creates query stages, projects
+ * the same partitioning and ordering as the node its parents were planned against.
+ */
+trait AliasAwareExecNode extends PreparationConfAware with AliasAwareOutputExpression {
+  override protected lazy val aliasCandidateLimit: Int =
+    preparationConf.map(_.aliasCandidateLimit)
+      .getOrElse(conf.getConf(SQLConf.EXPRESSION_PROJECTION_CANDIDATE_LIMIT))
+}
 
 /**
  * A trait that handles aliases in the `outputExpressions` to produce `outputPartitioning` that
  * satisfies distribution requirements.
  */
 trait PartitioningPreservingUnaryExecNode extends UnaryExecNode
-  with AliasAwareOutputExpression {
+  with AliasAwareExecNode {
   // A `lazy val` because the planner asks a node for its partitioning many times, and this body
   // projects every partitioning expression through the output aliases, and for a
   // `KeyedPartitioning` child also builds an `ExpressionSet` per key position and cross-products
@@ -188,4 +200,4 @@ trait PartitioningPreservingUnaryExecNode extends UnaryExecNode
 }
 
 trait OrderPreservingUnaryExecNode
-  extends UnaryExecNode with AliasAwareQueryOutputOrdering[SparkPlan]
+  extends UnaryExecNode with AliasAwareQueryOutputOrdering[SparkPlan] with AliasAwareExecNode

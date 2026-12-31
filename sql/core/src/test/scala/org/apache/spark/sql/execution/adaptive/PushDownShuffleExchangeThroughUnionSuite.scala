@@ -40,9 +40,9 @@ import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.functions.{BucketFunction, IntegerTruncateFunction, NonScalarBucketFunction}
 import org.apache.spark.sql.execution.{
-  FilterExec, InputAdapter, LocalLimitExec, ProjectExec, QueryExecution, ScalarSubquery, SortExec,
-  SparkPlan, SparkStrategy, StampUnionDecisions, SubqueryExec, UnaryExecNode, UnionConfSnapshot,
-  UnionExec, WholeStageCodegenExec}
+  FilterExec, InputAdapter, LocalLimitExec, PreparationConfSnapshot, ProjectExec, QueryExecution,
+  ScalarSubquery, SortExec, SparkPlan, SparkStrategy, StampUnionDecisions, SubqueryExec,
+  UnaryExecNode, UnionExec, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
 import org.apache.spark.sql.execution.exchange.{
@@ -141,7 +141,7 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
   }
 
   private def pushDown(plan: SparkPlan, required: Option[Distribution] = None): SparkPlan = {
-    val snapshot = UnionConfSnapshot(spark.sessionState.conf)
+    val snapshot = PreparationConfSnapshot(spark.sessionState.conf)
     PushDownShuffleExchangeThroughUnion(EnsureRequirements(
       requiredDistribution = required,
       pushDownShuffleThroughUnionEnabled = snapshot.outputPartitioning &&
@@ -1529,7 +1529,7 @@ class PushDownShuffleExchangeThroughUnionSuite extends QueryTest with SharedSpar
       assert(numShufflesOnUnion(pushDown(parentOf(UnionExec(children)))) === 0)
 
       val stamped = UnionExec(children)
-      new StampUnionDecisions(UnionConfSnapshot(spark.sessionState.conf)).apply(stamped)
+      new StampUnionDecisions(PreparationConfSnapshot(spark.sessionState.conf)).apply(stamped)
       assert(stamped.outputPartitioning.isInstanceOf[UnknownPartitioning])
       val parent = parentOf(stamped)
       val newPlan = pushDown(parent)

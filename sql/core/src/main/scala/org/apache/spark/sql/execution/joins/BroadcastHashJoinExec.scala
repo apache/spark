@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide, JoinSelectionHelper}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, Partitioning, PartitioningCollection, UnspecifiedDistribution}
-import org.apache.spark.sql.execution.{CodegenSupport, SparkPlan}
+import org.apache.spark.sql.execution.{CodegenSupport, PreparationConfAware, SparkPlan}
 import org.apache.spark.sql.execution.metric.SQLMetrics
 
 /**
@@ -47,7 +47,7 @@ case class BroadcastHashJoinExec private(
     right: SparkPlan,
     isNullAwareAntiJoin: Boolean = false,
     isSkewJoin: Boolean = false)
-  extends HashJoin {
+  extends HashJoin with PreparationConfAware {
 
   override def nodeName: String = {
     if (isSkewJoin) super.nodeName + "(skew=true)" else super.nodeName
@@ -74,9 +74,14 @@ case class BroadcastHashJoinExec private(
     }
   }
 
+  // From the preparation's snapshot, so that a copy rebuilt after the conf changed expands to the
+  // partitionings its parents were planned against.
+  private lazy val expandLimit: Int = preparationConf.map(_.broadcastHashJoinExpandLimit)
+    .getOrElse(conf.broadcastHashJoinOutputPartitioningExpandLimit)
+
   override lazy val outputPartitioning: Partitioning = {
     joinType match {
-      case _: InnerLike if conf.broadcastHashJoinOutputPartitioningExpandLimit > 0 =>
+      case _: InnerLike if expandLimit > 0 =>
         val expandedPartitioning = expandOutputPartitioning(streamedPlan.outputPartitioning)
         expandedPartitioning match {
           // We don't need to handle the empty case, since it could only occur if
@@ -120,7 +125,7 @@ case class BroadcastHashJoinExec private(
           case e: Expression if streamedKeyToBuildKeyMapping.contains(e.canonicalized) =>
             e +: streamedKeyToBuildKeyMapping(e.canonicalized)
         }.asInstanceOf[LazyList[Partitioning]]
-          .take(conf.broadcastHashJoinOutputPartitioningExpandLimit)
+          .take(expandLimit)
           // Materialize the bounded expansion into a strict `List` -- never an unforced `LazyList`,
           // which chained across nodes can overflow the stack when serialized or deeply traversed.
           // A `List` also lets the `case p :: Nil` in `outputPartitioning` unwrap a single-element
