@@ -198,23 +198,31 @@ class BinBySuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  // A parquet table, so that the optimizer cannot fold the input into one LocalRelation.
+  private def withMetricsTable(f: => Unit): Unit = withTable("metrics") {
+    sql("""CREATE TABLE metrics USING parquet AS SELECT * FROM VALUES
+      |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D)
+      |  AS t(ts_start, ts_end, value)""".stripMargin)
+    f
+  }
+
   test("BIN BY scales every copy of a DISTRIBUTE column that is read from a view") {
     withSQLConf(
         SQLConf.BIN_BY_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
         SQLConf.CASE_SENSITIVE.key -> "false") {
-      withTempView("metrics", "grouped_metrics") {
-        sql("""CREATE TEMP VIEW metrics AS SELECT * FROM VALUES
-          |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D)
-          |  AS t(ts_start, ts_end, value)""".stripMargin)
-        sql("CREATE TEMP VIEW grouped_metrics AS " +
-          "SELECT ts_start, ts_end, value FROM metrics GROUP BY ALL")
-        Seq("metrics", "grouped_metrics").foreach { view =>
-          val df = sql(s"""SELECT * FROM (SELECT ts_start, ts_end, value, VALUE FROM $view)
-            |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
-            |  DISTRIBUTE UNIFORM (value))""".stripMargin)
-          // The two bins share the value 100, and both columns are the same view column.
-          assert(thirdAndFourthColumn(df) == Seq(Seq(50.0, 50.0), Seq(50.0, 50.0)), view)
+      withMetricsTable {
+        withTempView("metrics_view", "grouped_metrics") {
+          sql("CREATE TEMP VIEW metrics_view AS SELECT * FROM metrics")
+          sql("CREATE TEMP VIEW grouped_metrics AS " +
+            "SELECT ts_start, ts_end, value FROM metrics GROUP BY ALL")
+          Seq("metrics_view", "grouped_metrics").foreach { view =>
+            val df = sql(s"""SELECT * FROM (SELECT ts_start, ts_end, value, VALUE FROM $view)
+              |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
+              |  DISTRIBUTE UNIFORM (value))""".stripMargin)
+            // The two bins share the value 100, and both columns are the same view column.
+            assert(thirdAndFourthColumn(df) == Seq(Seq(50.0, 50.0), Seq(50.0, 50.0)), view)
+          }
         }
       }
     }
@@ -224,13 +232,13 @@ class BinBySuite extends QueryTest with SharedSparkSession {
     withSQLConf(
         SQLConf.BIN_BY_ENABLED.key -> "true",
         SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
-      val metrics = sql("""SELECT * FROM VALUES
-        |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D)
-        |  AS t(ts_start, ts_end, value)""".stripMargin)
-      val value = metrics("value")
-      val df = metrics.select($"ts_start", $"ts_end", value, value.as("value"))
-        .binBy($"ts_start", $"ts_end", expr("INTERVAL '5' MINUTE"), Array(value))
-      assert(thirdAndFourthColumn(df) == Seq(Seq(50.0, 100.0), Seq(50.0, 100.0)))
+      withMetricsTable {
+        val metrics = spark.table("metrics")
+        val value = metrics("value")
+        val df = metrics.select($"ts_start", $"ts_end", value, value.as("value"))
+          .binBy($"ts_start", $"ts_end", expr("INTERVAL '5' MINUTE"), Array(value))
+        assert(thirdAndFourthColumn(df) == Seq(Seq(50.0, 100.0), Seq(50.0, 100.0)))
+      }
     }
   }
 

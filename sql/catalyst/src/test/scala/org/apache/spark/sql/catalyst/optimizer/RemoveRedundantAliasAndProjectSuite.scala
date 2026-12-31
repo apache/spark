@@ -709,24 +709,34 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
     val start = AttributeReference("ts_start", TimestampNTZType)()
     val end = AttributeReference("ts_end", TimestampNTZType)()
     val value = AttributeReference("value", DoubleType)()
-    // Two copies of one column, with one ExprId and two names.
-    val copy = Alias(value, "value")()
-    val upperCaseCopy = Alias(value, "VALUE")(exprId = copy.exprId)
-    val binBy = BinBy(
+    def binBy(projectList: Seq[NamedExpression], distributeColumn: Attribute): BinBy = BinBy(
       binWidthMicros = 300000000L,
       rangeStart = start,
       rangeEnd = end,
       originMicros = 0L,
-      distributeColumns = Seq(copy.toAttribute),
+      distributeColumns = Seq(distributeColumn),
       scaledDistributeColumns = Seq(AttributeReference("value", DoubleType)()),
       appendedAttributes = Seq(
         AttributeReference("bin_start", TimestampNTZType)(),
         AttributeReference("bin_end", TimestampNTZType)(),
         AttributeReference("bin_distribute_ratio", DoubleType)()),
-      child = Project(
-        Seq(start, end, copy, upperCaseCopy), LocalRelation(start, end, value)),
+      child = Project(projectList, LocalRelation(start, end, value)),
       timeZoneId = None)
-    val optimized = Optimize.execute(binBy)
-    assert(optimized.output.map(_.exprId) == binBy.output.map(_.exprId))
+    def checkAliasesKept(plan: BinBy, aliases: Seq[Alias]): Unit = {
+      val optimized = Optimize.execute(plan)
+      assert(optimized.output.map(_.exprId) == plan.output.map(_.exprId))
+      val optimizedAliases = optimized.collect { case p: Project => p.projectList }.flatten
+        .collect { case a: Alias => (a.name, a.exprId) }
+      assert(optimizedAliases == aliases.map(a => (a.name, a.exprId)))
+    }
+
+    // Two copies of one column, with one ExprId and two names.
+    val copy = Alias(value, "value")()
+    val upperCaseCopy = Alias(value, "VALUE")(exprId = copy.exprId)
+    checkAliasesKept(
+      binBy(Seq(start, end, copy, upperCaseCopy), copy.toAttribute), Seq(copy, upperCaseCopy))
+    // A new column with the name of the DISTRIBUTE column keeps its own ExprId.
+    val newColumn = Alias(value, "value")()
+    checkAliasesKept(binBy(Seq(start, end, value, newColumn), value), Seq(newColumn))
   }
 }
