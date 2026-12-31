@@ -23,7 +23,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, DefaultStringProducingExpression, Expression, Literal, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, AlterColumns, AlterColumnSpec, AlterViewAs, ColumnDefinition, CreateProcedure, CreateTable, CreateTableAsSelect, CreateTempView, CreateUserDefinedFunction, CreateView, LogicalPlan, QualifiedColType, ReplaceColumns, ReplaceTable, ReplaceTableAsSelect, TableSpec, V2CreateTablePlan}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.CurrentOrigin
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreeNodeTag}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.{areSameBaseType, isDefaultStringCharOrVarcharType, replaceDefaultStringCharAndVarcharTypes}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{SupportsNamespaces, TableCatalog}
@@ -37,6 +37,8 @@ import org.apache.spark.sql.types.{DataType, StringHelper, StringType}
  * that query can take various forms.
  */
 object ApplyDefaultCollation extends Rule[LogicalPlan] {
+  private val COLLATION_LOOKED_UP = TreeNodeTag[Boolean]("collationLookedUp")
+
   def apply(plan: LogicalPlan): LogicalPlan = {
     val preprocessedPlan = resolveDefaultCollation(pruneRedundantAlterColumnTypes(plan))
 
@@ -212,14 +214,19 @@ object ApplyDefaultCollation extends Rule[LogicalPlan] {
           newCreateUserDefinedFunction.copyTagsFrom(createUserDefinedFunction)
           newCreateUserDefinedFunction
 
+        // The tag records that the schema's collation was looked up, so a schema without a
+        // collation is not read again by the other runs of this step in the same analysis.
         case createProcedure @ CreateProcedure(
         ResolvedIdentifier(catalog: SupportsNamespaces, identifier),
-        _, _, _, _, collation, _, _, _, _) if collation.isEmpty =>
+        _, _, _, _, collation, _, _, _, _)
+          if collation.isEmpty &&
+            !createProcedure.getTagValue(COLLATION_LOOKED_UP).contains(true) =>
           val newCreateProcedure = CurrentOrigin.withOrigin(createProcedure.origin) {
             createProcedure.copy(
               collation = getCollationFromSchemaMetadata(catalog, identifier.namespace()))
           }
           newCreateProcedure.copyTagsFrom(createProcedure)
+          newCreateProcedure.setTagValue(COLLATION_LOOKED_UP, true)
           newCreateProcedure
 
         case other =>

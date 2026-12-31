@@ -2089,6 +2089,54 @@ abstract class SessionCatalogSuite extends AnalysisTest with Eventually {
     assert(catalog.getProcedure(ident).codeLiteral == "BEGIN SELECT 2; END")
   }
 
+  test("replacing a procedure with createIfMissing decides from one read of the name") {
+    class CountingCatalog extends InMemoryCatalog {
+      var reads = 0
+      override def getFunction(db: String, funcName: String): CatalogFunction = {
+        reads += 1
+        super.getFunction(db, funcName)
+      }
+    }
+    val external = new CountingCatalog
+    external.createDatabase(newDb("default"), ignoreIfExists = true)
+    val catalog = new SessionCatalog(external)
+    val ident = FunctionIdentifier("created_by_replace", Some("default"))
+    def procedure(body: String): StoredProcedureDefinition = StoredProcedureDefinition(
+      ident, None, body, None, None, Map.empty)
+    // A name that holds no routine gets the procedure from the one read that checked it.
+    catalog.replaceProcedure(procedure("BEGIN SELECT 1; END"), createIfMissing = true)
+    assert(external.reads == 1)
+    assert(catalog.getProcedure(ident).codeLiteral == "BEGIN SELECT 1; END")
+    // A procedure is replaced.
+    catalog.replaceProcedure(procedure("BEGIN SELECT 2; END"), createIfMissing = true)
+    assert(catalog.getProcedure(ident).codeLiteral == "BEGIN SELECT 2; END")
+    // A function that holds the name is a conflict.
+    external.createFunction("default",
+      CatalogFunction(FunctionIdentifier("held_by_function", Some("default")), "example.Fn", Nil))
+    checkError(
+      exception = intercept[AnalysisException] {
+        catalog.replaceProcedure(
+          procedure("BEGIN SELECT 3; END").copyWithNewName(
+            FunctionIdentifier("held_by_function", Some("default"))),
+          createIfMissing = true)
+      },
+      condition = "ROUTINE_KIND_CONFLICT",
+      parameters = Map(
+        "routineName" -> "`spark_catalog`.`default`.`held_by_function`",
+        "newRoutineType" -> "procedure",
+        "existingRoutineType" -> "function"))
+    // Without createIfMissing, a missing procedure and a function are not found.
+    Seq("missing_proc", "held_by_function").foreach { name =>
+      checkError(
+        exception = intercept[AnalysisException] {
+          catalog.replaceProcedure(procedure("BEGIN SELECT 4; END").copyWithNewName(
+            FunctionIdentifier(name, Some("default"))))
+        },
+        condition = "ROUTINE_NOT_FOUND",
+        parameters = Map("routineName" -> s"`spark_catalog`.`default`.`$name`"))
+    }
+  }
+
   test("listProcedures returns the procedures that getProcedure returns") {
     withEmptyCatalog { catalog =>
       val ident = FunctionIdentifier("listed", Some("default"))

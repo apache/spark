@@ -21,10 +21,11 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.{CurrentUserContext, FunctionIdentifier}
 import org.apache.spark.sql.catalyst.catalog.{LanguageSQL, RoutineLanguage, SQLFunction, StoredProcedureDefinition}
-import org.apache.spark.sql.catalyst.expressions.{Literal, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, Literal, SubqueryExpression}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.replaceDefaultStringCharAndVarcharTypes
-import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns
+import org.apache.spark.sql.catalyst.util.{ResolveDefaultColumns, TypeUtils}
 import org.apache.spark.sql.connector.catalog.SupportsNamespaces
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.CreateUserDefinedFunctionCommand._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
@@ -60,6 +61,9 @@ case class CreateProcedureCommand(
     }
     finalParamSchema.foreach { schema =>
       checkParameterNameDuplication(schema, state.conf, name)
+      // As for CREATE FUNCTION, a FILE in the signature of a routine is a plain FILE.
+      TypeUtils.checkNoQualifierInRoutineSignature(
+        schema.map(_.dataType), QueryCompilationErrors.toSQLId(name.nameParts))
       checkDefaultsTrailing(schema, name)
       schema.fields.foreach { field =>
         field.getDefault().foreach { text =>
@@ -74,9 +78,10 @@ case class CreateProcedureCommand(
           // of the rule instead of at every call.
           val folded = ResolveDefaultColumns.analyze(
             field.name, field.dataType, text, "CREATE PROCEDURE")
-          // The parser rejects only the literal NULL as the default of a NOT NULL parameter.
-          if (!field.nullable && folded.isInstanceOf[Literal] &&
-              folded.asInstanceOf[Literal].value == null) {
+          // The parser rejects only the literal NULL as the default of a NOT NULL parameter. The
+          // rule returns a NULL default as a NULL literal, or as a cast of one to the type of the
+          // parameter, and a cast maps NULL to NULL.
+          if (!field.nullable && StoredProcedureUtils.isNullDefault(folded)) {
             throw new AnalysisException(
               "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT",
               Map("parameterName" -> field.name))
@@ -99,17 +104,12 @@ case class CreateProcedureCommand(
 
     if (replace) {
       assert(!ignoreIfExists)
-      // The session catalog decides whether the procedure exists: it fails with
-      // ROUTINE_NOT_FOUND, before it changes anything, for a name that holds no procedure.
-      // A definition that is too large to store leaves the old one in place. A failure after the
-      // old one was dropped puts it back only on a best-effort basis, as the documentation of
+      // The session catalog creates the procedure when nothing holds the name, fails with
+      // ROUTINE_KIND_CONFLICT when a function holds it, and otherwise replaces it. A definition
+      // that is too large to store leaves the old one in place. A failure after the old one was
+      // dropped puts it back only on a best-effort basis, as the documentation of
       // replaceProcedure says, so the name can then hold what another session created, or nothing.
-      try {
-        catalog.replaceProcedure(procedure)
-      } catch {
-        case e: AnalysisException if e.getCondition == "ROUTINE_NOT_FOUND" =>
-          catalog.createProcedure(procedure, ignoreIfExists)
-      }
+      catalog.replaceProcedure(procedure, createIfMissing = true)
     } else {
       // SessionCatalog.createProcedure rejects cross-kind name collisions.
       catalog.createProcedure(procedure, ignoreIfExists)
@@ -129,6 +129,13 @@ case class DropProcedureCommand(name: FunctionIdentifier, ifExists: Boolean)
 }
 
 object StoredProcedureUtils {
+  /** Whether the default that `ResolveDefaultColumns.analyze` returned is NULL. */
+  def isNullDefault(expr: Expression): Boolean = expr match {
+    case Literal(null, _) => true
+    case c: Cast => isNullDefault(c.child)
+    case _ => false
+  }
+
   /**
    * Fails when the SQL stored procedure flag is off. The parser checks it too, but a script can
    * turn the flag off after it was parsed, so the commands check it again when they run.

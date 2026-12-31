@@ -309,24 +309,63 @@ class SQLStoredProcedureSuite extends QueryTest with SharedSparkSession {
   }
 
   test("a NOT NULL parameter cannot have a default that folds to NULL") {
-    Seq("CAST(NULL AS INT)", "NULLIF(1, 1)").foreach { default =>
-      checkError(
-        exception = intercept[AnalysisException] {
-          sql(s"CREATE PROCEDURE not_null_proc(x INT NOT NULL DEFAULT $default) " +
-            "BEGIN SELECT x; END")
-        },
-        condition = "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT",
-        parameters = Map("parameterName" -> "x"))
-      assert(!spark.sessionState.catalog.procedureExists(
-        FunctionIdentifier("not_null_proc", Some("default"))), default)
+    // The rule returns a NULL of another type under a cast to the type of the parameter.
+    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+      Seq("x INT NOT NULL DEFAULT CAST(NULL AS INT)", "x INT NOT NULL DEFAULT NULLIF(1, 1)",
+        "x BIGINT NOT NULL DEFAULT CAST(NULL AS INT)",
+        "x INT NOT NULL DEFAULT coalesce(NULL, NULL)",
+        "x STRING NOT NULL DEFAULT CAST(NULL AS STRING)").foreach { param =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"CREATE PROCEDURE not_null_proc($param) DEFAULT COLLATION UNICODE " +
+              "BEGIN SELECT x; END")
+          },
+          condition = "PROCEDURE_CREATION_PARAMETER_NOT_NULL_DEFAULT",
+          parameters = Map("parameterName" -> "x"))
+        assert(!spark.sessionState.catalog.procedureExists(
+          FunctionIdentifier("not_null_proc", Some("default"))), param)
+      }
     }
     try {
-      sql("CREATE PROCEDURE not_null_proc(x INT NOT NULL DEFAULT 1, " +
-        "y INT DEFAULT CAST(NULL AS INT)) BEGIN SELECT x; END")
+      sql("CREATE PROCEDURE not_null_proc(x BIGINT NOT NULL DEFAULT 1, " +
+        "y BIGINT DEFAULT CAST(NULL AS INT)) BEGIN SELECT x; END")
       assert(spark.sessionState.catalog.procedureExists(
         FunctionIdentifier("not_null_proc", Some("default"))))
     } finally {
       sql("DROP PROCEDURE IF EXISTS not_null_proc")
+    }
+  }
+
+  test("a FILE in the signature of a procedure is a plain FILE") {
+    withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> "true") {
+      Seq("a FILE EXTERNAL", "a ARRAY<FILE EXTERNAL>").foreach { param =>
+        assert(intercept[AnalysisException] {
+          sql(s"CREATE PROCEDURE file_proc($param) BEGIN SELECT 1; END")
+        }.getCondition == "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_QUALIFIER", param)
+        assert(!spark.sessionState.catalog.procedureExists(
+          FunctionIdentifier("file_proc", Some("default"))), param)
+      }
+      try {
+        sql("CREATE PROCEDURE file_proc(a FILE) BEGIN SELECT 1; END")
+        assert(spark.sessionState.catalog.procedureExists(
+          FunctionIdentifier("file_proc", Some("default"))))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS file_proc")
+      }
+    }
+  }
+
+  test("analysis reads the metadata of the schema once for a schema without a collation") {
+    withSQLConf(
+        "spark.sql.catalog.count_ns_cat" -> classOf[NamespaceReadsCountingCatalog].getName,
+        SQLConf.SCHEMA_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+      sql("CREATE NAMESPACE count_ns_cat.ns")
+      NamespaceReadsCountingCatalog.reads.set(0)
+      // The statement fails on a catalog that is not the session catalog, after its analysis.
+      assert(intercept[AnalysisException] {
+        sql("CREATE PROCEDURE count_ns_cat.ns.p() BEGIN SELECT 1; END")
+      }.getCondition == "UNSUPPORTED_PROCEDURE_CATALOG")
+      assert(NamespaceReadsCountingCatalog.reads.get == 1)
     }
   }
 
@@ -455,4 +494,16 @@ class SQLStoredProcedureSuite extends QueryTest with SharedSparkSession {
       }
     }
   }
+}
+
+/** A catalog that counts the reads of the metadata of its namespaces. */
+class NamespaceReadsCountingCatalog extends InMemoryTableCatalog {
+  override def loadNamespaceMetadata(namespace: Array[String]): java.util.Map[String, String] = {
+    NamespaceReadsCountingCatalog.reads.incrementAndGet()
+    super.loadNamespaceMetadata(namespace)
+  }
+}
+
+object NamespaceReadsCountingCatalog {
+  val reads = new java.util.concurrent.atomic.AtomicInteger(0)
 }
