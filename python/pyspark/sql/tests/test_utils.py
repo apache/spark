@@ -1733,6 +1733,80 @@ class UtilsTestsMixin:
 
         assertDataFrameEqual(df1, df2, ignoreColumnType=True)
 
+    def test_dataframe_ignore_column_type_same_types(self):
+        # SPARK-63502: columns that have the same type should be compared as they are
+        df = self.spark.sql(
+            """
+            SELECT 'Anna' AS string, 3000000000 AS bigint, 1.5D AS double, true AS boolean,
+              DATE'2024-01-01' AS date, TIMESTAMP'2024-01-01 12:00:00' AS timestamp,
+              X'CAFE' AS binary, ARRAY(1, 2) AS array, MAP('a', 1) AS map,
+              NAMED_STRUCT('a', 1) AS struct, CAST(NULL AS DATE) AS null_date
+            """
+        )
+        assertDataFrameEqual(df, df, ignoreColumnType=True)
+        assertDataFrameEqual(df, df.collect(), ignoreColumnType=True)
+
+        for data_type, value1, value2 in [
+            ("STRING", "007", "7"),
+            ("STRING", "1.0", "1"),
+            ("DOUBLE", 100000000.5, 100000000.0),
+            ("BIGINT", 9007199254740993, 9007199254740992),
+            ("ARRAY<INT>", [1, 2], [1, 3]),
+        ]:
+            with self.subTest(data_type=data_type, value1=value1, value2=value2):
+                df1 = self.spark.createDataFrame([(value1,)], f"value {data_type}")
+                df2 = self.spark.createDataFrame([(value2,)], f"value {data_type}")
+                with self.assertRaises(PySparkAssertionError) as pe:
+                    assertDataFrameEqual(df1, df2, ignoreColumnType=True, rtol=0, atol=0)
+                self.assertEqual(pe.exception.getCondition(), "DIFFERENT_ROWS")
+
+        # The tolerance applies, also if the nullability of the array elements is different.
+        df1 = self.spark.sql("SELECT 0.1D AS a, ARRAY(0.1D) AS b")
+        df2 = self.spark.createDataFrame([(0.1000001, [0.1000001])], "a DOUBLE, b ARRAY<DOUBLE>")
+        assertDataFrameEqual(df1, df2, ignoreColumnType=True)
+        with self.assertRaises(PySparkAssertionError):
+            assertDataFrameEqual(df1, df2, ignoreColumnType=True, rtol=0, atol=0)
+
+    def test_dataframe_ignore_column_type_different_types(self):
+        # SPARK-63502: only columns that have different types should be converted
+        for expr1, expr2 in [
+            ("1000", "1000L"),
+            ("1000", "1000.0D"),
+            ("1000", "1000.00BD"),
+            ("1000", "'1000'"),
+            ("1000", "'1000.0'"),
+            ("1000.0D", "'1000'"),
+            ("CAST(0.1 AS FLOAT)", "0.1D"),
+            ("3000000000L", "'3000000000'"),
+            ("1", "true"),
+            ("DATE'2024-01-01'", "'2024-01-01'"),
+            ("ARRAY(1, 2)", "ARRAY(1L, 2L)"),
+            ("CAST(NULL AS INT)", "CAST(NULL AS STRING)"),
+        ]:
+            with self.subTest(expr1=expr1, expr2=expr2):
+                df1 = self.spark.sql(f"SELECT 'Anna' AS name, {expr1} AS value")
+                df2 = self.spark.sql(f"SELECT 'Anna' AS name, {expr2} AS value")
+                with self.assertRaises(PySparkAssertionError) as pe:
+                    assertDataFrameEqual(df1, df2)
+                self.assertEqual(pe.exception.getCondition(), "DIFFERENT_SCHEMA")
+                assertDataFrameEqual(df1, df2, ignoreColumnType=True)
+                assertDataFrameEqual(df2, df1, ignoreColumnType=True)
+
+        for expr1, expr2 in [
+            ("1000", "1001L"),
+            ("16777217", "16777216.0D"),
+            ("100000000.5D", "'100000000'"),
+            ("1", "'Anna'"),
+            ("1", "CAST(NULL AS STRING)"),
+            ("1", "false"),
+        ]:
+            with self.subTest(expr1=expr1, expr2=expr2):
+                df1 = self.spark.sql(f"SELECT {expr1} AS value")
+                df2 = self.spark.sql(f"SELECT {expr2} AS value")
+                with self.assertRaises(PySparkAssertionError) as pe:
+                    assertDataFrameEqual(df1, df2, ignoreColumnType=True)
+                self.assertEqual(pe.exception.getCondition(), "DIFFERENT_ROWS")
+
     def test_dataframe_max_errors(self):
         df1 = self.spark.createDataFrame([(1, "a"), (2, "b"), (3, "c"), (4, "d")], ["id", "value"])
         df2 = self.spark.createDataFrame([(1, "a"), (2, "z"), (3, "x"), (4, "y")], ["id", "value"])
