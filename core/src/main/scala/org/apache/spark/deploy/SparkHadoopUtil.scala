@@ -36,7 +36,7 @@ import org.apache.hadoop.security.{Credentials, UserGroupInformation}
 import org.apache.hadoop.security.token.{Token, TokenIdentifier}
 import org.apache.hadoop.security.token.delegation.AbstractDelegationTokenIdentifier
 
-import org.apache.spark.{ReadOnlySparkConf, SparkConf, SparkException}
+import org.apache.spark.{ReadOnlySparkConf, SparkConf, SparkException, TaskContext}
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.internal.config.BUFFER_SIZE
 import org.apache.spark.util.ArrayImplicits._
@@ -170,19 +170,27 @@ private[spark] class SparkHadoopUtil extends Logging {
     val baselineThreadId = Thread.currentThread().threadId
     val initialStats = SparkHadoopUtil.refreshFileSystemStatistics()
     val baselineBytesRead = SparkHadoopUtil.sumThreadBytesRead(initialStats)
+    // Only use the cached single-thread fast path when created on the task thread, which also
+    // runs the task completion listener with refreshFileSystemStatistics(). Helper threads
+    // (such as PipedRDD stdin writer or a writer behind a lazy CoalescedRDD) may stop early
+    // without a final update on that thread, so they use the locked path that refreshes
+    // statistics on every call.
+    val startsMultiThreaded = !TaskContext.isOnTaskThread
 
     /**
      * This function may be called in both spawned child threads and parent task thread (in
-     * PythonRDD), where Hadoop FileSystem tracks statistics in thread locals. Read from the
-     * shared monotonically updated FileSystem.Statistics snapshot and refresh on the first call
-     * and periodically thereafter to avoid FileSystem.getAllStatistics() lock contention.
+     * PythonRDD), where Hadoop FileSystem tracks statistics in thread locals. On the single-thread
+     * task fast path, read from the shared monotonically updated FileSystem.Statistics snapshot
+     * and refresh on the first call and periodically thereafter to avoid
+     * FileSystem.getAllStatistics() lock contention. On the multi-threaded path, refresh on every
+     * call because a helper thread may stop early before EOF and its thread-local statistics for
+     * newly registered FileSystems cannot be read from the task thread at completion.
      */
     new (() => Long) {
       private val lock = new Object
-      @volatile private var multiThreaded: Boolean = false
+      @volatile private var multiThreaded: Boolean = startsMultiThreaded
       @volatile private var lastBaselineThreadBytes: Long = Long.MinValue
       private var singleThreadCalls: Int = 0
-      private var multiThreadCalls: Int = 0
       private var threadIds: Array[Long] = _
       private var threadBytes: Array[Long] = _
       private var numThreads: Int = 0
@@ -247,10 +255,7 @@ private[spark] class SparkHadoopUtil extends Logging {
               recordAndSum(baselineThreadId, prev - baselineBytesRead)
             }
           }
-          multiThreadCalls += 1
-          val shouldRefresh = multiThreadCalls == 1 ||
-            (multiThreadCalls & SparkHadoopUtil.REFRESH_STATISTICS_INTERVAL_MASK) == 0
-          val bytes = readBytes(shouldRefresh)
+          val bytes = readBytes(shouldRefresh = true)
           val adjusted = if (tid == baselineThreadId) bytes - baselineBytesRead else bytes
           recordAndSum(tid, adjusted)
         }
@@ -500,8 +505,9 @@ private[spark] object SparkHadoopUtil extends Logging {
 
   /**
    * Refreshes the monotonically growing cache of Hadoop FileSystem.Statistics.
-   * Callers may invoke this at lifecycle boundaries (such as partition exhaustion or close)
-   * so any FileSystem class registered mid-task is included in final input metrics.
+   * Callers invoke this at lifecycle boundaries (such as partition exhaustion or close) so any
+   * FileSystem class registered mid-task is included when the calling thread reads its final
+   * input metrics on the single-thread fast path.
    */
   private[spark] def refreshFileSystemStatistics(): Array[FileSystem.Statistics] = {
     val fresh = FileSystem.getAllStatistics.toArray(EMPTY_STATISTICS)

@@ -21,13 +21,17 @@ import java.io._
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
 
+import scala.collection.mutable.ArrayBuffer
+
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{BlockLocation, FileStatus, Path, RawLocalFileSystem}
 import org.apache.hadoop.mapreduce.Job
 
 import org.apache.spark.SparkException
+import org.apache.spark.deploy.SparkHadoopUtilSuite
 import org.apache.spark.internal.config
 import org.apache.spark.paths.SparkPath.{fromUrlString => sp}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.{execution, DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.BucketSpec
@@ -41,7 +45,7 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, LongType, StructField, StructType}
-import org.apache.spark.util.Utils
+import org.apache.spark.util.{ThreadUtils, Utils}
 
 class FileSourceStrategySuite extends SharedSparkSession {
   import testImplicits._
@@ -302,6 +306,106 @@ class FileSourceStrategySuite extends SharedSparkSession {
     assertResult(Set("host0", "host1", "host2")) {
       fakeRDD.preferredLocations(partition).toSet
     }
+  }
+
+  test("FileScanRDD input metrics capture FileSystem registered after first periodic sample") {
+    def runAndCaptureBytesRead(job: => Unit): Long = {
+      val taskBytes = new ArrayBuffer[Long]()
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+      val listener = new SparkListener {
+        override def onTaskEnd(taskEnd: SparkListenerTaskEnd): Unit = {
+          taskBytes += taskEnd.taskMetrics.inputMetrics.bytesRead
+        }
+      }
+      spark.sparkContext.addSparkListener(listener)
+      try {
+        job
+        spark.sparkContext.listenerBus.waitUntilEmpty()
+      } finally {
+        spark.sparkContext.removeSparkListener(listener)
+      }
+      taskBytes.sum
+    }
+
+    val partition = FilePartition(0, Array(
+      PartitionedFile(InternalRow.empty, sp("fakePath0"), 0, 10)))
+    val expectedBytes = 512L
+    val rdd = new FileScanRDD(
+      spark,
+      (_: PartitionedFile) => new Iterator[InternalRow] {
+        private var idx = 0
+        override def hasNext: Boolean = idx < 5
+        override def next(): InternalRow = {
+          // Record 0 triggers the first periodic update (0 % 1000 == 0);
+          // record 1 registers a fresh FileSystem after that first sample.
+          if (idx == 1) {
+            SparkHadoopUtilSuite.registerFreshFileSystemStatistics("filescanlate")
+              .incrementBytesRead(expectedBytes)
+          }
+          idx += 1
+          InternalRow.empty
+        }
+      },
+      Seq(partition),
+      StructType(Seq.empty))
+
+    assert(runAndCaptureBytesRead(rdd.count()) === expectedBytes)
+    assert(runAndCaptureBytesRead(rdd.map(_ => 1).take(2)) === expectedBytes)
+
+    // Helper thread consuming < 1000 rows to EOF relies on FileScanRDD's EOF refresh branch.
+    val helperEofBytes = runAndCaptureBytesRead {
+      rdd.mapPartitions { iter =>
+        val buf = new ArrayBuffer[Int]()
+        ThreadUtils.runInNewThread("fileScanHelperEof", false) {
+          iter.foreach(_ => buf.append(1))
+        }
+        buf.iterator
+      }.count()
+    }
+    assert(helperEofBytes === expectedBytes)
+
+    // Coalesced 2-partition scan: partition 0 on task thread (512L) + partition 1 on helper
+    // thread (256L). At completion, LIFO close() runs partition 1 then partition 0; the monotonic
+    // guard must prevent partition 0's close() from overwriting 768L back down to 512L.
+    val p0 = FilePartition(0, Array(PartitionedFile(InternalRow.empty, sp("fakePath0"), 0, 10)))
+    val p1 = FilePartition(1, Array(PartitionedFile(InternalRow.empty, sp("fakePath1"), 0, 10)))
+    val p1Bytes = 256L
+    val coalescedRdd = new FileScanRDD(
+      spark,
+      (file: PartitionedFile) => new Iterator[InternalRow] {
+        private var idx = 0
+        override def hasNext: Boolean = idx < 2
+        override def next(): InternalRow = {
+          if (idx == 1) {
+            val bytes = if (file.urlEncodedPath.contains("fakePath0")) expectedBytes else p1Bytes
+            SparkHadoopUtilSuite.registerFreshFileSystemStatistics("filescancoalesce")
+              .incrementBytesRead(bytes)
+          }
+          idx += 1
+          InternalRow.empty
+        }
+      },
+      Seq(p0, p1),
+      StructType(Seq.empty))
+
+    val coalescedBytes = runAndCaptureBytesRead {
+      coalescedRdd.coalesce(1).mapPartitions { iter =>
+        val buf = new ArrayBuffer[Int]()
+        // Consume partition 0's 2 rows on the task thread.
+        for (_ <- 0 until 2) {
+          assert(iter.hasNext)
+          iter.next()
+          buf.append(1)
+        }
+        // Drive partition 0 EOF and open partition 1 on the task thread before handing off.
+        assert(iter.hasNext)
+        ThreadUtils.runInNewThread("fileScanCoalesceHelper", false) {
+          iter.foreach(_ => buf.append(1))
+        }
+        buf.iterator
+      }.count()
+    }
+    assert(coalescedBytes === expectedBytes + p1Bytes)
   }
 
   test("Locality support for FileScanRDD - one file per partition") {
