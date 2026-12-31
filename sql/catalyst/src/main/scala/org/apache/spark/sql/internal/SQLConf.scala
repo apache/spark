@@ -5018,7 +5018,7 @@ object SQLConf {
         "is stored in the ordinary input row. The checkpoint pins the value across restarts. " +
         "Existing checkpoints without this setting use false to preserve their " +
         "state schemas and pruning behavior.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(true)
@@ -8256,7 +8256,7 @@ object SQLConf {
         "join below a streaming Union, which plans one stateful join per Union child. This " +
         "flag restores the prior behavior: a streaming query restarted from a checkpoint " +
         "written before this flag existed reads it as true.")
-      .version("4.4.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
@@ -8279,6 +8279,40 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
+
+  val CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION =
+    buildConf("spark.sql.optimizer.canPushStatefulLeftSemiJoinThroughStreamingUnion")
+      .internal()
+      .doc("Allow PushDownLeftSemiAntiJoin to push a stream-stream left semi join below a " +
+        "streaming Union of the user's plan, which plans one stateful join per Union child, " +
+        "as Spark 4.3 does. Each join then drops late rows of its Union child, and evicts its " +
+        "state, by that child's own watermark. A new query records false, and keeps one join, " +
+        "when the right input of such a join can give different rows in each copy that the " +
+        "joins would read, apart from the cases that Spark 4.3 also lets differ, such as a " +
+        "limit, a sample or an order-dependent aggregate, which record true, or when a Union " +
+        "input holds a stream-stream inner, left outer, right outer or full outer join, or a " +
+        "static relation, also inside a subquery such as a LATERAL subquery, or a grouped " +
+        "streaming aggregation, " +
+        "including DISTINCT, while " +
+        s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_AGGREGATE.key} is true, or when " +
+        s"${PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN.key} is true, which " +
+        "removes a Union input without data in a micro-batch, or when the query has a " +
+        "real-time trigger, or when the output watermark check of stream-stream joins " +
+        "(STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF), which the first micro-batch runs " +
+        "and which the query also runs on the plan that splits the join when it starts, " +
+        "rejects that plan; when that check rejects the single join too, the first " +
+        "micro-batch still fails. A split join that the watermark direction check of " +
+        "stream-stream joins (STREAM_STREAM_JOIN_WATERMARK_DOES_NOT_BOUND_STATE) rejects " +
+        "does not keep one join: the query fails. A query restarted from a checkpoint that " +
+        "has a committed batch keeps the value that the checkpoint records, also with a " +
+        "real-time trigger. A streaming query " +
+        "restarted from a checkpoint written before this flag existed reads it as false and " +
+        "keeps the plan that " +
+        s"${CAN_PUSH_STATEFUL_JOIN_THROUGH_STREAMING_UNION.key} gives it.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(true)
 
   object Deprecated {
     val MAPRED_REDUCE_TASKS = "mapred.reduce.tasks"
