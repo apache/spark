@@ -138,7 +138,7 @@ class ParquetFilters(
       fields.flatMap { f =>
         val fieldNames = parentFieldNames :+ f.name
         f.dataType match {
-          case s: StructType => getLeafFields(s.fields.toImmutableArraySeq, fieldNames)
+          case StructLike(nested) => getLeafFields(nested.toImmutableArraySeq, fieldNames)
           case dataType => Seq(fieldNames.quoted -> dataType)
         }
       }
