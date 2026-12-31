@@ -36,7 +36,7 @@ object RewriteCollationJoin extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan transform {
     case j @ Join(_, _, _, Some(condition), _) =>
       val newCondition = condition transform {
-        case e @ Equality(l, r) if isColumn(l) && isColumn(r) =>
+        case e @ Equality(l, r) if areColumns(l, r) =>
           e.withNewChildren(Seq(processExpression(l, l.dataType), processExpression(r, r.dataType)))
       }
       if (!newCondition.fastEquals(condition)) {
@@ -46,12 +46,21 @@ object RewriteCollationJoin extends Rule[LogicalPlan] {
       }
   }
 
-  /** Whether `e` is a column, or one cast to the common type of two compared OBJECT values. */
-  private def isColumn(e: Expression): Boolean = e match {
-    case _: AttributeReference => true
-    case c: Cast =>
-      c.containsTag(Cast.OBJECT_COMPARISON) && c.child.isInstanceOf[AttributeReference]
-    case _ => false
+  /**
+   * Whether both operands of an equality are columns. If one of them is cast to the common type of
+   * two OBJECT values, the CHAR attributes of both columns can also be padded.
+   */
+  private def areColumns(left: Expression, right: Expression): Boolean = {
+    val operands = Seq(left, right)
+    val castsObject = operands.exists {
+      case c: Cast => c.containsTag(Cast.OBJECT_COMPARISON)
+      case _ => false
+    }
+    if (castsObject) {
+      operands.forall(e => e.deterministic && e.references.size == 1)
+    } else {
+      operands.forall(_.isInstanceOf[AttributeReference])
+    }
   }
 
   /**
