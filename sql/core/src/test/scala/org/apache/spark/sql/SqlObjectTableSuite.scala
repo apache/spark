@@ -21,6 +21,8 @@ import java.util.Locale
 
 import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.expressions.CollationKey
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{SharedSparkSession, SQLTestUtils}
 import org.apache.spark.sql.types.{ArrayType, IntegerType, MapType, SqlObjectType, StringType, StructField, StructType}
@@ -413,6 +415,93 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
             }
           }
         }
+      }
+    }
+  }
+
+  Seq(true, false).foreach { singlePass =>
+    test("SPARK-63483: CHAR attributes are padded when a comparison casts a column, " +
+        s"singlePass=$singlePass") {
+      def checkQuery(query: String, expected: Seq[Row]): Unit = withClue(s"$query: ") {
+        var df: DataFrame = null
+        // The single-pass analyzer cannot analyze the DDL here, or the plan of `collect`.
+        withSQLConf(
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+          df = sql(query)
+        }
+        checkAnswer(df, expected)
+      }
+      withObjectType() {
+        // The types of the two columns, and the text of a value in each.
+        Seq(
+          ("OBJECT<A CHAR(3)>", "object('A', 'x')", "OBJECT<a CHAR(5)>", "object('a', 'x')"),
+          ("OBJECT<c CHAR(3), n INT>", "object('c', 'x', 'n', 1)",
+            "OBJECT<c CHAR(5), n BIGINT>", "object('c', 'x', 'n', 1)"),
+          ("ARRAY<OBJECT<A CHAR(3)>>", "array(object('A', 'x'))",
+            "ARRAY<OBJECT<a CHAR(5)>>", "array(object('a', 'x'))"),
+          ("STRUCT<i: OBJECT<A CHAR(3)>>", "named_struct('i', object('A', 'x'))",
+            "STRUCT<i: OBJECT<a CHAR(5)>>", "named_struct('i', object('a', 'x'))")).foreach {
+          case (oType, o, pType, p) =>
+            withClue(s"$oType, $pType: ") {
+              withTable("t", "u") {
+                sql(s"CREATE TABLE t (id INT, o $oType, p $pType) USING parquet")
+                sql(s"INSERT INTO t VALUES (1, $o, $p)")
+                sql(s"CREATE TABLE u (id INT, q $pType, r $oType) USING parquet")
+                sql(s"INSERT INTO u VALUES (1, $p, $o)")
+                Seq(
+                  "o = p", "p = o", "o <=> p", "o >= p", "NOT o < p", "o IN (p)", "p IN (o)",
+                  "o IN (p, o)", "p IN (NULL, o)",
+                  "o IN (SELECT q FROM u)", "p IN (SELECT r FROM u)",
+                  "(id, o) IN (SELECT id, q FROM u)", "(o, p) IN (SELECT q, r FROM u)",
+                  "(p, o) IN (SELECT q, q FROM u)",
+                  "EXISTS (SELECT 1 FROM u WHERE q = o)", "EXISTS (SELECT 1 FROM u WHERE r = p)",
+                  "EXISTS (SELECT 1 FROM u WHERE o IN (q))").foreach { condition =>
+                  checkQuery(s"SELECT id FROM t WHERE $condition", Seq(Row(1)))
+                }
+                Seq("o <> p", "o < p", "o NOT IN (p)", "o NOT IN (SELECT q FROM u)").foreach {
+                  condition => checkQuery(s"SELECT id FROM t WHERE $condition", Nil)
+                }
+                checkQuery("SELECT t.id FROM t JOIN u ON o = q", Seq(Row(1)))
+                // The single-pass analyzer doesn't support grouping by a row value.
+                if (!singlePass) {
+                  checkQuery(
+                    "SELECT (o, p) = (p, o) FROM t GROUP BY (o, p), (p, o)", Seq(Row(true)))
+                }
+              }
+            }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: a cast in a comparison doesn't match attribute names in another case") {
+    withObjectType() {
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+        withTable("t") {
+          sql("CREATE TABLE t (o OBJECT<A CHAR(3)>, p OBJECT<a CHAR(5)>) USING parquet")
+          val e = intercept[AnalysisException](sql("SELECT * FROM t WHERE o = p"))
+          assert(e.getCondition.startsWith("DATATYPE_MISMATCH"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: a join on OBJECT columns with collated CHAR attributes uses collation keys") {
+    withObjectType() {
+      withTable("t", "u") {
+        sql("CREATE TABLE t (o OBJECT<A CHAR(3) COLLATE UTF8_LCASE>) USING parquet")
+        sql("CREATE TABLE u (p OBJECT<a CHAR(5) COLLATE UTF8_LCASE>) USING parquet")
+        sql("INSERT INTO t VALUES (object('A', 'x'))")
+        sql("INSERT INTO u VALUES (object('a', 'X'))")
+        val df = sql("SELECT count(*) FROM t JOIN u ON o = p")
+        checkAnswer(df, Row(1))
+        val keys = df.queryExecution.optimizedPlan.collect {
+          case ExtractEquiJoinKeys(_, left, right, _, _, _, _, _) => left ++ right
+        }.flatten
+        assert(keys.length === 2)
+        keys.foreach(key => assert(key.exists(_.isInstanceOf[CollationKey]), key))
       }
     }
   }
