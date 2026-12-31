@@ -285,8 +285,11 @@ private[spark] class AppStatusStore(
 
     // Find out which quantiles are already cached. The data in the store must match the expected
     // task count to be considered, otherwise it will be re-scanned and overwritten.
-    val cachedQuantiles = quantiles.filter(shouldCacheQuantile).flatMap { q =>
-      val qkey = Array(stageId, stageAttemptId, quantileToString(q))
+    val cacheKeys = quantiles.zipWithIndex.flatMap { case (q, idx) =>
+      AppStatusStore.QUANTILE_CACHE_KEYS.get(q).map(key => (key, idx))
+    }
+    val cachedQuantiles = cacheKeys.flatMap { case (key, _) =>
+      val qkey = Array(stageId, stageAttemptId, key)
       asOption(store.read(classOf[CachedQuantile], qkey)).filter(_.taskCount == count)
     }
 
@@ -463,10 +466,9 @@ private[spark] class AppStatusStore(
           scanTasks(TaskIndexNames.SHUFFLE_WRITE_TIME) { t => t.shuffleWriteTime }))
 
     // Go through the computed quantiles and cache the values that match the caching criteria.
-    computedQuantiles.quantiles.zipWithIndex
-      .filter { case (q, _) => quantiles.contains(q) && shouldCacheQuantile(q) }
-      .foreach { case (q, idx) =>
-        val cached = new CachedQuantile(stageId, stageAttemptId, quantileToString(q), count,
+    cacheKeys.foreach {
+      case (key, idx) =>
+        val cached = new CachedQuantile(stageId, stageAttemptId, key, count,
           duration = computedQuantiles.duration(idx),
           executorDeserializeTime = computedQuantiles.executorDeserializeTime(idx),
           executorDeserializeCpuTime = computedQuantiles.executorDeserializeCpuTime(idx),
@@ -532,18 +534,10 @@ private[spark] class AppStatusStore(
           shuffleWriteRecords = computedQuantiles.shuffleWriteMetrics.writeRecords(idx),
           shuffleWriteTime = computedQuantiles.shuffleWriteMetrics.writeTime(idx))
         store.write(cached)
-      }
+    }
 
     Some(computedQuantiles)
   }
-
-  /**
-   * Whether to cache information about a specific metric quantile. We cache quantiles at every 0.05
-   * step, which covers the default values used both in the API and in the stages page.
-   */
-  private def shouldCacheQuantile(q: Double): Boolean = (math.round(q * 100) % 5) == 0
-
-  private def quantileToString(q: Double): String = math.round(q * 100).toString
 
   def taskList(stageId: Int, stageAttemptId: Int, maxTasks: Int): Seq[v1.TaskData] = {
     val stageKey = Array(stageId, stageAttemptId)
@@ -859,6 +853,13 @@ private[spark] object AppStatusStore extends Logging {
 
   // Version 3 rebuilds disk stores that lack the disk spill write time index and quantiles.
   val CURRENT_VERSION = 3L
+
+  // Only cache exact multiples of 0.05. Decimal keys avoid reusing entries written with
+  // rounded integer percentages, which may contain results for a different quantile.
+  private val QUANTILE_CACHE_KEYS = (0 to 20).map { i =>
+    val q = i / 20.0
+    q -> q.toString
+  }.toMap
 
   /**
    * Create an in-memory store for a live application.
