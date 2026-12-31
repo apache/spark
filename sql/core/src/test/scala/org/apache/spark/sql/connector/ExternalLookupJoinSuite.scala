@@ -986,6 +986,8 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       (Seq("cache_ttl=250us"), "cache_ttl", s"$value.DURATION", Map()),
       (Seq("cache_ttl=1500us"), "cache_ttl", s"$value.DURATION", Map()),
       (Seq("cache_ttl=1.5ms"), "cache_ttl", s"$value.DURATION", Map()),
+      // A remainder of 1us in a count of microseconds too large for nanoseconds.
+      (Seq("cache_ttl=10000000000000001us"), "cache_ttl", s"$value.DURATION", Map()),
       (Seq("cache_max_entries=100"), "cache_max_entries", s"$hint.UNSUPPORTED_OPTION",
         supportedOptions),
       (Seq("unknown_option=1"), "unknown_option", s"$hint.UNSUPPORTED_OPTION",
@@ -1001,7 +1003,8 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     }
     // A duration of whole milliseconds is accepted in any unit; one without a unit is in
     // milliseconds.
-    Seq("cache_ttl=2000us" -> 2L, "cache_ttl=2" -> 2L, "cache_ttl=1s" -> 1000L).foreach {
+    Seq("cache_ttl=2000us" -> 2L, "cache_ttl=2" -> 2L, "cache_ttl=1s" -> 1000L,
+        "cache_ttl=10000000000000000us" -> 10000000000000L).foreach {
       case (option, millis) =>
         val ttl = lookup.hint("external_lookup", option).queryExecution.analyzed.collectFirst {
           case hint: ExternalLookupHint => hint.cacheOptions.ttlMillis
@@ -1040,7 +1043,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     // A time configuration drops a part below a millisecond, so the TTL is checked as written:
     // 250us would read as 0, which turns expiry off.
     val ttl = SQLConf.JOIN_EXTERNAL_LOOKUP_CACHE_TTL.key
-    Seq("250us", "1500us").foreach { value =>
+    Seq("250us", "1500us", "10000000000000001us").foreach { value =>
       checkError(
         exception = intercept[SparkIllegalArgumentException](spark.conf.set(ttl, value)),
         condition = "INVALID_CONF_VALUE.WHOLE_MILLISECONDS",

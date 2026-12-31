@@ -3121,12 +3121,15 @@ object SQLConf {
 
   /**
    * Whether the time string `value` is a whole number of milliseconds, as a bare number is. It
-   * expects a value that the time parser accepts.
+   * expects a value that the time parser accepts. The finest unit of JavaUtils.timeStringAs is a
+   * microsecond, so the microsecond count of a `us` value is exact, and a coarser unit is always
+   * whole. A nanosecond count would saturate at Long.MaxValue for 10000000000000001us and hide
+   * its remainder.
    */
   private[sql] def isWholeMillis(value: String): Boolean = {
     import org.apache.spark.network.util.JavaUtils.timeStringAs
-    !value.exists(_.isLetter) || timeStringAs(value.trim, TimeUnit.NANOSECONDS) ==
-      TimeUnit.MILLISECONDS.toNanos(timeStringAs(value.trim, TimeUnit.MILLISECONDS))
+    !value.exists(_.isLetter) || timeStringAs(value.trim, TimeUnit.MICROSECONDS) ==
+      TimeUnit.MILLISECONDS.toMicros(timeStringAs(value.trim, TimeUnit.MILLISECONDS))
   }
 
   val INTERRUPT_ON_CANCEL = buildConf("spark.sql.execution.interruptOnCancel")
