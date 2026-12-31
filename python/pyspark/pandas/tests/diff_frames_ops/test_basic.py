@@ -156,6 +156,49 @@ class BasicMixin:
         pser.name = psser.name = "B"
         self.assert_eq(pser.loc[pdf2.A > -3].sort_index(), psser.loc[psdf2.A > -3].sort_index())
 
+    def test_loc_getitem_boolean_series_with_columns(self):
+        pdf1 = pd.DataFrame(
+            {"A": [0, 1, 2, 2, 4], "B": [100, 200, 300, 300, 500], "C": list("vwxyz")},
+            index=[20, 10, 30, 0, 50],
+        )
+        pdf2 = pd.DataFrame({"A": [0, -1, -2, -3, -4]}, index=[20, 10, 30, 0, 50])
+        psdf1 = ps.from_pandas(pdf1)
+        psdf2 = ps.from_pandas(pdf2)
+
+        for cols_sel in [
+            "B",
+            ["B"],
+            ["C", "A"],
+            [False, True, False],
+            slice(None),
+            slice("B", None),
+            slice(None, "B"),
+        ]:
+            with self.subTest(cols_sel=cols_sel):
+                self.assert_eq(
+                    psdf1.loc[psdf2.A > -3, cols_sel].sort_index(),
+                    pdf1.loc[pdf2.A > -3, cols_sel].sort_index(),
+                )
+                # `duplicated` returns a Series that comes from a different DataFrame.
+                self.assert_eq(
+                    psdf1.loc[psdf1.duplicated(["A", "B"]), cols_sel].sort_index(),
+                    pdf1.loc[pdf1.duplicated(["A", "B"]), cols_sel].sort_index(),
+                )
+
+        with self.assertRaises(KeyError):
+            psdf1.loc[psdf2.A > -3, "Z"]
+
+        # multi-index columns
+        columns = pd.MultiIndex.from_tuples([("X", "A"), ("X", "B"), ("Y", "C")])
+        pdf1.columns = columns
+        psdf1.columns = columns
+        for cols_sel in ["X", ("X", "B"), [("Y", "C"), ("X", "A")]]:
+            with self.subTest(cols_sel=cols_sel):
+                self.assert_eq(
+                    psdf1.loc[psdf2.A > -3, cols_sel].sort_index(),
+                    pdf1.loc[pdf2.A > -3, cols_sel].sort_index(),
+                )
+
     def test_insert(self):
         #
         # Basic DataFrame

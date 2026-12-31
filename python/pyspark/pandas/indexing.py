@@ -474,7 +474,9 @@ class LocIndexerLike(IndexerLike, metaclass=ABCMeta):
                 temp_col = verify_temp_column_name(cast("DataFrame", psdf), "__temp_col__")
 
                 psdf[temp_col] = rows_sel
-                return type(self)(psdf)[psdf[temp_col], cols_sel][list(self._psdf_or_psser.columns)]
+                # Filter the rows and drop the temporary column before selecting the columns.
+                psdf = type(self)(psdf)[psdf[temp_col]][list(self._psdf_or_psser.columns)]
+                return psdf if cols_sel is None else type(self)(psdf)[:, cols_sel]
 
             cond, limit, remaining_index = self._select_rows(rows_sel)
             (
