@@ -597,9 +597,46 @@ SELECT e.a FROM (SELECT array(object('a', 1), object('a', 2)) AS objs)
 SELECT transform(arr, x -> x.o.a), transform(arr, x -> x.o)
   FROM (SELECT array(named_struct('o', object('a', 1, 'b', 'x'))) AS arr);
 
--- ASSERT ERROR: a nested field of an OBJECT cannot be excluded, but the whole column can.
-SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o);
-SELECT * EXCEPT (o) FROM (SELECT 1 AS id, object('a', 1, 'b', 2) AS o);
+-- Star expansion returns the attributes in declaration order, as for a STRUCT (SPARK-63480).
+CREATE TEMPORARY VIEW object_star AS
+SELECT id, CASE WHEN id < 3 THEN object('b', id, 'a', 'x', 'n', object('y', id * 10, 'x', 'z')) END
+  AS o FROM VALUES (1), (2), (3) AS t(id);
+SELECT o.* FROM object_star ORDER BY b;
+SELECT id, object_star.o.n.*, o.* FROM object_star ORDER BY id;
+SELECT s.o.* FROM (SELECT named_struct('o', object('a', 1, 'b', named_struct('c', 2))) AS s);
+SELECT 1 AS id, o.* FROM (SELECT object() AS o);
+SELECT struct(o.*) AS s, coalesce(o.*) AS c FROM (SELECT object('a', 1, 'b', 2) AS o);
+-- ASSERT: the column names are those of the same query over a STRUCT.
+SELECT count(o.*), count(DISTINCT o.*) FROM object_star;
+SELECT count(o.*) FROM (SELECT named_struct('b', 1, 'a', 'x') AS o);
+SELECT o.b, count(*) FROM (SELECT o.* FROM object_star) AS o GROUP BY o.b ORDER BY o.b;
+SELECT o.* FROM (SELECT object('a', id % 2, 'b', 0) AS o FROM object_star)
+  GROUP BY o.a, o.b ORDER BY a;
+
+-- EXCEPT removes columns of the expansion, or attributes of an OBJECT, which stays an OBJECT.
+SELECT o.* EXCEPT (a, n) FROM object_star ORDER BY b;
+SELECT o.* EXCEPT (a, n.x) FROM object_star ORDER BY b;
+SELECT * EXCEPT (o) FROM object_star ORDER BY id;
+SELECT * EXCEPT (o.a) FROM object_star ORDER BY id;
+SELECT * EXCEPT (o.A, o.n.Y) FROM object_star ORDER BY id;
+SELECT typeof(o) FROM (SELECT * EXCEPT (o.b, o.n.y) FROM object_star) LIMIT 1;
+-- ASSERT: an OBJECT without attributes is left, and a NULL stays NULL.
+SELECT *, o IS NULL AS is_null, typeof(o) AS type
+  FROM (SELECT * EXCEPT (o.a, o.b, o.n) FROM object_star) ORDER BY id;
+SELECT * EXCEPT (s.o.a) FROM (SELECT named_struct('o', object('a', 1, 'b', 2), 'c', 3) AS s);
+SELECT * EXCEPT (o.s.a) FROM (SELECT object('s', named_struct('a', 1, 'b', 2), 'c', 3) AS o);
+-- ASSERT: the total of a ROLLUP is a NULL OBJECT.
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY ROLLUP (o)
+  ORDER BY o NULLS LAST;
+
+-- ASSERT ERROR: the attribute does not exist, or is removed twice, or the value is not an OBJECT.
+SELECT o.* EXCEPT (missing) FROM object_star;
+SELECT * EXCEPT (o.missing) FROM object_star;
+SELECT * EXCEPT (o, o.a) FROM object_star;
+SELECT o.a.* FROM object_star;
+SELECT * EXCEPT (o.a) FROM (SELECT array(object('a', 1)) AS o);
+
+DROP VIEW object_star;
 
 -- ASSERT ERROR: collection-wide field access is not supported on ARRAY<OBJECT>.
 SELECT array(object('a', 1)).a;

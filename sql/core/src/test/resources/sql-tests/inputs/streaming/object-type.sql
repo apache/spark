@@ -168,6 +168,24 @@ SELECT a FROM streaming_sql_golden_object_field_sink ORDER BY a;
 
 DROP TABLE streaming_sql_golden_object_field_sink;
 
+-- Star expansion of an OBJECT (SPARK-63480)
+DROP TABLE IF EXISTS streaming_sql_golden_object_star_sink;
+CREATE TABLE streaming_sql_golden_object_star_sink (a INT, b INT, shape STRING) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_star_flow AS
+INSERT INTO streaming_sql_golden_object_star_sink BY NAME
+SELECT o.*, typeof(o) AS shape
+FROM (
+  SELECT * EXCEPT (o.c)
+  FROM (
+    SELECT object('a', v, 'c', 'x', 'b', v + 1) AS o
+    FROM STREAM(streaming_sql_golden_object_enabled_source)));
+
+REFRESH FLOW streaming_sql_golden_object_star_flow;
+SELECT a, b, shape FROM streaming_sql_golden_object_star_sink ORDER BY a;
+
+DROP TABLE streaming_sql_golden_object_star_sink;
+
 -- GROUP BY an OBJECT (SPARK-62162). The second refresh reads the groups back from the state store.
 DROP TABLE IF EXISTS streaming_sql_golden_object_group_source;
 DROP TABLE IF EXISTS streaming_sql_golden_object_group_sink;

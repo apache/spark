@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.{toSQLId, toSQLType}
 import org.apache.spark.sql.connector.catalog.TableWritePrivilege
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.types.{DataType, FileType, Metadata, SqlObjectType, StructType}
+import org.apache.spark.sql.types.{DataType, FileType, Metadata, SqlObjectType, StructLike, StructType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils}
 import org.apache.spark.unsafe.types.CalendarInterval
 import org.apache.spark.util.ArrayImplicits._
@@ -631,9 +631,9 @@ trait UnresolvedStarBase extends Star with Unevaluable {
       } else {
         attribute.get
       }
-      // This target resolved to an attribute in child. It must be a struct. Expand it.
+      // This target resolved to an attribute in child. It must be a struct or an OBJECT. Expand it.
       normalizedAttribute.dataType match {
-        case s: StructType => s.zipWithIndex.map {
+        case StructLike(fields) => fields.toImmutableArraySeq.zipWithIndex.map {
           case (f, i) =>
             val extract = GetStructField(normalizedAttribute, i)
             Alias(extract, f.name)()
@@ -749,11 +749,9 @@ case class UnresolvedStarExceptOrReplace(
     @scala.annotation.tailrec
     def getRootColumn(expr: Expression, nestedColumn: Seq[String] = Nil)
       : (NamedExpression, Seq[String]) = expr match {
-      // A field of a FILE or an OBJECT is read through a GetStructField, but neither is a struct
-      // whose fields can be removed.
-      case GetStructField(fieldExpr, _, _)
-          if fieldExpr.dataType.isInstanceOf[FileType] ||
-            fieldExpr.dataType.isInstanceOf[SqlObjectType] =>
+      // A field of a FILE is read through a GetStructField, but a FILE is not a struct whose fields
+      // can be removed.
+      case GetStructField(fieldExpr, _, _) if fieldExpr.dataType.isInstanceOf[FileType] =>
         throw new AnalysisException(
           errorClass = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
           messageParameters = Map(
@@ -839,7 +837,7 @@ case class UnresolvedStarExceptOrReplace(
         // found a match but nestedExcepts has remaining excepts - recurse to rewrite the struct
         case (col, Some(nestedExcepts)) if nestedExcepts.forall(_.nonEmpty) =>
           val fields = col.dataType match {
-            case s: StructType => s.fields
+            case StructLike(fields) => fields
             // we shouldn't be here since we EXCEPT_NEXTED_COLUMN_INVALID_TYPE in getRootColumn
             // for this case - just throw internal error
             case _ => throw SparkException.internalError("Invalid column type")
@@ -864,10 +862,19 @@ case class UnresolvedStarExceptOrReplace(
           // struct, which carries nothing from the input, so it is produced unconditionally.
           // TODO(SPARK-62637): guard a struct that grouping analytics later makes nullable.
           // TODO(SPARK-62638): let the optimizer see through the guard.
-          val newCol = if (col.nullable && newFields.nonEmpty) {
-            If(IsNull(col), Literal(null, newStruct.dataType), newStruct)
-          } else {
-            newStruct
+          val newCol = col.dataType match {
+            case _: SqlObjectType =>
+              // A NULL OBJECT stays NULL, also when no attribute is left, as in `object_delete`.
+              // A NOT NULL `col` also gets the guard, as ROLLUP can make it nullable later.
+              val removed = newExcepts.collect { case (attribute, Nil) => attribute.exprId }.toSet
+              val keptMetadata = extractedFields.zip(fields).collect {
+                case (extracted, field) if !removed(extracted.exprId) => field.metadata
+              }
+              StructToObject(
+                CaseWhen(Seq(IsNotNull(col) -> newStruct)), keptMetadata.toImmutableArraySeq)
+            case _ if col.nullable && newFields.nonEmpty =>
+              If(IsNull(col), Literal(null, newStruct.dataType), newStruct)
+            case _ => newStruct
           }
           Alias(newCol, col.name)()
         // if there are multiple nestedExcepts but one is empty we must have overlapping except

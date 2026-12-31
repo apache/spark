@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.expressions.objects.InvokeLike
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.connector.catalog.MetadataColumn
-import org.apache.spark.sql.types.{MetadataBuilder, NumericType, StringType, StructType}
+import org.apache.spark.sql.types.{MetadataBuilder, NumericType, StringType, StructLike, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.{SparkErrorUtils, SparkStringUtils, Utils}
 
@@ -127,11 +127,11 @@ package object util extends Logging {
     case Literal(null, dataType) => PrettyAttribute("NULL", dataType)
     case e: GetStructField =>
       e.child.dataType match {
-        case st: StructType =>
-          val name = e.name.getOrElse(st(e.ordinal).name)
+        case StructLike(fields) =>
+          val name = e.name.getOrElse(fields(e.ordinal).name)
           PrettyAttribute(
             usePrettyExpression(e.child, shouldTrimTempResolvedColumn).sql + "." + name,
-            st(e.ordinal).dataType
+            fields(e.ordinal).dataType
           )
         case _ =>
           // Child type was changed by a plan transformation.
