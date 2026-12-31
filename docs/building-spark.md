@@ -32,24 +32,30 @@ Spark requires Scala 2.13; support for Scala 2.12 was removed in Spark 4.0.0.
 
 ### Setting up Maven's Memory Usage
 
-You'll need to configure Maven to use more memory than usual by setting `MAVEN_OPTS`:
+Spark configures baseline JVM options in `.mvn/jvm.config` for both `build/mvn` and plain `mvn`:
+
+```
+-Xss128m
+-Xmx4g
+-XX:ReservedCodeCacheSize=1g
+```
+
+You can override them by setting `MAVEN_OPTS`, for example:
 
 ```sh
 export MAVEN_OPTS="-Xss128m -Xmx4g -XX:ReservedCodeCacheSize=1g"
 ```
 
 (The `ReservedCodeCacheSize` setting is optional but recommended.)
-If you don't add these parameters to `MAVEN_OPTS`, you may see errors and warnings like the following:
+If Maven does not have enough memory, you may see errors like:
 
     [INFO] Compiling 203 Scala sources and 9 Java sources to /Users/me/Development/spark/core/target/scala-{{site.SCALA_BINARY_VERSION}}/classes...
     [ERROR] Java heap space -> [Help 1]
 
-You can fix these problems by setting the `MAVEN_OPTS` variable as discussed before.
-
 **Note:**
 
-* If using `build/mvn` with no `MAVEN_OPTS` set, the script will automatically add the above options to the `MAVEN_OPTS` environment variable.
-* The `test` phase of the Spark build will automatically add these options to `MAVEN_OPTS`, even when not using `build/mvn`.
+* Maven appends `MAVEN_OPTS` after `.mvn/jvm.config`, so explicit flags in `MAVEN_OPTS` take precedence. Existing shell profiles or CI scripts with smaller values (such as `-Xmx2g`, `-Xss64m`, or `-XX:ReservedCodeCacheSize=128m`) override the defaults and can cause out-of-memory, stack overflow, or code cache errors during compilation. Similarly, if you set `-Xms` above `4g`, also set `-Xmx`.
+* Parallel builds (`mvn -T ...`) run concurrent compilations in the same Maven JVM and share its heap, so you may need a larger `-Xmx` in `MAVEN_OPTS`.
 
 ### build/mvn
 
