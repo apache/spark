@@ -31,12 +31,13 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.write.{DataWriter, WriterCommitMessage}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.FileFormatWriter.ConcurrentOutputWriterSpec
 import org.apache.spark.sql.execution.metric.{CustomMetrics, SQLMetric}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.types.{StringType, TimestampType}
 import org.apache.spark.util.{SerializableConfiguration, Utils}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -241,9 +242,27 @@ abstract class BaseDynamicPartitionDataWriter(
       val partitionName = ScalaUDF(
         ExternalCatalogUtils.getPartitionPathString _,
         StringType,
-        Seq(Literal(c.name), Cast(c, StringType, Option(description.timeZoneId))))
+        Seq(Literal(c.name), partitionValueString(c)))
       if (i == 0) Seq(partitionName) else Seq(Literal(Path.SEPARATOR), partitionName)
     })
+
+  /**
+   * The string form of a partition column. A TIMESTAMP in the second pass through the hour that
+   * repeats when clocks are set back also gets its zone offset, as the local time alone would be
+   * read back as the earlier instant and both instants would share one directory.
+   */
+  private def partitionValueString(c: Attribute): Expression = {
+    val value = Cast(c, StringType, Option(description.timeZoneId))
+    c.dataType match {
+      case TimestampType =>
+        val zoneId = DateTimeUtils.getZoneId(description.timeZoneId)
+        val addOffset = (local: String, micros: java.lang.Long) =>
+          if (micros == null) local
+          else DateTimeUtils.addRepeatedHourOffset(local, micros, zoneId)
+        ScalaUDF(addOffset, StringType, Seq(value, UnixMicros(c)))
+      case _ => value
+    }
+  }
 
   /**
    * Evaluates the `partitionPathExpression` above on a row of `partitionValues` and returns

@@ -536,7 +536,8 @@ object PartitioningUtils extends SQLConfHelper {
       // "spark.sql.timestampType".
       val timestampType = conf.timestampType
       timestampType match {
-        case TimestampType => timestampFormatter.parse(unescapedRaw)
+        case TimestampType =>
+          timestampFormatter.parse(withoutRepeatedHourOffset(unescapedRaw, zoneId))
         case TimestampNTZType => timestampFormatter.parseWithoutTimeZone(unescapedRaw)
       }
 
@@ -579,6 +580,19 @@ object PartitioningUtils extends SQLConfHelper {
     } else {
       if (raw == DEFAULT_PARTITION_NAME) NullType else StringType
     }
+  }
+
+  private val TimestampWithOffset =
+    "(.*\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?)(Z|[+-]\\d{2}:\\d{2}(?::\\d{2})?)".r
+
+  /** Removes an offset added as above, so that type inference still sees a timestamp. */
+  private def withoutRepeatedHourOffset(value: String, zoneId: ZoneId): String = value match {
+    case TimestampWithOffset(local, offset) =>
+      val micros = Cast(Literal(value), TimestampType, Some(zoneId.getId)).eval()
+      val isOurs = micros != null && DateTimeUtils.addRepeatedHourOffset(
+        local, micros.asInstanceOf[Long], zoneId) == local + offset
+      if (isOurs) local else value
+    case _ => value
   }
 
   def castPartValueToDesiredType(
