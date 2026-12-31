@@ -538,6 +538,60 @@ class ExpressionParserSuite extends AnalysisTest {
     }
   }
 
+  test("SPARK-62173: CAST to OBJECT with RENAME FIELDS") {
+    val to = SqlObjectType(Array(StructField("a", IntegerType), StructField("b", IntegerType)))
+    val modifier = Some(CastModifier.RENAME_FIELDS)
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      assertEqual("cast(x as object<a int, b int> rename fields)",
+        Cast($"x", to, modifier = modifier))
+      assertEqual("try_cast(x as object<a int, b int> rename fields)",
+        Cast($"x", to, evalMode = EvalMode.TRY, modifier = modifier))
+      // The text of the expression has the modifier, too.
+      Seq("CAST", "TRY_CAST").foreach { name =>
+        val text = s"$name(x AS OBJECT<a: INT, b: INT> RENAME FIELDS)"
+        assert(defaultParser.parseExpression(text).sql == text)
+      }
+      // RENAME is still a name.
+      assertEqual("cast(rename as int) + fields", $"rename".cast(IntegerType) + $"fields")
+
+      Seq(
+        "struct<a: int>" -> "\"STRUCT<a: INT>\"",
+        "array<object<a int>>" -> "\"ARRAY<OBJECT<a: INT>>\"",
+        "int" -> "\"INT\"").foreach { case (target, targetType) =>
+        Seq("cast", "try_cast").foreach { name =>
+          val text = s"$name(x as $target rename fields)"
+          checkError(
+            exception = parseException(text),
+            condition = "INVALID_SQL_SYNTAX.CAST_MODIFIER_WITHOUT_OBJECT",
+            parameters = Map("modifier" -> "RENAME FIELDS", "targetType" -> targetType),
+            context = ExpectedContext(text, 0, text.length - 1))
+        }
+      }
+      // A cast has at most one modifier. The error is at the second one.
+      Seq("add fields rename fields" -> "'rename'", "rename fields add fields" -> "'add'",
+        "rename fields rename fields" -> "'rename'").foreach { case (modifiers, token) =>
+        checkError(
+          exception = parseException(s"cast(x as object<a int> $modifiers)"),
+          condition = "PARSE_SYNTAX_ERROR",
+          parameters = Map("error" -> token, "hint" -> ": missing ')'"))
+      }
+      Seq(
+        "cast(x as object<a int> rename)",
+        "cast(x as object<a int> add rename fields)",
+        "cast(x as object<a int rename fields>)",
+        // The attributes need a type.
+        "cast(x as object<a, b> rename fields)",
+        "x :: object<a int> rename fields").foreach { text =>
+        assert(parseException(text).getCondition.startsWith("PARSE_SYNTAX_ERROR"), text)
+      }
+    }
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      val e = intercept[SparkException](
+        defaultParser.parseExpression("cast(x as object<a int> rename fields)"))
+      assert(e.getCondition == "FEATURE_NOT_ENABLED")
+    }
+  }
+
   test("SPARK-62172: the JIT compiler accepts the method that parses primary expressions") {
     // This reads the class file, so an agent that changes the loaded class does not matter.
     val classFile = Utils.tryWithResource(

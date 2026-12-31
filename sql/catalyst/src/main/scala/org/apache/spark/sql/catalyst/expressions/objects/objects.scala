@@ -2103,7 +2103,7 @@ case class AssertNestedNotNull(
     case c if DataType.equalsIgnoreCompatibleNullability(c.dataType, checkedType) => c
     // `SimplifyCasts` can then remove the cast if it only changes nullability. A TRY_CAST keeps
     // the check: without it, a failure in a NOT NULL field would make the enclosing value NULL.
-    case c: Cast if !c.isTryCast && Cast.neverAddsNestedNull(c.child.dataType, checkedType) =>
+    case c: Cast if !c.isTryCast && c.neverAddsNestedNull(checkedType) =>
       val cast = castToCheckedType(c)
       // An ANSI cast can be stricter, e.g. for a VARIANT field.
       if (!cast.checkInputDataTypes().isSuccess) {

@@ -388,7 +388,7 @@ struct<>
 
 -- !query
 CREATE TABLE streaming_sql_golden_object_cast_sink (
-  v INT, a INT, b BIGINT, c STRING, d STRING, e STRING, f STRING) USING parquet
+  v INT, a INT, b BIGINT, c STRING, d STRING, e STRING, f STRING, g STRING) USING parquet
 -- !query schema
 struct<>
 -- !query output
@@ -404,7 +404,8 @@ SELECT v, CAST(object('a', coalesce(v, 0)) AS OBJECT<a INT>).a AS a,
   to_json(CAST(CAST(named_struct('a', v, 'b', v + 1) AS OBJECT<b BIGINT, a INT>)
     AS STRUCT<x: BIGINT, y: STRING>)) AS d,
   TRY_CAST(object('a', IF(v = 1, 'x', '3'), 'b', v) AS OBJECT<b STRING, a INT>)::STRING AS e,
-  CAST(object('a', v) AS OBJECT<b INT, a BIGINT> ADD FIELDS)::STRING AS f
+  CAST(object('a', v) AS OBJECT<b INT, a BIGINT> ADD FIELDS)::STRING AS f,
+  to_json(CAST(object('a', v, 'b', v + 1) AS OBJECT<b BIGINT, a INT> RENAME FIELDS)) AS g
 FROM STREAM(streaming_sql_golden_object_enabled_source)
 -- !query schema
 struct<>
@@ -421,12 +422,12 @@ struct<>
 
 
 -- !query
-SELECT v, a, b, c, d, e, f FROM streaming_sql_golden_object_cast_sink ORDER BY v
+SELECT v, a, b, c, d, e, f, g FROM streaming_sql_golden_object_cast_sink ORDER BY v
 -- !query schema
-struct<v:int,a:int,b:bigint,c:string,d:string,e:string,f:string>
+struct<v:int,a:int,b:bigint,c:string,d:string,e:string,f:string,g:string>
 -- !query output
-1	1	1	{"b":2,"a":1}	{"x":2,"y":"1"}	{1, null}	{null, 1}
-2	2	2	{"b":3,"a":2}	{"x":3,"y":"2"}	{2, 3}	{null, 2}
+1	1	1	{"b":2,"a":1}	{"x":2,"y":"1"}	{1, null}	{null, 1}	{"b":1,"a":2}
+2	2	2	{"b":3,"a":2}	{"x":3,"y":"2"}	{2, 3}	{null, 2}	{"b":2,"a":3}
 
 
 -- !query

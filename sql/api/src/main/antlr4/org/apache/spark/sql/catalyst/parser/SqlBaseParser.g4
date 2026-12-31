@@ -1843,7 +1843,7 @@ overlayExpression
 
 // Kept out of `primaryExpression` so its generated method stays under the JIT size limit.
 castTarget
-    : dataType (ADD FIELDS)?
+    : dataType ((ADD | RENAME) FIELDS)?
     ;
 
 // Kept out of `primaryExpression` so its generated method stays under the JIT size limit. The form

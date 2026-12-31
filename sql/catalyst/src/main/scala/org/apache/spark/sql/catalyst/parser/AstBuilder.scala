@@ -4278,7 +4278,11 @@ class AstBuilder extends DataTypeAstBuilder
   override def visitCast(ctx: CastContext): Expression = withOrigin(ctx) {
     val rawDataType = typedVisit[DataType](ctx.castTarget.dataType)
     val dataType = CharVarcharUtils.replaceCharVarcharWithStringForCast(rawDataType)
-    val modifier = Option.when(ctx.castTarget.ADD != null)(CastModifier.ADD_FIELDS)
+    val modifier = if (ctx.castTarget.ADD != null) {
+      Some(CastModifier.ADD_FIELDS)
+    } else {
+      Option.when(ctx.castTarget.RENAME != null)(CastModifier.RENAME_FIELDS)
+    }
     if (modifier.isDefined && !dataType.isInstanceOf[SqlObjectType]) {
       throw QueryParsingErrors.castModifierWithoutObjectError(
         modifier.get.toString, rawDataType, ctx)
