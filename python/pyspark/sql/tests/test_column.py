@@ -24,7 +24,14 @@ from itertools import chain
 from pyspark.errors import AnalysisException, PySparkTypeError, PySparkValueError
 from pyspark.sql import Column, Row
 from pyspark.sql import functions as sf
-from pyspark.sql.types import IntegerType, LongType, StringType, StructField, StructType
+from pyspark.sql.types import (
+    DoubleType,
+    IntegerType,
+    LongType,
+    StringType,
+    StructField,
+    StructType,
+)
 from pyspark.sql.window import Window
 from pyspark.testing.sqlutils import ReusedSQLTestCase
 from pyspark.testing.utils import (
@@ -159,6 +166,13 @@ class ColumnTestsMixin:
             ("x % np.int16(2)", x % np.int16(2), [0, 1, 0]),
             ("x > np.float32(0.5)", x > np.float32(0.5), [False, True, True]),
             ("x <= np.int16(1)", x <= np.int16(1), [True, True, False]),
+            ("x + np.uint8(200)", x + np.uint8(200), [200, 201, 202]),
+            ("x + np.uint16(1)", x + np.uint16(1), [1, 2, 3]),
+            ("x + np.uint32(1)", x + np.uint32(1), [1, 2, 3]),
+            ("x + np.uint64(1)", x + np.uint64(1), [1, 2, 3]),
+            ("x + np.longlong(1)", x + np.longlong(1), [1, 2, 3]),
+            ("x + np.float16(0.5)", x + np.float16(0.5), [0.5, 1.5, 2.5]),
+            ("x == np.uint8(1)", x == np.uint8(1), [False, True, False]),
             ("x == np.int64(1)", x == np.int64(1), [False, True, False]),
             ("x != np.int64(1)", x != np.int64(1), [True, False, True]),
             ("b == np.bool_(True)", b == np.bool_(True), [False, True, None]),
@@ -174,6 +188,23 @@ class ColumnTestsMixin:
             with self.subTest(name=name):
                 result = [row[0] for row in df.select(col).collect()]
                 self.assertEqual(result, expected)
+
+    @unittest.skipIf(not have_numpy, numpy_requirement_message)
+    def test_numpy_scalar_operands_result_type(self):
+        # SPARK-61562: NumPy scalars are converted to Python values first, so np.int8(1) is
+        # an int literal like 1 and the addition below does not overflow
+        import numpy as np
+
+        df = self.spark.sql("SELECT 127Y AS t, CAST(0.5 AS FLOAT) AS f")
+        for value in [np.int8(1), np.int16(1), np.int32(1), np.int64(1), np.uint8(1)]:
+            with self.subTest(type=type(value).__name__):
+                result = df.select((df.t + value).alias("r"))
+                self.assertEqual(result.schema["r"].dataType, IntegerType())
+                self.assertEqual(result.first().r, 128)
+
+        result = df.select((df.f + np.float32(0.5)).alias("r"))
+        self.assertEqual(result.schema["r"].dataType, DoubleType())
+        self.assertEqual(result.first().r, 1.0)
 
     def test_binary_and_interval_operands(self):
         # SPARK-61562: bytes, bytearray and timedelta are literals in Column operators,
