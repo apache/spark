@@ -535,7 +535,9 @@ object DatasetManager extends Logging {
       val fs = location.getFileSystem(spark.sessionState.newHadoopConf())
       if (fs.exists(new Path(location, FileStreamSink.metadataDir))) {
         val registered = spark.sessionState.catalog.listPartitions(v1.v1Table.identifier)
-          .map(partition => fs.makeQualified(new Path(partition.location)))
+          // A partition can be on another filesystem, which fs.makeQualified would reject.
+          .map(partition => new Path(partition.location)
+            .makeQualified(fs.getUri, fs.getWorkingDirectory))
           .toSet
         val parentsOfRegistered = registered.flatMap { path =>
           Iterator.iterate(path.getParent)(_.getParent).takeWhile(_ != null)
