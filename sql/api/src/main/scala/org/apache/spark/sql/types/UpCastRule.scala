@@ -135,8 +135,9 @@ private[sql] object UpCastRule {
   /**
    * Whether an OBJECT can be up-cast to another one, or cast to it without a tag, see
    * `Cast.canCastMatchingObjects`. The types can only differ as in `onlyWidensNullability`, or in
-   * STRING attributes that are CHAR or VARCHAR in `from`. For example, the query of a view can
-   * give a CHAR where the type of the view, like that of a table column, has a STRING.
+   * STRING attributes that are CHAR or VARCHAR in `from`, each on its own. For example, the query
+   * of a view can give a CHAR where the type of the view, like that of a table column, has a
+   * STRING.
    */
   def canUpCastObject(from: SqlObjectType, to: SqlObjectType): Boolean =
     onlyWidens(from, to, charToString = true)
