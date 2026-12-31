@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.execution.streaming.checkpointing
 
-import java.io.{FileNotFoundException, InputStream}
+import java.io.{Closeable, FileNotFoundException, InputStream}
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import java.util.zip.{CheckedInputStream, CheckedOutputStream, CRC32C}
@@ -24,6 +24,7 @@ import java.util.zip.{CheckedInputStream, CheckedOutputStream, CRC32C}
 import scala.concurrent.{ExecutionContext, ExecutionContextExecutorService, Future}
 import scala.concurrent.duration.Duration
 import scala.io.Source
+import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.annotation.JsonInclude.Include
 import com.fasterxml.jackson.databind.{DeserializationFeature, ObjectMapper}
@@ -242,12 +243,34 @@ class ChecksumCheckpointFileManager(
       underlyingFileMgr.open(path)
     }(executionContext)
 
-    val mainStream = awaitResult(mainInputStreamFuture, Duration.Inf)
-    val checksumStream = awaitResult(checksumInputStreamFuture, Duration.Inf)
+    try {
+      val mainStream = awaitResult(mainInputStreamFuture, Duration.Inf)
+      val checksumStream = awaitResult(checksumInputStreamFuture, Duration.Inf)
 
-    checksumStream.map { chkStream =>
-      new ChecksumFSDataInputStream(mainStream, path, chkStream, executionContext)
-    }.getOrElse(mainStream)
+      checksumStream.map { chkStream =>
+        new ChecksumFSDataInputStream(mainStream, path, chkStream, executionContext)
+      }.getOrElse(mainStream)
+    } catch {
+      case t: Throwable =>
+        // Waiting stopped before both streams were handed to the caller, for example because the
+        // waiting thread was interrupted, or because one of the two files could not be opened.
+        // The other future opens its stream anyway, so close it when it does, or it leaks.
+        closeOnceOpened(mainInputStreamFuture.map(Seq(_))(ExecutionContext.parasitic))
+        closeOnceOpened(checksumInputStreamFuture.map(_.toSeq)(ExecutionContext.parasitic))
+        throw t
+    }
+  }
+
+  /** Closes the streams that `future` opens, when it completes, as nobody else holds them. */
+  private def closeOnceOpened(future: Future[Seq[Closeable]]): Unit = {
+    future.foreach(_.foreach { stream =>
+      try {
+        stream.close()
+      } catch {
+        case NonFatal(e) => logWarning("Failed to close a stream that was opened for a file " +
+          "whose open did not finish", e)
+      }
+    })(ExecutionContext.parasitic)
   }
 
   override def exists(path: Path): Boolean = underlyingFileMgr.exists(path)
