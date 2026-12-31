@@ -41,6 +41,7 @@ import org.apache.spark.{SparkIllegalArgumentException, SparkUpgradeException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{ExprUtils, GenericInternalRow, ToStringBase}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, BadRecordException, CharVarcharUtils, DateFormatter, DropMalformedMode, FailureSafeParser, GenericArrayData, MapData, ParseMode, PartialResultArrayException, PartialResultException, PermissiveMode, TimeFormatter, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.LegacyDateFormats.FAST_DATE_FORMAT
 import org.apache.spark.sql.catalyst.xml.StaxXmlParser.convertStream
@@ -54,8 +55,17 @@ import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 import org.apache.spark.util.{SparkErrorUtils, Utils}
 
 class StaxXmlParser(
-    schema: StructType,
+    inputSchema: StructType,
     val options: XmlOptions) extends Logging {
+
+  // An OBJECT is parsed as a STRUCT, which has the same rows. A schema without an OBJECT is
+  // kept as is: an XML file scan builds a parser for every file.
+  private val schema: StructType =
+    if (inputSchema.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      DataTypeUtils.objectsAsStructs(inputSchema).asInstanceOf[StructType]
+    } else {
+      inputSchema
+    }
 
   private lazy val timestampFormatter = TimestampFormatter(
     options.timestampFormatInRead,
