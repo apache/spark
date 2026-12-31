@@ -179,10 +179,10 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
       checker: (DataFrame, Seq[Row]) => Unit,
       expected: Seq[Row]): Unit
 
-  protected def pushdownResult(query: DataFrame, predicate: Predicate): DataFrame = {
+  protected def pushdownResult(query: DataFrame, filters: Seq[Expression]): DataFrame = {
     // The default floating-point fixtures have IEEE total order. Check their pushdown translation,
     // but keep the Spark filter because parquet-mr can only prune these predicates by row group.
-    if (predicate.exists(e => e.dataType == FloatType || e.dataType == DoubleType)) {
+    if (filters.exists(_.exists(e => e.dataType == FloatType || e.dataType == DoubleType))) {
       query
     } else {
       stripSparkFilter(query)
@@ -3435,7 +3435,7 @@ class ParquetV1FilterSuite extends ParquetFilterSuite {
           assert(pushedParquetFilters.exists(_.getClass === filterClass),
             s"${pushedParquetFilters.map(_.getClass).toList} did not contain ${filterClass}.")
 
-          checker(pushdownResult(query, predicate), expected)
+          checker(pushdownResult(query, maybeAnalyzedPredicate.toSeq), expected)
         } else {
           assert(selectedFilters.isEmpty, "There is filter pushed down")
         }
@@ -3498,7 +3498,7 @@ class ParquetV2FilterSuite extends ParquetFilterSuite {
           assert(pushedParquetFilters.exists(_.getClass === filterClass),
             s"${pushedParquetFilters.map(_.getClass).toList} did not contain ${filterClass}.")
 
-          checker(pushdownResult(query, predicate), expected)
+          checker(pushdownResult(query, filters), expected)
 
         case _ => assert(false, "Can not match ParquetTable in the query.")
       }
