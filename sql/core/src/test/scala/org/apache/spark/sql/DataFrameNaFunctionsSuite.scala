@@ -378,6 +378,23 @@ class DataFrameNaFunctionsSuite extends SharedSparkSession {
     assert(out1(5) === Row(null, null, null))
   }
 
+  test("SPARK-63413: replace targets only the resolved side of a self-join") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val input = Seq(8.0).toDF("v")
+      val joined = input.as("l").crossJoin(input.as("r"))
+      checkAnswer(joined.na.replace("r.V", Map(8.0 -> -1.0)), Row(8.0, -1.0))
+    }
+  }
+
+  test("SPARK-63413: case-sensitive replace distinguishes copies of the same column") {
+    val copies = withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      spark.sql("SELECT v, V FROM VALUES (8D) AS t(v)")
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkAnswer(copies.na.replace("V", Map(8.0 -> -1.0)), Row(8.0, -1.0))
+    }
+  }
+
   test("replace with null") {
     val input = Seq[(String, java.lang.Double, java.lang.Boolean)](
       ("Bob", 176.5, true),
