@@ -312,6 +312,26 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key).contains("true"))
   }
 
+  test("SPARK-63443: old checkpoints keep reading allowMultiple where it is first used") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER
+    assert(!metadata.conf.contains(entry.key))
+    assert(!OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+    // The restored value replaces the session value.
+    val sessionConf = spark.sessionState.conf.clone()
+    sessionConf.setConf(entry, true)
+    OffsetSeqMetadata.setSessionConf(metadata, sessionConf)
+    assert(!sessionConf.getConf(entry))
+  }
+
+  test("SPARK-63443: new checkpoints record reading allowMultiple on the driver") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER.key).contains("true"))
+  }
+
   test("SPARK-60632: regex pattern cost estimate is version 0 for old checkpoints") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get

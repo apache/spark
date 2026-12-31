@@ -20,12 +20,16 @@ import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.channels.WritableByteChannel;
+import java.util.List;
+import java.util.Properties;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import org.apache.commons.crypto.stream.CryptoInputStream;
 import org.apache.commons.crypto.stream.CryptoOutputStream;
+import org.apache.spark.network.TestUtils;
+import org.apache.spark.network.protocol.MessageEncoder;
 import org.apache.spark.network.util.MapConfigProvider;
 import org.apache.spark.network.util.TransportConf;
 import org.junit.jupiter.api.Test;
@@ -39,6 +43,18 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class TransportCipherSuite {
+
+  @Test
+  public void testEncryptedOneWayWrite() throws Exception {
+    SecretKeySpec key = new SecretKeySpec(new byte[16], "AES");
+    for (TransportCipher cipher : List.of(
+        new CtrTransportCipher(new Properties(), key, new byte[16], new byte[16]),
+        new GcmTransportCipher(key))) {
+      EmbeddedChannel channel = new EmbeddedChannel(MessageEncoder.INSTANCE);
+      cipher.addToChannel(channel);
+      TestUtils.assertSingleEncryptedOneWayWrite(channel);
+    }
+  }
 
   @Test
   public void testCtrBufferNotLeaksOnInternalError() throws IOException {

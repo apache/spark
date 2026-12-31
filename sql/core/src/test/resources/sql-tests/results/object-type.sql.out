@@ -5043,7 +5043,394 @@ struct<transform(arr, lambdafunction(namedlambdavariable().o.a, namedlambdavaria
 
 
 -- !query
-SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o)
+CREATE TEMPORARY VIEW object_star AS
+SELECT id, CASE WHEN id < 3 THEN object('b', id, 'a', 'x', 'n', object('y', id * 10, 'x', 'z')) END
+  AS o FROM VALUES (1), (2), (3) AS t(id)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT o.* FROM object_star ORDER BY b
+-- !query schema
+struct<b:int,a:string,n:object<y:int,x:string>>
+-- !query output
+NULL	NULL	NULL
+1	x	{"y":10,"x":"z"}
+2	x	{"y":20,"x":"z"}
+
+
+-- !query
+SELECT id, object_star.o.n.*, o.* FROM object_star ORDER BY id
+-- !query schema
+struct<id:int,y:int,x:string,b:int,a:string,n:object<y:int,x:string>>
+-- !query output
+1	10	z	1	x	{"y":10,"x":"z"}
+2	20	z	2	x	{"y":20,"x":"z"}
+3	NULL	NULL	NULL	NULL	NULL
+
+
+-- !query
+SELECT s.o.* FROM (SELECT named_struct('o', object('a', 1, 'b', named_struct('c', 2))) AS s)
+-- !query schema
+struct<a:int,b:struct<c:int>>
+-- !query output
+1	{"c":2}
+
+
+-- !query
+SELECT 1 AS id, o.* FROM (SELECT object() AS o)
+-- !query schema
+struct<id:int>
+-- !query output
+1
+
+
+-- !query
+SELECT struct(o.*) AS s, coalesce(o.*) AS c FROM (SELECT object('a', 1, 'b', 2) AS o)
+-- !query schema
+struct<s:struct<a:int,b:int>,c:int>
+-- !query output
+{"a":1,"b":2}	1
+
+
+-- !query
+SELECT count(o.*), count(DISTINCT o.*) FROM object_star
+-- !query schema
+struct<count(o.b AS b, o.a AS a, o.n AS n):bigint,count(DISTINCT o.b AS b, o.a AS a, o.n AS n):bigint>
+-- !query output
+2	2
+
+
+-- !query
+SELECT count(o.*) FROM (SELECT named_struct('b', 1, 'a', 'x') AS o)
+-- !query schema
+struct<count(o.b AS b, o.a AS a):bigint>
+-- !query output
+1
+
+
+-- !query
+SELECT o.b, count(*) FROM (SELECT o.* FROM object_star) AS o GROUP BY o.b ORDER BY o.b
+-- !query schema
+struct<b:int,count(1):bigint>
+-- !query output
+NULL	1
+1	1
+2	1
+
+
+-- !query
+SELECT o.* FROM (SELECT object('a', id % 2, 'b', 0) AS o FROM object_star)
+  GROUP BY o.a, o.b ORDER BY a
+-- !query schema
+struct<a:int,b:int>
+-- !query output
+0	0
+1	0
+
+
+-- !query
+SELECT o.* EXCEPT (a, n) FROM object_star ORDER BY b
+-- !query schema
+struct<b:int>
+-- !query output
+NULL
+1
+2
+
+
+-- !query
+SELECT o.* EXCEPT (a, n.x) FROM object_star ORDER BY b
+-- !query schema
+struct<b:int,n:object<y:int>>
+-- !query output
+NULL	NULL
+1	{"y":10}
+2	{"y":20}
+
+
+-- !query
+SELECT * EXCEPT (o) FROM object_star ORDER BY id
+-- !query schema
+struct<id:int>
+-- !query output
+1
+2
+3
+
+
+-- !query
+SELECT * EXCEPT (o.a) FROM object_star ORDER BY id
+-- !query schema
+struct<id:int,o:object<b:int,n:object<y:int,x:string>>>
+-- !query output
+1	{"b":1,"n":{"y":10,"x":"z"}}
+2	{"b":2,"n":{"y":20,"x":"z"}}
+3	NULL
+
+
+-- !query
+SELECT * EXCEPT (o.A, o.n.Y) FROM object_star ORDER BY id
+-- !query schema
+struct<id:int,o:object<b:int,n:object<x:string>>>
+-- !query output
+1	{"b":1,"n":{"x":"z"}}
+2	{"b":2,"n":{"x":"z"}}
+3	NULL
+
+
+-- !query
+SELECT typeof(o) FROM (SELECT * EXCEPT (o.b, o.n.y) FROM object_star) LIMIT 1
+-- !query schema
+struct<typeof(o):string>
+-- !query output
+object<a:string,n:object<x:string>>
+
+
+-- !query
+SELECT *, o IS NULL AS is_null, typeof(o) AS type
+  FROM (SELECT * EXCEPT (o.a, o.b, o.n) FROM object_star) ORDER BY id
+-- !query schema
+struct<id:int,o:object<>,is_null:boolean,type:string>
+-- !query output
+1	{}	false	object<>
+2	{}	false	object<>
+3	NULL	true	object<>
+
+
+-- !query
+SELECT * EXCEPT (s.o.a) FROM (SELECT named_struct('o', object('a', 1, 'b', 2), 'c', 3) AS s)
+-- !query schema
+struct<s:struct<o:object<b:int>,c:int>>
+-- !query output
+{"o":{"b":2},"c":3}
+
+
+-- !query
+SELECT * EXCEPT (o.s.a) FROM (SELECT object('s', named_struct('a', 1, 'b', 2), 'c', 3) AS o)
+-- !query schema
+struct<o:object<s:struct<b:int>,c:int>>
+-- !query output
+{"s":{"b":2},"c":3}
+
+
+-- !query
+SELECT CAST(o AS OBJECT<b INT NOT NULL, n OBJECT<y INT NOT NULL> NOT NULL>)
+  FROM (SELECT * EXCEPT (o.a, o.n.x) FROM object_star) ORDER BY id
+-- !query schema
+struct<o:object<b:int,n:object<y:int>>>
+-- !query output
+{"b":1,"n":{"y":10}}
+{"b":2,"n":{"y":20}}
+NULL
+
+
+-- !query
+SELECT CAST(o AS OBJECT<s STRUCT<n: OBJECT<y INT NOT NULL> NOT NULL> NOT NULL>)
+  FROM (SELECT * EXCEPT (o.s.n.x)
+    FROM (SELECT object('s', named_struct('n', object('x', 1, 'y', 2))) AS o))
+-- !query schema
+struct<o:object<s:struct<n:object<y:int>>>>
+-- !query output
+{"s":{"n":{"y":2}}}
+
+
+-- !query
+SELECT * EXCEPT (o.s.n.x), o.s.n IS NULL AS is_null
+  FROM (SELECT object('s', IF(id = 1, named_struct('n', object('x', 1, 'y', 2)), NULL)) AS o
+    FROM VALUES (1), (2) AS t(id)) ORDER BY is_null
+-- !query schema
+struct<o:object<s:struct<n:object<y:int>>>,is_null:boolean>
+-- !query output
+{"s":{"n":{"y":2}}}	false
+{"s":null}	true
+
+
+-- !query
+SELECT * EXCEPT (s.o.a), s.o IS NULL AS is_null
+  FROM (SELECT IF(id = 1, named_struct('o', object('a', 1, 'b', 2)), NULL) AS s
+    FROM VALUES (1), (2) AS t(id)) ORDER BY is_null
+-- !query schema
+struct<s:struct<o:object<b:int>>,is_null:boolean>
+-- !query output
+{"o":{"b":2}}	false
+NULL	true
+
+
+-- !query
+SELECT * EXCEPT (rid, o.a, o.n.x) FROM VALUES (1), (2) AS l(id)
+  LEFT JOIN (SELECT 1 AS rid, object('a', 1, 'b', 2, 'n', object('x', 3, 'y', 4)) AS o)
+  ON id = rid ORDER BY id
+-- !query schema
+struct<id:int,o:object<b:int,n:object<y:int>>>
+-- !query output
+1	{"b":2,"n":{"y":4}}
+2	NULL
+
+
+-- !query
+SELECT id, o, o.n, o.n.y FROM VALUES (1), (2) AS l(id)
+  LEFT JOIN (SELECT * EXCEPT (o.a, o.n.x)
+    FROM (SELECT 1 AS rid, object('a', 1, 'b', 2, 'n', object('x', 3, 'y', 4)) AS o))
+  ON id = rid ORDER BY id
+-- !query schema
+struct<id:int,o:object<b:int,n:object<y:int>>,n:object<y:int>,y:int>
+-- !query output
+1	{"b":2,"n":{"y":4}}	{"y":4}	4
+2	NULL	NULL	NULL
+
+
+-- !query
+SELECT struct(* EXCEPT (o.a, o.n.x)) FROM object_star ORDER BY id
+-- !query schema
+struct<struct(id, CASE WHEN (o IS NOT NULL) THEN named_struct(b, o.b AS b, n, named_struct(y, o.n AS n.y AS y) AS n) END AS o):struct<id:int,o:object<b:int,n:object<y:int>>>>
+-- !query output
+{"id":1,"o":{"b":1,"n":{"y":10}}}
+{"id":2,"o":{"b":2,"n":{"y":20}}}
+{"id":3,"o":null}
+
+
+-- !query
+SELECT count(* EXCEPT (o.a, o.n.x)) FROM object_star
+-- !query schema
+struct<count(id, CASE WHEN (o IS NOT NULL) THEN named_struct(b, o.b AS b, n, named_struct(y, o.n AS n.y AS y) AS n) END AS o):bigint>
+-- !query output
+2
+
+
+-- !query
+SELECT struct(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o)
+-- !query schema
+struct<struct(CASE WHEN (o IS NOT NULL) THEN named_struct(n, named_struct(y, o.n AS n.y AS y) AS n) END AS o):struct<o:object<n:object<y:int>>>>
+-- !query output
+{"o":{"n":{"y":2}}}
+
+
+-- !query
+SELECT struct(* EXCEPT (o.n.x))
+  FROM (SELECT named_struct('n', named_struct('x', 1, 'y', 2)) AS o)
+-- !query schema
+struct<struct(named_struct(n, named_struct(y, o.n AS n.y AS y) AS n) AS o):struct<o:struct<n:struct<y:int>>>>
+-- !query output
+{"o":{"n":{"y":2}}}
+
+
+-- !query
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY ROLLUP (o)
+  ORDER BY o NULLS LAST
+-- !query schema
+struct<o:object<b:int>>
+-- !query output
+{"b":2}
+NULL
+
+
+-- !query
+SELECT * EXCEPT (o.n.x) FROM (SELECT object('a', 1, 'n', object('x', 1, 'y', 2)) AS o)
+  GROUP BY ROLLUP (o) ORDER BY o NULLS LAST
+-- !query schema
+struct<o:object<a:int,n:object<y:int>>>
+-- !query output
+{"a":1,"n":{"y":2}}
+NULL
+
+
+-- !query
+SELECT o.* EXCEPT (missing) FROM object_star
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`missing`",
+    "proposal" : "`n`, `b`, `a`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 27,
+    "fragment" : "o.* EXCEPT (missing)"
+  } ]
+}
+
+
+-- !query
+SELECT * EXCEPT (o.missing) FROM object_star
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`missing`",
+    "fields" : "`b`, `a`, `n`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 27,
+    "fragment" : "* EXCEPT (o.missing)"
+  } ]
+}
+
+
+-- !query
+SELECT * EXCEPT (o, o.a) FROM object_star
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "EXCEPT_OVERLAPPING_COLUMNS",
+  "sqlState" : "42702",
+  "messageParameters" : {
+    "columns" : "o, o.a"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 24,
+    "fragment" : "* EXCEPT (o, o.a)"
+  } ]
+}
+
+
+-- !query
+SELECT o.a.* FROM object_star
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "STAR_EXPAND_NON_STRUCT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "attribute" : "`o`.`a`",
+    "dataType" : "\"STRING\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 12,
+    "fragment" : "o.a.*"
+  } ]
+}
+
+
+-- !query
+SELECT * EXCEPT (o.a) FROM (SELECT array(object('a', 1)) AS o)
 -- !query schema
 struct<>
 -- !query output
@@ -5052,8 +5439,8 @@ org.apache.spark.sql.AnalysisException
   "errorClass" : "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
   "sqlState" : "428H2",
   "messageParameters" : {
-    "columnName" : "__auto_generated_subquery_name.o",
-    "dataType" : "\"OBJECT<a: INT NOT NULL, b: INT NOT NULL>\""
+    "columnName" : "__auto_generated_subquery_name.o['a']",
+    "dataType" : "\"OBJECT<a: INT NOT NULL>\""
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -5066,11 +5453,53 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
-SELECT * EXCEPT (o) FROM (SELECT 1 AS id, object('a', 1, 'b', 2) AS o)
+SELECT upper(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o)
 -- !query schema
-struct<id:int>
+struct<>
 -- !query output
-1
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"CASE WHEN (o IS NOT NULL) THEN named_struct(n, named_struct(y, o.n.y)) END\"",
+    "inputType" : "\"OBJECT<n: OBJECT<y: INT NOT NULL> NOT NULL>\"",
+    "paramIndex" : "first",
+    "requiredType" : "\"STRING\"",
+    "sqlExpr" : "\"upper(CASE WHEN (o IS NOT NULL) THEN named_struct(n, named_struct(y, o.n.y)) END)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 30,
+    "fragment" : "upper(* EXCEPT (o.n.x))"
+  } ]
+}
+
+
+-- !query
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY o.b
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"o\"",
+    "expressionAnyValue" : "\"any_value(o)\""
+  }
+}
+
+
+-- !query
+DROP VIEW object_star
+-- !query schema
+struct<>
+-- !query output
+
 
 
 -- !query
