@@ -625,9 +625,17 @@ SELECT *, o IS NULL AS is_null, typeof(o) AS type
   FROM (SELECT * EXCEPT (o.a, o.b, o.n) FROM object_star) ORDER BY id;
 SELECT * EXCEPT (s.o.a) FROM (SELECT named_struct('o', object('a', 1, 'b', 2), 'c', 3) AS s);
 SELECT * EXCEPT (o.s.a) FROM (SELECT object('s', named_struct('a', 1, 'b', 2), 'c', 3) AS o);
+-- ASSERT: the other attributes stay NOT NULL, so these casts are allowed.
+SELECT CAST(o AS OBJECT<b INT NOT NULL, n OBJECT<y INT NOT NULL> NOT NULL>)
+  FROM (SELECT * EXCEPT (o.a, o.n.x) FROM object_star) ORDER BY id;
+SELECT CAST(o AS OBJECT<s STRUCT<n: OBJECT<y INT NOT NULL> NOT NULL> NOT NULL>)
+  FROM (SELECT * EXCEPT (o.s.n.x)
+    FROM (SELECT object('s', named_struct('n', object('x', 1, 'y', 2))) AS o));
 -- ASSERT: the total of a ROLLUP is a NULL OBJECT.
 SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY ROLLUP (o)
   ORDER BY o NULLS LAST;
+SELECT * EXCEPT (o.n.x) FROM (SELECT object('a', 1, 'n', object('x', 1, 'y', 2)) AS o)
+  GROUP BY ROLLUP (o) ORDER BY o NULLS LAST;
 
 -- ASSERT ERROR: the attribute does not exist, or is removed twice, or the value is not an OBJECT.
 SELECT o.* EXCEPT (missing) FROM object_star;
@@ -635,6 +643,8 @@ SELECT * EXCEPT (o.missing) FROM object_star;
 SELECT * EXCEPT (o, o.a) FROM object_star;
 SELECT o.a.* FROM object_star;
 SELECT * EXCEPT (o.a) FROM (SELECT array(object('a', 1)) AS o);
+-- ASSERT ERROR: the rebuilt OBJECT needs the whole `o`, not only the attributes that are left.
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY o.b;
 
 DROP VIEW object_star;
 

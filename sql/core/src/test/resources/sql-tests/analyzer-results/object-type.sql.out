@@ -4796,7 +4796,7 @@ Sort [b#x ASC NULLS FIRST], true
 SELECT o.* EXCEPT (a, n.x) FROM object_star ORDER BY b
 -- !query analysis
 Sort [b#x ASC NULLS FIRST], true
-+- Project [o#x.b AS b#x, structtoobject(CASE WHEN isnotnull(o#x.n) THEN named_struct(y, o#x.n.y) END, {}) AS n#x]
++- Project [o#x.b AS b#x, structtoobject(CASE WHEN isnotnull(o#x.n) THEN named_struct(y, knownnotnull(o#x.n).y) END, {}) AS n#x]
    +- SubqueryAlias object_star
       +- View (`object_star`, [id#x, o#x])
          +- Project [cast(id#x as int) AS id#x, cast(o#x as object<b:int,a:string,n:object<y:int,x:string>>) AS o#x]
@@ -4822,7 +4822,7 @@ Sort [id#x ASC NULLS FIRST], true
 SELECT * EXCEPT (o.a) FROM object_star ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(b, o#x.b, n, o#x.n) END, {}, {}) AS o#x]
++- Project [id#x, structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(b, knownnotnull(o#x).b, n, knownnotnull(o#x).n) END, {}, {}) AS o#x]
    +- SubqueryAlias object_star
       +- View (`object_star`, [id#x, o#x])
          +- Project [cast(id#x as int) AS id#x, cast(o#x as object<b:int,a:string,n:object<y:int,x:string>>) AS o#x]
@@ -4835,7 +4835,7 @@ Sort [id#x ASC NULLS FIRST], true
 SELECT * EXCEPT (o.A, o.n.Y) FROM object_star ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(b, o#x.b, n, structtoobject(CASE WHEN isnotnull(o#x.n) THEN named_struct(x, o#x.n.x) END, {})) END, {}, {}) AS o#x]
++- Project [id#x, structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(b, knownnotnull(o#x).b, n, structtoobject(named_struct(x, knownnotnull(knownnotnull(o#x).n).x), {})) END, {}, {}) AS o#x]
    +- SubqueryAlias object_star
       +- View (`object_star`, [id#x, o#x])
          +- Project [cast(id#x as int) AS id#x, cast(o#x as object<b:int,a:string,n:object<y:int,x:string>>) AS o#x]
@@ -4851,7 +4851,7 @@ GlobalLimit 1
 +- LocalLimit 1
    +- Project [typeof(o#x) AS typeof(o)#x]
       +- SubqueryAlias __auto_generated_subquery_name
-         +- Project [id#x, structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(a, o#x.a, n, structtoobject(CASE WHEN isnotnull(o#x.n) THEN named_struct(x, o#x.n.x) END, {})) END, {}, {}) AS o#x]
+         +- Project [id#x, structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(a, knownnotnull(o#x).a, n, structtoobject(named_struct(x, knownnotnull(knownnotnull(o#x).n).x), {})) END, {}, {}) AS o#x]
             +- SubqueryAlias object_star
                +- View (`object_star`, [id#x, o#x])
                   +- Project [cast(id#x as int) AS id#x, cast(o#x as object<b:int,a:string,n:object<y:int,x:string>>) AS o#x]
@@ -4879,7 +4879,7 @@ Sort [id#x ASC NULLS FIRST], true
 -- !query
 SELECT * EXCEPT (s.o.a) FROM (SELECT named_struct('o', object('a', 1, 'b', 2), 'c', 3) AS s)
 -- !query analysis
-Project [named_struct(o, structtoobject(CASE WHEN isnotnull(s#x.o) THEN named_struct(b, s#x.o.b) END, {}), c, s#x.c) AS s#x]
+Project [named_struct(o, structtoobject(CASE WHEN isnotnull(s#x.o) THEN named_struct(b, knownnotnull(s#x.o).b) END, {}), c, s#x.c) AS s#x]
 +- SubqueryAlias __auto_generated_subquery_name
    +- Project [named_struct(o, object(a, 1, b, 2), c, 3) AS s#x]
       +- OneRowRelation
@@ -4888,10 +4888,40 @@ Project [named_struct(o, structtoobject(CASE WHEN isnotnull(s#x.o) THEN named_st
 -- !query
 SELECT * EXCEPT (o.s.a) FROM (SELECT object('s', named_struct('a', 1, 'b', 2), 'c', 3) AS o)
 -- !query analysis
-Project [structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(s, named_struct(b, o#x.s.b), c, o#x.c) END, {}, {}) AS o#x]
+Project [structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(s, named_struct(b, knownnotnull(o#x).s.b), c, knownnotnull(o#x).c) END, {}, {}) AS o#x]
 +- SubqueryAlias __auto_generated_subquery_name
    +- Project [object(s, named_struct(a, 1, b, 2), c, 3) AS o#x]
       +- OneRowRelation
+
+
+-- !query
+SELECT CAST(o AS OBJECT<b INT NOT NULL, n OBJECT<y INT NOT NULL> NOT NULL>)
+  FROM (SELECT * EXCEPT (o.a, o.n.x) FROM object_star) ORDER BY id
+-- !query analysis
+Project [o#x]
++- Sort [id#x ASC NULLS FIRST], true
+   +- Project [cast(o#x as object<b:int,n:object<y:int>>) AS o#x, id#x]
+      +- SubqueryAlias __auto_generated_subquery_name
+         +- Project [id#x, structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(b, knownnotnull(o#x).b, n, structtoobject(named_struct(y, knownnotnull(knownnotnull(o#x).n).y), {})) END, {}, {}) AS o#x]
+            +- SubqueryAlias object_star
+               +- View (`object_star`, [id#x, o#x])
+                  +- Project [cast(id#x as int) AS id#x, cast(o#x as object<b:int,a:string,n:object<y:int,x:string>>) AS o#x]
+                     +- Project [id#x, CASE WHEN (id#x < 3) THEN object(b, id#x, a, x, n, object(y, (id#x * 10), x, z)) END AS o#x]
+                        +- SubqueryAlias t
+                           +- LocalRelation [id#x]
+
+
+-- !query
+SELECT CAST(o AS OBJECT<s STRUCT<n: OBJECT<y INT NOT NULL> NOT NULL> NOT NULL>)
+  FROM (SELECT * EXCEPT (o.s.n.x)
+    FROM (SELECT object('s', named_struct('n', object('x', 1, 'y', 2))) AS o))
+-- !query analysis
+Project [cast(o#x as object<s:struct<n:object<y:int>>>) AS o#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(s, named_struct(n, structtoobject(named_struct(y, knownnotnull(knownnotnull(o#x).s.n).y), {}))) END, {}) AS o#x]
+      +- SubqueryAlias __auto_generated_subquery_name
+         +- Project [object(s, named_struct(n, object(x, 1, y, 2))) AS o#x]
+            +- OneRowRelation
 
 
 -- !query
@@ -4899,11 +4929,24 @@ SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY ROLLUP 
   ORDER BY o NULLS LAST
 -- !query analysis
 Sort [o#x ASC NULLS LAST], true
-+- Aggregate [o#x, spark_grouping_id#xL], [structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(b, o#x.b) END, {}) AS o#x]
++- Aggregate [o#x, spark_grouping_id#xL], [structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(b, knownnotnull(o#x).b) END, {}) AS o#x]
    +- Expand [[o#x, o#x, 0], [o#x, null, 1]], [o#x, o#x, spark_grouping_id#xL]
       +- Project [o#x, o#x AS o#x]
          +- SubqueryAlias __auto_generated_subquery_name
             +- Project [object(a, 1, b, 2) AS o#x]
+               +- OneRowRelation
+
+
+-- !query
+SELECT * EXCEPT (o.n.x) FROM (SELECT object('a', 1, 'n', object('x', 1, 'y', 2)) AS o)
+  GROUP BY ROLLUP (o) ORDER BY o NULLS LAST
+-- !query analysis
+Sort [o#x ASC NULLS LAST], true
++- Aggregate [o#x, spark_grouping_id#xL], [structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(a, knownnotnull(o#x).a, n, structtoobject(named_struct(y, knownnotnull(knownnotnull(o#x).n).y), {})) END, {}, {}) AS o#x]
+   +- Expand [[o#x, o#x, 0], [o#x, null, 1]], [o#x, o#x, spark_grouping_id#xL]
+      +- Project [o#x, o#x AS o#x]
+         +- SubqueryAlias __auto_generated_subquery_name
+            +- Project [object(a, 1, n, object(x, 1, y, 2)) AS o#x]
                +- OneRowRelation
 
 
@@ -5008,6 +5051,20 @@ org.apache.spark.sql.AnalysisException
     "stopIndex" : 21,
     "fragment" : "* EXCEPT (o.a)"
   } ]
+}
+
+
+-- !query
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY o.b
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "MISSING_AGGREGATION",
+  "sqlState" : "42803",
+  "messageParameters" : {
+    "expression" : "\"o\"",
+    "expressionAnyValue" : "\"any_value(o)\""
+  }
 }
 
 

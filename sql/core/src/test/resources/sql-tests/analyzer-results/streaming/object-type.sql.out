@@ -585,7 +585,7 @@ FROM (
 -- !query analysis
 ~Project [o#x.a AS a#x, o#x.b AS b#x, typeof(o#x) AS shape#x]
 +- ~SubqueryAlias __auto_generated_subquery_name
-   +- ~Project [structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(a, o#x.a, b, o#x.b) END, {}, {}) AS o#x]
+   +- ~Project [structtoobject(CASE WHEN isnotnull(o#x) THEN named_struct(a, knownnotnull(o#x).a, b, knownnotnull(o#x).b) END, {}, {}) AS o#x]
       +- ~SubqueryAlias __auto_generated_subquery_name
          +- ~Project [object(a, v#x, c, x, b, (v#x + 1)) AS o#x]
             +- ~SubqueryAlias spark_catalog.default.streaming_sql_golden_object_enabled_source

@@ -123,10 +123,10 @@ class SqlObjectStarSuite extends QueryTest with SharedSparkSession {
       onEachAnalyzer(s"SELECT * EXCEPT ($name.a, $name.n.x, id, $other) FROM v") { df =>
         checkAnswer(df, expected)
         val Seq(b, n) = attributes(df.schema(name))
-        assert((b.name, b.dataType, b.metadata) === ("b", IntegerType, comment("the b")))
-        assert((n.name, n.metadata) === ("n", comment("the n")))
+        assert(b === StructField("b", IntegerType, nullable = false, comment("the b")))
+        assert((n.name, n.nullable, n.metadata) === ("n", true, comment("the n")))
         val Seq(y) = attributes(n)
-        assert((y.name, y.dataType, y.metadata) === ("y", StringType, comment("y of n")))
+        assert(y === StructField("y", StringType, nullable = false, comment("y of n")))
       }
     }
   }
@@ -139,13 +139,8 @@ class SqlObjectStarSuite extends QueryTest with SharedSparkSession {
   }
 
   test("SPARK-63480: * EXCEPT gives a NULL OBJECT for the total of a ROLLUP") {
-    withTempView("v") {
-      input.createOrReplaceTempView("v")
-      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
-        checkAnswer(
-          sql("SELECT * EXCEPT (r.a, r.n) FROM (SELECT r FROM v) GROUP BY ROLLUP (r)"),
-          Seq(Row(Row(11)), Row(Row(21)), Row(null)))
-      }
+    onEachAnalyzer("SELECT * EXCEPT (r.a, r.n) FROM (SELECT r FROM v) GROUP BY ROLLUP (r)") { df =>
+      checkAnswer(df, Seq(Row(Row(11)), Row(Row(21)), Row(null)))
     }
   }
 }

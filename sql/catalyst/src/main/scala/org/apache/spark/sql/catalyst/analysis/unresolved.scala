@@ -827,8 +827,11 @@ case class UnresolvedStarExceptOrReplace(
     //            except). NOTE: this case isn't explicitly listed in the `collect` below since we
     //            'collect' columns which match the cases above and omit ones that fall into this
     //            remaining case.
-    def filterColumns(columns: Seq[NamedExpression], excepts: Seq[(NamedExpression, Seq[String])])
-      : Seq[NamedExpression] = {
+    // `insideObject` is whether the columns are read from an OBJECT, at any depth.
+    def filterColumns(
+        columns: Seq[NamedExpression],
+        excepts: Seq[(NamedExpression, Seq[String])],
+        insideObject: Boolean = false): Seq[NamedExpression] = {
       val groupedExcepts = groupByColumn(excepts)
       // map input columns while searching for the except entry corresponding to the current column
       columns.map(col => col -> groupedExcepts.get(col.toAttribute)).collect {
@@ -842,8 +845,11 @@ case class UnresolvedStarExceptOrReplace(
             // for this case - just throw internal error
             case _ => throw SparkException.internalError("Invalid column type")
           }
+          val isObject = col.dataType.isInstanceOf[SqlObjectType]
+          // The guard below protects the attributes of an OBJECT, so they keep their NOT NULL.
+          val source = if (isObject) KnownNotNull(col) else col
           val extractedFields = fields.zipWithIndex.map { case (f, i) =>
-            Alias(GetStructField(col, i), f.name)()
+            Alias(GetStructField(source, i), f.name)()
           }
           val newExcepts = nestedExcepts.map { nestedExcept =>
             // INVARIANT: we cannot have duplicate column names in nested columns, thus, this `head`
@@ -853,7 +859,8 @@ case class UnresolvedStarExceptOrReplace(
                   col.toAttribute -> nestedExcept.tail
               }.get
           }
-          val newFields = filterColumns(extractedFields.toImmutableArraySeq, newExcepts)
+          val newFields = filterColumns(
+            extractedFields.toImmutableArraySeq, newExcepts, insideObject || isObject)
           val newStruct = CreateStruct(newFields)
           // Dropping a nested field must not change the nullness of the enclosing struct.
           // CreateStruct is never nullable, so a NULL struct would otherwise be rebuilt as a
@@ -865,13 +872,18 @@ case class UnresolvedStarExceptOrReplace(
           val newCol = col.dataType match {
             case _: SqlObjectType =>
               // A NULL OBJECT stays NULL, also when no attribute is left, as in `object_delete`.
-              // A NOT NULL `col` also gets the guard, as ROLLUP can make it nullable later.
+              // A NOT NULL `col` also gets the guard, as ROLLUP can make it nullable later. Inside
+              // an OBJECT, the guard of that OBJECT covers this case.
               val removed = newExcepts.collect { case (attribute, Nil) => attribute.exprId }.toSet
               val keptMetadata = extractedFields.zip(fields).collect {
                 case (extracted, field) if !removed(extracted.exprId) => field.metadata
               }
-              StructToObject(
-                CaseWhen(Seq(IsNotNull(col) -> newStruct)), keptMetadata.toImmutableArraySeq)
+              val guarded = if (insideObject && !col.nullable) {
+                newStruct
+              } else {
+                CaseWhen(Seq(IsNotNull(col) -> newStruct))
+              }
+              StructToObject(guarded, keptMetadata.toImmutableArraySeq)
             case _ if col.nullable && newFields.nonEmpty =>
               If(IsNull(col), Literal(null, newStruct.dataType), newStruct)
             case _ => newStruct
