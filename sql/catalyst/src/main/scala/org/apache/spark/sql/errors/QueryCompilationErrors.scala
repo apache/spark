@@ -2021,20 +2021,6 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
         "value" -> value))
   }
 
-  def objectMetadataTypeMismatchError(
-      columnName: String,
-      metadataKey: String,
-      value: String,
-      dataType: DataType): Throwable = {
-    new AnalysisException(
-      errorClass = "INVALID_OBJECT_TYPE_METADATA.TYPE_MISMATCH",
-      messageParameters = Map(
-        "columnName" -> toSQLId(Seq(columnName)),
-        "metadataKey" -> metadataKey,
-        "value" -> value,
-        "dataType" -> toSQLType(dataType)))
-  }
-
   def objectMetadataUnresolvedPathError(
       columnName: String,
       metadataKey: String,

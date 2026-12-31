@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.util
 
-import org.apache.spark.{SparkException, SparkFunSuite, SparkThrowable}
+import org.apache.spark.{SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
@@ -44,6 +44,7 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
       val read = DataType.fromJson(stored.json).asInstanceOf[StructType]
       assert(read === stored)
       assert(decode(read) === schema)
+      assert(decode(schema) === schema)
     }
     stored
   }
@@ -286,29 +287,41 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
     checkRoundTrip(new StructType().add("c", unrelated))
   }
 
-  test("SPARK-63482: a type string that does not describe the type is an error") {
-    def withTypeString(column: StructField, typeString: String): StructType = {
-      StructType(Array(column.copy(metadata = new MetadataBuilder()
-        .withMetadata(column.metadata)
-        .putString("__CHAR_VARCHAR_TYPE_STRING", typeString)
-        .build())))
+  test("SPARK-63482: the type decides if the type string is out of date") {
+    // After ALTER TABLE changes a nested field, a V2 catalog has the new type with the old string.
+    def column(ddl: String, typeString: String): StructType = {
+      StructType(schemaOf(ddl).map(_.copy(metadata = new MetadataBuilder()
+        .putString("__CHAR_VARCHAR_TYPE_STRING", typeString).build())))
     }
-    val declared = schemaOf("c OBJECT<a CHAR(3), b INT>").head
-    val column = CharVarcharUtils.charVarcharField(declared, firstClassTypes = false)
-    val stored = encode(StructType(Array(column))).head
-    Seq("struct<a:char(3),b:bigint>", "struct<`a`:char(3),b:int>", "char(3)").foreach { raw =>
-      checkError(
-        exception = intercept[AnalysisException](decode(withTypeString(stored, raw))),
-        condition = "INVALID_OBJECT_TYPE_METADATA.TYPE_MISMATCH",
-        parameters = Map(
-          "columnName" -> "`c`",
-          "metadataKey" -> "__CHAR_VARCHAR_TYPE_STRING",
-          "value" -> raw,
-          "dataType" -> "\"STRUCT<a: CHAR(3), b: INT>\""))
-    }
-    Seq(column, schemaOf("c STRUCT<a: STRING>").head).foreach { c =>
-      val e = intercept[SparkException](encode(withTypeString(c, "object<a:char(3),b:bigint>")))
-      assert(e.getCondition === "INTERNAL_ERROR")
+    def typeStringOf(schema: StructType): Option[String] =
+      CharVarcharUtils.getRawTypeString(schema.head.metadata)
+
+    val before = "object<a:char(3),b:int>"
+    Seq(
+      "c OBJECT<a CHAR(3), b BIGINT>" -> Some("object<a:char(3),b:bigint>"),
+      "c OBJECT<a CHAR(3), b INT, n INT>" -> Some("object<a:char(3),b:int,n:int>"),
+      "c OBJECT<a2 CHAR(3), b INT>" -> Some("object<a2:char(3),b:int>"),
+      "c OBJECT<a CHAR(3)>" -> Some("object<a:char(3)>"),
+      "c OBJECT<b INT>" -> None,
+      "c OBJECT<b INT, s STRING>" -> None,
+      "c STRUCT<a: CHAR(3), b: BIGINT>" -> Some("struct<a:char(3),b:bigint>")
+    ).foreach { case (ddl, expected) =>
+      withClue(s"$ddl: ") {
+        val stored = encode(column(ddl, before))
+        assert(typeStringOf(stored) === expected.map(_.replace("object<", "struct<")))
+        assert(typeStringOf(decode(stored)) === expected)
+        // The same change by a Spark version without the OBJECT type.
+        val changed = StructType(stored.map { c =>
+          c.copy(metadata = new MetadataBuilder().withMetadata(c.metadata)
+            .putString("__CHAR_VARCHAR_TYPE_STRING", before.replace("object<", "struct<"))
+            .build())
+        })
+        if (ddl.startsWith("c OBJECT")) {
+          assert(decode(changed) ===
+            StructType(schemaOf(ddl).map(_.copy(metadata = decode(stored).head.metadata))))
+          assert(typeStringOf(decode(changed)) === expected)
+        }
+      }
     }
   }
 }

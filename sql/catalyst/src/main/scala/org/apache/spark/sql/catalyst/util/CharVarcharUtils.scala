@@ -317,20 +317,9 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     getRawTypeString(metadata).map(parseRawType)
   }
 
-  /**
-   * Parses a type string that was stored in the metadata of a column. The column already has the
-   * type, so an OBJECT is accepted when `spark.sql.objectType.enabled` is off as well.
-   */
+  /** Parses a type string that was stored in the metadata of a column. */
   private[sql] def parseRawType(raw: String): DataType = {
-    def parse(): DataType = StoredSqlText.withStoredText(CatalystSqlParser.parseDataType(raw))
-    val conf = SQLConf.get
-    if (conf.objectTypeEnabled || !raw.contains("object<")) {
-      parse()
-    } else {
-      val objectConf = conf.clone()
-      objectConf.setConf(SQLConf.OBJECT_TYPE_ENABLED, true)
-      SQLConf.withExistingConf(objectConf)(parse())
-    }
+    StoredSqlText.withColumnType(CatalystSqlParser.parseDataType(raw))
   }
 
   // `catalogString` leaves struct field names (as Hive expects) and object field names unquoted,
@@ -422,11 +411,12 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     respellRawType(dataType, raw, _.typeName, _ => "struct", identity[String])
 
   /**
-   * The inverse of [[replaceObjectInRawType]]. `dataType` has the OBJECTs. The type string is not
-   * parsed, because its field names are not quoted.
+   * The inverse of [[replaceObjectInRawType]]. `dataType` has the OBJECTs. Also accepts a type
+   * string that has them already.
    */
   private[util] def restoreObjectInRawType(dataType: DataType, raw: String): Option[String] =
     respellRawType(dataType, raw, _ => "struct", _.typeName, identity[String])
+      .orElse(respellRawType(dataType, raw, _.typeName, _.typeName, identity[String]))
 
   /**
    * Rewrites the type string `raw`, which is the `catalogString` of `dt` except for CHAR/VARCHAR.

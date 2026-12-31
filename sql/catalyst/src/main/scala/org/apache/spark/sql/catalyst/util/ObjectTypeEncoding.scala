@@ -22,7 +22,6 @@ import scala.collection.mutable
 import org.json4s.{JArray, JObject, JString}
 import org.json4s.jackson.JsonMethods.{compact, render}
 
-import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.types._
@@ -60,15 +59,18 @@ private[sql] object ObjectTypeEncoding {
   private val KEY = "key"
   private val VALUE = "value"
 
+  private val TYPE_STRING_KEY = CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY
+
   /**
-   * Returns the stored form of `schema`. Fails if a STRUCT has two fields with the same name and
-   * there is an OBJECT in one of them, because a path cannot tell these fields apart.
+   * Returns the stored form of `schema`. Do not call it for a schema that is already in this form:
+   * it has no OBJECT, so the marker would be dropped. Fails if a STRUCT has two fields with the
+   * same name and there is an OBJECT in one of them, because a path cannot tell them apart.
    */
   def encode(schema: StructType): StructType = StructType(schema.map(encodeColumn))
 
   private def encodeColumn(column: StructField): StructField = {
     val paths = objectPaths(column.dataType, Vector(column.name))
-    val encoded = mapTypeStrings(column)(encodeTypeString)
+    val encoded = mapTypeStrings(column)(CharVarcharUtils.replaceObjectInRawType)
     // The paths come from the type alone, so a marker that is already there is not kept.
     if (paths.nonEmpty) {
       val marker = paths.map { path =>
@@ -106,18 +108,6 @@ private[sql] object ObjectTypeEncoding {
     }
   }
 
-  private def encodeTypeString(field: StructField, typeString: String): String = {
-    if (hasObject(field.dataType) || typeString.contains("object<")) {
-      CharVarcharUtils.replaceObjectInRawType(field.dataType, typeString).getOrElse {
-        throw SparkException.internalError(
-          s"The type string $typeString of ${field.name} does not describe its type " +
-            s"${field.dataType.catalogString}.")
-      }
-    } else {
-      typeString
-    }
-  }
-
   /** Also true for a [[UserDefinedType]] that is stored as an OBJECT: type strings show it. */
   private def hasObject(dataType: DataType): Boolean = dataType.existsRecursively {
     case _: SqlObjectType => true
@@ -125,23 +115,40 @@ private[sql] object ObjectTypeEncoding {
     case _ => false
   }
 
-  /** Applies `f` to the CHAR/VARCHAR type strings of `field` and of all fields nested in it. */
+  /**
+   * Applies `convert` to the CHAR/VARCHAR type strings of `field` and of all fields nested in it.
+   *
+   * A type string can be out of date: after ALTER TABLE changes a nested field, a V2 catalog
+   * stores the new type with the old string. `convert` returns None for it, and the type decides.
+   */
   private def mapTypeStrings(field: StructField)(
-      f: (StructField, String) => String): StructField = {
+      convert: (DataType, String) => Option[String]): StructField = {
     def mapNested(dataType: DataType): DataType = dataType match {
-      case StructType(fields) => StructType(fields.map(mapTypeStrings(_)(f)))
-      case SqlObjectType(fields) => SqlObjectType(fields.map(mapTypeStrings(_)(f)))
+      case StructType(fields) => StructType(fields.map(mapTypeStrings(_)(convert)))
+      case SqlObjectType(fields) => SqlObjectType(fields.map(mapTypeStrings(_)(convert)))
       case a: ArrayType => a.copy(elementType = mapNested(a.elementType))
       case m: MapType =>
         m.copy(keyType = mapNested(m.keyType), valueType = mapNested(m.valueType))
       case other => other
     }
-    val metadata = CharVarcharUtils.getRawTypeString(field.metadata).fold(field.metadata) { raw =>
-      new MetadataBuilder().withMetadata(field.metadata)
-        .putString(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY, f(field, raw))
-        .build()
+    val dataType = field.dataType
+    val metadata = CharVarcharUtils.getRawTypeString(field.metadata) match {
+      case Some(typeString) if hasObject(dataType) || typeString.contains("object<") =>
+        val builder = new MetadataBuilder().withMetadata(field.metadata)
+        val current = convert(dataType, typeString).orElse {
+          if (CharVarcharUtils.hasCharVarchar(dataType)) {
+            convert(dataType, dataType.catalogString)
+          } else {
+            None
+          }
+        }
+        current match {
+          case Some(s) => builder.putString(TYPE_STRING_KEY, s).build()
+          case None => builder.remove(TYPE_STRING_KEY).build()
+        }
+      case _ => field.metadata
     }
-    field.copy(dataType = mapNested(field.dataType), metadata = metadata)
+    field.copy(dataType = mapNested(dataType), metadata = metadata)
   }
 
   /**
@@ -159,7 +166,7 @@ private[sql] object ObjectTypeEncoding {
     } else {
       column
     }
-    mapTypeStrings(decoded)(decodeTypeString(column.name))
+    mapTypeStrings(decoded)(CharVarcharUtils.restoreObjectInRawType)
   }
 
   /** Returns the paths of the marker, with the current name of the column as the first segment. */
@@ -210,22 +217,5 @@ private[sql] object ObjectTypeEncoding {
     val dataType = visit(column.dataType, Vector(column.name))
     paths.find(!found.contains(_)).foreach(unresolvedPath)
     dataType
-  }
-
-  private def decodeTypeString(columnName: String)(
-      field: StructField, typeString: String): String = {
-    if (hasObject(field.dataType)) {
-      // The type string takes precedence over the type of the column, so with a type string that
-      // cannot be converted, the OBJECT would silently become a STRUCT again.
-      CharVarcharUtils.restoreObjectInRawType(field.dataType, typeString).getOrElse {
-        throw QueryCompilationErrors.objectMetadataTypeMismatchError(
-          columnName,
-          CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY,
-          typeString,
-          DataTypeUtils.objectsAsStructs(field.dataType))
-      }
-    } else {
-      typeString
-    }
   }
 }

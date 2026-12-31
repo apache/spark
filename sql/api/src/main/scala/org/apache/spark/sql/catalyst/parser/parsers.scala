@@ -30,7 +30,7 @@ import org.apache.spark.{QueryContext, SparkException, SparkThrowable, SparkThro
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext, WithOrigin}
-import org.apache.spark.sql.catalyst.util.SparkParserUtils
+import org.apache.spark.sql.catalyst.util.{SparkParserUtils, StoredSqlText}
 import org.apache.spark.sql.errors.QueryParsingErrors
 import org.apache.spark.sql.internal.SqlApiConf
 import org.apache.spark.sql.types.{DataType, StructType}
@@ -630,7 +630,7 @@ object AbstractParser extends Logging {
   def configureLexer(lexer: SqlBaseLexer, conf: SqlApiConf): Unit = {
     lexer.optional_references_enabled = conf.optionalReferencesEnabled
     lexer.double_quoted_identifiers = conf.doubleQuotedIdentifiers
-    lexer.object_type_enabled = conf.objectTypeEnabled
+    lexer.object_type_enabled = conf.objectTypeEnabled || StoredSqlText.isParsingColumnType
   }
 
   /**
