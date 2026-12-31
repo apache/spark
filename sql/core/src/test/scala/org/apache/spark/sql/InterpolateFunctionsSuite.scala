@@ -783,30 +783,33 @@ class InterpolateFunctionsSuite extends QueryTest with SharedSparkSession with Q
         Seq(
           Row("p2", ts(0), null, null), Row("p2", ts(15), 10, 10), Row("p2", null, 20, 20),
           Row("p2", null, null, null)))
-      // A window with only running frames gets a group limit for a rank filter. FFILL reads
-      // only the rows up to the current row, so the limit keeps its fills.
-      val limited = sql(
-        s"""SELECT p, ts, v, interpolate_ffill(v) OVER w AS f FROM readings
-           |WINDOW w AS ($w) QUALIFY row_number() OVER w <= 4""".stripMargin)
-      assert(limited.queryExecution.optimizedPlan.collect {
-        case l: WindowGroupLimit => l
-      }.length == 1)
-      checkAnswer(limited, Seq(
-        Row("p1", ts(0), null, null), Row("p1", ts(15), 90, 90), Row("p1", ts(30), null, 90),
-        Row("p1", ts(45), null, 90),
-        Row("p2", null, 20, 20), Row("p2", ts(0), null, null), Row("p2", ts(15), 10, 10)))
-      // With BFILL in the window, the window reads the whole partition and gets no limit.
-      val whole = sql(
-        s"""SELECT p, ts, v, interpolate_ffill(v) OVER w AS f FROM readings
-           |WINDOW w AS ($w) QUALIFY row_number() OVER w <= 4
-           |  AND interpolate_bfill(v) OVER w IS NOT NULL""".stripMargin)
-      assert(whole.queryExecution.optimizedPlan.collect {
-        case l: WindowGroupLimit => l
-      }.isEmpty)
-      checkAnswer(whole, Seq(
-        Row("p1", ts(0), null, null), Row("p1", ts(15), 90, 90), Row("p1", ts(30), null, 90),
-        Row("p1", ts(45), null, 90),
-        Row("p2", null, 20, 20), Row("p2", ts(0), null, null), Row("p2", ts(15), 10, 10)))
+      // The group limit depends on the threshold, so the test pins it.
+      withSQLConf(SQLConf.WINDOW_GROUP_LIMIT_THRESHOLD.key -> "1000") {
+        // A window with only running frames gets a group limit for a rank filter. FFILL reads
+        // only the rows up to the current row, so the limit keeps its fills.
+        val limited = sql(
+          s"""SELECT p, ts, v, interpolate_ffill(v) OVER w AS f FROM readings
+             |WINDOW w AS ($w) QUALIFY row_number() OVER w <= 4""".stripMargin)
+        assert(limited.queryExecution.optimizedPlan.collect {
+          case l: WindowGroupLimit => l
+        }.length == 1)
+        checkAnswer(limited, Seq(
+          Row("p1", ts(0), null, null), Row("p1", ts(15), 90, 90), Row("p1", ts(30), null, 90),
+          Row("p1", ts(45), null, 90),
+          Row("p2", null, 20, 20), Row("p2", ts(0), null, null), Row("p2", ts(15), 10, 10)))
+        // With BFILL in the window, the window reads the whole partition and gets no limit.
+        val whole = sql(
+          s"""SELECT p, ts, v, interpolate_ffill(v) OVER w AS f FROM readings
+             |WINDOW w AS ($w) QUALIFY row_number() OVER w <= 4
+             |  AND interpolate_bfill(v) OVER w IS NOT NULL""".stripMargin)
+        assert(whole.queryExecution.optimizedPlan.collect {
+          case l: WindowGroupLimit => l
+        }.isEmpty)
+        checkAnswer(whole, Seq(
+          Row("p1", ts(0), null, null), Row("p1", ts(15), 90, 90), Row("p1", ts(30), null, 90),
+          Row("p1", ts(45), null, 90),
+          Row("p2", null, 20, 20), Row("p2", ts(0), null, null), Row("p2", ts(15), 10, 10)))
+      }
     }
   }
 
