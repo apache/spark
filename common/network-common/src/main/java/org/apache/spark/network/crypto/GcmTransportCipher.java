@@ -39,7 +39,8 @@ import java.security.InvalidAlgorithmParameterException;
 
 public class GcmTransportCipher implements TransportCipher {
     private static final String HKDF_ALG = "HmacSha256";
-    private static final int LENGTH_HEADER_BYTES = 8;
+    @VisibleForTesting
+    static final int LENGTH_HEADER_BYTES = 8;
     @VisibleForTesting
     static final int CIPHERTEXT_BUFFER_SIZE = 32 * 1024; // 32KB
     // Maximum plaintext bytes to accumulate before flushing to downstream handlers, even
@@ -305,7 +306,7 @@ public class GcmTransportCipher implements TransportCipher {
         private final AesGcmHkdfStreaming aesGcmHkdfStreaming;
         private StreamSegmentDecrypter decrypter;
         private final int headerLength;
-        private final int plaintextSegmentSize;
+        private final int ciphertextOverhead;
         private boolean decrypterInit = false;
         private boolean completed = false;
         private int segmentNumber = 0;
@@ -328,7 +329,7 @@ public class GcmTransportCipher implements TransportCipher {
             ciphertextBuffer =
                     ByteBuffer.allocate(aesGcmHkdfStreaming.getCiphertextSegmentSize());
             decrypter = aesGcmHkdfStreaming.newStreamSegmentDecrypter();
-            plaintextSegmentSize = aesGcmHkdfStreaming.getPlaintextSegmentSize();
+            ciphertextOverhead = aesGcmHkdfStreaming.getCiphertextOverhead();
         }
 
         /**
@@ -457,8 +458,16 @@ public class GcmTransportCipher implements TransportCipher {
                         // If the ciphertext buffer is full, or this is the last segment,
                         // then decrypt it and fire a read.
                         if (ciphertextBuffer.limit() == ciphertextBuffer.capacity() || completed) {
-                            ByteBuffer plaintextBuffer = ByteBuffer.allocate(plaintextSegmentSize);
                             ciphertextBuffer.flip();
+                            int ciphertextSize = ciphertextBuffer.remaining();
+                            if (ciphertextSize < ciphertextOverhead) {
+                                throw new IllegalStateException("Ciphertext segment is shorter "
+                                        + "than its authentication tag.");
+                            }
+                            // Fetched blocks retain this array. Allocate only the plaintext
+                            // bytes so small blocks do not retain full-segment backing arrays.
+                            ByteBuffer plaintextBuffer = ByteBuffer.allocate(
+                                    ciphertextSize - ciphertextOverhead);
                             decrypter.decryptSegment(
                                     ciphertextBuffer,
                                     segmentNumber,
