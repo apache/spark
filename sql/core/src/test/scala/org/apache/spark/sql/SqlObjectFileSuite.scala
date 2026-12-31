@@ -116,17 +116,40 @@ class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
               StructType.fromDDL("o OBJECT<a: INT>, q OBJECT<b: INT>, p INT"))
             checkAnswer(read(path), Seq(Row(Row(1), null, 1), Row(Row(2), Row(3), 2)))
           }
-          // The files do not agree on the type, and STRUCT and OBJECT match their fields in
-          // different ways.
-          withTempPath { dir =>
-            val path = dir.getCanonicalPath
-            sql("SELECT object('a', 1) AS o").write.format(format).save(s"$path/p=1")
-            sql("SELECT named_struct('a', 2) AS o").write.format(format).save(s"$path/p=2")
-            val e = intercept[SparkException](read(path))
-            assert(e.getCondition === "CANNOT_MERGE_SCHEMAS")
-            checkAnswer(
-              spark.read.schema("o OBJECT<a: INT>").format(format).load(path).select("o"),
-              Seq(Row(Row(1)), Row(Row(2))))
+          // The files do not agree on the attributes, or on the type: STRUCT and OBJECT match
+          // their fields in different ways.
+          Seq("object('a', 2, 'b', 3)", "named_struct('a', 2)").foreach { other =>
+            withTempPath { dir =>
+              val path = dir.getCanonicalPath
+              sql("SELECT object('a', 1) AS o").write.format(format).save(s"$path/p=1")
+              sql(s"SELECT $other AS o").write.format(format).save(s"$path/p=2")
+              val e = intercept[SparkException](read(path))
+              assert(e.getCondition === "CANNOT_MERGE_SCHEMAS", other)
+              checkAnswer(
+                spark.read.schema("o OBJECT<a: INT>").format(format).load(path).select("o"),
+                Seq(Row(Row(1)), Row(Row(2))))
+            }
+          }
+        }
+      }
+    }
+
+    test(s"SPARK-63485: a filter on an OBJECT attribute skips data of $format files") {
+      withObjectType() {
+        withV1AndV2 {
+          withTable("t") {
+            withTempPath { dir =>
+              val path = dir.getCanonicalPath
+              spark.range(5).selectExpr("object('a', id, 'b', object('c', id)) AS o").coalesce(1)
+                .write.format(format).save(path)
+              sql(s"CREATE TABLE t USING $format LOCATION '${dir.toURI}'")
+              Seq(spark.read.format(format).load(path), spark.table("t")).foreach { df =>
+                Seq("o.a = 100", "o.b.c = 100").foreach { filter =>
+                  assert(stripSparkFilter(df.where(filter)).count() === 0, filter)
+                }
+                assert(stripSparkFilter(df.where("o.a = 1")).count() === 5)
+              }
+            }
           }
         }
       }
@@ -173,10 +196,15 @@ class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
           Collections.singletonMap(ParquetReadSupport.SPARK_METADATA_KEY, schema.json))
         .build().close()
       withV1AndV2 {
-        val e = intercept[SparkException](spark.read.parquet(file.toString))
-        assert(e.getCondition === "FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER")
-        assert(e.getCause.asInstanceOf[AnalysisException].getCondition ===
-          "INVALID_OBJECT_TYPE_METADATA.UNRESOLVED_PATH")
+        // The file is not corrupt, so this does not depend on `ignoreCorruptFiles`.
+        Seq("true", "false").foreach { ignoreCorruptFiles =>
+          val e = intercept[SparkException] {
+            spark.read.option("ignoreCorruptFiles", ignoreCorruptFiles).parquet(file.toString)
+          }
+          assert(e.getCondition === "FAILED_READ_FILE.CANNOT_READ_FILE_FOOTER")
+          assert(e.getCause.asInstanceOf[AnalysisException].getCondition ===
+            "INVALID_OBJECT_TYPE_METADATA.UNRESOLVED_PATH")
+        }
         assert(spark.read.schema("s STRUCT<a: INT>").parquet(file.toString).collect().isEmpty)
       }
     }

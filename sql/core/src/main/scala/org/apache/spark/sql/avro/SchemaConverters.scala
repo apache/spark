@@ -501,6 +501,8 @@ object SchemaConverters extends Logging {
   /**
    * Main entry point for converting a Spark SQL StructType to an Avro schema.
    * This method gives all fields default 'nulls' while preserving the structure.
+   * The schema of a streaming state has no need to tell an OBJECT from a STRUCT, so an OBJECT gets
+   * the record of a STRUCT.
    *
    * @param structType The Spark SQL StructType to convert
    * @return An Avro Schema representation of the input StructType

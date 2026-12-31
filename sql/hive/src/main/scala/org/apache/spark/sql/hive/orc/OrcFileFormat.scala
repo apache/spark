@@ -224,7 +224,8 @@ case class OrcFileFormat() extends FileFormat
   // `timestamp with local time zone` column of the native ORC writer, while this format writes a
   // Hive `timestamp` column.
   private def withoutNanosTimestamps(schema: StructType): StructType = StructType(schema.collect {
-    case f @ StructField(_, st: StructType, _, _) => f.copy(dataType = withoutNanosTimestamps(st))
+    case f @ StructField(_, StructLike(fields), _, _) =>
+      f.copy(dataType = withoutNanosTimestamps(StructType(fields)))
     case f if !f.dataType.isInstanceOf[AnyTimestampNanoType] => f
   })
 

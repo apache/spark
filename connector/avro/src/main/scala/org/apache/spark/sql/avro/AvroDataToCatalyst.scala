@@ -111,9 +111,9 @@ case class AvroDataToCatalyst(
   }
 
   @transient private lazy val nullResultRow: Any = dataType match {
-      case st: StructType =>
-        val resultRow = new SpecificInternalRow(st.map(_.dataType))
-        for (i <- 0 until st.length) {
+      case StructLike(fields) =>
+        val resultRow = new SpecificInternalRow(fields.map(_.dataType).toSeq)
+        for (i <- fields.indices) {
           resultRow.setNullAt(i)
         }
         resultRow

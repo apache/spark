@@ -4082,11 +4082,39 @@ abstract class AvroSuite
     }
   }
 
+  test("SPARK-63485: the root record of an Avro file is the one of an OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        val df = sql("SELECT 1 AS a, object('b', 'x') AS o")
+        val root = SchemaConverters.toAvroType(SqlObjectType(df.schema.fields)).toString
+        df.write.format("avro").option("avroSchema", root).save(path)
+        val read = spark.read.format("avro").load(path)
+        assert(read.schema.simpleString === "struct<a:int,o:object<b:string>>")
+        checkAnswer(read, Row(1, Row("x")))
+      }
+    }
+  }
+
+  test("SPARK-63485: from_avro of a malformed OBJECT") {
+    // As for a STRUCT, the result is a row of NULLs.
+    val fields = Array(StructField("a", IntegerType), StructField("b", StringType))
+    val df = Seq(Array.empty[Byte]).toDF("v")
+    Seq(StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+      val avroSchema = SchemaConverters.toAvroType(dataType).toString
+      val options = java.util.Collections.singletonMap("mode", "PERMISSIVE")
+      val read = df.select(avro.functions.from_avro($"v", avroSchema, options).as("r"))
+      assert(read.schema("r").dataType.typeName === dataType.typeName)
+      checkAnswer(read, Row(Row(null, null)))
+    }
+  }
+
   test("SPARK-63485: to_avro and from_avro keep an OBJECT") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
       val df = sql("SELECT object('a', 1, 'n', object('b', 'x')) AS o")
       val avroSchema = SchemaConverters.toAvroType(df.schema("o").dataType).toString
-      val read = df.select(avro.functions.from_avro(avro.functions.to_avro($"o"), avroSchema).as("o"))
+      val binary = avro.functions.to_avro($"o")
+      val read = df.select(avro.functions.from_avro(binary, avroSchema).as("o"))
       assert(read.schema("o").dataType.sql === "OBJECT<a: INT NOT NULL, n: OBJECT<b: STRING " +
         "NOT NULL> NOT NULL>")
       checkAnswer(read, Row(Row(1, Row("x"))))
