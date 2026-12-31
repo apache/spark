@@ -5239,6 +5239,86 @@ struct<o:object<s:struct<n:object<y:int>>>>
 
 
 -- !query
+SELECT * EXCEPT (o.s.n.x), o.s.n IS NULL AS is_null
+  FROM (SELECT object('s', IF(id = 1, named_struct('n', object('x', 1, 'y', 2)), NULL)) AS o
+    FROM VALUES (1), (2) AS t(id)) ORDER BY is_null
+-- !query schema
+struct<o:object<s:struct<n:object<y:int>>>,is_null:boolean>
+-- !query output
+{"s":{"n":{"y":2}}}	false
+{"s":null}	true
+
+
+-- !query
+SELECT * EXCEPT (s.o.a), s.o IS NULL AS is_null
+  FROM (SELECT IF(id = 1, named_struct('o', object('a', 1, 'b', 2)), NULL) AS s
+    FROM VALUES (1), (2) AS t(id)) ORDER BY is_null
+-- !query schema
+struct<s:struct<o:object<b:int>>,is_null:boolean>
+-- !query output
+{"o":{"b":2}}	false
+NULL	true
+
+
+-- !query
+SELECT * EXCEPT (rid, o.a, o.n.x) FROM VALUES (1), (2) AS l(id)
+  LEFT JOIN (SELECT 1 AS rid, object('a', 1, 'b', 2, 'n', object('x', 3, 'y', 4)) AS o)
+  ON id = rid ORDER BY id
+-- !query schema
+struct<id:int,o:object<b:int,n:object<y:int>>>
+-- !query output
+1	{"b":2,"n":{"y":4}}
+2	NULL
+
+
+-- !query
+SELECT id, o, o.n, o.n.y FROM VALUES (1), (2) AS l(id)
+  LEFT JOIN (SELECT * EXCEPT (o.a, o.n.x)
+    FROM (SELECT 1 AS rid, object('a', 1, 'b', 2, 'n', object('x', 3, 'y', 4)) AS o))
+  ON id = rid ORDER BY id
+-- !query schema
+struct<id:int,o:object<b:int,n:object<y:int>>,n:object<y:int>,y:int>
+-- !query output
+1	{"b":2,"n":{"y":4}}	{"y":4}	4
+2	NULL	NULL	NULL
+
+
+-- !query
+SELECT struct(* EXCEPT (o.a, o.n.x)) FROM object_star ORDER BY id
+-- !query schema
+struct<struct(id, CASE WHEN (o IS NOT NULL) THEN named_struct(b, o.b AS b, n, named_struct(y, o.n AS n.y AS y) AS n) END AS o):struct<id:int,o:object<b:int,n:object<y:int>>>>
+-- !query output
+{"id":1,"o":{"b":1,"n":{"y":10}}}
+{"id":2,"o":{"b":2,"n":{"y":20}}}
+{"id":3,"o":null}
+
+
+-- !query
+SELECT count(* EXCEPT (o.a, o.n.x)) FROM object_star
+-- !query schema
+struct<count(id, CASE WHEN (o IS NOT NULL) THEN named_struct(b, o.b AS b, n, named_struct(y, o.n AS n.y AS y) AS n) END AS o):bigint>
+-- !query output
+2
+
+
+-- !query
+SELECT struct(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o)
+-- !query schema
+struct<struct(CASE WHEN (o IS NOT NULL) THEN named_struct(n, named_struct(y, o.n AS n.y AS y) AS n) END AS o):struct<o:object<n:object<y:int>>>>
+-- !query output
+{"o":{"n":{"y":2}}}
+
+
+-- !query
+SELECT struct(* EXCEPT (o.n.x))
+  FROM (SELECT named_struct('n', named_struct('x', 1, 'y', 2)) AS o)
+-- !query schema
+struct<struct(named_struct(n, named_struct(y, o.n AS n.y AS y) AS n) AS o):struct<o:struct<n:struct<y:int>>>>
+-- !query output
+{"o":{"n":{"y":2}}}
+
+
+-- !query
 SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY ROLLUP (o)
   ORDER BY o NULLS LAST
 -- !query schema
@@ -5368,6 +5448,32 @@ org.apache.spark.sql.AnalysisException
     "startIndex" : 8,
     "stopIndex" : 21,
     "fragment" : "* EXCEPT (o.a)"
+  } ]
+}
+
+
+-- !query
+SELECT upper(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"CASE WHEN (o IS NOT NULL) THEN named_struct(n, named_struct(y, o.n.y)) END\"",
+    "inputType" : "\"OBJECT<n: OBJECT<y: INT NOT NULL> NOT NULL>\"",
+    "paramIndex" : "first",
+    "requiredType" : "\"STRING\"",
+    "sqlExpr" : "\"upper(CASE WHEN (o IS NOT NULL) THEN named_struct(n, named_struct(y, o.n.y)) END)\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 30,
+    "fragment" : "upper(* EXCEPT (o.n.x))"
   } ]
 }
 

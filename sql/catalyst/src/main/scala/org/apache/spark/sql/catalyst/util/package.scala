@@ -125,6 +125,10 @@ package object util extends Logging {
     case Literal(s: UTF8String, StringType) => PrettyAttribute(s.toString, StringType)
     case Literal(v, t: NumericType) if v != null => PrettyAttribute(v.toString, t)
     case Literal(null, dataType) => PrettyAttribute("NULL", dataType)
+    // `* EXCEPT` rebuilds an OBJECT with these expressions. A name shows only the rebuilt value.
+    case s: StructToObject =>
+      val rebuilt = s.child.transform { case KnownNotNull(child) => child }
+      PrettyAttribute(usePrettyExpression(rebuilt, shouldTrimTempResolvedColumn).sql, s.dataType)
     case e: GetStructField =>
       e.child.dataType match {
         case StructLike(fields) =>

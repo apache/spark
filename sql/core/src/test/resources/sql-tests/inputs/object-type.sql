@@ -631,6 +631,26 @@ SELECT CAST(o AS OBJECT<b INT NOT NULL, n OBJECT<y INT NOT NULL> NOT NULL>)
 SELECT CAST(o AS OBJECT<s STRUCT<n: OBJECT<y INT NOT NULL> NOT NULL> NOT NULL>)
   FROM (SELECT * EXCEPT (o.s.n.x)
     FROM (SELECT object('s', named_struct('n', object('x', 1, 'y', 2))) AS o));
+-- ASSERT: a NULL STRUCT or OBJECT around the rebuilt OBJECT stays NULL.
+SELECT * EXCEPT (o.s.n.x), o.s.n IS NULL AS is_null
+  FROM (SELECT object('s', IF(id = 1, named_struct('n', object('x', 1, 'y', 2)), NULL)) AS o
+    FROM VALUES (1), (2) AS t(id)) ORDER BY is_null;
+SELECT * EXCEPT (s.o.a), s.o IS NULL AS is_null
+  FROM (SELECT IF(id = 1, named_struct('o', object('a', 1, 'b', 2)), NULL) AS s
+    FROM VALUES (1), (2) AS t(id)) ORDER BY is_null;
+SELECT * EXCEPT (rid, o.a, o.n.x) FROM VALUES (1), (2) AS l(id)
+  LEFT JOIN (SELECT 1 AS rid, object('a', 1, 'b', 2, 'n', object('x', 3, 'y', 4)) AS o)
+  ON id = rid ORDER BY id;
+SELECT id, o, o.n, o.n.y FROM VALUES (1), (2) AS l(id)
+  LEFT JOIN (SELECT * EXCEPT (o.a, o.n.x)
+    FROM (SELECT 1 AS rid, object('a', 1, 'b', 2, 'n', object('x', 3, 'y', 4)) AS o))
+  ON id = rid ORDER BY id;
+-- ASSERT: the generated column name shows the rebuilt value, as for a STRUCT.
+SELECT struct(* EXCEPT (o.a, o.n.x)) FROM object_star ORDER BY id;
+SELECT count(* EXCEPT (o.a, o.n.x)) FROM object_star;
+SELECT struct(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o);
+SELECT struct(* EXCEPT (o.n.x))
+  FROM (SELECT named_struct('n', named_struct('x', 1, 'y', 2)) AS o);
 -- ASSERT: the total of a ROLLUP is a NULL OBJECT.
 SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY ROLLUP (o)
   ORDER BY o NULLS LAST;
@@ -643,6 +663,7 @@ SELECT * EXCEPT (o.missing) FROM object_star;
 SELECT * EXCEPT (o, o.a) FROM object_star;
 SELECT o.a.* FROM object_star;
 SELECT * EXCEPT (o.a) FROM (SELECT array(object('a', 1)) AS o);
+SELECT upper(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o);
 -- ASSERT ERROR: the rebuilt OBJECT needs the whole `o`, not only the attributes that are left.
 SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY o.b;
 

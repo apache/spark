@@ -131,6 +131,15 @@ class SqlObjectStarSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("SPARK-63480: the generated name of an expression over * EXCEPT") {
+    onEachAnalyzer("SELECT struct(* EXCEPT (id, o, r.a, r.n.x)) FROM v") { df =>
+      assert(df.columns === Array(
+        "struct(CASE WHEN (r IS NOT NULL) THEN named_struct(b, r.b AS b, n, CASE WHEN " +
+          "(r.n AS n IS NOT NULL) THEN named_struct(y, r.n AS n.y AS y) END AS n) END AS r)"))
+      checkAnswer(df, Seq(Row(Row(Row(11, null))), Row(Row(Row(21, Row("q"))))))
+    }
+  }
+
   test("SPARK-63480: a NULL OBJECT stays NULL when EXCEPT removes every attribute") {
     onEachAnalyzer("SELECT * EXCEPT (o.a, o.b, o.n, r) FROM v") { df =>
       assert(attributes(df.schema("o")).isEmpty)
