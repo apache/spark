@@ -3779,7 +3779,7 @@ class HiveDDLSuite
                 val query = s"SELECT $col.c, $col.v FROM v_object_char"
                 if (preserve.toBoolean && mode.endsWith("EVOLUTION")) {
                   // The types of the query are used, and they are not supported in a result.
-                  val e = intercept[AnalysisException](sql(query))
+                  val e = intercept[AnalysisException](sql(query).collect())
                   assert(e.getCondition === "UNSUPPORTED_DATA_TYPE_FOR_ENCODER")
                 } else {
                   checkAnswer(sql(query), Row(if (preserve.toBoolean) "a  " else "a", "b"))

@@ -65,14 +65,16 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     removeUnionMergeMetadataInType(schema).asInstanceOf[StructType]
 
   private def removeUnionMergeMetadataInType(dt: DataType): DataType = dt match {
-    case s: StructType =>
-      val fields = s.fields.map { f =>
+    case StructLike(oldFields) =>
+      val fields = oldFields.map { f =>
         f.copy(dataType = removeUnionMergeMetadataInType(f.dataType),
           metadata = removeUnionMergeMetadata(f.metadata))
       }
-      if (fields.zip(s.fields).forall { case (n, o) =>
+      if (fields.zip(oldFields).forall { case (n, o) =>
           (n.dataType eq o.dataType) && (n.metadata eq o.metadata) }) {
-        s
+        dt
+      } else if (dt.isInstanceOf[SqlObjectType]) {
+        SqlObjectType(fields)
       } else {
         StructType(fields)
       }
@@ -920,15 +922,24 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
   }
 
+  /**
+   * The type whose CHAR lengths both types are padded to, or `NullType`, also nested, where there
+   * is nothing to pad. This includes types that cannot be compared: `CheckAnalysis` rejects them
+   * later, and the error names what the user wrote. The names of the fields do not matter.
+   */
   private def typeWithWiderCharLength(type1: DataType, type2: DataType): DataType = {
+    def widerFields(fields1: Array[StructField], fields2: Array[StructField]): StructType =
+      StructType(fields1.zip(fields2).map { case (left, right) =>
+        StructField("", typeWithWiderCharLength(left.dataType, right.dataType))
+      })
     (type1, type2) match {
       case (c1: CharType, c2: CharType) =>
         CharType(math.max(c1.length, c2.length), c1.collation)
-      case (StructLike(fields1), StructLike(fields2)) =>
-        assert(fields1.length == fields2.length)
-        StructType(fields1.zip(fields2).map { case (left, right) =>
-          StructField("", typeWithWiderCharLength(left.dataType, right.dataType))
-        })
+      case (StructType(fields1), StructType(fields2)) if fields1.length == fields2.length =>
+        widerFields(fields1, fields2)
+      case (SqlObjectType(fields1), SqlObjectType(fields2))
+          if Cast.haveSameNamesInOrder(fields1, fields2, SQLConf.get.caseSensitiveAnalysis) =>
+        widerFields(fields1, fields2)
       case (ArrayType(et1, _), ArrayType(et2, _)) =>
         ArrayType(typeWithWiderCharLength(et1, et2))
       case _ => NullType

@@ -123,7 +123,7 @@ object DataSourceUtils extends PredicateHelper {
           format.getClass.getSimpleName, field.name)
       }
       field.dataType match {
-        case s: StructType => checkFieldNames(format, s)
+        case StructLike(fields) => checkFieldNames(format, StructType(fields))
         case _ =>
       }
     }

@@ -4025,6 +4025,19 @@ abstract class AvroSuite
     }
   }
 
+  test("SPARK-63483: attribute names that Avro does not support") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        Seq("STRUCT", "OBJECT").foreach { rowType =>
+          val e = intercept[AnalysisException] {
+            sql(s"CREATE TABLE t (o $rowType<`a b`: INT>) USING avro")
+          }
+          assert(e.getCondition === "INVALID_COLUMN_NAME_AS_PATH", rowType)
+        }
+      }
+    }
+  }
+
   test("SPARK-63483: OBJECT columns of an Avro table") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
       withTable("t", "t2") {

@@ -81,6 +81,29 @@ class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingl
     }
   }
 
+  test("SPARK-63483: ALTER TABLE keeps the OBJECT columns, also in a long schema") {
+    withTable("t", "t2") {
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        // The comment makes the stored schema so long that it is split into several properties.
+        sql("CREATE TABLE t (id INT, l ARRAY<OBJECT<k INT, c CHAR(3)>> " +
+          s"COMMENT '${"x" * 5000}') USING parquet")
+        assert(catalog.getRawTable("default", "t").properties
+          .contains(s"${HiveExternalCatalog.DATASOURCE_SCHEMA}.numParts"))
+        sql("INSERT INTO t VALUES (1, array(object('k', 7, 'c', 'x')))")
+        sql("ALTER TABLE t ADD COLUMNS (n INT)")
+        sql("ALTER TABLE t ALTER COLUMN id COMMENT 'the id'")
+        sql("ALTER TABLE t SET TBLPROPERTIES ('p' = 'q')")
+        sql("ALTER TABLE t RENAME TO t2")
+        sql("ANALYZE TABLE t2 COMPUTE STATISTICS")
+      }
+      withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+        val types = sql("DESCRIBE TABLE t2").collect().map(r => r.getString(0) -> r.getString(1))
+        assert(types.toMap.apply("l") === "array<object<k:int,c:char(3)>>")
+        checkAnswer(sql("SELECT * FROM t2"), Row(1, Seq(Row(7, "x  ")), null))
+      }
+    }
+  }
+
   test("SPARK-63483: Hive SerDe tables reject OBJECT") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
       withTable("t") {

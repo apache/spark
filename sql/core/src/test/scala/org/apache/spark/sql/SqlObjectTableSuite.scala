@@ -17,7 +17,9 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SparkException, SparkRuntimeException}
+import java.util.Locale
+
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{SharedSparkSession, SQLTestUtils}
@@ -216,6 +218,156 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
             }
           }
         }
+      }
+    }
+  }
+
+  // Each entry is a type and a function that creates its values from the text of names and values.
+  private val rowTypes = Seq("STRUCT" -> "named_struct", "OBJECT" -> "object")
+
+  private def errorCondition(f: => Any): String = {
+    val e = intercept[Exception](f)
+    Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+      .collect { case t: SparkThrowable if t.getCondition != null => t.getCondition }
+      .toSeq.last
+  }
+
+  test("SPARK-63483: reads pad CHAR attributes that the files don't have padded") {
+    Seq("true", "false").foreach { inScan =>
+      Seq("true", "false").foreach { vectorized =>
+        rowTypes.foreach { case (rowType, create) =>
+          withClue(s"in scan: $inScan, vectorized: $vectorized, $rowType: ") {
+            withObjectType() {
+              withSQLConf(
+                  SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan,
+                  SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> vectorized,
+                  SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized) {
+                withTempPath { path =>
+                  sql(s"SELECT 'x' AS c, $create('c', 'a') AS o, array($create('c', 'b')) AS l")
+                    .write.parquet(path.getCanonicalPath)
+                  withTable("t") {
+                    sql(s"CREATE TABLE t (c CHAR(3), o $rowType<c: CHAR(3)>, " +
+                      s"l ARRAY<$rowType<c: CHAR(3)>>) USING parquet LOCATION '${path.toURI}'")
+                    checkAnswer(sql("SELECT * FROM t"),
+                      Row("x  ", Row("a  "), Seq(Row("b  "))))
+                    checkAnswer(sql("SELECT length(o.c), length(l[0].c) FROM t"), Row(3, 3))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: UNION widens VARCHAR attributes") {
+    rowTypes.foreach { case (rowType, create) =>
+      withClue(s"$rowType: ") {
+        withObjectType() {
+          withTable("t3", "t5", "u", "v") {
+            Seq(3, 5).foreach { n =>
+              sql(s"CREATE TABLE t$n (o $rowType<v: VARCHAR($n)>, v VARCHAR($n)) USING parquet")
+              sql(s"INSERT INTO t$n VALUES ($create('v', '${"a" * n}'), '${"b" * n}')")
+            }
+            sql("CREATE TABLE u USING parquet AS SELECT o FROM t3 UNION ALL SELECT o FROM t5")
+            assert(columnTypes("u")("o") === s"${rowType.toLowerCase(Locale.ROOT)}<v:varchar(5)>")
+            checkAnswer(sql("SELECT o.v FROM u"), Seq(Row("aaa"), Row("aaaaa")))
+            // The catalog does not store the internal metadata of the UNION, also in a field.
+            sql(s"CREATE TABLE v USING parquet AS SELECT $create('a', v) AS o FROM " +
+              "(SELECT v FROM t3 UNION ALL SELECT v FROM t5)")
+            val fields = spark.sessionState.catalog.getTableMetadata(TableIdentifier("v"))
+              .schema.head.dataType match {
+                case StructType(fields) => fields
+                case SqlObjectType(fields) => fields
+              }
+            assert(!fields.head.metadata.json.contains("__union"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: NOT NULL attributes with enforceNotNull") {
+    withSQLConf(SQLConf.FILE_SOURCE_INSERT_ENFORCE_NOT_NULL.key -> "true") {
+      rowTypes.foreach { case (rowType, create) =>
+        withClue(s"$rowType: ") {
+          withObjectType() {
+            withTable("t") {
+              sql(s"CREATE TABLE t (o $rowType<a: INT NOT NULL>, " +
+                s"l ARRAY<$rowType<a: INT NOT NULL>>) USING parquet")
+              sql(s"INSERT INTO t VALUES ($create('a', 1), array($create('a', 1)))")
+              val nullField = s"$create('a', CAST(NULL AS INT))"
+              Seq(s"$nullField, NULL", s"NULL, array($nullField)").foreach { values =>
+                assert(errorCondition(sql(s"INSERT INTO t VALUES ($values)")) ===
+                  "NOT_NULL_ASSERT_VIOLATION")
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: OBJECT columns are checked like STRUCT columns") {
+    withSQLConf(SQLConf.ALLOW_COLLATIONS_IN_MAP_KEYS.key -> "false") {
+      rowTypes.foreach { case (rowType, create) =>
+        withClue(s"$rowType: ") {
+          withObjectType() {
+            withTable("t", "c") {
+              assert(errorCondition(sql(
+                s"CREATE TABLE t (o $rowType<m: MAP<STRING COLLATE UNICODE_CI, INT>>) " +
+                  "USING parquet")) === "UNSUPPORTED_FEATURE.COLLATIONS_IN_MAP_KEYS")
+              assert(errorCondition(sql(
+                s"CREATE TABLE t USING parquet AS SELECT $create('a', " +
+                  "c1 || c2) AS o FROM VALUES ('a' COLLATE UNICODE, 'b' COLLATE UNICODE_CI) " +
+                  "AS v(c1, c2)")) === "INDETERMINATE_COLLATION_IN_SCHEMA")
+              withTempPath { path =>
+                assert(errorCondition(
+                  sql(s"SELECT 1 AS id, $create() AS o").write.parquet(path.getCanonicalPath)) ===
+                  "EMPTY_SCHEMA_NOT_SUPPORTED_FOR_DATASOURCE")
+              }
+              sql(s"CREATE TABLE c (o $rowType<A: INT>, l ARRAY<$rowType<b: INT>>) " +
+                "USING parquet CLUSTER BY (o.a, l.b)")
+              assert(spark.sessionState.catalog.getTableMetadata(TableIdentifier("c"))
+                .clusterBySpec.get.columnNames.map(_.fieldNames.toSeq) ===
+                Seq(Seq("o", "A"), Seq("l", "b")))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: the error for OBJECT columns that cannot be compared") {
+    withObjectType() {
+      withTable("t") {
+        sql("CREATE TABLE t (o OBJECT<a CHAR(3)>, p OBJECT<b CHAR(5)>, " +
+          "q OBJECT<a CHAR(5), c INT>, s STRUCT<a: CHAR(5)>) USING parquet")
+        Seq("p", "q", "s").foreach { other =>
+          val e = intercept[AnalysisException](sql(s"SELECT * FROM t WHERE o = $other"))
+          assert(e.getCondition.startsWith("DATATYPE_MISMATCH"))
+          assert(e.getMessageParameters.get("sqlExpr") === s"\"(o = $other)\"")
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: a cached table and SHOW CREATE TABLE") {
+    withObjectType() {
+      withTable("t", "t2") {
+        sql("CREATE TABLE t (id INT, o OBJECT<a INT, `b c` CHAR(3)>) USING parquet")
+        sql("INSERT INTO t VALUES (1, object('a', 1, 'b c', 'x'))")
+        sql("CACHE TABLE t")
+        checkAnswer(sql("SELECT o, o.`b c` FROM t"), Row(Row(1, "x  "), "x  "))
+        sql("UNCACHE TABLE t")
+        assert(columnTypes("t")("o") === "object<a:int,b c:char(3)>")
+        val ddl = sql("SHOW CREATE TABLE t").head().getString(0)
+        sql("DROP TABLE t")
+        sql(ddl)
+        // As for a STRUCT, the statement also has the default collation of a nested CHAR.
+        assert(columnTypes("t")("o") === "object<a:int,b c:char(3) collate UTF8_BINARY>")
+        checkAnswer(sql("SELECT * FROM t"), Nil)
       }
     }
   }

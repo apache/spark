@@ -478,8 +478,8 @@ object Cast extends QueryErrorsBase {
    * `haveSameNamesInOrder` under the session's setting, and a plan analyzed under one setting, such
    * as a view body, must stay valid when this check runs again under the other.
    * This is not part of `canCast`, which implicit casts also use and which only accepts OBJECT
-   * types that differ in field metadata and in values that become nullable, also nested ones
-   * (`UpCastRule.canUpCastObject`).
+   * types that differ in field metadata, in values that become nullable, and in CHAR or VARCHAR
+   * attributes that become STRING, also nested ones (`UpCastRule.canUpCastObject`).
    */
   private def canCastForObjectComparison(from: DataType, to: DataType): Boolean = {
     def canCastValue(
