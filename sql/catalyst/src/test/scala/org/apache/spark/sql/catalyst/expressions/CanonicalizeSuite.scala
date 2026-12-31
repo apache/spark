@@ -480,6 +480,24 @@ class CanonicalizeSuite extends SparkFunSuite {
     }
   }
 
+  test("SPARK-62168: a canonicalized cast to a type with a NOT NULL field") {
+    // The canonicalized attribute is nullable, so the field of the child is, too.
+    val id = AttributeReference("id", LongType, nullable = false)()
+    def cast(nullable: Boolean, evalMode: EvalMode.Value): Cast =
+      Cast(CreateNamedStruct(Seq(Literal("a"), id)),
+        new StructType().add("a", StringType, nullable), Some("UTC"), evalMode)
+    Seq(EvalMode.LEGACY, EvalMode.ANSI, EvalMode.TRY).foreach { evalMode =>
+      val notNull = cast(nullable = false, evalMode)
+      assert(notNull.resolved && notNull.canonicalized.resolved)
+      assert(notNull.canonicalized.dataType == notNull.dataType)
+      assert(notNull.semanticEquals(cast(nullable = false, evalMode)))
+      assert(!notNull.semanticEquals(cast(nullable = true, evalMode)))
+    }
+    // An invalid cast stays invalid.
+    val invalid = Cast(id, new StructType().add("a", StringType))
+    assert(!invalid.resolved && !invalid.canonicalized.resolved)
+  }
+
   test("unit test for gatherCommutative()") {
     val addExpression = Add(
       Literal(1),

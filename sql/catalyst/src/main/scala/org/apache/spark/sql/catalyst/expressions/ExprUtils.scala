@@ -29,11 +29,12 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
-import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.types.{AbstractMapType, StringTypeWithCollation}
-import org.apache.spark.sql.types.{DataType, FileType, MapType, StringType, StructType, VariantType}
+import org.apache.spark.sql.types.{DataType, FileType, MapType, StringType,
+  StructType, VariantType}
 import org.apache.spark.unsafe.types.UTF8String
 
 object ExprUtils extends EvalHelper with QueryErrorsBase {
@@ -46,11 +47,15 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
             s.toString,
             DataType.fromDDL,
             DataType.fromJson)
-          // The DDL parser rejects FILE when the type is disabled, but `fromJson` does not, as
-          // it also restores persisted schemas. Reject FILE in a JSON schema argument here.
+          // The DDL parser rejects FILE and UUID when the type is disabled, but `fromJson` does
+          // not, as it also restores persisted schemas. Reject them in a JSON schema argument here.
           if (!SQLConf.get.isFileTypeEnabled &&
             dataType.existsRecursively(_.isInstanceOf[FileType])) {
             throw QueryCompilationErrors.unsupportedFileTypeError()
+          }
+          TypeUtils.checkObjectTypes(dataType, SQLConf.get)
+          if (!SQLConf.get.isUuidTypeEnabled && TypeUtils.containsUuid(dataType)) {
+            throw QueryCompilationErrors.unsupportedUuidTypeError()
           }
           CharVarcharUtils.failIfHasCharVarchar(dataType)
         case _ => throw QueryCompilationErrors.unexpectedSchemaTypeError(exp)
@@ -132,7 +137,7 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
 
   def getDecimalParser(locale: Locale): String => java.math.BigDecimal = {
     if (locale == Locale.US) { // Special handling the default locale for backward compatibility
-      (s: String) => new java.math.BigDecimal(s.replaceAll(",", ""))
+      (s: String) => new java.math.BigDecimal(s.replace(",", ""))
     } else {
       val decimalFormat = new DecimalFormat("", new DecimalFormatSymbols(locale))
       decimalFormat.setParseBigDecimal(true)

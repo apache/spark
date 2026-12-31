@@ -1963,6 +1963,19 @@ class JsonFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62960: from_json with a repeated field name and a corrupt record column") {
+    withSQLConf(SQLConf.COLUMN_NAME_OF_CORRUPT_RECORD.key -> "_corrupt_record") {
+      val df = Seq("""{"kwh": 10, "status": "ok"}""", """{"kwh": "x"}""").toDS()
+      def parse(schema: String): DataFrame =
+        df.selectExpr(s"from_json(value, '$schema') AS r").selectExpr("r.*")
+      // The corrupt record column does not change the values of the other fields.
+      checkAnswer(
+        parse("kwh INT, kwh INT, status STRING, _corrupt_record STRING")
+          .toDF("a", "b", "c", "d").select("a", "b", "c"),
+        parse("kwh INT, kwh INT, status STRING"))
+    }
+  }
+
   test("SPARK-58373: bad json input with json pruning optimization: named_struct") {
     Seq("true", "false").foreach { enabled =>
       withSQLConf(SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> enabled) {

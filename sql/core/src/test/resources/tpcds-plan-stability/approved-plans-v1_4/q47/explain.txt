@@ -162,7 +162,7 @@ Arguments: [rank(d_year#10, d_moy#11) windowspecdefinition(i_category#3, i_brand
 
 (25) Filter [codegen id : 7]
 Input [9]: [i_category#3, i_brand#2, s_store_name#13, s_company_name#14, d_year#10, d_moy#11, sum_sales#18, _w0#19, rn#20]
-Condition : (isnotnull(d_year#10) AND (d_year#10 = 1999))
+Condition : (d_year#10 = 1999)
 
 (26) Window
 Input [9]: [i_category#3, i_brand#2, s_store_name#13, s_company_name#14, d_year#10, d_moy#11, sum_sales#18, _w0#19, rn#20]
@@ -262,7 +262,7 @@ BroadcastExchange (49)
 Output [3]: [d_date_sk#9, d_year#10, d_moy#11]
 Batched: true
 Location [not included in comparison]/{warehouse_dir}/date_dim]
-PushedFilters: [Or(Or(EqualTo(d_year,1999),And(EqualTo(d_year,1998),EqualTo(d_moy,12))),And(EqualTo(d_year,2000),EqualTo(d_moy,1))), IsNotNull(d_date_sk)]
+PushedFilters: [IsNotNull(d_year), Or(Or(EqualTo(d_year,1999),And(EqualTo(d_year,1998),EqualTo(d_moy,12))),And(EqualTo(d_year,2000),EqualTo(d_moy,1))), IsNotNull(d_date_sk)]
 ReadSchema: struct<d_date_sk:bigint,d_year:int,d_moy:int>
 
 (47) ColumnarToRow [codegen id : 1]
@@ -270,7 +270,7 @@ Input [3]: [d_date_sk#9, d_year#10, d_moy#11]
 
 (48) Filter [codegen id : 1]
 Input [3]: [d_date_sk#9, d_year#10, d_moy#11]
-Condition : ((((d_year#10 = 1999) OR ((d_year#10 = 1998) AND (d_moy#11 = 12))) OR ((d_year#10 = 2000) AND (d_moy#11 = 1))) AND isnotnull(d_date_sk#9))
+Condition : ((isnotnull(d_year#10) AND (((d_year#10 = 1999) OR ((d_year#10 = 1998) AND (d_moy#11 = 12))) OR ((d_year#10 = 2000) AND (d_moy#11 = 1)))) AND isnotnull(d_date_sk#9))
 
 (49) BroadcastExchange
 Input [3]: [d_date_sk#9, d_year#10, d_moy#11]

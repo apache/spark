@@ -25,8 +25,9 @@ import org.apache.spark.sql.types.{ArrayType, DataType}
 
 /**
  * A [[java.sql.Array]] backed by an ARRAY value materialized by the Spark Connect client.
- * Elements are converted to standard JDBC objects on access (nested ARRAY/MAP/STRUCT become
- * [[java.sql.Array]] / [[java.util.Map]] / [[java.sql.Struct]]).
+ * Elements are converted to standard JDBC objects on access (nested ARRAY becomes
+ * [[java.sql.Array]], MAP becomes [[java.util.Map]], and STRUCT and OBJECT become
+ * [[java.sql.Struct]]).
  */
 private[jdbc] class SparkConnectArray(
     elements: scala.collection.Seq[Any],

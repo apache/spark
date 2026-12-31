@@ -19,6 +19,7 @@ package org.apache.spark.sql.errors
 import org.apache.spark._
 import org.apache.spark.SparkBuildInfo
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Cast, CheckOverflowInTableInsert, ExpressionProxy, Literal, SubExprEvaluationRuntime}
 import org.apache.spark.sql.catalyst.plans.logical.OneRowRelation
 import org.apache.spark.sql.classic.SparkSession
@@ -103,6 +104,30 @@ class QueryExecutionAnsiErrorsSuite extends SharedSparkSession
       sqlState = "22012",
       parameters = Map("config" -> ansiConf),
       context = ExpectedContext(fragment = "pmod(6, 0)", start = 7, stop = 16))
+  }
+
+  test("SPARK-59639: a division by zero is not evaluated when only its nullness is needed") {
+    withTempView("t") {
+      Seq((1, 0)).toDF("a", "b").createOrReplaceTempView("t")
+      // `/`, `%`, `div` and `pmod` are not nullable over non-nullable inputs, so the optimizer
+      // answers these queries without evaluating them, as for any other non-nullable expression.
+      checkAnswer(
+        sql("SELECT count(a / b), count(a % b), count(a div b), count(pmod(a, b)) FROM t"),
+        Row(1, 1, 1, 1))
+      checkAnswer(sql("SELECT * FROM t WHERE (a / b) IS NULL OR (a % b) IS NULL"), Nil)
+      checkAnswer(sql("SELECT * FROM t WHERE (a div b) IS NOT NULL AND pmod(a, b) IS NOT NULL"),
+        Row(1, 0))
+
+      // The values themselves still fail.
+      Seq("a / b" -> "DIVIDE_BY_ZERO", "a % b" -> "REMAINDER_BY_ZERO",
+          "a div b" -> "DIVIDE_BY_ZERO", "pmod(a, b)" -> "REMAINDER_BY_ZERO").foreach {
+        case (expr, condition) =>
+          val e = intercept[SparkArithmeticException] {
+            sql(s"SELECT $expr FROM t").collect()
+          }
+          assert(e.getCondition === condition, expr)
+      }
+    }
   }
 
   test("INTERVAL_DIVIDED_BY_ZERO: interval divided by zero") {
@@ -192,13 +217,12 @@ class QueryExecutionAnsiErrorsSuite extends SharedSparkSession
       exception = intercept[SparkArithmeticException] {
         sql("select CAST('66666666666666.666' AS DECIMAL(8, 1))").collect()
       },
-      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+      condition = "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT",
       sqlState = "22003",
       parameters = Map(
         "value" -> "66666666666666.666",
         "precision" -> "8",
-        "scale" -> "1",
-        "config" -> ansiConf),
+        "scale" -> "1"),
       context = ExpectedContext(
         fragment = "CAST('66666666666666.666' AS DECIMAL(8, 1))",
         start = 7,
@@ -208,16 +232,23 @@ class QueryExecutionAnsiErrorsSuite extends SharedSparkSession
       exception = intercept[SparkArithmeticException] {
         OneRowRelation().select(lit("66666666666666.666").cast("DECIMAL(8, 1)")).collect()
       },
-      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+      condition = "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT",
       sqlState = "22003",
       parameters = Map(
         "value" -> "66666666666666.666",
         "precision" -> "8",
-        "scale" -> "1",
-        "config" -> ansiConf),
+        "scale" -> "1"),
       context = ExpectedContext(
         fragment = "cast",
         callSitePattern = getCurrentClassCallSitePattern))
+
+    // Ensure the message does not contain the removed ANSI bypass suggestion
+    val e = intercept[SparkArithmeticException] {
+      sql("select CAST('66666666666666.666' AS DECIMAL(8, 1))").collect()
+    }
+    assert(e.getCondition === "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT")
+    assert(!e.getMessage.contains("spark.sql.ansi.enabled"))
+    assert(!e.getMessage.contains("to \"false\" to bypass"))
   }
 
   test("INVALID_ARRAY_INDEX: get element from array") {

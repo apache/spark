@@ -389,6 +389,99 @@ DROP TEMPORARY VARIABLE var1;
 DROP TEMPORARY VARIABLE var2;
 DROP TEMPORARY VARIABLE var3;
 
+SET VARIABLE title = 'NULL in nested values -- type of the variable is inferred';
+
+DECLARE OR REPLACE VARIABLE var1 = named_struct('a', 1, 'b', named_struct('c', 1));
+SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', named_struct('c', CAST(NULL AS INT)));
+SELECT var1.a, var1.a IS NULL, coalesce(var1.a, -1), var1.b.c, var1.b.c IS NULL;
+SET VARIABLE var1 = DEFAULT;
+SELECT var1;
+
+DECLARE OR REPLACE VARIABLE var1 = named_struct('a', 1);
+EXECUTE IMMEDIATE 'SELECT named_struct(\'a\', CAST(NULL AS INT))' INTO var1;
+SELECT var1.a IS NULL;
+
+SET VARIABLE title = 'NULL in nested values -- type of the variable is declared';
+
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL, b: INT> = named_struct('a', 1, 'b', 1);
+SET VARIABLE var1 = named_struct('a', 2, 'b', CAST(NULL AS INT));
+SELECT var1;
+SET VARIABLE var1 = named_struct('x', 3, 'y', 3);
+SELECT var1;
+SET VARIABLE var1 = NULL;
+SELECT var1;
+
+-- The type of the value allows NULL in a field that is declared as NOT NULL
+SET VARIABLE var1 = (SELECT named_struct('a', a, 'b', 1) FROM VALUES (1), (NULL) AS t(a) WHERE a = 1);
+SELECT var1;
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL, b: INT> = named_struct('a', nullif(4, 5), 'b', 1);
+SELECT var1;
+
+SET VARIABLE var1 = named_struct('a', 6, 'b', 1);
+SET VARIABLE var1 = DEFAULT;
+SELECT var1;
+
+-- The value is NULL in a field that is declared as NOT NULL
+SET VARIABLE var1 = named_struct('a', CAST(NULL AS INT), 'b', 1);
+SET VARIABLE var1 = named_struct('a', CAST(NULL AS STRING), 'b', 1);
+SET VARIABLE var1 = (SELECT named_struct('a', a, 'b', 1) FROM VALUES (1), (NULL) AS t(a) WHERE a IS NULL);
+EXECUTE IMMEDIATE 'SELECT named_struct(\'a\', CAST(NULL AS INT), \'b\', 1)' INTO var1;
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', CAST(NULL AS INT));
+DECLARE OR REPLACE VARIABLE var1 ARRAY<STRUCT<a: INT NOT NULL>>;
+SET VARIABLE var1 = array(named_struct('a', CAST(NULL AS INT)));
+SET VARIABLE var1 = array(named_struct('a', 1), NULL);
+DECLARE OR REPLACE VARIABLE var1 MAP<STRUCT<a: INT NOT NULL>, INT>;
+SET VARIABLE var1 = map(named_struct('a', nullif(1, 2)), 1);
+SET VARIABLE var1 = map(named_struct('a', nullif(1, 1)), 1);
+
+-- A TRY_CAST that fails in the field; the message names the variable and the field
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1);
+SET VARIABLE (var1) =
+  (SELECT try_cast(named_struct('a', id + 3000000000) AS STRUCT<a: INT>) FROM range(1));
+SELECT var1.a, var1 IS NULL;
+
+-- A NOT NULL field of type VARIANT
+DECLARE OR REPLACE VARIABLE var1 STRUCT<v: VARIANT NOT NULL, i: BIGINT NOT NULL>
+  = named_struct('v', CAST(1 AS VARIANT), 'i', 1);
+SELECT CAST(var1.v AS INT), var1.i;
+SET VARIABLE var1 = named_struct('v', CAST(2 AS VARIANT), 'i', 2);
+
+-- One of several targets
+DECLARE OR REPLACE VARIABLE var1 STRUCT<a: INT NOT NULL> = named_struct('a', 1);
+DECLARE OR REPLACE VARIABLE var2 = 1;
+SET VARIABLE (var2, var1) = (SELECT 2, named_struct('a', CAST(NULL AS INT)));
+SELECT var1, var2;
+
+-- A variable whose type is inferred can hold NULL, but only an actual NULL is rejected
+DECLARE OR REPLACE VARIABLE var2 = named_struct('a', 2);
+CREATE TEMPORARY FUNCTION not_null_a(s STRUCT<a: INT NOT NULL>) RETURNS INT RETURN s.a;
+CREATE TEMPORARY FUNCTION not_null_t(s STRUCT<a: INT NOT NULL>) RETURNS TABLE(a INT) RETURN SELECT s.a;
+SET VARIABLE var1 = var2;
+SELECT var1, not_null_a(var2);
+SELECT * FROM not_null_t(var2);
+CREATE TEMPORARY FUNCTION returns_not_null() RETURNS STRUCT<a: INT NOT NULL> RETURN var2;
+CREATE TEMPORARY FUNCTION returns_not_null_t() RETURNS TABLE(s STRUCT<a: INT NOT NULL>) RETURN SELECT var2;
+SELECT returns_not_null();
+SELECT * FROM returns_not_null_t();
+DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2;
+SELECT var3;
+SET VARIABLE var2 = named_struct('a', CAST(NULL AS INT));
+SET VARIABLE var1 = var2;
+SELECT not_null_a(var2);
+SELECT * FROM not_null_t(var2);
+SELECT returns_not_null();
+SELECT * FROM returns_not_null_t();
+DECLARE OR REPLACE VARIABLE var3 STRUCT<a: INT NOT NULL> = var2;
+SELECT var1, var3;
+DROP TEMPORARY FUNCTION returns_not_null;
+DROP TEMPORARY FUNCTION returns_not_null_t;
+DROP TEMPORARY FUNCTION not_null_a;
+DROP TEMPORARY FUNCTION not_null_t;
+DROP TEMPORARY VARIABLE var3;
+
+DROP TEMPORARY VARIABLE var1;
+DROP TEMPORARY VARIABLE var2;
+
 SET VARIABLE title = 'SET command';
 
 DECLARE OR REPLACE VARIABLE var1 INT DEFAULT 1;

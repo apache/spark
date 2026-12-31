@@ -470,8 +470,7 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
         exception = streamFailure(stream.join(lookup, stream("sid") === lookup("id")))
           .asInstanceOf[SparkThrowable],
         condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_INPUT_ORDINAL",
-        parameters = Map(
-          "table" -> s"`$dataSourceName`", "ordinal" -> "1", "numParameterRows" -> "1"))
+        parameters = Map("table" -> s"`$dataSourceName`", "ordinal" -> "1"))
     }
     withLookupSource(schema = "id BIGINT, tier INT NOT NULL, name STRING")(
         "behavior" -> "nullTier") { (lookup, _) =>
@@ -502,8 +501,7 @@ class PythonDataSourceExternalLookupExecutionSuite extends PythonDataSourceSuite
         checkError(
           exception = failure.asInstanceOf[SparkThrowable],
           condition = "DATA_SOURCE_INVALID_EXTERNAL_LOOKUP.INVALID_INPUT_ORDINAL",
-          parameters = Map(
-            "table" -> s"`$dataSourceName`", "ordinal" -> "1", "numParameterRows" -> "1"))
+          parameters = Map("table" -> s"`$dataSourceName`", "ordinal" -> "1"))
         // The reader was closed after the failure, and its close() failed too.
         assert(events(markerDir).contains("close"), closeBehavior)
       }

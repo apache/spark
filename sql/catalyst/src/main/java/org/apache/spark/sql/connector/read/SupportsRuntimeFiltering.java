@@ -50,6 +50,10 @@ public interface SupportsRuntimeFiltering extends SupportsRuntimeV2Filtering {
    * The provided expressions must be interpreted as a set of filters that are ANDed together.
    * Implementations may use the filters to prune initially planned {@link InputPartition}s.
    * <p>
+   * When adapting a runtime {@code IN} predicate, Spark passes {@code CHAR} and {@code VARCHAR}
+   * values without padding or trimming them to the declared length. It omits the filter if its
+   * key contains a bounded string and requires a non-binary collation.
+   * <p>
    * Spark currently tracks runtime-filter eligibility by root attribute. If
    * {@link #filterAttributes()}
    * returns a nested reference, this method may receive a filter on another nested field under
@@ -73,6 +77,6 @@ public interface SupportsRuntimeFiltering extends SupportsRuntimeV2Filtering {
   void filter(Filter[] filters);
 
   default void filter(Predicate[] predicates) {
-    this.filter(PredicateUtils.toV1(predicates));
+    this.filter(PredicateUtils.toV1RuntimeFilters(predicates));
   }
 }

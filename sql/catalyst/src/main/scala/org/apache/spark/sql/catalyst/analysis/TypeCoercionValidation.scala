@@ -76,7 +76,7 @@ object TypeCoercionValidation extends QueryErrorsBase {
   def getDataTypesAreCompatibleFn(plan: LogicalPlan): (DataType, DataType) => Boolean = {
     val isUnion = plan.isInstanceOf[Union]
     if (isUnion) { (dt1: DataType, dt2: DataType) =>
-      DataType.equalsStructurally(dt1, dt2, true)
+      Union.areTypesCompatible(dt1, dt2)
     } else {
       // SPARK-18058: we shall not care about the nullability of columns
       (dt1: DataType, dt2: DataType) =>

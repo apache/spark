@@ -249,8 +249,8 @@ case class StatefulStreamlineAggregateExec(
           }
 
           val removalStartTimeNs = System.nanoTime
-          val evictionIterator =
-            stateManager.evictionIterator(store, eventTimeWatermarkForEviction)
+          val evictionIterator = stateManager.evictionIterator(
+            store, eventTimeWatermarkForEviction, watermarkReadsWindowEnd)
 
           CompletionIterator[UnsafeRow, Iterator[UnsafeRow]](
             evictionIterator.map(_.value), {
@@ -291,7 +291,8 @@ case class StatefulStreamlineAggregateExec(
           // not doing incremental cleanup, then the iterator will not iterate through records
           // inserted into the store during the batch.
           val incrementalEvictionIter = if (doIncrementalCleanup) {
-            Some(stateManager.evictionIterator(store, incrementalAwareEvictionWatermark))
+            Some(stateManager.evictionIterator(
+              store, incrementalAwareEvictionWatermark, watermarkReadsWindowEnd))
           } else {
             None
           }
@@ -323,7 +324,8 @@ case class StatefulStreamlineAggregateExec(
             // if any records remain. If it's not, we'll construct an eviction iterator
             // and also use it up here.
             val evictionIter = incrementalEvictionIter.getOrElse(
-              stateManager.evictionIterator(store, eventTimeWatermarkForEviction))
+              stateManager.evictionIterator(
+                store, eventTimeWatermarkForEviction, watermarkReadsWindowEnd))
 
             allRemovalsTimeMs += timeTakenMs {
               while (evictionIter.hasNext) {

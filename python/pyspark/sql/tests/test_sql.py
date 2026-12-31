@@ -20,6 +20,7 @@ import unittest
 from pyspark.errors import PySparkValueError
 from pyspark.sql import Row
 from pyspark.sql.functions import lit
+from pyspark.testing import assertDataFrameEqual
 from pyspark.testing.sqlutils import ReusedSQLTestCase
 from pyspark.testing.utils import have_numpy
 
@@ -278,6 +279,44 @@ class SQLTestsMixin:
 
         actual = self.spark.sql("select TIME '12:34:56'").first()[0]
         self.assertEqual(actual, datetime.time(12, 34, 56))
+
+    def test_gap_fill(self):
+        import datetime
+
+        # In Spark Connect, `df.v` finds its column by the plan id of `df`. GAP FILL is the last
+        # step of the query, so its plan must keep that id. The USING join gives the input a hidden
+        # column. Only then does the GAP FILL rule itself have to copy the id.
+        query = """
+            FROM VALUES
+              ('a', TIMESTAMP_NTZ '2026-01-01 00:00:00', 1),
+              ('a', TIMESTAMP_NTZ '2026-01-01 00:45:00', 4) AS t1(p, ts, v)
+            JOIN VALUES ('a') AS t2(p) USING (p)
+            |> GAP FILL (PARTITION BY p ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES
+                 FILL (v LINEAR) IS_GENERATED)
+        """
+        with self.sql_conf(
+            {
+                "spark.sql.gapFillRelationOperator.enabled": True,
+                "spark.sql.operatorPipeSyntaxEnabled": True,
+            }
+        ):
+            df = self.spark.sql(query)
+            t0, t15, t30, t45 = [
+                datetime.datetime(2026, 1, 1, 0, minute) for minute in (0, 15, 30, 45)
+            ]
+            assertDataFrameEqual(
+                df,
+                [
+                    Row(p="a", ts=t0, v=1, is_generated=False),
+                    Row(p="a", ts=t15, v=2, is_generated=True),
+                    Row(p="a", ts=t30, v=3, is_generated=True),
+                    Row(p="a", ts=t45, v=4, is_generated=False),
+                ],
+            )
+            assertDataFrameEqual(
+                df.filter(df.is_generated).select(df.v, df.ts),
+                [Row(v=2, ts=t15), Row(v=3, ts=t30)],
+            )
 
 
 class SQLTests(SQLTestsMixin, ReusedSQLTestCase):

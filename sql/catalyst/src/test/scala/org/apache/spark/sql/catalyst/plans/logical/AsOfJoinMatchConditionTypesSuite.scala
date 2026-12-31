@@ -406,6 +406,24 @@ class AsOfJoinMatchConditionTypesSuite extends SparkFunSuite with SQLConfHelper 
     assert(MatchConditionTypes.areArrayElementsCompatible(arrayOfEmptyStruct, arrayOfEmptyStruct))
   }
 
+  test("SPARK-62177: OBJECTs must have the same type, also inside a STRUCT or ARRAY") {
+    def obj(dataType: DataType, nullable: Boolean = true): DataType =
+      SqlObjectType(Array(StructField("a", dataType, nullable)))
+    def struct(objectType: DataType, other: DataType): DataType =
+      StructType(StructField("o", objectType) :: StructField("x", other) :: Nil)
+    val wrappers = Seq[DataType => DataType](identity, ArrayType(_), struct(_, IntegerType),
+      dt => ArrayType(struct(dt, IntegerType)))
+    wrappers.foreach { wrap =>
+      val int = wrap(obj(IntegerType))
+      assert(MatchConditionTypes.areOperandsCompatible(int, int))
+      assert(!MatchConditionTypes.areOperandsCompatible(int, wrap(obj(LongType))))
+      assert(!MatchConditionTypes.areOperandsCompatible(int, wrap(obj(IntegerType, false))))
+    }
+    // Another field of the STRUCT can still be widened.
+    assert(MatchConditionTypes.areOperandsCompatible(
+      struct(obj(IntegerType), IntegerType), struct(obj(IntegerType), LongType)))
+  }
+
   test("array operands with incompatible struct element field types are rejected") {
     val leftArray = ArrayType(
       StructType(

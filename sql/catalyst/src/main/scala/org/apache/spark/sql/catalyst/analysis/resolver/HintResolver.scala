@@ -246,7 +246,8 @@ class HintResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
       case tableId: UnresolvedAttribute =>
         tableId.nameParts
       case unsupported =>
-        throw QueryCompilationErrors.joinStrategyHintParameterNotSupportedError(unsupported)
+        throw QueryCompilationErrors.joinStrategyHintParameterNotSupportedError(
+          unresolvedHint.name.toUpperCase(Locale.ROOT), unsupported)
     }.toSet
   }
 

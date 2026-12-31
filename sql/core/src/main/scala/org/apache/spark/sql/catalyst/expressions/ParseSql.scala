@@ -50,8 +50,8 @@ import org.apache.spark.unsafe.types.UTF8String
  * User-facing parse / analyze errors become JSON; unexpected internal
  * failures propagate. `ANALYZE` needs an active Spark session (catalog)
  * and uses the invoker's current catalog, schema, and SQL path unless the
- * call gives `current_catalog`, `current_schema`, or `current_path`; the
- * session is never changed.
+ * call gives `current_catalog`, `current_schema`, or `current_path`. These
+ * overrides do not change the invoker's catalog, schema, or SQL path.
  */
 // scalastyle:off line.size.limit
 // scalastyle:off nonascii
@@ -84,11 +84,12 @@ import org.apache.spark.unsafe.types.UTF8String
     column, and a simple CASE is checked as `operand = value` per WHEN. `CALL` is analyzed
     but the procedure is not run. A SQL script calling `parse_sql` does not lend it its
     locals or cursors. `ANALYZE` uses the invoker's current catalog, schema, and SQL path
-    unless `current_catalog`, `current_schema`, or `current_path` gives one for the call;
-    the session is not changed. The body of an `EXECUTE IMMEDIATE` is analyzed with the
-    call's catalog, schema, and path. It sees the call's session variables and `relations`,
-    whose unqualified names are qualified with the call's catalog and schema, but not its
-    supplied locals such as a procedure parameter or script locals.
+    unless `current_catalog`, `current_schema`, or `current_path` gives one for the call.
+    These overrides do not change the invoker's settings. Looking up a persistent function
+    can cache it in the session's function registry. The body of an `EXECUTE IMMEDIATE`
+    uses the call's catalog, schema, and path. It sees the call's session variables and
+    `relations`, whose unqualified names are qualified with the call's catalog and schema,
+    but not its supplied locals such as a procedure parameter or script locals.
     Analysis may still run time-travel subqueries, infer file schemas, and call Python UDTF
     `analyze`.
     Statement length excludes surrounding
@@ -126,7 +127,9 @@ import org.apache.spark.unsafe.types.UTF8String
         and the body of a view or SQL function still reads the real variable.
       * relations - Optional constant array of `named_struct('name', ..., 'schema', ...)`
         entries. Each name is a relation that `ANALYZE` treats as existing with the DDL
-        schema; nothing is created. Query sources and the targets of INSERT, UPDATE,
+        schema; nothing is created. An unqualified entry `v` uses the call's catalog and
+        schema. Use `session.v` or `system.session.v` for a local temp view.
+        Query sources and the targets of INSERT, UPDATE,
         DELETE, and MERGE resolve to the entry. DDL and other commands that name a table
         act on the catalog's own objects, and the body of a view or SQL function, or the
         definition of a metric view, still reads the real relation. A time-travel read
@@ -180,6 +183,24 @@ import org.apache.spark.unsafe.types.UTF8String
     marker bindings are valid and every listed statement analyzed. An invalid overlay or
     script-wide marker error is reported on the script, even when empty, and on each listed
     statement. The script's references are the nested union.
+    With `spark.sql.scripting.cursorEnabled=true`, `PARSE` lists the unresolved references
+    in a `DECLARE CURSOR` query. `ANALYZE` resolves the query at each `OPEN`, against the
+    objects then in scope. Its markers bind to the `USING` arguments, not to the enclosing
+    script. Literal arguments supply values; other supported arguments supply only their
+    types. `ANALYZE` preserves the declared ARRAY, MAP, or STRUCT type of a NULL argument;
+    by default, `OPEN` substitutes a bare NULL of type `void` for that argument.
+    A successful analysis does not mean `OPEN` will succeed: under ANSI mode,
+    `OPEN c USING 1 DIV 0` can pass analysis and fail at execution with `DIVIDE_BY_ZERO`.
+    Arguments still undergo ordinary SQL type checks, which can load and initialize classes.
+    `OPEN` reports the resolved query's columns and references. A `CURSOR` error location
+    refers to the declared query text. Analysis does not open a cursor, fetch rows, or
+    check whether the cursor is already open or exhausted. Loop bodies are analyzed once:
+    if a `WHILE`, `REPEAT`, or `LOOP` executes a `DECLARE CURSOR` twice in the same scope,
+    the second declaration fails at runtime with `CURSOR_ALREADY_EXISTS`. To declare a fresh
+    cursor per iteration, put the declaration inside a nested `BEGIN ... END`.
+    If every path declares a visible cursor but the query text differs, `FETCH` and `CLOSE`
+    can resolve its name; `OPEN` reports `PARSE_SQL_ANALYZE_AMBIGUOUS_CURSOR` instead of
+    choosing one query.
     Later statements are still processed after a per-statement parse or analysis failure.
     Path-based relations keep `[format, path]` as written. Analysis may still run
     time-travel subqueries, infer file schemas, and call Python UDTF `analyze`.

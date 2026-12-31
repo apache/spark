@@ -28,7 +28,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode, Sessio
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
-import org.apache.spark.sql.catalyst.expressions.Cast
+import org.apache.spark.sql.catalyst.expressions.{Cast, Contains, Expression, Or => CatalystOr, RLike}
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, CreateTableAsSelect, Filter, LogicalPlan, ReplaceTableAsSelect}
 import org.apache.spark.sql.catalyst.util.{GenericArrayData, V2ExpressionBuilder}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, CachingInMemoryTableCatalog, CatalogV2Util, Column, ColumnDefaultValue, DefaultValue, GenerationExpression, Identifier, InMemoryBaseTable, InMemoryTableCatalog, MixedColumnIdTableCatalog, NullColumnIdInMemoryTableCatalog, NullTableIdAndNullColumnIdInMemoryTableCatalog, NullTableIdInMemoryTableCatalog, SupportsV1OverwriteWithSaveAsTable, TableCatalog, TableInfo, TypeChangeResetsColIdTableCatalog}
@@ -43,6 +43,7 @@ import org.apache.spark.sql.execution.ExplainUtils.stripAQEPlan
 import org.apache.spark.sql.execution.datasources.v2.{AlterTableExec, CreateTableExec, DataSourceV2Relation, DataSourceV2ScanRelation, ReplaceTableExec}
 import org.apache.spark.sql.functions.{lit, sum}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.sources.{Filter => V2Filter, IsNotNull, Or, StringContains}
 import org.apache.spark.sql.types.{BooleanType, CalendarIntervalType, DateType, DoubleType, IntegerType, LongType, StringType, StructType, TimestampType}
 import org.apache.spark.sql.util.QueryExecutionListener
 import org.apache.spark.sql.util.SchemaUtils
@@ -252,21 +253,16 @@ class DataSourceV2DataFrameSuite
           Array.empty[Transform], Collections.emptyMap[String, String])
         val df = sql(s"select interval 1 millisecond as i")
         val v2Writer = df.writeTo("testcat.table_name")
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.append()),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.overwrite(df("i"))),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
-        checkError(
-          exception = intercept[AnalysisException](v2Writer.overwritePartitions()),
-          condition = "_LEGACY_ERROR_TEMP_1183",
-          parameters = Map.empty
-        )
+        Seq(
+          () => v2Writer.append(),
+          () => v2Writer.overwrite(df("i")),
+          () => v2Writer.overwritePartitions()).foreach { write =>
+          checkError(
+            exception = intercept[AnalysisException](write()),
+            condition = "UNSUPPORTED_FEATURE.INTERVAL_TYPE_IN_TABLE",
+            sqlState = "0A000",
+            parameters = Map("columnName" -> "`i`", "columnType" -> "\"INTERVAL\""))
+        }
       }
     }
   }
@@ -1668,6 +1664,43 @@ class DataSourceV2DataFrameSuite
     }.get
   }
 
+  test("RLIKE simplification controls V2 filter translation and handoff") {
+    val tableName = "testcat.ns1.ns2.tbl"
+    withTable(tableName) {
+      sql(s"CREATE TABLE $tableName (id INT, value STRING) USING foo")
+      sql(s"INSERT INTO $tableName VALUES (1, 'foo'), (2, 'xxbarxx'), (3, 'baz'), (4, NULL)")
+
+      def query: DataFrame = spark.table(tableName).where("value RLIKE 'foo|bar'").select("id")
+      def pushedFilters(df: DataFrame): Seq[V2Filter] = scanRelationOf(df).scan match {
+        case scan: InMemoryBaseTable#InMemoryBatchScan => scan.pushedFilters.toSeq
+        case other => fail(s"unexpected scan type ${other.getClass.getName}")
+      }
+      def residualConditions(df: DataFrame): Seq[Expression] =
+        df.queryExecution.optimizedPlan.collect {
+          case Filter(condition, _) => condition
+        }
+
+      // This unpartitioned source records every offered filter but cannot evaluate these
+      // predicates, so both modes retain a Spark Filter above the scan.
+      val disabled = query
+      assert(pushedFilters(disabled).toSet == Set(IsNotNull("value")))
+      assert(residualConditions(disabled).exists(_.exists(_.isInstanceOf[RLike])))
+      checkAnswer(disabled, Seq(Row(1), Row(2)))
+
+      withSQLConf(SQLConf.RLIKE_SIMPLIFICATION_ENABLED.key -> "true") {
+        val enabled = query
+        assert(pushedFilters(enabled).toSet == Set(
+          IsNotNull("value"),
+          Or(StringContains("value", "foo"), StringContains("value", "bar"))))
+        assert(residualConditions(enabled).exists(_.exists {
+          case CatalystOr(_: Contains, _: Contains) => true
+          case _ => false
+        }))
+        checkAnswer(enabled, Seq(Row(1), Row(2)))
+      }
+    }
+  }
+
   private def checkDefaultValues(
       columns: Array[Column],
       expectedDefaultValues: Array[ColumnDefaultValue],
@@ -2008,7 +2041,7 @@ class DataSourceV2DataFrameSuite
     }
   }
 
-  test("refresh recreates a captured nested schema without nested pruning or filter pushdown") {
+  test("refresh recreates a captured nested schema with nested pruning but no filter pushdown") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {
       sql(s"CREATE TABLE $t (id INT, person STRUCT<name: STRING, city: STRING>) USING foo")
@@ -2049,12 +2082,13 @@ class DataSourceV2DataFrameSuite
       assert(personFieldsRead(fresh) == Seq("name"))
       assert(filtersReachingSource(fresh).nonEmpty)
 
-      // Rebinding rebuilds the struct as `If(IsNull(person), null, CreateNamedStruct(...))`, which
-      // the extraction, schema-pruning and pushdown rules cannot see through, so the captured plan
-      // reads the whole current struct and its predicate never reaches the source. Results stay
-      // correct, only wider than necessary. Tighten both assertions to match `fresh` once the
-      // projection uses an optimizer-friendly null-preserving form.
-      assert(personFieldsRead(captured) == Seq("age", "name", "city"))
+      // Rebinding rebuilds the struct as `If(IsNull(person), null, CreateNamedStruct(...))` over
+      // `KnownNotNull(person)` field accesses. The field extraction folds through it to the plain
+      // `person.name`, so the captured plan prunes like `fresh`, but its predicate stays
+      // `if (isnull(person)) false else ...`, which pushdown cannot translate. Results stay
+      // correct. Tighten the second assertion to match `fresh` once the projection uses a
+      // null-preserving form that pushdown can see through.
+      assert(personFieldsRead(captured) == Seq("name"))
       assert(filtersReachingSource(captured).isEmpty)
     }
   }

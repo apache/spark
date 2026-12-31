@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.types
 
+import scala.util.{Failure, Success, Try}
+
 import org.scalatest.PrivateMethodTester
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkNumberFormatException}
@@ -67,23 +69,21 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
 
     checkError(
       exception = intercept[SparkArithmeticException](Decimal(170L, 2, 1)),
-      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+      condition = "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT",
       parameters = Map(
         "value" -> "0",
         "precision" -> "2",
-        "scale" -> "1",
-        "config" -> "\"spark.sql.ansi.enabled\""))
+        "scale" -> "1"))
     checkError(
       exception = intercept[SparkArithmeticException](Decimal(170L, 2, 0)),
-      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+      condition = "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT",
       parameters = Map(
         "value" -> "0",
         "precision" -> "2",
-        "scale" -> "0",
-        "config" -> "\"spark.sql.ansi.enabled\""))
+        "scale" -> "0"))
     checkError(
       exception = intercept[SparkArithmeticException](Decimal(BigDecimal("10.030"), 2, 1)),
-      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION",
+      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_ROUND_ATTEMPT",
       parameters = Map(
         "roundedValue" -> "10.0",
         "originalValue" -> "10.030",
@@ -91,7 +91,7 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
         "scale" -> "1"))
     checkError(
       exception = intercept[SparkArithmeticException](Decimal(BigDecimal("-9.95"), 2, 1)),
-      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION",
+      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_ROUND_ATTEMPT",
       parameters = Map(
         "roundedValue" -> "-10.0",
         "originalValue" -> "-9.95",
@@ -99,12 +99,11 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
         "scale" -> "1"))
     checkError(
       exception = intercept[SparkArithmeticException](Decimal(1e17.toLong, 17, 0)),
-      condition = "NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION",
+      condition = "NUMERIC_VALUE_OUT_OF_RANGE.DEFAULT",
       parameters = Map(
         "value" -> "0",
         "precision" -> "17",
-        "scale" -> "0",
-        "config" -> "\"spark.sql.ansi.enabled\""))
+        "scale" -> "0"))
     checkError(
       exception = intercept[AnalysisException](Decimal(BigDecimal("10"), 2, -5)),
       condition = "NEGATIVE_SCALE_DISALLOWED",
@@ -122,6 +121,71 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
       checkDecimal(Decimal(BigDecimal(1.579e12), 4, -10), "1.58E+12", 4, -10)
       checkDecimal(Decimal(103050709L, 9, -10), "1.03050709E+18", 9, -10)
       checkDecimal(Decimal(1e8.toLong, 10, -10), "1.00000000E+18", 10, -10)
+    }
+  }
+
+  /** Check that a compact Decimal converts to integral types as a BigDecimal-backed one does */
+  private def checkIntegralConversions(compact: Decimal): Unit = {
+    assert(compact.toDebugString.startsWith("Decimal(compact"))
+    val expanded = Decimal(compact.toBigDecimal, compact.precision, compact.scale)
+    assert(expanded.toDebugString.startsWith("Decimal(expanded"))
+    assert(compact.toLong === expanded.toLong)
+    assert(compact.toInt === expanded.toInt)
+    assert(compact.toShort === expanded.toShort)
+    assert(compact.toByte === expanded.toByte)
+    assert(compact.toScalaBigInt === expanded.toScalaBigInt)
+    assert(compact.toJavaBigInteger === expanded.toJavaBigInteger)
+    Seq[Decimal => Any](_.roundToLong(), _.roundToInt(), _.roundToShort(), _.roundToByte())
+      .foreach { f =>
+        (Try(f(compact)), Try(f(expanded))) match {
+          case (Success(got), Success(want)) =>
+            assert(got === want, s"$compact")
+          case (Failure(got: SparkArithmeticException), Failure(want: SparkArithmeticException)) =>
+            assert(got.getCondition === "CAST_OVERFLOW", s"$compact")
+            assert(got.getCondition === want.getCondition, s"$compact")
+            assert(got.getMessageParameters === want.getMessageParameters, s"$compact")
+          case (got, want) =>
+            fail(s"$compact: compact returned $got but expanded returned $want")
+        }
+      }
+  }
+
+  test("SPARK-62122: integral conversions of compact decimals with negative scale") {
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      Seq(
+        (12L, 2, -1),
+        (123L, 5, -2),
+        (-123L, 5, -2),
+        (103050709L, 9, -10),
+        (999999999L, 9, -11),
+        (0L, 1, -30),
+        // 19 digits, above Long.MaxValue.
+        (95L, 2, -17)).foreach {
+        case (unscaled, precision, scale) =>
+          checkIntegralConversions(Decimal(unscaled, precision, scale))
+      }
+      assert(Decimal(123L, 5, -2).toLong === 12300L)
+      checkError(
+        exception = intercept[SparkArithmeticException](Decimal(95L, 2, -17).roundToLong()),
+        condition = "CAST_OVERFLOW",
+        parameters = Map(
+          "value" -> "9.5E+18BD",
+          "sourceType" -> "\"DECIMAL(2,-17)\"",
+          "targetType" -> "\"BIGINT\"",
+          "ansiConfig" -> "\"spark.sql.ansi.enabled\""))
+    }
+  }
+
+  test("SPARK-62122: integral conversions of compact decimals with scale above 18") {
+    for (scale <- Seq(19, 20, 36); unscaled <- Seq(0L, 5L, -5L)) {
+      val compact = Decimal(unscaled, 38, scale - 17)
+      assert(compact.changePrecision(38, scale))
+      checkIntegralConversions(compact)
+      assert(compact.toLong === 0L)
+      assert(compact.roundToLong() === 0L)
+      assert(compact.roundToInt() === 0)
+      assert(compact.roundToShort() === 0)
+      assert(compact.roundToByte() === 0)
     }
   }
 

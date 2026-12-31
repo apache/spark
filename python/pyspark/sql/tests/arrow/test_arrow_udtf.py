@@ -549,6 +549,17 @@ class ArrowUDTFTestsMixin:
         )
         assertDataFrameEqual(sql_result_df, expected_df)
 
+    def test_arrow_udtf_return_object_input_as_struct(self):
+        @arrow_udtf(returnType="c array<struct<a: bigint>>")
+        class IdentityUDTF:
+            def eval(self, table_data: "pa.RecordBatch") -> Iterator["pa.Table"]:
+                yield pa.table({"c": table_data.column(0)})
+
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            df = self.spark.range(1).selectExpr("array(object('a', nullif(id, 1)), NULL) AS c")
+            result_df = IdentityUDTF(df.asTable())
+            self.assertEqual(result_df.collect(), [Row(c=[Row(a=0), None])])
+
     def test_arrow_udtf_with_table_argument_and_scalar(self):
         @arrow_udtf(returnType="filtered_id bigint")  # Use bigint to match int64
         class MixedArgsUDTF:

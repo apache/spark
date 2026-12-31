@@ -28,8 +28,8 @@ import scala.reflect.{classTag, ClassTag}
 
 import com.google.common.base.Ticker
 
-import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException, SparkThrowable,
-  SparkUnsupportedOperationException, TaskContext}
+import org.apache.spark.{SparkConf, SparkException, SparkNoSuchElementException,
+  SparkRuntimeException, SparkThrowable, SparkUnsupportedOperationException, TaskContext}
 import org.apache.spark.rdd.DeterministicLevel
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame, Encoders, Row, SaveMode,
   SQLContext}
@@ -44,10 +44,11 @@ import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Attribute, Attribu
   NamedExpression, Rand, SubqueryExpression, UnsafeProjection, Upper}
 import org.apache.spark.sql.catalyst.optimizer.{EliminateOuterJoin, PushDownPredicates}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, QueryPlan}
-import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, ExternalLookupCacheOptions,
-  ExternalLookupFilter, ExternalLookupHint, ExternalLookupHintCacheOptions, ExternalLookupJoin,
-  ExternalLookupProject, ExternalLookupTransform, Filter, Join, JoinHint, LeafNode, LogicalPlan,
-  PreparedExternalLookupJoin, RepartitionByExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{CTERelationDef, CTERelationRef, Deduplicate,
+  ExternalLookupCacheOptions, ExternalLookupFilter, ExternalLookupHint,
+  ExternalLookupHintCacheOptions, ExternalLookupJoin, ExternalLookupProject,
+  ExternalLookupTransform, Filter, Join, JoinHint, LeafNode, LogicalPlan,
+  PreparedExternalLookupJoin, RepartitionByExpression, Union, WithCTE}
 import org.apache.spark.sql.catalyst.trees.TreePattern.LOOKUP_ONLY_RELATION
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.classic.Dataset
@@ -659,7 +660,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         left.hint("external_lookup").as("l").join(dual, $"l.id" === dual("id"))
           .queryExecution.analyzed
       },
-      condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+      condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
       parameters = Map.empty)
   }
 
@@ -830,12 +831,12 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       (misconfigured("nullReader"), "NULL_RESULT",
         table ++ Map("method" -> "ExternalLookupReaderFactory.createReader()")),
       (misconfigured("invalidOrdinal"), "INVALID_INPUT_ORDINAL",
-        table ++ Map("ordinal" -> "5", "numParameterRows" -> "1")),
+        table ++ Map("ordinal" -> "5")),
       // The ordinals just outside the request's parameter rows.
       (misconfigured("negativeOrdinal"), "INVALID_INPUT_ORDINAL",
-        table ++ Map("ordinal" -> "-1", "numParameterRows" -> "1")),
+        table ++ Map("ordinal" -> "-1")),
       (misconfigured("ordinalAtCount"), "INVALID_INPUT_ORDINAL",
-        table ++ Map("ordinal" -> "1", "numParameterRows" -> "1")),
+        table ++ Map("ordinal" -> "1")),
       (misconfigured("nullRow"), "NULL_RESULT",
         table ++ Map("method" -> "ExternalLookupResultCursor.get()")),
       // A value that breaks its column's type, which Spark relied on while it optimized.
@@ -963,52 +964,52 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
 
   test("external lookup hint rejects duplicate and malformed options") {
     val lookup = spark.read.format(classOf[SimpleExternalLookupDataSource].getName).load()
-    val positiveSize = Map("expected" -> "a positive size, such as 64k, 16m, or 1g")
-    val duration = Map("expected" -> ("a non-negative duration, such as 500ms, 5s, or 10m; " +
-      "a number without a unit is in milliseconds"))
     val supportedOptions = Map("supportedOptions" ->
       "\"cache_enabled\", \"cache_max_bytes\", \"cache_ttl\"")
+    // An invalid value of a known option has a class of its own, with SQLSTATE 22023. The other
+    // errors are syntax errors of the hint, with its SQLSTATE 42601.
+    val hint = "INVALID_EXTERNAL_LOOKUP_HINT"
+    val value = "INVALID_EXTERNAL_LOOKUP_HINT_OPTION_VALUE"
     Seq(
-      (Seq("cache_enabled=true", "cache_enabled=false"), "cache_enabled", "DUPLICATE_OPTION",
-        Map()),
-      (Seq("cache_enabled=unknown"), "cache_enabled", "INVALID_OPTION_VALUE",
-        Map("expected" -> "true or false")),
-      (Seq("cache_enabled="), "cache_enabled=", "INVALID_OPTION_FORMAT", Map()),
-      (Seq("=true"), "=true", "INVALID_OPTION_FORMAT", Map()),
-      (Seq("cache_mode=enabled"), "cache_mode", "UNSUPPORTED_OPTION", supportedOptions),
-      (Seq("cache_max_bytes=0"), "cache_max_bytes", "INVALID_OPTION_VALUE", positiveSize),
-      (Seq("cache_max_bytes=abc"), "cache_max_bytes", "INVALID_OPTION_VALUE", positiveSize),
-      (Seq("cache_ttl=-1ms"), "cache_ttl", "INVALID_OPTION_VALUE", duration),
-      (Seq("cache_ttl=abc"), "cache_ttl", "INVALID_OPTION_VALUE", duration),
-      (Seq("cache_max_entries=100"), "cache_max_entries", "UNSUPPORTED_OPTION",
+      (Seq("cache_enabled=true", "cache_enabled=false"), "cache_enabled",
+        s"$hint.DUPLICATE_OPTION", Map()),
+      (Seq("cache_enabled=unknown"), "cache_enabled", s"$value.BOOLEAN", Map()),
+      (Seq("cache_enabled="), "cache_enabled=", s"$hint.INVALID_OPTION_FORMAT", Map()),
+      (Seq("=true"), "=true", s"$hint.INVALID_OPTION_FORMAT", Map()),
+      (Seq("cache_mode=enabled"), "cache_mode", s"$hint.UNSUPPORTED_OPTION", supportedOptions),
+      (Seq("cache_max_bytes=0"), "cache_max_bytes", s"$value.SIZE", Map()),
+      (Seq("cache_max_bytes=abc"), "cache_max_bytes", s"$value.SIZE", Map()),
+      (Seq("cache_ttl=-1ms"), "cache_ttl", s"$value.DURATION", Map()),
+      (Seq("cache_ttl=abc"), "cache_ttl", s"$value.DURATION", Map()),
+      (Seq("cache_max_entries=100"), "cache_max_entries", s"$hint.UNSUPPORTED_OPTION",
         supportedOptions),
-      (Seq("unknown_option=1"), "unknown_option", "UNSUPPORTED_OPTION", supportedOptions)).foreach {
-      case (options, option, subClass, parameters) =>
+      (Seq("unknown_option=1"), "unknown_option", s"$hint.UNSUPPORTED_OPTION",
+        supportedOptions)).foreach {
+      case (options, option, condition, parameters) =>
         checkError(
           exception = intercept[AnalysisException] {
             lookup.hint("external_lookup", options: _*).queryExecution.analyzed
           },
-          condition = s"INVALID_EXTERNAL_LOOKUP_HINT.$subClass",
+          condition = condition,
+          sqlState = if (condition.startsWith(s"$value.")) "22023" else "42601",
           parameters = Map("option" -> ("\"" + option + "\"")) ++ parameters)
     }
     checkError(
       exception = intercept[AnalysisException] {
         lookup.hint("external_lookup", 1).queryExecution.analyzed
       },
-      condition = "INVALID_EXTERNAL_LOOKUP_HINT.UNSUPPORTED_PARAMETER",
+      condition = "INVALID_EXTERNAL_LOOKUP_HINT_PARAMETER",
+      sqlState = "22023",
       parameters = Map("parameter" -> "\"1\""))
     // A string without `=` is a relation name. When it names no relation, as an option without a
-    // value does, the error says how to write an option.
-    val noValue = intercept[AnalysisException] {
-      lookup.hint("external_lookup", "cache_enabled").queryExecution.analyzed
-    }
+    // value does, the hint cannot mark it, as for any relation that the join does not read.
     checkError(
-      exception = noValue,
-      condition = "INVALID_EXTERNAL_LOOKUP_HINT.RELATION_NOT_FOUND",
+      exception = intercept[AnalysisException] {
+        lookup.hint("external_lookup", "cache_enabled").queryExecution.analyzed
+      },
+      condition = "EXTERNAL_LOOKUP_HINT_RELATION_NOT_FOUND",
+      sqlState = "42P01",
       parameters = Map("relations" -> "`cache_enabled`"))
-    assert(noValue.getMessage.contains("Cannot find the relation(s) `cache_enabled` named by the " +
-      "hint. A string parameter that does not contain `=` is a relation name. Write a cache " +
-      "option as key=value, such as 'cache_enabled=false'."))
   }
 
   test("external lookup hint options ignore the case of a name and blanks around it and a value") {
@@ -1102,7 +1103,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
               |FROM badge_swipes s JOIN employee_directory d ON s.employee = d.id
               |""".stripMargin)
         },
-        condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+        condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
         parameters = Map.empty)
     }
     checkError(
@@ -1110,7 +1111,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         swipes.join(dual, swipes("employee") === dual("id"))
           .hint("external_lookup", "cache_enabled=false").queryExecution.analyzed
       },
-      condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+      condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
       parameters = Map.empty)
     // Nor do the joins below a set operation read the options of a hint over it.
     val visits = streamOf(Seq((2, "garage")).toDF("employee", "door"))
@@ -1120,7 +1121,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
           .union(visits.join(dual, visits("employee") === dual("id")))
           .hint("external_lookup", "cache_enabled=false").queryExecution.analyzed
       },
-      condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+      condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
       parameters = Map.empty)
     withTempView("badge_swipes", "garage_visits", "employee_directory") {
       swipes.createOrReplaceTempView("badge_swipes")
@@ -1136,7 +1137,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
               |  SELECT v.door FROM garage_visits v JOIN employee_directory d ON v.employee = d.id)
               |""".stripMargin)
         },
-        condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+        condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
         parameters = Map.empty)
     }
   }
@@ -1216,7 +1217,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         left.hint("external_lookup").join(lookup, left("id") === lookup("id"))
           .queryExecution.analyzed
       },
-      condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+      condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
       parameters = Map.empty)
 
     withTempView("external_lookup_left", "external_lookup_right") {
@@ -1231,14 +1232,14 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         exception = intercept[AnalysisException] {
           query("EXTERNAL_LOOKUP(missing)").queryExecution.analyzed
         },
-        condition = "INVALID_EXTERNAL_LOOKUP_HINT.RELATION_NOT_FOUND",
+        condition = "EXTERNAL_LOOKUP_HINT_RELATION_NOT_FOUND",
         parameters = Map("relations" -> "`missing`"))
       // A name that is repeated is reported once.
       checkError(
         exception = intercept[AnalysisException] {
           query("EXTERNAL_LOOKUP(missing, missing)").queryExecution.analyzed
         },
-        condition = "INVALID_EXTERNAL_LOOKUP_HINT.RELATION_NOT_FOUND",
+        condition = "EXTERNAL_LOOKUP_HINT_RELATION_NOT_FOUND",
         parameters = Map("relations" -> "`missing`"))
       // A missing name fails next to one that matches, and every missing name is reported, but
       // not the one that matches.
@@ -1248,7 +1249,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         case (hint, missing) =>
           checkError(
             exception = intercept[AnalysisException](query(hint).queryExecution.analyzed),
-            condition = "INVALID_EXTERNAL_LOOKUP_HINT.RELATION_NOT_FOUND",
+            condition = "EXTERNAL_LOOKUP_HINT_RELATION_NOT_FOUND",
             parameters = Map("relations" -> missing))
       }
     }
@@ -1257,7 +1258,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         left.join(lookup.as("r"), left("id") === col("r.id"))
           .hint("external_lookup", "r", "missing").queryExecution.analyzed
       },
-      condition = "INVALID_EXTERNAL_LOOKUP_HINT.RELATION_NOT_FOUND",
+      condition = "EXTERNAL_LOOKUP_HINT_RELATION_NOT_FOUND",
       parameters = Map("relations" -> "`missing`"))
 
     val stream = MemoryStream[Int].toDF().toDF("id")
@@ -1576,7 +1577,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
             query("external_lookup_right", "(SELECT * FROM external_lookup_right) s", "s")
               .queryExecution.analyzed
           },
-          condition = "INVALID_EXTERNAL_LOOKUP_HINT.RELATION_NOT_FOUND",
+          condition = "EXTERNAL_LOOKUP_HINT_RELATION_NOT_FOUND",
           parameters = Map("relations" -> "`external_lookup_right`"))
       }
     }
@@ -1747,7 +1748,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         exception = intercept[AnalysisException] {
           swipes.join(aliased, swipes("employee") === $"r.id").hint("external_lookup", 1)
         },
-        condition = "INVALID_EXTERNAL_LOOKUP_HINT.UNSUPPORTED_PARAMETER",
+        condition = "INVALID_EXTERNAL_LOOKUP_HINT_PARAMETER",
         parameters = Map("parameter" -> "\"1\""))
 
       withTempView("badge_swipes") {
@@ -1842,8 +1843,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
           exception = intercept[AnalysisException] {
             spark.read.format(lookupOnlyFormat).load()
           },
-          condition = "_LEGACY_ERROR_TEMP_1135",
-          parameters = Map("className" -> lookupOnlyFormat))
+          condition = "DATA_SOURCE_BATCH_SCAN_NOT_SUPPORTED",
+          parameters = Map("description" -> lookupOnlyFormat),
+          sqlState = "0A000")
       }
     }
   }
@@ -2389,6 +2391,126 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("a command classifies a lookup side that reads a WITH clause as a query does") {
+    withSQLConf(
+        s"spark.sql.catalog.$EXTERNAL_LOOKUP_CATALOG_NAME" ->
+          classOf[ExternalLookupTestCatalog].getName) {
+      def save(query: DataFrame): LogicalPlan = SaveIntoDataSourceCommand(
+        query.queryExecution.analyzed, new RecordingV1WriteSource, Map.empty, SaveMode.Overwrite)
+      // A hinted table that also supports batch reads, and a lookup-only table.
+      def joined(table: String, hint: String, from: String): String =
+        s"""
+          |WITH d AS (TABLE $EXTERNAL_LOOKUP_CATALOG_NAME.ns.$table)
+          |SELECT $hint s.id, d.department
+          |FROM $from s JOIN d ON s.id = d.id
+          |""".stripMargin
+      val tables = Seq(
+        ("dual", "/*+ EXTERNAL_LOOKUP(d) */", "`DualCapabilityExternalLookupTable`"),
+        ("lookup", "", "`SimpleExternalLookupTable`"))
+      withTempView("badge_scans", "recording_sink") {
+        sql("CREATE TEMPORARY VIEW recording_sink (id INT, department STRING) " +
+          s"USING ${classOf[RecordingV1WriteSource].getName}")
+        // With a stream on the left, the join is a lookup join, so the command does not read the
+        // lookup side as a scan, which it would report as LOOKUP_PLAN or as a batch read.
+        streamOf(Seq(1).toDF("id")).createOrReplaceTempView("badge_scans")
+        tables.foreach { case (table, hint, _) =>
+          TableCapabilityCheck(save(sql(joined(table, hint, "badge_scans"))))
+        }
+        // A batch command's query has a static left side, which the command reports with the
+        // reason that the same query reports, also when the WITH clause is lookup-only.
+        Seq(1).toDF("id").createOrReplaceTempView("badge_scans")
+        tables.foreach { case (table, hint, relation) =>
+          val query = joined(table, hint, "badge_scans")
+          Seq[() => Any](
+            () => sql(query).queryExecution.analyzed,
+            () => sql(query.replace(
+              "SELECT ", "INSERT OVERWRITE TABLE recording_sink SELECT "))).foreach { run =>
+            withClue(table) {
+              checkError(
+                exception = intercept[AnalysisException](run()),
+                condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.STATIC_LEFT_SIDE",
+                sqlState = "0A000",
+                parameters = Map("relation" -> relation))
+            }
+          }
+        }
+        // A lookup-only WITH clause that the command reads with no join fails as a batch read,
+        // also when only a subquery expression or a second definition reads it.
+        val lookupOnly = s"d AS (TABLE $EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup)"
+        Seq(
+          s"WITH $lookupOnly INSERT OVERWRITE TABLE recording_sink SELECT * FROM d",
+          s"WITH $lookupOnly INSERT OVERWRITE TABLE recording_sink " +
+            "SELECT id, 'x' FROM badge_scans WHERE id IN (SELECT id FROM d)",
+          s"WITH $lookupOnly, e AS (SELECT * FROM d) " +
+            "INSERT OVERWRITE TABLE recording_sink SELECT * FROM e").foreach { command =>
+          withClue(command) {
+            checkError(
+              exception = intercept[AnalysisException](sql(command)),
+              condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+              sqlState = "0A000",
+              parameters = Map(
+                "tableName" -> "`SimpleExternalLookupTable`", "operation" -> "batch scan"))
+          }
+        }
+      }
+    }
+  }
+
+  test("a command rejects an ineligible lookup join in a WITH clause that it does not read") {
+    withSQLConf(
+        s"spark.sql.catalog.$EXTERNAL_LOOKUP_CATALOG_NAME" ->
+          classOf[ExternalLookupTestCatalog].getName) {
+      withTempView("badge_scans", "recording_sink") {
+        Seq(1).toDF("id").createOrReplaceTempView("badge_scans")
+        sql("CREATE TEMPORARY VIEW recording_sink (id INT, department STRING) " +
+          s"USING ${classOf[RecordingV1WriteSource].getName}")
+        // From SQL, a join with a static left side in an unreferenced definition fails analysis,
+        // for a hinted table and a lookup-only table, as the same join in a query does.
+        Seq(
+          ("dual", "/*+ EXTERNAL_LOOKUP(t) */", "`DualCapabilityExternalLookupTable`"),
+          ("lookup", "", "`SimpleExternalLookupTable`")).foreach { case (table, hint, relation) =>
+          withClue(table) {
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql(s"""
+                  |WITH d AS (
+                  |  SELECT $hint s.id, t.department
+                  |  FROM badge_scans s JOIN $EXTERNAL_LOOKUP_CATALOG_NAME.ns.$table t
+                  |  ON s.id = t.id)
+                  |INSERT OVERWRITE TABLE recording_sink SELECT id, 'x' FROM badge_scans
+                  |""".stripMargin)
+              },
+              condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.STATIC_LEFT_SIDE",
+              sqlState = "0A000",
+              parameters = Map("relation" -> relation))
+          }
+        }
+        // The join has a static left side. Lookup join formation fails on it before InlineCTE
+        // drops the unreferenced definition, so the command check fails on it first. It is
+        // analyzed without the analysis checks, which would reject the join themselves.
+        val join = spark.sessionState.analyzer.execute(spark.sessionState.sqlParser.parsePlan(
+          "SELECT /*+ EXTERNAL_LOOKUP(d) */ s.id, d.department FROM badge_scans s " +
+            s"JOIN $EXTERNAL_LOOKUP_CATALOG_NAME.ns.dual d ON s.id = d.id"))
+        val query = WithCTE(Seq(1).toDF("id").queryExecution.analyzed, Seq(CTERelationDef(join)))
+        checkError(
+          exception = intercept[AnalysisException] {
+            TableCapabilityCheck(SaveIntoDataSourceCommand(
+              query, new RecordingV1WriteSource, Map.empty, SaveMode.Overwrite))
+          },
+          condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.STATIC_LEFT_SIDE",
+          sqlState = "0A000",
+          parameters = Map("relation" -> "`DualCapabilityExternalLookupTable`"))
+        // An unreferenced definition that reads a lookup-only table with no join is never read,
+        // so the command does not fail on it.
+        val lookupOnly = spark.sessionState.analyzer.execute(
+          spark.sessionState.sqlParser.parsePlan(s"TABLE $EXTERNAL_LOOKUP_CATALOG_NAME.ns.lookup"))
+        TableCapabilityCheck(SaveIntoDataSourceCommand(
+          WithCTE(Seq(1).toDF("id").queryExecution.analyzed, Seq(CTERelationDef(lookupOnly))),
+          new RecordingV1WriteSource, Map.empty, SaveMode.Overwrite))
+      }
+    }
+  }
+
   test("foreachBatch writes the micro-batches of a lookup join with batch commands") {
     withSQLConf("spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
       withTempPath { path =>
@@ -2605,7 +2727,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
               |FROM external_lookup_left l JOIN $right r ON l.id = r.id
               |""".stripMargin)
           },
-          condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+          condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
           parameters = Map.empty)
         checkError(
           exception = intercept[AnalysisException] {
@@ -2616,7 +2738,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
               |  SELECT l.id FROM external_lookup_left l JOIN $right r ON l.id = r.id)
               |""".stripMargin)
           },
-          condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+          condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
           parameters = Map.empty)
       }
     }
@@ -2624,7 +2746,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       exception = intercept[AnalysisException] {
         left.join(dual, left("id") === dual("id")).hint("external_lookup").queryExecution.analyzed
       },
-      condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+      condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
       parameters = Map.empty)
     // A set operation passes the hint to no join below it either.
     val returns = streamOf(Seq(2).toDF("id"))
@@ -2634,7 +2756,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
           .union(returns.join(dual, returns("id") === dual("id")))
           .hint("external_lookup").queryExecution.analyzed
       },
-      condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+      condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
       parameters = Map.empty)
   }
 
@@ -2684,7 +2806,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
           Seq("EXTERNAL_LOOKUP(s)", "EXTERNAL_LOOKUP").foreach { hint =>
             checkError(
               exception = analysisError(sql(s"SELECT /*+ $hint */ s.id FROM $from")),
-              condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+              condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
               parameters = Map.empty)
           }
         }
@@ -2719,7 +2841,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       () => batchScans.lateralJoin(departments).hint("external_lookup")).foreach { query =>
       checkError(
         exception = analysisError(query()),
-        condition = "INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE",
+        condition = "EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE",
         parameters = Map.empty)
     }
   }
@@ -4499,6 +4621,37 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("external lookup reports a read past its output and mismatched null-safe flags") {
+    val lookup = spark.read.format(classOf[SimpleExternalLookupDataSource].getName).load()
+    val left = streamOf(Seq(1).toDF("id"))
+    val join = runStream(left.join(lookup, left("id") === lookup("id"))).lookupJoin
+    val input = CoalesceExec(1,
+      LocalTableScanExec(join.child.output, Seq(InternalRow(1), InternalRow(3)), None))
+    val rdd = join.copy(child = input).execute()
+    val context = TaskContext.empty()
+    TaskContext.setTaskContext(context)
+    try {
+      val rows = rdd.iterator(rdd.partitions.head, context)
+      while (rows.hasNext) rows.next()
+      // As Iterator.next() requires, the error is a NoSuchElementException.
+      checkError(
+        exception = intercept[SparkNoSuchElementException](rows.next()),
+        condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.OUTPUT_EXHAUSTED",
+        sqlState = "XX000",
+        parameters = Map.empty[String, String])
+    } finally {
+      try context.markTaskCompleted(None) finally TaskContext.unset()
+    }
+    // Every lookup parameter needs exactly one null-safe flag.
+    val extraNullSemantics =
+      join.copy(lookupKeyComparisons = join.lookupKeyComparisons :+ join.lookupKeyComparisons.head)
+    checkError(
+      exception = intercept[SparkException](extraNullSemantics.execute()),
+      condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.NULL_SEMANTICS_MISMATCH",
+      sqlState = "XX000",
+      parameters = Map("numParameters" -> "1", "numNullSemantics" -> "2"))
+  }
+
   private def semanticKeyLookup(keyType: String): DataFrame = {
     spark.read
       .format(classOf[SemanticKeyExternalLookupDataSource].getName)
@@ -4914,8 +5067,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         assert(lastReaderEvents === (if (readers == 0) Nil else Seq("metrics", "close")))
         checkError(
           exception = failure.get().asInstanceOf[SparkException],
-          condition = "INTERNAL_ERROR",
-          parameters = Map("message" -> "External lookup reader used after it was closed"))
+          condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+          sqlState = "XX000",
+          parameters = Map.empty[String, String])
       } finally {
         TaskContext.unset()
       }
@@ -5003,8 +5157,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         }
         checkError(
           exception = failure.asInstanceOf[SparkException],
-          condition = "INTERNAL_ERROR",
-          parameters = Map("message" -> "External lookup reader used after it was closed"))
+          condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+          sqlState = "XX000",
+          parameters = Map.empty[String, String])
         // When the call returns, the consumer sees the close and leaves the cursor and the
         // reader's metrics to it: each is closed once, and no call follows.
         assert(
@@ -5185,6 +5340,16 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("both analyzers run the external lookup join check") {
+    // The single-pass analyzer runs its own list of checks, so the check must be in both lists.
+    // It does not yet resolve a DataSourceV2Relation or a streaming relation (see
+    // ExplicitlyUnsupportedResolverFeature.OPERATORS), so no lookup join reaches it yet, and this
+    // checks the lists.
+    val analyzer = spark.sessionState.analyzer
+    assert(analyzer.extendedCheckRules.contains(CheckExternalLookupJoin))
+    assert(analyzer.singlePassExtendedResolutionChecks.contains(CheckExternalLookupJoin))
+  }
+
   test("the command check walks each subquery of a command once") {
     // Ten levels of IN subqueries over ordinary tables. A walk of both a node's subqueries and its
     // inner children, which default to them, would visit the innermost plan 1024 times.
@@ -5195,6 +5360,22 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       query.queryExecution.analyzed, new RecordingV1WriteSource, Map.empty, SaveMode.Overwrite)
     InnerChildrenCountingRelation.calls.set(0)
     TableCapabilityCheck(command)
+    assert(InnerChildrenCountingRelation.calls.get() === 1)
+  }
+
+  test("the command check walks a WITH clause once however often it is referenced") {
+    // A WITH clause whose subquery plan is the counting relation, referenced twice. Its
+    // definition is walked where it is referenced, once.
+    val innermost = InnerChildrenCountingRelation(Seq(AttributeReference("v", IntegerType)()))
+    val definition = Seq(1).toDF("v").where(col("v").isin(Dataset.ofRows(spark, innermost)))
+      .queryExecution.analyzed
+    val cteDef = CTERelationDef(definition)
+    def reference: CTERelationRef =
+      CTERelationRef(cteDef.id, _resolved = true, definition.output, isStreaming = false)
+    val query = WithCTE(Union(reference, reference.newInstance()), Seq(cteDef))
+    InnerChildrenCountingRelation.calls.set(0)
+    TableCapabilityCheck(SaveIntoDataSourceCommand(
+      query, new RecordingV1WriteSource, Map.empty, SaveMode.Overwrite))
     assert(InnerChildrenCountingRelation.calls.get() === 1)
   }
 
@@ -5288,8 +5469,9 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
       }
       checkError(
         exception = failure.get().asInstanceOf[SparkException],
-        condition = "INTERNAL_ERROR",
-        parameters = Map("message" -> "External lookup reader used after it was closed"))
+        condition = "INTERNAL_ERROR_EXTERNAL_LOOKUP_JOIN.READER_CLOSED",
+        sqlState = "XX000",
+        parameters = Map.empty[String, String])
       // The request publishes its cursor after the close took the empty slot, so Spark leaves it
       // to the reader's close, as the task-end rule of ExternalLookupReader allows.
       assert(SimpleExternalLookupDataSource.closeEvents.asScala.toSeq === Seq("reader"))

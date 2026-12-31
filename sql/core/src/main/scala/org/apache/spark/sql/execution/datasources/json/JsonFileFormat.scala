@@ -42,7 +42,7 @@ case class JsonFileFormat() extends TextBasedFileFormat with DataSourceRegister 
     val parsedOptions = getJsonOptions(sparkSession, options)
     if (parsedOptions.archiveFormatEnabled && SupportsArchiveFormat.isArchivePath(path)) {
       SupportsArchiveFormat.checkNoDecompressionCodec(path, parsedOptions.decompressionCodec)
-      // A tar archive is read as one sequential stream (entry by entry), so it is never split.
+      // An archive is read whole by one reader, entry by entry, so it is never split.
       return false
     }
     JsonDataSource(parsedOptions).isSplitable && super.isSplitable(sparkSession, options, path)
@@ -53,8 +53,7 @@ case class JsonFileFormat() extends TextBasedFileFormat with DataSourceRegister 
       options: Map[String, String],
       files: Seq[FileStatus]): Option[StructType] = {
     val parsedOptions = getJsonOptions(sparkSession, options)
-    JsonDataSource(parsedOptions)
-      .inferSchema(sparkSession, files, parsedOptions, supportsArchiveScan = true)
+    JsonDataSource(parsedOptions).inferSchema(sparkSession, files, parsedOptions)
   }
 
   override def prepareWrite(
@@ -124,26 +123,7 @@ case class JsonFileFormat() extends TextBasedFileFormat with DataSourceRegister 
 
   override def toString: String = "JSON"
 
-  override def supportDataType(dataType: DataType): Boolean = dataType match {
-    case _: VariantType => true
-
-    case _: GeometryType | _: GeographyType => false
-
-    case _: AtomicType => true
-
-    case st: StructType => st.forall { f => supportDataType(f.dataType) }
-
-    case ArrayType(elementType, _) => supportDataType(elementType)
-
-    case MapType(keyType, valueType, _) =>
-      supportDataType(keyType) && supportDataType(valueType)
-
-    case udt: UserDefinedType[_] => supportDataType(udt.sqlType)
-
-    case _: NullType => true
-
-    case _ => false
-  }
+  override def supportDataType(dataType: DataType): Boolean = JsonUtils.supportsDataType(dataType)
 
   private def getJsonOptions(
       spark: SparkSession,
