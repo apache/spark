@@ -833,7 +833,7 @@ class PandasScalarElementwiseUDFHandler(_PandasElementwiseUDFHandler, _ScalarEle
         ):
             raise PySparkValueError(
                 "Invalid return type. Please make sure that the UDF returns a "
-                "pandas.DataFrame when the specified return type is StructType."
+                "pandas.DataFrame when the specified return type is StructType or SqlObjectType."
             )
         # Verify the flat length before re-nesting so a wrong-length result raises
         # the friendly RESULT_ROWS_MISMATCH rather than an opaque pyarrow error.

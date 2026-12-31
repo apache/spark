@@ -118,7 +118,9 @@ class ComplexOpsTestsMixin:
 
             data_type = obj["o"].spark.data_type
             self.assertIsInstance(data_type, SqlObjectType)
-            self.assertTrue(all(f.nullable for f in as_nullable_spark_type(data_type)))
+            nullable = as_nullable_spark_type(data_type)
+            self.assertEqual(nullable.simpleString(), "object<a:decimal(3,1),b:string>")
+            self.assertTrue(all(f.nullable for f in nullable))
             self.assertEqual(
                 force_decimal_precision_scale(data_type).simpleString(),
                 "object<a:decimal(38,18),b:string>",

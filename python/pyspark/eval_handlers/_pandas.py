@@ -129,7 +129,8 @@ class PandasScalarUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
                 ):
                     raise PySparkValueError(
                         "Invalid return type. Please make sure that the UDF returns a "
-                        "pandas.DataFrame when the specified return type is StructType."
+                        "pandas.DataFrame when the specified return type is StructType or "
+                        "SqlObjectType."
                     )
                 results.append(result)
 

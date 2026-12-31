@@ -446,7 +446,11 @@ class PandasToArrowConversion:
                 assert isinstance(field.dataType, (StructType, SqlObjectType))
                 nested_batch = cls.from_pandas(
                     col,
-                    StructType(field.dataType.fields),
+                    (
+                        field.dataType
+                        if isinstance(field.dataType, StructType)
+                        else field.dataType._struct
+                    ),
                     timezone=timezone,
                     safecheck=safecheck,
                     arrow_cast=arrow_cast,

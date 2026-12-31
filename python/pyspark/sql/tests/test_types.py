@@ -16,6 +16,7 @@
 #
 
 import array
+import contextlib
 import ctypes
 import datetime
 import json
@@ -23,6 +24,7 @@ import os
 import pickle
 import re
 import sys
+import time
 import unittest
 import uuid
 from collections import deque
@@ -3324,6 +3326,68 @@ class TypesTestsMixin:
             self.assertEqual(df.select("o.a", df.o["d"]).first(), Row(1, value.d))
             self.assertEqual(df.to(schema).schema, schema)
 
+    def test_object_type_create_dataframe_converts_attributes(self):
+        ts = datetime.datetime(2026, 7, 1, 12, 30)
+        obj = SqlObjectType(
+            [StructField("t", TimestampType()), StructField("a", IntegerType(), False)]
+        )
+        schema = StructType([StructField("o", obj)])
+        with (
+            self.sql_conf({"spark.sql.objectType.enabled": True}),
+            self._local_time_zone("America/Los_Angeles"),
+        ):
+            for value in (Row(t=ts, a=1), (ts, 1), {"t": ts, "a": 1}):
+                with self.subTest(value=value):
+                    df = self.spark.createDataFrame([(value,)], schema)
+                    self.assertEqual(df.collect(), [Row(o=Row(t=ts, a=1))])
+            for value in (Row(t=ts, a=None), (ts, None), {"t": ts, "a": None}):
+                with self.subTest(value=value), self.assertRaises(PySparkValueError):
+                    self.spark.createDataFrame([(value,)], schema).collect()
+
+    @contextlib.contextmanager
+    def _local_time_zone(self, tz):
+        """Set the local time zone of the Python process."""
+        previous = os.environ.get("TZ")
+        os.environ["TZ"] = tz
+        time.tzset()
+        try:
+            yield
+        finally:
+            if previous is None:
+                del os.environ["TZ"]
+            else:
+                os.environ["TZ"] = previous
+            time.tzset()
+
+    def test_object_type_nanos_map_keys(self):
+        # As in test_timestamp_nanos_type_map_key_collision, for a map in an OBJECT and for a map
+        # with OBJECT keys.
+        first, second = [
+            f"CAST('2020-01-01 00:00:00.123456{nanos}' AS TIMESTAMP_NTZ(9))"
+            for nanos in ("700", "800")
+        ]
+        confs = {
+            "spark.sql.objectType.enabled": True,
+            "spark.sql.timestampNanosTypes.enabled": True,
+        }
+        with self.sql_conf(confs):
+            object_keys = f"map(object('t', {first}), 1, object('t', {second}), 2)"
+            for column, key_type in (
+                (f"object('m', map({first}, 1, {second}, 2))", "timestamp_ntz(9)"),
+                (object_keys, "object<t:timestamp_ntz(9)>"),
+            ):
+                with self.subTest(key_type=key_type):
+                    with self.assertRaises(PySparkTypeError) as pe:
+                        self.spark.sql(f"SELECT {column} AS c").collect()
+                    self.check_error(
+                        exception=pe.exception,
+                        errorClass="TIMESTAMP_NANOS_PYTHON_MAP_KEY",
+                        messageParameters={"type": key_type},
+                    )
+            size = F.udf(lambda m: len(m), IntegerType(), useArrow=False)
+            with self.assertRaisesRegex(Exception, "TIMESTAMP_NANOS_PYTHON_MAP_KEY"):
+                self.spark.sql(f"SELECT {object_keys} AS m").select(size("m")).collect()
+
     def test_object_type_ddl(self):
         with self.sql_conf({"spark.sql.objectType.enabled": True}):
             ddl = "o OBJECT<a: INT, d: DATE, s: STRUCT<x: STRING>>"
@@ -3541,6 +3605,22 @@ class TypesTestsMixin:
             self.assertEqual(self.spark.createDataFrame(table).schema, schema)
             self.assertEqual(self.spark.createDataFrame(table).collect(), rows)
             self.assertEqual(self.spark.createDataFrame(table, schema).collect(), rows)
+            self.assertEqual(self.spark.createDataFrame(table, schema.names).schema, schema)
+
+            nested = StructType(
+                [
+                    StructField("s", StructType([StructField("o", obj)])),
+                    StructField("oo", SqlObjectType([StructField("o", obj)])),
+                    StructField("mk", MapType(obj, IntegerType())),
+                ]
+            )
+            value = Row(a=1, b="x")
+            nested_rows = [Row(s=Row(o=value), oo=Row(o=value), mk={value: 1})]
+            table = self.spark.createDataFrame(nested_rows, nested).toArrow()
+            for df_schema in (None, nested.names):
+                from_table = self.spark.createDataFrame(table, df_schema)
+                self.assertEqual(from_table.schema, nested)
+                self.assertEqual(from_table.collect(), nested_rows)
 
             for arrow_enabled in (True, False):
                 with (
@@ -3548,6 +3628,7 @@ class TypesTestsMixin:
                     self.sql_conf(
                         {
                             "spark.sql.execution.arrow.pyspark.enabled": arrow_enabled,
+                            "spark.sql.execution.arrow.pyspark.fallback.enabled": False,
                             "spark.sql.execution.pandas.structHandlingMode": "row",
                         }
                     ),
@@ -3567,6 +3648,21 @@ class TypesTestsMixin:
                     from_pandas = self.spark.createDataFrame(pdf, StructType([schema["o"]]))
                     self.assertEqual(from_pandas.schema["o"].dataType, obj)
                     self.assertEqual(from_pandas.collect(), [Row(o=rows[0].o), Row(o=None)])
+
+                    # The time zone of the session is not the local one of the Python process.
+                    pdf = pd.DataFrame({"c": [{"t": datetime.datetime(2026, 7, 1, 12, 30)}]})
+                    fields = [StructField("t", TimestampType())]
+                    with (
+                        self.sql_conf({"spark.sql.session.timeZone": "Asia/Tokyo"}),
+                        self._local_time_zone("America/Los_Angeles"),
+                    ):
+                        values = [
+                            self.spark.createDataFrame(pdf, StructType([StructField("c", dt)]))
+                            .selectExpr("CAST(c.t AS STRING)")
+                            .first()[0]
+                            for dt in (SqlObjectType(fields), StructType(fields))
+                        ]
+                    self.assertEqual(values, ["2026-07-01 12:30:00"] * 2)
 
             # The value of an OBJECT is a pandas.DataFrame, as for a STRUCT.
             @F.pandas_udf(obj)
@@ -3658,7 +3754,10 @@ class TypesTestsMixin:
                 for column in (udf("o"), F.transform("arr", udf)):
                     with (
                         self.subTest(func=func.__name__, column=str(column)),
-                        self.assertRaisesRegex(Exception, "pandas.DataFrame"),
+                        self.assertRaisesRegex(
+                            Exception,
+                            "StructType or SqlObjectType" if func is series else "pandas.DataFrame",
+                        ),
                     ):
                         df.select(column).collect()
 
@@ -3675,6 +3774,27 @@ class TypesTestsMixin:
 
             with self.assertRaises(PySparkNotImplementedError):
                 F.pandas_udf(first, obj, F.PandasUDFType.GROUPED_AGG)
+
+            # The columns have the same pandas types as for a STRUCT.
+            @F.pandas_udf(StringType())
+            def dtypes(pdf: pd.DataFrame) -> pd.Series:
+                return pd.Series([str(pdf.dtypes.to_dict())] * len(pdf))
+
+            numbers = [StructField("a", IntegerType()), StructField("d", DoubleType())]
+            with self.sql_conf(
+                {"spark.sql.execution.pythonUDF.pandas.preferIntExtensionDtype": False}
+            ):
+                results = [
+                    self.spark.createDataFrame(
+                        [((1, 1.5),), ((None, 2.5),)], StructType([StructField("c", dt)])
+                    )
+                    .coalesce(1)
+                    .select(dtypes("c"))
+                    .collect()
+                    for dt in (SqlObjectType(numbers), StructType(numbers))
+                ]
+            self.assertEqual(results[0], results[1])
+            self.assertIn("'a': dtype('float64')", results[0][0][0])
 
     def test_object_type_udtf(self):
         obj = self._object_type

@@ -223,7 +223,8 @@ class ApplyInPandasWithStatePythonRunner(
       val dataType = schema(ordinal).dataType.asInstanceOf[StructType]
       // As in `PythonArrowOutput.checkOutputTypes`, an OBJECT matches a STRUCT.
       assert(
-        DataTypeUtils.sameType(objectsAsStructs(dataType), objectsAsStructs(expectedType)),
+        DataTypeUtils.sameType(dataType, expectedType) ||
+          DataTypeUtils.sameType(objectsAsStructs(dataType), objectsAsStructs(expectedType)),
         s"Schema equality check failure! type from Arrow: $dataType, expected type: $expectedType")
 
       val outputVectors = dataType.indices.map(structVector.getChild)

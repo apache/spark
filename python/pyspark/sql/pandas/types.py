@@ -101,9 +101,10 @@ def _with_type_tag(
 ) -> Optional[Dict[bytes, bytes]]:
     """Merge the tag of a type that the Arrow type alone does not identify into the metadata of
     its Arrow field: the precision of a nanosecond timestamp type, mirroring the JVM's
-    ``toPrecisionTaggedArrowField``, or the marker of an OBJECT. Other types are unchanged."""
+    ``toPrecisionTaggedArrowField``, or the marker of an OBJECT. A UDT is tagged as its storage
+    type, as in the JVM's ``ArrowUtils.toArrowField``. Other types are unchanged."""
     if isinstance(dt, UserDefinedType):
-        return _with_type_tag(dt.sqlType(), metadata)
+        return _with_type_tag(dt._cachedSqlType(), metadata)
     if isinstance(dt, SqlObjectType):
         merged = dict(metadata) if metadata else {}
         merged[object_struct_key] = b"true"

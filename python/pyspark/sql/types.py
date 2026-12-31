@@ -2297,6 +2297,10 @@ class SqlObjectType(DataType):
     identified by their names, so each name must be non-empty and unique. A type is never inferred
     as OBJECT: it has to be part of an explicit schema or of the return type of a function.
 
+    OBJECT is behind the ``spark.sql.objectType.enabled`` flag (disabled by default); while it
+    is off, DDL, local data, the results of Python functions and Python data sources holding
+    OBJECT raise an error.
+
     .. versionadded:: 4.5.0
 
     Parameters
