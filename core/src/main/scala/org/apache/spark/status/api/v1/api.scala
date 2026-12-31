@@ -91,6 +91,7 @@ class ExecutorStageSummary private[spark](
     val shuffleWriteRecords : Long,
     val memoryBytesSpilled : Long,
     val diskBytesSpilled : Long,
+    val diskSpillWriteTime : Long,
     @deprecated("use isExcludedForStage instead", "3.1.0")
     val isBlacklistedForStage: Boolean,
     @JsonSerialize(using = classOf[ExecutorMetricsJsonSerializer])
@@ -279,6 +280,7 @@ class StageData private[spark](
     val resultSerializationTime: Long,
     val memoryBytesSpilled: Long,
     val diskBytesSpilled: Long,
+    val diskSpillWriteTime: Long,
     val peakExecutionMemory: Long,
     val inputBytes: Long,
     val inputRecords: Long,
@@ -357,6 +359,7 @@ class TaskMetrics private[spark](
     val resultSerializationTime: Long,
     val memoryBytesSpilled: Long,
     val diskBytesSpilled: Long,
+    val diskSpillWriteTime: Long,
     val peakExecutionMemory: Long,
     val inputMetrics: InputMetrics,
     val outputMetrics: OutputMetrics,
@@ -414,6 +417,7 @@ class TaskMetricDistributions private[spark](
     val peakExecutionMemory: IndexedSeq[Double],
     val memoryBytesSpilled: IndexedSeq[Double],
     val diskBytesSpilled: IndexedSeq[Double],
+    val diskSpillWriteTime: IndexedSeq[Double],
 
     val inputMetrics: InputMetricDistributions,
     val outputMetrics: OutputMetricDistributions,
@@ -456,6 +460,7 @@ class ExecutorMetricsDistributions private[spark](
   val shuffleWriteRecords: IndexedSeq[Double],
   val memoryBytesSpilled: IndexedSeq[Double],
   val diskBytesSpilled: IndexedSeq[Double],
+  val diskSpillWriteTime: IndexedSeq[Double],
   @JsonSerialize(using = classOf[ExecutorPeakMetricsDistributionsJsonSerializer])
   val peakMemoryMetrics: ExecutorPeakMetricsDistributions
 )

@@ -1044,17 +1044,23 @@ trait StreamTest extends SharedSparkSession with TimeLimits {
    * Runs `df` with `queryValue` for `conf`, and each batch in a job of `spark` with
    * `sessionValue`, as `spark.createDataFrame(batchDF.rdd, batchDF.schema)` in `foreachBatch`
    * does: the tasks of the batch then get the confs of `spark`, not of the query. `run` adds the
-   * input and waits for it. Returns the rows of all batches.
+   * input and waits for it. Returns the rows of all batches. With `checkpointDir`, the query uses
+   * that checkpoint location, so that a test can restart it; otherwise a temporary one.
    */
   protected def outputOfForeachBatchInAnotherSession(
       df: DataFrame,
       conf: String,
       queryValue: String,
       sessionValue: String,
-      otherQueryConfs: Seq[(String, String)] = Nil)(
+      otherQueryConfs: Seq[(String, String)] = Nil,
+      checkpointDir: Option[File] = None)(
       run: StreamingQuery => Unit): Seq[Row] = {
     val output = new java.util.concurrent.ConcurrentLinkedQueue[Row]()
-    withTempDir { checkpoint =>
+    def withCheckpoint(f: File => Unit): Unit = checkpointDir match {
+      case Some(dir) => f(dir)
+      case None => withTempDir(f)
+    }
+    withCheckpoint { checkpoint =>
       val query = withSQLConf((conf -> queryValue) +: otherQueryConfs: _*) {
         df.writeStream
           .option("checkpointLocation", checkpoint.getCanonicalPath)

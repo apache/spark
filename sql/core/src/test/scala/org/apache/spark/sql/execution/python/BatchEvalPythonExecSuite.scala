@@ -405,7 +405,8 @@ class BatchEvalPythonExecSuite extends SharedSparkSession
     val sweep = (DataTypeTestUtils.atomicTypes.toSeq ++ Seq(
       ArrayType(StringType),
       MapType(StringType, DoubleType),
-      StructType(Seq(StructField("s", StringType), StructField("d", DoubleType)))))
+      StructType(Seq(StructField("s", StringType), StructField("d", DoubleType))),
+      SqlObjectType(Array(StructField("s", StringType), StructField("d", DoubleType)))))
     var swept = 0
     sweep.foreach { dt =>
       RandomDataGenerator.forType(dt, nullable = false, new scala.util.Random(42)).foreach {

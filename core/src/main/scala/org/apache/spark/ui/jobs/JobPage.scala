@@ -266,6 +266,7 @@ private[ui] class JobPage(parent: JobsTab, store: AppStatusStore) extends WebUIP
           resultSerializationTime = 0L,
           memoryBytesSpilled = 0L,
           diskBytesSpilled = 0L,
+          diskSpillWriteTime = 0L,
           peakExecutionMemory = 0L,
           inputBytes = 0L,
           inputRecords = 0L,

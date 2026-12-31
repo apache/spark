@@ -55,8 +55,8 @@ private[python] object PythonArrowOutput {
 
   /**
    * Checks the type of the rows that a `mapInArrow` or `mapInPandas` function returned. A field may
-   * be nullable in the declared type only. As in [[checkOutputTypes]], a returned OBJECT matches a
-   * declared STRUCT, with the same rule for its fields.
+   * be nullable in the declared type only. As in [[checkOutputTypes]], an OBJECT matches a STRUCT,
+   * with the same rule for its attributes.
    */
   def checkMapOutputType(
       operation: String,
@@ -64,13 +64,13 @@ private[python] object PythonArrowOutput {
       actualType: DataType): Unit = {
     if (!DataType.equalsIgnoreCompatibleNullability(from = actualType, to = outputType) &&
         !DataType.equalsIgnoreCompatibleNullability(
-          from = objectsAsStructs(actualType), to = outputType)) {
+          from = objectsAsStructs(actualType), to = objectsAsStructs(outputType))) {
       throw QueryExecutionErrors.arrowDataTypeMismatchError(
         operation, Seq(outputType), Seq(actualType))
     }
   }
 
-  private def objectsAsStructs(dataType: DataType): DataType = dataType.transformRecursively {
+  def objectsAsStructs(dataType: DataType): DataType = dataType.transformRecursively {
     case SqlObjectType(fields) =>
       StructType(fields.map(f => f.copy(dataType = objectsAsStructs(f.dataType))))
   }

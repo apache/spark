@@ -79,6 +79,7 @@ class LiveEntitySuite extends SparkFunSuite {
       resultSerializationTime = 7L,
       memoryBytesSpilled = 8L,
       diskBytesSpilled = 9L,
+      diskSpillWriteTime = 101L,
       peakExecutionMemory = 10L,
       inputBytesRead = 11L,
       inputRecordsRead = 12L,
@@ -120,6 +121,7 @@ class LiveEntitySuite extends SparkFunSuite {
     assert(negatedMetrics.resultSerializationTime === expectedNegated(7L))
     assert(negatedMetrics.memoryBytesSpilled === expectedNegated(8L))
     assert(negatedMetrics.diskBytesSpilled === expectedNegated(9L))
+    assert(negatedMetrics.diskSpillWriteTime === expectedNegated(101L))
     assert(negatedMetrics.peakExecutionMemory === expectedNegated(10L))
 
     // Verify input metrics

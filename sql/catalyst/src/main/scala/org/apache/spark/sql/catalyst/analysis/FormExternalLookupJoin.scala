@@ -20,7 +20,8 @@ package org.apache.spark.sql.catalyst.analysis
 import scala.annotation.tailrec
 import scala.collection.mutable
 
-import org.apache.spark.internal.LogKeys.CONFIG
+import org.apache.spark.internal.Logging
+import org.apache.spark.internal.LogKeys.{CONFIG, QUERY_HINT}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.optimizer.{EliminateResolvedHint, InlineCTE}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, JoinType, LeftAnti, LeftOuter, LeftSemi}
@@ -30,6 +31,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, CTERelationDef, CT
   LogicalPlan, NearestByJoin, Project, ResolvedHint, SetOperation, SubqueryAlias, UnaryNode, Union,
   View, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.catalyst.trees.TreePattern.{AS_OF_JOIN, CTE, EXTERNAL_LOOKUP_HINT, JOIN,
   LATERAL_JOIN, LOOKUP_ONLY_RELATION, NEAREST_BY_JOIN, TreePattern}
 import org.apache.spark.sql.catalyst.util.MetadataColumnHelper
@@ -346,6 +348,17 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
       .foldLeft(ExternalLookupHintCacheOptions())(_ orElse _)
       .withDefaults(SQLConf.get)
 
+  /**
+   * The cache options that more than one `EXTERNAL_LOOKUP` hint on the lookup side of an eligible
+   * join sets to different values, such as a view's own hint and the query's hint on the view,
+   * sorted by name. The outer hint's value wins, and the other values do not take effect.
+   */
+  def overriddenCacheOptions(join: Join): Seq[String] =
+    lookupHints(join.right).flatMap(hint => ResolveExternalLookupHint.setOptions(hint.cacheOptions))
+      .groupBy(_._1).collect {
+        case (name, values) if values.map(_._2).distinct.size > 1 => name
+      }.toSeq.sorted
+
   private def ineligible(
       subClass: String,
       relation: String,
@@ -433,7 +446,7 @@ object ExternalLookupJoinEligibility extends QueryErrorsBase {
  * The hint on an input of an ASOF, NEAREST BY or lateral join fails here too, because none of
  * them can run as an external lookup join: see [[ExternalLookupJoinEligibility.HintableJoin]].
  */
-object CheckExternalLookupJoin extends (LogicalPlan => Unit) {
+object CheckExternalLookupJoin extends (LogicalPlan => Unit) with Logging {
   import ExternalLookupJoinEligibility.HintableJoin
 
   override def apply(plan: LogicalPlan): Unit = {
@@ -442,7 +455,18 @@ object CheckExternalLookupJoin extends (LogicalPlan => Unit) {
       val cteDefs = ExternalLookupJoinEligibility.cteDefinitions(plan)
       plan.foreachUp {
         case join: Join if join.resolved =>
-          ExternalLookupJoinEligibility.classify(join, cteDefs)._2 match {
+          // The analysis of the query's start, a WriteToStream, which runs once each time the
+          // query starts, warns about each cache option that an outer hint overrides, for a join
+          // that becomes a lookup join: an eligible one, or one without a condition, which
+          // predicate pushdown gives a key from a filter above it. Each micro-batch and each
+          // DataFrame that the query is built from is analyzed again, without the warning.
+          val (inlined, eligibility) = ExternalLookupJoinEligibility.classify(join, cteDefs)
+          val formsLookupJoin = eligibility == ExternalLookupJoinEligibility.Eligible ||
+            eligibility == ExternalLookupJoinEligibility.MissingCondition
+          if (plan.isInstanceOf[WriteToStream] && formsLookupJoin) {
+            warnOverriddenCacheOptions(inlined)
+          }
+          eligibility match {
             case ExternalLookupJoinEligibility.Ineligible(error) => throw error
             case _ =>
           }
@@ -461,6 +485,16 @@ object CheckExternalLookupJoin extends (LogicalPlan => Unit) {
           case _ =>
         }
       }
+    }
+  }
+
+  // As join strategy hints do through HintErrorHandler.hintOverridden.
+  private def warnOverriddenCacheOptions(join: Join): Unit = {
+    val overridden = ExternalLookupJoinEligibility.overriddenCacheOptions(join)
+    if (overridden.nonEmpty) {
+      logWarning(log"More than one EXTERNAL_LOOKUP hint on the same lookup side sets " +
+        log"${MDC(QUERY_HINT, overridden.mkString(", "))}. Only the outer hint's values " +
+        log"take effect.")
     }
   }
 
