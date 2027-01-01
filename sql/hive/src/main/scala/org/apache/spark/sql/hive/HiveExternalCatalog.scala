@@ -1662,14 +1662,15 @@ object HiveExternalCatalog {
 
   /**
    * Reject TIMESTAMP_NTZ, FILE, UUID and OBJECT in Hive SerDe data columns before calling the
-   * metastore. For UUID, also check the storage type that Hive sees for a UDT.
+   * metastore. For UUID and OBJECT, also check the storage type that Hive sees for a UDT.
    */
   private[hive] def verifyHiveSerdeDataColumnTypes(table: CatalogTable): Unit = {
     table.schema
       .filterNot(f => table.partitionColumnNames.contains(f.name))
       .find(_.dataType.existsRecursively {
         case _: TimestampNTZType | _: FileType | _: UuidType | _: SqlObjectType => true
-        case udt: UserDefinedType[_] => TypeUtils.containsUuid(udt.sqlType)
+        case udt: UserDefinedType[_] =>
+          TypeUtils.containsUuid(udt.sqlType) || TypeUtils.hasObjectType(udt.sqlType)
         case _ => false
       })
       .foreach { f =>

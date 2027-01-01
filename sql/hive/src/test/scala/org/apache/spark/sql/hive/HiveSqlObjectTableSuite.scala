@@ -179,10 +179,36 @@ class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingl
           withSQLConf(HiveUtils.CONVERT_METASTORE_INSERT_DIR.key -> "false") {
             checkRejected("ORC")
           }
-          // By default, the ORC data source writes the files, and it supports OBJECT.
-          insert("ORC")
-          checkAnswer(spark.read.orc(dir.getCanonicalPath).select("o.a"), Row(1))
+          // With these conversions, the ORC data source writes the files, and it supports OBJECT.
+          withSQLConf(
+              HiveUtils.CONVERT_METASTORE_INSERT_DIR.key -> "true",
+              HiveUtils.CONVERT_METASTORE_ORC.key -> "true") {
+            insert("ORC")
+            checkAnswer(spark.read.orc(dir.getCanonicalPath).select("o.a"), Row(1))
+          }
         }
+      }
+    }
+  }
+
+  test("SPARK-63483: Hive SerDe tables reject a UDT that is stored as an OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        val fields = Array(StructField("a", IntegerType))
+        def create(storage: DataType): Unit = {
+          val udt = new PythonUserDefinedType(storage, "example.Obj", "x")
+          spark.catalog.createTable(
+            "t", "hive", new StructType().add("u", udt), Map("fileFormat" -> "parquet"))
+        }
+        Seq(SqlObjectType(fields), ArrayType(SqlObjectType(fields))).foreach { storage =>
+          val e = intercept[AnalysisException](create(storage))
+          assert(e.getCondition === "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+          assert(e.getMessageParameters.get("columnName") === "`u`")
+          assert(e.getMessageParameters.get("format") === "Hive")
+          assert(!spark.catalog.tableExists("t"))
+        }
+        create(StructType(fields))
+        assert(spark.catalog.tableExists("t"))
       }
     }
   }
