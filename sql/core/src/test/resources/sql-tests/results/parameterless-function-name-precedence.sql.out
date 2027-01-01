@@ -173,6 +173,218 @@ struct<a:int>
 
 
 -- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+GROUP BY a ORDER BY current_date < DATE '2030-01-01', a
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+GROUP BY a ORDER BY date_add(current_date, 1), a
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.legacy.keepInputColumnCoercionOnReResolution	true
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+GROUP BY a ORDER BY current_date = '2020-01-01', a
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+RESET spark.sql.legacy.keepInputColumnCoercionOnReResolution
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+GROUP BY current_date GROUPING SETS ((current_date)) ORDER BY current_date, count(*)
+-- !query schema
+struct<count(1):bigint>
+-- !query output
+2
+1
+
+
+-- !query
+SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+GROUP BY ROLLUP(current_date) ORDER BY current_date, count(*)
+-- !query schema
+struct<count(1):bigint>
+-- !query output
+3
+2
+1
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) SORT BY current_date
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) DISTRIBUTE BY current_date
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) CLUSTER BY current_date
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT /*+ REPARTITION(current_date) */ a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+GROUP BY current_date DISTRIBUTE BY current_date
+-- !query schema
+struct<count(1):bigint>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)
+WHERE current_date IS NOT NULL
+-- !query schema
+struct<a:int>
+-- !query output
+1
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)
+GROUP BY a, current_date HAVING current_date IS NOT NULL
+-- !query schema
+struct<a:int>
+-- !query output
+1
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)
+GROUP BY a HAVING current_date IS NOT NULL
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)
+|> SELECT a
+|> WHERE current_date IS NOT NULL
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SET spark.sql.legacy.parser.havingWithoutGroupByAsWhere=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.legacy.parser.havingWithoutGroupByAsWhere	true
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)
+HAVING current_date IS NOT NULL
+-- !query schema
+struct<a:int>
+-- !query output
+1
+
+
+-- !query
+RESET spark.sql.legacy.parser.havingWithoutGroupByAsWhere
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET spark.sql.legacy.literalFunctionBeforeMissingColumn=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.legacy.literalFunctionBeforeMissingColumn	true
+
+
+-- !query
+SELECT a FROM (SELECT a, `current_date` FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`))
+ORDER BY current_date, a
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) CLUSTER BY current_date
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+RESET spark.sql.legacy.literalFunctionBeforeMissingColumn
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 RESET spark.sql.analyzer.singlePassResolver.enabledTentatively
 -- !query schema
 struct<>

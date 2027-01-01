@@ -26,6 +26,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.catalog.SessionCatalog
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.SubExprUtils.wrapOuterReference
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
@@ -444,6 +445,44 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     case _ => e
   }
 
+  /**
+   * Resolves `e`, an expression on top of `agg`, with the input of `agg`, as `resolveColWithAgg`
+   * does. Unless `literalFunctionsFirst` (the legacy order) is set, a column of the input that is
+   * neither grouped nor inside an aggregate function can not be used, so its name is then the
+   * literal function of that name, if there is one, as in the single-pass resolver. This happens
+   * here and not after `ResolveAggregateFunctions` tried the column, because that rule only tries
+   * an expression that is resolved, and one that uses the column with a type that does not fit,
+   * such as `current_date < DATE '2030-01-01'` for an INT column, never is. A call that is not
+   * resolved yet is skipped, because it can be an aggregate function.
+   */
+  protected def resolveColWithAggBeforeLiteralFunctions(
+      e: Expression,
+      agg: Aggregate,
+      literalFunctionsFirst: Boolean): Expression = {
+    val resolved = resolveColWithAgg(e, agg)
+    if (literalFunctionsFirst) {
+      return resolved
+    }
+    // A grouping key that is not resolved yet is an `UnresolvedAttribute`, so it is matched by
+    // name.
+    def isGrouped(column: Expression): Boolean = agg.groupingExpressions.exists(_.exists {
+      case a: Attribute => a.semanticEquals(column) ||
+        column.isInstanceOf[Attribute] &&
+          conf.resolver(a.name, column.asInstanceOf[Attribute].name)
+      case other => other.semanticEquals(column)
+    })
+    def toLiteralFunctions(expr: Expression): Expression = expr match {
+      case _: AggregateExpression | _: UnresolvedFunction => expr
+      case t: TempResolvedColumn if !t.hasTried && !isGrouped(t.child) =>
+        LiteralFunctionResolution.resolve(t.nameParts).map {
+          case Alias(child, _) => child
+          case other => other
+        }.getOrElse(t)
+      case other => other.mapChildren(toLiteralFunctions)
+    }
+    toLiteralFunctions(resolved)
+  }
+
   protected def keepInputColumnCoercionOnReResolution: Boolean =
     conf.getConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION)
 
@@ -576,7 +615,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       e: Expression,
       q: LogicalPlan,
       includeLastResort: Boolean = false,
-      throws: Boolean = true): Expression = {
+      throws: Boolean = true,
+      resolveLiteralFunctions: Boolean = true): Expression = {
     resolveExpression(
       tryResolveDataFrameColumns(e, q.children),
       resolveColumnByName = (nameParts, optionalNamePartIndices) => {
@@ -587,7 +627,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
         q.children.head.output
       },
       throws,
-      includeLastResort = includeLastResort)
+      includeLastResort = includeLastResort,
+      resolveLiteralFunctions = resolveLiteralFunctions)
   }
 
   // Try to resolve `UnresolvedAttribute` by the children with Plan Ids.

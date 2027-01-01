@@ -1100,6 +1100,8 @@ class ResolverGuard(
       Some("legacyCTEPrecedencePolicy")
     } else if (!conf.getConf(SQLConf.PRIORITIZE_ORDINAL_RESOLUTION_IN_SORT)) {
       Some("prioritizeOrdinalResolutionInSortDisabled")
+    } else if (conf.getConf(SQLConf.LEGACY_LITERAL_FUNCTION_BEFORE_MISSING_COLUMN)) {
+      Some("legacyLiteralFunctionBeforeMissingColumn")
     } else {
       None
     }

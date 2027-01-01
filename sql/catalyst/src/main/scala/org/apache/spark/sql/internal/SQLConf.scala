@@ -5679,6 +5679,21 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_LITERAL_FUNCTION_BEFORE_MISSING_COLUMN =
+    buildConf("spark.sql.legacy.literalFunctionBeforeMissingColumn")
+      .internal()
+      .doc("When true (legacy behavior), a name in ORDER BY, SORT BY, CLUSTER BY, " +
+        "DISTRIBUTE BY, a REPARTITION or REPARTITION_BY_RANGE hint, or a DataFrame sort, " +
+        "repartition or filter, that matches no column of its input resolves to a parameterless " +
+        "built-in function of the same name, such as current_date, before the columns below " +
+        "that input, the grouping columns and the columns inside an aggregate function are " +
+        "tried. When false (the default), such a column takes precedence, matching the " +
+        "documented name resolution rules.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val LEGACY_ALLOW_TEMP_FUNCTION_IN_PERSISTED_SQL_FUNCTION =
     buildConf("spark.sql.legacy.allowTempFunctionInPersistedSQLFunction")
       .internal()
