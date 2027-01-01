@@ -184,7 +184,8 @@ trait SqlObjectViewSuiteBase extends QueryTest with SQLTestUtils {
 
   test("SPARK-63484: the cast of an OBJECT column of a view stays valid on the executors") {
     withObjectType() {
-      // The type of the column, its new type, its new value, and the value that the view returns.
+      // The schema mode of the view, the type of the column, its new type, its new value, and the
+      // value that the view returns.
       Seq(
         ("COMPENSATION", "OBJECT<a INT, b STRING>", "OBJECT<b STRING, a INT>",
           "object('b', '2', 'a', 1)", Row(1, "2")),
