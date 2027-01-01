@@ -74,7 +74,7 @@ class ConstraintExpressionSuite extends SparkFunSuite with ExpressionEvalHelper 
   }
 
   test("SPARK-63165: qualification of FILE functions in stored expressions") {
-    Seq("to_file", "try_to_file").foreach { name =>
+    Seq("to_file", "try_to_file", "create_file", "copy_file", "try_copy_file").foreach { name =>
       Seq("true", "false").foreach { enabled =>
         withSQLConf(SQLConf.FILE_TYPE_ENABLED.key -> enabled) {
           val expr = CatalystSqlParser.parseExpression(s"$name(path)")

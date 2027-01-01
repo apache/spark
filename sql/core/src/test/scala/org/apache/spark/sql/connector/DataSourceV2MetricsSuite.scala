@@ -17,13 +17,20 @@
 
 package org.apache.spark.sql.connector
 
+import scala.collection.mutable.ArrayBuffer
+
+import org.apache.spark.TaskContext
+import org.apache.spark.deploy.{SparkHadoopUtil, SparkHadoopUtilSuite}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.QueryTest.withQueryExecutionsCaptured
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTable, InMemoryTableCatalog, StagedTable, StagingInMemoryTableCatalog, TableInfo}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric, CustomTaskMetric}
+import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory}
 import org.apache.spark.sql.execution.SparkPlan
-import org.apache.spark.sql.execution.datasources.v2.{AtomicCreateTableAsSelectExec, AtomicReplaceTableAsSelectExec, AtomicReplaceTableExec, CreateTableAsSelectExec, ReplaceTableAsSelectExec, ReplaceTableExec}
+import org.apache.spark.sql.execution.datasources.v2.{AtomicCreateTableAsSelectExec, AtomicReplaceTableAsSelectExec, AtomicReplaceTableExec, CreateTableAsSelectExec, DataSourceRDD, ReplaceTableAsSelectExec, ReplaceTableExec}
 import org.apache.spark.tags.DataSourceV2Test
 
 class StagingInMemoryTableCatalogWithMetrics extends StagingInMemoryTableCatalog {
@@ -175,6 +182,74 @@ class DataSourceV2MetricsSuite extends DatasourceV2SQLBase {
         s"AS SELECT * FROM source").collect().toSeq === expected)
       assert(sql(s"REPLACE TABLE $atomicTestCatalog.$existingTable " +
         s"AS SELECT * FROM source").collect().toSeq === expected)
+    }
+  }
+
+  test("DataSourceRDD input metrics capture FileSystem registered after first periodic sample") {
+    def runAndCaptureBytesRead(job: => Unit): Long = {
+      val taskBytes = new ArrayBuffer[Long]()
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+      val listener = new SparkListener {
+        override def onTaskEnd(taskEnd: SparkListenerTaskEnd): Unit = {
+          taskBytes += taskEnd.taskMetrics.inputMetrics.bytesRead
+        }
+      }
+      spark.sparkContext.addSparkListener(listener)
+      try {
+        job
+        spark.sparkContext.listenerBus.waitUntilEmpty()
+      } finally {
+        spark.sparkContext.removeSparkListener(listener)
+      }
+      taskBytes.sum
+    }
+
+    val interval = SparkHadoopUtil.UPDATE_INPUT_METRICS_INTERVAL_RECORDS
+    val expectedBytes = 512L
+    val rdd = new DataSourceRDD(
+      spark.sparkContext,
+      Seq(Some(new DelayedFSInputPartition)),
+      new DelayedFSPartitionReaderFactory(interval + 5, interval + 1, expectedBytes),
+      columnarReads = false,
+      customMetrics = Map.empty)
+
+    val eofInTask = rdd.mapPartitions { iter =>
+      while (iter.hasNext) {
+        iter.next()
+      }
+      Iterator.single(TaskContext.get().taskMetrics().inputMetrics.bytesRead)
+    }.collect()
+    assert(eofInTask === Array(expectedBytes))
+    assert(runAndCaptureBytesRead(rdd.map(_ => 1).take(interval + 2)) === expectedBytes)
+  }
+}
+
+private class DelayedFSInputPartition extends InputPartition
+
+private class DelayedFSPartitionReaderFactory(
+    numRecords: Int,
+    registerAtRecord: Int,
+    bytesRead: Long) extends PartitionReaderFactory {
+  override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
+    new PartitionReader[InternalRow] {
+      private var count = 0
+
+      override def next(): Boolean = {
+        if (count >= numRecords) {
+          false
+        } else {
+          count += 1
+          if (count == registerAtRecord) {
+            SparkHadoopUtilSuite.registerFreshFileSystemStatistics("dsv2late")
+              .incrementBytesRead(bytesRead)
+          }
+          true
+        }
+      }
+
+      override def get(): InternalRow = InternalRow.empty
+
+      override def close(): Unit = {}
     }
   }
 }

@@ -48,6 +48,7 @@ import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableU
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanLike
 import org.apache.spark.sql.execution.datasources.v2.{PackV2ScanPartitions, SizePerPartitionStorageFilters}
 import org.apache.spark.sql.execution.exchange._
+import org.apache.spark.sql.execution.fileref.CheckFileWritesBelowRange
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLAdaptiveSQLMetricUpdates, SQLPlanMetric}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.StaticSQLConf
@@ -174,6 +175,9 @@ case class AdaptiveSparkPlanExec(
       // partitioning decision, so every rule below and the execution itself read the answer the
       // exchanges above it were planned against.
       new StampUnionDecisions(unionConf),
+      // Rejects file writes in inputs that range sampling or a join would evaluate again. It must
+      // see the exchanges of `EnsureRequirements`, before any job runs.
+      CheckFileWritesBelowRange,
       // This rule must be run after `EnsureRequirements`.
       InsertSortForLimitAndOffset,
       AdjustShuffleExchangePosition,

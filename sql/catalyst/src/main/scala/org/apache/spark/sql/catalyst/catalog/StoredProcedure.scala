@@ -74,7 +74,8 @@ object StoredProcedure {
    * metastore can hold, so it is recognized in every session whatever
    * `spark.sql.sqlStoredProcedure.enabled` says: with the setting off, function commands do not
    * see or change a procedure record that another session created. The setting gates only the
-   * procedure commands, in the parser.
+   * procedure commands: CREATE PROCEDURE and DROP PROCEDURE check it when they are parsed and
+   * again when they run, as a script can turn it off in between.
    */
   def isSQLProcedure(className: String): Boolean = className == CLASS_NAME
 

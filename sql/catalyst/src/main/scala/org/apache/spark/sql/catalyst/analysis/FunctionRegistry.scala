@@ -30,7 +30,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
-import org.apache.spark.sql.catalyst.expressions.fileref.{ToFile, TryToFile}
+import org.apache.spark.sql.catalyst.expressions.fileref.{CopyFileExpressionBuilder, CreateFileExpressionBuilder, ToFile, TryCopyFileExpressionBuilder, TryToFile}
 import org.apache.spark.sql.catalyst.expressions.ml._
 import org.apache.spark.sql.catalyst.expressions.st._
 import org.apache.spark.sql.catalyst.expressions.variant._
@@ -382,7 +382,8 @@ object FunctionRegistry {
   private[sql] def isFileFunction(name: String): Boolean =
     fileFunctions.contains(name.toLowerCase(Locale.ROOT))
 
-  private val fileFunctions = Set("to_file", "try_to_file")
+  private val fileFunctions =
+    Set("to_file", "try_to_file", "create_file", "copy_file", "try_copy_file")
 
   val FUNC_ALIAS = TreeNodeTag[String]("functionAliasName")
 
@@ -1059,6 +1060,9 @@ object FunctionRegistry {
 
   private def miscExpressions: Seq[FunctionRegistryEntry] = Seq(
     // misc functions
+    expressionBuilder("create_file", CreateFileExpressionBuilder),
+    expressionBuilder("copy_file", CopyFileExpressionBuilder),
+    expressionBuilder("try_copy_file", TryCopyFileExpressionBuilder),
     expression[TryAesDecrypt]("try_aes_decrypt"),
     expression[TryReflect]("try_reflect"),
     expression[AssertTrue]("assert_true"),
