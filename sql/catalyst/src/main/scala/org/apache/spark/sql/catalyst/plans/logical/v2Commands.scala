@@ -1910,8 +1910,6 @@ case class CreateProcedure(
 
 /**
  * The logical plan of the DROP PROCEDURE command.
- *
- * Note: analysis and execution of stored procedures are not implemented yet.
  */
 case class DropProcedure(
     child: LogicalPlan,

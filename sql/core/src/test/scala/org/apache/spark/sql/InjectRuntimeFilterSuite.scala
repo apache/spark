@@ -2463,6 +2463,20 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-63166: a projected file write does not build a runtime filter") {
+    // Inspect plans only: evaluating the creation side would write a file.
+    withSQLConf(
+        SQLConf.FILE_TYPE_ENABLED.key -> "true",
+        SQLConf.FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML.key -> "false",
+        SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "2000") {
+      val write = "create_file('x', concat('file:///no/such/dir/', c2)).size"
+      val query = s"select * from bf1 join " +
+        s"(select $write as k from bf2 where a2 = 62) t on bf1.c1 = t.k"
+      assert(getNumBloomFilters(sql(query).queryExecution.optimizedPlan) == 0)
+    }
+  }
+
   test("Support Left Semi join in row level runtime filters") {
     withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
       SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "32") {

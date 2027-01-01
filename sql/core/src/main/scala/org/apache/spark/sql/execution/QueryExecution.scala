@@ -52,6 +52,7 @@ import org.apache.spark.sql.execution.bucketing.{CoalesceBucketsInJoin, DisableU
 import org.apache.spark.sql.execution.datasources.v2.{CallExec, PackV2ScanPartitions, SizePerPartitionStorageFilters, TransactionalExec, V2TableRefreshUtil}
 import org.apache.spark.sql.execution.dynamicpruning.PlanDynamicPruningFilters
 import org.apache.spark.sql.execution.exchange.{DistributedPipelinedShuffle, EnablePipelinedShuffle, EnsureRequirements, PipelinedShuffleEligibility, ShuffleExchangeExec, UnwrapCTEReuseExchange, VerifyCTEReuse}
+import org.apache.spark.sql.execution.fileref.CheckFileWritesBelowRange
 import org.apache.spark.sql.execution.reuse.ReuseExchangeAndSubquery
 import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqMetadata
 import org.apache.spark.sql.execution.streaming.runtime.{IncrementalExecution, InsertShuffleBeforeStatefulCartesianProduct, WatermarkPropagator}
@@ -966,6 +967,9 @@ object QueryExecution {
       // Must run after `EnsureRequirements`: it fixes each `UnionExec`'s partitioning decision, and
       // the answer to fix is the one the exchanges around it were planned against.
       new StampUnionDecisions(unionConf),
+      // Rejects file writes in inputs that range sampling or a join would evaluate again. It must
+      // see the exchanges of `EnsureRequirements`, before any job runs.
+      CheckFileWritesBelowRange,
       // After EnsureRequirements, whose exchanges it must see. Not gated on streaming, since a
       // batch plan can embed an already-planned stateful subtree.
       InsertShuffleBeforeStatefulCartesianProduct,

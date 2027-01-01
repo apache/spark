@@ -28,6 +28,7 @@ import org.scalatest.time.SpanSugar._
 import org.apache.spark._
 import org.apache.spark.internal.config.LEGACY_LOCALITY_WAIT_RESET
 import org.apache.spark.internal.config.Tests.TEST_NO_STAGE_RETRY
+import org.apache.spark.util.ThreadUtils
 
 class BarrierTaskContextSuite extends SparkFunSuite with LocalSparkContext with Eventually {
 
@@ -400,6 +401,25 @@ class BarrierTaskContextSuite extends SparkFunSuite with LocalSparkContext with 
     // All the task partitionIds are shared across all tasks
     assert(messages.length === 2)
     assert(messages.forall(_ == List("0", "1")))
+  }
+
+  test("TaskContext.isOnTaskThread recognizes BarrierTaskContext task thread") {
+    sc = new SparkContext(new SparkConf().setAppName("test").setMaster("local[2]"))
+    val results = sc.makeRDD(1 to 2, 2).barrier().mapPartitions { _ =>
+      val context = BarrierTaskContext.get()
+      val onTaskThread = TaskContext.isOnTaskThread
+      val onHelperWithCtx = ThreadUtils.runInNewThread("barrierHelperWithCtx", false) {
+        TaskContext.withTaskContext(context) {
+          TaskContext.isOnTaskThread
+        }
+      }
+      val onHelperWithoutCtx = ThreadUtils.runInNewThread("barrierHelperNoCtx", false) {
+        TaskContext.isOnTaskThread
+      }
+      Iterator.single((onTaskThread, onHelperWithCtx, onHelperWithoutCtx))
+    }.collect()
+    assert(results.length === 2)
+    assert(results.forall(_ == (true, false, false)))
   }
 
 }

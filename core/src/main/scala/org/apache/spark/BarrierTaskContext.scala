@@ -252,6 +252,12 @@ class BarrierTaskContext private[spark] (
     resources().asJava
   }
 
+  private[spark] def taskThreadId: Long = taskContext match {
+    case tc: TaskContextImpl => tc.taskThreadId
+    case btc: BarrierTaskContext => btc.taskThreadId
+    case _ => -1L
+  }
+
   override private[spark] def killTaskIfInterrupted(): Unit = taskContext.killTaskIfInterrupted()
 
   override private[spark] def getKillReason(): Option[String] = taskContext.getKillReason()

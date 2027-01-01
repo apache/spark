@@ -301,8 +301,11 @@ class HadoopRDD[K, V](
       // If we do a coalesce, however, we are likely to compute multiple partitions in the same
       // task and in the same thread, in which case we need to avoid override values written by
       // previous partitions (SPARK-13071).
-      private def updateBytesRead(): Unit = {
+      private def updateBytesRead(forceRefresh: Boolean = false): Unit = {
         getBytesReadCallback.foreach { getBytesRead =>
+          if (forceRefresh) {
+            SparkHadoopUtil.refreshFileSystemStatistics()
+          }
           inputMetrics.setBytesRead(existingBytesRead + getBytesRead())
         }
       }
@@ -334,7 +337,7 @@ class HadoopRDD[K, V](
       context.addTaskCompletionListener[Unit] { context =>
         // Update the bytes read before closing is to make sure lingering bytesRead statistics in
         // this thread get correctly added.
-        updateBytesRead()
+        updateBytesRead(forceRefresh = true)
         closeIfNeeded()
       }
 
@@ -379,7 +382,7 @@ class HadoopRDD[K, V](
             reader = null
           }
           if (getBytesReadCallback.isDefined) {
-            updateBytesRead()
+            updateBytesRead(forceRefresh = true)
           } else if (split.inputSplit.value.isInstanceOf[FileSplit] ||
                      split.inputSplit.value.isInstanceOf[CombineFileSplit]) {
             // If we can't get the bytes read from the FS stats, fall back to the split size,
