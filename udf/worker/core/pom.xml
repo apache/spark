@@ -47,6 +47,15 @@
       <artifactId>spark-udf-worker-proto_${scala.binary.version}</artifactId>
       <version>${project.version}</version>
     </dependency>
+    <!--
+      The sources compile against the protobuf messages of spark-udf-worker-proto, whose installed
+      pom is the dependency-reduced one and does not list protobuf-java.
+    -->
+    <dependency>
+      <groupId>com.google.protobuf</groupId>
+      <artifactId>protobuf-java</artifactId>
+      <scope>provided</scope>
+    </dependency>
     <dependency>
       <groupId>org.scala-lang</groupId>
       <artifactId>scala-library</artifactId>
