@@ -360,6 +360,29 @@ Project [o#x, o#x.a AS a#xL]
 
 
 -- !query
+CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', int(id)) AS o FROM range(3)
+-- !query analysis
+CreateViewCommand `u`, SELECT object('a', int(id)) AS o FROM range(3), false, true, LocalTempView, UNSUPPORTED, true
+   +- Project [object(a, cast(id#xL as int)) AS o#x]
+      +- Range (0, 3, step=1)
+
+
+-- !query
+SELECT o, typeof(o) FROM w
+-- !query analysis
+Project [o#x, typeof(o#x) AS typeof(o)#x]
++- SubqueryAlias w
+   +- View (`w`, [o#x])
+      +- Project [cast(o#x as object<a:bigint>) AS o#x]
+         +- Project [o#x]
+            +- SubqueryAlias u
+               +- View (`u`, [o#x])
+                  +- Project [cast(o#x as object<a:int>) AS o#x]
+                     +- Project [object(a, cast(id#xL as int)) AS o#x]
+                        +- Range (0, 3, step=1)
+
+
+-- !query
 CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', string(id)) AS o FROM range(3)
 -- !query analysis
 CreateViewCommand `u`, SELECT object('a', string(id)) AS o FROM range(3), false, true, LocalTempView, UNSUPPORTED, true

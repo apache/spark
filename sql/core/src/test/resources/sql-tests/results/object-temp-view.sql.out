@@ -273,6 +273,24 @@ struct<o:object<a:bigint>,a:bigint>
 
 
 -- !query
+CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', int(id)) AS o FROM range(3)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT o, typeof(o) FROM w
+-- !query schema
+struct<o:object<a:bigint>,typeof(o):string>
+-- !query output
+{"a":0}	object<a:bigint>
+{"a":1}	object<a:bigint>
+{"a":2}	object<a:bigint>
+
+
+-- !query
 CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', string(id)) AS o FROM range(3)
 -- !query schema
 struct<>

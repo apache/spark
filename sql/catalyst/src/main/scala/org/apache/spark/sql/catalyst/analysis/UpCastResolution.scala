@@ -50,12 +50,17 @@ object UpCastResolution extends SQLConfHelper {
         child.dataType.isInstanceOf[StringType] && target != UuidType =>
       Cast(child, target.asNullable)
 
-    case unresolvedUpCast @ UpCast(child, _, walkedTypePath)
-        if !Cast.canUpCast(child.dataType, unresolvedUpCast.dataType) =>
-      fail(child, unresolvedUpCast.dataType, walkedTypePath)
-
-    case unresolvedUpCast @ UpCast(child, _, _) =>
-      Cast(child, unresolvedUpCast.dataType)
+    case unresolvedUpCast @ UpCast(child, _, walkedTypePath) =>
+      val from = child.dataType
+      val to = unresolvedUpCast.dataType
+      val byView = unresolvedUpCast.containsTag(Cast.BY_VIEW_SCHEMA)
+      if (!Cast.canUpCast(from, to) &&
+          !(byView && Cast.canUpCastForView(from, to, conf.caseSensitiveAnalysis))) {
+        fail(child, to, walkedTypePath)
+      }
+      val cast = Cast(child, to)
+      if (byView) cast.setTagValue(Cast.BY_VIEW_SCHEMA, ())
+      cast
   }
 
   private def fail(from: Expression, to: DataType, walkedTypePath: Seq[String]) = {
