@@ -21,13 +21,15 @@ import scala.jdk.CollectionConverters.IteratorHasAsScala
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.analysis.ScalarProcedureArg
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, GenericInternalRow}
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.connector.catalog.procedures.BoundProcedure
+import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, ProcedureParameter}
 import org.apache.spark.sql.connector.read.{LocalScan, Scan}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.command.SQLStoredProcedure
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.LazyTry
 
@@ -105,9 +107,15 @@ private[sql] case class CallExec(
         s"Only local scans are temporarily supported as procedure output: ${scan.getClass.getName}")
   }
 
-  // The planner checked that the arguments fold (`checkFoldable`) before it built this node.
-  private def toInternalRow(args: Seq[Expression]): InternalRow =
-    new GenericInternalRow(args.map(_.eval()).toArray)
+  // The planner checked that the arguments fold (`checkFoldable`) before it built this node. A SQL
+  // procedure takes its arguments wrapped, as the same node also runs the procedures of
+  // connectors.
+  private def toInternalRow(args: Seq[Expression]): InternalRow = procedure match {
+    case _: SQLStoredProcedure =>
+      new GenericInternalRow(args.map(arg => ScalarProcedureArg(arg.eval())).toArray[Any])
+    case _ =>
+      new GenericInternalRow(args.map(_.eval()).toArray)
+  }
 }
 
 private[sql] object CallExec {
@@ -128,10 +136,17 @@ private[sql] object CallExec {
    * procedure.
    */
   def checkFoldable(procedure: BoundProcedure, args: Seq[Expression]): Unit = {
-    args.zip(procedure.parameters).foreach { case (arg, param) =>
+    checkFoldable(procedure.name, procedure.parameters.toSeq, args)
+  }
+
+  def checkFoldable(
+      procedureName: String,
+      parameters: Seq[ProcedureParameter],
+      args: Seq[Expression]): Unit = {
+    args.zip(parameters).foreach { case (arg, param) =>
       if (!arg.foldable) {
         throw QueryCompilationErrors.nonFoldableArgumentError(
-          procedure.name, param.name, param.dataType)
+          procedureName, param.name, param.dataType)
       }
     }
   }
