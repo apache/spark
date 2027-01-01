@@ -72,7 +72,7 @@ Project [to_time(00:00:00.1234567, None) AS to_time(00:00:00.1234567)#x, to_time
 -- !query
 select try_to_time('00:00:00.123456789')
 -- !query analysis
-Project [try_to_time(00:00:00.123456789, None) AS try_to_time(00:00:00.123456789)#x]
+Project [try_to_time(to_time(00:00:00.123456789, None)) AS try_to_time(to_time(00:00:00.123456789))#x]
 +- OneRowRelation
 
 
