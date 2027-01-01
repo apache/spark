@@ -32,7 +32,10 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, Metadata, StructField, StructType}
 
-/** Tests for the OBJECT type of columns in files that are read by path, without a catalog. */
+/**
+ * Tests for the OBJECT type of columns in files that are read by path or through a table created
+ * over the files without columns.
+ */
 class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
 
   private val columns = "id INT, o OBJECT<a: INT, `b.c`: ARRAY<OBJECT<x: STRING>>>, " +
@@ -135,7 +138,11 @@ class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
     }
 
     test(s"SPARK-63485: a filter on an OBJECT attribute skips data of $format files") {
-      withObjectType() {
+      withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.PARQUET_FILTER_PUSHDOWN_ENABLED.key -> "true",
+          SQLConf.ORC_FILTER_PUSHDOWN_ENABLED.key -> "true",
+          SQLConf.NESTED_PREDICATE_PUSHDOWN_FILE_SOURCE_LIST.key -> "parquet,orc") {
         withV1AndV2 {
           withTable("t") {
             withTempPath { dir =>
