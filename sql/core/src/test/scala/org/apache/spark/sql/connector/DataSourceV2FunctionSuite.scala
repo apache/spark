@@ -550,11 +550,12 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
   test("SPARK-60783: scalar function that inherits no method Spark calls") {
     catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
     Seq[UnboundFunction](
-      // a magic method, which Spark does not look for in superclasses
+      // a magic method, which Spark does not call from a superclass
       new JavaStrLen(new JavaStrLenInheritedMagic),
       new JavaStrLen(new JavaStrLenInheritedStaticMagic),
       // both, and Spark does not tell which one the function means
       new JavaStrLen(new JavaStrLenInheritedBoth),
+      new JavaStrLen(new JavaStrLenInheritedDefaultOverMagic),
       new JavaStrLen(new JavaStrLenInheritedGenericBoth),
       StrLen(StrLenInheritedCompanionMagic),
       // a `produceResult` that returns a type parameter, which looks like the forwarder below

@@ -1106,7 +1106,7 @@ class WriteDistributionAndOrderingSuite extends DistributionAndOrderingSuiteBase
   test("SPARK-60783: clustered distribution and local sort by a function that inherits " +
     "produceResult") {
     // `bucket` binds to `InheritedBucketFunction`, whose `produceResult` is in its superclass. The
-    // write resolves it as it does `BucketFunction`, rather than keeping a transform it cannot run.
+    // write resolves it as it does `BucketFunction`, instead of failing.
     catalog.createFunction(Identifier.of(Array.empty, "bucket"), UnboundInheritedBucketFunction)
     val bucketTransform = BucketTransform(LiteralValue(10, IntegerType), Seq(FieldReference("id")))
     val tableDistribution = Distributions.clustered(Array(bucketTransform))

@@ -154,7 +154,7 @@ public class JavaStrLen implements UnboundFunction {
     }
   }
 
-  // inherit a magic method, with or without produceResult
+  // inherit a magic method: alone, or with produceResult in the same class or in one below it
   public static class JavaStrLenInheritedMagic extends JavaStrLenMagic {
   }
 
@@ -162,6 +162,10 @@ public class JavaStrLen implements UnboundFunction {
   }
 
   public static class JavaStrLenInheritedBoth extends JavaStrLenBoth {
+  }
+
+  public static class JavaStrLenInheritedDefaultOverMagic
+      extends JavaStrLenOwnDefaultOverInheritedMagic {
   }
 
   // inherit a produceResult that returns a type parameter, with or without a magic method above it

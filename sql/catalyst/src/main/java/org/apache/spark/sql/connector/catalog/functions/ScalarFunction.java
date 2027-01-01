@@ -94,8 +94,9 @@ import java.util.Map;
  * If the UDF class itself declares neither a matching magic method nor
  * {@link #produceResult(InternalRow)}, Spark calls the {@link #produceResult(InternalRow)} that a
  * superclass implements, provided that it is declared to return a type other than {@code Object}
- * or a type parameter, and that no superclass declares a matching magic method. Spark does not
- * call a magic method that only a superclass declares.
+ * or an unbounded type parameter, and that no superclass declares a matching magic method. Spark
+ * does not call a magic method that only a superclass declares, and does not look for either
+ * method in interfaces.
  * <p>
  * <h2> Handling of nullable primitive arguments </h2>
  * The handling of null primitive arguments is different between the magic method approach and
