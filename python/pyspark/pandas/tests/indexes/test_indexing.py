@@ -15,11 +15,14 @@
 # limitations under the License.
 #
 
+from unittest.mock import patch
+
 import numpy as np
 import pandas as pd
 
 from pyspark import pandas as ps
 from pyspark.pandas.config import option_context
+from pyspark.sql.internal import InternalFunction as SF
 from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
@@ -53,6 +56,29 @@ class FrameIndexingMixin:
         self.assert_eq(psdf.head(-10), pdf.head(-10))
         with option_context("compute.ordered_head", True):
             self.assert_eq(psdf.head(), pdf.head())
+
+    def test_head_large_n(self):
+        # SPARK-63295: JVM limit only accepts a signed 32-bit integer.
+        pdf, psdf = self.df_pair
+        for n in (2**31 - 1, 2**31, 2**63):
+            self.assert_eq(psdf.head(n), pdf.head(n))
+        with option_context("compute.ordered_head", True):
+            self.assert_eq(psdf.head(2**31 + 1), pdf.head(2**31 + 1))
+
+    def test_head_large_n_preserves_cutoff(self):
+        num_rows = 6
+        pdf = pd.DataFrame({"id": range(num_rows)}).set_index("id", drop=False)
+        pdf = pdf.sort_index(ascending=False)
+        psdf = ps.range(num_rows, num_partitions=3).set_index("id", drop=False)
+        psdf = psdf.spark.repartition(3).sort_index(ascending=False)
+
+        # Shift real distributed positions so a small frame straddles the large cutoff.
+        n = 2**31
+        positions = SF.distributed_sequence_id() + (n - 2)
+        with option_context("compute.ordered_head", True), patch.object(
+            SF, "distributed_sequence_id", return_value=positions
+        ):
+            self.assert_eq(psdf.head(n), pdf.head(2))
 
     def test_items(self):
         pdf = pd.DataFrame(
