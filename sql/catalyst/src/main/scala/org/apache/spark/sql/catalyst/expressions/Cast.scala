@@ -387,9 +387,12 @@ object Cast extends QueryErrorsBase {
 
   /**
    * Marks the cast of a query's column to the type stored for the column of a view, which adapts
-   * the view to a changed query. It converts from and to an OBJECT as a user CAST does. It is not
-   * tagged as one, because a user CAST also truncates to the length of a CHAR or VARCHAR and takes
-   * the default collation.
+   * the view to a changed query. For a view that accepts only up-casts, such as one WITH SCHEMA
+   * BINDING or a metric-view dimension, `canUpCastForView` checks the cast: the attributes of each
+   * OBJECT need the same names in the same order, and it does not convert between STRUCT and
+   * OBJECT. Otherwise the cast converts from and to an OBJECT as a user CAST does. It is not tagged
+   * as one, because a user CAST also truncates to the length of a CHAR or VARCHAR and takes the
+   * default collation.
    */
   private[sql] val BY_VIEW_SCHEMA = TreeNodeTag[Unit]("by_view_schema")
 
@@ -739,7 +742,10 @@ object Cast extends QueryErrorsBase {
    * STRUCT with these fields could be cast. An assignment needs them in the same order, too. Only a
    * user CAST, for which `byUser` is true, reorders the attributes by name, converts a STRUCT to an
    * OBJECT in the same way, and converts an OBJECT to a STRUCT by position, whatever the names are.
-   * The cast of a column to the type stored for a view ([[BY_VIEW_SCHEMA]]) counts as a user CAST.
+   * The cast of a column to the type stored for a view ([[BY_VIEW_SCHEMA]]) counts as a user CAST,
+   * except the up-cast of a view that accepts only up-casts, such as one WITH SCHEMA BINDING or a
+   * metric-view dimension: `canUpCastForView` checks it with `byUser` false, so it needs the same
+   * attribute names in the same order and does not convert between STRUCT and OBJECT.
    * With `addFields`, each OBJECT in `to` can have attributes that `from` does not have, if they
    * are nullable.
    */
