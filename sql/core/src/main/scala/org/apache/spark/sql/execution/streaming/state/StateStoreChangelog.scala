@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.streaming.state
 
-import java.io.{DataInputStream, DataOutputStream, FileNotFoundException, IOException}
+import java.io.{DataInputStream, DataOutputStream, FileNotFoundException, InputStream, IOException}
 
 import scala.util.control.NonFatal
 
@@ -403,31 +403,42 @@ class StateStoreChangelogReaderFactory(
    * @return StateStoreChangelogReader
    */
   def constructChangelogReader(): StateStoreChangelogReader = {
-    var reader: StateStoreChangelogReader = null
-    try {
-      reader = changeLogVersion match {
-        case 1 => new StateStoreChangelogReaderV1(fm, fileToRead, compressionCodec)
-        case 2 => new StateStoreChangelogReaderV2(fm, fileToRead, compressionCodec)
-        case 3 => new StateStoreChangelogReaderV3(fm, fileToRead, compressionCodec)
-        case 4 => new StateStoreChangelogReaderV4(fm, fileToRead, compressionCodec)
-        case version => throw QueryExecutionErrors.invalidChangeLogReaderVersion(version)
-      }
+    // Close the stream that reads the version before the reader opens its own streams. If the
+    // close fails, for example because the thread is interrupted, no reader exists yet that would
+    // be lost with its open streams.
+    val version = try {
+      changeLogVersion
     } finally {
+      // input is not set to null because it is effectively lazy.
       if (input != null) {
-        sourceStream match {
-          case c: ChecksumFSDataInputStream =>
-            // No need to do checksum verification since the reader is still going to read the
-            // entire file. To avoid double verification and since we only read version here.
-            // When input.close() below is called, nothing happens for sourceStream
-            // since it is already closed here.
-            c.closeWithoutChecksumVerification()
-          case _ =>
-        }
-        input.close()
-        // input is not set to null because it is effectively lazy.
+        ChangelogStreams.closeWithoutChecksumVerification(sourceStream, input)
       }
     }
-    reader
+    version match {
+      case 1 => new StateStoreChangelogReaderV1(fm, fileToRead, compressionCodec)
+      case 2 => new StateStoreChangelogReaderV2(fm, fileToRead, compressionCodec)
+      case 3 => new StateStoreChangelogReaderV3(fm, fileToRead, compressionCodec)
+      case 4 => new StateStoreChangelogReaderV4(fm, fileToRead, compressionCodec)
+      case version => throw QueryExecutionErrors.invalidChangeLogReaderVersion(version)
+    }
+  }
+}
+
+private[state] object ChangelogStreams {
+  /**
+   * Closes a stream that is not read to the end, without the verification of its checksum, which
+   * needs the entire file. The reader that is going to read the entire file verifies it, and a
+   * stream that failed has no use for it.
+   */
+  def closeWithoutChecksumVerification(source: InputStream, input: DataInputStream): Unit = {
+    source match {
+      case c: ChecksumFSDataInputStream =>
+        // When input.close() below is called, nothing happens for source since it is already
+        // closed here.
+        c.closeWithoutChecksumVerification()
+      case _ =>
+    }
+    input.close()
   }
 }
 
@@ -462,18 +473,34 @@ abstract class StateStoreChangelogReader(
   // because version is written in the first line only for version >= 2.
   protected def readVersion(): String = input.readUTF()
 
-  protected def verifyVersion(): Unit = {
+  protected def verifyVersion(): Unit = closeOnFailure {
     // ensure that the version read is correct, also updates file position
     val changelogVersionStr = readVersion()
     assert(changelogVersionStr == s"v${version}",
       s"Changelog version mismatch: $changelogVersionStr != v${version}")
   }
 
-  private def readLineage(): Array[LineageItem] = {
+  private def readLineage(): Array[LineageItem] = closeOnFailure {
     assert(version >= 3,
       "readLineage should only be invoked with state store checkpoint id enabled (version >= 3)")
     val lineageStr = input.readUTF()
     Serialization.read[Array[LineageItem]](lineageStr)
+  }
+
+  // The constructor of a reader reads the header, and nobody holds a reader whose constructor
+  // throws, so the streams that it opened are closed here when the read fails.
+  private def closeOnFailure[T](read: => T): T = {
+    try {
+      read
+    } catch {
+      case t: Throwable =>
+        try {
+          ChangelogStreams.closeWithoutChecksumVerification(sourceStream, input)
+        } catch {
+          case NonFatal(e) => t.addSuppressed(e)
+        }
+        throw t
+    }
   }
 
   // The array contains lineage information from [mostRecentSnapShotVersion, version - 1] inclusive
