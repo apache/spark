@@ -841,6 +841,50 @@ class FrameReindexingMixin:
             with self.assertRaises(AttributeError):
                 psdf.swapaxes(0, 1)
 
+    def test_isin_categorical(self):
+        pdf = pd.DataFrame(
+            {
+                "size": pd.Categorical(["S", "M", None], categories=["M", "S"]),
+                "number": pd.Categorical([20, 10, None]),
+                "id": [0, 1, 2],
+            }
+        )
+        psdf = ps.from_pandas(pdf)
+
+        # Unknown labels must not match missing rows or be interpreted as physical codes.
+        for values in [["S", "unknown"], [0, -1], [None], []]:
+            with self.subTest(values=values):
+                self.assert_eq(psdf["size"].isin(values), pdf["size"].isin(values))
+
+        values = ["S", 20, 0, "unknown"]
+        self.assert_eq(psdf.isin(values), pdf.isin(values))
+        by_column = {"size": ["M", None], "number": [10, -1]}
+        self.assert_eq(psdf.isin(by_column), pdf.isin(by_column))
+
+        psidx = psdf.set_index("size").index
+        pidx = pdf.set_index("size").index
+        self.assert_eq(psidx.isin(["S", None]).to_numpy(), pidx.isin(["S", None]))
+
+    def test_isin_categorical_temporal_array(self):
+        for labels in [
+            np.array(["2021-01-12", "2021-01-13", "NaT"], dtype="datetime64[ns]"),
+            np.array([1, 2, "NaT"], dtype="timedelta64[ns]"),
+        ]:
+            with self.subTest(dtype=labels.dtype):
+                # A temporal label must not match its integer nanosecond representation.
+                pdf = pd.DataFrame(
+                    {
+                        "time": pd.Categorical(labels),
+                        "number": pd.Categorical([labels[0].astype(np.int64), 0, None]),
+                    }
+                )
+                psdf = ps.from_pandas(pdf)
+                values = labels[[0, 2]]
+                self.assert_eq(psdf["time"].isin(values), pdf["time"].isin(values))
+                self.assert_eq(psdf.isin(values), pdf.isin(values))
+                by_column = {"time": values, "number": values}
+                self.assert_eq(psdf.isin(by_column), pdf.isin(by_column))
+
     def test_isin(self):
         pdf = pd.DataFrame(
             {

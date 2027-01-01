@@ -8730,52 +8730,32 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
                 % (set(values.keys()).difference(self.columns))
             )
 
-        from pyspark.pandas.base import _is_value_type_compatible
+        from pyspark.pandas.base import _isin
 
         data_spark_columns = []
         if isinstance(values, dict):
             for i, col in enumerate(self.columns):
                 if col in values:
                     item = values[col]
-                    item = item.tolist() if isinstance(item, np.ndarray) else list(item)
+                    if not isinstance(item, np.ndarray):
+                        item = list(item)
 
                     label = self._internal.column_labels[i]
-                    col_type = self._internal.spark_type_for(label)
-                    compatible = [
-                        F.lit(v).cast(col_type)
-                        for v in item
-                        if _is_value_type_compatible(v, col_type)
-                    ]
-                    scol = (
-                        F.coalesce(
-                            self._internal.spark_column_for(label).isin(compatible), F.lit(False)
-                        )
-                        if compatible
-                        else F.lit(False)
+                    scol = _isin(
+                        self._internal.spark_column_for(label),
+                        self._internal.field_for(label),
+                        item,
                     )
                 else:
                     scol = F.lit(False)
                 data_spark_columns.append(scol.alias(self._internal.data_spark_column_names[i]))
         elif is_list_like(values):
-            values = (
-                cast(np.ndarray, values).tolist()
-                if isinstance(values, np.ndarray)
-                else list(values)
-            )
+            if not isinstance(values, np.ndarray):
+                values = list(values)
 
             for label in self._internal.column_labels:
-                col_type = self._internal.spark_type_for(label)
-                compatible = [
-                    F.lit(v).cast(col_type)
-                    for v in values
-                    if _is_value_type_compatible(v, col_type)
-                ]
-                scol = (
-                    F.coalesce(
-                        self._internal.spark_column_for(label).isin(compatible), F.lit(False)
-                    )
-                    if compatible
-                    else F.lit(False)
+                scol = _isin(
+                    self._internal.spark_column_for(label), self._internal.field_for(label), values
                 )
                 data_spark_columns.append(scol.alias(self._internal.spark_column_name_for(label)))
         else:
