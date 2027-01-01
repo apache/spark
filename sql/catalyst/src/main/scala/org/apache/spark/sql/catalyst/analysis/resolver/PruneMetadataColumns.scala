@@ -62,7 +62,7 @@ object PruneMetadataColumns extends Rule[LogicalPlan] {
    * @param plan Operator for which we are pruning columns.
    * @param neededAttributes A set of [[ExprId]]s that is required by operators above [[plan]].
    *
-   * We distinguish three separate cases here, based on the type of operator node:
+   * We distinguish four separate cases here, based on the type of operator node:
    *  - For [[Aggregate]] nodes we only need to propagate attributes from aggregate and grouping
    *  expressions as needed attributes to the lower operators. This is because in single-pass
    *  we are not adding metadata columns to [[Aggregate]] operators.
