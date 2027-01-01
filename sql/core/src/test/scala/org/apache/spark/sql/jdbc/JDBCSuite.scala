@@ -2876,7 +2876,8 @@ class JDBCSuite extends SharedSparkSession {
       Array[V2Expression](leftoverEq, LiteralValue(1, IntegerType)))
     val agg = new Aggregation(Array(new Sum(caseWhen, false)), Array.empty)
     val sort = SortValue(leftoverEq, SortDirection.ASCENDING, NullOrdering.NULLS_LAST)
-    val options = new JDBCOptions("jdbc:derby:memory:db", "t", Map.empty[String, String])
+    // DB2 supports LIMIT, so pushTopN reaches the CHAR padding check.
+    val options = new JDBCOptions("jdbc:db2://host:port", "t", Map.empty[String, String])
     val builder = JDBCScanBuilder(spark, new StructType().add("flag", StringType), options)
     val logAppender = new LogAppender("compile V2")
     withLogAppender(logAppender, level = Some(Level.WARN)) {

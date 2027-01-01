@@ -352,8 +352,10 @@ case class JDBCScanBuilder(
     false
   }
 
+  private def canPushLimit: Boolean = jdbcOptions.pushDownLimit && dialect.supportsLimit
+
   override def pushLimit(limit: Int): Boolean = {
-    if (jdbcOptions.pushDownLimit && dialect.supportsLimit) {
+    if (canPushLimit) {
       pushedLimit = limit
       return true
     }
@@ -374,7 +376,7 @@ case class JDBCScanBuilder(
   }
 
   override def pushTopN(orders: Array[SortOrder], limit: Int): Boolean = {
-    if (jdbcOptions.pushDownLimit) {
+    if (canPushLimit) {
       if (orders.exists(containsUnsupportedCharPad)) return false
       if (!dialect.supportsTopN(orders, pushedAggregation)) return false
       val compiledOrders = orders.flatMap(compile)
