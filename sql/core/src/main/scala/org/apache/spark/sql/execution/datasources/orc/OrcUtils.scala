@@ -70,7 +70,8 @@ object OrcUtils extends Logging {
 
   val CATALYST_TYPE_ATTRIBUTE_NAME = "spark.sql.catalyst.type"
 
-  // The value of the attribute for a struct that stores an OBJECT. The fields have the attributes.
+  // The value of the attribute that marks the ORC struct of an OBJECT. The fields of that struct
+  // hold the attributes of the OBJECT.
   private val OBJECT_TYPE_NAME = "object"
 
   def listOrcFiles(pathStr: String, conf: Configuration): Seq[Path] = {
