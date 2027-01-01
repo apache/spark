@@ -226,7 +226,7 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
   }
 
   // Each entry is a type and a function that creates its values from the text of names and values.
-  private val rowTypes = Seq("STRUCT" -> "named_struct", "OBJECT" -> "object")
+  protected val rowTypes = Seq("STRUCT" -> "named_struct", "OBJECT" -> "object")
 
   private def errorCondition(f: => Any): String = {
     val e = intercept[Exception](f)
@@ -285,6 +285,7 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
           withClue(s"in scan: $inScan, vectorized: $vectorized, $rowType: ") {
             withObjectType() {
               withSQLConf(
+                  SQLConf.READ_SIDE_CHAR_PADDING.key -> "true",
                   SQLConf.CHAR_VARCHAR_READ_SIDE_IN_SCAN_ENABLED.key -> inScan,
                   SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> vectorized,
                   SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorized) {
@@ -612,6 +613,7 @@ class SqlObjectTableSuite extends SqlObjectTableSuiteBase with SharedSparkSessio
       withClue(s"$query: ")(checkAnswer(sql(query), expected))
     withSQLConf(
         SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> "false",
         "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
       // The types of the two columns, and the text of a value in each.
       Seq(
@@ -674,6 +676,44 @@ class SqlObjectTableSuite extends SqlObjectTableSuiteBase with SharedSparkSessio
           "(1, array(NULL, object('a', 1, 'c', NULL)), array(NULL, object('a', 1, 'c', NULL))), " +
           "(2, array(NULL), array(object('a', 1, 'c', 'x')))")
         checkAnswer(sql("SELECT id, o = p FROM testcat.t"), Seq(Row(1, true), Row(2, false)))
+      }
+    }
+  }
+
+  test("SPARK-63483: a comparison that pads CHAR doesn't trust NOT NULL if writes don't check it") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> "true",
+        // With the padding of reads, the attributes are already nullable below the comparison.
+        SQLConf.READ_SIDE_CHAR_PADDING.key -> "false",
+        "spark.sql.catalog.testcat" -> classOf[InMemoryTableCatalog].getName) {
+      rowTypes.foreach { case (rowType, create) =>
+        withClue(s"$rowType: ") {
+          withTable("testcat.t") {
+            def fields(n: Int): String = s"$rowType<a: BOOLEAN NOT NULL, c: CHAR($n)>"
+            sql(s"CREATE TABLE testcat.t (id INT, o ${fields(3)}, p ${fields(5)}, " +
+              s"l ARRAY<${fields(3)}>, m ARRAY<${fields(5)}>) USING foo")
+            Seq("NULL", "false").zipWithIndex.foreach { case (a, id) =>
+              val left = s"$create('a', CAST($a AS BOOLEAN), 'c', 'x')"
+              val right = s"$create('a', false, 'c', 'x')"
+              sql(s"INSERT INTO testcat.t VALUES ($id, $left, $right, array($left), array($right))")
+            }
+            checkAnswer(sql("SELECT id, o.a FROM testcat.t"), Seq(Row(0, null), Row(1, false)))
+            Seq(("CODEGEN_ONLY", "true"), ("NO_CODEGEN", "false")).foreach { case (mode, whole) =>
+              withSQLConf(
+                  SQLConf.CODEGEN_FACTORY_MODE.key -> mode,
+                  SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> whole) {
+                Seq("o = p", "o <=> p", "o IN (p)", "l = m", "l <=> m").foreach { condition =>
+                  withClue(s"$condition, $mode: ") {
+                    checkAnswer(sql(s"SELECT id, $condition FROM testcat.t"),
+                      Seq(Row(0, false), Row(1, true)))
+                    checkAnswer(sql(s"SELECT id FROM testcat.t WHERE $condition"), Row(1))
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
