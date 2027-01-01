@@ -2164,6 +2164,10 @@ case class UnresolvedBinBy(
  *                            `withAddedChildColumns` appends the child columns that the analyzer
  *                            adds below BinBy, and ColumnPruning removes the pass-through columns
  *                            that nothing reads. It keeps every scaled column.
+ *                            A hidden column of the child, such as the right key of a USING join,
+ *                            has no entry unless an operator above reads it, also when it is a
+ *                            DISTRIBUTE column: the single-pass analyzer adds such columns to the
+ *                            child and PruneMetadataColumns drops their entries again.
  *                            Later rules can give the child columns other `ExprId`s, which only
  *                            changes the references here, so they never change which output
  *                            columns are scaled.
