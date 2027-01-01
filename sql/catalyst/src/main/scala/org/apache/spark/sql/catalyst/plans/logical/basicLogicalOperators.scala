@@ -791,22 +791,30 @@ object Union {
    * nullability of array elements, map values and struct fields, and returns None when any other
    * part differs.
    */
-  private def widerVarcharType(a: DataType, b: DataType): Option[DataType] = (a, b) match {
-    case (x: VarcharType, y: VarcharType) if x.collationId == y.collationId =>
-      Some(if (x.length >= y.length) x else x.copy(length = y.length))
-    case (ArrayType(e1, n1), ArrayType(e2, n2)) =>
-      widerVarcharType(e1, e2).map(ArrayType(_, n1 || n2))
-    case (MapType(k1, v1, n1), MapType(k2, v2, n2)) =>
-      for (k <- widerVarcharType(k1, k2); v <- widerVarcharType(v1, v2))
-        yield MapType(k, v, n1 || n2)
-    case (StructType(f1), StructType(f2)) if f1.length == f2.length =>
+  private def widerVarcharType(a: DataType, b: DataType): Option[DataType] = {
+    def widerFields(
+        f1: Array[StructField],
+        f2: Array[StructField]): Option[Array[StructField]] = {
       val fields = f1.zip(f2).map { case (x, y) =>
         widerVarcharType(x.dataType, y.dataType).map(dt =>
           x.copy(dataType = dt, nullable = x.nullable || y.nullable))
       }
-      if (fields.forall(_.isDefined)) Some(StructType(fields.flatten)) else None
-    case _ if a == b => Some(a)
-    case _ => None
+      Option.when(f1.length == f2.length && fields.forall(_.isDefined))(fields.flatten)
+    }
+    (a, b) match {
+      case (x: VarcharType, y: VarcharType) if x.collationId == y.collationId =>
+        Some(if (x.length >= y.length) x else x.copy(length = y.length))
+      case (ArrayType(e1, n1), ArrayType(e2, n2)) =>
+        widerVarcharType(e1, e2).map(ArrayType(_, n1 || n2))
+      case (MapType(k1, v1, n1), MapType(k2, v2, n2)) =>
+        for (k <- widerVarcharType(k1, k2); v <- widerVarcharType(v1, v2))
+          yield MapType(k, v, n1 || n2)
+      case (StructType(f1), StructType(f2)) => widerFields(f1, f2).map(StructType(_))
+      // A set operation only accepts OBJECTs whose attributes have the same names in order.
+      case (SqlObjectType(f1), SqlObjectType(f2)) => widerFields(f1, f2).map(SqlObjectType(_))
+      case _ if a == b => Some(a)
+      case _ => None
+    }
   }
 }
 

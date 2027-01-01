@@ -3988,6 +3988,53 @@ abstract class CastSuiteBase extends SparkFunSuite with ExpressionEvalHelper {
     }
   }
 
+  test("SPARK-63483: an up-cast turns each CHAR or VARCHAR attribute into a STRING on its own") {
+    def obj(a: DataType, b: DataType, nullable: Boolean = true): SqlObjectType =
+      SqlObjectType(Array(StructField("a", a, nullable), StructField("b", b)))
+    def check(from: SqlObjectType, to: SqlObjectType, expected: Boolean): Unit = {
+      Seq[DataType => DataType](
+        identity,
+        ArrayType(_),
+        MapType(StringType, _),
+        t => new StructType().add("s", t),
+        t => SqlObjectType(Array(StructField("o", t)))).foreach { wrap =>
+        val (f, t) = (wrap(from), wrap(to))
+        withClue(s"$f to $t: ") {
+          assert(Cast.canUpCast(f, t) === expected)
+          assert(Cast.canCast(f, t) === expected)
+          assert(Cast.canAnsiCast(f, t) === expected)
+        }
+      }
+    }
+    val (char3, varchar3) = (CharType(3), VarcharType(3))
+    val lcase = StringType("UTF8_LCASE")
+    Seq(
+      obj(char3, char3) -> obj(char3, StringType),
+      obj(char3, char3) -> obj(StringType, char3),
+      obj(char3, char3) -> obj(StringType, StringType),
+      obj(char3, varchar3) -> obj(char3, StringType),
+      obj(char3, varchar3, nullable = false) -> obj(StringType, varchar3),
+      obj(CharType(3, lcase.collationId), char3) -> obj(lcase, char3),
+      obj(ArrayType(char3), char3) -> obj(ArrayType(StringType), char3),
+      obj(MapType(char3, varchar3), char3) -> obj(MapType(StringType, StringType), char3),
+      obj(MapType(char3, varchar3), char3) -> obj(MapType(char3, StringType), char3),
+      obj(new StructType().add("x", char3), char3) ->
+        obj(new StructType().add("x", StringType), char3)
+    ).foreach { case (from, to) => check(from, to, expected = true) }
+    Seq(
+      obj(StringType, char3) -> obj(char3, char3),
+      obj(char3, char3) -> obj(CharType(5), char3),
+      obj(varchar3, char3) -> obj(char3, char3),
+      obj(char3, char3) -> obj(lcase, char3),
+      obj(char3, char3) -> obj(StringType, char3, nullable = false),
+      obj(ArrayType(StringType), char3) -> obj(ArrayType(char3), char3),
+      obj(ArrayType(char3), char3) -> obj(ArrayType(lcase), char3),
+      obj(MapType(StringType, StringType), char3) -> obj(MapType(char3, varchar3), char3),
+      obj(new StructType().add("x", StringType), char3) ->
+        obj(new StructType().add("x", char3), char3)
+    ).foreach { case (from, to) => check(from, to, expected = false) }
+  }
+
   test("SPARK-62170: a user CAST converts between STRUCT and OBJECT types") {
     val struct = structType(
       "a" -> IntegerType, "s" -> structType("b" -> StringType, "c" -> StringType))

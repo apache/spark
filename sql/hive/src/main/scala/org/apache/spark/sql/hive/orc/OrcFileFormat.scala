@@ -45,6 +45,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.NANOS_PER_MILLIS
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.orc.{OrcFilters, OrcOptions, OrcUtils}
@@ -110,7 +111,7 @@ case class OrcFileFormat() extends FileFormat
           path: String,
           dataSchema: StructType,
           context: TaskAttemptContext): OutputWriter = {
-        new OrcOutputWriter(path, dataSchema, context)
+        new OrcOutputWriter(path, OrcFileFormat.objectsAsStructs(dataSchema), context)
       }
 
       override def getFileExtension(context: TaskAttemptContext): String = {
@@ -154,6 +155,10 @@ case class OrcFileFormat() extends FileFormat
     val ignoreCorruptFiles =
       new OrcOptions(options, getSqlConf(sparkSession)).ignoreCorruptFiles
 
+    // The rows of the reader have STRUCT values for OBJECTs.
+    val dataSchemaWithStructs = OrcFileFormat.objectsAsStructs(dataSchema)
+    val requiredSchemaWithStructs = OrcFileFormat.objectsAsStructs(requiredSchema)
+
     (file: PartitionedFile) => {
       val conf = broadcastedHadoopConf.value.value
 
@@ -188,8 +193,8 @@ case class OrcFileFormat() extends FileFormat
         // Unwraps `OrcStruct`s to `UnsafeRow`s
         OrcFileFormat.unwrapOrcStructs(
           conf,
-          dataSchema,
-          requiredSchema,
+          dataSchemaWithStructs,
+          requiredSchemaWithStructs,
           Some(orcRecordReader.getObjectInspector.asInstanceOf[StructObjectInspector]),
           recordsIterator)
       }
@@ -204,7 +209,7 @@ case class OrcFileFormat() extends FileFormat
     case _: GeometryType | _: GeographyType => false
     case _: AtomicType => true
 
-    case st: StructType => st.forall { f => supportDataType(f.dataType) }
+    case StructLike(fields) => fields.forall { f => supportDataType(f.dataType) }
 
     case ArrayType(elementType, _) => supportDataType(elementType)
 
@@ -388,6 +393,10 @@ private[orc] class OrcOutputWriter(
 }
 
 private[orc] object OrcFileFormat extends HiveInspectors with Logging {
+  // Hive has no OBJECT type. An OBJECT is stored as a STRUCT, whose values have the same layout.
+  private def objectsAsStructs(schema: StructType): StructType =
+    DataTypeUtils.objectsAsStructs(schema).asInstanceOf[StructType]
+
   // This constant duplicates `OrcInputFormat.SARG_PUSHDOWN`, which is unfortunately not public.
   private[orc] val SARG_PUSHDOWN = "sarg.pushdown"
 

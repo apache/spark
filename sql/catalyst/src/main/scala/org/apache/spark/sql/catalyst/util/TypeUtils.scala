@@ -369,9 +369,10 @@ object TypeUtils extends QueryErrorsBase {
       schema.fields.find(f => resolver(f.name, path.head)).flatMap { field =>
         (path.tail, field.dataType) match {
           case (Seq(), _) => Some(Seq(field.name) -> field)
-          case (tail, s: StructType) => find(s, tail).map { case (p, f) => (field.name +: p, f) }
-          case (tail, ArrayType(s: StructType, _)) =>
-            find(s, tail).map { case (p, f) => (field.name +: p, f) }
+          case (tail, StructLike(fields)) =>
+            find(StructType(fields), tail).map { case (p, f) => (field.name +: p, f) }
+          case (tail, ArrayType(StructLike(fields), _)) =>
+            find(StructType(fields), tail).map { case (p, f) => (field.name +: p, f) }
           case _ => None
         }
       }

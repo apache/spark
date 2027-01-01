@@ -65,24 +65,62 @@ private[sql] object ObjectTypeEncoding {
    * Returns the stored form of `schema`. Do not call it for a schema that is already in this form:
    * it has no OBJECT, so the markers would be dropped.
    */
-  def encode(schema: StructType): StructType = StructType(schema.map { column =>
+  def encode(schema: StructType): StructType = mapStruct(schema) { column =>
     markField(mapTypeStrings(column)(CharVarcharUtils.replaceObjectInRawType))
-  })
+  }
+
+  /**
+   * Returns the stored `schema` without its markers, so that it has STRUCTs where it was encoded
+   * from OBJECTs. This is for tables that cannot have an OBJECT: a Spark version without the type
+   * copies the markers with the other metadata of a column, for example in CREATE TABLE AS SELECT.
+   */
+  def removeMarkers(schema: StructType): StructType = encode(schema)
+
+  // Every load of a table converts its schema, and most schemas have no OBJECT. So the functions
+  // below return a type or field that they don't change as it is, and copy only what they change.
+
+  private def mapFields(fields: Array[StructField])(
+      f: StructField => StructField): Array[StructField] = {
+    val newFields = fields.map(f)
+    if (newFields.corresponds(fields)(_ eq _)) fields else newFields
+  }
+
+  private def mapStruct(struct: StructType)(f: StructField => StructField): StructType = {
+    val newFields = mapFields(struct.fields)(f)
+    if (newFields eq struct.fields) struct else StructType(newFields)
+  }
+
+  private def withElementType(array: ArrayType, elementType: DataType): ArrayType =
+    if (elementType eq array.elementType) array else array.copy(elementType = elementType)
+
+  private def withKeyAndValueType(map: MapType, keyType: DataType, valueType: DataType): MapType =
+    if ((keyType eq map.keyType) && (valueType eq map.valueType)) {
+      map
+    } else {
+      map.copy(keyType = keyType, valueType = valueType)
+    }
+
+  private def withTypeAndMetadata(
+      field: StructField, dataType: DataType, metadata: Metadata): StructField =
+    if ((dataType eq field.dataType) && (metadata eq field.metadata)) {
+      field
+    } else {
+      field.copy(dataType = dataType, metadata = metadata)
+    }
 
   /** Replaces the OBJECTs in `field` with STRUCTs, and adds the markers for them. */
   private def markField(field: StructField): StructField = {
     val paths = mutable.ArrayBuffer.empty[String]
 
     def visit(dataType: DataType, path: String): DataType = dataType match {
-      case StructType(fields) => StructType(fields.map(markField))
+      case s: StructType => mapStruct(s)(markField)
       case SqlObjectType(fields) =>
         paths += path
         StructType(fields.map(markField))
-      case a: ArrayType => a.copy(elementType = visit(a.elementType, append(path, ELEMENT)))
+      case a: ArrayType => withElementType(a, visit(a.elementType, append(path, ELEMENT)))
       case m: MapType =>
-        m.copy(
-          keyType = visit(m.keyType, append(path, KEY)),
-          valueType = visit(m.valueType, append(path, VALUE)))
+        withKeyAndValueType(
+          m, visit(m.keyType, append(path, KEY)), visit(m.valueType, append(path, VALUE)))
       case other => other
     }
 
@@ -96,7 +134,7 @@ private[sql] object ObjectTypeEncoding {
     } else {
       field.metadata
     }
-    field.copy(dataType = dataType, metadata = metadata)
+    withTypeAndMetadata(field, dataType, metadata)
   }
 
   private def append(path: String, segment: String): String =
@@ -129,11 +167,10 @@ private[sql] object ObjectTypeEncoding {
   private def mapTypeStrings(field: StructField)(
       convert: (DataType, String) => Option[String]): StructField = {
     def mapNested(dataType: DataType): DataType = dataType match {
-      case StructType(fields) => StructType(fields.map(mapTypeStrings(_)(convert)))
+      case s: StructType => mapStruct(s)(mapTypeStrings(_)(convert))
       case SqlObjectType(fields) => SqlObjectType(fields.map(mapTypeStrings(_)(convert)))
-      case a: ArrayType => a.copy(elementType = mapNested(a.elementType))
-      case m: MapType =>
-        m.copy(keyType = mapNested(m.keyType), valueType = mapNested(m.valueType))
+      case a: ArrayType => withElementType(a, mapNested(a.elementType))
+      case m: MapType => withKeyAndValueType(m, mapNested(m.keyType), mapNested(m.valueType))
       case other => other
     }
     val dataType = field.dataType
@@ -154,7 +191,7 @@ private[sql] object ObjectTypeEncoding {
         }
       case _ => field.metadata
     }
-    field.copy(dataType = mapNested(dataType), metadata = metadata)
+    withTypeAndMetadata(field, mapNested(dataType), metadata)
   }
 
   /**
@@ -205,60 +242,68 @@ private[sql] object ObjectTypeEncoding {
   /**
    * Returns the schema whose stored form is `schema`. The stored schema defines everything except
    * which STRUCTs are OBJECTs. A path that does not lead to a STRUCT is an error, as a STRUCT that
-   * should be an OBJECT would be matched by position instead of by name.
+   * should be an OBJECT would be matched without checking the names. The error names the column
+   * together with `tableName`.
    */
-  def decode(schema: StructType): StructType = StructType(schema.map { column =>
-    mapTypeStrings(restoreField(column, Vector(column.name)))(
-      CharVarcharUtils.restoreObjectInRawType)
-  })
+  def decode(schema: StructType, tableName: Seq[String] = Nil): StructType =
+    mapStruct(schema) { column =>
+      mapTypeStrings(restoreField(column, tableName.reverse.toList))(
+        CharVarcharUtils.restoreObjectInRawType)
+    }
 
   /**
-   * Restores the OBJECTs in `field`, and removes the markers for them. `name` has the names of the
-   * column and of the nested fields that lead to `field`, for error messages.
+   * Restores the OBJECTs in `field`, and removes the markers for them. `parents` has the names of
+   * the nested fields, the column and the table that lead to `field`, innermost first, for error
+   * messages.
    */
-  private def restoreField(field: StructField, name: Vector[String]): StructField = {
-    val paths = readPaths(field, name)
-    val found = mutable.Set.empty[String]
+  private def restoreField(field: StructField, parents: List[String]): StructField = {
+    val fieldName = field.name :: parents
+    val paths = readPaths(field, fieldName)
+    var found = Set.empty[String]
 
-    def visit(dataType: DataType, path: String, name: Vector[String]): DataType = {
+    def visit(dataType: DataType, path: String, name: List[String]): DataType = {
       val isObject = paths.contains(path)
       if (isObject) found += path
       dataType match {
-        case StructType(fields) =>
-          val newFields = fields.map(f => restoreField(f, name :+ f.name))
-          if (isObject) SqlObjectType(newFields) else StructType(newFields)
+        case s: StructType =>
+          val newStruct = mapStruct(s)(restoreField(_, name))
+          if (isObject) SqlObjectType(newStruct.fields) else newStruct
         case _ if isObject =>
           throw QueryCompilationErrors.objectMetadataPathNotStructError(
-            name, OBJECTS_METADATA_KEY, path, dataType)
+            name.reverse, OBJECTS_METADATA_KEY, path, dataType)
         case a: ArrayType =>
-          a.copy(elementType = visit(a.elementType, append(path, ELEMENT), name :+ ELEMENT))
+          withElementType(a, visit(a.elementType, append(path, ELEMENT), ELEMENT :: name))
         case m: MapType =>
-          m.copy(
-            keyType = visit(m.keyType, append(path, KEY), name :+ KEY),
-            valueType = visit(m.valueType, append(path, VALUE), name :+ VALUE))
+          withKeyAndValueType(
+            m,
+            visit(m.keyType, append(path, KEY), KEY :: name),
+            visit(m.valueType, append(path, VALUE), VALUE :: name))
         case other => other
       }
     }
 
-    val dataType = visit(field.dataType, "", name)
+    val dataType = visit(field.dataType, "", fieldName)
     paths.find(!found.contains(_)).foreach { path =>
       throw QueryCompilationErrors.objectMetadataUnresolvedPathError(
-        name, OBJECTS_METADATA_KEY, path, field.dataType)
+        fieldName.reverse, OBJECTS_METADATA_KEY, path, field.dataType)
     }
     val metadata =
       if (paths.isEmpty) field.metadata else field.metadata.withKeyRemoved(OBJECTS_METADATA_KEY)
-    field.copy(dataType = dataType, metadata = metadata)
+    withTypeAndMetadata(field, dataType, metadata)
   }
 
-  /** Returns the paths of the marker of `field`, or an empty list if it has none. */
-  private def readPaths(field: StructField, name: Seq[String]): Seq[String] = {
+  /**
+   * Returns the paths of the marker of `field`, or an empty list if it has none. `name` has the
+   * names that lead to `field`, innermost first.
+   */
+  private def readPaths(field: StructField, name: List[String]): Seq[String] = {
     if (field.metadata.contains(OBJECTS_METADATA_KEY)) {
       field.metadata.jsonValue \ OBJECTS_METADATA_KEY match {
         case JArray(paths) if paths.nonEmpty && paths.forall(_.isInstanceOf[JString]) =>
           paths.collect { case JString(path) => path }
         case marker =>
           throw QueryCompilationErrors.objectMetadataInvalidValueError(
-            name, OBJECTS_METADATA_KEY, compact(render(marker)))
+            name.reverse, OBJECTS_METADATA_KEY, compact(render(marker)))
       }
     } else {
       Nil

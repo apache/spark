@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.command.v2
 
-import org.apache.spark.{SparkException, SparkRuntimeException}
+import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.analysis.SchemaUnsupported
 import org.apache.spark.sql.catalyst.expressions.Cast
@@ -526,6 +526,98 @@ class CreateViewSuite extends command.CreateViewSuiteBase with ViewCommandSuiteB
         sql(s"INSERT INTO $src SELECT named_struct('k', 'ab'), array('ab')")
         checkAnswer(sql(s"SELECT v.s.k, v.a[0] FROM $view v JOIN $src t " +
           "ON v.s = t.s AND v.a = t.a"), Row("ab   ", "ab   "))
+      }
+    }
+  }
+
+  test("SPARK-63483: fixed V2 views over OBJECT columns enforce their CHAR/VARCHAR lengths") {
+    val src = "spark_catalog.default.src_object_length"
+    withSQLConf(defaultCharVarcharConfs :+ (SQLConf.OBJECT_TYPE_ENABLED.key -> "true"): _*) {
+      withTable(src) {
+        // An OBJECT column behaves like a STRUCT column.
+        for {
+          rowType <- Seq("STRUCT", "OBJECT")
+          (mode, i) <- Seq("BINDING", "COMPENSATION").zipWithIndex
+          ansi <- Seq("true", "false")
+        } withClue(s"$rowType, $mode, ansi: $ansi: ")(withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> ansi) {
+          val create = if (rowType == "STRUCT") "named_struct" else "object"
+          val prefix = s"$catalog.$namespace.v2_${rowType}_length_${i}_$ansi"
+          val views = Seq(s"${prefix}_column", s"${prefix}_array", s"${prefix}_new")
+          def createSource(char: Int, varchar: Int, value: String): Unit = {
+            sql(s"DROP TABLE IF EXISTS $src")
+            sql(s"CREATE TABLE $src (o $rowType<c: CHAR($char), v: VARCHAR($varchar)>, " +
+              s"l ARRAY<$rowType<c: CHAR($char)>>, c CHAR($char)) USING parquet")
+            sql(s"INSERT INTO $src VALUES ($create('c', '$value', 'v', 'xy'), " +
+              s"array($create('c', '$value')), '$value')")
+          }
+          def checkViews(expected: String): Unit = withBothViewAnalyzers {
+            assert(
+              sql(s"SELECT o.c, o.v FROM ${views(0)}").collect() === Array(Row(expected, "xy")))
+            assert(sql(s"SELECT l[0].c FROM ${views(1)}").collect() === Array(Row(expected)))
+            assert(sql(s"SELECT o.c FROM ${views(2)}").collect() === Array(Row(expected)))
+          }
+
+          createSource(char = 5, varchar = 3, "ab")
+          Seq("o", "l", s"$create('c', c) AS o").zip(views).foreach { case (column, view) =>
+            sql(s"CREATE VIEW $view WITH SCHEMA $mode AS SELECT $column FROM $src")
+          }
+          checkViews("ab   ")
+          // A column that has the stored lengths needs no cast.
+          views.take(2).foreach { view =>
+            val plan = sql(s"SELECT * FROM $view").queryExecution.optimizedPlan
+            assert(!plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[Cast]))), plan)
+          }
+
+          createSource(char = 3, varchar = 2, "ab")
+          checkViews("ab   ")
+          createSource(char = 10, varchar = 8, "ab")
+          checkViews("ab   ")
+          createSource(char = 10, varchar = 8, "abcdefg")
+          withBothViewAnalyzers {
+            Seq("o.c", "l[0].c", "o.c").zip(views).foreach { case (column, view) =>
+              checkError(
+                exception = intercept[SparkRuntimeException] {
+                  sql(s"SELECT $column FROM $view").collect()
+                },
+                condition = "EXCEED_LIMIT_LENGTH",
+                parameters = Map("limit" -> "5"))
+            }
+          }
+        })
+      }
+    }
+  }
+
+  test("SPARK-63483: fixed V2 views over OBJECT columns fail for an invalid conversion") {
+    val src = "spark_catalog.default.src_object_conversion"
+    withSQLConf(defaultCharVarcharConfs :+ (SQLConf.OBJECT_TYPE_ENABLED.key -> "true"): _*) {
+      withTable(src) {
+        for {
+          (rowType, create) <- Seq("STRUCT" -> "named_struct", "OBJECT" -> "object")
+          (newType, value, condition) <- Seq(
+            ("BIGINT", "3000000000", "CAST_OVERFLOW"),
+            ("STRING", "'abc'", "CAST_INVALID_INPUT"))
+        } withClue(s"$rowType, $newType: ") {
+          val view = s"$catalog.$namespace.v2_${rowType}_conversion_$newType"
+          def createSource(x: String): Unit = {
+            sql(s"DROP TABLE IF EXISTS $src")
+            sql(s"CREATE TABLE $src (s STRUCT<x: $x, o: $rowType<c: CHAR(3)>>) USING parquet")
+          }
+          createSource("INT")
+          sql(s"CREATE VIEW $view WITH SCHEMA COMPENSATION AS SELECT * FROM $src")
+          createSource(newType)
+          sql(s"INSERT INTO $src VALUES (named_struct('x', $value, 'o', $create('c', 'a')))")
+          // The cast of the view is an ANSI cast, whatever the session that reads it uses.
+          Seq("true", "false").foreach { ansi =>
+            withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
+              withBothViewAnalyzers {
+                val e = intercept[SparkThrowable](sql(s"SELECT s.x FROM $view").collect())
+                assert(e.getCondition === condition)
+              }
+            }
+          }
+        }
       }
     }
   }
