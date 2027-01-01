@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   AttributeSet,
   Cast,
   CreateNamedStruct,
+  CreateSqlObject,
   Expression,
   NamedExpression
 }
@@ -66,11 +67,8 @@ import org.apache.spark.sql.types.{
   MapType,
   MetadataBuilder,
   NullType,
-  SqlObjectType,
   StringType,
-  StructField,
   StructLike,
-  StructType,
   VarcharType
 }
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -231,12 +229,10 @@ object ViewResolution {
     }
     // The inner cast enforces the declared bound; the outer one keeps the view's STRING
     // representation, including field metadata and nullability for complex types.
-    // A copy of the view's cast keeps its eval mode, so an invalid conversion still fails.
     val toTarget = cast.copy(dataType = target)
-    if (target.existsRecursively(_.isInstanceOf[SqlObjectType])) {
-      // The tag allows to cast the STRING attributes of an OBJECT to CHAR or VARCHAR.
-      toTarget.setTagValue(Cast.OBJECT_COMPARISON, ())
-    }
+    // The tags decide whether the cast to the bound of an OBJECT is valid. The outer cast only
+    // changes CHAR and VARCHAR attributes back to STRING, which is valid without them.
+    toTarget.copyTagsFrom(cast)
     alias.withNewChild(cast.copy(child = toTarget))
   }
 
@@ -249,23 +245,18 @@ object ViewResolution {
   private def canUpCastToBound(from: DataType, bound: DataType): Boolean = (from, bound) match {
     case (NullType, _) => true
     case (_: StringType, _: CharType | _: VarcharType) => true
-    case (StructType(fromFields), StructType(toFields)) =>
-      canUpCastFieldsToBound(fromFields, toFields)
-    case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
-      canUpCastFieldsToBound(fromFields, toFields) &&
-        fromFields.map(_.name).sameElements(toFields.map(_.name))
+    // The `UpCast` to the type with STRING has already compared the attribute names of an OBJECT.
+    case (StructLike(fromFields), StructLike(toFields)) =>
+      fromFields.length == toFields.length &&
+        fromFields.zip(toFields).forall { case (f1, f2) =>
+          (!f1.nullable || f2.nullable) && canUpCastToBound(f1.dataType, f2.dataType)
+        }
     case (ArrayType(fromEt, fn), ArrayType(toEt, tn)) =>
       (!fn || tn) && canUpCastToBound(fromEt, toEt)
     case (MapType(fromKt, fromVt, fn), MapType(toKt, toVt, tn)) =>
       (!fn || tn) && canUpCastToBound(fromKt, toKt) && canUpCastToBound(fromVt, toVt)
     case _ => Cast.canUpCast(from, bound)
   }
-
-  private def canUpCastFieldsToBound(
-      from: Array[StructField], bound: Array[StructField]): Boolean =
-    from.length == bound.length && from.zip(bound).forall { case (f1, f2) =>
-      (!f1.nullable || f2.nullable) && canUpCastToBound(f1.dataType, f2.dataType)
-    }
 
   // Drop a fixed v2 view's bound cast only when the underlying column is provably produced with
   // `bound` (from a table scan whose declared type equals `bound` or an inner cast that already
@@ -303,6 +294,21 @@ object ViewResolution {
       }
     }
 
+    def valuesSatisfyBound(
+        values: Seq[Expression],
+        expected: DataType,
+        child: LogicalPlan,
+        cteDefs: Map[Long, LogicalPlan]): Boolean = expected match {
+      case StructLike(fields) if values.length == fields.length =>
+        values.zip(fields).forall { case (value, field) =>
+          !CharVarcharUtils.hasCharVarchar(field.dataType) || (value match {
+            case attr: Attribute => check(attr, field.dataType, child, cteDefs)
+            case _ => false
+          })
+        }
+      case _ => false
+    }
+
     def check(
         target: Attribute,
         expected: DataType,
@@ -316,7 +322,7 @@ object ViewResolution {
         idx >= 0 && cteDefs.get(ref.cteId).exists { defPlan =>
           idx < defPlan.output.length && {
             val defAttr = defPlan.output(idx)
-            DataType.equalsIgnoreNullability(expected, restored(defAttr)) &&
+            DataTypeUtils.equalsIgnoreAllNullability(expected, restored(defAttr)) &&
               check(defAttr, expected, defPlan, cteDefs)
           }
         }
@@ -325,7 +331,7 @@ object ViewResolution {
         idx >= 0 && u.children.nonEmpty && u.children.forall { branch =>
           idx < branch.output.length && {
             val branchAttr = branch.output(idx)
-            DataType.equalsIgnoreNullability(expected, restored(branchAttr)) &&
+            DataTypeUtils.equalsIgnoreAllNullability(expected, restored(branchAttr)) &&
               check(branchAttr, expected, branch, cteDefs)
           }
         }
@@ -335,40 +341,34 @@ object ViewResolution {
         p.projectList.find(_.exprId == target.exprId) match {
           case Some(a @ Alias(expr, _)) =>
             a.explicitMetadata.isDefined &&
-              DataType.equalsIgnoreNullability(expected, restored(a.toAttribute)) &&
+              DataTypeUtils.equalsIgnoreAllNullability(expected, restored(a.toAttribute)) &&
               isReadSidePaddingExpr(expr, p.child.outputSet)
           case Some(a: Attribute) =>
             p.child.outputSet.contains(a) &&
-              DataType.equalsIgnoreNullability(expected, restored(a))
+              DataTypeUtils.equalsIgnoreAllNullability(expected, restored(a))
           case _ => false
         }
       case p: Project =>
         p.projectList.find(_.exprId == target.exprId) match {
           case Some(a: Attribute) => check(a, expected, p.child, cteDefs)
           case Some(Alias(inner: Attribute, _)) => check(inner, expected, p.child, cteDefs)
-          case Some(Alias(Cast(inner: Attribute, dt, _, _), _)) if inner.dataType == dt =>
+          case Some(Alias(Cast(inner: Attribute, dt, _, _), _))
+              if DataTypeUtils.equalsIgnoreAllNullability(inner.dataType, dt) =>
             check(inner, expected, p.child, cteDefs)
           case Some(Alias(Cast(Cast(inner, innerTarget, _, _), _, _, _), _))
               if inner.dataType != innerTarget &&
                 CharVarcharUtils.hasCharVarchar(innerTarget) &&
-                DataType.equalsIgnoreNullability(expected, innerTarget) =>
+                DataTypeUtils.equalsIgnoreAllNullability(expected, innerTarget) =>
             true
           case Some(Alias(Cast(inner, innerTarget, _, _), _))
               if inner.dataType != innerTarget &&
                 CharVarcharUtils.hasCharVarchar(innerTarget) &&
-                DataType.equalsIgnoreNullability(expected, innerTarget) =>
+                DataTypeUtils.equalsIgnoreAllNullability(expected, innerTarget) =>
             true
-          case Some(Alias(cns: CreateNamedStruct, _)) =>
-            expected match {
-              case StructType(fields) if cns.valExprs.length == fields.length =>
-                cns.valExprs.zip(fields).forall { case (valExpr, field) =>
-                  !CharVarcharUtils.hasCharVarchar(field.dataType) || (valExpr match {
-                    case attr: Attribute => check(attr, field.dataType, p.child, cteDefs)
-                    case _ => false
-                  })
-                }
-              case _ => false
-            }
+          case Some(Alias(struct: CreateNamedStruct, _)) =>
+            valuesSatisfyBound(struct.valExprs, expected, p.child, cteDefs)
+          case Some(Alias(obj: CreateSqlObject, _)) =>
+            valuesSatisfyBound(obj.valExprs, expected, p.child, cteDefs)
           case _ => false
         }
       case a: Aggregate =>
@@ -396,7 +396,7 @@ object ViewResolution {
         check(target, expected, u.child, cteDefs)
       case r if isScanRelation(r) =>
         r.output.find(_.exprId == target.exprId).exists { a =>
-          DataType.equalsIgnoreNullability(expected, restored(a))
+          DataTypeUtils.equalsIgnoreAllNullability(expected, restored(a))
         }
       case _ => false
     }

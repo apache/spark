@@ -1494,6 +1494,7 @@ class ExpressionResolver(
    */
   private def resolveUpCast(unresolvedUpCast: UpCast): Expression = {
     val upCastWithResolvedChildren = unresolvedUpCast.copy(child = resolve(unresolvedUpCast.child))
+    upCastWithResolvedChildren.copyTagsFrom(unresolvedUpCast)
 
     UpCastResolution.resolve(upCastWithResolvedChildren) match {
       case timezoneAwareExpression: TimeZoneAwareExpression =>
