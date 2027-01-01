@@ -46,6 +46,7 @@ import org.apache.spark.sql.execution.streaming.runtime.RealTimeModeAllowlist
 import org.apache.spark.sql.execution.streaming.sources._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.{OutputMode, StreamingQuery, Trigger}
+import org.apache.spark.sql.types.{DataType, StringType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -202,7 +203,7 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
         throw QueryCompilationErrors.writeIntoViewNotAllowedError(table.fullIdent)
       }
       require(table.provider.isDefined)
-      if (source != table.provider.get) {
+      if (source != table.provider.get && !isCompatibleOrcAppend(table)) {
         throw QueryCompilationErrors.mismatchedTableFormatError(
           table.fullIdent, table.provider.get, source)
       }
@@ -217,8 +218,15 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
             table.fullIdent, specifiedPartCols, table.partitionColumnNames)
         }
       }
-      format(table.provider.get).startInternal(
-        Some(new Path(table.location).toString), catalogTable = Some(table))
+      // Write with the provider of the table, and restore the source, which can be another ORC
+      // name, so that this writer can be reused.
+      val specifiedSource = source
+      try {
+        format(table.provider.get).startInternal(
+          Some(new Path(table.location).toString), catalogTable = Some(table))
+      } finally {
+        format(specifiedSource)
+      }
     }
 
     import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
@@ -232,6 +240,55 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
       case _ => throw QueryCompilationErrors.unsupportedTableOperationError(
         catalog, identifier, "streaming write")
     }
+  }
+
+  /**
+   * Whether the source and the provider of the table are different names of compatible ORC formats:
+   * the same format, or native ORC and a Hive ORC table (see
+   * [[DataSource.isHiveOrcMigrationAppend]]). A table of the Hive ORC format also needs matching
+   * columns that the Hive ORC reader can tell apart, and no ORC encryption, which the Hive ORC
+   * writer ignores.
+   */
+  private def isCompatibleOrcAppend(table: CatalogTable): Boolean = {
+    val provider = table.provider.get
+    // Do not look up unrelated providers.
+    DataSource.isOrcDataSourceName(source) && DataSource.isOrcDataSourceName(provider) && {
+      val sessionState = ds.sparkSession.sessionState
+      val tableFormat = DataSource.lookupDataSource(provider, sessionState.conf)
+      val writeFormat = DataSource.lookupDataSource(source, sessionState.conf)
+      if (DataSource.isNativeOrcFormat(tableFormat)) {
+        DataSource.isNativeOrcFormat(writeFormat)
+      } else {
+        lazy val hadoopConf = {
+          val conf = sessionState.newHadoopConf()
+          DataSourceUtils.mergeWriteOptionsIntoHadoopConf(extraOptions, conf)
+          conf
+        }
+        (tableFormat == writeFormat ||
+          DataSource.isHiveOrcMigrationAppend(provider, writeFormat)) &&
+          hasSameDataColumns(table) &&
+          !DataSource.hasCaseInsensitiveDuplicateColumns(table) &&
+          !DataSource.hasOrcEncryption(hadoopConf)
+      }
+    }
+  }
+
+  /**
+   * Whether the non-partition columns of the stream have the names, order and types of those of
+   * the table, including nested fields. A stream is written with its own schema, and the Hive ORC
+   * reader can return wrong results or fail on files whose schema differs from the table's.
+   */
+  private def hasSameDataColumns(table: CatalogTable): Boolean = {
+    val resolver = ds.sparkSession.sessionState.conf.resolver
+    def dataColumns(schema: StructType): DataType = {
+      val columns = schema.filterNot(f => table.partitionColumnNames.exists(resolver(_, f.name)))
+      // Collations and CHAR/VARCHAR lengths do not matter to the reader.
+      StructType(columns).transformRecursively { case _: StringType => StringType }
+    }
+    val streamColumns = dataColumns(ds.schema)
+    val tableColumns = dataColumns(table.schema)
+    DataType.equalsStructurallyByName(streamColumns, tableColumns, resolver) &&
+      DataType.equalsStructurally(streamColumns, tableColumns, ignoreNullability = true)
   }
 
   private def startInternal(
