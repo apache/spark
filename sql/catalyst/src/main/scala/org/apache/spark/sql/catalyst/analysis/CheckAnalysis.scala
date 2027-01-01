@@ -1225,7 +1225,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             // which must then fold: the planner checks it before `CallExec` runs, and
             // `InvokeProcedures` before it invokes the procedure.
             c.procedure match {
-              case ResolvedBoundProcedure(_, _, procedure)
+              case procedure: BoundProcedureReference
                   if !SQLConf.get.getConf(SQLConf.LEGACY_ALLOW_SUBQUERY_IN_CALL_ARGUMENTS) =>
                 c.args.iterator
                   .filter(_.containsPattern(PLAN_EXPRESSION))
@@ -1233,7 +1233,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
                   .nextOption()
                   .foreach { subquery =>
                     throw QueryCompilationErrors.subqueryInCallError(
-                      procedure.name, subquery.origin)
+                      procedure.procedureName, subquery.origin)
                   }
               // The legacy config is set. An unbound procedure has failed the analysis above.
               case _ =>

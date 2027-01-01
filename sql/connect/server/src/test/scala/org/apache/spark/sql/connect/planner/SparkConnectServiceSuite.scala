@@ -1176,6 +1176,38 @@ class SparkConnectServiceSuite
     }
   }
 
+  test("a SQL stored procedure runs once for a CALL and not for EXPLAIN") {
+    val enabled = Seq(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key, SQLConf.SQL_SCRIPTING_ENABLED.key)
+    enabled.foreach(spark.conf.set(_, "true"))
+    try {
+      spark.sql("CREATE TABLE sql_proc_calls(x INT) USING parquet")
+      spark.sql(
+        "CREATE PROCEDURE sql_proc_connect(x INT) " +
+          "BEGIN INSERT INTO sql_proc_calls VALUES (x); SELECT x AS arg; END")
+      val call = "CALL sql_proc_connect(7)"
+      // EXPLAIN plans the CALL and does not run it.
+      val explain = proto.AnalyzePlanRequest
+        .newBuilder()
+        .setExplain(
+          proto.AnalyzePlanRequest.Explain
+            .newBuilder()
+            .setPlan(proto.Plan.newBuilder().setRoot(sqlRelation(call)).build())
+            .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED)
+            .build())
+        .build()
+      new SparkConnectAnalyzeHandler(null).process(explain, sparkSessionHolder)
+      assert(spark.table("sql_proc_calls").count() == 0)
+      // The schema of a CALL is known only after the procedure ran, once.
+      val schema = analyzeSchema(sqlRelation(call))
+      assert(fieldsOf(schema) == Seq("arg" -> IntegerType))
+      assert(spark.table("sql_proc_calls").count() == 1)
+    } finally {
+      spark.sql("DROP PROCEDURE IF EXISTS sql_proc_connect")
+      spark.sql("DROP TABLE IF EXISTS sql_proc_calls")
+      enabled.foreach(spark.conf.unset)
+    }
+  }
+
   test("EXPLAIN does not execute CALL in SQL with references") {
     withCountingProcedure(spark) {
       def withReference(root: String, input: proto.Relation): proto.Relation = {
