@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   ExprId,
   ExprUtils,
+  GetStructField,
   GroupedRowField,
   In,
   InSet,
@@ -38,6 +39,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   OuterReference,
   ScalarSubquery
 }
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.{
   CTERelationDef,
   CTERelationRef,
@@ -57,7 +59,14 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, I
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{CharType, DataType, StringHelper, StringType, VarcharType}
+import org.apache.spark.sql.types.{
+  CharType,
+  DataType,
+  StringHelper,
+  StringType,
+  StructType,
+  VarcharType
+}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -70,6 +79,48 @@ object ApplyCharTypePaddingHelper {
     def unapply(e: Expression): Option[Attribute] = e match {
       case a: Attribute => Some(a)
       case OuterReference(a: Attribute) => Some(a)
+      case _ => None
+    }
+  }
+
+  /**
+   * A column, or a field of a struct column reached through [[GetStructField]], with the raw type
+   * of that column or field. The raw type is the one recorded in the column's metadata, so a CHAR
+   * or VARCHAR field keeps its length although its data type is a string.
+   */
+  object RawTypedRef {
+    // Only a string value has a CHAR raw type: one of another type, e.g. after a cast, has none.
+    // It can be a string of any collation, as Dataset.to can change the collation of a column
+    // while it keeps its metadata.
+    def unapply(e: Expression): Option[CharType] = rawType(e).collect {
+      case c: CharType if e.dataType.isInstanceOf[StringType] => c
+    }
+
+    private def rawType(e: Expression): Option[DataType] = e match {
+      case AttrOrOuterRef(attr) =>
+        try {
+          CharVarcharUtils.getRawType(attr.metadata)
+        } catch {
+          // TODO: the raw type string is a catalogString, which writes the names of struct fields
+          // unquoted, so a name such as `a-b` doesn't parse back, and the CHAR fields of such a
+          // column are not padded in comparisons.
+          case _: ParseException => None
+        }
+      case GetStructField(child, ordinal, _) =>
+        child.dataType match {
+          case current: StructType =>
+            // The raw struct usually has the fields of the current one. Dataset.to can reorder
+            // and rename the fields of a struct at any level, and keeps the column's metadata,
+            // so a field with another name is looked up by name, as Dataset.to matches them.
+            val name = current(ordinal).name
+            rawType(child).flatMap {
+              case raw: StructType =>
+                raw.lift(ordinal).filter(_.name == name)
+                  .orElse(raw.fields.find(f => SQLConf.get.resolver(f.name, name)))
+              case _ => None
+            }.map(_.dataType)
+          case _ => None
+        }
       case _ => None
     }
   }
@@ -269,27 +320,6 @@ object ApplyCharTypePaddingHelper {
       constantString: ConstantString): Expression = {
     val inWithMixedPadding = new InWithMixedPadding(constantString)
     expression match {
-      // String literal is treated as char type when it's compared to a char type column.
-      // We should pad the shorter one to the longer length.
-      // The char type of the column is checked before the constant is extracted, so that a
-      // subquery compared with a column of another type is not walked. No later case matches a
-      // comparison whose other operand is not a column.
-      case b @ BinaryComparison(e @ AttrOrOuterRef(attr), lit) if constantString.isCandidate(lit) =>
-        charTypeOf(attr)
-          .flatMap(padAttrLitCmp(e, _, padCharCol, lit, constantString))
-          .map { newChildren =>
-            b.withNewChildren(newChildren)
-          }
-          .getOrElse(b)
-
-      case b @ BinaryComparison(lit, e @ AttrOrOuterRef(attr)) if constantString.isCandidate(lit) =>
-        charTypeOf(attr)
-          .flatMap(padAttrLitCmp(e, _, padCharCol, lit, constantString))
-          .map { newChildren =>
-            b.withNewChildren(newChildren.reverse)
-          }
-          .getOrElse(b)
-
       // A field of a row value that an aggregate groups by, which reads its column or constant
       // from the grouping expression (see `GroupedRowField`), is padded as a comparison of the
       // column or constant is.
@@ -307,6 +337,29 @@ object ApplyCharTypePaddingHelper {
                 child.transformUp { case e if e.semanticEquals(operand) => field }
               case (child, _) => child
             })
+          case _ => b
+        }
+
+      // String literal is treated as char type when it's compared to a char type column.
+      // We should pad the shorter one to the longer length.
+      // The char type of the column is checked before the constant is extracted, so that a
+      // subquery compared with a column of another type is not walked. With a constant on one
+      // side, none of the cases below can match.
+      case b @ BinaryComparison(e, lit) if isStringConstantCandidate(lit, constantString) =>
+        e match {
+          case RawTypedRef(c) =>
+            padAttrLitCmp(e, c, padCharCol, lit, constantString)
+              .map(b.withNewChildren)
+              .getOrElse(b)
+          case _ => b
+        }
+
+      case b @ BinaryComparison(lit, e) if isStringConstantCandidate(lit, constantString) =>
+        e match {
+          case RawTypedRef(c) =>
+            padAttrLitCmp(e, c, padCharCol, lit, constantString)
+              .map(newChildren => b.withNewChildren(newChildren.reverse))
+              .getOrElse(b)
           case _ => b
         }
 
@@ -334,15 +387,16 @@ object ApplyCharTypePaddingHelper {
         val padded = newIns.zip(unpaddedIns).exists { case (newIn, in) => !newIn.fastEquals(in) }
         if (padded) newIns.reduceLeft[Expression](Or(_, _)) else i
 
-      case i @ In(AttrOrOuterRef(attr), list)
-          if i.resolved && attr.dataType.isInstanceOf[StringType] && list.forall(_.foldable) =>
+      // As above, the raw type is only parsed once the list is known to be constants.
+      case i @ In(e, list)
+          if e.dataType.isInstanceOf[StringType] && i.resolved && list.forall(_.foldable) =>
         padInWithLiterals(i, padCharCol, constantString)
 
       // A list of string literals and subqueries that return constant strings.
-      case i @ In(AttrOrOuterRef(attr), list)
-          if i.resolved && attr.dataType.isInstanceOf[StringType] &&
+      case i @ In(e, list)
+          if e.dataType.isInstanceOf[StringType] && i.resolved &&
             list.forall(constantString.isCandidate) =>
-        charTypeOf(attr)
+        RawTypedRef.unapply(e)
           .filter(_ => list.forall(constantString.unapply(_).isDefined))
           .map(c => padInWithLiterals(i, padCharCol, constantString, Some(c)))
           .getOrElse(i)
@@ -353,6 +407,8 @@ object ApplyCharTypePaddingHelper {
         padInSetWithLiterals(i, padCharCol)
 
       // For char type column or inner field comparison, pad the shorter one to the longer length.
+      // TODO: a CHAR field of a struct compared with another field or with a column, such as
+      // s.c = s2.c or s.c = c, is not padded yet, nor are CHAR array elements or map values.
       case b @ BinaryComparison(e1 @ AttrOrOuterRef(left), e2 @ AttrOrOuterRef(right))
           // For the same attribute, they must be the same length and no padding is needed.
           if !left.semanticEquals(right) =>
@@ -386,41 +442,33 @@ object ApplyCharTypePaddingHelper {
   }
 
   /**
-   * Pads `value IN (list)` whose value is a CHAR column and whose elements are all foldable, or
-   * subqueries that return a constant string, as the comparisons of the value with string
-   * literals pad it.
+   * Pads `value IN (list)` whose value is a CHAR column, or a CHAR field of a struct column, and
+   * whose elements are all foldable, or subqueries that return a constant string, as the
+   * comparisons of the value with string literals pad it. `parsedCharType` is the raw type of the
+   * value if it was already parsed.
    */
   private def padInWithLiterals(
       i: In,
       padCharCol: Boolean,
       constantString: ConstantString,
-      parsedCharType: Option[CharType] = None): Expression = i.value match {
-    case e @ AttrOrOuterRef(attr) =>
-      parsedCharType
-        .orElse(CharVarcharUtils.getRawType(attr.metadata))
-        .flatMap {
-          case c: CharType =>
-            // Compute the length of every list element in place, so that each length stays
-            // aligned with the element it came from. NULL elements, and elements that fail to
-            // evaluate, have no length: they can never match, so they are left untouched
-            // instead of being padded.
-            val literalCharLengths = i.list.map(constantString.charLength)
-            val targetLen = (c.length +: literalCharLengths.flatten).max
-            Some(
-              i.copy(
-                value = addPadding(e, c.length, targetLen, alwaysPad = padCharCol),
-                list = i.list.zip(literalCharLengths).map {
-                  case (lit, Some(charLength)) =>
-                    addPadding(lit, charLength, targetLen, alwaysPad = false)
-                  case (lit, None) => lit
-                }
-              )
-            )
-          case _ => None
-        }
-        .getOrElse(i)
-    case _ => i
-  }
+      parsedCharType: Option[CharType] = None): Expression =
+    parsedCharType.orElse(RawTypedRef.unapply(i.value)) match {
+      case Some(c) =>
+        // Compute the length of every list element in place, so that each length stays aligned
+        // with the element it came from. NULL elements, and elements that fail to evaluate, have
+        // no length: they can never match, so they are left untouched instead of being padded.
+        val literalCharLengths = i.list.map(constantString.charLength)
+        val targetLen = (c.length +: literalCharLengths.flatten).max
+        i.copy(
+          value = addPadding(i.value, c.length, targetLen, alwaysPad = padCharCol),
+          list = i.list.zip(literalCharLengths).map {
+            case (lit, Some(charLength)) =>
+              addPadding(lit, charLength, targetLen, alwaysPad = false)
+            case (lit, None) => lit
+          }
+        )
+      case None => i
+    }
 
   /** Pads `value INSET (values)` whose value is a CHAR column as [[padInWithLiterals]] does. */
   private def padInSetWithLiterals(i: InSet, padCharCol: Boolean): Expression = i.child match {
@@ -466,16 +514,18 @@ object ApplyCharTypePaddingHelper {
   /**
    * Pads `value IN (SELECT 'a')` like `value IN ('a')`: the value, and the column that the
    * uncorrelated subquery returns, to the longer length. Returns None if the value is not a char
-   * type column or the subquery does not return a non-NULL constant string.
+   * type column or a char type field of a struct column, or the subquery does not return a
+   * non-NULL constant string.
    */
   private def padInSubqueryWithConstant(
       i: InSubquery,
       query: ListQuery,
       padCharCol: Boolean,
       constantString: ConstantString): Option[Expression] = i.values match {
-    case Seq(e @ AttrOrOuterRef(attr))
-        if !query.isCorrelated && query.joinCond.isEmpty && query.plan.output.length == 1 =>
-      charTypeOf(attr)
+    case Seq(e)
+        if e.dataType.isInstanceOf[StringType] && !query.isCorrelated &&
+          query.joinCond.isEmpty && query.plan.output.length == 1 =>
+      RawTypedRef.unapply(e)
         .flatMap(c => constantString.returnedConstant(query.plan).map(c -> _))
         .flatMap { case (c, lit) => Option(lit.value.asInstanceOf[UTF8String]).map(c -> _) }
         .map { case (c, str) =>
@@ -640,13 +690,8 @@ object ApplyCharTypePaddingHelper {
     }
   }
 
-  /** The char type of a string column, parsed from its metadata. */
-  private def charTypeOf(attr: Attribute): Option[CharType] =
-    if (attr.dataType.isInstanceOf[StringType]) {
-      CharVarcharUtils.getRawType(attr.metadata).collect { case c: CharType => c }
-    } else {
-      None
-    }
+  private def isStringConstantCandidate(e: Expression, constantString: ConstantString): Boolean =
+    e.dataType.isInstanceOf[StringType] && constantString.isCandidate(e)
 
   private def padAttrLitCmp(
       expr: Expression,
