@@ -18,9 +18,11 @@
 package org.apache.spark.sql.catalyst.util
 
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
@@ -923,6 +925,245 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
   }
 
+  /**
+   * Returns the CHAR layout of a comparison between the given struct or array values, such as a
+   * row value `(c, 1)`, `array(c)`, a struct or array column, or a constant: CHAR at every
+   * position where a value that is not foldable has a CHAR field and none has another string
+   * type, with the longest CHAR length there. Foldable values, and foldable fields of row values
+   * and arrays, take no part, and nothing is evaluated. Returns None if no position is CHAR.
+   */
+  def nestedComparisonCharType(exprs: Seq[Expression]): Option[DataType] = {
+    if (exprs.exists(e => !RowOrdering.isOrderable(e.dataType))) {
+      None
+    } else {
+      Some(exprs.map(nestedRawType).reduce(mergeNestedRawTypes))
+        .filter(_.existsRecursively(_.isInstanceOf[CharType]))
+    }
+  }
+
+  /**
+   * Return expressions to apply char type padding for the comparison between the given struct or
+   * array values, whose CHAR layout is `charType` (see [[nestedComparisonCharType]]). The strings
+   * of foldable fields at CHAR positions are compared as CHAR, so every CHAR field is padded to
+   * the longest length at its position, as the comparison of the fields on their own pads them.
+   * A value that is not foldable is padded without truncation, so that a value longer than its
+   * CHAR length never equals a shorter string. Returns None if nothing needs padding.
+   */
+  def addPaddingInNestedComparison(
+      exprs: Seq[Expression],
+      charType: DataType,
+      alwaysPad: Boolean): Option[Seq[Expression]] = {
+    val targetType = exprs.foldLeft(charType)(widenWithFoldableLengths)
+    val padded = exprs.map(padNested(_, targetType, alwaysPad))
+    if (padded.zip(exprs).forall { case (p, e) => p eq e }) None else Some(padded)
+  }
+
+  /** The raw type of a compared value, NullType where it is foldable (it takes no part). */
+  private def nestedRawType(expr: Expression): DataType = expr match {
+    case e if e.foldable => NullType
+    case a: Attribute =>
+      getRawType(a.dataType, a.metadata).getOrElse(replaceCharVarcharWithString(a.dataType))
+    case OuterReference(a: Attribute) => nestedRawType(a)
+    case c: Cast if isStructuralCast(c) => nestedRawType(c.child)
+    case c: CreateNamedStruct =>
+      StructType(c.names.zip(c.valExprs).map { case (name, value) =>
+        StructField(name.toString, nestedRawType(value))
+      })
+    case c: CreateArray =>
+      ArrayType(c.children.map(nestedRawType).foldLeft(NullType: DataType)(mergeNestedRawTypes))
+    case e => replaceCharVarcharWithString(e.dataType)
+  }
+
+  /** A cast that changes only field names or nullability, as type coercion adds. */
+  private[sql] def isStructuralCast(cast: Cast): Boolean =
+    DataType.equalsStructurally(cast.child.dataType, cast.dataType, ignoreNullability = true)
+
+  /** Merges raw types: NullType takes no part, and another string type with CHAR is not CHAR. */
+  private def mergeNestedRawTypes(type1: DataType, type2: DataType): DataType =
+    (type1, type2) match {
+      case (NullType, other) => other
+      case (other, NullType) => other
+      case (c1: CharType, c2: CharType) => CharType(math.max(c1.length, c2.length), c1.collation)
+      case (StructType(fields1), StructType(fields2)) if fields1.length == fields2.length =>
+        StructType(fields1.zip(fields2).map { case (left, right) =>
+          StructField(left.name, mergeNestedRawTypes(left.dataType, right.dataType))
+        })
+      case (ArrayType(et1, _), ArrayType(et2, _)) => ArrayType(mergeNestedRawTypes(et1, et2))
+      case (_: CharType, other) => replaceCharVarcharWithString(other)
+      case (other, _) => replaceCharVarcharWithString(other)
+    }
+
+  /** Widens the CHAR positions of the target type to the strings of the expression's foldables. */
+  private def widenWithFoldableLengths(target: DataType, expr: Expression): DataType =
+    (expr, target) match {
+      case (l: Literal, _) => widenWithValue(target, l.value, l.dataType)
+      case (e, t: CharType) if e.foldable =>
+        foldableLength(e).filter(_ > t.length).map(CharType(_, t.collation)).getOrElse(t)
+      case (c: Cast, _) if isStructuralCast(c) => widenWithFoldableLengths(target, c.child)
+      case (c: CreateNamedStruct, StructType(targets)) =>
+        StructType(targets.zip(c.valExprs).map { case (t, value) =>
+          t.copy(dataType = widenWithFoldableLengths(t.dataType, value))
+        })
+      case (c: CreateArray, ArrayType(et, containsNull)) =>
+        ArrayType(c.children.foldLeft(et)(widenWithFoldableLengths), containsNull)
+      case (e, _) if e.foldable =>
+        foldableValue(e).map(l => widenWithValue(target, l.value, l.dataType)).getOrElse(target)
+      case _ => target
+    }
+
+  /**
+   * The value of a foldable struct or array expression that is not a literal or a constructor,
+   * such as `array_repeat('a', 2)`, or None when it fails to evaluate: an error is left to the
+   * query's own evaluation, which may never reach it, and such a value is not padded. The value
+   * is only read for the lengths of its strings.
+   */
+  private def foldableValue(expr: Expression): Option[Literal] = expr.dataType match {
+    case _: StructType | _: ArrayType =>
+      try {
+        Some(Literal(expr.eval(), expr.dataType))
+      } catch {
+        case NonFatal(_) => None
+      }
+    case _ => None
+  }
+
+  private def widenWithValue(target: DataType, value: Any, dt: DataType): DataType =
+    (target, dt) match {
+      case _ if value == null => target
+      case (t: CharType, _: StringType) =>
+        CharType(math.max(t.length, value.asInstanceOf[UTF8String].numChars()), t.collation)
+      case (StructType(targets), StructType(fields)) =>
+        val row = value.asInstanceOf[InternalRow]
+        StructType(targets.indices.map { i =>
+          targets(i).copy(dataType =
+            widenWithValue(targets(i).dataType, row.get(i, fields(i).dataType), fields(i).dataType))
+        })
+      case (ArrayType(t, containsNull), ArrayType(et, _)) =>
+        val arr = value.asInstanceOf[ArrayData]
+        ArrayType((0 until arr.numElements()).foldLeft(t) { (widened, i) =>
+          widenWithValue(widened, arr.get(i, et), et)
+        }, containsNull)
+      case _ => target
+    }
+
+  /**
+   * The length of a foldable string, or None for NULL or when it fails to evaluate: an error is
+   * left to the query's own evaluation, which may never reach it.
+   */
+  private def foldableLength(expr: Expression): Option[Int] = expr.dataType match {
+    case _: StringType =>
+      try {
+        Option(expr.eval().asInstanceOf[UTF8String]).map(_.numChars())
+      } catch {
+        case NonFatal(_) => None
+      }
+    case _ => None
+  }
+
+  /** Pads the CHAR fields of a compared value field by field to the target type. */
+  private def padNested(expr: Expression, target: DataType, alwaysPad: Boolean): Expression =
+    (expr, target) match {
+      case (l: Literal, _) =>
+        padFoldable(l.value, l.dataType, target).map(Literal(_, l.dataType)).getOrElse(l)
+      case (e, t: CharType) if e.foldable =>
+        if (foldableLength(e).exists(_ < t.length)) createStringRPad(e, Literal(t.length)) else e
+      case (c: Cast, _) if isStructuralCast(c) =>
+        val child = padNested(c.child, target, alwaysPad)
+        val cast = c.withNewChildren(Seq(child))
+        if (child eq c.child) {
+          c
+        } else if (cast.resolved) {
+          cast
+        } else {
+          // The padding can make a field nullable that the cast declares NOT NULL. Pad the
+          // value that the cast returns instead.
+          padCharToTargetLength(c, nestedRawType(c.child), target, alwaysPad, padWithoutTruncation)
+            .getOrElse(c)
+        }
+      case (c: CreateNamedStruct, StructType(targets)) =>
+        val values = c.valExprs.zip(targets).map { case (value, t) =>
+          padNested(value, t.dataType, alwaysPad)
+        }
+        if (values.zip(c.valExprs).forall { case (v, e) => v eq e }) {
+          c
+        } else {
+          CreateNamedStruct(c.nameExprs.zip(values).flatMap { case (n, v) => Seq(n, v) })
+        }
+      case (c: CreateArray, ArrayType(et, _)) =>
+        val children = c.children.map(padNested(_, et, alwaysPad))
+        if (children.zip(c.children).forall { case (p, e) => p eq e }) c
+        else c.withNewChildren(children)
+      case (e, _) if !e.foldable =>
+        padCharToTargetLength(e, nestedRawType(e), target, alwaysPad, padWithoutTruncation)
+          .getOrElse(e)
+      // Padded in place rather than replaced by its value, so that query-time functions in it,
+      // such as `current_timestamp()`, are still evaluated with the rest of the query. Its
+      // strings are padded without truncation, as its value when the query runs is not known.
+      // A value whose strings already have the target lengths, such as one padded here before,
+      // is left as it is.
+      case (e, _)
+          if foldableValue(e).exists(l => padFoldable(l.value, l.dataType, target).isDefined) =>
+        padCharToTargetLength(e, foldableRawType(e.dataType, target), target, alwaysPad = false,
+          padWithoutTruncation).getOrElse(e)
+      case (e, _) => e
+    }
+
+  /** The type of a foldable value with its strings at the CHAR positions of `target` as CHAR(0). */
+  private def foldableRawType(dt: DataType, target: DataType): DataType = (dt, target) match {
+    case (_: StringType, t: CharType) => CharType(0, t.collation)
+    case (StructType(fields), StructType(targets)) if fields.length == targets.length =>
+      StructType(fields.zip(targets).map { case (f, t) =>
+        f.copy(dataType = foldableRawType(f.dataType, t.dataType))
+      })
+    case (ArrayType(et, containsNull), ArrayType(t, _)) =>
+      ArrayType(foldableRawType(et, t), containsNull)
+    case _ => dt
+  }
+
+  private def padWithRPad(expr: Expression, length: Int): Expression =
+    createStringRPad(expr, Literal(length))
+
+  /** Pads like the read-side padding, which keeps a value longer than `length` whole. */
+  private def padWithoutTruncation(expr: Expression, length: Int): Expression =
+    StaticInvoke(
+      classOf[CharVarcharCodegenUtils],
+      expr.dataType,
+      READ_SIDE_PADDING,
+      expr :: Literal(length) :: Nil,
+      returnNullable = false)
+
+  /** Pads the strings of a literal value that are shorter than their target CHAR length. */
+  private def padFoldable(value: Any, dt: DataType, target: DataType): Option[Any] = {
+    (dt, target) match {
+      case _ if value == null => None
+      case (_: StringType, t: CharType) =>
+        val str = value.asInstanceOf[UTF8String]
+        if (str.numChars() < t.length) Some(str.rpad(t.length, UTF8String.fromString(" ")))
+        else None
+      case (StructType(fields), StructType(targets)) =>
+        val row = value.asInstanceOf[InternalRow]
+        val values = fields.indices.map(i => row.get(i, fields(i).dataType))
+        val padded = values.indices.map { i =>
+          padFoldable(values(i), fields(i).dataType, targets(i).dataType)
+        }
+        if (padded.forall(_.isEmpty)) {
+          None
+        } else {
+          Some(InternalRow.fromSeq(values.zip(padded).map { case (v, p) => p.getOrElse(v) }))
+        }
+      case (ArrayType(et, _), ArrayType(t, _)) =>
+        val arr = value.asInstanceOf[ArrayData]
+        val values = (0 until arr.numElements()).map(arr.get(_, et))
+        val padded = values.map(padFoldable(_, et, t))
+        if (padded.forall(_.isEmpty)) {
+          None
+        } else {
+          Some(new GenericArrayData(values.zip(padded).map { case (v, p) => p.getOrElse(v) }))
+        }
+      case _ => None
+    }
+  }
+
   private def typeWithWiderCharLength(type1: DataType, type2: DataType): DataType = {
     (type1, type2) match {
       case (c1: CharType, c2: CharType) =>
@@ -942,10 +1183,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       expr: Expression,
       rawType: DataType,
       typeWithTargetCharLength: DataType,
-      alwaysPad: Boolean): Option[Expression] = {
+      alwaysPad: Boolean,
+      pad: (Expression, Int) => Expression = padWithRPad): Option[Expression] = {
     (rawType, typeWithTargetCharLength) match {
       case (c: CharType, t: CharType) if alwaysPad || t.length > c.length =>
-        Some(createStringRPad(expr, Literal(t.length)))
+        Some(pad(expr, t.length))
 
       case (StructType(fields), StructType(targets)) =>
         assert(fields.length == targets.length)
@@ -956,7 +1198,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           val field = fields(i)
           val fieldExpr = GetStructField(expr, i, Some(field.name))
           val padded = padCharToTargetLength(
-            fieldExpr, field.dataType, targets(i).dataType, alwaysPad)
+            fieldExpr, field.dataType, targets(i).dataType, alwaysPad, pad)
           // Accumulate: any single field needing padding means the struct must be rebuilt,
           // otherwise the padding computed for earlier fields would be discarded.
           needPadding |= padded.isDefined
@@ -977,7 +1219,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
       case (ArrayType(et, containsNull), ArrayType(target, _)) =>
         val param = NamedLambdaVariable("x", replaceCharVarcharWithString(et), containsNull)
-        padCharToTargetLength(param, et, target, alwaysPad).map { padded =>
+        padCharToTargetLength(param, et, target, alwaysPad, pad).map { padded =>
           val func = LambdaFunction(padded, Seq(param))
           ArrayTransform(expr, func)
         }
