@@ -90,7 +90,7 @@ private[sql] object AlterTableHelper {
       table.schema.findNestedField(Seq(colName), resolver = resolver)
         .map {
           case (_, StructField(_, st: StringType, _, metadata)) =>
-            CharVarcharUtils.getRawType(metadata).getOrElse(st)
+            CharVarcharUtils.getRawType(st, metadata).getOrElse(st)
           case (_, field) => field.dataType
         }
         .getOrElse {

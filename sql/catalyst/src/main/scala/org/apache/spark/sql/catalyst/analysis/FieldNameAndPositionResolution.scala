@@ -127,7 +127,8 @@ private[sql] object FieldNameAndPositionResolution {
           ResolvedFieldName(path, field), dataType, _, _, position, _, _, _) =>
         val newDataType = dataType.flatMap { dt =>
           // Hive style syntax provides the column type, even if it may not have changed.
-          val existing = CharVarcharUtils.getRawType(field.metadata).getOrElse(field.dataType)
+          val existing = CharVarcharUtils.getRawType(field.dataType, field.metadata)
+            .getOrElse(field.dataType)
           if (existing == dt) None else Some(dt)
         }
         val newPosition = position map {

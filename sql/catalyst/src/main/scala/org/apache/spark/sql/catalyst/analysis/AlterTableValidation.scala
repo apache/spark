@@ -81,7 +81,7 @@ private[sql] object AlterTableValidation {
           case AlterColumnSpec(col: ResolvedFieldName, dataType, nullable, _, _, _, _, _) =>
             val fieldName = col.name.quoted
             if (dataType.isDefined) {
-              val field = CharVarcharUtils.getRawType(col.field.metadata)
+              val field = CharVarcharUtils.getRawType(col.field.dataType, col.field.metadata)
                 .map(dt => col.field.copy(dataType = dt))
                 .getOrElse(col.field)
               val newDataType = dataType.get

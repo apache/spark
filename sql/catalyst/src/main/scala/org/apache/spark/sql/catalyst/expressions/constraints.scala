@@ -328,7 +328,7 @@ object CheckConstraint {
       readsCurrentContext: Expression => Boolean): Boolean = {
     e.containsPattern(VARIABLE_REFERENCE) ||
       e.references.exists { a =>
-        val rawType = CharVarcharUtils.getRawType(a.metadata)
+        val rawType = CharVarcharUtils.getRawType(a.dataType, a.metadata)
         rawType.exists(_.existsRecursively(_.isInstanceOf[CharType]))
       } ||
       replaced.exists {

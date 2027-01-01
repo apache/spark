@@ -907,7 +907,7 @@ object PushDownUtils extends Logging {
       read
     } else {
       val declared = if (keepTypes) Some(analyzed.dataType) else {
-        CharVarcharUtils.getRawType(analyzed.metadata)
+        CharVarcharUtils.getRawType(analyzed.dataType, analyzed.metadata)
       }
       declared.fold(read) { dt =>
         read.copy(dataType = CharVarcharUtils.restoreCharVarcharType(read.dataType, dt, keepTypes))

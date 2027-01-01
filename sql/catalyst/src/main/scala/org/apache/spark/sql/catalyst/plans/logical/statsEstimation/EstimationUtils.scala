@@ -126,7 +126,7 @@ object EstimationUtils {
     // The raw type of a column is parsed from its metadata only when the column has statistics.
     val padded = if (stats.attributeStats.isEmpty) Nil else output.flatMap { attr =>
       stats.attributeStats.get(attr).flatMap { stat =>
-        CharVarcharUtils.getRawType(attr.metadata).collect {
+        CharVarcharUtils.getRawType(attr.dataType, attr.metadata).collect {
           case CharType(n, _) => attr -> padToCharLength(stat, n)
         }
       }

@@ -315,7 +315,8 @@ object GapFillResolution extends SQLConfHelper with AliasHelper {
       // the cast value allows it, so a NULL element is kept, not passed to the check.
       val checked = if (CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
         CharVarcharUtils.stringLengthCheck(c, allowNullsOf(
-          CharVarcharUtils.getRawType(column.metadata).getOrElse(column.dataType), c.dataType))
+          CharVarcharUtils.getRawType(column.dataType, column.metadata).getOrElse(column.dataType),
+          c.dataType))
       } else {
         c
       }

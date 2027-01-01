@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.planning.ScanOperation
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.execution.datasources.orc.OrcFileFormat
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StructType}
@@ -226,7 +227,11 @@ object SchemaPruning extends Rule[LogicalPlan] {
     toAttributes(requiredSchema)
       .map {
         case att if nameAttributeMap.contains(att.name) =>
-          nameAttributeMap(att.name).withDataType(att.dataType)
+          val orig = nameAttributeMap(att.name)
+          if (orig.dataType == att.dataType) orig else {
+            orig.withDataType(att.dataType).withMetadata(
+              CharVarcharUtils.pruneRawTypeMetadata(orig.metadata, orig.dataType, att.dataType))
+          }
         case att => att
       }
   }

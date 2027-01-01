@@ -372,7 +372,7 @@ object ApplyDefaultCollation extends Rule[LogicalPlan] {
   private def getFieldType(fieldName: FieldName): DataType = {
     fieldName match {
       case ResolvedFieldName(_, field) =>
-        CharVarcharUtils.getRawType(field.metadata).getOrElse(field.dataType)
+        CharVarcharUtils.getRawType(field.dataType, field.metadata).getOrElse(field.dataType)
       case UnresolvedFieldName(name) =>
         throw SparkException.internalError(s"Unexpected UnresolvedFieldName: $name")
     }
