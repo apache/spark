@@ -20,9 +20,11 @@ package org.apache.spark.sql
 import org.apache.spark.{SparkException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.connector.catalog.{InMemoryCatalog, InMemoryRelationCatalog}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.{SharedSparkSession, SQLTestUtils}
+import org.apache.spark.sql.types.CharType
 
 /** Tests for permanent views with OBJECT columns. */
 trait SqlObjectViewSuiteBase extends QueryTest with SQLTestUtils {
@@ -172,6 +174,41 @@ trait SqlObjectViewSuiteBase extends QueryTest with SQLTestUtils {
                 }
                 // Reading a view that evolves stores the new types.
                 assert(columns("v") === Seq("o" -> viewType, "l" -> s"array<$viewType>"))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63484: the cast of an OBJECT column of a view stays valid on the executors") {
+    withObjectType() {
+      // The type of the column, its new type, its new value, and the value that the view returns.
+      Seq(
+        ("COMPENSATION", "OBJECT<a INT, b STRING>", "OBJECT<b STRING, a INT>",
+          "object('b', '2', 'a', 1)", Row(1, "2")),
+        ("BINDING", "OBJECT<a INT>", "OBJECT<a SMALLINT>", "object('a', 1S)", Row(1))
+      ).foreach { case (mode, oldType, newType, newValue, expected) =>
+        withTable("t") {
+          withView("v") {
+            sql(s"CREATE TABLE t (o $oldType) USING parquet")
+            sql(s"CREATE VIEW v WITH SCHEMA $mode AS SELECT o FROM t")
+            sql("DROP TABLE t")
+            sql(s"CREATE TABLE t (o $newType) USING parquet")
+            sql(s"INSERT INTO t VALUES ($newValue)")
+            for {
+              wholeStage <- Seq("true", "false")
+              factoryMode <- Seq("CODEGEN_ONLY", "NO_CODEGEN")
+            } withClue(s"$mode, $wholeStage, $factoryMode: ") {
+              withSQLConf(
+                  SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+                  SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode) {
+                withBothAnalyzers {
+                  // The attribute of the new OBJECT is NULL if the cast in it is not valid.
+                  val rows = sql("SELECT object('x', o) FROM v").collect()
+                  assert(rows === Array(Row(Row(expected))))
+                }
               }
             }
           }
@@ -351,6 +388,7 @@ class SqlObjectViewSuite extends SqlObjectViewSuiteBase with SharedSparkSession 
   test("SPARK-63484: a v2 view does not cast an unchanged OBJECT with CHAR attributes") {
     val view = "test_view_catalog.ns.v"
     val v2Table = "test_table_catalog.ns.t"
+    val v2TableWithChar = "test_table_catalog.ns.c"
     withSQLConf(
       SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
       "spark.sql.catalog.test_view_catalog" -> classOf[InMemoryRelationCatalog].getName,
@@ -358,15 +396,19 @@ class SqlObjectViewSuite extends SqlObjectViewSuiteBase with SharedSparkSession 
       Seq("STRUCT" -> "named_struct", "OBJECT" -> "object").foreach { case (kind, function) =>
         withClue(s"$kind: ") {
           withTempPath { path =>
-            withTable("t", v2Table) {
+            withTable("t", v2Table, v2TableWithChar) {
               // The value is longer than the type of the table allows. A read does not check this.
               sql("SELECT 'toolong' AS c, 1 AS n").write.parquet(path.getCanonicalPath)
               sql(s"CREATE TABLE t (c CHAR(3), n INT) USING parquet LOCATION '${path.toURI}'")
               // The scan of this table keeps the NOT NULL, which the type string does not have.
               sql(s"CREATE TABLE $v2Table (o $kind<a: CHAR(3), n: INT NOT NULL>)")
               sql(s"INSERT INTO $v2Table VALUES ($function('a', 'ab', 'n', 1))")
+              // A read pads only the column c, and passes o through.
+              sql(s"CREATE TABLE $v2TableWithChar " +
+                s"(c CHAR(3), o $kind<a: VARCHAR(5), n: INT NOT NULL>)")
+              sql(s"INSERT INTO $v2TableWithChar VALUES ('x', $function('a', 'ab', 'n', 1))")
               val row = Row(Row("toolong", 1))
-              Seq(
+              val queries = Seq(
                 (s"SELECT $function('a', c, 'n', n) AS o FROM t", "o.a = 'toolong'", Seq(row)),
                 // The attribute n is NOT NULL in only one of the branches.
                 (s"SELECT $function('a', c, 'n', 1) AS o FROM t UNION ALL " +
@@ -375,12 +417,19 @@ class SqlObjectViewSuite extends SqlObjectViewSuiteBase with SharedSparkSession 
                 (s"SELECT $function('a', c, 'n', n) AS o FROM t UNION ALL " +
                   s"SELECT $function('a', c, 'n', 1) AS o FROM t",
                   "o.a = 'toolong'", Seq(row, row)),
-                (s"SELECT o FROM $v2Table", "o.n = 1", Seq(Row(Row("ab ", 1))))
-              ).foreach { case (query, filter, expected) =>
-                withClue(s"$query: ") {
+                (s"SELECT o FROM $v2Table", "o.n = 1", Seq(Row(Row("ab ", 1)))),
+                (s"WITH w AS (SELECT o FROM $v2Table) SELECT o FROM w UNION ALL SELECT o FROM w",
+                  "o.n = 1", Seq.fill(2)(Row(Row("ab ", 1)))),
+                (s"SELECT o FROM $v2TableWithChar", "o.n = 1", Seq(Row(Row("ab", 1)))))
+              for {
+                (query, filter, expected) <- queries
+                padding <- Seq("true", "false")
+              } withClue(s"$query, $padding: ") {
+                // The view stores the setting.
+                withSQLConf(SQLConf.READ_SIDE_CHAR_PADDING.key -> padding) {
                   try {
                     sql(s"CREATE VIEW $view AS $query")
-                    if (query.contains(v2Table)) {
+                    if (query.contains("test_table_catalog")) {
                       // The single-pass analyzer does not support tables of a v2 catalog.
                       checkNoCast(view, filter, expected)
                     } else {
@@ -392,6 +441,35 @@ class SqlObjectViewSuite extends SqlObjectViewSuiteBase with SharedSparkSession 
                 }
               }
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63484: a set operation keeps the CHAR length of an attribute at any depth") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (c CHAR(3), n INT) USING parquet")
+        for {
+          operator <- Seq("UNION ALL", "INTERSECT", "EXCEPT")
+          (prefix, suffix) <- Seq(
+            "array(" -> ")",
+            "map('k', " -> ")",
+            "named_struct('s', " -> ")",
+            "object('s', " -> ")")
+          // INTERSECT and EXCEPT cannot compare a MAP.
+          if operator == "UNION ALL" || !prefix.startsWith("map")
+        } withClue(s"$operator, $prefix: ") {
+          // The attribute n is NOT NULL in only the first branch.
+          val Seq(left, right) = Seq("1", "n").map { n =>
+            s"SELECT ${prefix}object('a', c, 'n', $n)$suffix AS v FROM t"
+          }
+          withBothAnalyzers {
+            val output = sql(s"$left $operator $right").queryExecution.analyzed.output.head
+            val restored =
+              CharVarcharUtils.restoreCharVarcharTypes(output.dataType, output.metadata)
+            assert(restored.existsRecursively(_ == CharType(3)), restored.catalogString)
           }
         }
       }

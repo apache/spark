@@ -341,8 +341,16 @@ abstract class TypeCoercionBase extends TypeCoercionHelper {
 
     /**
      * The type to cast a column to, for the common type `dataType`. The common type of OBJECTs has
-     * no field metadata. A cast for which `castMetadata` keeps the metadata of the column also
-     * keeps the metadata of its fields, such as the declared CHAR/VARCHAR type of an attribute.
+     * no field metadata, except for a UNION whose branches differ in the names of STRUCT fields:
+     * `findWiderUnionColumnType` then takes it from `StructType.unionLikeMerge`, which keeps the
+     * field metadata of the first branch. A cast for which `castMetadata` keeps the metadata of the
+     * column also keeps the metadata of its fields, such as the declared CHAR/VARCHAR type of an
+     * attribute.
+     *
+     * TODO: A branch that also needs a wider type for another attribute, such as INT to BIGINT, is
+     * cast to the common type and loses the declared CHAR/VARCHAR types of its attributes. If it is
+     * the first branch, the output of the set operation loses them too, so a view over it does not
+     * store them; otherwise a v2 view over a UNION keeps a length check on an unchanged column.
      */
     private[analysis] def castTarget(column: Attribute, dataType: DataType): DataType = {
       if (hasObject(dataType) && Union.areTypesCompatible(column.dataType, dataType)) {
