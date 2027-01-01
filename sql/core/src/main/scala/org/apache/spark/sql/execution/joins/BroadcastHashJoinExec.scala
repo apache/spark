@@ -134,6 +134,9 @@ case class BroadcastHashJoinExec private(
     val numOutputRows = longMetric("numOutputRows")
 
     val broadcastRelation = buildPlan.executeBroadcast[HashedRelation]()
+    // A stateful operator below the join commits its state only when its output is read to the
+    // end, which the join does not do when its result is empty without reading its streamed side.
+    val readRemaining = ReadRemainingInput.hasStreamingStateStoreWriter(streamedPlan)
     if (isNullAwareAntiJoin) {
       streamedPlan.execute().mapPartitionsInternal { streamedIter =>
         val hashed = BroadcastHashJoinExec.buildReadOnlyRelation(broadcastRelation)
@@ -143,7 +146,7 @@ case class BroadcastHashJoinExec private(
             row
           }
         } else if (hashed == HashedRelationWithAllNullKeys) {
-          Iterator.empty
+          ReadRemainingInput.emptyAfterReading(streamedIter, readRemaining)
         } else {
           val keyGenerator = streamSideKeyGenerator()
           streamedIter.filter { row =>
@@ -163,7 +166,7 @@ case class BroadcastHashJoinExec private(
     } else {
       streamedPlan.execute().mapPartitions { streamedIter =>
         val hashed = BroadcastHashJoinExec.buildReadOnlyRelation(broadcastRelation)
-        join(streamedIter, hashed, numOutputRows)
+        join(streamedIter, hashed, numOutputRows, readRemaining)
       }
     }
   }
