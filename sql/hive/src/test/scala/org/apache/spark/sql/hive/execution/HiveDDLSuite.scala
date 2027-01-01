@@ -3767,7 +3767,11 @@ class HiveDDLSuite
       Seq("true", "false").foreach { preserve =>
         withClue(s"mode: $mode, preserve: $preserve") {
           withView("v_object_char") {
-            withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+            // The reads don't use CHAR and VARCHAR as first-class types.
+            withSQLConf(
+                SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+                SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+                SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
               withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve) {
                 sql(s"CREATE VIEW v_object_char $mode AS SELECT " +
                   "CAST(object('c', 'a', 'v', 'b') AS OBJECT<c: CHAR(3), v: VARCHAR(3)>) AS o, " +
