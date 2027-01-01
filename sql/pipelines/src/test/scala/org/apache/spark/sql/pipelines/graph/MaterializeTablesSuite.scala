@@ -1399,7 +1399,9 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   test("SPARK-63486: change the type of a column in a catalog without the OBJECT type") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
       withRecordingCatalog {
-        val table = s"$recordingCatalogName.$recordingNamespace.mv"
+        // The session of the Hive variant of this suite cannot read a table by a three-part name.
+        sql(s"USE $recordingCatalogName.$recordingNamespace")
+        val table = "mv"
         def materialize(query: String): Unit = materializeGraph(
           new TestGraphRegistrationContext(spark) {
             registerMaterializedView(
