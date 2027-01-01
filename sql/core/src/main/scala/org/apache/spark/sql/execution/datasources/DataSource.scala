@@ -60,7 +60,7 @@ import org.apache.spark.sql.execution.streaming.sources.{RateStreamProvider, Tex
 import org.apache.spark.sql.internal.{SessionStateHelper, SQLConf}
 import org.apache.spark.sql.sources._
 import org.apache.spark.sql.streaming.OutputMode
-import org.apache.spark.sql.types.{DataType, StructField, StructType, UuidType}
+import org.apache.spark.sql.types.{DataType, StructField, StructLike, StructType, UuidType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.{HadoopFSUtils, ThreadUtils, Utils}
 import org.apache.spark.util.ArrayImplicits._
@@ -986,15 +986,15 @@ object DataSource extends Logging {
 
   private def checkEmptySchema(formatName: String, schema: StructType, conf: SQLConf): Unit = {
     val shouldAllowEmptySchema = conf.getConf(SQLConf.ALLOW_EMPTY_SCHEMAS_FOR_WRITES)
-    def hasEmptySchema(schema: StructType): Boolean = {
-      schema.isEmpty || schema.exists {
-        case StructField(_, b: StructType, _, _) => hasEmptySchema(b)
+    def hasEmptySchema(fields: Array[StructField]): Boolean = {
+      fields.isEmpty || fields.exists {
+        case StructField(_, StructLike(nested), _, _) => hasEmptySchema(nested)
         case _ => false
       }
     }
 
 
-    if (!shouldAllowEmptySchema && hasEmptySchema(schema)) {
+    if (!shouldAllowEmptySchema && hasEmptySchema(schema.fields)) {
       throw QueryCompilationErrors.writeEmptySchemasUnsupportedByDataSourceError(formatName)
     }
   }

@@ -79,7 +79,7 @@ private[sql] object UpCastRule {
         resolvableNullability(f1.nullable, f2.nullable) && canUpCast(f1.dataType, f2.dataType)
       }
 
-    case (_: SqlObjectType, _: SqlObjectType) => onlyWidensNullability(from, to)
+    case (from: SqlObjectType, to: SqlObjectType) => canUpCastObject(from, to)
 
     case (_: DayTimeIntervalType, _: DayTimeIntervalType) => true
     case (_: YearMonthIntervalType, _: YearMonthIntervalType) => true
@@ -95,33 +95,53 @@ private[sql] object UpCastRule {
 
   /**
    * Whether `from` and `to` differ only in field metadata and in nested values that are nullable
-   * in `to` but not in `from`, so that a cast does not change the value. This is the only up-cast
-   * of an OBJECT. A view needs it: its text can give an attribute that is NOT NULL where the type
-   * of the view is nullable.
+   * in `to` but not in `from`, so that a cast does not change the value. A view needs this for an
+   * OBJECT: its text can give an attribute that is NOT NULL where the type of the view is
+   * nullable.
    *
    * `DataType.equalsIgnoreCompatibleNullability` is the same check, except that it accepts two
    * OBJECT types only if they differ in nothing but field metadata, because table writes rely on
    * that.
    */
-  def onlyWidensNullability(from: DataType, to: DataType): Boolean = {
+  def onlyWidensNullability(from: DataType, to: DataType): Boolean =
+    onlyWidens(from, to, charToString = false)
+
+  /**
+   * See [[onlyWidensNullability]]. With `charToString`, each CHAR or VARCHAR in `from` can also
+   * be a STRING with the same collation in `to`.
+   */
+  private def onlyWidens(from: DataType, to: DataType, charToString: Boolean): Boolean = {
     def fieldsMatch(fromFields: Array[StructField], toFields: Array[StructField]): Boolean =
       fromFields.length == toFields.length &&
         fromFields.zip(toFields).forall { case (f1, f2) =>
           f1.name == f2.name && resolvableNullability(f1.nullable, f2.nullable) &&
-          onlyWidensNullability(f1.dataType, f2.dataType)
+          onlyWidens(f1.dataType, f2.dataType, charToString)
         }
     (from, to) match {
       case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
-        resolvableNullability(fn, tn) && onlyWidensNullability(fromType, toType)
+        resolvableNullability(fn, tn) && onlyWidens(fromType, toType, charToString)
       case (MapType(fromKey, fromValue, fn), MapType(toKey, toValue, tn)) =>
-        resolvableNullability(fn, tn) && onlyWidensNullability(fromKey, toKey) &&
-        onlyWidensNullability(fromValue, toValue)
+        resolvableNullability(fn, tn) && onlyWidens(fromKey, toKey, charToString) &&
+        onlyWidens(fromValue, toValue, charToString)
       case (StructType(fromFields), StructType(toFields)) => fieldsMatch(fromFields, toFields)
       case (SqlObjectType(fromFields), SqlObjectType(toFields)) =>
         fieldsMatch(fromFields, toFields)
+      case (_: CharType | _: VarcharType, _) if charToString =>
+        from == to || DataType.replaceCharVarcharWithCollationPreservingString(from) == to
       case _ => from == to
     }
   }
+
+  /**
+   * Whether an OBJECT can be up-cast to another one, or cast to it without a tag, see
+   * `Cast.canCastMatchingObjects`. The types can only differ as in `onlyWidensNullability`, or in
+   * CHAR or VARCHAR types in `from`, at any depth, such as an ARRAY element, a MAP key or value
+   * or a nested STRUCT field of an attribute, that are a STRING with the same collation in `to`,
+   * each on its own. A view needs the latter: its text can give a CHAR where the type of the
+   * view, like that of a table column, has a STRING.
+   */
+  def canUpCastObject(from: SqlObjectType, to: SqlObjectType): Boolean =
+    onlyWidens(from, to, charToString = true)
 
   def legalNumericPrecedence(from: DataType, to: DataType): Boolean = {
     val fromPrecedence = numericPrecedence.indexOf(from)

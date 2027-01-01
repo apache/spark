@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.util
 import org.apache.spark.{SparkFunSuite, SparkThrowable}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.plans.SQLHelper
-import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding.{decode, encode, OBJECTS_METADATA_KEY}
+import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding.{decode, encode, removeMarkers, OBJECTS_METADATA_KEY}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, TableChange}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -88,6 +88,25 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
     assert(fields("b").metadata.json === """{"__OBJECTS":["element"]}""")
     assert(fields("d").metadata === Metadata.empty)
     assert(stored("i") === StructField("i", IntegerType))
+  }
+
+  test("SPARK-63483: fields without an OBJECT are not copied") {
+    val plain = CharVarcharUtils.replaceCharVarcharWithStringInSchema(schemaOf(
+      "i INT COMMENT 'x', s STRUCT<a: INT, b: ARRAY<STRUCT<c: CHAR(3)>>>, " +
+        "m MAP<STRING, STRUCT<v: VARCHAR(3)>>, c CHAR(3)"))
+    assert(plain("c").metadata !== Metadata.empty)
+    Seq[StructType => StructType](decode(_), encode, removeMarkers).foreach { convert =>
+      assert(convert(plain) eq plain)
+    }
+
+    val schema = StructType(plain ++ CharVarcharUtils.replaceCharVarcharWithStringInSchema(
+      schemaOf("o OBJECT<a INT>, l ARRAY<OBJECT<a INT>>, oc OBJECT<c CHAR(3)>")))
+    val stored = checkRoundTrip(schema)
+    val restored = decode(stored)
+    plain.foreach { field =>
+      assert(stored(field.name) eq field)
+      assert(restored(field.name) eq field)
+    }
   }
 
   test("SPARK-63482: the path of an OBJECT at any depth") {

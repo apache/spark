@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.util
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, BoundReference, Expression, ExprId, UnsafeProjection}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StringHelper, StringType, StructType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, SqlObjectType, StringHelper, StringType, StructField, StructLike, StructType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -361,14 +361,21 @@ private[sql] object CharVarcharReadNormalization {
   // The reader can prune or reorder fields and report a different type for an untouched leaf
   // (e.g. a collated STRING beside a CHAR). Only the declared bounds drive normalization.
   private def pruneRawType(rawType: DataType, dataType: DataType): DataType = {
+    def pruneFields(
+        rawFields: Array[StructField],
+        fields: Array[StructField]): Array[StructField] = {
+      fields.map { field =>
+        val rawField = rawFields.find(_.name == field.name).getOrElse {
+          throw mismatch(rawType, dataType)
+        }
+        field.copy(dataType = pruneRawType(rawField.dataType, field.dataType))
+      }
+    }
     (rawType, dataType) match {
       case (StructType(rawFields), StructType(fields)) =>
-        StructType(fields.map { field =>
-          val rawField = rawFields.find(_.name == field.name).getOrElse {
-            throw mismatch(rawType, dataType)
-          }
-          field.copy(dataType = pruneRawType(rawField.dataType, field.dataType))
-        })
+        StructType(pruneFields(rawFields, fields))
+      case (SqlObjectType(rawFields), SqlObjectType(fields)) =>
+        SqlObjectType(pruneFields(rawFields, fields))
       case (ArrayType(rawElement, _), a: ArrayType) =>
         a.copy(elementType = pruneRawType(rawElement, a.elementType))
       case (MapType(rawKey, rawValue, _), m: MapType) =>
@@ -377,8 +384,8 @@ private[sql] object CharVarcharReadNormalization {
       case (_: CharType | _: VarcharType, _: StringType) =>
         rawType
       case (_: CharType | _: VarcharType, _) |
-          (_: StructType | _: ArrayType | _: MapType, _) |
-          (_, _: StructType | _: ArrayType | _: MapType) =>
+          (StructLike(_) | _: ArrayType | _: MapType, _) |
+          (_, StructLike(_) | _: ArrayType | _: MapType) =>
         throw mismatch(rawType, dataType)
       // A bound that only the reader reported must not introduce a check or padding.
       case _ => StringHelper.plainStringType(dataType)

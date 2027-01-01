@@ -18,7 +18,7 @@ package org.apache.spark.sql.catalyst.util
 
 import org.apache.spark.sql.errors.DataTypeErrors
 import org.apache.spark.sql.internal.SqlApiConf
-import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, StructType, VarcharType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, MapType, SqlObjectType, StructType, VarcharType}
 
 trait SparkCharVarcharUtils {
 
@@ -50,8 +50,7 @@ trait SparkCharVarcharUtils {
     } else if (!SqlApiConf.get.charVarcharAsString && hasCharVarchar(dt)) {
       throw DataTypeErrors.charOrVarcharTypeAsStringUnsupportedError()
     } else {
-      // Unlike `replaceCharVarcharWithString`, this also replaces the attributes of an OBJECT.
-      DataType.replaceCharVarcharWithCollationPreservingString(dt)
+      replaceCharVarcharWithString(dt)
     }
   }
 
@@ -82,6 +81,10 @@ trait SparkCharVarcharUtils {
         nullable)
     case StructType(fields) =>
       StructType(fields.map { field =>
+        field.copy(dataType = replaceCharVarcharWithStringAlways(field.dataType))
+      })
+    case SqlObjectType(fields) =>
+      SqlObjectType(fields.map { field =>
         field.copy(dataType = replaceCharVarcharWithStringAlways(field.dataType))
       })
     case c: CharType => c.toStringType

@@ -469,13 +469,14 @@ private[sql] class AvroDeserializer(
 
               case _ =>
                 catalystType match {
-                  case st: StructType if st.length == nonNullTypes.size =>
-                    val fieldWriters = nonNullTypes.zip(st.fields).map {
+                  case StructLike(fields) if fields.length == nonNullTypes.size =>
+                    val rowSchema = StructType(fields)
+                    val fieldWriters = nonNullTypes.zip(fields).map {
                       case (schema, field) =>
                         newWriter(schema, field.dataType, avroPath, catalystPath :+ field.name)
                     }.toArray
                     (updater, ordinal, value) => {
-                      val row = new SpecificInternalRow(st)
+                      val row = new SpecificInternalRow(rowSchema)
                       val fieldUpdater = new RowUpdater(row)
                       val i = GenericData.get().resolveUnion(nonNullAvroType, value)
                       fieldWriters(i)(fieldUpdater, i, value)

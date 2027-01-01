@@ -41,7 +41,7 @@ import org.apache.spark.sql.execution.datasources.{CreateTable => CreateTableV1}
 import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.sources.InsertableRelation
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, SqlObjectType, StringType, StructField, StructType}
 import org.apache.spark.sql.util.PartitioningUtils.normalizePartitionSpec
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
@@ -476,18 +476,23 @@ object PreprocessTableInsertion extends ResolveInsertionBase {
    * data type, keeping the resolved type structure intact.
    */
   private def restoreDataTypeNullability(resolved: DataType, original: DataType): DataType = {
+    def restoreFields(
+        resolved: Array[StructField],
+        original: Array[StructField]): Array[StructField] = {
+      val origFields = original.map(f => f.name -> f).toMap
+      resolved.map { rf =>
+        origFields.get(rf.name) match {
+          case Some(of) =>
+            rf.copy(
+              nullable = of.nullable,
+              dataType = restoreDataTypeNullability(rf.dataType, of.dataType))
+          case None => rf
+        }
+      }
+    }
     (resolved, original) match {
-      case (r: StructType, o: StructType) =>
-        val origFields = o.fields.map(f => f.name -> f).toMap
-        StructType(r.fields.map { rf =>
-          origFields.get(rf.name) match {
-            case Some(of) =>
-              rf.copy(
-                nullable = of.nullable,
-                dataType = restoreDataTypeNullability(rf.dataType, of.dataType))
-            case None => rf
-          }
-        })
+      case (r: StructType, o: StructType) => StructType(restoreFields(r.fields, o.fields))
+      case (r: SqlObjectType, o: SqlObjectType) => SqlObjectType(restoreFields(r.fields, o.fields))
       case (ArrayType(rElem, _), ArrayType(oElem, oNull)) =>
         ArrayType(restoreDataTypeNullability(rElem, oElem), oNull)
       case (MapType(rKey, rVal, _), MapType(oKey, oVal, oValNull)) =>

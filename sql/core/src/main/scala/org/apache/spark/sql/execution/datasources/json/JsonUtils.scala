@@ -32,7 +32,7 @@ object JsonUtils {
   private[sql] def supportsDataType(dt: DataType): Boolean = dt match {
     case _: GeometryType | _: GeographyType => false
     case _: AtomicType | NullType => true
-    case st: StructType => st.forall(f => supportsDataType(f.dataType))
+    case StructLike(fields) => fields.forall(f => supportsDataType(f.dataType))
     case ArrayType(elementType, _) => supportsDataType(elementType)
     case mt @ MapType(keyType, valueType, _) =>
       // JSON object names are strings. Do not let a UUID schema bind a string key as bytes,

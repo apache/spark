@@ -36,7 +36,7 @@ object RewriteCollationJoin extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan transform {
     case j @ Join(_, _, _, Some(condition), _) =>
       val newCondition = condition transform {
-        case e @ Equality(l, r) if isColumn(l) && isColumn(r) =>
+        case e @ Equality(l, r) if canRewrite(l, r) =>
           e.withNewChildren(Seq(processExpression(l, l.dataType), processExpression(r, r.dataType)))
       }
       if (!newCondition.fastEquals(condition)) {
@@ -46,12 +46,23 @@ object RewriteCollationJoin extends Rule[LogicalPlan] {
       }
   }
 
-  /** Whether `e` is a column, or one cast to the common type of two compared OBJECT values. */
-  private def isColumn(e: Expression): Boolean = e match {
-    case _: AttributeReference => true
-    case c: Cast =>
-      c.containsTag(Cast.OBJECT_COMPARISON) && c.child.isInstanceOf[AttributeReference]
-    case _ => false
+  /**
+   * Whether the rule rewrites an equality of `left` and `right`. Without a cast that type coercion
+   * tagged for comparing values with OBJECTs, both must be columns. With such a cast on either
+   * side, each operand may be any deterministic expression that references exactly one column,
+   * such as a column whose CHAR attributes are padded.
+   */
+  private def canRewrite(left: Expression, right: Expression): Boolean = {
+    val operands = Seq(left, right)
+    val castsObject = operands.exists {
+      case c: Cast => c.containsTag(Cast.OBJECT_COMPARISON)
+      case _ => false
+    }
+    if (castsObject) {
+      operands.forall(e => e.deterministic && e.references.size == 1)
+    } else {
+      operands.forall(_.isInstanceOf[AttributeReference])
+    }
   }
 
   /**
