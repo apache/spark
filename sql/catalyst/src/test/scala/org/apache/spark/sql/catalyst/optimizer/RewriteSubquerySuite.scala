@@ -17,11 +17,10 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
-import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, Cast, CheckInvariant, Coalesce, EqualTo, Exists, Expression, InSubquery, IsNull, ListQuery, Literal, Not, Or}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, AttributeReference, Cast, CheckInvariant, Coalesce, EqualTo, Exists, Expression, GreaterThan, InSubquery, IsNull, ListQuery, Literal, Not, Or}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftSemi, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LocalRelation, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -227,38 +226,79 @@ class RewriteSubquerySuite extends PlanTest {
 
   test("SPARK-59351: nested subquery of an EXISTS whose plan shares attributes with the outer " +
     "plan") {
-    // The EXISTS arms route the nested subquery against the raw subquery plan, while the IN arms
-    // route it against the plan dedupSubqueryOnSelfJoin has already separated from the outer
-    // plan. A self-join can leave an ExprId shared between the two plans for the optimizer
-    // (SPARK-21835), and the analyzer is not involved here, so build that state directly: `a` is
-    // the same attribute in the outer and in the subquery plan.
+    // The EXISTS arms and the IN arms route the nested subquery against the plan that
+    // deduplicateSubqueryPlan has separated from the outer plan. A self-join can leave an ExprId
+    // shared between the two plans for the optimizer (SPARK-21835), and the analyzer is not
+    // involved here, so build that state directly: `a` is the same attribute in the outer and in
+    // the subquery plan.
     val a = $"a".int
-    val outer = LocalRelation(a, $"b".int)
+    val b = $"b".int
+    val col1 = $"col1".int
+    val outer = LocalRelation(a, b)
     val sub = LocalRelation(a)
-    val nested = LocalRelation($"col1".int)
+    val nested = LocalRelation(col1)
     assert(outer.outputSet.intersect(sub.outputSet).nonEmpty,
       "the two plans must share an attribute for this test to mean anything")
 
     // The nested subquery references `a`, which only the subquery plan is meant to give it, and
     // is correlated to it, so it must be rewritten against the subquery plan. Attributing `a` to
-    // the outer plan instead, which is what swapping the probes in planReferences would do, would
-    // decline the nested subquery and leave it in the semi join condition.
+    // the outer plan instead would leave it in the semi join condition.
     val nestedInSubquery = InSubquery(
       Seq(a),
-      ListQuery(nested.select($"col1"), joinCond = Seq(EqualTo($"col1", a))))
+      ListQuery(nested.select(col1), outerAttrs = Seq(a), joinCond = Seq(EqualTo(col1, a))))
     val query = Filter(
-      Exists(sub, joinCond = Seq(Or(EqualTo($"b", a), nestedInSubquery))),
+      Exists(sub, outerAttrs = Seq(b), joinCond = Seq(Or(EqualTo(b, a), nestedInSubquery))),
       outer)
 
-    // The shared attribute is attributed to the subquery plan, so the nested subquery is routed
-    // there rather than declined and left in the semi join condition. What then reports this
-    // state is the conflict check that dedupSubqueryOnSelfJoin has always run over that
-    // condition, which names the duplicated attribute: an attribute shared between the two plans
-    // that the hoisted condition mentions cannot be turned into a semi join whatever the routing
-    // does, so this fixture pins the shape rather than the outcome of the attribution.
-    val e = intercept[AnalysisException](Optimize.execute(query))
-    assert(e.getCondition == "_LEGACY_ERROR_TEMP_1212",
-      s"expected the pre-existing conflict check to report this, got ${e.getCondition}")
+    // Only `b` is an outer reference of the EXISTS, so the condition's `a` is the subquery plan's,
+    // which is aliased apart from the outer plan's, and the nested subquery is rewritten against
+    // that plan. Before SPARK-63513 the conflict check of dedupSubqueryOnSelfJoin rejected this.
+    val optimized = Optimize.execute(query)
+    assert(optimized.resolved, optimized)
+    val join = optimized.collectFirst { case j: Join if j.joinType == LeftSemi => j }.get
+    assert(join.duplicateResolved, join)
+    assert(!join.condition.get.references.contains(a), join)
+    assert(!join.condition.get.exists(_.isInstanceOf[InSubquery]), join)
+  }
+
+  test("SPARK-63513: a predicate subquery whose plan shares an attribute with the outer plan") {
+    // Built directly, since the analyzer separates the ExprIds of the two plans: `a` is the same
+    // attribute in the outer and in the subquery plan. A shared attribute the hoisted condition
+    // mentions is the outer plan's when the subquery's outer references name it, and the
+    // subquery plan's otherwise. The subquery plan's `a` is aliased, so after the rewrite the
+    // condition mentions `a` itself exactly when it is the outer plan's.
+    val a = $"a".int
+    val b = $"b".int
+    val c = $"c".int
+    val outer = LocalRelation(a, b)
+    val sub = LocalRelation(a, c)
+    def exists(outerAttrs: Seq[Expression], cond: Expression): Expression =
+      Exists(sub, outerAttrs, joinCond = Seq(cond))
+    def in(outerAttrs: Seq[Expression], cond: Expression): Expression =
+      InSubquery(Seq(b), ListQuery(sub.select(a, c), outerAttrs, numCols = 1, joinCond = Seq(cond)))
+    // Each predicate with whether the `a` its condition mentions is the outer plan's.
+    val predicates = Seq(
+      exists(Seq(a), EqualTo(c, a)) -> true,
+      exists(Seq(b), EqualTo(b, a)) -> false,
+      in(Seq(a), EqualTo(c, a)) -> true,
+      in(Seq(b), GreaterThan(b, a)) -> false)
+    // As a Filter conjunct, under a NOT, and nested in an OR, which reach every arm that builds
+    // a join for the subquery.
+    val wrappers = Seq[Expression => Expression](
+      identity,
+      Not(_),
+      Or(EqualTo(b, Literal(1)), _),
+      p => Or(EqualTo(b, Literal(1)), Not(p)))
+    for ((predicate, outerA) <- predicates; wrap <- wrappers) {
+      val query = Filter(wrap(predicate), outer)
+      val optimized = Optimize.execute(query)
+      assert(optimized.resolved, optimized)
+      val join = optimized.collectFirst { case j: Join => j }.get
+      assert(join.duplicateResolved, join)
+      val references = join.condition.get.references
+      assert(references.subsetOf(join.left.outputSet ++ join.right.outputSet), join)
+      assert(references.contains(a) == outerA, join)
+    }
   }
 
   test("SPARK-59351: the rewrite keeps the origin and the tags of the sub-query it replaces") {
