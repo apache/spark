@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, MetadataBuilder, StructType, TimestampNTZType}
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, MetadataBuilder, PythonUserDefinedType, SqlObjectType, StructField, StructType, TimestampNTZType}
 
 /** Tests for OBJECT columns of data source tables in the Hive metastore. */
 class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingleton {
