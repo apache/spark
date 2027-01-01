@@ -43,7 +43,7 @@ from pyspark.sql.conversion import (
     ArrowBatchTransformer,
     ArrowToPandasConversion,
     PandasToArrowConversion,
-    RowFileRefConversion,
+    StatefulRowArrowConversion,
 )
 from pyspark.sql.pandas.types import to_arrow_type
 from pyspark.sql.pandas.utils import (
@@ -803,8 +803,10 @@ class RowTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
             eval_conf.grouping_key_schema,  # type: ignore[arg-type]
             auth_secret=eval_conf.state_server_auth_secret,
         )
-        # The return type does not change, so its FILE conversion is built once.
-        self._output_converter = RowFileRefConversion.output_converter(self._udf_desc.return_type)
+        # The return type does not change, so its output conversion is built once.
+        self._output_converter = StatefulRowArrowConversion.output_converter(
+            self._udf_desc.return_type
+        )
 
     def run(self, split_index: int, data: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
         """Apply transformWithStateInPySpark UDF over Row objects.
@@ -819,7 +821,7 @@ class RowTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
         """
         import pyarrow as pa
 
-        input_converters = RowFileRefConversion.cached_input_converters()
+        input_converters = StatefulRowArrowConversion.cached_input_converters()
 
         def generate_data_batches() -> Iterator[tuple[Any, Any]]:
             """
@@ -840,7 +842,7 @@ class RowTransformWithStateUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
                     row_key = tuple(batch[o][row_idx].as_py() for o in self._key_offsets)
                     values = [batch.column(i)[row_idx].as_py() for i in range(num_cols)]
                     if file_converters is not None:
-                        values = RowFileRefConversion.convert_row(file_converters, values)
+                        values = StatefulRowArrowConversion.convert_row(file_converters, values)
                     row = DataRow(*values)
                     yield row_key, row
 
@@ -929,8 +931,10 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
         self._arrow_max_records_per_batch = (
             arrow_max_records_per_batch if arrow_max_records_per_batch > 0 else 2**31 - 1
         )
-        # The return type does not change, so its FILE conversion is built once.
-        self._output_converter = RowFileRefConversion.output_converter(self._udf_desc.return_type)
+        # The return type does not change, so its output conversion is built once.
+        self._output_converter = StatefulRowArrowConversion.output_converter(
+            self._udf_desc.return_type
+        )
 
     def run(self, split_index: int, data: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
         """Apply transformWithStateInPySpark UDF with initial state over Rows.
@@ -949,7 +953,7 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
 
         # One cache for each column, as the data and the initial state have their own schemas.
         input_converters = {
-            name: RowFileRefConversion.cached_input_converters()
+            name: StatefulRowArrowConversion.cached_input_converters()
             for name in ("inputData", "initState")
         }
 
@@ -982,7 +986,7 @@ class RowTransformWithStateInitStateUDFHandler(BatchEvalTypeHandler["pa.RecordBa
                     key = tuple(table.column(o)[row_idx].as_py() for o in offsets)
                     values = [table.column(i)[row_idx].as_py() for i in range(table.num_columns)]
                     if file_converters is not None:
-                        values = RowFileRefConversion.convert_row(file_converters, values)
+                        values = StatefulRowArrowConversion.convert_row(file_converters, values)
                     row = DataRow(*values)
                     yield (key, row)
 

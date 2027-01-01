@@ -1681,15 +1681,15 @@ class ArrowTableToRowsConversion:
                 return [_create_row(fields, tuple())] * table.num_rows
 
 
-class RowFileRefConversion:
+class StatefulRowArrowConversion:
     """
-    Conversion of the FILE values that the Row transformWithState handlers read and write.
+    Arrow conversions for the Row transformWithState handlers.
 
     The handlers read input with ``as_py``, which gives a FILE as a dict of its fields, and write
     output from ``Row.asDict``, which leaves a :class:`FileRef` as it is. A processor would then
     get a dict where a ``udf`` or a ``pandas_udf`` gets a FileRef, could not keep that dict in
     state, and could not return a FileRef, such as one read back from state, which the Arrow
-    conversion of the output rejects. Only FILE is converted. The converters of
+    conversion of the output rejects. Only FILE is converted on input. The converters of
     :class:`ArrowTableToRowsConversion` would also turn nested structs into Rows and maps into
     dicts, which changes the values that every existing Row processor gets.
     """
@@ -1707,7 +1707,7 @@ class RowFileRefConversion:
                 return FileType().fromInternal
             field_converters = {}
             for field in arrow_type:
-                converter = RowFileRefConversion.input_converter(field.type)
+                converter = StatefulRowArrowConversion.input_converter(field.type)
                 if converter is not None:
                     field_converters[field.name] = converter
             if not field_converters:
@@ -1723,7 +1723,7 @@ class RowFileRefConversion:
 
             return convert_struct
         if types.is_list(arrow_type) or types.is_large_list(arrow_type):
-            element_converter = RowFileRefConversion.input_converter(arrow_type.value_type)
+            element_converter = StatefulRowArrowConversion.input_converter(arrow_type.value_type)
             if element_converter is None:
                 return None
 
@@ -1733,7 +1733,7 @@ class RowFileRefConversion:
             return convert_list
         if types.is_map(arrow_type):
             # A FILE cannot be a map key.
-            item_converter = RowFileRefConversion.input_converter(arrow_type.item_type)
+            item_converter = StatefulRowArrowConversion.input_converter(arrow_type.item_type)
             if item_converter is None:
                 return None
 
@@ -1748,7 +1748,7 @@ class RowFileRefConversion:
         arrow_types: Iterable["pa.DataType"],
     ) -> Optional[List[Optional[Callable[[Any], Any]]]]:
         """The ``input_converter`` of each column, or None when no column holds a FILE."""
-        converters = [RowFileRefConversion.input_converter(t) for t in arrow_types]
+        converters = [StatefulRowArrowConversion.input_converter(t) for t in arrow_types]
         return converters if any(c is not None for c in converters) else None
 
     @staticmethod
@@ -1769,7 +1769,7 @@ class RowFileRefConversion:
         ) -> Optional[List[Optional[Callable[[Any], Any]]]]:
             if not cache or not cache[0].equals(key):
                 types = key.types if isinstance(key, pa.Schema) else [f.type for f in key]
-                cache[:] = [key, RowFileRefConversion.input_converters(types)]
+                cache[:] = [key, StatefulRowArrowConversion.input_converters(types)]
             return cache[1]
 
         return converters_for
@@ -1783,10 +1783,28 @@ class RowFileRefConversion:
 
     @staticmethod
     def output_converter(data_type: DataType) -> Optional[Callable[[Any], Any]]:
-        """A conversion of the FileRef values inside a value of ``data_type``, as
-        ``Row.asDict(True)`` returns it, into the dict an Arrow struct builder takes, or None
-        when ``data_type`` holds no FILE. Any other value is left as it is, so a FILE returned as
-        a dict of its fields still works."""
+        """Convert FileRefs and naive TIMESTAMP values in the output of ``Row.asDict(True)``.
+        Return None if the schema contains neither. Leave other values and types unchanged."""
+        if isinstance(data_type, (TimestampType, TimestampLTZNanosType)):
+            to_utc = LocalDataToArrowConversion._create_converter(data_type)
+
+            def convert_timestamp(value: Any) -> Any:
+                # Arrow assumes naive datetimes are UTC; PySpark reads them as local time.
+                if not isinstance(value, datetime.datetime) or value.tzinfo is not None:
+                    return value
+                if hasattr(value, "to_pydatetime"):
+                    # Compute the same UTC shift as a native datetime, including DST gaps,
+                    # while preserving the sub-microsecond digits of a pandas Timestamp.
+                    wall_time = value.to_pydatetime(warn=False)
+                    if type(wall_time) is not datetime.datetime:
+                        return value
+                    utc_wall_time = wall_time.replace(tzinfo=datetime.timezone.utc)
+                    return value.replace(tzinfo=datetime.timezone.utc) + (
+                        to_utc(wall_time) - utc_wall_time
+                    )
+                return to_utc(value)
+
+            return convert_timestamp
         if isinstance(data_type, FileType):
             from pyspark.sql.pandas.types import _file_ref_dict
 
@@ -1799,7 +1817,7 @@ class RowFileRefConversion:
         if isinstance(data_type, (StructType, SqlObjectType)):
             field_converters: List[Tuple[int, str, Callable[[Any], Any]]] = []
             for i, field in enumerate(data_type.fields):
-                converter = RowFileRefConversion.output_converter(field.dataType)
+                converter = StatefulRowArrowConversion.output_converter(field.dataType)
                 if converter is not None:
                     field_converters.append((i, field.name, converter))
             if not field_converters:
@@ -1821,7 +1839,7 @@ class RowFileRefConversion:
 
             return convert_struct
         if isinstance(data_type, ArrayType):
-            element_converter = RowFileRefConversion.output_converter(data_type.elementType)
+            element_converter = StatefulRowArrowConversion.output_converter(data_type.elementType)
             if element_converter is None:
                 return None
 
@@ -1832,15 +1850,24 @@ class RowFileRefConversion:
 
             return convert_array
         if isinstance(data_type, MapType):
-            value_converter = RowFileRefConversion.output_converter(data_type.valueType)
-            if value_converter is None:
+            key_converter = StatefulRowArrowConversion.output_converter(data_type.keyType)
+            value_converter = StatefulRowArrowConversion.output_converter(data_type.valueType)
+            if key_converter is None and value_converter is None:
                 return None
+
+            def convert_entries(entries: Iterable[Tuple[Any, Any]]) -> Iterator[Tuple[Any, Any]]:
+                for key, value in entries:
+                    yield (
+                        key if key_converter is None else key_converter(key),
+                        value if value_converter is None else value_converter(value),
+                    )
 
             def convert_map(value: Any) -> Any:
                 if isinstance(value, dict):
-                    return {k: value_converter(v) for k, v in value.items()}
+                    entries = convert_entries(value.items())
+                    return dict(entries) if key_converter is None else list(entries)
                 if isinstance(value, (tuple, list)):
-                    return [(k, value_converter(v)) for k, v in value]
+                    return list(convert_entries(value))
                 return value
 
             return convert_map
