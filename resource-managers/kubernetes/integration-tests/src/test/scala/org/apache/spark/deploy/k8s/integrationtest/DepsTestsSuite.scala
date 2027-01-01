@@ -207,7 +207,8 @@ private[spark] trait DepsTestsSuite { k8sSuite: KubernetesSuite =>
         expectedExecutorLogOnCompletion = Seq(localFileName, remoteFileName),
         driverPodChecker = doBasicDriverPodCheck,
         executorPodChecker = doBasicExecutorPodCheck,
-        isJVM = true
+        isJVM = true,
+        executorPatience = Option((None, Option(DEPS_TIMEOUT)))
       )
     })
   }
@@ -300,6 +301,7 @@ private[spark] trait DepsTestsSuite { k8sSuite: KubernetesSuite =>
         executorPodChecker = doBasicExecutorPyPodCheck,
         isJVM = false,
         pyFiles = depsFile,
+        executorPatience = Option((None, Option(DEPS_TIMEOUT))),
         env = env)
     }
   }
