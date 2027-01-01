@@ -288,6 +288,23 @@ class DDLParserSuite extends AnalysisTest {
     }
   }
 
+  test("SPARK-59945: bucket transforms reject counts outside the INT range") {
+    Seq("PARTITIONED BY", "ORDERED BY").foreach { clause =>
+      val sql = s"CREATE TABLE t (id INT) USING parquet $clause"
+      parseCompare(s"$sql (bucket(4L, id))", parsePlan(s"$sql (bucket(4, id))"))
+
+      // Both counts would wrap to 4 when narrowed to Int.
+      Seq("4294967300", "-4294967292").foreach { count =>
+        val transform = s"bucket($count, id)"
+        checkError(
+          exception = parseException(s"$sql ($transform)"),
+          condition = "_LEGACY_ERROR_TEMP_0031",
+          parameters = Map("describe" -> count),
+          context = ExpectedContext(fragment = transform))
+      }
+    }
+  }
+
   test("create/replace table - with bucket") {
     val createSql = "CREATE TABLE my_tab(a INT, b STRING) USING parquet " +
         "CLUSTERED BY (a) SORTED BY (b) INTO 5 BUCKETS"
