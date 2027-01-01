@@ -848,6 +848,9 @@ class DataFrame(Frame, Generic[T]):
             # If the records were less than 1000, it uses pandas API directly for a shortcut.
             limit = get_option("compute.shortcut_limit")
             pdf = self.head(limit + 1)._to_internal_pandas()
+            # pandas.DataFrame.count does not accept skipna.
+            if name != "count":
+                kwargs["skipna"] = skipna
             pser = getattr(pdf, name)(axis=axis, numeric_only=numeric_only, **kwargs)
             if len(pdf) <= limit:
                 return Series(pser)

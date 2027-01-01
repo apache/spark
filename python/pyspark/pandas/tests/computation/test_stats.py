@@ -104,6 +104,28 @@ class StatsTestsMixin:
         self.assert_eq(psdf["a"].loc[[]].sum(), pdf["a"].loc[[]].sum())
         self.assert_eq(psdf["a"].loc[[]].sum(min_count=1), pdf["a"].loc[[]].sum(min_count=1))
 
+    def test_reductions_axis_1_skipna(self):
+        pdf = pd.DataFrame({"jan": [10.0, 20.0], "feb": [5.0, np.nan]})
+        psdf = ps.from_pandas(pdf)
+
+        # A limit of zero forces the pandas UDF; two rows fit in the shortcut.
+        for limit in [0, len(pdf)]:
+            with self.subTest(shortcut_limit=limit), ps.option_context(
+                "compute.shortcut_limit", limit
+            ):
+                for func in ["sum", "max"]:
+                    self.assert_eq(
+                        getattr(psdf, func)(axis=1, skipna=False).sort_index(),
+                        getattr(pdf, func)(axis=1, skipna=False).sort_index(),
+                    )
+                self.assert_eq(psdf.sum(axis=1).sort_index(), pdf.sum(axis=1).sort_index())
+                for skipna in [True, False]:
+                    self.assert_eq(
+                        psdf.sum(axis=1, skipna=skipna, min_count=1).sort_index(),
+                        pdf.sum(axis=1, skipna=skipna, min_count=1).sort_index(),
+                    )
+                self.assert_eq(psdf.count(axis=1).sort_index(), pdf.count(axis=1).sort_index())
+
     def test_product(self):
         pdf = pd.DataFrame(
             {"a": [1, -2, -3, np.nan], "b": [0.1, np.nan, -0.3, np.nan], "c": [10, 20, 0, -10]}
