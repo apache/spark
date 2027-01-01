@@ -91,8 +91,10 @@ case class JDBCScanBuilder(
 
   private def compileWith(expr: Expression, columns: StructType): Option[String] =
     JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
-      JdbcUtils.withTimestampPushdown(jdbcOptions) {
-        dialect.compileExpressionWithColumns(expr, columns)
+      JdbcUtils.withLegacyBooleanInPushdown(jdbcOptions) {
+        JdbcUtils.withTimestampPushdown(jdbcOptions) {
+          dialect.compileExpressionWithColumns(expr, columns)
+        }
       }
     }
 
@@ -333,10 +335,12 @@ case class JDBCScanBuilder(
       .map(col => Option(col.alias()).map(dialect.quoteIdentifier))
 
     val builder = JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
-      dialect
-        .getJdbcSQLQueryBuilder(jdbcOptions)
-        .withPredicates(pushedPredicate, JDBCPartition(whereClause = null, idx = 1))
-        .withAliasedColumns(quotedColumns, quotedAliases)
+      JdbcUtils.withLegacyBooleanInPushdown(jdbcOptions) {
+        dialect
+          .getJdbcSQLQueryBuilder(jdbcOptions)
+          .withPredicates(pushedPredicate, JDBCPartition(whereClause = null, idx = 1))
+          .withAliasedColumns(quotedColumns, quotedAliases)
+      }
     }
 
     tableSampleClause.foreach(builder.withTableSampleClause)

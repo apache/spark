@@ -117,7 +117,10 @@ class FileScanRDD(
       // If we do a coalesce, however, we are likely to compute multiple partitions in the same
       // task and in the same thread, in which case we need to avoid override values written by
       // previous partitions (SPARK-13071).
-      private def incTaskInputMetricsBytesRead(): Unit = {
+      private def incTaskInputMetricsBytesRead(forceRefresh: Boolean = false): Unit = {
+        if (forceRefresh) {
+          SparkHadoopUtil.refreshFileSystemStatistics()
+        }
         inputMetrics.setBytesRead(existingBytesRead + getBytesReadCallback())
       }
 
@@ -313,7 +316,7 @@ class FileScanRDD(
       }
 
       override def close(): Unit = {
-        incTaskInputMetricsBytesRead()
+        incTaskInputMetricsBytesRead(forceRefresh = true)
         InputFileBlockHolder.unset()
         resetCurrentIterator()
       }
