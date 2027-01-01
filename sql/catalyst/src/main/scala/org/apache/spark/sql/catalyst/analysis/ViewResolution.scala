@@ -231,11 +231,11 @@ object ViewResolution {
     }
     // The inner cast enforces the declared bound; the outer one keeps the view's STRING
     // representation, including field metadata and nullability for complex types.
-    val toTarget = if (target.existsRecursively(_.isInstanceOf[SqlObjectType])) {
-      // Its tag allows to cast the STRING attributes of an OBJECT to CHAR or VARCHAR.
-      Cast.toCommonType(cast.child, target, cast.timeZoneId)
-    } else {
-      cast.copy(dataType = target)
+    // A copy of the view's cast keeps its eval mode, so an invalid conversion still fails.
+    val toTarget = cast.copy(dataType = target)
+    if (target.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      // The tag allows to cast the STRING attributes of an OBJECT to CHAR or VARCHAR.
+      toTarget.setTagValue(Cast.OBJECT_COMPARISON, ())
     }
     alias.withNewChild(cast.copy(child = toTarget))
   }
