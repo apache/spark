@@ -32,7 +32,8 @@ import org.apache.hadoop.mapreduce.lib.input.{CombineFileInputFormat => NewCombi
 import org.apache.hadoop.mapreduce.lib.output.{TextOutputFormat => NewTextOutputFormat}
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.{SharedSparkContext, SparkFunSuite}
+import org.apache.spark.{SharedSparkContext, SparkFunSuite, TaskContext}
+import org.apache.spark.deploy.{SparkHadoopUtil, SparkHadoopUtilSuite}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.util.{ThreadUtils, Utils}
 
@@ -348,6 +349,62 @@ class InputOutputMetricsSuite extends SparkFunSuite with SharedSparkContext
     }
     assert(bytesRead >= tmpFile.length())
   }
+
+  test("input metrics capture FileSystem registered after first periodic sample") {
+    val smallFile = new File(tmpDir, "delayed_fs.txt")
+    Utils.tryWithResource(new PrintWriter(smallFile)) { pw =>
+      // scalastyle:off println
+      pw.println("0")
+      // scalastyle:on println
+    }
+    val smallFilePath = smallFile.toURI.toString
+    val interval = SparkHadoopUtil.UPDATE_INPUT_METRICS_INTERVAL_RECORDS
+    val expectedBytes = DelayedFSInputFormat.BYTES_READ
+
+    val oldEofInTask = sc.hadoopFile(smallFilePath, classOf[OldDelayedFSInputFormat],
+      classOf[LongWritable], classOf[Text], 1).mapPartitions { iter =>
+      while (iter.hasNext) {
+        iter.next()
+      }
+      Iterator.single(TaskContext.get().taskMetrics().inputMetrics.bytesRead)
+    }.collect()
+    assert(oldEofInTask === Array(expectedBytes))
+
+    val oldEarlyStopBytes = runAndReturnBytesRead {
+      sc.hadoopFile(smallFilePath, classOf[OldDelayedFSInputFormat], classOf[LongWritable],
+        classOf[Text], 1).map(_._1.get()).take(interval + 2)
+    }
+    assert(oldEarlyStopBytes === expectedBytes)
+
+    val newEofInTask = sc.newAPIHadoopFile(smallFilePath, classOf[NewDelayedFSInputFormat],
+      classOf[LongWritable], classOf[Text], new Configuration()).mapPartitions { iter =>
+      while (iter.hasNext) {
+        iter.next()
+      }
+      Iterator.single(TaskContext.get().taskMetrics().inputMetrics.bytesRead)
+    }.collect()
+    assert(newEofInTask === Array(expectedBytes))
+
+    val newEarlyStopBytes = runAndReturnBytesRead {
+      sc.newAPIHadoopFile(smallFilePath, classOf[NewDelayedFSInputFormat], classOf[LongWritable],
+        classOf[Text], new Configuration()).map(_._1.get()).take(interval + 2)
+    }
+    assert(newEarlyStopBytes === expectedBytes)
+
+    val helperConf = new Configuration()
+    helperConf.setInt(DelayedFSInputFormat.NUM_RECORDS_KEY, interval * 2 + 5)
+    val helperEarlyStopBytes = runAndReturnBytesRead {
+      sc.newAPIHadoopFile(smallFilePath, classOf[NewDelayedFSInputFormat], classOf[LongWritable],
+        classOf[Text], helperConf).mapPartitions { iter =>
+        val buf = new ArrayBuffer[Long]()
+        ThreadUtils.runInNewThread("delayedFsHelperThread", false) {
+          iter.take(interval * 2 + 1).foreach(kv => buf.append(kv._1.get()))
+        }
+        buf.iterator
+      }.count()
+    }
+    assert(helperEarlyStopBytes === expectedBytes)
+  }
 }
 
 /**
@@ -416,4 +473,78 @@ class NewCombineTextRecordReaderWrapper(
   override def getCurrentValue(): Text = delegate.getCurrentValue
   override def getProgress(): Float = delegate.getProgress
   override def close(): Unit = delegate.close()
+}
+
+private object DelayedFSInputFormat {
+  val NUM_RECORDS_KEY = "spark.test.delayedFS.numRecords"
+  val DEFAULT_NUM_RECORDS: Int = SparkHadoopUtil.UPDATE_INPUT_METRICS_INTERVAL_RECORDS + 5
+  val REGISTER_AT_RECORD: Int = SparkHadoopUtil.UPDATE_INPUT_METRICS_INTERVAL_RECORDS + 1
+  val BYTES_READ: Long = 512L
+}
+
+class OldDelayedFSInputFormat extends OldTextInputFormat {
+  override def getRecordReader(split: OldInputSplit, conf: JobConf, reporter: Reporter)
+  : OldRecordReader[LongWritable, Text] = {
+    val numRecords = conf.getInt(
+      DelayedFSInputFormat.NUM_RECORDS_KEY, DelayedFSInputFormat.DEFAULT_NUM_RECORDS)
+    new OldRecordReader[LongWritable, Text] {
+      private var count = 0
+
+      override def next(key: LongWritable, value: Text): Boolean = {
+        if (count >= numRecords) {
+          false
+        } else {
+          count += 1
+          if (count == DelayedFSInputFormat.REGISTER_AT_RECORD) {
+            SparkHadoopUtilSuite.registerFreshFileSystemStatistics("oldlate")
+              .incrementBytesRead(DelayedFSInputFormat.BYTES_READ)
+          }
+          key.set(count.toLong)
+          value.set(count.toString)
+          true
+        }
+      }
+
+      override def createKey(): LongWritable = new LongWritable()
+      override def createValue(): Text = new Text()
+      override def getPos(): Long = count.toLong
+      override def close(): Unit = {}
+      override def getProgress(): Float = count.toFloat / numRecords
+    }
+  }
+}
+
+class NewDelayedFSInputFormat extends NewTextInputFormat {
+  override def createRecordReader(split: NewInputSplit, context: TaskAttemptContext)
+  : NewRecordReader[LongWritable, Text] = {
+    val numRecords = context.getConfiguration.getInt(
+      DelayedFSInputFormat.NUM_RECORDS_KEY, DelayedFSInputFormat.DEFAULT_NUM_RECORDS)
+    new NewRecordReader[LongWritable, Text] {
+      private var count = 0
+      private val key = new LongWritable()
+      private val value = new Text()
+
+      override def initialize(split: NewInputSplit, context: TaskAttemptContext): Unit = {}
+
+      override def nextKeyValue(): Boolean = {
+        if (count >= numRecords) {
+          false
+        } else {
+          count += 1
+          if (count == DelayedFSInputFormat.REGISTER_AT_RECORD) {
+            SparkHadoopUtilSuite.registerFreshFileSystemStatistics("newlate")
+              .incrementBytesRead(DelayedFSInputFormat.BYTES_READ)
+          }
+          key.set(count.toLong)
+          value.set(count.toString)
+          true
+        }
+      }
+
+      override def getCurrentKey(): LongWritable = key
+      override def getCurrentValue(): Text = value
+      override def getProgress(): Float = count.toFloat / numRecords
+      override def close(): Unit = {}
+    }
+  }
 }
