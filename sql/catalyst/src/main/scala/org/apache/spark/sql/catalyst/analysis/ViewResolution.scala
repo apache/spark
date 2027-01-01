@@ -230,11 +230,10 @@ object ViewResolution {
     // The inner cast enforces the declared bound; the outer one keeps the view's STRING
     // representation, including field metadata and nullability for complex types.
     val toTarget = cast.copy(dataType = target)
-    val toStored = cast.copy(child = toTarget)
-    // The tags decide whether a cast from or to an OBJECT is valid.
+    // The tags decide whether the cast to the bound of an OBJECT is valid. The outer cast only
+    // changes CHAR and VARCHAR attributes back to STRING, which is valid without them.
     toTarget.copyTagsFrom(cast)
-    toStored.copyTagsFrom(cast)
-    alias.withNewChild(toStored)
+    alias.withNewChild(cast.copy(child = toTarget))
   }
 
   // Under `WITH SCHEMA BINDING`, `SessionCatalog` emitted `UpCast(col, StringType)` because the
