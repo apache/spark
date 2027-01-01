@@ -39,5 +39,6 @@ case class RelationId(
     // Active CHAR/VARCHAR typing mode for v2 views so references in an outer query and nested
     // view bodies with different captured CHAR/VARCHAR settings keep distinct cached view plans.
     charVarcharFirstClassTypes: Boolean = false,
-    keepCharVarcharTypesInV2Views: Boolean = false
+    keepCharVarcharTypesInV2Views: Boolean = false,
+    partitionColumnsAsNullable: Boolean = false
 )

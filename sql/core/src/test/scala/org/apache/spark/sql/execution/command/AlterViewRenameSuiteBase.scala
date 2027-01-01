@@ -18,6 +18,7 @@
 package org.apache.spark.sql.execution.command
 
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Unified tests for `ALTER VIEW ... RENAME TO` against V1 (session) and V2 view catalogs.
@@ -103,6 +104,29 @@ trait AlterViewRenameSuiteBase extends QueryTest with DDLCommandTestUtils {
         s"$dst should still be cached after RENAME")
     } finally {
       spark.catalog.uncacheTable(dst)
+    }
+  }
+
+  test("SPARK-62920: rename re-caches a view cached with the other nullability of the partition " +
+      "column that it reads") {
+    val key = SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE.key
+    val src = s"$catalog.$namespace.v_rename_nullable_src"
+    val dstName = "v_rename_nullable_dst"
+    val dst = s"$catalog.$namespace.$dstName"
+    withTable("spark_catalog.default.t") {
+      withView(src, dst) {
+        sql("CREATE TABLE spark_catalog.default.t(i INT, p INT NOT NULL) USING parquet " +
+          "PARTITIONED BY (p)")
+        withSQLConf(key -> "true") {
+          sql(s"CREATE VIEW $src AS " +
+            "SELECT i, transform(array(p), x -> x + 1)[0] AS a FROM spark_catalog.default.t")
+          spark.catalog.cacheTable(src)
+        }
+        withSQLConf(key -> "false") {
+          sql(s"ALTER VIEW $src RENAME TO $dstName")
+          assert(spark.catalog.isCached(dst), s"$dst should still be cached after RENAME")
+        }
+      }
     }
   }
 }

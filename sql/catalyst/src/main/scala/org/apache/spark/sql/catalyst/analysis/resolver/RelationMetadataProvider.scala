@@ -95,7 +95,9 @@ trait RelationMetadataProvider extends LookupCatalog {
             else Nil,
           charVarcharFirstClassTypes = conf.charVarcharFirstClassTypes,
           keepCharVarcharTypesInV2Views =
-            conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS)
+            conf.getConf(SQLConf.LEGACY_KEEP_CHAR_VARCHAR_TYPES_IN_V2_VIEWS),
+          partitionColumnsAsNullable =
+            conf.getConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE)
         )
       case _ =>
         val searchPath = relationResolution.resolutionSearchPathForError

@@ -77,8 +77,10 @@ class BridgedRelationMetadataProvider(
   private def tryConvertUnresolvedCatalogRelation(relation: LogicalPlan): LogicalPlan = {
     relation match {
       case unresolvedCatalogRelation: UnresolvedCatalogRelation =>
-        analyzerBridgeState.catalogRelationsWithResolvedMetadata
-          .getOrDefault(unresolvedCatalogRelation, unresolvedCatalogRelation)
+        analyzerBridgeState.catalogRelationsWithResolvedMetadata.getOrDefault(
+          (unresolvedCatalogRelation,
+            SQLConf.get.getConf(SQLConf.FILE_SOURCE_READ_PARTITION_COLUMNS_AS_NULLABLE)),
+          unresolvedCatalogRelation)
 
       case _ =>
         relation
