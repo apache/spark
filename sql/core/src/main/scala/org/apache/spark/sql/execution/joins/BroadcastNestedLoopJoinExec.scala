@@ -106,9 +106,11 @@ case class BroadcastNestedLoopJoinExec(
     }
   }
 
-  @transient private lazy val boundCondition = {
+  private def newBoundCondition(partitionIndex: Int): InternalRow => Boolean = {
     if (condition.isDefined) {
-      Predicate.create(condition.get, streamed.output ++ broadcast.output).eval _
+      val predicate = Predicate.create(condition.get, streamed.output ++ broadcast.output)
+      predicate.initialize(partitionIndex)
+      predicate.eval _
     } else {
       (r: InternalRow) => true
     }
@@ -118,9 +120,10 @@ case class BroadcastNestedLoopJoinExec(
    * The implementation for InnerJoin.
    */
   private def innerJoin(relation: Broadcast[Array[InternalRow]]): RDD[InternalRow] = {
-    streamed.execute().mapPartitionsInternal { streamedIter =>
+    streamed.execute().mapPartitionsWithIndexInternal { (partitionIndex, streamedIter) =>
       val buildRows = relation.value
       val joinedRow = new JoinedRow
+      val boundCondition = newBoundCondition(partitionIndex)
 
       streamedIter.flatMap { streamedRow =>
         val joinedRows = buildRows.iterator.map(r => joinedRow(streamedRow, r))
@@ -146,10 +149,11 @@ case class BroadcastNestedLoopJoinExec(
   private def outerJoin(
       relation: Broadcast[Array[InternalRow]],
       singleJoin: Boolean = false): RDD[InternalRow] = {
-    streamed.execute().mapPartitionsInternal { streamedIter =>
+    streamed.execute().mapPartitionsWithIndexInternal { (partitionIndex, streamedIter) =>
       val buildRows = relation.value
       val joinedRow = new JoinedRow
       val nulls = new GenericInternalRow(broadcast.output.size)
+      val boundCondition = newBoundCondition(partitionIndex)
 
       // Returns an iterator to avoid copy the rows.
       new Iterator[InternalRow] {
@@ -214,9 +218,10 @@ case class BroadcastNestedLoopJoinExec(
       exists: Boolean): RDD[InternalRow] = {
     buildSide match {
       case BuildRight =>
-        streamed.execute().mapPartitionsInternal { streamedIter =>
+        streamed.execute().mapPartitionsWithIndexInternal { (partitionIndex, streamedIter) =>
           val buildRows = relation.value
           val joinedRow = new JoinedRow
+          val boundCondition = newBoundCondition(partitionIndex)
 
           if (condition.isDefined) {
             streamedIter.filter(l =>
@@ -258,9 +263,10 @@ case class BroadcastNestedLoopJoinExec(
   private def existenceJoin(relation: Broadcast[Array[InternalRow]]): RDD[InternalRow] = {
     buildSide match {
       case BuildRight =>
-        streamed.execute().mapPartitionsInternal { streamedIter =>
+        streamed.execute().mapPartitionsWithIndexInternal { (partitionIndex, streamedIter) =>
           val buildRows = relation.value
           val joinedRow = new JoinedRow
+          val boundCondition = newBoundCondition(partitionIndex)
 
           if (condition.isDefined) {
             val resultRow = new GenericInternalRow(Array[Any](null))
@@ -320,10 +326,12 @@ case class BroadcastNestedLoopJoinExec(
         }
     }
 
-    val matchedStreamRows = streamRdd.mapPartitionsInternal { streamedIter =>
+    val matchedStreamRows = streamRdd.mapPartitionsWithIndexInternal {
+      (partitionIndex, streamedIter) =>
       val buildRows = relation.value
       val joinedRow = new JoinedRow
       val nulls = new GenericInternalRow(broadcast.output.size)
+      val boundCondition = newBoundCondition(partitionIndex)
 
       streamedIter.flatMap { streamedRow =>
         var i = 0
@@ -366,10 +374,12 @@ case class BroadcastNestedLoopJoinExec(
   private def getMatchedBroadcastRowsBitSetRDD(
       streamRdd: RDD[InternalRow],
       relation: Broadcast[Array[InternalRow]]): RDD[BitSet] = {
-    val matchedBuildRows = streamRdd.mapPartitionsInternal { streamedIter =>
+    val matchedBuildRows = streamRdd.mapPartitionsWithIndexInternal {
+      (partitionIndex, streamedIter) =>
       val buildRows = relation.value
       val matched = new BitSet(buildRows.length)
       val joinedRow = new JoinedRow
+      val boundCondition = newBoundCondition(partitionIndex)
 
       streamedIter.foreach { streamedRow =>
         var i = 0

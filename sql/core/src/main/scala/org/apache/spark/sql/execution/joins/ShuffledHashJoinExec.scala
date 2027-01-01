@@ -112,17 +112,23 @@ case class ShuffledHashJoinExec private (
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
     streamedPlan.execute().zipPartitions(buildPlan.execute()) { (streamIter, buildIter) =>
+      // a small hack to obtain the correct partition index
+      Iterator((streamIter, buildIter))
+    }.mapPartitionsWithIndex { (partitionIndex, zippedIter) =>
+      val (streamIter, buildIter) = zippedIter.next()
       // The closure captures this plan node anyway, so the builder is created in the task, as
       // `buildBoundKeys` and `ignoreDuplicatedKey` are transient.
       val hashed = createRelationBuilder(buildBoundKeys).build(buildIter)
       joinType match {
         case FullOuter => buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows,
-          isFullOuterJoin = true)
+          partitionIndex, isFullOuterJoin = true)
         case LeftOuter if buildSide.equals(BuildLeft) =>
-          buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
+          buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, partitionIndex,
+            isFullOuterJoin = false)
         case RightOuter if buildSide.equals(BuildRight) =>
-          buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
-        case _ => join(streamIter, hashed, numOutputRows)
+          buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, partitionIndex,
+            isFullOuterJoin = false)
+        case _ => join(streamIter, hashed, numOutputRows, partitionIndex)
       }
     }
   }
@@ -131,6 +137,7 @@ case class ShuffledHashJoinExec private (
       streamIter: Iterator[InternalRow],
       hashedRelation: HashedRelation,
       numOutputRows: SQLMetric,
+      partitionIndex: Int,
       isFullOuterJoin: Boolean): Iterator[InternalRow] = {
     val joinKeys = streamSideKeyGenerator()
     val joinRow = new JoinedRow
@@ -155,10 +162,10 @@ case class ShuffledHashJoinExec private (
 
     val iter = if (hashedRelation.keyIsUnique) {
       buildSideOrFullOuterJoinUniqueKey(streamIter, hashedRelation, joinKeys, joinRowWithStream,
-        joinRowWithBuild, streamNullJoinRowWithBuild, buildNullRow, isFullOuterJoin)
+        joinRowWithBuild, streamNullJoinRowWithBuild, buildNullRow, partitionIndex, isFullOuterJoin)
     } else {
       buildSideOrFullOuterJoinNonUniqueKey(streamIter, hashedRelation, joinKeys, joinRowWithStream,
-        joinRowWithBuild, streamNullJoinRowWithBuild, buildNullRow, isFullOuterJoin)
+        joinRowWithBuild, streamNullJoinRowWithBuild, buildNullRow, partitionIndex, isFullOuterJoin)
     }
 
     val resultProj = UnsafeProjection.create(output, output)
@@ -185,7 +192,9 @@ case class ShuffledHashJoinExec private (
       joinRowWithBuild: InternalRow => JoinedRow,
       streamNullJoinRowWithBuild: => InternalRow => JoinedRow,
       buildNullRow: GenericInternalRow,
+      partitionIndex: Int,
       isFullOuterJoin: Boolean): Iterator[InternalRow] = {
+    val boundCondition = newBoundCondition(partitionIndex)
     val matchedKeys = new BitSet(hashedRelation.maxNumKeysIndex)
     longMetric("buildDataSize") += matchedKeys.capacity / 8
 
@@ -258,7 +267,9 @@ case class ShuffledHashJoinExec private (
       joinRowWithBuild: InternalRow => JoinedRow,
       streamNullJoinRowWithBuild: => InternalRow => JoinedRow,
       buildNullRow: GenericInternalRow,
+      partitionIndex: Int,
       isFullOuterJoin: Boolean): Iterator[InternalRow] = {
+    val boundCondition = newBoundCondition(partitionIndex)
     val matchedRows = new OpenHashSet[Long]
     // At the end of the task, update the task's memory usage for this OpenHashSet that tracks
     // matched rows (its underlying bit-set plus data array).
