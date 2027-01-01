@@ -77,10 +77,14 @@ case class GenerateExec(
   lazy val boundGenerator: Generator = BindReferences.bindReference(generator, child.output)
 
   protected override def doExecute(): RDD[InternalRow] = {
-    // boundGenerator.terminate() should be triggered after all of the rows in the partition
+    // The terminate() of the generator should be triggered after all of the rows in the partition
     val numOutputRows = longMetric("numOutputRows")
     child.execute().mapPartitionsWithIndexInternal { (index, iter) =>
-      boundGenerator.foreach {
+      // A task can compute a partition more than once, for example for a cartesian product of an
+      // RDD with itself, so each computation gets its own copy of a generator with state.
+      val partitionGenerator =
+        boundGenerator.freshCopyIfContainsStatefulExpression().asInstanceOf[Generator]
+      partitionGenerator.foreach {
         case n: Nondeterministic => n.initialize(index)
         case _ =>
       }
@@ -102,26 +106,26 @@ case class GenerateExec(
         iter.flatMap { row =>
           // we should always set the left (required child output)
           joinedRow.withLeft(pruneChildForResult(row))
-          val outputRows = boundGenerator.eval(row)
+          val outputRows = partitionGenerator.eval(row)
           if (outer && outputRows.iterator.isEmpty) {
             joinedRow.withRight(generatorNullRow) :: Nil
           } else {
             outputRows.iterator.map(joinedRow.withRight)
           }
-        } ++ LazyIterator(() => boundGenerator.terminate()).map { row =>
+        } ++ LazyIterator(() => partitionGenerator.terminate()).map { row =>
           // we leave the left side as the last element of its child output
           // keep it the same as Hive does
           joinedRow.withRight(row)
         }
       } else {
         iter.flatMap { row =>
-          val outputRows = boundGenerator.eval(row)
+          val outputRows = partitionGenerator.eval(row)
           if (outer && outputRows.iterator.isEmpty) {
             Seq(generatorNullRow)
           } else {
             outputRows
           }
-        } ++ LazyIterator(() => boundGenerator.terminate())
+        } ++ LazyIterator(() => partitionGenerator.terminate())
       }
 
       // Convert the rows to unsafe rows.

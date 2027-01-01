@@ -2796,6 +2796,36 @@ class GapFillSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("GAP FILL gives its rows again when a task computes its partition twice") {
+    withSQLConf(
+        SQLConf.GAP_FILL_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false") {
+      // A cartesian product or a zip of an RDD with itself computes each partition twice in one
+      // task, and the two computations read the rows of the generator in turn.
+      val query = "SELECT * FROM VALUES (TIMESTAMP_NTZ '2026-01-01 00:00:00'), " +
+        "(TIMESTAMP_NTZ '2026-01-01 01:00:00') AS t(ts) " +
+        "GAP FILL (ORDER BY ts BIN WIDTH INTERVAL 15 MINUTES)"
+      // The modes of `codegenModes`, and a stage with whole-stage code generation where the
+      // generator is interpreted because its own code generation is off.
+      val modes = codegenModes :+ Seq(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.CODEGEN_FACTORY_MODE.key -> CodegenObjectFactoryMode.CODEGEN_ONLY.toString,
+        SQLConf.ENABLE_GAP_FILL_CODEGEN.key -> "false")
+      modes.foreach { mode =>
+        withSQLConf(mode: _*) {
+          val df = sql(query)
+          val inStage = mode.contains(SQLConf.ENABLE_GAP_FILL_CODEGEN.key -> "true")
+          assert(generatorInCodegenStage(df) == inStage, mode)
+          val rows = df.rdd
+          assert(rows.count() == 5, mode)
+          assert(rows.cartesian(rows).count() == 25, mode)
+          val pairs = rows.zip(rows).collect()
+          assert(pairs.length == 5, mode)
+          pairs.foreach { case (left, right) => assert(left == right, mode) }
+        }
+      }
+    }
+  }
+
   test("a value column that the GAP FILL input repeats compiles in whole-stage code generation") {
     withSQLConf(
         SQLConf.GAP_FILL_ENABLED.key -> "true",
