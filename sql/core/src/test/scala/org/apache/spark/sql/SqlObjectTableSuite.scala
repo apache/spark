@@ -498,6 +498,20 @@ trait SqlObjectTableSuiteBase extends QueryTest with SQLTestUtils {
               }
             }
         }
+        // `c3` and `s` are padded in a projection over the subquery, and `r` below the cast.
+        withTable("t", "u") {
+          sql("CREATE TABLE t (id INT, c5 CHAR(5), q OBJECT<a CHAR(5)>, p OBJECT<a CHAR(5)>) " +
+            "USING parquet")
+          sql("INSERT INTO t VALUES (1, 'x', object('a', 'x'), object('a', 'x'))")
+          sql("CREATE TABLE u (c3 CHAR(3), s OBJECT<a CHAR(3)>, r OBJECT<A CHAR(3)>) " +
+            "USING parquet")
+          sql("INSERT INTO u VALUES ('x', object('a', 'x'), object('A', 'x'))")
+          Seq("(c5, p) IN (SELECT c3, r FROM u)", "(p, c5) IN (SELECT r, c3 FROM u)",
+            "(q, p) IN (SELECT s, r FROM u)").foreach { condition =>
+            checkQuery(s"SELECT id FROM t WHERE $condition", Seq(Row(1)))
+            checkQuery(s"SELECT $condition FROM t", Seq(Row(true)))
+          }
+        }
       }
     }
   }
