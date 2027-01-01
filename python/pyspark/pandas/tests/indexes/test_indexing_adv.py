@@ -243,6 +243,29 @@ class IndexingAdvMixin:
         self.assert_eq(psdf[10], pdf[10])
         self.assert_eq(psdf[[10, 20]], pdf[[10, 20]])
 
+    def test_getitem_dataframe_mask(self):
+        # SPARK-63492: A DataFrame key masks individual cells and aligns by column label.
+        pdf, psdf = self.pdf, self.psdf
+        masked = psdf[psdf > 3]
+        expected = pdf[pdf > 3]
+        self.assert_eq(masked, expected)
+        self.assert_eq(masked["a"].sum(), expected["a"].sum())
+        self.assert_eq(psdf[psdf[["b"]] > 3], pdf[pdf[["b"]] > 3])
+
+        with self.assertRaises((ValueError, TypeError)) as error:
+            pdf[pdf]
+        with self.assertRaisesRegex(type(error.exception), "Boolean array expected"):
+            psdf[psdf]
+
+        pdf = pd.DataFrame(
+            {"size": pd.Categorical(["S", "M", "S"]), "qty": pd.array([1, 2, 3], dtype="Int64")}
+        )
+        psdf = ps.from_pandas(pdf)
+        self.assert_eq(
+            psdf[psdf.assign(size=psdf.qty > 1, qty=None)],
+            pdf[pdf.assign(size=pdf.qty > 1, qty=None)],
+        )
+
     def test_getitem_slice(self):
         pdf = pd.DataFrame(
             {
