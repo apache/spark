@@ -74,6 +74,16 @@ object TaskContext {
   protected[spark] def unset(): Unit = taskContext.remove()
 
   /**
+   * Returns whether the current thread is the thread executing the active task (and its
+   * completion listeners). Returns false when there is no active TaskContext.
+   */
+  private[spark] def isOnTaskThread: Boolean = taskContext.get() match {
+    case tc: TaskContextImpl => Thread.currentThread().getId == tc.taskThreadId
+    case btc: BarrierTaskContext => Thread.currentThread().getId == btc.taskThreadId
+    case _ => false
+  }
+
+  /**
    * An empty task context that does not represent an actual task.  This is only used in tests.
    */
   private[spark] def empty(): TaskContextImpl = {

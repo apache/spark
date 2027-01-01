@@ -21,9 +21,9 @@ import java.io.{ByteArrayInputStream, ByteArrayOutputStream, DataInputStream, Da
 import java.net.InetAddress
 import java.security.PrivilegedExceptionAction
 import java.text.DateFormat
-import java.util.{Date, Locale}
+import java.util.{Arrays, Date, Locale}
+import java.util.concurrent.atomic.AtomicReference
 
-import scala.collection.mutable
 import scala.collection.mutable.HashMap
 import scala.jdk.CollectionConverters._
 import scala.language.existentials
@@ -36,7 +36,7 @@ import org.apache.hadoop.security.{Credentials, UserGroupInformation}
 import org.apache.hadoop.security.token.{Token, TokenIdentifier}
 import org.apache.hadoop.security.token.delegation.AbstractDelegationTokenIdentifier
 
-import org.apache.spark.{ReadOnlySparkConf, SparkConf, SparkException}
+import org.apache.spark.{ReadOnlySparkConf, SparkConf, SparkException, TaskContext}
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.internal.config.BUFFER_SIZE
 import org.apache.spark.util.ArrayImplicits._
@@ -167,24 +167,97 @@ private[spark] class SparkHadoopUtil extends Logging {
    * return the bytes read on r since t.
    */
   private[spark] def getFSBytesReadOnThreadCallback(): () => Long = {
-    val f = () => FileSystem.getAllStatistics.asScala.map(_.getThreadStatistics.getBytesRead).sum
-    val baseline = (Thread.currentThread().getId, f())
+    val baselineThreadId = Thread.currentThread().getId
+    val initialStats = SparkHadoopUtil.refreshFileSystemStatistics()
+    val baselineBytesRead = SparkHadoopUtil.sumThreadBytesRead(initialStats)
+    // Only use the cached single-thread fast path when created on the task thread, which also
+    // runs the task completion listener with refreshFileSystemStatistics(). Helper threads
+    // (such as PipedRDD stdin writer or a writer behind a lazy CoalescedRDD) may stop early
+    // without a final update on that thread, so they use the locked path that refreshes
+    // statistics on every call.
+    val startsMultiThreaded = !TaskContext.isOnTaskThread
 
     /**
      * This function may be called in both spawned child threads and parent task thread (in
-     * PythonRDD), and Hadoop FileSystem uses thread local variables to track the statistics.
-     * So we need a map to track the bytes read from the child threads and parent thread,
-     * summing them together to get the bytes read of this task.
+     * PythonRDD), where Hadoop FileSystem tracks statistics in thread locals. On the single-thread
+     * task fast path, read from the shared monotonically updated FileSystem.Statistics snapshot
+     * and refresh on the first call and periodically thereafter to avoid
+     * FileSystem.getAllStatistics() lock contention. On the multi-threaded path, refresh on every
+     * call because a helper thread may stop early before EOF and its thread-local statistics for
+     * newly registered FileSystems cannot be read from the task thread at completion.
      */
     new (() => Long) {
-      private val bytesReadMap = new mutable.HashMap[Long, Long]()
+      private val lock = new Object
+      @volatile private var multiThreaded: Boolean = startsMultiThreaded
+      @volatile private var lastBaselineThreadBytes: Long = Long.MinValue
+      private var singleThreadCalls: Int = 0
+      private var threadIds: Array[Long] = _
+      private var threadBytes: Array[Long] = _
+      private var numThreads: Int = 0
+
+      private def readBytes(shouldRefresh: Boolean): Long = {
+        val currentStats = if (shouldRefresh) {
+          SparkHadoopUtil.refreshFileSystemStatistics()
+        } else {
+          SparkHadoopUtil.getCachedFileSystemStatistics()
+        }
+        SparkHadoopUtil.sumThreadBytesRead(currentStats)
+      }
+
+      private def recordAndSum(tid: Long, adjustedBytes: Long): Long = {
+        if (threadIds == null) {
+          threadIds = new Array[Long](4)
+          threadBytes = new Array[Long](4)
+        }
+        var found = false
+        var total = 0L
+        var i = 0
+        while (i < numThreads) {
+          if (threadIds(i) == tid) {
+            threadBytes(i) = adjustedBytes
+            found = true
+          }
+          total += threadBytes(i)
+          i += 1
+        }
+        if (!found) {
+          if (numThreads == threadIds.length) {
+            val newLen = threadIds.length * 2
+            threadIds = Arrays.copyOf(threadIds, newLen)
+            threadBytes = Arrays.copyOf(threadBytes, newLen)
+          }
+          threadIds(numThreads) = tid
+          threadBytes(numThreads) = adjustedBytes
+          numThreads += 1
+          total += adjustedBytes
+        }
+        total
+      }
 
       override def apply(): Long = {
-        bytesReadMap.synchronized {
-          bytesReadMap.put(Thread.currentThread().getId, f())
-          bytesReadMap.map { case (k, v) =>
-            v - (if (k == baseline._1) baseline._2 else 0)
-          }.sum
+        val tid = Thread.currentThread().getId
+        if (tid == baselineThreadId && !multiThreaded) {
+          singleThreadCalls += 1
+          val shouldRefresh = singleThreadCalls == 1 ||
+            (singleThreadCalls & SparkHadoopUtil.REFRESH_STATISTICS_INTERVAL_MASK) == 0
+          val bytes = readBytes(shouldRefresh)
+          lastBaselineThreadBytes = bytes
+          if (!multiThreaded) {
+            return bytes - baselineBytesRead
+          }
+        }
+
+        lock.synchronized {
+          if (!multiThreaded) {
+            multiThreaded = true
+            val prev = lastBaselineThreadBytes
+            if (prev != Long.MinValue) {
+              recordAndSum(baselineThreadId, prev - baselineBytesRead)
+            }
+          }
+          val bytes = readBytes(shouldRefresh = true)
+          val adjusted = if (tid == baselineThreadId) bytes - baselineBytesRead else bytes
+          recordAndSum(tid, adjusted)
         }
       }
     }
@@ -356,6 +429,14 @@ private[spark] object SparkHadoopUtil extends Logging {
    */
   private[spark] val UPDATE_INPUT_METRICS_INTERVAL_RECORDS = 1000
 
+  // Bitmask for periodically refreshing FileSystem.getAllStatistics() (every 4096 calls).
+  private final val REFRESH_STATISTICS_INTERVAL_MASK = 4095
+
+  private val EMPTY_STATISTICS = Array.empty[FileSystem.Statistics]
+
+  private val cachedFileSystemStats =
+    new AtomicReference[Array[FileSystem.Statistics]](EMPTY_STATISTICS)
+
   /**
    * Name of the file containing the gateway's Hadoop configuration, to be overlayed on top of the
    * cluster's Hadoop config. It is up to the Spark code launching the application to create
@@ -421,6 +502,35 @@ private[spark] object SparkHadoopUtil extends Logging {
   private[deploy] val SET_TO_DEFAULT_VALUES = "Set by Spark to default values"
 
   def get: SparkHadoopUtil = instance
+
+  /**
+   * Refreshes the monotonically growing cache of Hadoop FileSystem.Statistics.
+   * Callers invoke this at lifecycle boundaries (such as partition exhaustion or close) so any
+   * FileSystem class registered mid-task is included when the calling thread reads its final
+   * input metrics on the single-thread fast path.
+   */
+  private[spark] def refreshFileSystemStatistics(): Array[FileSystem.Statistics] = {
+    val fresh = FileSystem.getAllStatistics.toArray(EMPTY_STATISTICS)
+    var cur = cachedFileSystemStats.get()
+    while (fresh.length > cur.length && !cachedFileSystemStats.compareAndSet(cur, fresh)) {
+      cur = cachedFileSystemStats.get()
+    }
+    cachedFileSystemStats.get()
+  }
+
+  private def getCachedFileSystemStatistics(): Array[FileSystem.Statistics] = {
+    cachedFileSystemStats.get()
+  }
+
+  private def sumThreadBytesRead(stats: Array[FileSystem.Statistics]): Long = {
+    var sum = 0L
+    var i = 0
+    while (i < stats.length) {
+      sum += stats(i).getThreadStatistics.getBytesRead
+      i += 1
+    }
+    sum
+  }
 
   /**
    * Returns a Configuration object with Spark configuration applied on top. Unlike

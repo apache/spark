@@ -95,6 +95,9 @@ private class TaskState(customMetrics: Map[String, SQLMetric]) {
       inputMetrics.recordsRead - recordsReadAtLastBytesUpdate >=
         SparkHadoopUtil.UPDATE_INPUT_METRICS_INTERVAL_RECORDS
     if (shouldUpdateBytesRead) {
+      if (force) {
+        SparkHadoopUtil.refreshFileSystemStatistics()
+      }
       recordsReadAtLastBytesUpdate = inputMetrics.recordsRead
       inputMetrics.setBytesRead(startingBytesRead + getBytesRead())
     }
