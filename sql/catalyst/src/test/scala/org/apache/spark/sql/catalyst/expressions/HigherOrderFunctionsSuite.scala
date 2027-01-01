@@ -1093,7 +1093,7 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
   test("SPARK-60508: semanticEquals between higher-order functions capturing lambda variables") {
     val ys = Literal.create(Seq(1, 2, 3, 4, 5), ArrayType(IntegerType, containsNull = true))
     // Variables of an enclosing lambda function with the same data type and nullability, like
-    // `x1` and `x2` of `zipWith(xs1, xs2, (x1, x2) -> ...)`.
+    // `x1` and `x2` of `zip_with(xs1, xs2, (x1, x2) -> ...)`.
     val x1 = NamedLambdaVariable("x1", IntegerType, nullable = true)
     val x2 = NamedLambdaVariable("x2", IntegerType, nullable = true)
 
@@ -1276,6 +1276,12 @@ class HigherOrderFunctionsSuite extends SparkFunSuite with ExpressionEvalHelper 
     checkEvaluation(zipWith(array, array, (x, y) => x + y), Seq(null, 2))
   }
 
+  test("ZipWith codegen copies a result that the lambda function reuses") {
+    val array = Literal.create(Seq(1, 2, 3), ArrayType(IntegerType, containsNull = false))
+    checkEvaluation(zipWith(array, array, (x, y) => ReusedRowExpr(x + y)),
+      Seq(create_row(2), create_row(4), create_row(6)))
+  }
+
   test("ZipWith does not evaluate the right array when the left one is null") {
     val arrayType = ArrayType(IntegerType, containsNull = false)
     val left = BoundReference(0, arrayType, nullable = true)
@@ -1339,6 +1345,19 @@ case class CodegenFallbackExpr(child: Expression) extends UnaryExpression with C
   override lazy val resolved = child.resolved
   override def eval(input: InternalRow): Any = child.eval(input)
   override protected def withNewChildInternal(newChild: Expression): CodegenFallbackExpr =
+    copy(child = newChild)
+}
+
+/** Returns the value of `child` in a row that every evaluation reuses. */
+case class ReusedRowExpr(child: Expression) extends UnaryExpression with CodegenFallback {
+  private lazy val row = new GenericInternalRow(1)
+  override def nullable: Boolean = false
+  override def dataType: DataType = new StructType().add("value", child.dataType, child.nullable)
+  override def eval(input: InternalRow): Any = {
+    row.update(0, child.eval(input))
+    row
+  }
+  override protected def withNewChildInternal(newChild: Expression): ReusedRowExpr =
     copy(child = newChild)
 }
 
