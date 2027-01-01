@@ -942,8 +942,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       attrs
     } else {
       val typeWithTargetCharLength = rawTypes.map(_.get).reduce(typeWithWiderCharLength)
+      val trustNestedNotNull = trustsNestedNotNull(SQLConf.get)
       attrs.zip(rawTypes.map(_.get)).map { case (attr, rawType) =>
-        padCharToTargetLength(attr, rawType, typeWithTargetCharLength, alwaysPad).getOrElse(attr)
+        padCharToTargetLength(
+          attr, rawType, typeWithTargetCharLength, alwaysPad, trustNestedNotNull).getOrElse(attr)
       }
     }
   }
@@ -981,7 +983,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       expr: Expression,
       rawType: DataType,
       typeWithTargetCharLength: DataType,
-      alwaysPad: Boolean): Option[Expression] = {
+      alwaysPad: Boolean,
+      trustNestedNotNull: Boolean): Option[Expression] = {
     (rawType, typeWithTargetCharLength) match {
       case (c: CharType, t: CharType) if alwaysPad || t.length > c.length =>
         Some(createStringRPad(expr, Literal(t.length)))
@@ -990,9 +993,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
         assert(fields.length == targets.length)
         // The raw type does not record NOT NULL. The fields of the rebuilt struct are only
         // evaluated where `expr` is not NULL, so a field that its type declares NOT NULL is not
-        // NULL there.
+        // NULL there. This is only trusted while `trustNestedNotNull` holds: otherwise a write
+        // does not check a nested NOT NULL, so the field can be NULL.
         val knownNotNull = expr.dataType match {
-          case StructLike(fs) if fs.length == fields.length => fs.map(!_.nullable)
+          case StructLike(fs) if trustNestedNotNull && fs.length == fields.length =>
+            fs.map(!_.nullable)
           case _ => Array.fill(fields.length)(false)
         }
         var i = 0
@@ -1002,7 +1007,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           val field = fields(i)
           val fieldExpr = GetStructField(expr, i, Some(field.name))
           val padded = padCharToTargetLength(
-            fieldExpr, field.dataType, targets(i).dataType, alwaysPad)
+            fieldExpr, field.dataType, targets(i).dataType, alwaysPad, trustNestedNotNull)
           // Accumulate: any single field needing padding means the struct must be rebuilt,
           // otherwise the padding computed for earlier fields would be discarded.
           needPadding |= padded.isDefined
@@ -1025,13 +1030,13 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
       case (ArrayType(et, containsNull), ArrayType(target, _)) =>
         val elementType = replaceCharVarcharWithString(et)
-        // As above, the nullability comes from the type of `expr`.
+        // As above, the nullability comes from the type of `expr` if it is trusted.
         val param = expr.dataType match {
-          case ArrayType(inputType, inputContainsNull) =>
+          case ArrayType(inputType, inputContainsNull) if trustNestedNotNull =>
             NamedLambdaVariable("x", withNullabilityOf(elementType, inputType), inputContainsNull)
           case _ => NamedLambdaVariable("x", elementType, containsNull)
         }
-        padCharToTargetLength(param, et, target, alwaysPad).map { padded =>
+        padCharToTargetLength(param, et, target, alwaysPad, trustNestedNotNull).map { padded =>
           val func = LambdaFunction(padded, Seq(param))
           ArrayTransform(expr, func)
         }
