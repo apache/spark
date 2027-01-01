@@ -18,14 +18,20 @@ package org.apache.spark.sql.execution.streaming
 
 import java.io._
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.io.Source
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs._
+import org.scalatest.concurrent.Eventually._
+import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.io.CompressionCodec
 import org.apache.spark.sql.execution.streaming.checkpointing._
+import org.apache.spark.sql.execution.streaming.state.{RecordType, StateStoreChangelogReaderFactory}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -283,6 +289,121 @@ abstract class ChecksumCheckpointFileManagerSuite extends CheckpointFileManagerT
       assert(ex.getMessage.contains("numThreads must be a non-negative integer"))
     }
   }
+
+  // Writes a file through a manager over a tracking manager, and runs `f` with the tracking
+  // manager and the checksum manager.
+  private def withTrackedFile(numThreads: Int)(
+      f: (OpenTrackingCheckpointFileManager, ChecksumCheckpointFileManager, Path) => Unit): Unit = {
+    withTempHadoopPath { basePath =>
+      val tracking = new OpenTrackingCheckpointFileManager(createNoChecksumManager(basePath))
+      val fm = new ChecksumCheckpointFileManager(
+        tracking,
+        allowConcurrentDelete = true,
+        numThreads = numThreads,
+        skipCreationIfFileMissingChecksum = false)
+      val path = new Path(basePath, "testfile")
+      fm.createAtomic(path, overwriteIfPossible = false).writeContent(content).close()
+      try f(tracking, fm, path) finally fm.close()
+    }
+  }
+
+  // The streams are opened concurrently, and some of them after the caller got its error.
+  private def assertAllClosed(
+      tracking: OpenTrackingCheckpointFileManager, expectedOpened: Int): Unit = {
+    eventually(timeout(10.seconds)) {
+      assert(tracking.openedStreams.size == expectedOpened && tracking.allClosed,
+        s"opened streams: ${tracking.openedStreams.size}, all closed: ${tracking.allClosed}")
+    }
+  }
+
+  Seq(0, 4).foreach { numThreads =>
+    test(s"a file that fails to open does not leak the stream of its checksum file " +
+      s"(numThreads = $numThreads)") {
+      withTrackedFile(numThreads) { (tracking, fm, path) =>
+        tracking.failOpenOfMainFile = true
+        intercept[IOException] {
+          fm.open(path)
+        }
+        // Only the stream of the checksum file is opened, and nobody holds it after the failure.
+        assertAllClosed(tracking, expectedOpened = 1)
+      }
+    }
+
+    test(s"a checksum file that fails to open does not leak the stream of its main file " +
+      s"(numThreads = $numThreads)") {
+      withTrackedFile(numThreads) { (tracking, fm, path) =>
+        // Not a FileNotFoundException, which open treats as a file without a checksum.
+        tracking.failOpenOfChecksumFile = true
+        val e = intercept[IOException] {
+          fm.open(path)
+        }
+        assert(e.getMessage.contains("failed to open the checksum file"))
+        // Only the stream of the main file is opened, and nobody holds it after the failure.
+        assertAllClosed(tracking, expectedOpened = 1)
+      }
+    }
+  }
+
+  test("an open that is interrupted while it waits does not leak the streams of both files") {
+    withTrackedFile(numThreads = 4) { (tracking, fm, path) =>
+      // The main file opens only after the caller of `open` stopped waiting.
+      tracking.holdOpenOfMainFile = new CountDownLatch(1)
+      @volatile var error: Throwable = null
+      val caller = new Thread(() => {
+        try fm.open(path) catch { case t: Throwable => error = t }
+      })
+      caller.start()
+      assert(tracking.mainOpenEntered.await(10, TimeUnit.SECONDS))
+      caller.interrupt()
+      caller.join(10000)
+      assert(error.isInstanceOf[InterruptedException], s"error: $error")
+
+      tracking.holdOpenOfMainFile.countDown()
+      assertAllClosed(tracking, expectedOpened = 2)
+    }
+  }
+
+  private def writeChangelog(fm: CheckpointFileManager, file: Path, version: Int): Unit = {
+    val out = codec.compressedOutputStream(fm.createAtomic(file, overwriteIfPossible = false))
+    val dataOut = new DataOutputStream(out)
+    try {
+      dataOut.writeUTF(s"v$version")
+      // A version 3 changelog has the lineage in its second line, which this file leaves out.
+      if (version == 2) dataOut.writeByte(RecordType.getRecordTypeAsByte(RecordType.EOF_RECORD))
+      else dataOut.writeInt(-1)
+    } finally {
+      dataOut.close()
+    }
+  }
+
+  private val codec = CompressionCodec.createCodec(new SparkConf(), "lz4")
+
+  test("a changelog reader is constructed after the stream that reads its version is closed") {
+    withTrackedFile(numThreads = 4) { (tracking, fm, path) =>
+      val file = new Path(path.getParent, "1.changelog")
+      writeChangelog(fm, file, version = 2)
+      // The close of the stream that reads the version fails, as when the thread is interrupted.
+      tracking.failCloseOfFirstStream = true
+      intercept[IOException] {
+        new StateStoreChangelogReaderFactory(fm, file, codec).constructChangelogReader()
+      }
+      // The reader must not be created, as nobody would hold it and close its streams.
+      assertAllClosed(tracking, expectedOpened = 2)
+    }
+  }
+
+  test("a changelog reader that fails to read its header does not leak its streams") {
+    withTrackedFile(numThreads = 4) { (tracking, fm, path) =>
+      val file = new Path(path.getParent, "1.changelog")
+      writeChangelog(fm, file, version = 3)
+      // The version is v3, and the file has no lineage, so the constructor of the reader fails.
+      intercept[EOFException] {
+        new StateStoreChangelogReaderFactory(fm, file, codec).constructChangelogReader()
+      }
+      // The stream of the version and the streams of the reader, of the main and checksum files.
+      assertAllClosed(tracking, expectedOpened = 4)
+    }
+  }
 }
 
 class FileContextChecksumCheckpointFileManagerSuite extends ChecksumCheckpointFileManagerSuite {
@@ -295,4 +416,59 @@ class FileSystemChecksumCheckpointFileManagerSuite extends ChecksumCheckpointFil
   protected def createNoChecksumManager(path: Path): CheckpointFileManager = {
     new FileSystemBasedCheckpointFileManager(path, new Configuration())
   }
+}
+
+/**
+ * Delegates to another [[CheckpointFileManager]], records the streams that it opens, and can fail
+ * or hold the open of a main file, fail the open of a checksum file, and fail the close of the
+ * first stream that it opened.
+ */
+class OpenTrackingCheckpointFileManager(underlying: CheckpointFileManager)
+  extends CheckpointFileManager {
+
+  class TrackedStream(in: FSDataInputStream) extends FSDataInputStream(in) {
+    val closed = new AtomicBoolean(false)
+    override def close(): Unit = {
+      closed.set(true)
+      in.close()
+      if (failCloseOfFirstStream && (openedStreams.peek() eq this)) {
+        throw new IOException("failed to close the stream")
+      }
+    }
+  }
+
+  val openedStreams = new ConcurrentLinkedQueue[TrackedStream]()
+  val mainOpenEntered = new CountDownLatch(1)
+  @volatile var failOpenOfMainFile = false
+  @volatile var failOpenOfChecksumFile = false
+  @volatile var failCloseOfFirstStream = false
+  @volatile var holdOpenOfMainFile: CountDownLatch = null
+
+  def allClosed: Boolean = openedStreams.stream().allMatch(_.closed.get())
+
+  override def open(path: Path): FSDataInputStream = {
+    val isMainFile = !ChecksumCheckpointFileManager.isChecksumFile(path)
+    if (isMainFile) {
+      mainOpenEntered.countDown()
+      if (failOpenOfMainFile) throw new IOException("failed to open the main file")
+      Option(holdOpenOfMainFile).foreach(_.await())
+    } else if (failOpenOfChecksumFile) {
+      throw new IOException("failed to open the checksum file")
+    }
+    val stream = new TrackedStream(underlying.open(path))
+    openedStreams.add(stream)
+    stream
+  }
+
+  override def createAtomic(path: Path, overwriteIfPossible: Boolean)
+    : CheckpointFileManager.CancellableFSDataOutputStream =
+    underlying.createAtomic(path, overwriteIfPossible)
+  override def list(path: Path, filter: PathFilter): Array[FileStatus] =
+    underlying.list(path, filter)
+  override def mkdirs(path: Path): Unit = underlying.mkdirs(path)
+  override def exists(path: Path): Boolean = underlying.exists(path)
+  override def delete(path: Path): Unit = underlying.delete(path)
+  override def isLocal: Boolean = underlying.isLocal
+  override def createCheckpointDirectory(): Path = underlying.createCheckpointDirectory()
+  override def close(): Unit = underlying.close()
 }
