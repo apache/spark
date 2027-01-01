@@ -982,10 +982,13 @@ object SQLConf {
         "the partition metadata. TO_FILE and TRY_TO_FILE, which make a FILE value from a " +
         "path, look up the metadata of the file where they are evaluated. A sort or join key " +
         "looks up the file each time it is evaluated, including on the driver for broadcast " +
-        "build keys. While this flag is off, user functions named to_file or try_to_file " +
-        "resolve in place of these builtins. The planner treats the builtins as it treats a " +
-        "cast that reads a file, so they never look up a file " +
-        "while a query is planned. Enabling this flag does not guarantee full " +
+        "build keys. While this flag is off, user functions named to_file, try_to_file, " +
+        "create_file, copy_file or try_copy_file resolve in place of these builtins. The planner " +
+        "treats the read builtins as it treats a cast that reads a file, so they never look up " +
+        "a file while a query is planned. For functions that write files, range partitioning " +
+        "evaluates " +
+        "suitable writes after sampling and rejects other writes below a range shuffle before " +
+        "they run. Enabling this flag does not guarantee full " +
         "SQL support: casts and other operations may still fail until their respective features " +
         "are implemented.")
       .version("4.4.0")
@@ -1008,6 +1011,21 @@ object SQLConf {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .bytesConf(ByteUnit.BYTE)
       .createWithDefault(ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toLong)
+
+  val FILE_TYPE_RESTRICT_WRITE_FUNCTIONS_TO_DML =
+    buildConf("spark.sql.fileType.restrictWriteFunctionsToDml.enabled")
+      .internal()
+      .doc("When true, the functions that write a file, CREATE_FILE, COPY_FILE and " +
+        "TRY_COPY_FILE, run only in a statement that stores its result, such as INSERT or " +
+        "CREATE TABLE AS SELECT. MERGE allows them only in the values of a sole WHEN NOT " +
+        "MATCHED THEN INSERT clause. A SELECT, view definition or CACHE TABLE is not admitted. " +
+        "Streaming queries are admitted regardless of the sink. Replayed micro-batches and " +
+        "repeated actions on an uncached foreachBatch input can write a file again; the default " +
+        "mode fails if it already exists. When false, the functions run in any query.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
 
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
@@ -7498,10 +7516,10 @@ object SQLConf {
     buildConf("spark.sql.sqlStoredProcedure.enabled")
       .internal()
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
-      .doc("When true, CREATE PROCEDURE and DROP PROCEDURE are parsed into logical plans; " +
-        "CREATE PROCEDURE also requires spark.sql.scripting.enabled. Running either " +
-        "statement fails because executing the plans is not implemented yet. When false, " +
-        "both statements fail with an error that SQL stored procedures are not supported.")
+      .doc("When true, SQL stored procedures can be created and dropped with CREATE PROCEDURE " +
+        "and DROP PROCEDURE; CREATE PROCEDURE also requires spark.sql.scripting.enabled. " +
+        "Calling SQL stored procedures is not implemented yet. When false, both statements " +
+        "fail with an error that SQL stored procedures are not supported.")
       .version("4.5.0")
       .booleanConf
       .createWithDefault(false)
@@ -9033,6 +9051,18 @@ object SQLConf {
       .doc("When true, DATETIMEOFFSET is mapped to StringType; otherwise, it is mapped to " +
         "TimestampType.")
       .version("4.0.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val LEGACY_MSSQLSERVER_BOOLEAN_IN_PUSHDOWN_ENABLED =
+    buildConf("spark.sql.legacy.mssqlserver.booleanInPushdown.enabled")
+      .internal()
+      .doc("When true, for tables read through a JDBC catalog, boolean literals in IN are " +
+        "pushed down to MsSqlServer as (1 = 1) and (1 = 0), which it rejects, and the filters " +
+        "that hold an IN with a predicate operand and that Spark otherwise evaluates are pushed " +
+        "down again. Otherwise, boolean literals in IN are pushed down as 1 and 0.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
       .createWithDefault(false)
 
@@ -12177,6 +12207,9 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
 
   def legacyMsSqlServerDatetimeOffsetMappingEnabled: Boolean =
     getConf(LEGACY_MSSQLSERVER_DATETIMEOFFSET_MAPPING_ENABLED)
+
+  def legacyMsSqlServerBooleanInPushdownEnabled: Boolean =
+    getConf(LEGACY_MSSQLSERVER_BOOLEAN_IN_PUSHDOWN_ENABLED)
 
   def legacyMySqlBitArrayMappingEnabled: Boolean =
     getConf(LEGACY_MYSQL_BIT_ARRAY_MAPPING_ENABLED)
