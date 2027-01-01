@@ -3287,7 +3287,7 @@ Apart from these, the following properties are also available, and may be useful
   <td>
     (Experimental) If set to "true", allow Spark to automatically kill the executors
     when they are excluded on fetch failure or excluded for the entire application,
-    as controlled by spark.killExcludedExecutors.application.*. Note that, when an entire node is added
+    as controlled by spark.excludeOnFailure.application.*. Note that, when an entire node is added
     excluded, all of the executors on that node will be killed.
   </td>
   <td>2.2.0</td>
@@ -3774,7 +3774,7 @@ They are typically set via the config file and command-line options with `--conf
 <tr>
   <td><code>spark.connect.grpc.arrow.maxBatchSize</code></td>
   <td>
-    4m
+    128m
   </td>
   <td>When using Apache Arrow, limit the maximum size of one arrow batch that can be sent from server side to client side. Currently, we conservatively use 70% of it because the size is not accurate but estimated.</td>
   <td>3.4.0</td>
