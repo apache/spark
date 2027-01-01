@@ -1,0 +1,136 @@
+================================================================================================
+a filter of an OR of 8 predicates
+================================================================================================
+
+largest method of the stages: 872 bytes split as needed, 394 bytes split always, 872 bytes not split
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1021-aws
+Intel(R) Xeon(R) 6975P-C
+a filter of an OR of 8 predicates:        Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                      38             40           1         26.2          38.2       1.0X
+not split                                            22             25           3         44.9          22.3       1.7X
+not split again                                      22             22           1         45.9          21.8       1.8X
+split as needed again                                17             20           3         57.1          17.5       2.2X
+split always                                         18             19           1         56.1          17.8       2.1X
+whole stage codegen off                              30             33           3         33.9          29.5       1.3X
+
+
+================================================================================================
+a filter of an OR of 64 predicates
+================================================================================================
+
+largest method of the stages: 5072 bytes split as needed, 333 bytes split always, 5072 bytes not split
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1021-aws
+Intel(R) Xeon(R) 6975P-C
+a filter of an OR of 64 predicates:       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                      32             35           2         31.6          31.6       1.0X
+not split                                            30             31           0         33.1          30.2       1.0X
+not split again                                      29             34           6         34.9          28.6       1.1X
+split as needed again                                31             43          15         31.9          31.4       1.0X
+split always                                         29             30           2         34.8          28.7       1.1X
+whole stage codegen off                              42             49           9         23.9          41.8       0.8X
+
+
+================================================================================================
+a filter of an OR of 300 predicates
+================================================================================================
+
+largest method of the stages: 333 bytes split as needed, 333 bytes split always, 22772 bytes not split
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1021-aws
+Intel(R) Xeon(R) 6975P-C
+a filter of an OR of 300 predicates:      Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+------------------------------------------------------------------------------------------------------------------------
+split as needed                                     109            113           4          9.2         109.2       1.0X
+not split                                          6399           6402           4          0.2        6398.7       0.0X
+not split again                                    6392           6400           6          0.2        6392.2       0.0X
+split as needed again                               105            113           9          9.5         105.3       1.0X
+split always                                         82             85           3         12.2          81.7       1.3X
+whole stage codegen off                              84             85           1         12.0          83.5       1.3X
+
+
+================================================================================================
+a filter of a left-deep OR of 150 predicates
+================================================================================================
+
+largest method of the stages: 410 bytes split as needed, 410 bytes split always, 12272 bytes not split
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1021-aws
+Intel(R) Xeon(R) 6975P-C
+a filter of a left-deep OR of 150 predicates:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+----------------------------------------------------------------------------------------------------------------------------
+split as needed                                         145            147           5          6.9         144.6       1.0X
+not split                                              3415           3426           7          0.3        3415.0       0.0X
+not split again                                        3415           3425           8          0.3        3414.7       0.0X
+split as needed again                                   158            162           8          6.3         157.8       0.9X
+split always                                             70             79           7         14.2          70.2       2.1X
+whole stage codegen off                                  69             72           4         14.6          68.7       2.1X
+
+
+================================================================================================
+a projection of a left-deep sum of 64 terms
+================================================================================================
+
+largest method of the stages: 2305 bytes split as needed, 280 bytes split always, 2305 bytes not split
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1021-aws
+Intel(R) Xeon(R) 6975P-C
+a projection of a left-deep sum of 64 terms:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+---------------------------------------------------------------------------------------------------------------------------
+split as needed                                        109            111           2          9.2         108.9       1.0X
+not split                                              112            114           2          8.9         112.4       1.0X
+not split again                                        106            109           3          9.4         106.0       1.0X
+split as needed again                                  107            108           1          9.3         107.4       1.0X
+split always                                           143            144           1          7.0         142.7       0.8X
+whole stage codegen off                                236            239           3          4.2         236.3       0.5X
+
+
+================================================================================================
+a projection of a left-deep sum of 150 terms
+================================================================================================
+
+largest method of the stages: 6455 bytes split as needed, 280 bytes split always, 6455 bytes not split
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1021-aws
+Intel(R) Xeon(R) 6975P-C
+a projection of a left-deep sum of 150 terms:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+----------------------------------------------------------------------------------------------------------------------------
+split as needed                                         356            357           2          2.8         356.1       1.0X
+not split                                               345            355          15          2.9         344.6       1.0X
+not split again                                         344            347           3          2.9         344.4       1.0X
+split as needed again                                   356            357           2          2.8         355.6       1.0X
+split always                                            389            393           3          2.6         389.2       0.9X
+whole stage codegen off                                 626            628           3          1.6         625.8       0.6X
+
+
+================================================================================================
+an OR of 64 predicates in a keyed aggregate
+================================================================================================
+
+largest method of the stages: 4839 bytes split as needed, 280 bytes split always, 4839 bytes not split
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1021-aws
+Intel(R) Xeon(R) 6975P-C
+an OR of 64 predicates in a keyed aggregate:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+---------------------------------------------------------------------------------------------------------------------------
+split as needed                                         52             54           1         19.2          52.1       1.0X
+not split                                               48             53           3         20.7          48.4       1.1X
+not split again                                         49             52           2         20.4          48.9       1.1X
+split as needed again                                   49             52           3         20.2          49.4       1.1X
+split always                                            47             51           4         21.4          46.8       1.1X
+whole stage codegen off                                200            202           2          5.0         200.1       0.3X
+
+
+================================================================================================
+an OR of 300 predicates in a keyed aggregate
+================================================================================================
+
+largest method of the stages: 280 bytes split as needed, 280 bytes split always, 22067 bytes not split
+OpenJDK 64-Bit Server VM 21.0.13.1+2-LTS on Linux 7.0.0-1021-aws
+Intel(R) Xeon(R) 6975P-C
+an OR of 300 predicates in a keyed aggregate:  Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
+----------------------------------------------------------------------------------------------------------------------------
+split as needed                                         125            132          10          8.0         125.0       1.0X
+not split                                              6318           6344          19          0.2        6317.8       0.0X
+not split again                                        6309           6330          14          0.2        6309.4       0.0X
+split as needed again                                   125            142          14          8.0         125.0       1.0X
+split always                                             93             94           2         10.7          93.0       1.3X
+whole stage codegen off                                1184           1185           1          0.8        1184.3       0.1X
+
+
