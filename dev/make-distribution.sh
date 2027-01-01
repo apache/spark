@@ -215,13 +215,18 @@ mkdir -p "$DISTDIR/jars"
 echo "Spark $VERSION$GITREVSTRING built for Hadoop $SPARK_HADOOP_VERSION" > "$DISTDIR/RELEASE"
 echo "Build flags: $@" >> "$DISTDIR/RELEASE"
 
+# SPARK-53327: Use the modified ResourceImpl.class in spark-catalyst which is compatible with
+# Java 25. This changes the jar in the assembly itself, because the pip package below takes its
+# jars from there.
+for f in "$SPARK_HOME"/assembly/target/scala*/jars/datasketches-memory-3.0.2.jar; do
+  if [ -f "$f" ]; then
+    # The exit code 12 says that an earlier run has deleted the class already
+    zip -d "$f" org/apache/datasketches/memory/internal/ResourceImpl.class || [ $? -eq 12 ]
+  fi
+done
+
 # Copy jars
 cp -r "$SPARK_HOME"/assembly/target/scala*/jars/* "$DISTDIR/jars/"
-
-# SPARK-53327: Use the modified ResourceImpl.class in spark-catalyst which is compatible with Java 25
-if [ -f "$DISTDIR"/jars/datasketches-memory-3.0.2.jar ]; then
-  zip -d "$DISTDIR"/jars/datasketches-memory-3.0.2.jar org/apache/datasketches/memory/internal/ResourceImpl.class
-fi
 
 # Copy the C header that the libraries of native data sources implement
 mkdir -p "$DISTDIR/include"
