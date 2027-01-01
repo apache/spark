@@ -354,9 +354,10 @@ class BinBySuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  // Master gives the right result here: its RemoveRedundantAliases removes the aliases of the
-  // copies, so the two inputs differ. The test guards against a fix that keeps those aliases.
-  // The renamed case below is the one that is wrong on master.
+  // Before BIN BY listed its output columns, this case already gave the right result:
+  // RemoveRedundantAliases removes the aliases of the copies, so the two inputs differ. The test
+  // guards against a fix that keeps those aliases. The renamed case below is the one that gave a
+  // wrong result then.
   test("BIN BY over two copies of a column does not reuse the exchange of a new column") {
     withSQLConf(
         SQLConf.BIN_BY_ENABLED.key -> "true",
@@ -494,7 +495,7 @@ class BinBySuite extends QueryTest with SharedSparkSession {
   }
 
   test("BIN BY scales a hidden DISTRIBUTE column that it does not output") {
-    withEachAnalyzer { singlePass =>
+    withEachAnalyzer { _ =>
       withSQLConf(
           SQLConf.BIN_BY_ENABLED.key -> "true",
           SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
@@ -508,16 +509,48 @@ class BinBySuite extends QueryTest with SharedSparkSession {
             |JOIN VALUES (4.0D) AS b(v) USING (v)
             |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
             |  DISTRIBUTE UNIFORM (b.v))""".stripMargin)
-        // The fixed-point analyzer gives BIN BY no output column for the scaled column. The
-        // single-pass analyzer keeps one, and both give the same rows.
-        if (!singlePass) {
-          val binBy = df.queryExecution.analyzed.collectFirst { case b: BinBy => b }.get
-          val scaledId = binBy.scaledDistributeColumns.head.exprId
-          assert(!binBy.outputColumns.exists(_.exprId == scaledId))
-        }
+        // Neither analyzer gives BIN BY an output column for the scaled column, and both give the
+        // same rows.
+        val binBy = df.queryExecution.analyzed.collectFirst { case b: BinBy => b }.get
+        val scaledId = binBy.scaledDistributeColumns.head.exprId
+        assert(!binBy.outputColumns.exists(_.exprId == scaledId))
         assert(df.collect().toSeq == Seq(
           Row(4.0, 100.0, tsAt("2024-01-01 00:00:00"), 0.5),
           Row(4.0, 100.0, tsAt("2024-01-01 00:05:00"), 0.5)))
+      }
+    }
+  }
+
+  test("BIN BY over a USING join gets the same plan from both analyzers") {
+    // The single-pass analyzer adds the hidden right key `b.v` of the USING join to the child of
+    // BIN BY. It must drop it again, or dual run fails with a plan comparison mismatch.
+    Seq("value", "b.v").foreach { distributeColumn =>
+      withClue(s"DISTRIBUTE UNIFORM ($distributeColumn): ") {
+        withSQLConf(
+            SQLConf.BIN_BY_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true") {
+          val df = sql(
+            s"""SELECT v, value, bin_start, bin_distribute_ratio
+              |FROM VALUES
+              |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D, 4.0D)
+              |  AS a(ts_start, ts_end, value, v)
+              |JOIN VALUES (4.0D) AS b(v) USING (v)
+              |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
+              |  DISTRIBUTE UNIFORM ($distributeColumn))""".stripMargin)
+          val expected = if (distributeColumn == "value") {
+            Seq(
+              Row(4.0, 50.0, tsAt("2024-01-01 00:00:00"), 0.5),
+              Row(4.0, 50.0, tsAt("2024-01-01 00:05:00"), 0.5))
+          } else {
+            Seq(
+              Row(4.0, 100.0, tsAt("2024-01-01 00:00:00"), 0.5),
+              Row(4.0, 100.0, tsAt("2024-01-01 00:05:00"), 0.5))
+          }
+          assert(df.collect().toSeq == expected)
+        }
       }
     }
   }

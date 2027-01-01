@@ -2204,8 +2204,8 @@ case class BinBy(
 
   // Each scaled entry of `outputColumns` has the ExprId of a scaled column and reads its
   // DISTRIBUTE column. `doCanonicalize` keeps this true. A scaled column can have no entry: the
-  // fixed-point analyzer does not output a hidden DISTRIBUTE column of the child, such as the
-  // right key of a USING join.
+  // analyzer does not output a hidden DISTRIBUTE column of the child, such as the right key of a
+  // USING join.
   assert({
       val inputs = scaledDistributeColumns.map(_.exprId).zip(distributeColumns.map(_.exprId)).toMap
       outputColumns.forall {

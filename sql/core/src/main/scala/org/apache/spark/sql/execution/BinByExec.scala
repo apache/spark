@@ -22,7 +22,7 @@ import java.time.{ZoneId, ZoneOffset}
 import org.apache.spark.SparkException
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, BindReferences, BoundReference, Cast, Expression, GenericInternalRow, JoinedRow, Literal, Multiply, NamedExpression, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSeq, AttributeSet, BindReferences, BoundReference, Cast, Expression, GenericInternalRow, JoinedRow, Literal, Multiply, NamedExpression, UnsafeProjection}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, JavaCode}
 import org.apache.spark.sql.catalyst.plans.logical.{BinBy, BinByScaledColumn}
 import org.apache.spark.sql.catalyst.util.{DateTimeUtils, MathUtils, TimestampFormatter}
@@ -305,8 +305,10 @@ case class BinByExec(
             s"${child.output.mkString("[", ", ", "]")}")
     }
 
-  private def bind(column: Expression): Expression =
-    BindReferences.bindReference(column, child.output)
+  // Callers build `input` once per projection, so binding every column is one pass over the
+  // child output.
+  private def bind(column: Expression, input: AttributeSeq): Expression =
+    BindReferences.bindReference(column, input)
 
   /**
    * Output projection over `JoinedRow(childRow, appendedRow)`: DISTRIBUTE columns scaled by the
@@ -319,12 +321,13 @@ case class BinByExec(
     // bin_distribute_ratio is the last appended column.
     val ratioRef = BoundReference(childLen + numAppended - 1, DoubleType, ratioNullable)
 
+    val input: AttributeSeq = child.output
     val forwarded = outputColumns.map {
       case Alias(BinByScaledColumn(column), _) =>
         // Cast to double, multiply, narrow back. These expressions bind at execution time, so the
         // analyzer's operand coercion never runs; a bare Multiply(FloatType, DoubleType) fails.
-        Cast(Multiply(Cast(bind(column), DoubleType), ratioRef), column.dataType)
-      case column => bind(column)
+        Cast(Multiply(Cast(bind(column, input), DoubleType), ratioRef), column.dataType)
+      case column => bind(column, input)
     }
 
     val appendedRefs = appendedAttributes.zipWithIndex.map { case (attr, i) =>
@@ -339,9 +342,10 @@ case class BinByExec(
    * bin), other columns passed through.
    */
   private def buildNullRangeExpressions(): Seq[Expression] = {
+    val input: AttributeSeq = child.output
     val forwarded = outputColumns.map {
       case Alias(BinByScaledColumn(column), _) => Literal.create(null, column.dataType)
-      case column => bind(column)
+      case column => bind(column, input)
     }
     val nullAppended = appendedAttributes.map { attr =>
       Literal.create(null, attr.dataType)
