@@ -2481,6 +2481,11 @@
           "A range window frame cannot be used in an unordered window specification."
         ]
       },
+      "SCALAR_WRITEBACK_ARG_NOT_VARIABLE" : {
+        "message" : [
+          "The <paramIndex> parameter <paramName> is declared as scalar OUT or INOUT and requires a variable as the argument so output values can be written back. Received <inputSql>."
+        ]
+      },
       "SEQUENCE_WRONG_INPUT_TYPES" : {
         "message" : [
           "<functionName> uses the wrong parameter type. The parameter type must conform to:",
@@ -8938,6 +8943,12 @@
     ],
     "sqlState" : "42K0I"
   },
+  "SQL_PROCEDURE_PARAMETER_NOT_NULL" : {
+    "message" : [
+      "SQL procedure <procedureName> parameter <parameterName> is NOT NULL and cannot be assigned NULL."
+    ],
+    "sqlState" : "23502"
+  },
   "SQL_SCRIPT_IN_EXECUTE_IMMEDIATE" : {
     "message" : [
       "SQL Scripts in EXECUTE IMMEDIATE commands are not allowed. Please ensure that the SQL query provided (<sqlString>) is not SQL Script. Make sure the sql_string is a well-formed SQL statement and does not contain BEGIN and END."
@@ -11689,6 +11700,12 @@
   "UNSUPPORTED_PROCEDURE_CATALOG" : {
     "message" : [
       "CREATE and DROP PROCEDURE are only supported in the session catalog; <catalog> is not the session catalog."
+    ],
+    "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_PROCEDURE_SHOW_CREATE" : {
+    "message" : [
+      "SHOW CREATE PROCEDURE is only supported for user-defined stored procedures."
     ],
     "sqlState" : "0A000"
   },

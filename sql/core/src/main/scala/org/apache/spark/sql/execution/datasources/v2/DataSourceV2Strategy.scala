@@ -23,8 +23,10 @@ import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.EXPR
 import org.apache.spark.sql.catalyst.analysis.{
+  BoundProcedureReference,
   NamedRelation,
   ResolvedBoundProcedure,
+  ResolvedBoundSQLProcedure,
   ResolvedIdentifier,
   ResolvedNamespace,
   ResolvedPartitionSpec,
@@ -51,9 +53,9 @@ import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTru
 import org.apache.spark.sql.connector.read.{LocalScan, SupportsReportStatistics}
 import org.apache.spark.sql.connector.read.streaming.{ContinuousStream, MicroBatchStream, SupportsRealTimeMode}
 import org.apache.spark.sql.connector.write.{V1Write, Write}
-import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
+import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors, SqlScriptingErrors}
 import org.apache.spark.sql.execution.{FilterExec, InSubqueryExec, LocalTableScanExec, ProjectExec, RowDataSourceScanExec, ScalarSubquery => ExecScalarSubquery, SparkPlan, SparkStrategy => Strategy}
-import org.apache.spark.sql.execution.command.{CommandUtils, MetricViewHelper}
+import org.apache.spark.sql.execution.command.{CommandUtils, MetricViewHelper, SQLStoredProcedure}
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, LogicalRelationWithTable, PushableColumnAndNestedColumn, StorageFilterPlanning}
 import org.apache.spark.sql.execution.streaming.continuous.{WriteToContinuousDataSource, WriteToContinuousDataSourceExec}
 import org.apache.spark.sql.execution.streaming.runtime.StreamingV2ScanPushDown
@@ -1054,17 +1056,32 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
         systemScope,
         pattern) :: Nil
 
-    case c @ Call(ResolvedBoundProcedure(catalog, ident, procedure), args, _) if c.execute =>
+    case c @ Call(ResolvedBoundProcedure(catalog, ident, procedure), args, _, _) if c.execute =>
       CallExec.checkFoldable(procedure, args)
       val name = V2TableUtil.toQualifiedName(catalog, ident)
       CallExec(name, procedure, args, new CallExecutionResult) :: Nil
+
+    // A SQL procedure runs as a `CallExec` too, which passes its arguments wrapped. The legacy
+    // config `spark.sql.legacy.runCallDuringAnalysis` runs it during analysis instead.
+    case c @ Call(bound: ResolvedBoundSQLProcedure, args, _, targets) if c.execute =>
+      if (!SQLConf.get.getConf(SQLConf.SQL_SCRIPTING_ENABLED)) {
+        throw SqlScriptingErrors.sqlScriptingNotEnabled(c.origin)
+      }
+      val procedure = SQLStoredProcedure.fromStoredProcedure(bound.procedure)
+      if (args.size != targets.size) {
+        throw SparkException.internalError("Missing scalar writeback targets for SQL procedure")
+      }
+      CallExec.checkFoldable(
+        bound.procedureName, bound.parameters, args, skipOutParameters = true)
+      val name = V2TableUtil.toQualifiedName(bound.catalog, bound.ident)
+      CallExec(name, procedure, args, new CallExecutionResult, targets) :: Nil
 
     // An optimizer rule such as `ExtractPythonUDFs` can put an operator under a `Call` to evaluate
     // an argument, which then reads that operator's output and does not fold. Invoking the
     // procedure would ignore the operator, so such a `Call` cannot run even if its arguments fold.
     case c: Call if c.execute =>
-      c.procedure.collectFirst { case ResolvedBoundProcedure(_, _, procedure) => procedure }
-        .foreach(CallExec.checkFoldable(_, c.args))
+      c.procedure.collectFirst { case bound: BoundProcedureReference => bound }
+        .foreach(bound => CallExec.checkFoldable(bound.procedureName, bound.parameters, c.args))
       throw SparkException.internalError("Unexpected plan for optimized CALL statement")
 
     case c: Call =>

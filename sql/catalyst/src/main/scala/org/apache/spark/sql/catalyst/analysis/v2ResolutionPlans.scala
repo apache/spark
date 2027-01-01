@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.catalog.CatalogTable
+import org.apache.spark.sql.catalyst.catalog.{CatalogTable, StoredProcedure}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Attribute, LeafExpression, Unevaluable}
 import org.apache.spark.sql.catalyst.plans.logical.{LeafNode, Statistics}
@@ -30,7 +30,7 @@ import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, I
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.connector.catalog.TableChange.ColumnPosition
 import org.apache.spark.sql.connector.catalog.functions.UnboundFunction
-import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, Procedure}
+import org.apache.spark.sql.connector.catalog.procedures.{BoundProcedure, Procedure, ProcedureParameter}
 import org.apache.spark.sql.types.{DataType, StructField}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
@@ -234,6 +234,45 @@ case class ResolvedProcedure(
     ident: Identifier,
     procedure: Procedure) extends ProcedureReference
 
+/** A resolved session-catalog SQL procedure, with the definition loaded by the resolution. */
+case class ResolvedSQLProcedure(
+    catalog: CatalogPlugin,
+    ident: Identifier,
+    procedure: StoredProcedure) extends LeafNodeWithoutStats {
+  override def output: Seq[Attribute] = Nil
+
+  override def simpleString(maxFields: Int): String =
+    s"ResolvedSQLProcedure $catalog, $ident"
+}
+
+/**
+ * A procedure that `BindProcedures` has bound to the arguments of a CALL: a procedure of a
+ * connector ([[ResolvedBoundProcedure]]) or a SQL procedure ([[ResolvedBoundSQLProcedure]]). The
+ * rules for the arguments of a CALL that do not depend on the kind of procedure use these members.
+ */
+sealed trait BoundProcedureReference extends LeafNodeWithoutStats {
+  def ident: Identifier
+
+  /** The name of the procedure that the errors of the CALL report. */
+  def procedureName: String
+
+  def parameters: Seq[ProcedureParameter]
+
+  override def output: Seq[Attribute] = Nil
+}
+
+/** A SQL procedure whose CALL arguments have been bound to its parameters. */
+case class ResolvedBoundSQLProcedure(
+    catalog: CatalogPlugin,
+    ident: Identifier,
+    procedure: StoredProcedure,
+    parameters: Seq[ProcedureParameter]) extends BoundProcedureReference {
+  override def procedureName: String = procedure.ident.funcName
+
+  override def simpleString(maxFields: Int): String =
+    s"ResolvedBoundSQLProcedure ${catalog.name}.${ident}"
+}
+
 /**
  * A procedure that `BindProcedures` has bound to the arguments of a CALL, or accepted as already
  * bound, with the arguments rearranged to match its parameters. It is a separate node from
@@ -243,7 +282,10 @@ case class ResolvedProcedure(
 case class ResolvedBoundProcedure(
     catalog: ProcedureCatalog,
     ident: Identifier,
-    procedure: BoundProcedure) extends ProcedureReference
+    procedure: BoundProcedure) extends ProcedureReference with BoundProcedureReference {
+  override def procedureName: String = procedure.name
+  override def parameters: Seq[ProcedureParameter] = procedure.parameters.toSeq
+}
 
 /**
  * A plan containing a resolved persistent view.

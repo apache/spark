@@ -18,20 +18,29 @@
 package org.apache.spark.sql.execution.command
 
 import org.apache.spark.{SparkConf, SparkException}
-import org.apache.spark.sql.{AnalysisException, QueryTest}
+import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.{CurrentUserContext, FunctionIdentifier}
-import org.apache.spark.sql.catalyst.catalog.{LanguageSQL, StoredProcedureArg}
+import org.apache.spark.sql.catalyst.analysis.ResolvedSQLProcedure
+import org.apache.spark.sql.catalyst.catalog.{CatalogFunction, LanguageSQL, StoredProcedure, StoredProcedureArg, StoredProcedureDefinition}
 import org.apache.spark.sql.connector.catalog.InMemoryTableCatalog
+import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
 import org.apache.spark.sql.exceptions.SqlScriptingException
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.Utils
 
 class SQLStoredProcedureSuite extends QueryTest with SharedSparkSession {
+  // The subclasses of the suite run it with a CALL that runs during analysis, as the legacy
+  // config `spark.sql.legacy.runCallDuringAnalysis` does.
+  protected def runCallDuringAnalysis: Boolean = false
+
   override protected def sparkConf: SparkConf = super.sparkConf
+    .set(SQLConf.LEGACY_RUN_CALL_DURING_ANALYSIS.key, runCallDuringAnalysis.toString)
     .set(StaticSQLConf.CATALOG_IMPLEMENTATION, "in-memory")
     .set(SQLConf.SQL_SCRIPTING_ENABLED.key, "true")
     .set(SQLConf.SQL_STORED_PROCEDURE_ENABLED.key, "true")
+    .set(SQLConf.PATH_ENABLED.key, "false")
+    .set(SQLConf.LEGACY_NON_IDENTIFIER_OUTPUT_CATALOG_NAME.key, "false")
 
   private val ident = FunctionIdentifier("ddl_proc", Some("default"))
 
@@ -56,6 +65,38 @@ class SQLStoredProcedureSuite extends QueryTest with SharedSparkSession {
         FunctionIdentifier("off_proc", Some("default"))))
     } finally {
       sql("DROP PROCEDURE IF EXISTS off_proc")
+    }
+  }
+
+  test("not null IN parameters reject null arguments before executing the body") {
+    sql("DECLARE VARIABLE null_test INT DEFAULT 0")
+    sql("CREATE PROCEDURE ddl_proc(a INT NOT NULL) " +
+      "BEGIN SET session.null_test = 1; END")
+    try {
+      val error = intercept[SparkException] { sql("CALL ddl_proc(NULL)") }
+      assert(error.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      assert(error.getMessageParameters.get("parameterName") == "a")
+      assert(error.getMessageParameters.get("procedureName") == "ddl_proc")
+      val nestedError = intercept[SparkException] { sql("BEGIN CALL ddl_proc(NULL); END") }
+      assert(nestedError.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      assert(nestedError.getMessageParameters.get("procedureName") == "ddl_proc")
+      checkAnswer(sql("SELECT session.null_test"), Row(0))
+      sql("CALL ddl_proc(2)")
+      checkAnswer(sql("SELECT session.null_test"), Row(1))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS null_test")
+    }
+  }
+
+  test("not null IN parameters reject null assignments in the body") {
+    sql("CREATE PROCEDURE ddl_proc(a INT NOT NULL) BEGIN SET a = NULL; END")
+    try {
+      val error = intercept[SparkException] { sql("CALL ddl_proc(1)") }
+      assert(error.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      assert(error.getMessageParameters.get("parameterName") == "a")
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
     }
   }
 
@@ -138,6 +179,182 @@ class SQLStoredProcedureSuite extends QueryTest with SharedSparkSession {
       sql("DROP PROCEDURE IF EXISTS ddl_proc")
     } finally {
       sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("EXIT handler in a called procedure leaves its body on every loop iteration") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      sql("DECLARE VARIABLE handler_count INT DEFAULT 0")
+      try {
+        sql("""CREATE PROCEDURE ddl_proc()
+          |BEGIN
+          |  DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+          |    SET session.handler_count = session.handler_count + 1;
+          |  SELECT 1 / 0;
+          |  SET session.handler_count = session.handler_count + 100;
+          |END""".stripMargin)
+        sql("""BEGIN
+          |  FOR r AS (SELECT * FROM VALUES (1), (2) t(x)) DO
+          |    CALL ddl_proc();
+          |  END FOR;
+          |END""".stripMargin)
+        checkAnswer(sql("SELECT session.handler_count"), Row(2))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS ddl_proc")
+        sql("DROP TEMPORARY VARIABLE IF EXISTS handler_count")
+      }
+    }
+  }
+
+  test("procedure result names use aliases and written variable names") {
+    sql("DECLARE VARIABLE result_name_session INT DEFAULT 2")
+    try {
+      val outside = sql("SELECT session.result_name_session + 1").schema.fieldNames.head
+      assert(outside.toLowerCase(java.util.Locale.ROOT).contains("variablereference("))
+      val identifierName =
+        sql("SELECT IDENTIFIER('session.result_name_session')").schema.fieldNames.head
+      assert(identifierName.toLowerCase(java.util.Locale.ROOT).startsWith("variablereference("))
+      val cases = Seq(
+        ("p", "p", 1),
+        ("p + 1 AS result", "result", 2),
+        ("local_name", "local_name", 3),
+        ("session.result_name_session + 1 AS result", "result", 3))
+      cases.foreach { case (expression, name, value) =>
+        sql(s"""CREATE OR REPLACE PROCEDURE ddl_proc(p INT)
+          |BEGIN
+          |  DECLARE local_name INT DEFAULT 3;
+          |  SELECT $expression;
+          |END""".stripMargin)
+        val result = sql("CALL ddl_proc(1)")
+        assert(result.schema.fieldNames.toSeq == Seq(name))
+        checkAnswer(result, Row(value))
+      }
+      assert(sql("SELECT session.result_name_session + 1").schema.fieldNames.head == outside)
+      assert(sql("SELECT IDENTIFIER('session.result_name_session')").schema.fieldNames.head ==
+        identifierName)
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS result_name_session")
+    }
+  }
+
+  test("aliased procedure result columns have stable names") {
+    try {
+      sql("CREATE PROCEDURE ddl_proc(a INT) BEGIN SELECT a + 1 AS result; END")
+      val first = sql("CALL ddl_proc(1)").schema
+      val second = sql("CALL ddl_proc(2)").schema
+      assert(first == second)
+      assert(first.fieldNames.toSeq == Seq("result"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("procedure result names do not expose session variable values") {
+    sql("DECLARE VARIABLE result_var INT DEFAULT 1")
+    try {
+      sql("CREATE PROCEDURE ddl_proc() BEGIN SELECT result_var + 1 AS result; END")
+      val first = sql("CALL ddl_proc()").schema
+      sql("SET VAR result_var = 2")
+      val second = sql("CALL ddl_proc()").schema
+      assert(first == second)
+      assert(first.fieldNames.toSeq == Seq("result"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS result_var")
+    }
+  }
+
+  test("catalog procedure parameters retain OUT and INOUT modes") {
+    try {
+      sql("CREATE PROCEDURE ddl_proc(IN a INT, OUT b INT, INOUT c INT) " +
+        "BEGIN SET b = a; SET c = c + 1; END")
+      val parameters = spark.sessionState.catalog.getProcedure(ident).inputParameters
+      assert(parameters.map(_.mode()).toSeq == Seq(Mode.IN, Mode.OUT, Mode.INOUT))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("NOT NULL OUT parameters start null and validate before writeback") {
+    def createProcedure(mode: String, body: String): Unit = {
+      sql(s"CREATE PROCEDURE ddl_proc($mode a INT NOT NULL) $body")
+    }
+    sql("DECLARE VARIABLE output_target INT DEFAULT 7")
+    try {
+      createProcedure("OUT", "BEGIN SET a = 9; END")
+      sql("CALL ddl_proc(session.output_target)")
+      checkAnswer(sql("SELECT session.output_target"), Row(9))
+      sql("DROP PROCEDURE ddl_proc")
+
+      createProcedure("OUT", "BEGIN END")
+      val unsetError = intercept[SparkException] {
+        sql("CALL ddl_proc(session.output_target)")
+      }
+      assert(unsetError.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      checkAnswer(sql("SELECT session.output_target"), Row(9))
+      sql("DROP PROCEDURE ddl_proc")
+
+      createProcedure("OUT", "BEGIN SET a = NULL; END")
+      val assignmentError = intercept[SparkException] {
+        sql("CALL ddl_proc(session.output_target)")
+      }
+      assert(assignmentError.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      checkAnswer(sql("SELECT session.output_target"), Row(9))
+      sql("DROP PROCEDURE ddl_proc")
+
+      createProcedure("INOUT", "BEGIN SET a = NULL; END")
+      val inoutError = intercept[SparkException] {
+        sql("CALL ddl_proc(session.output_target)")
+      }
+      assert(inoutError.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      checkAnswer(sql("SELECT session.output_target"), Row(9))
+      sql("SET VAR output_target = NULL")
+      val inputError = intercept[SparkException] {
+        sql("CALL ddl_proc(session.output_target)")
+      }
+      assert(inputError.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      checkAnswer(sql("SELECT session.output_target"), Row(null))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS output_target")
+    }
+  }
+
+  test("NOT NULL output parameters are validated before any writeback") {
+    sql("CREATE PROCEDURE ddl_proc(OUT a INT, OUT b INT NOT NULL) " +
+      "BEGIN SET a = 42; END")
+    sql("DECLARE VARIABLE first_target INT DEFAULT 7")
+    sql("DECLARE VARIABLE second_target INT DEFAULT 8")
+    try {
+      val error = intercept[SparkException] {
+        sql("CALL ddl_proc(session.first_target, session.second_target)")
+      }
+      assert(error.getCondition == "SQL_PROCEDURE_PARAMETER_NOT_NULL")
+      checkAnswer(sql("SELECT first_target, second_target"), Row(7, 8))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS first_target")
+      sql("DROP TEMPORARY VARIABLE IF EXISTS second_target")
+    }
+  }
+
+  test("a handler in a called procedure resolves a shadowing local before the parameter") {
+    sql(
+      """CREATE PROCEDURE proc_shadow(IN x INT) BEGIN
+        |  DECLARE x INT DEFAULT 10;
+        |  BEGIN
+        |    DECLARE EXIT HANDLER FOR DIVIDE_BY_ZERO
+        |      SELECT x AS local_x, proc_shadow.x AS param_x;
+        |    SELECT 1 / 0;
+        |  END;
+        |END""".stripMargin)
+    try {
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        checkAnswer(sql("CALL proc_shadow(4)"), Row(10, 4))
+      }
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS proc_shadow")
     }
   }
 
@@ -443,6 +660,198 @@ class SQLStoredProcedureSuite extends QueryTest with SharedSparkSession {
       assert(spark.sessionState.catalog.procedureExists(ident))
     } finally {
       sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("SHOW and DESCRIBE procedures from the session catalog") {
+    val catalog = spark.sessionState.catalog
+    val procedure = StoredProcedureDefinition(ident, None, "BEGIN END", Some("comment"),
+      Some(false), Map("sqlConfig.spark.sql.ansi.enabled" -> "true"),
+      owner = Some("owner"), createTimeMs = 0L)
+    catalog.createProcedure(procedure, ignoreIfExists = false)
+    try {
+      for (statement <- Seq("SHOW PROCEDURES", "SHOW PROCEDURES IN default",
+          "SHOW PROCEDURES FROM spark_catalog.default")) {
+        checkAnswer(sql(statement),
+          Seq(Row("spark_catalog", Seq("default"), "default", "ddl_proc")))
+      }
+      val simple = sql("DESCRIBE PROCEDURE spark_catalog.default.ddl_proc")
+        .collect().map(_.getString(0)).toSeq
+      assert(simple == Seq("Procedure:  spark_catalog.default.ddl_proc", "Parameters: ()"))
+      val extended = sql("DESCRIBE PROCEDURE EXTENDED ddl_proc")
+        .collect().map(_.getString(0)).toSeq
+      assert(extended.exists(_.contains("Comment:       comment")))
+      assert(extended.exists(_.contains("Deterministic: false")))
+      assert(extended.exists(_.contains("Data Access:   MODIFIES SQL DATA")))
+      assert(extended.exists(_.contains("Security Type: INVOKER")))
+      assert(!extended.exists(_.contains("Configs:")))
+      assert(extended.exists(_.contains("Owner:         owner")))
+      assert(extended.exists(_.contains("Body:          BEGIN END")))
+      assert(extended.exists(_.contains("Language:      SQL")))
+    } finally {
+      catalog.dropProcedure(ident, ignoreIfNotExists = true)
+    }
+  }
+
+  test("SHOW PROCEDURES lists names even if a catalog record is corrupt") {
+    val catalog = spark.sessionState.catalog
+    val corrupt = FunctionIdentifier("corrupt_proc", Some("default"))
+    catalog.externalCatalog.createFunction(
+      "default", CatalogFunction(corrupt, StoredProcedure.CLASS_NAME, Seq.empty))
+    try {
+      sql("CREATE PROCEDURE ddl_proc() BEGIN SELECT 1; END")
+      assert(intercept[AnalysisException] {
+        catalog.getProcedure(corrupt)
+      }.getCondition == "CORRUPTED_CATALOG_PROCEDURE")
+      checkAnswer(sql("SHOW PROCEDURES IN default"), Seq(
+        Row("spark_catalog", Seq("default"), "default", "corrupt_proc"),
+        Row("spark_catalog", Seq("default"), "default", "ddl_proc")))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+      catalog.externalCatalog.dropFunction("default", "corrupt_proc")
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE round trips names, modes, defaults and comments") {
+    try {
+      sql("""CREATE PROCEDURE ddl_proc(INOUT `my param` INT NOT NULL,
+        |  OUT `col.with.dots` STRING NOT NULL,
+        |  `default value` INT DEFAULT 2 COMMENT 'argument')
+        |  LANGUAGE SQL SQL SECURITY INVOKER COMMENT 'procedure' NOT DETERMINISTIC
+        |  AS BEGIN SELECT 1; END""".stripMargin)
+      val ddl = sql("SHOW CREATE PROCEDURE spark_catalog.default.ddl_proc")
+        .collect().head.getString(0)
+      assert(ddl.contains("CREATE PROCEDURE `spark_catalog`.`default`.`ddl_proc`"))
+      assert(ddl.contains("INOUT `my param` INT NOT NULL"))
+      assert(ddl.contains("OUT `col.with.dots` STRING COLLATE UTF8_BINARY NOT NULL"))
+      assert(ddl.contains("IN `default value` INT DEFAULT 2 COMMENT 'argument'"))
+      assert(ddl.contains("COMMENT 'procedure'"))
+      assert(ddl.contains("NOT DETERMINISTIC"))
+      assert(ddl.contains("SQL SECURITY INVOKER"))
+      val plain = sql("DESCRIBE PROCEDURE ddl_proc").collect().map(_.getString(0)).mkString("\n")
+      val extended = sql("DESCRIBE PROCEDURE EXTENDED ddl_proc")
+        .collect().map(_.getString(0)).mkString("\n")
+      assert(plain.contains("INT NOT NULL") && plain.contains("STRING NOT NULL"))
+      assert(extended.contains("INT NOT NULL") && extended.contains("STRING NOT NULL"))
+      assert(!plain.contains("DEFAULT 2") && !plain.contains("argument"))
+      assert(extended.contains("DEFAULT 2") && extended.contains("argument"))
+      sql("DROP PROCEDURE ddl_proc")
+      sql(ddl)
+      assert(sql("SHOW CREATE PROCEDURE ddl_proc").collect().head.getString(0) == ddl)
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS ddl_proc")
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE keeps the default collation and the collation of the parameters") {
+    withSQLConf(SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+      try {
+        sql("CREATE PROCEDURE collated_proc(x STRING) DEFAULT COLLATION UTF8_LCASE " +
+          "BEGIN SELECT 1; END")
+        val ddl = sql("SHOW CREATE PROCEDURE collated_proc").collect().head.getString(0)
+        assert(ddl.contains("DEFAULT COLLATION UTF8_LCASE"))
+        assert(ddl.contains("IN x STRING COLLATE UTF8_LCASE"))
+        sql("DROP PROCEDURE collated_proc")
+        sql(ddl)
+        assert(sql("SHOW CREATE PROCEDURE collated_proc").collect().head.getString(0) == ddl)
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS collated_proc")
+      }
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE shows the binary collation of parameters without a default") {
+    withSQLConf(
+        SQLConf.OBJECT_LEVEL_COLLATIONS_ENABLED.key -> "true",
+        SQLConf.SCHEMA_LEVEL_COLLATIONS_ENABLED.key -> "true") {
+      try {
+        sql("CREATE SCHEMA show_create_schema")
+        sql("CREATE PROCEDURE show_create_schema.plain_proc(x STRING) BEGIN SELECT 1; END")
+        val ddl = sql("SHOW CREATE PROCEDURE show_create_schema.plain_proc")
+          .collect().head.getString(0)
+        assert(ddl.contains("IN x STRING COLLATE UTF8_BINARY"))
+        // The binary collation of the body is written out too.
+        assert(ddl.contains("DEFAULT COLLATION UTF8_BINARY"))
+        // A schema default that is set later does not change the parameter after a replay.
+        sql("DROP PROCEDURE show_create_schema.plain_proc")
+        sql("ALTER SCHEMA show_create_schema DEFAULT COLLATION UTF8_LCASE")
+        sql(ddl)
+        val replayed = sql("SHOW CREATE PROCEDURE show_create_schema.plain_proc")
+          .collect().head.getString(0)
+        assert(replayed.contains("IN x STRING COLLATE UTF8_BINARY"))
+        assert(replayed.contains("DEFAULT COLLATION UTF8_BINARY"))
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS show_create_schema.plain_proc")
+        sql("DROP SCHEMA IF EXISTS show_create_schema CASCADE")
+      }
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE quotes parameter names that are reserved keywords") {
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "true",
+        SQLConf.ENFORCE_RESERVED_KEYWORDS.key -> "true") {
+      try {
+        sql("CREATE PROCEDURE reserved_proc(IN `select` INT, OUT `plain` INT) BEGIN SELECT 1; END")
+        val ddl = sql("SHOW CREATE PROCEDURE reserved_proc").collect().head.getString(0)
+        assert(ddl.contains("IN `select` INT"))
+        assert(ddl.contains("OUT plain INT"))
+        sql("DROP PROCEDURE reserved_proc")
+        sql(ddl)
+        assert(sql("SHOW CREATE PROCEDURE reserved_proc").collect().head.getString(0) == ddl)
+      } finally {
+        sql("DROP PROCEDURE IF EXISTS reserved_proc")
+      }
+    }
+  }
+
+  test("resolution carries the definition of a SQL procedure") {
+    try {
+      sql("CREATE PROCEDURE carried_proc() BEGIN SELECT 1; END")
+      val plan = sql("DESCRIBE PROCEDURE carried_proc").queryExecution.analyzed
+      val resolved = plan.collectFirst { case r: ResolvedSQLProcedure => r }
+      assert(resolved.map(_.procedure.codeLiteral).contains("BEGIN SELECT 1; END"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS carried_proc")
+    }
+  }
+
+  test("DESCRIBE and SHOW CREATE reject nonexistent procedures") {
+    for (statement <- Seq("DESCRIBE PROCEDURE missing_proc",
+        "DESCRIBE PROCEDURE EXTENDED missing_proc", "SHOW CREATE PROCEDURE missing_proc")) {
+      assert(intercept[AnalysisException] {
+        sql(statement)
+      }.getCondition == "UNRESOLVED_ROUTINE")
+    }
+  }
+
+  test("SHOW CREATE PROCEDURE escapes comments and handles no parameters") {
+    val catalog = spark.sessionState.catalog
+    val procedure = StoredProcedureDefinition(ident, None, "BEGIN END", Some("it's \\ tricky"),
+      None, Map.empty)
+    catalog.createProcedure(procedure, ignoreIfExists = false)
+    try {
+      val ddl = sql("SHOW CREATE PROCEDURE ddl_proc").collect().head.getString(0)
+      assert(ddl.contains("`ddl_proc`()"))
+      catalog.dropProcedure(ident, ignoreIfNotExists = false)
+      sql(ddl)
+      assert(catalog.getProcedure(ident).comment == procedure.comment)
+      assert(sql("SHOW CREATE PROCEDURE ddl_proc").collect().head.getString(0) == ddl)
+    } finally {
+      catalog.dropProcedure(ident, ignoreIfNotExists = true)
+    }
+  }
+
+  test("SHOW PROCEDURES is scoped to the requested database") {
+    sql("CREATE SCHEMA procedure_listing")
+    try {
+      sql("CREATE PROCEDURE procedure_listing.ddl_proc() BEGIN END")
+      checkAnswer(sql("SHOW PROCEDURES IN default"), Nil)
+      checkAnswer(sql("SHOW PROCEDURES FROM procedure_listing"),
+        Row("spark_catalog", Seq("procedure_listing"), "procedure_listing", "ddl_proc"))
+    } finally {
+      sql("DROP PROCEDURE IF EXISTS procedure_listing.ddl_proc")
+      sql("DROP SCHEMA procedure_listing")
     }
   }
 

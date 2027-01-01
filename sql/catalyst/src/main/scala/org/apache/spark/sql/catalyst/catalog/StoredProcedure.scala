@@ -23,8 +23,10 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction.{mapper, propertiesToFunctionResources, INDEX_LENGTH}
-import org.apache.spark.sql.connector.catalog.procedures.Procedure
+import org.apache.spark.sql.connector.catalog.DefaultValue
+import org.apache.spark.sql.connector.catalog.procedures.{Procedure, ProcedureParameter}
 import org.apache.spark.sql.connector.catalog.procedures.ProcedureParameter.Mode
+import org.apache.spark.sql.internal.connector.ProcedureParameterImpl
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
 
 /** A SQL stored procedure definition. */
@@ -48,6 +50,12 @@ trait StoredProcedure extends Procedure {
   def getCreateTime: Date = new Date(createTimeMs)
   def getSQLConfigs: Map[String, String] = UserDefinedFunction.propertiesToSQLConfigs(properties)
   def toCatalogFunction: CatalogFunction = StoredProcedure.toCatalogFunction(this)
+
+  def inputParameters: Seq[ProcedureParameter] = inputParam.toSeq.flatMap(_.fields).map { field =>
+    val StoredProcedureArg(name, dataType, _, mode, default, comment) = field
+    ProcedureParameterImpl(mode.getOrElse(ProcedureParameter.Mode.IN), name, dataType,
+      default.map(new DefaultValue(_)).orNull, comment.orNull)
+  }
 }
 
 /** The catalog representation of a SQL procedure; execution is supplied by the SQL layer. */
