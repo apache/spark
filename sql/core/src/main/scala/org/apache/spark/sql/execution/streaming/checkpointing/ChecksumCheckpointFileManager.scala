@@ -256,26 +256,21 @@ class ChecksumCheckpointFileManager(
         // waiting thread was interrupted, or because one of the two files could not be opened.
         // Neither future is cancelled, so close every stream that either future opens, at once if
         // that future is done and otherwise when it completes, or the stream leaks.
-        closeOnceOpened(mainInputStreamFuture.map(Seq(_))(ExecutionContext.parasitic), path)
-        closeOnceOpened(
-          checksumInputStreamFuture.map(_.toSeq)(ExecutionContext.parasitic), getChecksumPath(path))
+        mainInputStreamFuture.foreach(closeAbandoned(_, path))(ExecutionContext.parasitic)
+        checksumInputStreamFuture.foreach(
+          _.foreach(closeAbandoned(_, getChecksumPath(path))))(ExecutionContext.parasitic)
         throw t
     }
   }
 
-  /**
-   * Closes the streams that `future` opens, when it completes, as nobody else holds them.
-   * `file` is the file that the future opens, for the log.
-   */
-  private def closeOnceOpened(future: Future[Seq[Closeable]], file: Path): Unit = {
-    future.foreach(_.foreach { stream =>
-      try {
-        stream.close()
-      } catch {
-        case NonFatal(e) => logWarning(log"Failed to close the stream of ${MDC(PATH, file)}, " +
-          log"which was opened while the enclosing open of the file failed", e)
-      }
-    })(ExecutionContext.parasitic)
+  /** Closes a stream that nobody holds, as its open did not finish in time, and logs a failure. */
+  private def closeAbandoned(stream: Closeable, file: Path): Unit = {
+    try {
+      stream.close()
+    } catch {
+      case NonFatal(e) => logWarning(log"Failed to close the stream of ${MDC(PATH, file)}, " +
+        log"which was opened while the enclosing open of the file failed", e)
+    }
   }
 
   override def exists(path: Path): Boolean = underlyingFileMgr.exists(path)
