@@ -126,121 +126,46 @@ public class JavaStrLen implements UnboundFunction {
   public static class JavaStrLenNoImpl extends JavaStrLenBase {
   }
 
-  // inherit produceResult or the magic method from the superclass
+  // inherit produceResult, from one or two levels above
   public static class JavaStrLenInheritedDefault extends JavaStrLenDefault {
-  }
-
-  public static class JavaStrLenInheritedMagic extends JavaStrLenMagic {
-  }
-
-  public static class JavaStrLenInheritedStaticMagic extends JavaStrLenStaticMagic {
   }
 
   public static class JavaStrLenInheritedTwice extends JavaStrLenInheritedDefault {
   }
 
-  // The superclasses below declare a magic method that Spark cannot call, and inherit
-  // produceResult from JavaStrLenDefault, which Spark calls instead. Their subclasses declare
-  // nothing, so the magic method is skipped by the check of its superclass, not by a method the
-  // subclass declares.
-
-  // a magic method that is not public
-  public abstract static class JavaStrLenProtectedMagicBase extends JavaStrLenDefault {
-    protected int invoke(UTF8String str) {
-      return str.toString().length() + 100;
-    }
-  }
-
-  public static class JavaStrLenInheritedProtectedMagic extends JavaStrLenProtectedMagicBase {
-  }
-
-  // implements produceResult itself, which takes precedence over the magic method it inherits;
-  // unlike that method, it returns -1 for a null argument
-  public static class JavaStrLenOwnDefaultOverInheritedMagic extends JavaStrLenMagic {
-    @Override
-    public Integer produceResult(InternalRow input) {
-      if (input.isNullAt(0)) {
-        return -1;
-      }
-      String str = input.getString(0);
-      return str.length();
-    }
-  }
-
-  // a public static magic method in a superclass that is not public; javac adds no bridge for a
-  // static method to a public subclass
-  private abstract static class JavaStrLenPrivateStaticMagicBase extends JavaStrLenDefault {
-    public static int invoke(UTF8String str) {
-      return str.toString().length() + 100;
-    }
-  }
-
-  public static class JavaStrLenInheritedPrivateStaticMagic
-      extends JavaStrLenPrivateStaticMagicBase {
-  }
-
-  abstract static class JavaStrLenPackageStaticMagicBase extends JavaStrLenDefault {
-    public static int invoke(UTF8String str) {
-      return str.toString().length() + 100;
-    }
-  }
-
-  public static class JavaStrLenInheritedPackageStaticMagic
-      extends JavaStrLenPackageStaticMagicBase {
-  }
-
-  // produceResult in a superclass that is not public, below a public superclass with a magic
-  // method: Spark calls produceResult through ScalarFunction, so it counts, and it comes first.
-  // It is final, so javac adds the public subclass no bridge for it.
-  public abstract static class JavaStrLenMagicPlus100 extends JavaStrLenBase {
-    public int invoke(UTF8String str) {
-      return str.toString().length() + 100;
-    }
-  }
-
-  abstract static class JavaStrLenPackageDefaultOverMagic extends JavaStrLenMagicPlus100 {
+  // inherits produceResult from a superclass that is not public. It is final, so javac does not
+  // add a bridge for it to the public subclass.
+  abstract static class JavaStrLenPackageDefault extends JavaStrLenBase {
     @Override
     public final Integer produceResult(InternalRow input) {
       return input.getString(0).length();
     }
   }
 
-  public static class JavaStrLenInheritedPackageDefault
-      extends JavaStrLenPackageDefaultOverMagic {
+  public static class JavaStrLenInheritedPackageDefault extends JavaStrLenPackageDefault {
   }
 
-  // a static magic method in a superclass that is not public hides the one in the public
-  // superclass above it, as in Java, so Spark calls neither
-  public abstract static class JavaStrLenStaticMagicPlus100 extends JavaStrLenBase {
-    public static int invoke(UTF8String str) {
-      return str.toString().length() + 100;
-    }
-  }
-
-  abstract static class JavaStrLenPackageStaticMagicOverride
-      extends JavaStrLenStaticMagicPlus100 {
-    public static int invoke(UTF8String str) {
-      return str.toString().length();
-    }
-  }
-
-  public static class JavaStrLenHiddenStaticMagic extends JavaStrLenPackageStaticMagicOverride {
-  }
-
-  // a final instance magic method in a superclass that is not public, so javac adds no bridge for
-  // it: Spark calls the method of the public superclass above it, which runs this override
-  abstract static class JavaStrLenPackageFinalMagic extends JavaStrLenMagicPlus100 {
+  // implements produceResult itself and inherits a magic method, which would fail on a null
+  // argument
+  public static class JavaStrLenOwnDefaultOverInheritedMagic extends JavaStrLenMagic {
     @Override
-    public final int invoke(UTF8String str) {
-      return str.toString().length();
+    public Integer produceResult(InternalRow input) {
+      return input.isNullAt(0) ? -1 : input.getString(0).length();
     }
   }
 
-  public static class JavaStrLenInheritedPackageFinalMagic extends JavaStrLenPackageFinalMagic {
+  // inherit a magic method, with or without produceResult
+  public static class JavaStrLenInheritedMagic extends JavaStrLenMagic {
   }
 
-  // a public superclass with a static magic method and no produceResult, for a Scala object
-  public abstract static class JavaStrLenStaticMagicBase implements ScalarFunction<Integer> {
+  public static class JavaStrLenInheritedStaticMagic extends JavaStrLenStaticMagic {
+  }
+
+  public static class JavaStrLenInheritedBoth extends JavaStrLenBoth {
+  }
+
+  // inherit a produceResult that returns a type parameter, with or without a magic method above it
+  private abstract static class JavaStrLenGenericBase<R> implements ScalarFunction<R> {
     @Override
     public DataType[] inputTypes() {
       return new DataType[] { DataTypes.StringType };
@@ -255,31 +180,34 @@ public class JavaStrLen implements UnboundFunction {
     public String name() {
       return "strlen";
     }
-
-    public static int invoke(UTF8String str) {
-      return str.toString().length();
-    }
   }
 
-  // a function whose own class is not public, whose own methods count all the same
-  private static class JavaStrLenPrivateDefault extends JavaStrLenBase {
+  public abstract static class JavaStrLenGenericDefault<R> extends JavaStrLenGenericBase<R> {
     @Override
-    public Integer produceResult(InternalRow input) {
-      String str = input.getString(0);
-      return str.length();
+    @SuppressWarnings("unchecked")
+    public R produceResult(InternalRow input) {
+      return (R) Integer.valueOf(input.getString(0).length());
     }
   }
 
-  public static ScalarFunction<Integer> privateDefault() {
-    return new JavaStrLenPrivateDefault();
+  public static class JavaStrLenInheritedGenericDefault extends JavaStrLenGenericDefault<Integer> {
   }
 
-  // a function whose own class is not public, which inherits the magic method of a public class
-  private static class JavaStrLenPrivateInheritedMagic extends JavaStrLenMagic {
+  public abstract static class JavaStrLenGenericMagic<R> extends JavaStrLenGenericBase<R> {
+    public int invoke(UTF8String str) {
+      return str.toString().length() + 100;
+    }
   }
 
-  public static ScalarFunction<Integer> privateInheritedMagic() {
-    return new JavaStrLenPrivateInheritedMagic();
+  public abstract static class JavaStrLenGenericBoth<R> extends JavaStrLenGenericMagic<R> {
+    @Override
+    @SuppressWarnings("unchecked")
+    public R produceResult(InternalRow input) {
+      return (R) Integer.valueOf(input.isNullAt(0) ? -1 : input.getString(0).length());
+    }
+  }
+
+  public static class JavaStrLenInheritedGenericBoth extends JavaStrLenGenericBoth<Integer> {
   }
 
   // a null-safe version which returns 0 for null arguments

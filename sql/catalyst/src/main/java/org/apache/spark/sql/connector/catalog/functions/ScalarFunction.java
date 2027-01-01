@@ -88,29 +88,14 @@ import java.util.Map;
  * <p>
  * Resolution on magic method is done during query analysis, where Spark looks up the magic
  * method by first converting the actual input SQL data types to their corresponding Java types
- * following the mapping defined below, and then checking if there is a matching method, using
- * method name and the Java types. Spark checks the UDF class first and then each of its
- * superclasses in turn; interfaces are not searched. The first class that declares a matching
- * magic method or {@link #produceResult(InternalRow)} decides which one Spark calls, the magic
- * method first within one class.
+ * following the mapping defined below, and then checking if there is a matching method from all the
+ * declared methods in the UDF class, using method name and the Java types.
  * <p>
- * Spark calls a magic method that a superclass declares only if both the method and the
- * superclass are public; in Scala, {@code protected} and {@code private[x]} members are public in
- * bytecode. Where the class that declares an instance magic method is not public, Spark calls the
- * method through the nearest public superclass that declares it too, which runs the override. A
- * static magic method hides those of its superclasses, so where Spark cannot call it, it calls no
- * magic method. javac adds to a public class a bridge for each public instance method that it
- * inherits from a non-public superclass, except final ones, and the bridge is a method of the
- * public class itself.
- * <p>
- * Spark calls {@link #produceResult(InternalRow)} through this interface, so the class that
- * declares it need not be public. Note that a Scala class that extends this interface itself gets
- * a forwarder to the default {@link #produceResult(InternalRow)}, which returns {@code Object} and
- * which Spark cannot tell from an implementation. So in a superclass, Spark counts a
- * {@link #produceResult(InternalRow)} only if one with that parameter returns a type other than
- * {@code Object}, as an implementation in a {@code ScalarFunction<Integer>} does. In the UDF class
- * itself it counts any, so a Scala UDF that implements neither method, but extends this interface
- * itself, passes analysis and fails when it is evaluated.
+ * If the UDF class itself declares neither a matching magic method nor
+ * {@link #produceResult(InternalRow)}, Spark calls the {@link #produceResult(InternalRow)} that a
+ * superclass implements, provided that it is declared to return a type other than {@code Object}
+ * or a type parameter, and that no superclass declares a matching magic method. Spark does not
+ * call a magic method that only a superclass declares.
  * <p>
  * <h2> Handling of nullable primitive arguments </h2>
  * The handling of null primitive arguments is different between the magic method approach and

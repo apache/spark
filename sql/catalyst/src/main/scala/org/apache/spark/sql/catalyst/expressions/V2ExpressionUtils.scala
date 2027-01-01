@@ -355,104 +355,92 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
       displayName: Option[FunctionIdentifier] = None): Expression = {
     val declaredInputTypes = scalarFunc.inputTypes().toImmutableArraySeq
     val argClasses = declaredInputTypes.map(EncoderUtils.dataTypeJavaClass)
-    findImplementation(scalarFunc, argClasses) match {
-      case Some(m) if m.getName == MAGIC_METHOD_NAME && Modifier.isStatic(m.getModifiers) =>
-        // The class that declares the method, which for an inherited one is a superclass: a Scala
-        // object's mirror class has no forwarder for a static method of a Java superclass.
-        StaticInvoke(m.getDeclaringClass, scalarFunc.resultType(),
+    findMethod(scalarFunc, MAGIC_METHOD_NAME, argClasses) match {
+      case Some(m) if Modifier.isStatic(m.getModifiers) =>
+        StaticInvoke(scalarFunc.getClass, scalarFunc.resultType(),
           MAGIC_METHOD_NAME, arguments, inputTypes = declaredInputTypes,
           propagateNull = false, returnNullable = scalarFunc.isResultNullable,
           isDeterministic = scalarFunc.isDeterministic, scalarFunction = Some(scalarFunc))
-      case Some(m) if m.getName == MAGIC_METHOD_NAME =>
-        // Typed as the class that declares the method, which is public where it is a superclass,
-        // so that generated code can call it on a function whose own class is not public.
-        val caller = Literal.create(scalarFunc, ObjectType(m.getDeclaringClass))
+      case Some(_) =>
+        val caller = Literal.create(scalarFunc, ObjectType(scalarFunc.getClass))
         Invoke(caller, MAGIC_METHOD_NAME, scalarFunc.resultType(),
           arguments, methodInputTypes = declaredInputTypes, propagateNull = false,
           returnNullable = scalarFunc.isResultNullable,
           isDeterministic = scalarFunc.isDeterministic)
-      case Some(_) =>
-        ApplyFunctionExpression(scalarFunc, arguments)
-      case None =>
-        throw new AnalysisException(
-          errorClass = "SCALAR_FUNCTION_NOT_FULLY_IMPLEMENTED",
-          messageParameters = Map(
-            "scalarFunc" -> displayName.map(_.quotedString).getOrElse(
-              toSQLId(scalarFunc.name()))))
+      case _ =>
+        // TODO: handle functions defined in Scala too - in Scala, even if a
+        //  subclass do not override the default method in parent interface
+        //  defined in Java, the method can still be found from
+        //  `getDeclaredMethod`.
+        findMethod(scalarFunc, "produceResult", Seq(classOf[InternalRow]))
+            .orElse(findInheritedProduceResult(scalarFunc.getClass, argClasses)) match {
+          case Some(_) =>
+            ApplyFunctionExpression(scalarFunc, arguments)
+          case _ =>
+            throw new AnalysisException(
+              errorClass = "SCALAR_FUNCTION_NOT_FULLY_IMPLEMENTED",
+              messageParameters = Map(
+                "scalarFunc" -> displayName.map(_.quotedString).getOrElse(
+                  toSQLId(scalarFunc.name()))))
+        }
     }
   }
 
   /**
-   * The method Spark calls for `fn`: the magic method taking `argClasses`, or `produceResult`.
-   * The most derived class that declares either decides, and within one class the magic method
-   * comes first. So a function whose own class declares one resolves as it did before superclasses
-   * were searched, and a magic method inherited from a superclass does not take over from a
-   * `produceResult` that a class below it declares. Interfaces are not searched, so the default
-   * `produceResult` of `ScalarFunction` does not count.
-   *
-   * Spark calls a magic method on, or through, the class that declares it, so one a superclass
-   * declares counts only if both it and the superclass are public. An instance method is called
-   * virtually, so where the most derived one is in a class Spark cannot call through, Spark calls
-   * the nearest public one above it, and the call runs the most derived one. A static method hides
-   * those above it, so where Spark cannot call the most derived one, it calls none. javac adds a
-   * public class a bridge for a public instance method of a non-public superclass, but none for a
-   * final or static one.
-   *
-   * Spark calls `produceResult` through `ScalarFunction`, so the class that declares it need not be
-   * public. A Scala class that extends `ScalarFunction` itself gets a forwarder to the default
-   * `produceResult`, which returns `Object` and which Java reflection cannot tell from an override.
-   * So in a superclass a `produceResult` counts only if one of that signature returns another
-   * type, as an override for a `ScalarFunction[Int]` does next to its bridge. An override there
-   * that returns `Object`, or a type parameter, is not found, as before superclasses were searched.
-   * In the function's own class any counts, so a Scala function that implements neither method but
-   * extends `ScalarFunction` itself resolves to the forwarder, and fails with
-   * `SCALAR_FUNCTION_NOT_COMPATIBLE` when it is evaluated.
+   * Check if the input `fn` implements the given `methodName` with parameter types specified
+   * via `argClasses`.
    */
-  private def findImplementation(
+  private def findMethod(
       fn: BoundFunction,
+      methodName: String,
       argClasses: Seq[Class[_]]): Option[Method] = {
     val cls = fn.getClass
-    val classes = Iterator.iterate[Class[_]](cls)(_.getSuperclass).takeWhile(_ != null).toSeq
-    def declared(c: Class[_], name: String, parameters: Seq[Class[_]]): Option[Method] = {
+    try {
+      Some(cls.getDeclaredMethod(methodName, argClasses: _*))
+    } catch {
+      case _: NoSuchMethodException =>
+        None
+    }
+  }
+
+  /**
+   * The `produceResult` that a superclass of `cls` implements, for a function whose own class
+   * declares neither it nor a magic method. Only a public instance method, not a bridge, that
+   * returns a type other than `Object` counts. Spark calls the method that returns `Object`, so
+   * the nearest one in a superclass must be a bridge, which reaches the typed method. That also
+   * refuses the forwarder to the default `produceResult` of a Scala class that extends
+   * `ScalarFunction` itself. None where a superclass declares `invoke` with these argument types,
+   * since Spark does not tell which of the two the function means, or where a superclass cannot
+   * be read.
+   */
+  private def findInheritedProduceResult(
+      cls: Class[_],
+      argClasses: Seq[Class[_]]): Option[Method] = {
+    val superclasses = Iterator.iterate[Class[_]](cls.getSuperclass)(_.getSuperclass)
+      .takeWhile(_ != null).toSeq
+    def declaresMagicMethod(c: Class[_]): Boolean = {
       try {
-        Some(c.getDeclaredMethod(name, parameters: _*))
+        c.getDeclaredMethod(MAGIC_METHOD_NAME, argClasses: _*)
+        true
       } catch {
-        case _: NoSuchMethodException =>
-          None
+        case _: NoSuchMethodException => false
       }
     }
-    def magicOf(c: Class[_]): Option[Method] = declared(c, MAGIC_METHOD_NAME, argClasses)
-    def callable(c: Class[_], m: Method): Boolean =
-      c == cls || (Modifier.isPublic(m.getModifiers) && Modifier.isPublic(c.getModifiers))
-    // All of them: between an override returning `int` and its bridge, neither return type is
-    // more specific, and `getDeclaredMethod` returns the one declared first.
-    def producesResult(c: Class[_]): Boolean = c.getDeclaredMethods.exists { m =>
-      m.getName == "produceResult" &&
-        m.getParameterTypes.sameElements(Seq(classOf[InternalRow])) &&
-        (c == cls || m.getReturnType != classOf[Object])
-    }
-    val magicAt = classes.indexWhere(magicOf(_).isDefined)
-    val magic = if (magicAt < 0) {
-      None
-    } else {
-      val m = magicOf(classes(magicAt)).get
-      if (callable(classes(magicAt), m)) {
-        Some(m)
-      } else if (Modifier.isStatic(m.getModifiers)) {
+    try {
+      if (superclasses.exists(declaresMagicMethod)) {
         None
       } else {
-        classes.drop(magicAt + 1).iterator.flatMap { c =>
-          magicOf(c).filter(above => !Modifier.isStatic(above.getModifiers) && callable(c, above))
-        }.nextOption()
+        def first(p: Method => Boolean): Option[Method] =
+          superclasses.iterator.flatMap(_.getDeclaredMethods.find { m =>
+            m.getName == "produceResult" &&
+              m.getParameterTypes.sameElements(Array(classOf[InternalRow])) && p(m)
+          }).nextOption()
+        first(m => Modifier.isPublic(m.getModifiers) && !Modifier.isStatic(m.getModifiers) &&
+            !m.isBridge && m.getReturnType != classOf[Object])
+          .filter(_ => first(_.getReturnType == classOf[Object]).exists(_.isBridge))
       }
-    }
-    val produceAt = classes.indexWhere(producesResult)
-    if (magic.isDefined && (produceAt < 0 || magicAt <= produceAt)) {
-      magic
-    } else if (produceAt >= 0) {
-      declared(classes(produceAt), "produceResult", Seq(classOf[InternalRow]))
-    } else {
-      None
+    } catch {
+      case _: LinkageError => None
     }
   }
 
