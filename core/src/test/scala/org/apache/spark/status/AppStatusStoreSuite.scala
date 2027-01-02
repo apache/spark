@@ -55,6 +55,37 @@ class AppStatusStoreSuite extends SparkFunSuite {
     compareQuantiles(4096, Array(0.01, 0.33, 0.5, 0.42, 0.69, 0.99))
   }
 
+  test("SPARK-63519: nearby quantiles do not share cached task metrics") {
+    val store = new InMemoryStore()
+    store.write(newTaskData(100))
+    store.write(newTaskData(300))
+    val appStore = new AppStatusStore(store)
+
+    def runtimes(qs: Double*): Seq[Double] = {
+      appStore.taskSummary(stageId, attemptId, qs.toArray).get.executorRunTime
+    }
+
+    // With two tasks, 0.499 selects the first task and 0.5 selects the second.
+    assert(runtimes(0.499) === Seq(100.0))
+    assert(runtimes(0.5) === Seq(300.0))
+    assert(runtimes(0.499) === Seq(100.0))
+    assert(runtimes(0.499, 0.5) === Seq(100.0, 300.0))
+    assert(runtimes(0.5) === Seq(300.0))
+    assert(store.count(classOf[CachedQuantile]) === 1)
+  }
+
+  test("quantile cache only stores exact multiples of 0.05") {
+    val store = new InMemoryStore()
+    store.write(newTaskData(1))
+    val appStore = new AppStatusStore(store)
+    val quantiles = (0 to 20).map(_ / 20.0).toArray
+
+    appStore.taskSummary(stageId, attemptId, Array(0.001, 0.249, 0.501, 0.999))
+    assert(store.count(classOf[CachedQuantile]) === 0)
+    appStore.taskSummary(stageId, attemptId, quantiles)
+    assert(store.count(classOf[CachedQuantile]) === quantiles.length)
+  }
+
   test("quantile cache") {
     val store = new InMemoryStore()
     (0 until 4096).foreach { i => store.write(newTaskData(i)) }
@@ -63,22 +94,22 @@ class AppStatusStoreSuite extends SparkFunSuite {
 
     appStore.taskSummary(stageId, attemptId, Array(0.13d))
     intercept[NoSuchElementException] {
-      store.read(classOf[CachedQuantile], Array(stageId, attemptId, "13"))
+      store.read(classOf[CachedQuantile], Array(stageId, attemptId, "0.13"))
     }
 
     appStore.taskSummary(stageId, attemptId, Array(0.25d))
-    val d1 = store.read(classOf[CachedQuantile], Array(stageId, attemptId, "25"))
+    val d1 = store.read(classOf[CachedQuantile], Array(stageId, attemptId, "0.25"))
 
     // Add a new task to force the cached quantile to be evicted, and make sure it's updated.
     store.write(newTaskData(4096))
     appStore.taskSummary(stageId, attemptId, Array(0.25d, 0.50d, 0.73d))
 
-    val d2 = store.read(classOf[CachedQuantile], Array(stageId, attemptId, "25"))
+    val d2 = store.read(classOf[CachedQuantile], Array(stageId, attemptId, "0.25"))
     assert(d1.taskCount != d2.taskCount)
 
-    store.read(classOf[CachedQuantile], Array(stageId, attemptId, "50"))
+    store.read(classOf[CachedQuantile], Array(stageId, attemptId, "0.5"))
     intercept[NoSuchElementException] {
-      store.read(classOf[CachedQuantile], Array(stageId, attemptId, "73"))
+      store.read(classOf[CachedQuantile], Array(stageId, attemptId, "0.73"))
     }
 
     assert(store.count(classOf[CachedQuantile]) === 2)
