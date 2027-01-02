@@ -591,6 +591,32 @@ class IntervalUtilsSuite extends SparkFunSuite with SQLHelper {
     intercept[ArithmeticException](divideExact(maxDay, 0.5))
   }
 
+  test("SPARK-38520: overflow when casting a string to a single-field day-time interval") {
+    Seq(
+      (DAY, "DAY", 106751991L, 999999999L, MICROS_PER_DAY),
+      (HOUR, "HOUR", 2562047788L, 9999999999L, MICROS_PER_HOUR),
+      (MINUTE, "MINUTE", 153722867280L, 999999999999L, MICROS_PER_MINUTE)
+    ).foreach { case (field, unit, max, maxDigits, microsPerUnit) =>
+      def toMicros(input: String): Long =
+        castStringToDTInterval(UTF8String.fromString(input), field, field)
+
+      Seq("" -> 1, "+" -> 1, "-" -> -1).foreach { case (signStr, sign) =>
+        assert(toMicros(s"$signStr$max") === sign * max * microsPerUnit)
+        assert(toMicros(s"INTERVAL $signStr'$max' $unit") === sign * max * microsPerUnit)
+
+        // `maxDigits` is the largest number that the supported format accepts.
+        Seq(max + 1, maxDigits).foreach { value =>
+          Seq(s"$signStr$value", s"INTERVAL $signStr'$value' $unit").foreach { input =>
+            checkError(
+              exception = intercept[SparkIllegalArgumentException](toMicros(input)),
+              condition = "INVALID_INTERVAL_FORMAT.INTERVAL_PARSING",
+              parameters = Map("input" -> input, "interval" -> "day-time"))
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-34605: microseconds to duration") {
     assert(microsToDuration(0).isZero)
     assert(microsToDuration(-1).toNanos === -1000)
