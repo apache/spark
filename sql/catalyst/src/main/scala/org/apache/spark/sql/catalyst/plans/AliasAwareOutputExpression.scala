@@ -20,8 +20,9 @@ package org.apache.spark.sql.catalyst.plans
 import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, Empty2Null, Expression, If, Literal, NamedExpression, RaiseError, SortOrder, TransformExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeSet, Empty2Null, Expression, If, KnownFloatingPointNormalized, Literal, NamedExpression, RaiseError, SortOrder, TransformExpression}
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
+import org.apache.spark.sql.catalyst.optimizer.NormalizeNaNAndZero
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -176,6 +177,7 @@ trait AliasAwareQueryOutputOrdering[T <: QueryPlan[T]]
 
   override protected def strip(expr: Expression): Expression = expr match {
     case e: Empty2Null => strip(e.child)
+    case KnownFloatingPointNormalized(NormalizeNaNAndZero(child)) => strip(child)
     case AssertNotNull(If(_, _: RaiseError, e), _) => strip(e)
     case a: AssertNotNull => strip(a.child)
     case _ => expr
