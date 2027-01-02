@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.orc
 
-import java.sql.Timestamp
+import java.sql.{Date, Timestamp}
 import java.time.{Duration, Instant, LocalDate, LocalDateTime, Period}
 
 import org.apache.hadoop.hive.common.`type`.HiveDecimal
@@ -26,8 +26,8 @@ import org.apache.hadoop.hive.ql.io.sarg.SearchArgument.Builder
 import org.apache.hadoop.hive.ql.io.sarg.SearchArgumentFactory.newBuilder
 import org.apache.hadoop.hive.serde2.io.HiveDecimalWritable
 
+import org.apache.spark.sql.catalyst.util.{IntervalUtils, RebaseDateTime}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils.{instantToMicros, localDateTimeToMicros, localDateToDays, toJavaDate, toJavaTimestamp}
-import org.apache.spark.sql.catalyst.util.IntervalUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.orc.types.ops.OrcTypeOps
 import org.apache.spark.sql.internal.SQLConf
@@ -283,6 +283,24 @@ private[sql] object OrcFilters extends OrcFiltersBase {
       case other => (other, other)
     }
 
+    // Spark writes DATE values in the hybrid Julian/Gregorian calendar, so the bloom filter of a
+    // DATE column holds hybrid day numbers. ORC converts the statistics to the proleptic Gregorian
+    // calendar before it compares them with a pushed down date, but it tests the bloom filter with
+    // the proleptic Gregorian day number of the date, which differs from the hybrid one before
+    // 1582-10-15. So `=`, `<=>`, and `IN` with such a date are pushed down as BETWEEN, which ORC
+    // compares with the statistics only.
+    def isDateBeforeGregorianStart(attribute: String, value: Any): Boolean =
+      dataTypeMap(attribute).fieldType == DateType &&
+        (castLiteralValue(value, DateType) match {
+          case d: Date => localDateToDays(d.toLocalDate) < RebaseDateTime.lastSwitchGregorianDay
+          case _ => false
+        })
+
+    def dateBetween(b: Builder, name: String, value: Any): Builder = {
+      val castedValue = castLiteralValue(value, DateType)
+      b.between(dataTypeMap(name).fieldName, getType(name), castedValue, castedValue)
+    }
+
     import org.apache.spark.sql.sources._
 
     // NOTE: For all case branches dealing with leaf predicates below, the additional `startAnd()`
@@ -319,14 +337,25 @@ private[sql] object OrcFilters extends OrcFiltersBase {
         }.end())
 
       case EqualTo(name, value) if canPushValue(name) =>
-        val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
-        Some(builder.startAnd()
-          .equals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
+        if (isDateBeforeGregorianStart(name, value)) {
+          Some(dateBetween(builder.startAnd(), name, value).end())
+        } else {
+          val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
+          Some(builder.startAnd()
+            .equals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
+        }
 
       case EqualNullSafe(name, value) if canPushValue(name) =>
-        val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
-        Some(builder.startAnd()
-          .nullSafeEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
+        if (isDateBeforeGregorianStart(name, value)) {
+          // As for TimestampType, `NOT (d <=> v)` holds for the null values.
+          Some(dateBetween(
+            builder.startAnd().startNot().isNull(dataTypeMap(name).fieldName, getType(name)).end(),
+            name, value).end())
+        } else {
+          val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
+          Some(builder.startAnd()
+            .nullSafeEquals(dataTypeMap(name).fieldName, getType(name), castedValue).end())
+        }
 
       case LessThan(name, value) if canPushValue(name) =>
         val castedValue = castLiteralValue(value, dataTypeMap(name).fieldType)
@@ -357,9 +386,16 @@ private[sql] object OrcFilters extends OrcFiltersBase {
           .isNull(dataTypeMap(name).fieldName, getType(name)).end())
 
       case In(name, values) if canPushValue(name) =>
-        val castedValues = values.map(v => castLiteralValue(v, dataTypeMap(name).fieldType))
-        Some(builder.startAnd().in(dataTypeMap(name).fieldName, getType(name),
-          castedValues.map(_.asInstanceOf[AnyRef]): _*).end())
+        if (values.exists(isDateBeforeGregorianStart(name, _))) {
+          // A null value never matches, so it is left out.
+          Some(values.filter(_ != null).foldLeft(builder.startOr()) { (b, value) =>
+            dateBetween(b, name, value)
+          }.end())
+        } else {
+          val castedValues = values.map(v => castLiteralValue(v, dataTypeMap(name).fieldType))
+          Some(builder.startAnd().in(dataTypeMap(name).fieldName, getType(name),
+            castedValues.map(_.asInstanceOf[AnyRef]): _*).end())
+        }
 
       case _ => None
     }
