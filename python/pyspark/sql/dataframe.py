@@ -2283,7 +2283,7 @@ class DataFrame:
         fraction: Optional[Union[int, float]] = None,
         seed: Optional[int] = None,
     ) -> Tuple[bool, float, int]:
-        from pyspark.errors import PySparkTypeError
+        from pyspark.errors import PySparkTypeError, PySparkValueError
 
         if isinstance(withReplacement, bool) and isinstance(fraction, float):
             # For the cases below:
@@ -2300,9 +2300,21 @@ class DataFrame:
             return False, fraction, _seed
 
         elif isinstance(withReplacement, float):
-            # For the case below:
+            # For the cases below:
             #   sample(0.5 [, seed])
-            _seed = int(fraction) if fraction is not None else random.randint(0, sys.maxsize)
+            #   sample(0.5, 7)
+            #   sample(0.5, seed=7)
+            if fraction is not None and seed is not None:
+                raise PySparkValueError(
+                    errorClass="CANNOT_SET_TOGETHER",
+                    messageParameters={"arg_list": "positional seed and keyword seed"},
+                )
+            if seed is not None:
+                _seed = int(seed)
+            elif fraction is not None:
+                _seed = int(fraction)
+            else:
+                _seed = random.randint(0, sys.maxsize)
             _fraction = float(withReplacement)
             return False, _fraction, _seed
 

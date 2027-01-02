@@ -814,6 +814,30 @@ class DataFrameTestsMixin:
             IllegalArgumentException, lambda: self.spark.range(1).sample(-1.0).count()
         )
 
+    def test_sample_with_keyword_seed(self):
+        df = self.spark.range(1000, numPartitions=1)
+
+        for seed in [0, 7, 42]:
+            with self.subTest(seed=seed):
+                expected = df.sample(fraction=0.5, seed=seed).collect()
+                actual = df.sample(0.5, seed=seed).collect()
+                positional = df.sample(0.5, seed).collect()
+
+                self.assertEqual(sorted(expected), sorted(actual))
+                self.assertEqual(sorted(expected), sorted(positional))
+
+    def test_sample_with_conflicting_seeds(self):
+        df = self.spark.range(100)
+
+        with self.assertRaises(PySparkValueError) as pe:
+            df.sample(0.5, 7, seed=42)
+
+        self.check_error(
+            exception=pe.exception,
+            errorClass="CANNOT_SET_TOGETHER",
+            messageParameters={"arg_list": "positional seed and keyword seed"},
+        )
+
     def test_sample_with_random_seed(self):
         df = self.spark.range(10000).sample(0.1)
         cnts = [df.count() for i in range(10)]
