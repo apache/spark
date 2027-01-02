@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
-import org.apache.spark.sql.catalyst.analysis.{AliasResolution, MultiAlias, UnresolvedAlias}
+import org.apache.spark.sql.catalyst.analysis.{AliasResolution, AssignmentTargetResolution, MultiAlias, UnresolvedAlias}
 import org.apache.spark.sql.catalyst.expressions.{Alias, AliasHelper, Expression, NamedExpression}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
@@ -104,7 +104,11 @@ class AliasResolver(expressionResolver: ExpressionResolver)
    */
   def handleResolvedAlias(alias: Alias): Alias = {
     scopes.current.lcaRegistry.withNewLcaScope(
-      aliasKind = AliasKind.Explicit
+      aliasKind = if (AssignmentTargetResolution.isAssignedValue(alias)) {
+        AliasKind.AssignedValue
+      } else {
+        AliasKind.Explicit
+      }
     ) {
       val aliasWithResolvedChildren =
         withResolvedChildren(alias, expressionResolver.resolve _).asInstanceOf[Alias]

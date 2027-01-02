@@ -2109,7 +2109,8 @@ class Analyzer(
                 UpdateAction(
                   resolvedUpdateCondition,
                   // The update value can access columns from both target and source tables.
-                  resolveAssignments(assignments, m, MergeResolvePolicy.BOTH, throws),
+                  resolveUpdateAssignments(
+                    assignments, m, MergeResolvePolicy.BOTH, throws, fromStar),
                   fromStar)
               case UpdateStarAction(updateCondition) =>
                 // Expand star to top level source columns.  If source has less columns than target,
@@ -2185,7 +2186,8 @@ class Analyzer(
                 UpdateAction(
                   resolvedUpdateCondition,
                   // The update value can access columns from the target table only.
-                  resolveAssignments(assignments, m, MergeResolvePolicy.TARGET, throws),
+                  resolveUpdateAssignments(
+                    assignments, m, MergeResolvePolicy.TARGET, throws, fromStar),
                   fromStar)
               case o => o
             }
@@ -2270,17 +2272,40 @@ class Analyzer(
       val BOTH, SOURCE, TARGET = Value
     }
 
+    /**
+     * Resolves the assignments of an UPDATE action. The keys are resolved and checked before the
+     * values if they can name parts of columns. With schema evolution, a key can stay unresolved
+     * until its field is added, so the other keys are checked before the target table is changed.
+     */
+    private def resolveUpdateAssignments(
+        assignments: Seq[Assignment],
+        mergeInto: MergeIntoTable,
+        resolvePolicy: MergeResolvePolicy.Value,
+        throws: Boolean,
+        fromStar: Boolean): Seq[Assignment] = {
+      if (fromStar || !AssignmentTargetResolution.enabled) {
+        resolveAssignments(assignments, mergeInto, resolvePolicy, throws)
+      } else {
+        val withKeys = assignments.map { assignment =>
+          AssignmentTargetResolution.resolveKey(assignment, mergeInto.withSchemaEvolution) {
+            resolveMergeExpr(_, Project(Nil, mergeInto.targetTable), throws)
+          }
+        }
+        val resolved = resolveAssignments(
+          withKeys, mergeInto, resolvePolicy, throws, checkKeywords = true)
+        AssignmentTargetResolution.checkOverlappingKeys(resolved)
+        resolved
+      }
+    }
+
     def resolveAssignments(
         assignments: Seq[Assignment],
         mergeInto: MergeIntoTable,
         resolvePolicy: MergeResolvePolicy.Value,
-        throws: Boolean): Seq[Assignment] = {
+        throws: Boolean,
+        checkKeywords: Boolean = false): Seq[Assignment] = {
       assignments.map { assign =>
         val resolvedKey = assign.key match {
-          // Fail here, because a subscript can use columns of the source table, which the key is
-          // not resolved against.
-          case target: UnresolvedAssignmentTarget =>
-            throw QueryCompilationErrors.unsupportedAssignmentTargetError(target)
           case c if !c.resolved =>
             resolveMergeExpr(c, Project(Nil, mergeInto.targetTable), throws)
           case o => o
@@ -2293,6 +2318,13 @@ class Analyzer(
               case MergeResolvePolicy.TARGET => Project(Nil, mergeInto.targetTable)
             }
             val resolvedExpr = resolveExprInAssignment(c, resolvePlan)
+            if (checkKeywords && resolvedKey.resolved) {
+              AssignmentTargetResolution.checkAssignedKeyword(
+                assign,
+                resolvedExpr,
+                QueryCompilationErrors
+                  .defaultReferencesNotAllowedInComplexExpressionsInMergeInsertsOrUpdates())
+            }
             val withDefaultResolved = if (conf.enableDefaultColumns) {
               resolveColumnDefaultInAssignmentValue(
                 resolvedKey,
@@ -2308,7 +2340,9 @@ class Analyzer(
             withDefaultResolved
           case o => o
         }
-        Assignment(resolvedKey, resolvedValue)
+        val resolved = Assignment(resolvedKey, resolvedValue)
+        resolved.copyTagsFrom(assign)
+        resolved
       }
     }
 

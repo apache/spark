@@ -705,7 +705,8 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
             }
 
           case target: UnresolvedAssignmentTarget =>
-            throw QueryCompilationErrors.unsupportedAssignmentTargetError(target)
+            throw QueryCompilationErrors.unsupportedAssignmentTargetError(
+              target.sql, target.origin)
 
           // Should be before `e.checkInputDataTypes()` to produce the correct error for unknown
           // window expressions nested inside other expressions

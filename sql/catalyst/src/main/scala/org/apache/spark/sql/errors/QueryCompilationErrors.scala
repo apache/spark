@@ -24,7 +24,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.{SPARK_DOC_ROOT, SparkException, SparkIllegalArgumentException, SparkThrowable, SparkUnsupportedOperationException}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, FunctionIdentifier, InternalRow, QualifiedTableName, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, FunctionAlreadyExistsException, NamedRelation, NamespaceAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchPartitionException, NoSuchTableException, Star, TableAlreadyExistsException, UnresolvedAssignmentTarget, UnresolvedPlanId, UnresolvedRegex}
+import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, FunctionAlreadyExistsException, NamedRelation, NamespaceAlreadyExistsException, NoSuchFunctionException, NoSuchNamespaceException, NoSuchPartitionException, NoSuchTableException, Star, TableAlreadyExistsException, UnresolvedPlanId, UnresolvedRegex}
 import org.apache.spark.sql.catalyst.catalog.{BucketSpec, CatalogTable, InvalidUDFClassException}
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, CreateMap, CreateStruct, Expression, GroupingID, Literal, NamedExpression, SortOrder, SpecifiedWindowFrame, UnaryMinus, WindowFrame, WindowFunction, WindowSpecDefinition}
@@ -1281,11 +1281,37 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("nameList" -> nameList))
   }
 
-  def unsupportedAssignmentTargetError(target: UnresolvedAssignmentTarget): Throwable = {
+  def overlappingAssignmentsError(target1: String, target2: String): Throwable = {
     new AnalysisException(
-      errorClass = "UNSUPPORTED_FEATURE.ASSIGNMENT_TARGET",
-      messageParameters = Map("target" -> target.sql),
-      origin = target.origin)
+      errorClass = "OVERLAPPING_ASSIGNMENTS",
+      messageParameters = Map("target1" -> target1, "target2" -> target2))
+  }
+
+  def invalidDefaultAssignmentTargetError(target: String): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_DEFAULT_ASSIGNMENT_TARGET",
+      messageParameters = Map("target" -> target))
+  }
+
+  def invalidUnsetAssignmentTargetError(target: String): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_UNSET_ASSIGNMENT_TARGET",
+      messageParameters = Map("target" -> target))
+  }
+
+  def unsupportedAssignmentTargetError(
+      target: String,
+      origin: Origin,
+      withSchemaEvolution: Boolean = false): Throwable = {
+    val subClass = if (withSchemaEvolution) {
+      "ASSIGNMENT_TARGET_WITH_SCHEMA_EVOLUTION"
+    } else {
+      "ASSIGNMENT_TARGET"
+    }
+    new AnalysisException(
+      errorClass = s"UNSUPPORTED_FEATURE.$subClass",
+      messageParameters = Map("target" -> target),
+      origin = origin)
   }
 
   def unresolvedVariableError(
