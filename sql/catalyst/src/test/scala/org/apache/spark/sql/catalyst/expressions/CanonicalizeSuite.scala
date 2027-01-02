@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.plans.logical.Range
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.MULTI_COMMUTATIVE_OP_OPT_THRESHOLD
-import org.apache.spark.sql.types.{BooleanType, Decimal, DecimalType, DoubleType, IntegerType, LongType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, Decimal, DecimalType, DoubleType, IntegerType, LongType, StringType, StructField, StructType, TimestampNTZType, TimestampType}
 
 class CanonicalizeSuite extends SparkFunSuite {
 
@@ -83,6 +83,21 @@ class CanonicalizeSuite extends SparkFunSuite {
         0, Some("a2")),
       0, Some("b2"))
     assert(fieldB1.semanticEquals(fieldB2))
+  }
+
+  test("SPARK-62651: GetArrayStructFields with different field name cases") {
+    val expId = NamedExpression.newExprId
+    val elementType =
+      StructType(StructField("f", IntegerType) :: StructField("g", StringType) :: Nil)
+    val attr = AttributeReference("arr", ArrayType(elementType), false)(expId)
+    val lower = GetArrayStructFields(attr, elementType(0), 0, 2, containsNull = true)
+    val upper = GetArrayStructFields(attr, elementType(0).copy(name = "F"), 0, 2,
+      containsNull = true)
+    assert(lower.semanticEquals(upper))
+    assert(lower.canonicalized.hashCode() == upper.canonicalized.hashCode())
+
+    val other = GetArrayStructFields(attr, elementType(1), 1, 2, containsNull = true)
+    assert(!lower.semanticEquals(other))
   }
 
   test("SPARK-30847: Take productPrefix into account in MurmurHash3.productHash") {
