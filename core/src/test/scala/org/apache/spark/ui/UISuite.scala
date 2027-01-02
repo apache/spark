@@ -492,6 +492,12 @@ class UISuite extends SparkFunSuite {
     }
   }
 
+  test("Driver metrics servlet handlers are attached to the web UI") {
+    withSpark(newSparkContext()) { sc =>
+      assert(sc.ui.get.getHandlers.map(_.getContextPath).contains("/metrics/json"))
+    }
+  }
+
   test("SPARK-62535: attachAllHandlers does not run while a web UI filter is being added") {
     val conf = new SparkConf()
       .setMaster("local")
