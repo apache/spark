@@ -208,7 +208,8 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
   }
 
   test("Truncate") {
-    JdbcDialects.unregisterDialect(H2Dialect())
+    val existedH2Dialect = JdbcDialects.get(url1)
+    JdbcDialects.unregisterDialect(existedH2Dialect)
     try {
       JdbcDialects.registerDialect(testH2Dialect)
       val df = spark.createDataFrame(sparkContext.parallelize(arr2x2), schema2)
@@ -235,20 +236,23 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
       )
     } finally {
       JdbcDialects.unregisterDialect(testH2Dialect)
-      JdbcDialects.registerDialect(H2Dialect())
+      JdbcDialects.registerDialect(existedH2Dialect)
     }
   }
 
   test("createTableOptions") {
     JdbcDialects.registerDialect(testH2Dialect)
-    val df = spark.createDataFrame(sparkContext.parallelize(arr2x2), schema2)
+    try {
+      val df = spark.createDataFrame(sparkContext.parallelize(arr2x2), schema2)
 
-    val m = intercept[org.h2.jdbc.JdbcSQLSyntaxErrorException] {
-      df.write.option("createTableOptions", "ENGINE tableEngineName")
-      .jdbc(url1, "TEST.CREATETBLOPTS", properties)
-    }.getMessage
-    assert(m.contains("Class \"TABLEENGINENAME\" not found"))
-    JdbcDialects.unregisterDialect(testH2Dialect)
+      val m = intercept[org.h2.jdbc.JdbcSQLSyntaxErrorException] {
+        df.write.option("createTableOptions", "ENGINE tableEngineName")
+          .jdbc(url1, "TEST.CREATETBLOPTS", properties)
+      }.getMessage
+      assert(m.contains("Class \"TABLEENGINENAME\" not found"))
+    } finally {
+      JdbcDialects.unregisterDialect(testH2Dialect)
+    }
   }
 
   test("Incompatible INSERT to append") {

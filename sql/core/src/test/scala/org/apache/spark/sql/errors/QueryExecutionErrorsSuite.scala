@@ -745,19 +745,20 @@ class QueryExecutionErrorsSuite
 
     val existH2Dialect = JdbcDialects.get(urlWithUserAndPass)
     JdbcDialects.unregisterDialect(existH2Dialect)
+    try {
+      JdbcDialects.registerDialect(testH2DialectUnrecognizedSQLType)
 
-    JdbcDialects.registerDialect(testH2DialectUnrecognizedSQLType)
-
-    checkError(
-      exception = intercept[SparkSQLException] {
-        spark.read.jdbc(urlWithUserAndPass, tableName, new Properties()).collect()
-      },
-      condition = "UNRECOGNIZED_SQL_TYPE",
-      parameters = Map("typeName" -> unrecognizedColumnTypeName, "jdbcType" -> "DATALINK"),
-      sqlState = "42704")
-
-    JdbcDialects.unregisterDialect(testH2DialectUnrecognizedSQLType)
-    JdbcDialects.registerDialect(existH2Dialect)
+      checkError(
+        exception = intercept[SparkSQLException] {
+          spark.read.jdbc(urlWithUserAndPass, tableName, new Properties()).collect()
+        },
+        condition = "UNRECOGNIZED_SQL_TYPE",
+        parameters = Map("typeName" -> unrecognizedColumnTypeName, "jdbcType" -> "DATALINK"),
+        sqlState = "42704")
+    } finally {
+      JdbcDialects.unregisterDialect(testH2DialectUnrecognizedSQLType)
+      JdbcDialects.registerDialect(existH2Dialect)
+    }
   }
 
   test("INVALID_BUCKET_FILE: error if there exists any malformed bucket files") {
@@ -1118,16 +1119,19 @@ class QueryExecutionErrorsSuite
 
         val existedH2Dialect = JdbcDialects.get(url)
         JdbcDialects.unregisterDialect(existedH2Dialect)
-        JdbcDialects.registerDialect(testH2DialectUnsupportedJdbcTransaction)
+        try {
+          JdbcDialects.registerDialect(testH2DialectUnsupportedJdbcTransaction)
 
-        checkError(
-          exception = intercept[SparkSQLFeatureNotSupportedException] {
-            sql("alter TABLE h2.test.people SET TBLPROPERTIES (xx='xx', yy='yy')")
-          },
-          condition = "UNSUPPORTED_FEATURE.MULTI_ACTION_ALTER",
-          parameters = Map("tableName" -> "\"test\".\"people\""))
-
-        JdbcDialects.unregisterDialect(testH2DialectUnsupportedJdbcTransaction)
+          checkError(
+            exception = intercept[SparkSQLFeatureNotSupportedException] {
+              sql("alter TABLE h2.test.people SET TBLPROPERTIES (xx='xx', yy='yy')")
+            },
+            condition = "UNSUPPORTED_FEATURE.MULTI_ACTION_ALTER",
+            parameters = Map("tableName" -> "\"test\".\"people\""))
+        } finally {
+          JdbcDialects.unregisterDialect(testH2DialectUnsupportedJdbcTransaction)
+          JdbcDialects.registerDialect(existedH2Dialect)
+        }
       }
     }
   }
