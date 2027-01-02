@@ -102,6 +102,23 @@ class NlargestNsmallestTestsMixin:
         with self.assertRaisesRegex(ValueError, "nsmallest do not support multi-index now"):
             psdf.set_index(["a", "b"]).groupby(["c"])["d"].nsmallest(1)
 
+    def test_missing_values(self):
+        # Missing values are returned only when a group has fewer than n other values.
+        values = pd.Series([None, 2, 1, 2, None, 5, None, None, None])
+        for b in [values, values.astype("Int64"), pd.to_datetime(values, unit="D")]:
+            pdf = pd.DataFrame({"a": [1, 1, 1, 1, 2, 2, 2, 3, 3], "b": b})
+            psdf = ps.from_pandas(pdf)
+            for n in [1, 2, 3, 5]:
+                with self.subTest(dtype=b.dtype, n=n):
+                    self.assert_eq(
+                        psdf.groupby("a")["b"].nsmallest(n).sort_index(),
+                        pdf.groupby("a")["b"].nsmallest(n).sort_index(),
+                    )
+                    self.assert_eq(
+                        psdf.groupby("a")["b"].nlargest(n).sort_index(),
+                        pdf.groupby("a")["b"].nlargest(n).sort_index(),
+                    )
+
 
 class NlargestNsmallestTests(
     NlargestNsmallestTestsMixin,

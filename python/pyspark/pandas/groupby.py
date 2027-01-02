@@ -4726,7 +4726,7 @@ class SeriesGroupBy(GroupBy[Series]):
         )
 
         window = Window.partitionBy(*groupkey_col_names).orderBy(
-            scol_for(sdf, self._psser._internal.data_spark_column_names[0]).asc(),
+            scol_for(sdf, self._psser._internal.data_spark_column_names[0]).asc_nulls_last(),
             NATURAL_ORDER_COLUMN_NAME,
         )
 
