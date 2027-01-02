@@ -810,6 +810,14 @@ kitten	sitTing
 
 
 -- !query
+select substring_index('AİİB' collate unicode_ci, 'İ', -2), substring_index('AééB' collate unicode, 'é', -2), substring_index('résumé' collate en, 'é', -2)
+-- !query schema
+struct<substring_index(collate(AİİB, unicode_ci), 'İ' collate UNICODE_CI, -2):string collate UNICODE_CI,substring_index(collate(AééB, unicode), 'é' collate UNICODE, -2):string collate UNICODE,substring_index(collate(résumé, en), 'é' collate en, -2):string collate en>
+-- !query output
+İB	éB	sumé
+
+
+-- !query
 select substring_index(utf8_binary, 'AaAA' collate utf8_lcase, 2), substring_index(utf8_lcase, 'AAa' collate utf8_binary, 2) from t1
 -- !query schema
 struct<substring_index(utf8_binary, collate(AaAA, utf8_lcase), 2):string collate UTF8_LCASE,substring_index(utf8_lcase, collate(AAa, utf8_binary), 2):string collate UTF8_BINARY>
@@ -1134,6 +1142,14 @@ struct<instr(utf8_binary, collate(utf8_lcase, utf8_binary), -1, 2):int>
 0
 0
 0
+
+
+-- !query
+select instr('café' collate unicode, 'é', -2, 1), instr('crème brûlée' collate unicode_ci, 'lé', -3, 1), instr('résumé' collate en, 'é', -2, 2), instr('ñ' collate unicode, 'ñ', -2, 1)
+-- !query schema
+struct<instr(collate(café, unicode), 'é' collate UNICODE, -2, 1):int,instr(collate(crème brûlée, unicode_ci), 'lé' collate UNICODE_CI, -3, 1):int,instr(collate(résumé, en), 'é' collate en, -2, 2):int,instr(collate(ñ, unicode), 'ñ' collate UNICODE, -2, 1):int>
+-- !query output
+0	10	0	0
 
 
 -- !query

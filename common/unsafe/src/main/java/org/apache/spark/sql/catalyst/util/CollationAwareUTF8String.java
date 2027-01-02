@@ -32,6 +32,7 @@ import static org.apache.spark.unsafe.types.UTF8String.CodePointIteratorType;
 import java.text.CharacterIterator;
 import java.text.StringCharacterIterator;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -895,20 +896,12 @@ public class CollationAwareUTF8String {
     StringSearch stringSearch =
       CollationFactory.getStringSearch(targetStr, patternStr, collationId);
     stringSearch.setOverlapping(true);
-    // Start the search from `start`-th code point (NOT necessarily from the `start`-th character).
+    // Find the first match that starts at or after the `start`-th code point.
     int startIndex = targetStr.offsetByCodePoints(0, start);
-    stringSearch.setIndex(startIndex);
-    // Perform the search and return the next result, starting from the specified position.
-    int searchIndex = stringSearch.next();
-    if (searchIndex == StringSearch.DONE) {
-      return MATCH_NOT_FOUND;
-    }
+    int searchIndex = findIndex(stringSearch, targetStr, startIndex, 1);
+    if (searchIndex == MATCH_NOT_FOUND) return MATCH_NOT_FOUND;
     // Convert the search index from character count to code point count.
-    int indexOf = targetStr.codePointCount(0, searchIndex);
-    if (indexOf < start) {
-      return MATCH_NOT_FOUND;
-    }
-    return indexOf;
+    return targetStr.codePointCount(0, searchIndex);
   }
 
   /**
@@ -940,7 +933,7 @@ public class CollationAwareUTF8String {
       realStart = start - 1;
       if (targetStr.codePointCount(0, targetStr.length()) <= realStart) return MATCH_NOT_FOUND;
     } else {
-      realStart = targetStr.codePointCount(0, targetStr.length()) + start + 1;
+      realStart = targetStr.codePointCount(0, targetStr.length()) + start;
       if (realStart < 0) return MATCH_NOT_FOUND;
     }
 
@@ -950,59 +943,116 @@ public class CollationAwareUTF8String {
     // similar to the second occurrence of 'aa' in 'aaa'.
     stringSearch.setOverlapping(true);
     int startIndex = targetStr.offsetByCodePoints(0, realStart);
-    stringSearch.setIndex(startIndex);
 
     // Search for target index.
     int searchIndex;
-    if (start > 0) searchIndex = findIndex(stringSearch, occurrence);
-    else searchIndex = findStartIndexReverse(stringSearch, occurrence);
+    if (start > 0) {
+      searchIndex = findIndex(stringSearch, targetStr, startIndex, occurrence);
+    } else {
+      // Backward search: count the matches that start at or before the start character.
+      int[] match = findMatchReverse(stringSearch, targetStr, occurrence, startIndex);
+      searchIndex = match == null ? MATCH_NOT_FOUND : match[0];
+    }
 
     if (searchIndex == MATCH_NOT_FOUND) return MATCH_NOT_FOUND;
     // Convert the search index from character count to code point count.
     return targetStr.codePointCount(0, searchIndex);
   }
 
-  private static int findIndex(final StringSearch stringSearch, int count) {
-    assert(count >= 0);
-    int index = 0;
-    while (count > 0) {
-      int nextIndex = stringSearch.next();
-      if (nextIndex == StringSearch.DONE) {
-        return MATCH_NOT_FOUND;
-      } else if (nextIndex == index && index != 0) {
-        stringSearch.setIndex(stringSearch.getIndex() + stringSearch.getMatchLength());
-      } else {
-        count--;
-        index = nextIndex;
+  /**
+   * Enumerates the non-empty matches of an overlapping StringSearch that start at or after a
+   * position, each once. ICU reports a match again when it starts with a supplementary character
+   * or a contraction, and reports a match that starts before the position when the position is
+   * inside one, so such reports are stepped past one position at a time.
+   */
+  private static final class MatchIterator {
+    private final StringSearch stringSearch;
+    private final String text;
+    private int lastStart;
+    // The last position ICU searched from.
+    private int searchedFrom;
+
+    MatchIterator(final StringSearch stringSearch, final String text, final int start) {
+      this.stringSearch = stringSearch;
+      this.text = text;
+      this.lastStart = start - 1;
+      this.searchedFrom = start;
+      stringSearch.setIndex(start);
+    }
+
+    /** Returns the start of the next match, whose length is getMatchLength(), or DONE. */
+    int next() {
+      int index = stringSearch.next();
+      while (index != StringSearch.DONE &&
+          (index <= lastStart || stringSearch.getMatchLength() == 0)) {
+        searchedFrom = Math.max(searchedFrom, index) + 1;
+        // No match starts on a low surrogate, so step to the next code point.
+        if (searchedFrom < text.length() && Character.isLowSurrogate(text.charAt(searchedFrom))) {
+          searchedFrom++;
+        }
+        if (searchedFrom >= text.length()) return StringSearch.DONE;
+        stringSearch.setIndex(searchedFrom);
+        index = stringSearch.next();
       }
+      if (index != StringSearch.DONE) {
+        lastStart = index;
+        // ICU's overlapping next() searches on from index + 1.
+        searchedFrom = Math.max(searchedFrom, index + 1);
+      }
+      return index;
+    }
+  }
+
+  /**
+   * Returns the start of the {@code count}-th match that starts at or after {@code start}, or
+   * MATCH_NOT_FOUND if there are fewer.
+   */
+  private static int findIndex(final StringSearch stringSearch, final String text,
+      final int start, int count) {
+    assert(count > 0);
+    MatchIterator matches = new MatchIterator(stringSearch, text, start);
+    int index = MATCH_NOT_FOUND;
+    while (count-- > 0) {
+      index = matches.next();
+      if (index == StringSearch.DONE) return MATCH_NOT_FOUND;
     }
     return index;
   }
 
-  private static int findIndexReverse(final StringSearch stringSearch, long count) {
-    assert(count >= 0);
-    int index = 0;
-    while (count > 0) {
-      index = stringSearch.previous();
-      if (index == StringSearch.DONE) {
-        return MATCH_NOT_FOUND;
+  /**
+   * Returns {start, length} of the {@code count}-th match from the right among the matches that
+   * start at or before {@code maxStart}, or null if there are fewer. Enumerates the matches
+   * forwards from the start of the string, since ICU's {@code previous()} can skip or invent
+   * matches.
+   * TODO: scan from a window before maxStart that widens until it holds count matches, so the
+   * cost follows the distance to the match rather than maxStart. The last next() also reads
+   * past maxStart, to the next match or the end, which the window alone does not remove.
+   */
+  private static int[] findMatchReverse(final StringSearch stringSearch, final String text,
+      final long count, final int maxStart) {
+    assert(count > 0);
+    // At most maxStart + 1 matches start in [0, maxStart], so cap the buffer there.
+    final int capacity = (int) Math.min(count, maxStart + 1L);
+    int[] starts = new int[Math.min(capacity, 16)];
+    int[] lengths = new int[starts.length];
+    long total = 0;
+    MatchIterator matches = new MatchIterator(stringSearch, text, 0);
+    for (int index = matches.next(); index != StringSearch.DONE && index <= maxStart;
+        index = matches.next()) {
+      // The buffer grows only before it wraps, so the copies keep the matches in order.
+      if (total == starts.length && starts.length < capacity) {
+        int newLength = (int) Math.min(capacity, 2L * starts.length);
+        starts = Arrays.copyOf(starts, newLength);
+        lengths = Arrays.copyOf(lengths, newLength);
       }
-      count--;
+      int slot = (int) (total % starts.length);
+      starts[slot] = index;
+      lengths[slot] = stringSearch.getMatchLength();
+      total++;
     }
-    return index + stringSearch.getMatchLength();
-  }
-
-  private static int findStartIndexReverse(final StringSearch stringSearch, int count) {
-    assert(count >= 0);
-    int index = 0;
-    while (count > 0) {
-      index = stringSearch.previous();
-      if (index == StringSearch.DONE) {
-        return MATCH_NOT_FOUND;
-      }
-      count--;
-    }
-    return index;
+    if (total < count) return null;
+    int slot = (int) ((total - count) % starts.length);
+    return new int[] {starts[slot], lengths[slot]};
   }
 
   public static UTF8String subStringIndex(final UTF8String string, final UTF8String delimiter,
@@ -1016,7 +1066,7 @@ public class CollationAwareUTF8String {
     stringSearch.setOverlapping(true);
     if (count > 0) {
       // If the count is positive, we search for the count-th delimiter from the left.
-      int searchIndex = findIndex(stringSearch, count);
+      int searchIndex = findIndex(stringSearch, str, 0, count);
       if (searchIndex == MATCH_NOT_FOUND) {
         return string;
       } else if (searchIndex == 0) {
@@ -1027,7 +1077,8 @@ public class CollationAwareUTF8String {
     } else {
       // If the count is negative, we search for the count-th delimiter from the right.
       // The count is widened to a long because negating it overflows for Integer.MIN_VALUE.
-      int searchIndex = findIndexReverse(stringSearch, -(long) count);
+      int[] match = findMatchReverse(stringSearch, str, -(long) count, str.length());
+      int searchIndex = match == null ? MATCH_NOT_FOUND : match[0] + match[1];
       if (searchIndex == MATCH_NOT_FOUND) {
           return string;
       } else if (searchIndex == str.length()) {
