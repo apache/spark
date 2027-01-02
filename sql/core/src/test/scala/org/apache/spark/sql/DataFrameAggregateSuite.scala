@@ -4030,6 +4030,46 @@ class DataFrameAggregateSuite extends SharedSparkSession
     }
   }
 
+  test("GROUP BY and COUNT(DISTINCT) keep NULL map values distinct") {
+    def checkNullMapValueKept(df: DataFrame): Unit = withTempView("t") {
+      df.createOrReplaceTempView("t")
+      // Two groups, and the NULL value survives instead of being read as another value.
+      checkAnswer(
+        sql("SELECT count(*), count_if(m['a'] IS NULL) FROM (SELECT m FROM t GROUP BY m)"),
+        Row(2, 1))
+      checkAnswer(sql("SELECT count(DISTINCT m) FROM t"), Row(2))
+    }
+
+    withSQLConf(SQLConf.INSERT_MAP_SORT_IN_DISTINCT_AGGREGATES_ENABLED.key -> "true") {
+      // A NULL value of a primitive type must not be read as the zero value of the type.
+      val zeroValues = Seq("boolean" -> "false", "int" -> "0", "bigint" -> "0L",
+        "double" -> "0.0D", "date" -> "DATE'1970-01-01'",
+        "timestamp_ntz" -> "TIMESTAMP_NTZ'1970-01-01 00:00:00'")
+      val cases = zeroValues.map { case (dt, zero) =>
+        (s"map('a', $zero)", s"map('a', CAST(NULL AS $dt))")
+      } :+ ("map('a', 0, 'b', 0)", "map('b', 0, 'a', CAST(NULL AS INT))")
+      cases.foreach { case (zeroMap, nullMap) =>
+        withClue(s"$zeroMap vs $nullMap: ") {
+          // `if` keeps the maps from being constant-folded, so MapSort runs at execution time.
+          checkNullMapValueKept(spark.range(2).selectExpr(s"if(id = 0, $zeroMap, $nullMap) AS m"))
+        }
+      }
+
+      // The vectorized Parquet reader does not clear column vectors between batches, so with
+      // one row per batch the NULL value must not be read as the value of the previous row.
+      withTempPath { path =>
+        spark.range(2).selectExpr("map('a', if(id = 0, 1, NULL)) AS m")
+          .coalesce(1).write.parquet(path.getCanonicalPath)
+        withSQLConf(
+            SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> "true",
+            SQLConf.PARQUET_VECTORIZED_READER_NESTED_COLUMN_ENABLED.key -> "true",
+            SQLConf.PARQUET_VECTORIZED_READER_BATCH_SIZE.key -> "1") {
+          checkNullMapValueKept(spark.read.parquet(path.getCanonicalPath))
+        }
+      }
+    }
+  }
+
   test("SPARK-46536 Support GROUP BY CalendarIntervalType") {
     val numRows = 50
 

@@ -1029,6 +1029,15 @@ case class MapSort(base: Expression)
 
     val simpleEntryType = s"java.util.AbstractMap.SimpleEntry<$boxedKeyType, $boxedValueType>"
 
+    // A primitive getter does not return null for a null slot, so check the null bit first.
+    val getValue = CodeGenerator.getValue(values, valueType, i)
+    val getValueWithCheck = if (dataType.asInstanceOf[MapType].valueContainsNull &&
+        CodeGenerator.isPrimitiveType(valueType)) {
+      s"$values.isNullAt($i) ? null : ($boxedValueType) $getValue"
+    } else {
+      getValue
+    }
+
     val comp = if (CodeGenerator.isPrimitiveType(keyType)) {
       val v1 = ctx.freshName("v1")
       val v2 = ctx.freshName("v2")
@@ -1051,7 +1060,7 @@ case class MapSort(base: Expression)
        |for (int $i = 0; $i < $numElements; $i++) {
        |  $sortArray[$i] = new $simpleEntryType(
        |    ${CodeGenerator.getValue(keys, keyType, i)},
-       |    ${CodeGenerator.getValue(values, valueType, i)});
+       |    $getValueWithCheck);
        |}
        |
        |java.util.Arrays.parallelSort($sortArray, new java.util.Comparator<Object>() {
