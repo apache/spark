@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 from abc import ABC, abstractmethod
+from collections.abc import MutableMapping
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union, cast, overload
 
 import pyspark.sql.connect.proto as proto
@@ -56,6 +57,18 @@ __all__ = ["DataFrameReader", "DataFrameWriter"]
 
 PathOrPaths = Union[str, List[str]]
 TupleOrListOfString = Union[List[str], Tuple[str, ...]]
+
+
+def set_option(options: MutableMapping[str, Any], key: str, value: Any) -> None:
+    """
+    Set an option and remove the same key in other letter cases, so the latest spelling and
+    value win. The server cannot do this, because a protobuf map does not keep the order.
+    """
+    normalized_key = key.lower()
+    for existing_key in list(options):
+        if existing_key.lower() == normalized_key:
+            del options[existing_key]
+    options[key] = value
 
 
 class OptionUtils(ABC):
@@ -111,12 +124,7 @@ class DataFrameReader(OptionUtils):
     schema.__doc__ = PySparkDataFrameReader.schema.__doc__
 
     def option(self, key: str, value: "OptionalPrimitiveType") -> "DataFrameReader":
-        # Remove case-insensitive matches so the latest spelling and value win.
-        normalized_key = key.lower()
-        for existing_key in list(self._options):
-            if existing_key.lower() == normalized_key:
-                del self._options[existing_key]
-        self._options[key] = cast(str, to_str(value))
+        set_option(self._options, key, cast(str, to_str(value)))
         return self
 
     option.__doc__ = PySparkDataFrameReader.option.__doc__
@@ -616,7 +624,7 @@ class DataFrameWriter(OptionUtils):
     def option(self, key: str, value: "OptionalPrimitiveType") -> "DataFrameWriter":
         if value is None:
             return self
-        self._write.options[key] = to_str(value)
+        set_option(self._write.options, key, to_str(value))
         return self
 
     option.__doc__ = PySparkDataFrameWriter.option.__doc__
@@ -994,7 +1002,7 @@ class DataFrameWriterV2(OptionUtils):
     def option(self, key: str, value: "OptionalPrimitiveType") -> "DataFrameWriterV2":
         if value is None:
             return self
-        self._write.options[key] = to_str(value)
+        set_option(self._write.options, key, to_str(value))
         return self
 
     option.__doc__ = PySparkDataFrameWriterV2.option.__doc__
