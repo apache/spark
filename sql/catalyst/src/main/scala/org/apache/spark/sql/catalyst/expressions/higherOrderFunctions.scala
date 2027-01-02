@@ -1869,12 +1869,16 @@ case class MapZipWith(left: Expression, right: Expression, function: Expression)
   group = "lambda_funcs")
 // scalastyle:on line.size.limit
 case class ZipWith(left: Expression, right: Expression, function: Expression)
-  extends HigherOrderFunction with CodegenFallback with TernaryLike[Expression]
+  extends HigherOrderFunction with TernaryLike[Expression]
   with ResultTypeFromFunction {
 
   def functionForEval: Expression = functionsForEval.head
 
   override def arguments: Seq[Expression] = left :: right :: Nil
+
+  // `right` is not evaluated when `left` is null.
+  override def alwaysEvaluatedArguments: Seq[Expression] =
+    if (left.nullable) left :: Nil else arguments
 
   override def argumentTypes: Seq[AbstractDataType] = ArrayType :: ArrayType :: Nil
 
@@ -1926,6 +1930,95 @@ case class ZipWith(left: Expression, right: Expression, function: Expression)
         result
       }
     }
+  }
+
+  override def doGenCode(ctx: CodegenContext, ev: ExprCode): ExprCode = {
+    ctx.withLambdaVars(Seq(leftElemVar, rightElemVar), { case Seq(leftElemCode, rightElemCode) =>
+      val leftGen = left.genCode(ctx)
+      val rightGen = right.genCode(ctx)
+      val functionCode = functionForEval.genCode(ctx)
+
+      val leftLength = ctx.freshName("leftLength")
+      val rightLength = ctx.freshName("rightLength")
+      val numElements = ctx.freshName("numElements")
+      val arrayData = ctx.freshName("arrayData")
+      val i = ctx.freshName("i")
+
+      val initialization = CodeGenerator.createArrayData(
+        arrayData, dataType.elementType, numElements, s" $prettyName failed.")
+      val leftAssignment =
+        assignElementOrNull(ctx, leftGen.value, leftLength, leftElemCode, leftElemVar, i)
+      val rightAssignment =
+        assignElementOrNull(ctx, rightGen.value, rightLength, rightElemCode, rightElemVar, i)
+
+      // Some expressions return internal buffers that we have to copy
+      val copy = if (CodeGenerator.isPrimitiveType(function.dataType)) {
+        s"${functionCode.value}"
+      } else {
+        s"InternalRow.copyValue(${functionCode.value})"
+      }
+      val resultNull = if (function.nullable) Some(functionCode.isNull.toString) else None
+      val resultAssignment = CodeGenerator.setArrayElement(
+        arrayData, dataType.elementType, i, copy, isNull = resultNull)
+
+      val setNotNull = if (nullable) s"${ev.isNull} = false;" else ""
+      val zipCode =
+        s"""
+           |$setNotNull
+           |final int $leftLength = ${leftGen.value}.numElements();
+           |final int $rightLength = ${rightGen.value}.numElements();
+           |final int $numElements = Math.max($leftLength, $rightLength);
+           |$initialization
+           |for (int $i = 0; $i < $numElements; $i++) {
+           |  $leftAssignment
+           |  $rightAssignment
+           |  ${functionCode.code}
+           |  $resultAssignment
+           |}
+           |${ev.value} = $arrayData;
+         """.stripMargin
+      val evalCode = ctx.nullSafeExec(left.nullable, leftGen.isNull) {
+        s"${rightGen.code}\n" + ctx.nullSafeExec(right.nullable, rightGen.isNull)(zipCode)
+      }
+
+      val javaType = CodeGenerator.javaType(dataType)
+      val resultDeclaration =
+        s"$javaType ${ev.value} = ${CodeGenerator.defaultValue(dataType)};"
+      if (nullable) {
+        ev.copy(code = code"""
+          |${leftGen.code}
+          |boolean ${ev.isNull} = true;
+          |$resultDeclaration
+          |$evalCode
+        """.stripMargin)
+      } else {
+        ev.copy(code = code"""
+          |${leftGen.code}
+          |$resultDeclaration
+          |$evalCode
+        """.stripMargin, isNull = FalseLiteral)
+      }
+    })
+  }
+
+  // Assigns the element at `index` to the lambda variable, or null past the end of the array.
+  private def assignElementOrNull(
+      ctx: CodegenContext,
+      array: String,
+      length: String,
+      elementCode: ExprCode,
+      elementVar: NamedLambdaVariable,
+      index: String): String = {
+    val elementType = elementVar.dataType
+    val elementAtomic = ctx.addReferenceObj("lambdaElement", elementVar.value)
+    // Some arrays fail when the value of a null element is read.
+    s"""
+      ${elementCode.isNull} = $index >= $length || $array.isNullAt($index);
+      ${elementCode.value} = ${elementCode.isNull}
+        ? ${CodeGenerator.defaultValue(elementType)}
+        : ${CodeGenerator.getValue(array, elementType, index)};
+      ${assignAtomic(elementAtomic, elementCode.value, elementCode.isNull, nullable = true)}
+    """
   }
 
   override def nodeName: String = "zip_with"
