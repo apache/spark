@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 import os
+import time
 import uuid
 import weakref
 from collections.abc import Generator
@@ -28,7 +29,7 @@ from grpc_status import rpc_status
 import pyspark.sql.connect.proto as pb2
 import pyspark.sql.connect.proto.base_pb2_grpc as grpc_lib
 from pyspark.errors import PySparkRuntimeError
-from pyspark.sql.connect.client.retries import RetryException, Retrying
+from pyspark.sql.connect.client.retries import NoProgressBackoff, RetryException, Retrying
 from pyspark.sql.connect.logging import logger
 from pyspark.util import disable_gc
 
@@ -105,6 +106,12 @@ class ExecutePlanResponseReattachableIterator(Generator):
         # finishes without producing one, another iterator needs to be reattached.
         self._result_complete = False
 
+        # Paces the reattaches after streams that the server ended with no response
+        # (see _pace_empty_stream): when the current stream was requested, and whether
+        # it gave a response.
+        self._stream_requested = time.monotonic()
+        self._stream_responded = False
+
         # Initial iterator comes from ExecutePlan request.
         # Note: This is not retried, because no error would ever be thrown here, and GRPC will only
         # throw error on first self._has_next().
@@ -169,7 +176,11 @@ class ExecutePlanResponseReattachableIterator(Generator):
             return False
         else:
             try:
-                for attempt in self._retrying():
+                retrying = self._retrying()
+                # This call returns on the first response, so the streams that end with no
+                # response since the last one are all paced here, with one backoff.
+                empty_stream_backoff = retrying.no_progress_backoff()
+                for attempt in retrying:
                     with attempt:
                         if self._current is None:
                             try:
@@ -187,6 +198,8 @@ class ExecutePlanResponseReattachableIterator(Generator):
                         # arrive, we keep reattaching.
                         if not self._result_complete and not has_next:
                             while not has_next:
+                                if not self._stream_responded:
+                                    self._pace_empty_stream(retrying, empty_stream_backoff)
                                 # unset iterator for new ReattachExecute to be called in _call_iter
                                 self._iterator = None
                                 # shouldn't change
@@ -260,6 +273,9 @@ class ExecutePlanResponseReattachableIterator(Generator):
         Called inside retry block, so retryable failure will get handled upstream.
         """
         if self._iterator is None:
+            # A new stream is requested (see _pace_empty_stream).
+            self._stream_requested = time.monotonic()
+            self._stream_responded = False
             # we get a new iterator with ReattachExecute if it was unset.
             self._iterator = iter(
                 self._stub.ReattachExecute(
@@ -270,7 +286,9 @@ class ExecutePlanResponseReattachableIterator(Generator):
             )
 
         try:
-            return iter_fun()
+            response = iter_fun()
+            self._stream_responded = True
+            return response
         except grpc.RpcError as e:
             status = rpc_status.from_call(cast(grpc.Call, e))
             unexpected_error = next(
@@ -291,6 +309,8 @@ class ExecutePlanResponseReattachableIterator(Generator):
                         messageParameters={"error_type": unexpected_error},
                     )
                 # Try a new ExecutePlan, and throw upstream for retry.
+                self._stream_requested = time.monotonic()
+                self._stream_responded = False
                 self._iterator = iter(
                     self._stub.ExecutePlan(
                         self._initial_request,
@@ -364,3 +384,20 @@ class ExecutePlanResponseReattachableIterator(Generator):
     def close(self) -> None:
         self._release_all()
         return super().close()
+
+    def _pace_empty_stream(self, retrying: Retrying, backoff: NoProgressBackoff) -> None:
+        """
+        Waits the next wait of `backoff` before the reattach after a stream that the server
+        ended before ResultComplete with no response.
+
+        The wait is the sleep of the retries, which Ctrl-C ends. Like that sleep, an interrupt
+        of the operation or a stop() of the session does not end it; the reattach after it
+        fails then.
+        """
+        wait = backoff.next_wait(time.monotonic() - self._stream_requested)
+        if wait > 0:
+            logger.debug(
+                f"Waiting {wait:.3f} s before reattaching operation {self._operation_id} "
+                "after a stream that gave no response."
+            )
+            retrying.sleep(wait)

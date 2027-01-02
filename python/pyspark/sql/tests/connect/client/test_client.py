@@ -21,6 +21,7 @@ import importlib
 import inspect
 import logging
 import os
+import signal
 import sys
 import sysconfig
 import textwrap
@@ -1810,6 +1811,253 @@ class SparkConnectClientReattachTestCase(unittest.TestCase):
             self.assertEqual(1, stub.release_calls)
 
         eventually(timeout=1, catch_assertions=True)(check)()
+
+    def _scripted_stub(self, execute, reattach, empty_hold_s=0.0, now=time.monotonic, advance=None):
+        """A stub that scripts each ExecutePlan and ReattachExecute stream by kind."""
+
+        class ScriptedStub:
+            def __init__(self):
+                self._lock = threading.Lock()
+                self._scripts = {"ExecutePlan": list(execute), "ReattachExecute": list(reattach)}
+                self._calls = {"ExecutePlan": 0, "ReattachExecute": 0}
+                self.times = []
+                self.reattach_requests = []
+
+            def set_reattach(self, script):
+                with self._lock:
+                    self._scripts["ReattachExecute"] = list(script)
+                    self._calls["ReattachExecute"] = 0
+
+            def request_times(self, *names):
+                with self._lock:
+                    return [at for name, at in self.times if name in names]
+
+            def gaps(self, *names):
+                times = self.request_times(*names)
+                return [round(b - a, 6) for a, b in zip(times, times[1:])]
+
+            def _next_stream(self, method):
+                with self._lock:
+                    self.times.append((method, now()))
+                    script = self._scripts[method]
+                    idx = self._calls[method]
+                    self._calls[method] = idx + 1
+                    kind = script[min(idx, len(script) - 1)]
+
+                def stream():
+                    if kind == "complete":
+                        yield proto.ExecutePlanResponse(
+                            response_id=str(uuid.uuid4()),
+                            result_complete=proto.ExecutePlanResponse.ResultComplete(),
+                        )
+                    elif kind == "batch_then_end":
+                        yield proto.ExecutePlanResponse(response_id="first")
+                    elif kind == "response":
+                        yield proto.ExecutePlanResponse(response_id=str(uuid.uuid4()))
+                    elif kind == "empty":
+                        if empty_hold_s:
+                            if advance is not None:
+                                advance(empty_hold_s)
+                            else:
+                                time.sleep(empty_hold_s)
+                    elif kind == "unavailable":
+                        raise TestException("unavailable", grpc.StatusCode.UNAVAILABLE)
+                    else:
+                        raise ValueError(f"Unknown stream {kind}")
+
+                return stream()
+
+            def ExecutePlan(self, req, *args, **kwargs):
+                return self._next_stream("ExecutePlan")
+
+            def ReattachExecute(self, req, *args, **kwargs):
+                with self._lock:
+                    self.reattach_requests.append(req)
+                return self._next_stream("ReattachExecute")
+
+            def ReleaseExecute(self, req, *args, **kwargs):
+                return proto.ReleaseExecuteResponse()
+
+        return ScriptedStub()
+
+    def _run_paced_script(self, execute, reattach, empty_hold_s=0.0):
+        """Run ExecutePlanResponseReattachableIterator against a scripted stub with a fake clock."""
+        t = [0.0]
+        sleeps = []
+
+        def now():
+            return t[0]
+
+        def advance(seconds):
+            t[0] += seconds
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            t[0] += seconds
+
+        stub = self._scripted_stub(
+            execute, reattach, empty_hold_s=empty_hold_s, now=now, advance=advance
+        )
+
+        def retrying():
+            return Retrying(DefaultPolicy(), sleep=fake_sleep, now=now)
+
+        with mock.patch("pyspark.sql.connect.client.reattach.time.monotonic", now):
+            ite = ExecutePlanResponseReattachableIterator(self.request, stub, retrying, [])
+            responses = list(ite)
+        return stub, responses, sleeps
+
+    def test_reattaches_after_empty_streams_are_paced(self):
+        # Empty ReattachExecute streams are paced by DefaultPolicy (0, 50, 200, 800 ms, then
+        # 3.2-3.7 s with jitter), rather than spinning in a busy loop, and each reattach resumes
+        # from the last response read.
+        stub, responses, sleeps = self._run_paced_script(
+            execute=["batch_then_end"],
+            reattach=["empty"] * 5 + ["complete"],
+        )
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(len(stub.reattach_requests), 6)
+        self.assertEqual([r.last_response_id for r in stub.reattach_requests], ["first"] * 6)
+        times = stub.request_times("ReattachExecute")
+        # First two at 0 s, then after 50, 200 and 800 ms: 5 in the first 3 s.
+        for actual, expected in zip(times[:5], [0.0, 0.0, 0.05, 0.25, 1.05]):
+            self.assertAlmostEqual(actual, expected)
+        self.assertTrue(3.2 <= sleeps[3] <= 3.7, sleeps)
+        self.assertEqual(len([at for at in times if at < 3.0]), 5)
+
+    def test_a_response_resets_the_pacing_of_empty_streams(self):
+        # Three empty streams, a response, three empty streams and the end: the waits are 0, 50
+        # and 200 ms, then 0, 50 and 200 ms again, 0.5 s in all. Without the reset, the last
+        # waits would be 0.8, 3.2 and 12.8 s.
+        empty = ["empty"] * 3
+        stub, responses, sleeps = self._run_paced_script(
+            execute=["batch_then_end"],
+            reattach=empty + ["response"] + empty + ["complete"],
+        )
+        self.assertEqual(len(responses), 3)
+        self.assertEqual(len(stub.reattach_requests), 8)
+        self.assertEqual([round(s, 6) for s in sleeps], [0.05, 0.2, 0.05, 0.2])
+
+    def test_empty_streams_held_open_add_no_wait(self):
+        # A server holding each empty stream open for 1 s (as for senderMaxStreamDuration) gets
+        # no added wait: four empty streams held 1 s each are reattached 1 s apart.
+        stub, responses, sleeps = self._run_paced_script(
+            execute=["batch_then_end"],
+            reattach=["empty"] * 4 + ["complete"],
+            empty_hold_s=1.0,
+        )
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(len(stub.reattach_requests), 5)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(stub.gaps("ReattachExecute"), [1.0, 1.0, 1.0, 1.0])
+
+    def test_empty_streams_held_open_do_not_grow_the_pacing(self):
+        # Ten empty streams held open for 300 ms each are reattached at once with no growth of
+        # the backoff. If held-open streams grew the backoff, waits from the fourth on would be
+        # 0.5, 2.9 and 12.5 s.
+        stub, responses, sleeps = self._run_paced_script(
+            execute=["batch_then_end"],
+            reattach=["empty"] * 10 + ["complete"],
+            empty_hold_s=0.3,
+        )
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(len(stub.reattach_requests), 11)
+        self.assertEqual(sleeps, [])
+        self.assertEqual(stub.gaps("ReattachExecute"), [0.3] * 10)
+
+    def test_an_unavailable_error_keeps_the_pacing_of_empty_streams(self):
+        # Three empty streams, a reattach that fails with UNAVAILABLE, an empty stream and the
+        # end. The retry of the failure waits its own 50 ms, and the empty streams around it are
+        # paced by one backoff: the waits after them are 0, 50 and 200 ms, then 800 ms.
+        stub, responses, _ = self._run_paced_script(
+            execute=["batch_then_end"],
+            reattach=["empty"] * 3 + ["unavailable", "empty", "complete"],
+        )
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(len(stub.reattach_requests), 6)
+        self.assertEqual(stub.gaps("ReattachExecute"), [0.0, 0.05, 0.2, 0.05, 0.8])
+
+    def test_an_execute_plan_stream_with_no_response_is_paced(self):
+        # The ExecutePlan stream ends with no response, then two reattached streams do too, and
+        # the third gives a response. The ExecutePlan stream is the first empty stream, so the
+        # waits after the three are 0, 50 and 200 ms; after the response, the end is read at once.
+        stub, responses, _ = self._run_paced_script(
+            execute=["empty"],
+            reattach=["empty"] * 2 + ["batch_then_end", "complete"],
+        )
+        self.assertEqual(len(responses), 2)
+        self.assertEqual(len(stub.request_times("ExecutePlan")), 1)
+        self.assertEqual(len(stub.reattach_requests), 4)
+        self.assertEqual(
+            stub.gaps("ExecutePlan", "ReattachExecute"),
+            [0.0, 0.05, 0.2, 0.0],
+        )
+
+    def test_reattaches_that_make_progress_are_not_bounded(self):
+        # Each stream that the server ends early sends a new response first: the result goes on
+        # for as many reattaches as it takes, with no wait.
+        stub, responses, sleeps = self._run_paced_script(
+            execute=["batch_then_end"],
+            reattach=["response"] * 50 + ["complete"],
+        )
+        self.assertEqual(len(responses), 52)
+        self.assertEqual(len(stub.reattach_requests), 51)
+        self.assertEqual(sleeps, [])
+
+    @unittest.skipIf(
+        threading.current_thread() is not threading.main_thread()
+        or not hasattr(signal, "pthread_kill"),
+        "SIGINT delivery to main thread requires main thread and signal.pthread_kill",
+    )
+    def test_an_interrupt_ends_the_wait_between_empty_streams(self):
+        # Ctrl-C after the fifth ReattachExecute, 0.2 s into the 3.2 to 3.7 s wait after it,
+        # ends the wait at once with KeyboardInterrupt and no more calls.
+        stub = self._scripted_stub(execute=["batch_then_end"], reattach=["empty"])
+        main_tid = threading.main_thread().ident
+        done = threading.Event()
+        lock = threading.Lock()
+        interrupted_at = []
+
+        def send_sigint():
+            deadline = time.monotonic() + 10
+            while len(stub.request_times("ReattachExecute")) < 5 and time.monotonic() < deadline:
+                if done.wait(0.01):
+                    return
+            if done.wait(0.2):
+                return
+            with lock:
+                if done.is_set():
+                    return
+                if len(stub.request_times("ReattachExecute")) == 5:
+                    interrupted_at.append(time.monotonic())
+                    signal.pthread_kill(main_tid, signal.SIGINT)
+            if interrupted_at and done.wait(5):
+                return
+            stub.set_reattach(["complete"])
+
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        helper = threading.Thread(target=send_sigint, daemon=True)
+        interrupted = False
+        ite = ExecutePlanResponseReattachableIterator(
+            self.request, stub, lambda: Retrying(DefaultPolicy()), []
+        )
+        try:
+            helper.start()
+            try:
+                list(ite)
+            except KeyboardInterrupt:
+                interrupted = True
+            ended = time.monotonic()
+        finally:
+            with lock:
+                done.set()
+            helper.join(15)
+            signal.signal(signal.SIGINT, previous)
+            ite.close()
+
+        self.assertTrue(interrupted, "KeyboardInterrupt was not raised during empty-stream wait")
+        self.assertLess(ended - interrupted_at[0], 1.0)
+        self.assertEqual(len(stub.request_times("ReattachExecute")), 5)
 
     def test_server_unreachable(self):
         # DNS resolution should fail for "foo". This error is a retriable UNAVAILABLE error.
