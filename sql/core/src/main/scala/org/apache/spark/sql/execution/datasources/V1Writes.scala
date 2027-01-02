@@ -24,10 +24,11 @@ import org.apache.spark.sql.catalyst.optimizer.{EliminateSorts, FoldablePropagat
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, Sort}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.command.DataWritingCommand
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.types.{StringType, VariantType}
 
 trait V1WriteCommand extends DataWritingCommand {
   /**
@@ -121,6 +122,11 @@ object V1WritesUtils {
       options: Map[String, String]): Option[WriterBucketSpec] = {
     bucketSpec.map { spec =>
       val bucketColumns = spec.bucketColumnNames.map(c => dataColumns.find(_.name == c).get)
+      // VARIANT bucket columns are not supported yet (SPARK-63070): the bucket id would hash the
+      // stored bytes, outside the plan that canonicalizes Variants.
+      if (bucketColumns.exists(_.dataType.existsRecursively(_.isInstanceOf[VariantType]))) {
+        throw QueryExecutionErrors.unsupportedDataTypeError(VariantType)
+      }
 
       if (options.getOrElse(BucketingUtils.optionForHiveCompatibleBucketWrite, "false") ==
         "true") {
