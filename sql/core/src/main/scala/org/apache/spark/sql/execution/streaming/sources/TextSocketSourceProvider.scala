@@ -52,7 +52,8 @@ class TextSocketSourceProvider extends SimpleTableProvider with DataSourceRegist
     } match {
       case Success(_) =>
       case Failure(_) =>
-        throw QueryCompilationErrors.invalidIncludeTimestampValueError()
+        throw QueryCompilationErrors.invalidIncludeTimestampValueError(
+          params.get("includeTimestamp"))
     }
   }
 

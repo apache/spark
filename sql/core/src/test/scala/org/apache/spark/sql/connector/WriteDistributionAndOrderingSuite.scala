@@ -1033,18 +1033,20 @@ class WriteDistributionAndOrderingSuite extends DistributionAndOrderingSuiteBase
         .option("checkpointLocation", checkpointDir.getAbsolutePath)
         .outputMode("append")
 
-      val analysisException = intercept[AnalysisException] {
-        val query = writer.toTable(tableNameAsString)
+      checkError(
+        exception = intercept[AnalysisException] {
+          val query = writer.toTable(tableNameAsString)
 
-        inputData.addData(
-          (1, "a", Date.valueOf("2021-01-01")),
-          (2, "b", Date.valueOf("2022-02-02")))
+          inputData.addData(
+            (1, "a", Date.valueOf("2021-01-01")),
+            (2, "b", Date.valueOf("2022-02-02")))
 
-        query.processAllAvailable()
-        query.stop()
-      }
-
-      assert(analysisException.message.contains("Sinks cannot request distribution and ordering"))
+          query.processAllAvailable()
+          query.stop()
+        },
+        condition = "UNSUPPORTED_FEATURE.CONTINUOUS_WRITE_DISTRIBUTION_AND_ORDERING",
+        sqlState = "0A000",
+        parameters = Map.empty[String, String])
     }
   }
 

@@ -161,23 +161,15 @@ class PathFilterSuite extends SharedSparkSession {
   }
 
   test("SPARK-31962: modifiedBefore/modifiedAfter is specified with an invalid date") {
-    executeTestWithBadOption(
-      Map("modifiedBefore" -> "2024-05+1 01:00:00"),
-      Seq("The timestamp provided", "modifiedbefore", "2024-05+1 01:00:00"))
-
-    executeTestWithBadOption(
-      Map("modifiedAfter" -> "2024-05+1 01:00:00"),
-      Seq("The timestamp provided", "modifiedafter", "2024-05+1 01:00:00"))
+    executeTestWithBadOption(Map("modifiedBefore" -> "2024-05+1 01:00:00"),
+      "modifiedbefore", "2024-05+1 01:00:00")
+    executeTestWithBadOption(Map("modifiedAfter" -> "2024-05+1 01:00:00"),
+      "modifiedafter", "2024-05+1 01:00:00")
   }
 
   test("SPARK-31962: modifiedBefore/modifiedAfter - empty option") {
-    executeTestWithBadOption(
-      Map("modifiedBefore" -> ""),
-      Seq("The timestamp provided", "modifiedbefore"))
-
-    executeTestWithBadOption(
-      Map("modifiedAfter" -> ""),
-      Seq("The timestamp provided", "modifiedafter"))
+    executeTestWithBadOption(Map("modifiedBefore" -> ""), "modifiedbefore", "")
+    executeTestWithBadOption(Map("modifiedAfter" -> ""), "modifiedafter", "")
   }
 
   test("SPARK-31962: modifiedBefore/modifiedAfter filter takes into account local timezone " +
@@ -259,17 +251,23 @@ class PathFilterSuite extends SharedSparkSession {
 
   private def executeTestWithBadOption(
       options: Map[String, String],
-      expectedMsgParts: Seq[String]): Unit = {
+      expectedOption: String,
+      expectedValue: String): Unit = {
     withTempDir { dir =>
       createSingleFile(dir)
-      val exc = intercept[AnalysisException] {
-        var dfReader = spark.read.format("csv")
-        options.foreach { case (key, value) =>
-          dfReader = dfReader.option(key, value)
-        }
-        dfReader.load(dir.getCanonicalPath)
-      }
-      expectedMsgParts.foreach { msg => assert(exc.getMessage.contains(msg)) }
+      checkError(
+        exception = intercept[AnalysisException] {
+          var dfReader = spark.read.format("csv")
+          options.foreach { case (key, value) =>
+            dfReader = dfReader.option(key, value)
+          }
+          dfReader.load(dir.getCanonicalPath)
+        },
+        condition = "INVALID_DATA_SOURCE_OPTION_VALUE.TIMESTAMP",
+        sqlState = "42616",
+        parameters = Map(
+          "option" -> s"\"${expectedOption}\"",
+          "value" -> s"\"${expectedValue}\""))
     }
   }
 

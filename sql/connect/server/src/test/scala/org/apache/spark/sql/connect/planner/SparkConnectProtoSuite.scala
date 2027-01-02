@@ -970,6 +970,31 @@ class SparkConnectProtoSuite extends PlanTest with SparkConnectPlanTest {
     }
   }
 
+  test("CreateView with an invalid view name") {
+    checkError(
+      exception = intercept[AnalysisException] {
+        transform(localRelation.createView("cat.db.v", global = false, replace = true))
+      },
+      condition = "IDENTIFIER_TOO_MANY_NAME_PARTS",
+      sqlState = "42601",
+      parameters = Map("identifier" -> "`cat`.`db`.`v`", "limit" -> "2"))
+
+    Seq("t~", "a`b").foreach { name =>
+      checkError(
+        exception = intercept[AnalysisException] {
+          transform(localRelation.createView(name, global = false, replace = true))
+        },
+        condition = "INVALID_TEMP_VIEW_NAME",
+        sqlState = "42602",
+        parameters = Map("viewName" -> s"\"${name}\""))
+    }
+
+    withView("`a``b`") {
+      transform(localRelation.createView("`a``b`", global = false, replace = true))
+      assert(spark.catalog.tableExists("`a``b`"))
+    }
+  }
+
   test("Project does not require an input") {
     comparePlans(select(1), spark.sql("SELECT 1"))
   }

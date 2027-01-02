@@ -608,13 +608,14 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
       parameters = Map("operation" -> "jdbc"))
 
     w = df.write.bucketBy(2, "value")
-    var e = intercept[AnalysisException](w.jdbc(null, null, null))
-    Seq("jdbc", "does not support bucketBy right now").foreach { s =>
-      assert(e.getMessage.toLowerCase(Locale.ROOT).contains(s.toLowerCase(Locale.ROOT)))
-    }
+    checkError(
+      exception = intercept[AnalysisException](w.jdbc(null, null, null)),
+      condition = "BUCKETING_NOT_SUPPORTED",
+      sqlState = "42000",
+      parameters = Map("operation" -> "jdbc"))
 
     w = df.write.clusterBy("value")
-    e = intercept[AnalysisException](w.jdbc(null, null, null))
+    var e = intercept[AnalysisException](w.jdbc(null, null, null))
     Seq("jdbc", "clustering").foreach { s =>
       assert(e.getMessage.toLowerCase(Locale.ROOT).contains(s.toLowerCase(Locale.ROOT)))
     }
@@ -626,10 +627,11 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
     }
 
     w = df.write.bucketBy(2, "value").sortBy("value")
-    e = intercept[AnalysisException](w.jdbc(null, null, null))
-    Seq("jdbc", "does not support bucketBy and sortBy right now").foreach { s =>
-      assert(e.getMessage.toLowerCase(Locale.ROOT).contains(s.toLowerCase(Locale.ROOT)))
-    }
+    checkError(
+      exception = intercept[AnalysisException](w.jdbc(null, null, null)),
+      condition = "BUCKETING_NOT_SUPPORTED",
+      sqlState = "42000",
+      parameters = Map("operation" -> "jdbc"))
   }
 
   test("prevent all column partitioning") {
@@ -1488,9 +1490,11 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
 
   test("SPARK-32516: 'path' or 'paths' option cannot coexist with load()'s path parameters") {
     def verifyLoadFails(f: => DataFrame): Unit = {
-      val e = intercept[AnalysisException](f)
-      assert(e.getMessage.contains(
-        "Either remove the path option if it's the same as the path parameter"))
+      checkError(
+        exception = intercept[AnalysisException](f),
+        condition = "CONFLICTING_LOAD_PATHS",
+        sqlState = "42613",
+        parameters = Map("config" -> "\"spark.sql.legacy.pathOptionBehavior.enabled\""))
     }
 
     val path = "/tmp"
@@ -1530,9 +1534,13 @@ class DataFrameReaderWriterSuite extends SharedSparkSession with BeforeAndAfter 
 
   test("SPARK-32516: 'path' option cannot coexist with save()'s path parameter") {
     def verifyLoadFails(f: => Unit): Unit = {
-      val e = intercept[AnalysisException](f)
-      assert(e.getMessage.contains(
-        "Either remove the path option, or call save() without the parameter"))
+      checkError(
+        exception = intercept[AnalysisException](f),
+        condition = "CONFLICTING_PATH_OPTION",
+        sqlState = "42613",
+        parameters = Map(
+          "method" -> "save",
+          "config" -> "\"spark.sql.legacy.pathOptionBehavior.enabled\""))
     }
 
     val df = Seq(1).toDF()

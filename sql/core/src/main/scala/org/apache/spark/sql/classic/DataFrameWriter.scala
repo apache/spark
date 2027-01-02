@@ -131,7 +131,7 @@ final class DataFrameWriter[T] private[sql](ds: Dataset[T]) extends sql.DataFram
   private[sql] def saveCommand(path: Option[String]): LogicalPlan = {
     if (path.isDefined && !df.sparkSession.sessionState.conf.legacyPathOptionBehavior &&
         extraOptions.contains("path")) {
-      throw QueryCompilationErrors.pathOptionNotSetCorrectlyWhenWritingError()
+      throw QueryCompilationErrors.setPathOptionAndCallWithPathParameterError("save")
     }
     if (source.toLowerCase(Locale.ROOT) == DDLUtils.HIVE_PROVIDER) {
       throw QueryCompilationErrors.cannotOperateOnHiveDataSourceFilesError("write")

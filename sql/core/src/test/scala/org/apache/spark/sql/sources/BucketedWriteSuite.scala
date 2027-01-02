@@ -106,7 +106,8 @@ abstract class BucketedWriteSuite extends QueryTest {
       exception = intercept[AnalysisException] {
         df.write.bucketBy(2, "i").parquet("/tmp/path")
       },
-      condition = "_LEGACY_ERROR_TEMP_1312",
+      condition = "BUCKETING_NOT_SUPPORTED",
+      sqlState = "42000",
       parameters = Map("operation" -> "save"))
   }
 
@@ -116,7 +117,8 @@ abstract class BucketedWriteSuite extends QueryTest {
       exception = intercept[AnalysisException] {
         df.write.bucketBy(2, "i").sortBy("i").parquet("/tmp/path")
       },
-      condition = "_LEGACY_ERROR_TEMP_1313",
+      condition = "BUCKETING_NOT_SUPPORTED",
+      sqlState = "42000",
       parameters = Map("operation" -> "save"))
   }
 
@@ -126,7 +128,8 @@ abstract class BucketedWriteSuite extends QueryTest {
       exception = intercept[AnalysisException] {
         df.write.bucketBy(2, "i").insertInto("tt")
       },
-      condition = "_LEGACY_ERROR_TEMP_1312",
+      condition = "BUCKETING_NOT_SUPPORTED",
+      sqlState = "42000",
       parameters = Map("operation" -> "insertInto"))
   }
 
@@ -136,7 +139,8 @@ abstract class BucketedWriteSuite extends QueryTest {
       exception = intercept[AnalysisException] {
         df.write.bucketBy(2, "i").sortBy("i").insertInto("tt")
       },
-      condition = "_LEGACY_ERROR_TEMP_1313",
+      condition = "BUCKETING_NOT_SUPPORTED",
+      sqlState = "42000",
       parameters = Map("operation" -> "insertInto"))
   }
 

@@ -115,12 +115,18 @@ class DataFramePivotSuite extends SharedSparkSession {
   }
 
   test("pivot max values enforced") {
-    spark.conf.set(SQLConf.DATAFRAME_PIVOT_MAX_VALUES.key, 1)
-    intercept[AnalysisException](
-      courseSales.groupBy("year").pivot("course")
-    )
-    spark.conf.set(SQLConf.DATAFRAME_PIVOT_MAX_VALUES.key,
-      SQLConf.DATAFRAME_PIVOT_MAX_VALUES.defaultValue.get)
+    withSQLConf(SQLConf.DATAFRAME_PIVOT_MAX_VALUES.key -> "1") {
+      checkError(
+        exception = intercept[AnalysisException](
+          courseSales.groupBy("year").pivot("course")
+        ),
+        condition = "PIVOT_VALUES_LIMIT_EXCEEDED",
+        sqlState = "54000",
+        parameters = Map(
+          "pivotColumn" -> "\"course\"",
+          "maxValues" -> "1",
+          "config" -> "\"spark.sql.pivotMaxValues\""))
+    }
   }
 
   test("pivot with UnresolvedFunction") {

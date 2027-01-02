@@ -119,8 +119,11 @@ final class DataFrameWriterV2[T] private[sql](table: String, ds: Dataset[T])
         LogicalExpressions.hours(ref(attr.name))
       case PartitionTransform.BUCKET(Seq(Literal(numBuckets: Int, IntegerType), attr: Attribute)) =>
         LogicalExpressions.bucket(numBuckets, Array(ref(attr.name)))
-      case PartitionTransform.BUCKET(Seq(numBuckets, e)) =>
-        throw QueryCompilationErrors.invalidBucketsNumberError(numBuckets.toString, e.toString)
+      case expr @ PartitionTransform.BUCKET(Seq(Literal(_: Int, IntegerType), _)) =>
+        // The number of buckets is valid, but the bucketed expression is not a column.
+        throw QueryCompilationErrors.invalidPartitionTransformationError(expr)
+      case PartitionTransform.BUCKET(Seq(numBuckets, _)) =>
+        throw QueryCompilationErrors.invalidBucketsNumberError(numBuckets)
       case attr: Attribute =>
         LogicalExpressions.identity(ref(attr.name))
       case expr =>

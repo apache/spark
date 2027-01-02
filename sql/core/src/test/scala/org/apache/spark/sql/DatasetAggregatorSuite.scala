@@ -412,11 +412,13 @@ class DatasetAggregatorSuite extends SharedSparkSession {
     checkDataset(agg1, (3, 5, 7, 9, 11))
 
     // Passes typed columns to untyped `Dataset.select` API.
-    val err = intercept[AnalysisException] {
-      df.select(fooAgg(1), fooAgg(2), fooAgg(3), fooAgg(4), fooAgg(5), fooAgg(6))
-    }.getMessage
-    assert(err.contains("cannot be passed in untyped `select` API. " +
-      "Use the typed `Dataset.select` API instead."))
+    checkError(
+      exception = intercept[AnalysisException] {
+        df.select(fooAgg(1), fooAgg(2), fooAgg(3), fooAgg(4), fooAgg(5), fooAgg(6))
+      },
+      condition = "TYPED_COLUMN_IN_UNTYPED_SELECT",
+      sqlState = "42K0E",
+      parameters = Map("typedCol" -> "\"FooAgg() AS foo_agg_1\""))
   }
 
   test("SPARK-40906: Mode should copy keys before inserting into Map") {
