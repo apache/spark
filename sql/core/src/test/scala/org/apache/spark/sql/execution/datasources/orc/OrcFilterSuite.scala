@@ -21,7 +21,7 @@ import java.io.File
 import java.math.MathContext
 import java.nio.charset.StandardCharsets
 import java.sql.{Date, Timestamp}
-import java.time.{Duration, Instant, LocalDateTime, LocalTime, Period, ZoneOffset}
+import java.time.{Duration, Instant, LocalDate, LocalDateTime, LocalTime, Period, ZoneOffset}
 
 import scala.jdk.CollectionConverters._
 
@@ -99,6 +99,50 @@ class OrcFilterSuite extends OrcTest with SharedSparkSession {
       assert(filter.asInstanceOf[SearchArgumentImpl].toOldString == stringExpr)
     }
     checkFilterPredicate(df, predicate, checkLogicalOperator)
+  }
+
+  test("SPARK-62494: reject bloom-filter predicates on rebased dates") {
+    import org.apache.spark.sql.catalyst.util.DateTimeUtils.{localDateToDays, toJavaDate}
+    import org.apache.spark.sql.sources.{EqualNullSafe, EqualTo, GreaterThanOrEqual, In}
+
+    val schema = new StructType().add("d", DateType)
+    val rebased = Date.valueOf("1400-11-20")
+    val beforeCommonEra = toJavaDate(localDateToDays(LocalDate.of(-2000, 1, 1)))
+    val modern = Date.valueOf("2000-11-20")
+    Seq(
+      EqualTo("d", rebased),
+      EqualTo("d", beforeCommonEra),
+      EqualNullSafe("d", rebased),
+      In("d", Array[Any](modern, rebased))).foreach { predicate =>
+      assert(OrcFilters.createFilter(schema, Seq(predicate)).isEmpty, predicate)
+    }
+    // The legacy API can map a proleptic Gregorian date in the cutover gap to this value.
+    assert(OrcFilters.createFilter(schema, Seq(EqualTo("d", Date.valueOf("1582-10-15")))).isEmpty)
+    assert(OrcFilters.createFilter(schema, Seq(EqualTo("d", LocalDate.of(1582, 10, 15)))).nonEmpty)
+    Seq(EqualTo("d", modern), GreaterThanOrEqual("d", rebased)).foreach {
+      predicate => assert(OrcFilters.createFilter(schema, Seq(predicate)).nonEmpty, predicate)
+    }
+  }
+
+  test("SPARK-62494: retain matching rows in ORC files with date bloom filters") {
+    withTempPath { dir =>
+      sql("SELECT DATE'1400-11-20' AS d UNION ALL SELECT DATE'1582-10-15'").write
+        .option("orc.bloom.filter.columns", "d")
+        .orc(dir.getCanonicalPath)
+      val dates = spark.read.orc(dir.getCanonicalPath)
+      for (java8Api <- Seq(false, true)) {
+        withSQLConf(SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString) {
+          val expected = if (java8Api) LocalDate.of(1400, 11, 20) else Date.valueOf("1400-11-20")
+          Seq(
+            "d = DATE'1400-11-20'",
+            "d <=> DATE'1400-11-20'",
+            "d IN (DATE'1400-11-20', DATE'2000-01-01')"
+          ).foreach(predicate => checkAnswer(dates.where(predicate), Row(expected)))
+          assert(dates.where("d = DATE'1582-10-15'").count() == 1L)
+          assert(dates.where("d = DATE'1582-10-10'").count() == 0L)
+        }
+      }
+    }
   }
 
   test("filter pushdown - integer") {
