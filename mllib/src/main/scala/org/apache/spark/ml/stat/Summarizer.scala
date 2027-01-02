@@ -698,19 +698,27 @@ private[spark] class SummarizerBuffer(
     Vectors.dense(realVariance.map(math.sqrt))
   }
 
+  /**
+   * Weighted sum of squared deviations from the mean, including implicit zeros.
+   */
+  def centeredSumOfSquares(i: Int): Double = {
+    require(currM2n != null, "A non-empty summary with variance or std is required.")
+    val mean = currMean(i)
+    val weight = currWeightSum(i)
+    // Guard against negative values due to rounding.
+    math.max(currM2n(i) + mean * mean * weight * (totalWeightSum - weight) / totalWeightSum, 0.0)
+  }
+
   private def computeVariance: Array[Double] = {
     val realVariance = Array.ofDim[Double](n)
     val denominator = totalWeightSum - (weightSquareSum / totalWeightSum)
 
     // Sample variance is computed, if the denominator is less than 0, the variance is just 0.
     if (denominator > 0.0) {
-      val deltaMean = currMean
       var i = 0
       val len = currM2n.length
       while (i < len) {
-        // We prevent variance from negative value caused by numerical error.
-        realVariance(i) = math.max((currM2n(i) + deltaMean(i) * deltaMean(i) * currWeightSum(i) *
-          (totalWeightSum - currWeightSum(i)) / totalWeightSum) / denominator, 0.0)
+        realVariance(i) = centeredSumOfSquares(i) / denominator
         i += 1
       }
     }

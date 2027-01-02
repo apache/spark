@@ -72,7 +72,7 @@ class RegressionMetrics @Since("2.0.0") (
 
   private lazy val SSy = math.pow(summary.normL2(0), 2)
   private lazy val SSerr = math.pow(summary.normL2(1), 2)
-  private lazy val SStot = summary.variance(0) * (summary.weightSum - 1)
+  private lazy val SStot = summary.centeredSumOfSquares(0)
   private lazy val SSreg = math.pow(summary.normL2(2), 2) +
     math.pow(summary.mean(0), 2) * summary.weightSum -
     2 * summary.mean(0) * summary.mean(2) * summary.weightSum

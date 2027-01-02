@@ -169,7 +169,8 @@ class RegressionMetricsSuite extends SparkFunSuite with MLlibTestSparkContext {
    * meanAbsoluteError: normL1(1) / weightedCount = 0.4
    * meanSquaredError: pow(normL2(1),2) / weightedCount = 0.2125
    * rootMeanSquaredError: sqrt(meanSquaredError) = 0.46098
-   * r2: 1 - pow(normL2(1),2) / (variance(0) * (weightedCount - 1)) = 1.02910
+   * r2: 1 - sum((obs - preds)^2 * weights) / sum((obs - 1.7)^2 * weights)
+   *     = 1 - 0.10625 / 2.555
    */
   test("regression metrics with weighted samples") {
     val predictionAndObservationWithWeight = sc.parallelize(
@@ -181,6 +182,25 @@ class RegressionMetricsSuite extends SparkFunSuite with MLlibTestSparkContext {
     assert(metrics.meanSquaredError ~== 0.2125 absTol eps, "mean squared error mismatch")
     assert(metrics.rootMeanSquaredError ~== 0.46098 absTol eps,
       "root mean squared error mismatch")
-    assert(metrics.r2 ~== 1.02910 absTol eps, "r2 score mismatch")
+    assert(metrics.r2 ~== (1 - 0.10625 / 2.555) absTol eps, "r2 score mismatch")
+  }
+
+  test("SPARK-63332: scaling sample weights does not change R2") {
+    // The weighted mean is 1, the residual sum of squares is 0.25 and the total is 2.
+    val data = Seq((0.5, 0.0, 1.0), (1.0, 1.0, 2.0), (2.0, 2.0, 1.0), (10.0, -10.0, 0.0))
+    Seq(0.25, 0.1, 1.0).foreach { scale =>
+      val scaled = data.map { case (pred, obs, weight) => (pred, obs, weight * scale) }
+      val metrics = new RegressionMetrics(sc.parallelize(scaled, 2))
+      assert(metrics.r2 ~== 0.875 absTol 1e-12)
+    }
+  }
+
+  test("SPARK-63332: R2 with constant labels and total weight below one") {
+    def r2(prediction: Double): Double = {
+      val data = Seq((2.0, 2.0, 0.25), (prediction, 2.0, 0.25))
+      new RegressionMetrics(sc.parallelize(data, 2)).r2
+    }
+    assert(r2(2.0).isNaN)
+    assert(r2(1.0) == Double.NegativeInfinity)
   }
 }
