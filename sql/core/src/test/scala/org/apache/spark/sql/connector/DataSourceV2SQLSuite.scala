@@ -35,13 +35,15 @@ import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableExceptio
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, CatalogUtils}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, DynamicPruning, Exists, GetStructField, ScalarSubquery}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, ColumnStat, CTERelationRef, Filter, OneRowRelation, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, ColumnStat, CTERelationRef, Filter, LogicalPlan, OneRowRelation, OverwriteByExpression, OverwritePartitionsDynamic, Project}
 import org.apache.spark.sql.catalyst.statsEstimation.StatsEstimationTestBase
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.catalog.{Column => ColumnV2, _}
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.CatalogV2Util.withDefaultOwnership
-import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Extract => V2Extract, LiteralValue, Transform}
+import org.apache.spark.sql.connector.catalog.constraints.Constraint
+import org.apache.spark.sql.connector.distributions.Distribution
+import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Extract => V2Extract, LiteralValue, SortOrder, Transform}
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.execution.{CommandExecutionMode, FilterExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
@@ -51,6 +53,7 @@ import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.internal.SQLConf.{PARTITION_OVERWRITE_MODE, PartitionOverwriteMode, V2_SESSION_CATALOG_IMPLEMENTATION}
+import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
 import org.apache.spark.sql.sources.SimpleScanSource
 import org.apache.spark.sql.types.{ArrayType, CharType, IntegerType, LongType, StringType, StructField, StructType, TimestampType, VarcharType}
 import org.apache.spark.tags.DataSourceV2Test
@@ -1433,6 +1436,59 @@ class DataSourceV2SQLSuiteV1Filter
         assert(spark.sharedState.cacheManager.lookupCachedData(spark.table(view)).isDefined)
         checkAnswer(sql(s"SELECT * FROM $t"), Row(2, "b", 1) :: Nil)
         checkAnswer(sql(s"SELECT * FROM $view"), Row(2) :: Nil)
+      }
+    }
+  }
+
+  test("SPARK-63425: INSERT OVERWRITE in dynamic mode overwrites by expression only for " +
+      "a fully static spec") {
+    def analyzedWrite(sqlText: String): LogicalPlan = {
+      val plan = spark.sessionState.sqlParser.parsePlan(sqlText)
+      spark.sessionState.executePlan(plan, CommandExecutionMode.SKIP).analyzed
+    }
+    def assertStatic(sqlText: String): Unit = analyzedWrite(sqlText) match {
+      case _: OverwriteByExpression =>
+      case other => fail(s"Expected OverwriteByExpression for $sqlText, but got:\n$other")
+    }
+    def assertDynamic(sqlText: String): Unit = analyzedWrite(sqlText) match {
+      case _: OverwritePartitionsDynamic =>
+      case other => fail(s"Expected OverwritePartitionsDynamic for $sqlText, but got:\n$other")
+    }
+
+    val part = "testcat.ns.part"
+    val withTransform = "testcat.ns.with_transform"
+    val unpartitioned = "testcat.ns.unpartitioned"
+    withTable(part, withTransform, unpartitioned) {
+      sql(s"CREATE TABLE $part (id bigint, data string, p int) USING foo PARTITIONED BY (data, p)")
+      sql(s"CREATE TABLE $withTransform (id bigint, ts timestamp, p int) USING foo " +
+        "PARTITIONED BY (p, days(ts))")
+      sql(s"CREATE TABLE $unpartitioned (id bigint, data string) USING foo")
+      withSQLConf(PARTITION_OVERWRITE_MODE.key -> PartitionOverwriteMode.DYNAMIC.toString) {
+        assertStatic(s"INSERT OVERWRITE $part PARTITION (data = 'a', p = 1) SELECT 1L")
+        assertStatic(s"INSERT OVERWRITE $part PARTITION (P = 1, DATA = 'a') SELECT 1L")
+        assertDynamic(s"INSERT OVERWRITE $part PARTITION (data = 'a', p) SELECT 1L, 1")
+        assertDynamic(s"INSERT OVERWRITE $part PARTITION (p = 1) SELECT 1L, 'a'")
+        assertDynamic(s"INSERT OVERWRITE $part PARTITION (data = '', p = 1) SELECT 1L")
+        assertStatic(s"INSERT OVERWRITE $part PARTITION (data = NULL, p = 1) SELECT 1L")
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+          assertDynamic(s"INSERT OVERWRITE $part PARTITION (data = 'a', p = 'bad') SELECT 1L")
+        }
+        assertDynamic(s"INSERT OVERWRITE $withTransform PARTITION (p = 1) " +
+          "SELECT 1L, timestamp'2026-10-01 01:00:00'")
+        assertDynamic(s"INSERT OVERWRITE $unpartitioned SELECT 1L, 'a'")
+        withSQLConf(SQLConf.LEGACY_V2_DYNAMIC_OVERWRITE_WITH_STATIC_PARTITION_SPEC.key -> "true") {
+          assertDynamic(s"INSERT OVERWRITE $part PARTITION (data = 'a', p = 1) SELECT 1L")
+        }
+      }
+    }
+
+    withSQLConf("spark.sql.catalog.dynonly" -> classOf[DynamicOverwriteOnlyCatalog].getName) {
+      val noFilterOverwrite = "dynonly.ns.no_filter_overwrite"
+      withTable(noFilterOverwrite) {
+        sql(s"CREATE TABLE $noFilterOverwrite (id bigint, p int) USING foo PARTITIONED BY (p)")
+        withSQLConf(PARTITION_OVERWRITE_MODE.key -> PartitionOverwriteMode.DYNAMIC.toString) {
+          assertDynamic(s"INSERT OVERWRITE $noFilterOverwrite PARTITION (p = 1) SELECT 1L")
+        }
       }
     }
   }
@@ -7097,6 +7153,36 @@ class DataSourceV2SQLSuiteV2Filter extends DataSourceV2SQLSuite {
       val numPartitions = batchScan.filteredPartitions.count(_.isDefined)
       assert(numPartitions == 1,
         s"Expected 1 partition after scalar subquery pruning, got $numPartitions")
+    }
+  }
+}
+
+/** Serves tables that support dynamic partition overwrite but not overwrite by filter. */
+class DynamicOverwriteOnlyCatalog extends InMemoryCatalog {
+  // scalastyle:off argcount
+  override protected def newInMemoryTable(
+      name: String,
+      columns: Array[ColumnV2],
+      partitioning: Array[Transform],
+      properties: util.Map[String, String],
+      constraints: Array[Constraint],
+      distribution: Distribution,
+      ordering: Array[SortOrder],
+      requiredNumPartitions: Option[Int],
+      advisoryPartitionSize: Option[Long],
+      distributionStrictlyRequired: Boolean,
+      numRowsPerSplit: Int,
+      id: String,
+      schemaAlignmentConfig: SchemaAlignmentConfig): InMemoryBaseTable = {
+    // scalastyle:on argcount
+    new InMemoryTable(name, columns, partitioning, properties, constraints, distribution,
+      ordering, requiredNumPartitions, advisoryPartitionSize, distributionStrictlyRequired,
+      numRowsPerSplit, id, schemaAlignmentConfig) {
+      override def capabilities(): util.Set[TableCapability] = {
+        val capabilities = new util.HashSet(super.capabilities())
+        capabilities.remove(TableCapability.OVERWRITE_BY_FILTER)
+        capabilities
+      }
     }
   }
 }
