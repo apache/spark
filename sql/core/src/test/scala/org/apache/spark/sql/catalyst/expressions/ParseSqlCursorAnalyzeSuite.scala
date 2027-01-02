@@ -483,12 +483,15 @@ class ParseSqlCursorAnalyzeSuite extends ParseSqlAnalyzeSuiteBase {
           |  OPEN n USING 1;
           |  OPEN p USING (SELECT 1);
           |  OPEN p USING 1;
+          |  OPEN n USING nvl(NULL, 1) AS p;
           |END""".stripMargin)
-      val List(declareN, declareP, unnamed, subquery, valid) = nested(script)
+      val List(declareN, declareP, unnamed, subquery, valid, replaceable) = nested(script)
       assert(Seq(declareN, declareP).forall(_ \ "analyze_success" == JBool(true)))
       assert(errorClass(unnamed) === JString("ALL_PARAMETERS_MUST_BE_NAMED"), unnamed)
       assert(errorClass(subquery) === JString("UNSUPPORTED_EXPR_FOR_PARAMETER"), subquery)
       assert(valid \ "select_list" === typedColumns("n" -> jsonInt), valid)
+      // SPARK-63464: constant, although `nvl` does not report itself as foldable.
+      assert(replaceable \ "analyze_success" === JBool(true), replaceable)
     }
   }
 

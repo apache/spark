@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.analysis.{GeneralParameterizedQuery, Option
 import org.apache.spark.sql.catalyst.expressions.{
   CursorDefinition, Expression, Literal, VariableReference
 }
+import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical.{DeclareCursor, LogicalPlan}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, SQLQueryContext, TreeNodeTag}
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -196,7 +197,7 @@ private[parser] object ParseSqlCursors {
       case lit @ Literal(null, _: ArrayType | _: MapType | _: StructType) =>
         OpenArgument(lit, deferred = !legacy)
       case lit: Literal => OpenArgument(lit, deferred = false)
-      case e if e.foldable || e.isInstanceOf[VariableReference] =>
+      case e if ReplaceExpressions.replace(e).foldable || e.isInstanceOf[VariableReference] =>
         OpenArgument(Literal.create(null, e.dataType), deferred = !legacy)
       case e => throw QueryCompilationErrors.unsupportedParameterExpression(e)
     }
