@@ -255,7 +255,27 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
     inaccessibleList.asScala.filterInPlace((_, creationTime) => creationTime >= expiredThreshold)
   }
 
+  // Loaded UIs that are not detached yet. An entry stays here until onUIDetached() has released the
+  // store of its UI in the disk manager.
   private val activeUIs = new mutable.HashMap[(String, Option[String]), LoadedAppUI]()
+
+  /**
+   * A load of a UI by getAppUI(). The fields that can change are guarded by the lock of the
+   * provider.
+   */
+  private class UILoad(val appId: String, val attemptId: Option[String]) {
+    // Whether the load replays the final log, so that an update of the listing does not make the
+    // loaded data outdated. This is false for a load that opens an existing disk store.
+    var readsFinalLog = false
+    // Whether the UI must be loaded again.
+    var invalidated = false
+    // Whether the disk store must not be kept after the UI is detached.
+    var storeOutdated = false
+  }
+
+  // Loads of UIs that are in progress, which are not in activeUIs yet. Like activeUIs, this is
+  // guarded by the lock of this provider, which must not be held while loading a UI.
+  private val uiLoads = new mutable.HashSet[UILoad]()
 
   /**
    * Return a runnable that performs the given operation on the event logs.
@@ -414,11 +434,45 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
   override def getLastUpdatedTime(): Long = lastScanTime.get()
 
   override def getAppUI(appId: String, attemptId: Option[String]): Option[LoadedAppUI] = {
+    val uiLoad = new UILoad(appId, attemptId)
+    try {
+      loadAppUI(uiLoad)
+    } finally {
+      stopTracking(uiLoad)
+    }
+  }
+
+  /**
+   * Track a load that has not read anything yet. This must be called before reading the listing, so
+   * that any later update of the listing that makes the loaded data outdated finds the load.
+   */
+  private def startTracking(uiLoad: UILoad): Unit = synchronized {
+    uiLoad.invalidated = false
+    uiLoad.storeOutdated = false
+    uiLoads += uiLoad
+  }
+
+  /** Stop tracking a load that did not end with an active UI. */
+  private def stopTracking(uiLoad: UILoad): Unit = synchronized {
+    if (uiLoads.remove(uiLoad) && uiLoad.storeOutdated) {
+      Utils.tryLogNonFatalError(deleteUnusedAppStore(uiLoad.appId, uiLoad.attemptId))
+    }
+  }
+
+  private def loadAppUI(uiLoad: UILoad): Option[LoadedAppUI] = {
+    val appId = uiLoad.appId
+    val attemptId = uiLoad.attemptId
+    startTracking(uiLoad)
     val app = try {
       load(appId)
-     } catch {
+    } catch {
       case _: NoSuchElementException if isOnDemandLogLoadEnabled =>
-        loadFromFallbackLocations(appId, attemptId).getOrElse(return None)
+        // This updates the listing, which would invalidate this load and keep an outdated disk
+        // store for it, although the load has not read anything yet.
+        stopTracking(uiLoad)
+        val loadedApp = loadFromFallbackLocations(appId, attemptId).getOrElse(return None)
+        startTracking(uiLoad)
+        getApplicationInfoWrapper(appId).getOrElse(loadedApp)
       case _: NoSuchElementException =>
         return None
     }
@@ -434,10 +488,10 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
     val kvstore = try {
       diskManager match {
         case Some(sm) =>
-          loadDiskStore(sm, appId, attempt)
+          loadDiskStore(sm, uiLoad, attempt)
 
         case _ =>
-          createInMemoryStore(attempt)
+          createInMemoryStore(uiLoad, attempt)
       }
     } catch {
       case _: FileNotFoundException =>
@@ -464,6 +518,13 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
 
     val loadedUI = LoadedAppUI(ui)
     synchronized {
+      uiLoads -= uiLoad
+      if (uiLoad.invalidated) {
+        // ApplicationCache loads an invalid UI again. No request is using this UI yet, so this does
+        // not wait.
+        loadedUI.invalidate()
+      }
+      loadedUI.storeOutdated = uiLoad.storeOutdated
       activeUIs((appId, attemptId)) = loadedUI
     }
 
@@ -561,22 +622,29 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
   }
 
   override def onUIDetached(appId: String, attemptId: Option[String], ui: SparkUI): Unit = {
+    // Keep the UI in activeUIs until its store is released, so that invalidateUI() finds it if the
+    // app completes in the meantime.
     val uiOption = synchronized {
-      activeUIs.remove((appId, attemptId))
+      activeUIs.get((appId, attemptId))
     }
     uiOption.foreach { loadedUI =>
-      loadedUI.lock.writeLock().lock()
       try {
-        loadedUI.ui.store.close()
+        loadedUI.lock.writeLock().lock()
+        try {
+          loadedUI.ui.store.close()
+        } finally {
+          loadedUI.lock.writeLock().unlock()
+        }
       } finally {
-        loadedUI.lock.writeLock().unlock()
-      }
-
-      diskManager.foreach { dm =>
-        // If the UI is not valid, delete its files from disk, if any. This relies on the fact that
-        // ApplicationCache will never call this method concurrently with getAppUI() for the same
-        // appId / attemptId.
-        dm.release(appId, attemptId, delete = !loadedUI.valid)
+        synchronized {
+          if (activeUIs.get((appId, attemptId)).exists(_ eq loadedUI)) {
+            activeUIs.remove((appId, attemptId))
+            // If the store is outdated, delete its files from disk, if any. This relies on the fact
+            // that ApplicationCache will never call this method concurrently with getAppUI() for
+            // the same appId / attemptId.
+            diskManager.foreach(_.release(appId, attemptId, delete = loadedUI.storeOutdated))
+          }
+        }
       }
     }
   }
@@ -843,14 +911,7 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
       }
 
       if (isStale) {
-        val maybeUI = synchronized {
-          activeUIs.remove(appId -> attemptId)
-        }
-        maybeUI.foreach { ui =>
-          ui.invalidate()
-          ui.ui.store.close()
-        }
-        diskManager.foreach(_.release(appId, attemptId, delete = true))
+        invalidateUI(appId, attemptId, logRemoved = true)
       }
     } catch {
       case _: NoSuchElementException =>
@@ -1140,24 +1201,22 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
         // listing data is good.
         val appId = app.info.id
         val attemptId = app.attempts.head.info.attemptId
-        invalidateUI(appId, attemptId)
-        // If the app has just completed, any existing disk store may have been built from an
-        // in-progress snapshot and is now stale. invalidateUI() above only handles the case
-        // where the UI is still tracked in activeUIs (i.e., still held in the ApplicationCache).
-        // If the ApplicationCache already evicted the UI entry (e.g., due to LRU pressure),
-        // the UI was removed from activeUIs before invalidateUI() was called, so the disk
-        // store was never marked for deletion. Proactively delete it here so that the next
-        // loadDiskStore() call rebuilds from the completed event log.
-        if (app.attempts.head.info.completed) {
-          val hasActiveUI = synchronized { activeUIs.contains((appId, attemptId)) }
-          if (!hasActiveUI) {
-            diskManager.foreach(_.release(appId, attemptId, delete = true))
-          }
-        }
+        // An attempt that is already listed as completed can get here again on every scan, e.g. if
+        // HDFS reports different lengths for a log that was not closed properly.
+        val justCompleted = app.attempts.head.info.completed &&
+          !getApplicationInfo(appId).exists(_.attempts.exists { attempt =>
+            attempt.attemptId == attemptId && attempt.completed
+          })
+        // Update the listing first. A load that starts after the invalidation must not use the old
+        // attempt info.
         addListing(app)
         listing.write(LogInfo(logPath.toString(), scanTime, LogType.EventLogs, Some(app.info.id),
           app.attempts.head.info.attemptId, reader.fileSizeForLastIndex, reader.lastIndex,
           lastEvaluatedForCompaction, reader.completed))
+        // Do this after recording the log, since the log is not merged again if this fails.
+        // If the app has just completed or its log is final, a load in progress may be based on an
+        // in-progress snapshot, and nothing invalidates its UI after this.
+        invalidateUI(appId, attemptId, invalidateLoads = justCompleted || appCompleted)
 
         // For a finished log, remove the corresponding "in progress" entry from the listing DB if
         // the file is really gone.
@@ -1243,17 +1302,63 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
   }
 
   /**
-   * Invalidate an existing UI for a given app attempt. See LoadedAppUI for a discussion on the
-   * UI lifecycle.
+   * Invalidate an existing UI for a given app attempt, and delete its disk store. If the UI is
+   * already detached, this deletes the disk store that it left. See LoadedAppUI for a discussion on
+   * the UI lifecycle.
+   *
+   * The store of a UI that is being loaded is not kept after the UI is detached, unless the load
+   * replays the final log.
+   *
+   * @param invalidateLoads Whether to also invalidate the UIs that are being loaded, unless the
+   *                        load replays the final log. This is meant for changes that happen once,
+   *                        i.e. the app completes. It must be false when the log of an in-progress
+   *                        app grows: if that happens during every load, ApplicationCache would
+   *                        load the UI again forever.
+   * @param logRemoved Whether the app attempt is removed from the listing. A UI that is being
+   *                   loaded is still served then, since it may not be possible to load it again.
    */
-  private def invalidateUI(appId: String, attemptId: Option[String]): Unit = {
+  private def invalidateUI(
+      appId: String,
+      attemptId: Option[String],
+      invalidateLoads: Boolean = false,
+      logRemoved: Boolean = false): Unit = {
     val uiOption = synchronized {
-      activeUIs.get((appId, attemptId))
+      uiLoadsOf(appId, attemptId).filter(logRemoved || !_.readsFinalLog).foreach { load =>
+        load.storeOutdated = true
+        load.invalidated ||= invalidateLoads
+      }
+      deleteUnusedAppStore(appId, attemptId)
+      val activeUI = activeUIs.get((appId, attemptId))
+      // onUIDetached() may release the store before the UI is invalidated below.
+      activeUI.foreach(_.storeOutdated = true)
+      activeUI
     }
     uiOption.foreach { ui =>
+      // This waits for the requests that are using the UI.
       ui.invalidate()
       ui.ui.store.close()
+      // Delete the disk store now instead of when the UI is detached, since the History Server may
+      // stop before that and would then open the outdated store after a restart.
+      synchronized {
+        if (activeUIs.get((appId, attemptId)).exists(_ eq ui)) {
+          diskManager.foreach(_.release(appId, attemptId, delete = true))
+        }
+      }
     }
+  }
+
+  /**
+   * Delete the disk store of an app attempt, unless an active UI or a load in progress may be using
+   * it. Must be called while holding the lock of this provider.
+   */
+  private def deleteUnusedAppStore(appId: String, attemptId: Option[String]): Unit = {
+    if (!activeUIs.contains((appId, attemptId)) && uiLoadsOf(appId, attemptId).isEmpty) {
+      diskManager.foreach(_.release(appId, attemptId, delete = true))
+    }
+  }
+
+  private def uiLoadsOf(appId: String, attemptId: Option[String]): Iterable[UILoad] = {
+    uiLoads.filter(load => load.appId == appId && load.attemptId == attemptId)
   }
 
   /**
@@ -1517,6 +1622,14 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
         |  application count=$count}""".stripMargin
   }
 
+  private def getApplicationInfoWrapper(appId: String): Option[ApplicationInfoWrapper] = {
+    try {
+      Some(load(appId))
+    } catch {
+      case _: NoSuchElementException => None
+    }
+  }
+
   private def load(appId: String): ApplicationInfoWrapper = {
     listing.read(classOf[ApplicationInfoWrapper], appId)
   }
@@ -1550,8 +1663,9 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
 
   private def loadDiskStore(
       dm: HistoryServerDiskManager,
-      appId: String,
+      uiLoad: UILoad,
       attempt: AttemptInfoWrapper): KVStore = {
+    val appId = uiLoad.appId
     val metadata = new AppStatusStoreMetadata(AppStatusStore.CURRENT_VERSION)
 
     // First check if the store already exists and try to open it. If that fails, then get rid of
@@ -1573,7 +1687,7 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
     // If the hybrid store is enabled, try it first and fail back to RocksDB store.
     if (hybridStoreEnabled) {
       try {
-        return createHybridStore(dm, appId, attempt, metadata)
+        return createHybridStore(dm, uiLoad, attempt, metadata)
       } catch {
         case e: RuntimeException if e.getMessage != null &&
             e.getMessage.contains("Not enough memory to create hybrid") =>
@@ -1589,14 +1703,15 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
       }
     }
 
-    createDiskStore(dm, appId, attempt, metadata)
+    createDiskStore(dm, uiLoad, attempt, metadata)
   }
 
   private def createHybridStore(
       dm: HistoryServerDiskManager,
-      appId: String,
+      uiLoad: UILoad,
       attempt: AttemptInfoWrapper,
       metadata: AppStatusStoreMetadata): KVStore = {
+    val appId = uiLoad.appId
     class LeasedHybridStore extends HybridStore {
       private val released = new AtomicBoolean(false)
 
@@ -1629,7 +1744,7 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
       var store: LeasedHybridStore = null
       try {
         store = new LeasedHybridStore()
-        rebuildAppStore(store, reader, attempt.info.lastUpdated.getTime())
+        rebuildAppStoreForLoad(uiLoad, store, reader, attempt)
         hybridStore = store
       } catch {
         case ioe: IOException if !retried =>
@@ -1644,6 +1759,11 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
           store.close()
           throw e
       }
+    }
+
+    if (synchronized(uiLoad.invalidated)) {
+      // The UI is loaded again right away, and closing the store would wait for the switch.
+      return hybridStore
     }
 
     // Create a disk-base KVStore and start a background thread to dump data to it
@@ -1684,9 +1804,10 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
 
   private def createDiskStore(
       dm: HistoryServerDiskManager,
-      appId: String,
+      uiLoad: UILoad,
       attempt: AttemptInfoWrapper,
       metadata: AppStatusStoreMetadata): KVStore = {
+    val appId = uiLoad.appId
     var retried = false
     var newStorePath: File = null
     while (newStorePath == null) {
@@ -1699,7 +1820,7 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
       val lease = dm.lease(reader.totalSize, isCompressed)
       try {
         Utils.tryWithResource(KVUtils.open(lease.tmpPath, metadata, conf, live = false)) { store =>
-          rebuildAppStore(store, reader, attempt.info.lastUpdated.getTime())
+          rebuildAppStoreForLoad(uiLoad, store, reader, attempt)
         }
         newStorePath = lease.commit(appId, attempt.info.attemptId)
       } catch {
@@ -1720,7 +1841,7 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
     KVUtils.open(newStorePath, metadata, conf, live = false)
   }
 
-  private def createInMemoryStore(attempt: AttemptInfoWrapper): KVStore = {
+  private def createInMemoryStore(uiLoad: UILoad, attempt: AttemptInfoWrapper): KVStore = {
     var retried = false
     var store: KVStore = null
     while (store == null) {
@@ -1729,7 +1850,7 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
         val (logFs, logPath) = resolveLogPath(attempt.logPath, attempt.logSourceFullPath)
         val reader = EventLogFileReader(logFs, logPath,
           attempt.lastIndex)
-        rebuildAppStore(s, reader, attempt.info.lastUpdated.getTime())
+        rebuildAppStoreForLoad(uiLoad, s, reader, attempt)
         store = s
       } catch {
         case ioe: IOException if !retried =>
@@ -1745,6 +1866,19 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
     }
 
     store
+  }
+
+  /** Replays the event log of an app attempt to build the store of a UI that is being loaded. */
+  private def rebuildAppStoreForLoad(
+      uiLoad: UILoad,
+      store: KVStore,
+      reader: EventLogFileReader,
+      attempt: AttemptInfoWrapper): Unit = {
+    val readsFinalLog = reader.completed
+    synchronized {
+      uiLoad.readsFinalLog = readsFinalLog
+    }
+    rebuildAppStore(store, reader, attempt.info.lastUpdated.getTime())
   }
 
   private def loadPlugins(): Iterable[AppHistoryServerPlugin] = {
