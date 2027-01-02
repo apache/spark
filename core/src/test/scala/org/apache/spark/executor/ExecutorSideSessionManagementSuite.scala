@@ -21,11 +21,12 @@ import java.io.File
 
 import scala.collection.mutable.HashMap
 
-import org.mockito.Mockito.when
+import org.mockito.ArgumentMatchers.anyString
+import org.mockito.Mockito.{doAnswer, never, times, verify, when}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatestplus.mockito.MockitoSugar
 
-import org.apache.spark.{SparkConf, SparkEnv, SparkFunSuite}
+import org.apache.spark.{SparkConf, SparkEnv, SparkFiles, SparkFunSuite}
 import org.apache.spark.util.{MutableURLClassLoader, Utils}
 
 /**
@@ -39,6 +40,7 @@ class ExecutorSideSessionManagementSuite
 
   private var testSessionCounter = 0
   private var tempDir: File = _
+  private var mockEnv: SparkEnv = _
 
   override def beforeEach(): Unit = {
     super.beforeEach()
@@ -48,7 +50,7 @@ class ExecutorSideSessionManagementSuite
 
     // Set up a mock SparkEnv so that cleanup() can access SparkFiles.getRootDirectory()
     tempDir = Utils.createTempDir()
-    val mockEnv = mock[SparkEnv]
+    mockEnv = mock[SparkEnv]
     val conf = new SparkConf(false)
     when(mockEnv.conf).thenReturn(conf)
     when(mockEnv.driverTmpDir).thenReturn(Some(tempDir.getAbsolutePath))
@@ -59,6 +61,7 @@ class ExecutorSideSessionManagementSuite
     // Clear the sessions map after each test
     IsolatedSessionState.sessions.clear()
     SparkEnv.set(null)
+    mockEnv = null
     if (tempDir != null && tempDir.exists()) {
       Utils.deleteRecursively(tempDir)
       tempDir = null
@@ -229,5 +232,28 @@ class ExecutorSideSessionManagementSuite
     // Session stays in map because it's not evicted anymore (was un-evicted).
     // In production, the Guava cache would eventually evict it again, triggering cleanup.
     assert(IsolatedSessionState.sessions.containsKey(uuid))
+  }
+
+  test("SPARK-61998: An evicted session releases its Python workers after its last task, " +
+      "before deleting its files") {
+    val uuid = nextUniqueUuid()
+    val session = createTestSession(uuid)
+    val sessionDir = new File(SparkFiles.getRootDirectory(), uuid)
+    assert(sessionDir.mkdirs())
+    var sessionDirExisted = false
+    doAnswer { _ =>
+      sessionDirExisted = sessionDir.exists()
+    }.when(mockEnv).releasePythonWorkers(anyString())
+
+    assert(session.acquire())
+    session.markEvicted()
+    // A task of the session still runs.
+    verify(mockEnv, never()).releasePythonWorkers(anyString())
+
+    session.release()
+    verify(mockEnv, times(1)).releasePythonWorkers(uuid)
+    // The daemon of the session runs in its folder.
+    assert(sessionDirExisted)
+    assert(!sessionDir.exists())
   }
 }

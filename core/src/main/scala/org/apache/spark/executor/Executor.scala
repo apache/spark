@@ -229,6 +229,22 @@ private[spark] class IsolatedSessionState(
           log"${MDC(SESSION_ID, sessionUUID)}", e)
     }
 
+    // Stop the session's Python workers before deleting their working directory (SPARK-61998).
+    // Executors learn of no session end, so this is where they stop a session's workers. The
+    // cache also drops a session that is still active on the driver, when none of its tasks has
+    // started here for 30 minutes or when more isolated sessions use this executor than
+    // spark.executor.isolatedSessionCache.size, and cleans it up once none of its tasks runs
+    // here. Its next Python task here then starts its Python workers again, including a new
+    // daemon when the daemon is used, in the re-created session folder. A notice from the driver
+    // when a session ends, or an idle timeout for the factories of isolated sessions, would
+    // avoid that restart.
+    // TODO: Only isolated sessions reach this release. The factories that worker logging gives a
+    // session without artifact isolation (by PYSPARK_SPARK_SESSION_UUID) run under the default
+    // session state here, so executors never stop them; the same driver notice would.
+    Option(SparkEnv.get).foreach { env =>
+      Utils.tryLogNonFatalError(env.releasePythonWorkers(sessionUUID))
+    }
+
     // Delete session files.
     val sessionBasedRoot = new File(SparkFiles.getRootDirectory(), sessionUUID)
     if (sessionBasedRoot.isDirectory && sessionBasedRoot.exists()) {
