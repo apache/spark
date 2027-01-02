@@ -26,6 +26,8 @@ from typing import (
     Union,
 )
 
+import numpy as np
+
 import pyspark.sql.connect.proto as proto
 from pyspark.errors import (
     PySparkAttributeError,
@@ -60,6 +62,33 @@ if TYPE_CHECKING:
     from pyspark.sql.connect.window import WindowSpec
 
 
+# Python values that Column operators turn into literals, like classic PySpark does.
+_LITERAL_TYPES = (
+    bool,
+    float,
+    int,
+    str,
+    bytes,
+    bytearray,
+    datetime.date,
+    datetime.time,
+    datetime.datetime,
+    datetime.timedelta,
+    decimal.Decimal,
+)
+
+
+def _operand_to_expr(other: Any) -> Expression:
+    other = enum_to_value(other)
+    if isinstance(other, np.generic):
+        # Same conversion as NumpyScalarConverter in classic PySpark, so that all NumPy scalar
+        # types are supported and the results have the same types.
+        other = other.item()
+    if other is None or isinstance(other, _LITERAL_TYPES):
+        return LiteralExpression._from_value(other)
+    return other._expr
+
+
 def _func_op(name: str, self: ParentColumn) -> ParentColumn:
     return Column(UnresolvedFunction(name, [self._expr]))  # type: ignore[list-item]
 
@@ -70,24 +99,7 @@ def _bin_op(
     other: Union[ParentColumn, "LiteralType", "DecimalLiteral", "DateTimeLiteral"],
     reverse: bool = False,
 ) -> ParentColumn:
-    other = enum_to_value(other)
-    if other is None or isinstance(
-        other,
-        (
-            bool,
-            float,
-            int,
-            str,
-            datetime.date,
-            datetime.time,
-            datetime.datetime,
-            datetime.timedelta,
-            decimal.Decimal,
-        ),
-    ):
-        other_expr = LiteralExpression._from_value(other)
-    else:
-        other_expr = other._expr  # type: ignore[assignment]
+    other_expr = _operand_to_expr(other)
 
     if not reverse:
         return Column(UnresolvedFunction(name, [self._expr, other_expr]))  # type: ignore[list-item]
@@ -389,25 +401,7 @@ class Column(ParentColumn):
         return Column(UnresolvedFunction("substr", [self._expr, start_expr, length_expr]))
 
     def __eq__(self, other: Any) -> ParentColumn:  # type: ignore[override]
-        other = enum_to_value(other)
-        if other is None or isinstance(
-            other,
-            (
-                bool,
-                float,
-                int,
-                str,
-                datetime.date,
-                datetime.time,
-                datetime.datetime,
-                decimal.Decimal,
-            ),
-        ):
-            other_expr = LiteralExpression._from_value(other)
-        else:
-            other_expr = other._expr
-
-        return Column(UnresolvedFunction("==", [self._expr, other_expr]))
+        return Column(UnresolvedFunction("==", [self._expr, _operand_to_expr(other)]))
 
     def to_plan(self, session: "SparkConnectClient") -> proto.Expression:
         return self._expr.to_plan(session)
