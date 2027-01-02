@@ -116,6 +116,396 @@ Aggregate [current_user#x, spark_grouping_id#xL], [typeof(spark_grouping_id#xL) 
 
 
 -- !query
+SET spark.sql.analyzer.singlePassResolver.enabledTentatively=false
+-- !query analysis
+SetCommand (spark.sql.analyzer.singlePassResolver.enabledTentatively,Some(false))
+
+
+-- !query
+SELECT a FROM (SELECT a, `current_date` FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`))
+ORDER BY current_date, a
+-- !query analysis
+Project [a#x]
++- Sort [current_date#x ASC NULLS FIRST, a#x ASC NULLS FIRST], true
+   +- Project [a#x, current_date#x]
+      +- SubqueryAlias __auto_generated_subquery_name
+         +- Project [a#x, current_date#x]
+            +- SubqueryAlias t
+               +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+GROUP BY current_date ORDER BY current_date
+-- !query analysis
+Project [count(1)#xL]
++- Sort [current_date#x ASC NULLS FIRST], true
+   +- Aggregate [current_date#x], [count(1) AS count(1)#xL, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+GROUP BY a ORDER BY max(current_date)
+-- !query analysis
+Project [a#x]
++- Sort [max(current_date)#x ASC NULLS FIRST], true
+   +- Aggregate [a#x], [a#x, max(current_date#x) AS max(current_date)#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT a FROM VALUES (2), (1) AS t(a) ORDER BY current_date, a
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+GROUP BY a ORDER BY current_date, a
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+GROUP BY a ORDER BY current_date < DATE '2030-01-01', a
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+GROUP BY a ORDER BY date_add(current_date, 1), a
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SET spark.sql.legacy.keepInputColumnCoercionOnReResolution=true
+-- !query analysis
+SetCommand (spark.sql.legacy.keepInputColumnCoercionOnReResolution,Some(true))
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+GROUP BY a ORDER BY current_date = '2020-01-01', a
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+RESET spark.sql.legacy.keepInputColumnCoercionOnReResolution
+-- !query analysis
+ResetCommand spark.sql.legacy.keepInputColumnCoercionOnReResolution
+
+
+-- !query
+SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+GROUP BY current_date GROUPING SETS ((current_date)) ORDER BY current_date, count(*)
+-- !query analysis
+Project [count(1)#xL]
++- Sort [current_date#x ASC NULLS FIRST, count(1)#xL ASC NULLS FIRST], true
+   +- Aggregate [current_date#x, spark_grouping_id#xL], [count(1) AS count(1)#xL, current_date#x]
+      +- Expand [[a#x, current_date#x, current_date#x, 0]], [a#x, current_date#x, current_date#x, spark_grouping_id#xL]
+         +- Project [a#x, current_date#x, current_date#x AS current_date#x]
+            +- SubqueryAlias t
+               +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+GROUP BY ROLLUP(current_date) ORDER BY current_date, count(*)
+-- !query analysis
+Project [count(1)#xL]
++- Sort [current_date#x ASC NULLS FIRST, count(1)#xL ASC NULLS FIRST], true
+   +- Aggregate [current_date#x, spark_grouping_id#xL], [count(1) AS count(1)#xL, current_date#x]
+      +- Expand [[a#x, current_date#x, current_date#x, 0], [a#x, current_date#x, null, 1]], [a#x, current_date#x, current_date#x, spark_grouping_id#xL]
+         +- Project [a#x, current_date#x, current_date#x AS current_date#x]
+            +- SubqueryAlias t
+               +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) SORT BY current_date
+-- !query analysis
+Project [a#x]
++- Sort [current_date#x ASC NULLS FIRST], false
+   +- Project [a#x, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) DISTRIBUTE BY current_date
+-- !query analysis
+Project [a#x]
++- RepartitionByExpression [current_date#x]
+   +- Project [a#x, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) CLUSTER BY current_date
+-- !query analysis
+Project [a#x]
++- Sort [current_date#x ASC NULLS FIRST], false
+   +- Project [a#x, current_date#x]
+      +- RepartitionByExpression [current_date#x]
+         +- Project [a#x, current_date#x]
+            +- SubqueryAlias t
+               +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT /*+ REPARTITION(current_date) */ a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+-- !query analysis
+Project [a#x]
++- RepartitionByExpression [current_date#x]
+   +- Project [a#x, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+GROUP BY current_date DISTRIBUTE BY current_date
+-- !query analysis
+Project [count(1)#xL]
++- RepartitionByExpression [current_date#x]
+   +- Aggregate [current_date#x], [count(1) AS count(1)#xL, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)
+WHERE current_date IS NOT NULL
+-- !query analysis
+Project [a#x]
++- Filter isnotnull(current_date#x)
+   +- SubqueryAlias t
+      +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)
+GROUP BY a, current_date HAVING current_date IS NOT NULL
+-- !query analysis
+Project [a#x]
++- Filter isnotnull(current_date#x)
+   +- Aggregate [a#x, current_date#x], [a#x, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)
+GROUP BY a HAVING current_date IS NOT NULL
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)
+|> SELECT a
+|> WHERE current_date IS NOT NULL
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SET spark.sql.legacy.parser.havingWithoutGroupByAsWhere=true
+-- !query analysis
+SetCommand (spark.sql.legacy.parser.havingWithoutGroupByAsWhere,Some(true))
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)
+HAVING current_date IS NOT NULL
+-- !query analysis
+Project [a#x]
++- Filter isnotnull(current_date#x)
+   +- Project [a#x, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+RESET spark.sql.legacy.parser.havingWithoutGroupByAsWhere
+-- !query analysis
+ResetCommand spark.sql.legacy.parser.havingWithoutGroupByAsWhere
+
+
+-- !query
+SELECT `current_date` + 1 AS x FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+GROUP BY `current_date` + 1 ORDER BY current_date + 1 DESC
+-- !query analysis
+Sort [x#x DESC NULLS LAST], true
++- Aggregate [(current_date#x + 1)], [(current_date#x + 1) AS x#x]
+   +- SubqueryAlias t
+      +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT `current_date` + 1 AS x FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+GROUP BY `current_date` + 1 ORDER BY current_date < DATE '2030-01-01', x
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT count(*) FROM VALUES ('b'), ('a'), ('a') AS t(`user`) GROUP BY user ORDER BY user, count(*)
+-- !query analysis
+Project [count(1)#xL]
++- Sort [user#x ASC NULLS FIRST, count(1)#xL ASC NULLS FIRST], true
+   +- Aggregate [user#x], [count(1) AS count(1)#xL, user#x]
+      +- SubqueryAlias t
+         +- LocalRelation [user#x]
+
+
+-- !query
+SELECT /*+ REPARTITION_BY_RANGE(current_date) */ a
+FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+-- !query analysis
+Project [a#x]
++- RepartitionByExpression [current_date#x ASC NULLS FIRST]
+   +- Project [a#x, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20) AS t(a, `current_date`) ORDER BY current_date < DATE '2030-01-01'
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"INT\"",
+    "right" : "\"DATE\"",
+    "sqlExpr" : "\"(current_date < DATE '2030-01-01')\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 63,
+    "stopIndex" : 94,
+    "fragment" : "current_date < DATE '2030-01-01'"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=true
+-- !query analysis
+SetCommand (spark.sql.caseSensitive,Some(true))
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `CURRENT_DATE`) ORDER BY current_date, a
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `CURRENT_DATE`) ORDER BY CURRENT_DATE, a
+-- !query analysis
+Project [a#x]
++- Sort [CURRENT_DATE#x ASC NULLS FIRST, a#x ASC NULLS FIRST], true
+   +- Project [a#x, CURRENT_DATE#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, CURRENT_DATE#x]
+
+
+-- !query
+RESET spark.sql.caseSensitive
+-- !query analysis
+ResetCommand spark.sql.caseSensitive
+
+
+-- !query
+SET spark.sql.ansi.enabled=true
+-- !query analysis
+SetCommand (spark.sql.ansi.enabled,Some(true))
+
+
+-- !query
+SET spark.sql.ansi.enforceReservedKeywords=true
+-- !query analysis
+SetCommand (spark.sql.ansi.enforceReservedKeywords,Some(true))
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`) ORDER BY current_date, a
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`) ORDER BY `current_date`, a
+-- !query analysis
+Project [a#x]
++- Sort [current_date#x ASC NULLS FIRST, a#x ASC NULLS FIRST], true
+   +- Project [a#x, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+RESET spark.sql.ansi.enforceReservedKeywords
+-- !query analysis
+ResetCommand spark.sql.ansi.enforceReservedKeywords
+
+
+-- !query
+RESET spark.sql.ansi.enabled
+-- !query analysis
+ResetCommand spark.sql.ansi.enabled
+
+
+-- !query
+SET spark.sql.legacy.literalFunctionBeforeMissingColumn=true
+-- !query analysis
+SetCommand (spark.sql.legacy.literalFunctionBeforeMissingColumn,Some(true))
+
+
+-- !query
+SELECT a FROM (SELECT a, `current_date` FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`))
+ORDER BY current_date, a
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) CLUSTER BY current_date
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20) AS t(a, `current_date`) ORDER BY current_date < DATE '2030-01-01'
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+RESET spark.sql.legacy.literalFunctionBeforeMissingColumn
+-- !query analysis
+ResetCommand spark.sql.legacy.literalFunctionBeforeMissingColumn
+
+
+-- !query
+RESET spark.sql.analyzer.singlePassResolver.enabledTentatively
+-- !query analysis
+ResetCommand spark.sql.analyzer.singlePassResolver.enabledTentatively
+
+
+-- !query
 DROP VIEW v_user
 -- !query analysis
 DropTempViewCommand v_user, false

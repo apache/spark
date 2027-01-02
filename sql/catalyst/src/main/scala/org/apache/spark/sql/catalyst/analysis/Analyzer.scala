@@ -2215,10 +2215,17 @@ class Analyzer(
       // table `t` even if there is a Project node between the table scan node and Sort node.
       // We also need to propagate the missing attributes from the descendant node to the current
       // node, and project them way at the end via an extra Project.
+      // A literal function such as `current_date` is resolved only after the missing
+      // attributes, so that a column of that name below the SELECT list wins, as in ORDER BY.
       case r @ RepartitionByExpression(partitionExprs, child, _, _, _)
         if !r.resolved || r.missingInput.nonEmpty =>
-        val resolvedBasic = partitionExprs.map(resolveExpressionByPlanChildren(_, r))
-        val (newPartitionExprs, newChild) = resolveExprsAndAddMissingAttrs(resolvedBasic, child)
+        val literalFunctionsFirst =
+          conf.getConf(SQLConf.LEGACY_LITERAL_FUNCTION_BEFORE_MISSING_COLUMN)
+        val resolvedBasic = partitionExprs.map(resolveExpressionByPlanChildren(
+          _, r, resolveLiteralFunctions = literalFunctionsFirst))
+        val (missingAttrResolved, newChild) = resolveExprsAndAddMissingAttrs(
+          resolvedBasic, child, resolveLiteralFunctions = literalFunctionsFirst)
+        val newPartitionExprs = missingAttrResolved.map(resolveExpressionByPlanChildren(_, r))
         // Missing columns should be resolved right after basic column resolution.
         // See the doc of `ResolveReferences`.
         val resolvedFinal = newPartitionExprs.map(resolveColsLastResort)
@@ -2234,13 +2241,24 @@ class Analyzer(
       // Filter can host both grouping expressions/aggregate functions and missing attributes.
       // The grouping expressions/aggregate functions resolution takes precedence over missing
       // attributes. See the classdoc of `ResolveReferences` for details.
+      // A literal function such as `current_date` is resolved only after them, so that a column
+      // of that name below the filter wins, as in ORDER BY.
       case f @ Filter(cond, child) if !cond.resolved || f.missingInput.nonEmpty =>
-        val resolvedBasic = resolveExpressionByPlanChildren(cond, f)
-        val resolvedWithAgg = resolveColWithAgg(resolvedBasic, child)
-        val (newCond, newChild) = resolveExprsAndAddMissingAttrs(Seq(resolvedWithAgg), child)
+        val literalFunctionsFirst =
+          conf.getConf(SQLConf.LEGACY_LITERAL_FUNCTION_BEFORE_MISSING_COLUMN)
+        val resolvedBasic = resolveExpressionByPlanChildren(
+          cond, f, resolveLiteralFunctions = literalFunctionsFirst)
+        val resolvedWithAgg = child match {
+          case agg: Aggregate =>
+            resolveColWithAggBeforeLiteralFunctions(resolvedBasic, agg, literalFunctionsFirst)
+          case _ => resolvedBasic
+        }
+        val (newCond, newChild) = resolveExprsAndAddMissingAttrs(
+          Seq(resolvedWithAgg), child, resolveLiteralFunctions = literalFunctionsFirst)
+        val literalFunctionsResolved = resolveExpressionByPlanChildren(newCond.head, f)
         // Missing columns should be resolved right after basic column resolution.
         // See the doc of `ResolveReferences`.
-        val resolvedFinal = resolveColsLastResort(newCond.head)
+        val resolvedFinal = resolveColsLastResort(literalFunctionsResolved)
         if (child.output == newChild.output) {
           f.copy(condition = resolvedFinal)
         } else {

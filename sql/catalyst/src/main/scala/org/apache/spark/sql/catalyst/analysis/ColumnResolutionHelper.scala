@@ -26,6 +26,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.catalog.SessionCatalog
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.SubExprUtils.wrapOuterReference
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
@@ -46,9 +47,14 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
    * Specifically, when the expressions used in `Sort` or `Filter` contain unresolved attributes
    * or resolved attributes which are missing from child output. This method tries to find the
    * missing attributes and add them into the projection.
+   *
+   * @param resolveLiteralFunctions Whether a name that matches no column is resolved as a literal
+   *                                function, see `resolveExpressionByPlanOutput`.
    */
   protected def resolveExprsAndAddMissingAttrs(
-      exprs: Seq[Expression], plan: LogicalPlan): (Seq[Expression], LogicalPlan) = {
+      exprs: Seq[Expression],
+      plan: LogicalPlan,
+      resolveLiteralFunctions: Boolean = true): (Seq[Expression], LogicalPlan) = {
     // Missing attributes can be unresolved attributes or resolved attributes which are not in
     // the output attributes of the plan.
     if (exprs.forall(e => e.resolved && e.references.subsetOf(plan.outputSet))) {
@@ -58,9 +64,10 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
         case u: UnaryNode if ColumnResolutionHelper.canAddMissingAttrsThrough(u) =>
           val (newExprs, newChild) = {
             // Resolving expressions against current plan.
-            val maybeResolvedExprs = exprs.map(resolveExpressionByPlanOutput(_, u))
+            val maybeResolvedExprs = exprs.map(resolveExpressionByPlanOutput(
+              _, u, resolveLiteralFunctions = resolveLiteralFunctions))
             // Recursively resolving expressions on the child of current plan.
-            resolveExprsAndAddMissingAttrs(maybeResolvedExprs, u.child)
+            resolveExprsAndAddMissingAttrs(maybeResolvedExprs, u.child, resolveLiteralFunctions)
           }
           // If some attributes used by expressions are resolvable only on the rewritten child
           // plan, we need to add them into original projection.
@@ -90,7 +97,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
           }
         // For other operators, we can't recursively resolve and add attributes via its children.
         case other =>
-          (exprs.map(resolveExpressionByPlanOutput(_, other)), other)
+          (exprs.map(resolveExpressionByPlanOutput(
+            _, other, resolveLiteralFunctions = resolveLiteralFunctions)), other)
       }
     }
   }
@@ -112,7 +120,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       resolveColumnByName: (Seq[String], Set[Int]) => Option[Expression],
       getAttrCandidates: () => Seq[Attribute],
       throws: Boolean,
-      includeLastResort: Boolean): Expression = {
+      includeLastResort: Boolean,
+      resolveLiteralFunctions: Boolean = true): Expression = {
 
     val resolver = conf.resolver
 
@@ -165,7 +174,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
                   SQLConf.LEGACY_ALLOW_UDF_PARAMETER_TO_SHADOW_PARAMETERLESS_FUNCTION) =>
                 LiteralFunctionResolution.resolve(nameParts).orElse(column)
               case Some(_) => column
-              case None => LiteralFunctionResolution.resolve(nameParts)
+              case None if resolveLiteralFunctions => LiteralFunctionResolution.resolve(nameParts)
+              case None => None
             }
             resolved
               .map {
@@ -435,6 +445,42 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     case _ => e
   }
 
+  /**
+   * Resolves `e`, an expression on top of `agg`, with the input of `agg`, as `resolveColWithAgg`
+   * does. Unless `literalFunctionsFirst` (the legacy order) is set, a column of the input that is
+   * neither grouped nor inside an aggregate function can not be used, so its name is then the
+   * literal function of that name, if there is one, as in the single-pass resolver. This happens
+   * here and not after `ResolveAggregateFunctions` tried the column, because that rule only tries
+   * an expression that is resolved, and one that uses the column with a type that does not fit,
+   * such as `current_date < DATE '2030-01-01'` for an INT column, never is. A call that is not
+   * resolved yet is skipped, because it can be an aggregate function.
+   */
+  protected def resolveColWithAggBeforeLiteralFunctions(
+      e: Expression,
+      agg: Aggregate,
+      literalFunctionsFirst: Boolean): Expression = {
+    val resolved = resolveColWithAgg(e, agg)
+    if (literalFunctionsFirst) {
+      return resolved
+    }
+    // As in `buildAggExprList`, a part of `expr` that is a whole grouping expression keeps its
+    // columns, so `current_date + 1` for `GROUP BY current_date + 1` is grouped, and a column
+    // inside it alone is not.
+    def toLiteralFunctions(expr: Expression): Expression = expr match {
+      case _ if !expr.containsPattern(TEMP_RESOLVED_COLUMN) => expr
+      case _: AggregateExpression | _: UnresolvedFunction => expr
+      case grouping if grouping.resolved &&
+          agg.groupingExpressions.exists(grouping.semanticEquals) => grouping
+      case t: TempResolvedColumn if !t.hasTried =>
+        LiteralFunctionResolution.resolve(t.nameParts).map {
+          case Alias(child, _) => child
+          case other => other
+        }.getOrElse(t)
+      case other => other.mapChildren(toLiteralFunctions)
+    }
+    toLiteralFunctions(resolved)
+  }
+
   protected def keepInputColumnCoercionOnReResolution: Boolean =
     conf.getConf(SQLConf.LEGACY_KEEP_INPUT_COLUMN_COERCION_ON_RE_RESOLUTION)
 
@@ -533,12 +579,17 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
    * In the above example, after `a` is resolved to a struct-type column, we may fail to resolve `b`
    * if there is no such nested field named "b". We should not fail and wait for other rules to
    * resolve it if possible.
+   *
+   * If `resolveLiteralFunctions` is false, a name that matches no column of the plan output stays
+   * unresolved, even if it is the name of a literal function such as `current_date`. This lets the
+   * caller try the columns of other plans first.
    */
   def resolveExpressionByPlanOutput(
       expr: Expression,
       plan: LogicalPlan,
       throws: Boolean = false,
-      includeLastResort: Boolean = false): Expression = {
+      includeLastResort: Boolean = false,
+      resolveLiteralFunctions: Boolean = true): Expression = {
     resolveExpression(
       tryResolveDataFrameColumns(expr, Seq(plan)),
       resolveColumnByName = (nameParts, optionalNamePartIndices) => {
@@ -546,7 +597,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       },
       getAttrCandidates = () => plan.output,
       throws = throws,
-      includeLastResort = includeLastResort)
+      includeLastResort = includeLastResort,
+      resolveLiteralFunctions = resolveLiteralFunctions)
   }
 
   /**
@@ -561,7 +613,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       e: Expression,
       q: LogicalPlan,
       includeLastResort: Boolean = false,
-      throws: Boolean = true): Expression = {
+      throws: Boolean = true,
+      resolveLiteralFunctions: Boolean = true): Expression = {
     resolveExpression(
       tryResolveDataFrameColumns(e, q.children),
       resolveColumnByName = (nameParts, optionalNamePartIndices) => {
@@ -572,7 +625,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
         q.children.head.output
       },
       throws,
-      includeLastResort = includeLastResort)
+      includeLastResort = includeLastResort,
+      resolveLiteralFunctions = resolveLiteralFunctions)
   }
 
   // Try to resolve `UnresolvedAttribute` by the children with Plan Ids.

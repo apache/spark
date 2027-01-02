@@ -1036,6 +1036,15 @@ class ResolverGuardSuite extends ResolverGuardSuiteBase with SqlScriptingTestUti
     }
   }
 
+  test("legacyLiteralFunctionBeforeMissingColumn enabled is unsupported") {
+    withSQLConf("spark.sql.legacy.literalFunctionBeforeMissingColumn" -> "true") {
+      checkResolverGuard(
+        "SELECT 1",
+        unsupportedReason = Some("configuration: legacyLiteralFunctionBeforeMissingColumn")
+      )
+    }
+  }
+
   gridTest("persistentCatalogFirst does not make the plan unsupported")(Seq(true, false)) {
     persistentCatalogFirst =>
       withSQLConf("spark.sql.legacy.persistentCatalogFirst" -> persistentCatalogFirst.toString) {

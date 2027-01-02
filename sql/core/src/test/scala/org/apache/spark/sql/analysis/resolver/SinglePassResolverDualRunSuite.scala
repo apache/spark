@@ -29,14 +29,24 @@ import org.apache.spark.sql.catalyst.analysis.resolver.ResolverRunner
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Ascending,
+  AttributeReference,
+  CurrentDate,
   Expression,
   GreaterThan,
   Literal,
   NamedExpression,
   SortOrder
 }
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project, Sort}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Filter,
+  LogicalPlan,
+  Project,
+  RepartitionByExpression,
+  Sort
+}
 import org.apache.spark.sql.classic.Dataset
+import org.apache.spark.sql.functions.{col, count}
 import org.apache.spark.sql.internal.SQLConf
 
 /**
@@ -317,6 +327,187 @@ class SinglePassResolverDualRunSuite extends HybridAnalyzerSuiteBase {
       ),
       Row("a")
     )
+  }
+
+  testDualRun("ORDER BY resolves a column below the SELECT list before a literal function") {
+    /** Returns the first sort key of the analyzed plan of `df`. */
+    def firstSortKey(df: DataFrame): Expression =
+      df.queryExecution.analyzed.collectFirst { case s: Sort => s.order.head.child }.get
+
+    def assertSortsByColumn(df: DataFrame): Unit = firstSortKey(df) match {
+      case a: AttributeReference => assert(a.name == "current_date")
+      case other => fail(s"Expected the column `current_date`, got $other")
+    }
+
+    def assertDistributesByColumn(df: DataFrame): Unit =
+      df.queryExecution.analyzed.collectFirst {
+        case r: RepartitionByExpression => r.partitionExpressions.head
+      }.get match {
+        case a: AttributeReference => assert(a.name == "current_date")
+        case other => fail(s"Expected the column `current_date`, got $other")
+      }
+
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      // `current_date` is a column of the subquery that the SELECT list does not return. Both
+      // analyzers sort by it, not by the function `current_date()`.
+      val hiddenColumn = """
+        |SELECT a
+        |FROM (SELECT a, `current_date` FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`))
+        |ORDER BY current_date, a
+        |""".stripMargin
+      checkSinglePassAnswer(sql(hiddenColumn), Seq(Row(2), Row(1)))
+      assertSortsByColumn(sql(hiddenColumn))
+      checkAnswer(sql(hiddenColumn), Seq(Row(2), Row(1)))
+
+      // A grouping column of that name wins too.
+      val groupingColumn = """
+        |SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+        |GROUP BY current_date
+        |ORDER BY current_date
+        |""".stripMargin
+      checkSinglePassAnswer(sql(groupingColumn), Seq(Row(2), Row(1)))
+      assertSortsByColumn(sql(groupingColumn))
+
+      // In an aggregate function, the name is the column of the aggregate input. With the
+      // function, the maximum would be the same for both groups.
+      val aggregateArgument = """
+        |SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+        |GROUP BY a
+        |ORDER BY max(current_date)
+        |""".stripMargin
+      checkSinglePassAnswer(sql(aggregateArgument), Seq(Row(2), Row(1)))
+      checkAnswer(sql(aggregateArgument), Seq(Row(2), Row(1)))
+
+      // SORT BY, and DISTRIBUTE BY and the sort of CLUSTER BY, use the column too. They sort only
+      // within each partition, so the rows are compared without their order.
+      def checkSinglePassRows(df: => DataFrame, expected: Seq[Int]): Unit =
+        assert(assertSinglePassMarker(df).collect().map(_.getInt(0)).sorted.toSeq == expected)
+      val sortBy = "SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) " +
+        "SORT BY current_date"
+      checkSinglePassRows(sql(sortBy), Seq(1, 2))
+      assertSortsByColumn(sql(sortBy))
+      val clusterBy = "SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) " +
+        "CLUSTER BY current_date"
+      checkSinglePassRows(sql(clusterBy), Seq(1, 2))
+      assertSortsByColumn(sql(clusterBy))
+      assertDistributesByColumn(sql(clusterBy))
+      // A REPARTITION hint, and DISTRIBUTE BY a grouping column, use the column too.
+      val hint = "SELECT /*+ REPARTITION(current_date) */ a " +
+        "FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)"
+      checkSinglePassRows(sql(hint), Seq(1, 2))
+      assertDistributesByColumn(sql(hint))
+      val groupedDistributeBy = """
+        |SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) AS t(a, `current_date`)
+        |GROUP BY current_date
+        |DISTRIBUTE BY current_date
+        |""".stripMargin
+      checkSinglePassAnswer(sql(groupedDistributeBy), Seq(Row(1), Row(2)))
+      assertDistributesByColumn(sql(groupedDistributeBy))
+
+      // A DataFrame sort or repartition by the name of a column below the select uses it too.
+      val df = sql("SELECT * FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)")
+      checkSinglePassAnswer(df.select("a").orderBy("current_date"), Seq(Row(2), Row(1)))
+      assertSortsByColumn(df.select("a").orderBy("current_date"))
+      checkSinglePassAnswer(df.select("a").repartition(col("current_date")), Seq(Row(1), Row(2)))
+      assertDistributesByColumn(df.select("a").repartition(col("current_date")))
+      // Also through more than one Project. The single-pass resolver does not analyze this
+      // DataFrame, so only the fixed-point plan is checked.
+      val twoProjects = df.select("a", "current_date").select("a").repartition(col("current_date"))
+      checkAnswer(twoProjects, Seq(Row(1), Row(2)))
+      assertDistributesByColumn(twoProjects)
+
+      // A DataFrame filter by the name of a column below the select uses it too. The column drops
+      // the row where it is NULL, and the function `current_date()` would keep both rows.
+      def filterCondition(df: DataFrame): Expression =
+        df.queryExecution.analyzed.collectFirst { case f: Filter => f.condition }.get
+      val withNull = sql(
+        "SELECT * FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)")
+      checkSinglePassAnswer(withNull.select("a").filter("current_date IS NOT NULL"), Seq(Row(1)))
+      checkSinglePassAnswer(withNull.select("a").where(col("current_date").isNotNull), Seq(Row(1)))
+      assert(!filterCondition(withNull.select("a").filter("current_date IS NOT NULL"))
+        .exists(_.isInstanceOf[CurrentDate]))
+      // The single-pass resolver does not resolve a DataFrame filter on top of an aggregate, so
+      // only the fixed-point result is checked there. On top of an aggregate, inside an aggregate
+      // function the name is the column of the aggregate input. It is NULL for the group a = 2,
+      // and the function would keep both groups.
+      val filteredAggregateArgument = withNull.groupBy("a").agg(count("*"))
+        .filter("max(current_date) IS NOT NULL").select("a")
+      checkAnswer(filteredAggregateArgument, Seq(Row(1)))
+      assert(!filterCondition(filteredAggregateArgument).exists(_.isInstanceOf[CurrentDate]))
+      // On top of an aggregate, a column that is not grouped can not be used, so the name is the
+      // function, also where the type of the column does not fit.
+      Seq("current_date IS NOT NULL", "current_date < DATE '2100-01-01'").foreach { condition =>
+        val aggregated = withNull.groupBy("a").count().filter(condition).select("a")
+        checkAnswer(aggregated, Seq(Row(1), Row(2)))
+        assert(filterCondition(aggregated).exists(_.isInstanceOf[CurrentDate]), condition)
+      }
+
+      // Without such a column, `current_date` is the function. A column that is not grouped can
+      // not be used here, so the name is the function as well.
+      Seq(
+        "SELECT a FROM VALUES (2), (1) AS t(a) ORDER BY current_date, a",
+        """
+          |SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`)
+          |GROUP BY a
+          |ORDER BY current_date, a
+          |""".stripMargin
+      ).foreach { query =>
+        checkSinglePassAnswer(sql(query), Seq(Row(1), Row(2)))
+        assert(firstSortKey(sql(query)).isInstanceOf[CurrentDate])
+      }
+
+      // A column that is not grouped is not used either where its type does not fit, as for the
+      // INT column `current_date` compared with a DATE.
+      Seq(
+        "current_date < DATE '2030-01-01'",
+        "date_add(current_date, 1)"
+      ).foreach { key =>
+        val query = "SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`) " +
+          s"GROUP BY a ORDER BY $key, a"
+        checkSinglePassAnswer(sql(query), Seq(Row(1), Row(2)))
+        checkAnswer(sql(query), Seq(Row(1), Row(2)))
+        assert(firstSortKey(sql(query)).exists(_.isInstanceOf[CurrentDate]), key)
+      }
+    }
+  }
+
+  test("the legacy config resolves a literal function before a column below the SELECT list") {
+    // The resolver guard rejects the legacy config, so the dual run runs only the fixed-point
+    // analyzer, which sorts and distributes by the function `current_date()`.
+    withSQLConf(
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+        SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "true",
+        SQLConf.ANALYZER_DUAL_RUN_SAMPLE_RATE.key -> "1.0",
+        SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.LEGACY_LITERAL_FUNCTION_BEFORE_MISSING_COLUMN.key -> "true") {
+      val query = "SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`) " +
+        "CLUSTER BY current_date"
+      val analyzed = sql(query).queryExecution.analyzed
+      assert(analyzed.collectFirst { case s: Sort => s.order.head.child }.get
+        .isInstanceOf[CurrentDate])
+      assert(analyzed.collectFirst {
+        case r: RepartitionByExpression => r.partitionExpressions.head
+      }.get.isInstanceOf[CurrentDate])
+      val orderBy = "SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`) " +
+        "ORDER BY current_date, a"
+      checkAnswer(sql(orderBy), Seq(Row(1), Row(2)))
+      // The single-pass resolver did not run.
+      assertSinglePassMarker(sql(orderBy), expectMarker = false)
+      // A DataFrame filter by the name of a column below the select uses the function too.
+      val withNull = sql(
+        "SELECT * FROM VALUES (1, 20), (2, CAST(NULL AS INT)) AS t(a, `current_date`)")
+      val filtered = withNull.select("a").filter("current_date IS NOT NULL")
+      checkAnswer(filtered, Seq(Row(1), Row(2)))
+      assert(filtered.queryExecution.analyzed.collectFirst { case f: Filter => f.condition }.get
+        .exists(_.isInstanceOf[CurrentDate]))
+      // Over an aggregate, the legacy order also uses the function for a grouping column.
+      val grouped = "SELECT count(*) FROM VALUES (1, 20), (2, 10), (3, 10) " +
+        "AS t(a, `current_date`) GROUP BY current_date ORDER BY current_date"
+      assert(sql(grouped).queryExecution.analyzed.collectFirst {
+        case s: Sort => s.order.head.child
+      }.get.isInstanceOf[CurrentDate])
+    }
   }
 
   testDualRun("count(df(\"*\")) resolves the DataFrame star by plan id") {
