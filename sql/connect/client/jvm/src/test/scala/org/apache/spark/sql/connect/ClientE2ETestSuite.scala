@@ -1041,6 +1041,23 @@ class ClientE2ETestSuite
       df1.join(df1_filter).join(df2, df1_filter("i") === 1).select(df1_filter("j")))
   }
 
+  for (enabled <- Seq(true, false)) {
+    test(s"SPARK-63222: ambiguous aggregate self-join with failAmbiguousSelfJoin=$enabled") {
+      withSQLConf("spark.sql.analyzer.failAmbiguousSelfJoin" -> enabled.toString) {
+        val g = spark.sql("SELECT sum(v) AS s FROM VALUES (1, 2), (1, 3) AS t(k, v) GROUP BY k")
+        val error = intercept[AnalysisException] {
+          g.filter("s > 0").join(g.select("s").filter("k > 0"), g("s") > 1).schema
+        }
+        assert(error.getCondition === "AMBIGUOUS_COLUMN_REFERENCE")
+      }
+    }
+  }
+
+  test("SPARK-63222: a column of an aggregate that a filter on its grouping column rebuilt") {
+    val g = spark.sql("SELECT sum(v) AS s FROM VALUES (1, 2), (1, 3) AS t(k, v) GROUP BY k")
+    checkAnswer(g.select("s").filter("k > 0").select(g("s")), Row(5L))
+  }
+
   test("broadcast join") {
     withSQLConf("spark.sql.autoBroadcastJoinThreshold" -> "-1") {
       val left = spark.range(100).select(col("id"), rand(10).as("a"))

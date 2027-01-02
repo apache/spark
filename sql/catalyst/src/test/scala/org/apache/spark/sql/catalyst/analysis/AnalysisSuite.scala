@@ -41,6 +41,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser.parsePlan
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, UsingJoin}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning}
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryTable, Table, TableCapability}
@@ -488,6 +489,46 @@ class AnalysisSuite extends AnalysisTest with Matchers {
       .select(a, c, alias_a3.toAttribute)
 
     checkAnalysis(plan2, expected2)
+  }
+
+  test("SPARK-63222: keep the tags of a Generate or Aggregate that gets missing attributes") {
+    val tag = TreeNodeTag[Unit]("test-tag")
+    val a = testRelation2.output(0)
+    val b = testRelation2.output(1)
+    val c = testRelation2.output(2)
+
+    // Checks that the tag is on exactly one node of the analyzed plan, and that this node still
+    // outputs the attributes of `tagged` at the same positions.
+    def checkTagKept(tagged: LogicalPlan, plan: LogicalPlan): Unit = {
+      tagged.setTagValue(tag, ())
+      val analyzed = getAnalyzer.execute(plan)
+      assertAnalysisSuccess(plan)
+      val taggedNodes = analyzed.collect { case p if p.getTagValue(tag).isDefined => p }
+      assert(taggedNodes.length == 1, analyzed.treeString)
+      assert(taggedNodes.head.output.take(tagged.output.length) == tagged.output,
+        analyzed.treeString)
+    }
+
+    // The Generate doesn't output `b`, so it is rebuilt with `b` before the generator output.
+    def generate(): Generate = Generate(Explode(CreateArray(Seq(a))),
+      unrequiredChildIndex = Seq(1), outer = false, qualifier = None,
+      generatorOutput = Seq($"col".string), child = testRelation2.select(a, b))
+    val tagged = generate()
+    checkTagKept(tagged, tagged.orderBy($"b".asc))
+    checkTagKept(tagged, tagged.where($"b" === "x"))
+
+    // Without tags, the rebuilt Generate is not wrapped in a Project, so the plan stays the same
+    // as before, for example for cache lookups.
+    val untagged = generate()
+    val analyzed = getAnalyzer.execute(untagged.orderBy($"b".asc))
+    assert(!analyzed.exists {
+      case Project(_, _: Generate) => true
+      case _ => false
+    }, analyzed.treeString)
+
+    // The Aggregate doesn't output the grouping column `b`, so it is rebuilt with `b`.
+    val aggregate = testRelation2.groupBy(a, b)(a, count(c).as("cnt"))
+    checkTagKept(aggregate, aggregate.select($"cnt").orderBy($"b".asc))
   }
 
   test("resolve relations") {

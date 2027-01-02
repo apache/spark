@@ -74,6 +74,9 @@ private[sql] object Dataset {
   val DATASET_ID_KEY = "__dataset_id"
   val COL_POS_KEY = "__col_position"
   val DATASET_ID_TAG = TreeNodeTag[HashSet[Long]]("dataset_id")
+  // The Dataset ID sets of the nodes that were removed when a Union was flattened. This tag is on
+  // the child that supplies their output attributes.
+  val FLATTENED_DATASET_IDS_TAG = TreeNodeTag[Seq[HashSet[Long]]]("flattened_dataset_ids")
 
   def apply[T: Encoder](sparkSession: SparkSession, logicalPlan: LogicalPlan): Dataset[T] = {
     val encoder = implicitly[Encoder[T]]
@@ -1309,27 +1312,47 @@ class Dataset[T] private[sql](
     var changed = false
     // The nodes that the flattening removes.
     val removed = ArrayBuffer.empty[LogicalPlan]
+    def flattenedIds(p: LogicalPlan): Seq[HashSet[Long]] =
+      p.getTagValue(Dataset.FLATTENED_DATASET_IDS_TAG).getOrElse(Nil)
+    def splice(children: Seq[LogicalPlan], removedNodes: LogicalPlan*): Seq[LogicalPlan] = {
+      changed = true
+      removed ++= removedNodes
+      // A removed node can itself have the IDs of nodes that an earlier flattening removed.
+      val removedIds = removedNodes.flatMap { node =>
+        node.getTagValue(Dataset.DATASET_ID_TAG) ++ flattenedIds(node)
+      }
+      if (removedIds.isEmpty) {
+        children
+      } else {
+        // The first child supplies the removed Union's output attributes. Keep its Dataset
+        // IDs there, below any casts added to the flattened Union. Copy the child because the
+        // original child can also appear elsewhere in the plan. Keep references to the ID sets,
+        // because a later `toDF()` or `as` on the same plan adds its Dataset ID to the set.
+        val first = children.head
+        val tagged = first.makeCopy(first.productIterator.map(_.asInstanceOf[AnyRef]).toArray)
+        if (first.analyzed) {
+          tagged.setAnalyzed()
+        }
+        tagged.setTagValue(Dataset.FLATTENED_DATASET_IDS_TAG, removedIds ++ flattenedIds(first))
+        tagged +: children.tail
+      }
+    }
+
     // We only need to look at the direct children of Union, as the nested adjacent Unions should
     // have been combined already by previous `Dataset#union` transformations.
     val newChildren = u.children.flatMap {
       case distinct @ Distinct(child @ Union(children, byName, allowMissingCol))
           if isUnionDistinct && byName == u.byName && allowMissingCol == u.allowMissingCol =>
-        changed = true
-        removed ++= Seq(distinct, child)
-        children
+        splice(children, distinct, child)
       // Only handle distinct-like 'Deduplicate', where the keys == output
       case deduplicate @ Deduplicate(
             keys: Seq[Attribute], child @ Union(children, byName, allowMissingCol), _)
           if AttributeSet(keys) == child.outputSet && isUnionDistinct && byName == u.byName &&
             allowMissingCol == u.allowMissingCol =>
-        changed = true
-        removed ++= Seq(deduplicate, child)
-        children
+        splice(children, deduplicate, child)
       case child @ Union(children, byName, allowMissingCol)
           if !isUnionDistinct && byName == u.byName && allowMissingCol == u.allowMissingCol =>
-        changed = true
-        removed += child
-        children
+        splice(children, child)
       case other =>
         Seq(other)
     }

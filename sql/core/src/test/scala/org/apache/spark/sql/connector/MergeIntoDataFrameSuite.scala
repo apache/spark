@@ -577,6 +577,13 @@ class MergeIntoDataFrameSuite extends RowLevelOperationSuiteBase {
               tolerance = null, allowExactMatches = true, direction = "backward")
             .selectExpr("l.pk", "true AS archived"),
           condition)
+
+        // A filter on a grouping column that the Aggregate doesn't output rebuilds the Aggregate.
+        // The inline table is evaluated, so only the mark of the Aggregate keeps the reference.
+        val aggregate = "SELECT pk, max(archived) AS archived " +
+          "FROM VALUES (1, 100, attrs?) AS t(pk, salary, archived) GROUP BY pk, salary"
+        checkMergeFails(
+          spark.sql(aggregate).select("pk", "archived").filter("salary > 0"), aggregate)
       }
 
       checkAnswer(sql(s"SELECT * FROM $target"), Seq(Row(1, 100, "hr")))
