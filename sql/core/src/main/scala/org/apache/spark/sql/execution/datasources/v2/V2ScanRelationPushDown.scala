@@ -24,7 +24,7 @@ import scala.collection.mutable
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.internal.LogKeys.{AGGREGATE_FUNCTIONS, COLUMN_NAME, COLUMN_NAMES, EXPR, EXPR_TERMS, GROUP_BY_EXPRS, JOIN_CONDITION, JOIN_TYPE, POST_SCAN_FILTERS, PUSHED_FILTERS, RELATION_NAME, RELATION_OUTPUT}
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, Expression, ExpressionSet, ExprId, ExprUtils, GetArrayStructFields, GetStructField, IntegerLiteral, IsNotNull, IsNull, LateralColumnAliasReference, Literal, NamedExpression, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
+import org.apache.spark.sql.catalyst.expressions.{aggregate, Alias, And, Attribute, AttributeMap, AttributeReference, AttributeSet, BoundReference, Cast, CheckOverflow, EvalMode, Expression, ExpressionSet, ExprId, ExprUtils, GetArrayStructFields, GetStructField, IntegerLiteral, IsNotNull, IsNull, LateralColumnAliasReference, Literal, NamedExpression, NumericEvalContext, OuterReference, OuterScopeReference, PredicateHelper, ProjectionOverSchema, RuntimeReplaceable, SortOrder, SubqueryExpression, Unevaluable, UserDefinedExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.{CollapseGroupedSumOfCount, CollapseProject}
 import org.apache.spark.sql.catalyst.planning.{PhysicalOperation, ScanOperation}
@@ -763,7 +763,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
           val newResultExpressions = actualResultExprs.map { expr =>
             expr.transform {
               case AggregateExpression(avg: aggregate.Average, _, isDistinct, _, _) =>
-                val sum = aggregate.Sum(avg.child).toAggregateExpression(isDistinct)
+                val sum = aggregate.Sum(avg.child, NumericEvalContext(avg.evalMode))
+                  .toAggregateExpression(isDistinct)
                 val count = aggregate.Count(avg.child).toAggregateExpression(isDistinct)
                 avg.evaluateExpression transform {
                   case a: Attribute if a.semanticEquals(avg.sum) =>
@@ -874,30 +875,31 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         // +- RelationV2[c2#10, min(c1)#21, max(c1)#22] ...
         // scalastyle:on
         val aggExprs = finalResultExprs.map(_.transform {
-          case agg: AggregateExpression =>
+          // `transform` also visits the nodes built here, so the guard skips the re-aggregation
+          // that the SUM case nests in `CheckOverflow`.
+          case agg: AggregateExpression if aggExprToOutputOrdinal.contains(agg.canonicalized) =>
             val ordinal = aggExprToOutputOrdinal(agg.canonicalized)
             val aggAttribute = aggOutput(ordinal)
-            val aggFunction: aggregate.AggregateFunction =
-              agg.aggregateFunction match {
-                case max: aggregate.Max =>
-                  max.copy(child = aggAttribute)
-                case min: aggregate.Min =>
-                  min.copy(child = aggAttribute)
-                case sum: aggregate.Sum =>
-                  // To keep the dataType of `Sum` unchanged, we need to cast the
-                  // data-source-aggregated result to `Sum.child.dataType` if it's decimal.
-                  // See `SumBase.resultType`
-                  val newChild = if (sum.dataType.isInstanceOf[DecimalType]) {
-                    addCastIfNeeded(aggAttribute, sum.child.dataType)
-                  } else {
-                    aggAttribute
-                  }
-                  sum.copy(child = newChild)
-                case _: aggregate.Count =>
-                  aggregate.Sum(aggAttribute)
-                case other => other
-              }
-            agg.copy(aggregateFunction = aggFunction)
+            agg.aggregateFunction match {
+              case max: aggregate.Max =>
+                agg.copy(aggregateFunction = max.copy(child = aggAttribute))
+              case min: aggregate.Min =>
+                agg.copy(aggregateFunction = min.copy(child = aggAttribute))
+              case sum: aggregate.Sum =>
+                // Re-sum the partial sums as is: casting them back to the column type can
+                // overflow. For decimals this widens the type again (see `Sum.resultType`), so
+                // narrow only the total back to `sum.dataType`, with SUM's own overflow behavior.
+                val newSum = agg.copy(aggregateFunction = sum.copy(child = aggAttribute))
+                sum.dataType match {
+                  case dt: DecimalType if newSum.dataType != dt =>
+                    CheckOverflow(newSum, dt, sum.evalContext.evalMode != EvalMode.ANSI)
+                  case _ => newSum
+                }
+              case _: aggregate.Count =>
+                agg.copy(aggregateFunction = aggregate.Sum(aggAttribute))
+              case other =>
+                agg.copy(aggregateFunction = other)
+            }
           case expr if groupByExprToOutputOrdinal.contains(expr.canonicalized) =>
             val ordinal = groupByExprToOutputOrdinal(expr.canonicalized)
             expr match {

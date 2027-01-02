@@ -29,10 +29,10 @@ import scala.util.control.NonFatal
 import test.org.apache.spark.sql.connector.catalog.functions.JavaStrLen.JavaStrLenStaticMagic
 
 import org.apache.spark.{SparkConf, SparkException, SparkIllegalArgumentException}
-import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, Row}
+import org.apache.spark.sql.{AnalysisException, Column, DataFrame, ExplainSuiteHelper, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, IndexAlreadyExistsException, NoSuchIndexException}
-import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
+import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, CheckOverflow}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalLimit, Offset, Sort}
 import org.apache.spark.sql.connector.{IntegralAverage, NondeterministicIntegralAverage, StrLen}
 import org.apache.spark.sql.connector.catalog.{Catalogs, Identifier, TableCatalog}
@@ -43,10 +43,10 @@ import org.apache.spark.sql.execution.{FormattedMode, RowDataSourceScanExec}
 import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JDBCOptions, JDBCRDD}
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, V1ScanWrapper}
 import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
-import org.apache.spark.sql.functions.{abs, acos, asin, atan, atan2, avg, ceil, coalesce, cos, cosh, cot, count, count_distinct, degrees, exp, floor, lit, log => logarithm, log10, not, pow, radians, round, signum, sin, sinh, sqrt, sum, tan, tanh, udf, when}
+import org.apache.spark.sql.functions.{abs, acos, asin, atan, atan2, avg, ceil, coalesce, cos, cosh, cot, count, count_distinct, degrees, exp, floor, lit, log => logarithm, log10, not, pow, radians, round, signum, sin, sinh, sqrt, sum, tan, tanh, try_avg, try_sum, udf, when}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{DataType, IntegerType, StringType}
+import org.apache.spark.sql.types.{DataType, DecimalType, IntegerType, StringType}
 import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
@@ -2944,6 +2944,43 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
     checkAnswer(df8, Seq(Row(0, 32000), Row(12000, 12000), Row(9000, 9000)))
   }
 
+  test("SPARK-62455: partial push-down compensation does not mis-rewrite an aggregate " +
+      "argument that is itself a GROUP BY key") {
+    // `count(is_manager)` must be replaced as a whole, not via its `is_manager` GROUP BY key.
+    val df = spark.read
+      .option("partitionColumn", "dept")
+      .option("lowerBound", "0")
+      .option("upperBound", "2")
+      .option("numPartitions", "2")
+      .table("h2.test.employee")
+      .groupBy($"is_manager")
+      .agg(count($"is_manager").as("cnt"))
+    checkAggregateRemoved(df, false)
+    checkPushedInfo(df,
+      "PushedAggregates: [COUNT(IS_MANAGER)]",
+      "PushedGroupByExpressions: [IS_MANAGER]")
+    checkAnswer(df, Seq(Row(false, 2), Row(true, 3)))
+  }
+
+  test("SPARK-62455: partial push-down compensation does not mis-rewrite a GROUP BY " +
+      "expression that itself contains another GROUP BY key") {
+    // The `CASE WHEN` key must be replaced as a whole, not via the `DEPT` key inside it.
+    val df = spark.read
+      .option("partitionColumn", "dept")
+      .option("lowerBound", "0")
+      .option("upperBound", "2")
+      .option("numPartitions", "2")
+      .table("h2.test.employee")
+      .groupBy($"DEPT", when($"DEPT" > 1, $"SALARY").otherwise(0).as("key"))
+      .agg(sum($"SALARY"))
+    checkAggregateRemoved(df, false)
+    checkPushedInfo(df,
+      "PushedAggregates: [SUM(SALARY)]",
+      "PushedGroupByExpressions: [DEPT, CASE WHEN DEPT > 1 THEN SALARY ELSE 0.00 END]")
+    checkAnswer(df, Seq(
+      Row(1, 0, 19000), Row(2, 12000, 12000), Row(2, 10000, 10000), Row(6, 12000, 12000)))
+  }
+
   test("scan with aggregate push-down: DISTINCT SUM with group by") {
     val df = sql("SELECT SUM(DISTINCT SALARY) FROM h2.test.employee GROUP BY DEPT")
     checkAggregateRemoved(df)
@@ -3643,26 +3680,114 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       Row("cathy", 9000.00), Row("david", 10000.00), Row("jen", 12000.00)))
   }
 
-  test("scan with aggregate push-down: partial push-down AVG with overflow") {
-    Seq(true, false).foreach { ansiEnabled =>
-      withSQLConf((SQLConf.ANSI_ENABLED.key, ansiEnabled.toString)) {
-        val df = spark.read
-          .option("partitionColumn", "id")
-          .option("lowerBound", "0")
-          .option("upperBound", "2")
-          .option("numPartitions", "2")
-          .table("h2.test.item")
-          .agg(avg($"PRICE").as("avg"))
-        checkAggregateRemoved(df, false)
-        checkPushedInfo(df, "PushedAggregates: [COUNT(PRICE), SUM(PRICE)]")
-        if (ansiEnabled) {
-          val e = intercept[ArithmeticException] {
-            df.collect()
+  private def readWithTwoPartitions(table: String, pushDownAggregate: Boolean = true): DataFrame =
+    spark.read
+      .option("partitionColumn", "id")
+      .option("lowerBound", "0")
+      .option("upperBound", "2")
+      .option("numPartitions", "2")
+      .option("pushDownAggregate", pushDownAggregate.toString)
+      .table(table)
+
+  private def collectCheckOverflows(df: DataFrame): Seq[CheckOverflow] =
+    df.queryExecution.optimizedPlan.collect { case a: Aggregate => a.aggregateExpressions }
+      .flatten.flatMap(_.collect { case c: CheckOverflow => c })
+
+  test("SPARK-62455: partial push-down of decimal SUM/AVG when a partition's partial sum " +
+      "needs more digits than the column") {
+    withTable("h2.test.small_item") {
+      withConnection { conn =>
+        conn.prepareStatement(
+          "CREATE TABLE \"test\".\"small_item\" (id INTEGER, price NUMERIC(7, 2))")
+          .executeUpdate()
+        conn.prepareStatement(
+          "INSERT INTO \"test\".\"small_item\" VALUES (1, 99999.99), (1, 99999.99)")
+          .executeUpdate()
+      }
+      // All rows of `item` (DECIMAL(23, 3)) and `small_item` (DECIMAL(7, 2)) are in one
+      // partition, whose partial sum does not fit in the column type.
+      Seq(
+        ("item", sum($"PRICE"), "SUM(PRICE)", "111111111111111111110.246"),
+        ("item", avg($"PRICE"), "COUNT(PRICE), SUM(PRICE)", "55555555555555555555.1230000"),
+        ("small_item", sum($"PRICE"), "SUM(PRICE)", "199999.98")
+      ).foreach { case (table, agg, pushedAggs, expected) =>
+        Seq(true, false).foreach { ansiEnabled =>
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+            Seq(true, false).foreach { pushDown =>
+              val df = readWithTwoPartitions(s"h2.test.$table", pushDown).agg(agg)
+              checkAggregateRemoved(df, false)
+              if (pushDown) checkPushedInfo(df, s"PushedAggregates: [$pushedAggs]")
+              checkAnswer(df, Row(new java.math.BigDecimal(expected)))
+            }
           }
-          assert(e.getMessage.contains("cannot be represented as Decimal") ||
-            e.getMessage.contains("Overflow in sum of decimals"))
-        } else {
-          checkAnswer(df, Seq(Row(null)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62455: partial push-down decimal SUM/AVG narrows the total with its own " +
+      "eval mode") {
+    Seq(true, false).foreach { ansiEnabled =>
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+        Seq(
+          sum($"PRICE") -> !ansiEnabled,
+          avg($"PRICE") -> !ansiEnabled,
+          try_sum($"PRICE") -> true,
+          try_avg($"PRICE") -> true
+        ).foreach { case (agg, nullOnOverflow) =>
+          val df = readWithTwoPartitions("h2.test.item").agg(agg)
+          assert(collectCheckOverflows(df).map(c => (c.dataType, c.nullOnOverflow)) ===
+            Seq((DecimalType(33, 3), nullOnOverflow)))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62455: partial push-down SUM/AVG over a DECIMAL(37, 0) column") {
+    // SUM's result type is capped at DECIMAL(38, 0), so the re-sum needs no CheckOverflow.
+    val v = "9" + "0" * 36
+    def insert(): Unit = withConnection { conn =>
+      conn.prepareStatement("INSERT INTO \"test\".\"large_item\" VALUES " +
+        s"(0, $v), (0, $v), (0, $v), (1, $v), (1, $v), (1, $v)").executeUpdate()
+    }
+    withTable("h2.test.large_item") {
+      withConnection { conn =>
+        conn.prepareStatement(
+          "CREATE TABLE \"test\".\"large_item\" (id INTEGER, price NUMERIC(37, 0))")
+          .executeUpdate()
+      }
+      // Each partition sums to 2.7e37, which needs 38 digits; the total 5.4e37 fits.
+      insert()
+      assert(collectCheckOverflows(
+        readWithTwoPartitions("h2.test.large_item").agg(sum($"PRICE"))).isEmpty)
+      Seq(true, false).foreach { ansiEnabled =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+          Seq(true, false).foreach { pushDown =>
+            val df = readWithTwoPartitions("h2.test.large_item", pushDown).agg(sum($"PRICE"))
+            if (pushDown) checkPushedInfo(df, "PushedAggregates: [SUM(PRICE)]")
+            checkAnswer(df, Row(new java.math.BigDecimal("54" + "0" * 36)))
+          }
+        }
+      }
+
+      // Each partition now sums to 5.4e37, but the total 1.08e38 overflows DECIMAL(38, 0).
+      insert()
+      Seq(true, false).foreach { ansiEnabled =>
+        withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+          Seq(true, false).foreach { pushDown =>
+            def read(agg: Column): DataFrame =
+              readWithTwoPartitions("h2.test.large_item", pushDown).agg(agg)
+            Seq(sum($"PRICE"), avg($"PRICE")).foreach { agg =>
+              if (ansiEnabled) {
+                intercept[ArithmeticException](read(agg).collect())
+              } else {
+                checkAnswer(read(agg), Row(null))
+              }
+            }
+            Seq(try_sum($"PRICE"), try_avg($"PRICE")).foreach { agg =>
+              checkAnswer(read(agg), Row(null))
+            }
+          }
         }
       }
     }
