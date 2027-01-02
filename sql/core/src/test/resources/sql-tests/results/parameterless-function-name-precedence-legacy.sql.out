@@ -350,6 +350,153 @@ struct<>
 
 
 -- !query
+SELECT `current_date` + 1 AS x FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+GROUP BY `current_date` + 1 ORDER BY current_date + 1 DESC
+-- !query schema
+struct<x:int>
+-- !query output
+21
+11
+
+
+-- !query
+SELECT `current_date` + 1 AS x FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+GROUP BY `current_date` + 1 ORDER BY current_date < DATE '2030-01-01', x
+-- !query schema
+struct<x:int>
+-- !query output
+11
+21
+
+
+-- !query
+SELECT count(*) FROM VALUES ('b'), ('a'), ('a') AS t(`user`) GROUP BY user ORDER BY user, count(*)
+-- !query schema
+struct<count(1):bigint>
+-- !query output
+2
+1
+
+
+-- !query
+SELECT /*+ REPARTITION_BY_RANGE(current_date) */ a
+FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT a FROM VALUES (1, 20) AS t(a, `current_date`) ORDER BY current_date < DATE '2030-01-01'
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"INT\"",
+    "right" : "\"DATE\"",
+    "sqlExpr" : "\"(current_date < DATE '2030-01-01')\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 63,
+    "stopIndex" : 94,
+    "fragment" : "current_date < DATE '2030-01-01'"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.caseSensitive	true
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `CURRENT_DATE`) ORDER BY current_date, a
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `CURRENT_DATE`) ORDER BY CURRENT_DATE, a
+-- !query schema
+struct<a:int>
+-- !query output
+2
+1
+
+
+-- !query
+RESET spark.sql.caseSensitive
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET spark.sql.ansi.enabled=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.ansi.enabled	true
+
+
+-- !query
+SET spark.sql.ansi.enforceReservedKeywords=true
+-- !query schema
+struct<key:string,value:string>
+-- !query output
+spark.sql.ansi.enforceReservedKeywords	true
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`) ORDER BY current_date, a
+-- !query schema
+struct<a:int>
+-- !query output
+1
+2
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`) ORDER BY `current_date`, a
+-- !query schema
+struct<a:int>
+-- !query output
+2
+1
+
+
+-- !query
+RESET spark.sql.ansi.enforceReservedKeywords
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+RESET spark.sql.ansi.enabled
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 SET spark.sql.legacy.literalFunctionBeforeMissingColumn=true
 -- !query schema
 struct<key:string,value:string>
@@ -374,6 +521,14 @@ struct<a:int>
 -- !query output
 1
 2
+
+
+-- !query
+SELECT a FROM VALUES (1, 20) AS t(a, `current_date`) ORDER BY current_date < DATE '2030-01-01'
+-- !query schema
+struct<a:int>
+-- !query output
+1
 
 
 -- !query

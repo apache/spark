@@ -341,6 +341,134 @@ ResetCommand spark.sql.legacy.parser.havingWithoutGroupByAsWhere
 
 
 -- !query
+SELECT `current_date` + 1 AS x FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+GROUP BY `current_date` + 1 ORDER BY current_date + 1 DESC
+-- !query analysis
+Sort [x#x DESC NULLS LAST], true
++- Aggregate [(current_date#x + 1)], [(current_date#x + 1) AS x#x]
+   +- SubqueryAlias t
+      +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT `current_date` + 1 AS x FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+GROUP BY `current_date` + 1 ORDER BY current_date < DATE '2030-01-01', x
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT count(*) FROM VALUES ('b'), ('a'), ('a') AS t(`user`) GROUP BY user ORDER BY user, count(*)
+-- !query analysis
+Project [count(1)#xL]
++- Sort [user#x ASC NULLS FIRST, count(1)#xL ASC NULLS FIRST], true
+   +- Aggregate [user#x], [count(1) AS count(1)#xL, user#x]
+      +- SubqueryAlias t
+         +- LocalRelation [user#x]
+
+
+-- !query
+SELECT /*+ REPARTITION_BY_RANGE(current_date) */ a
+FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`)
+-- !query analysis
+Project [a#x]
++- RepartitionByExpression [current_date#x ASC NULLS FIRST]
+   +- Project [a#x, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20) AS t(a, `current_date`) ORDER BY current_date < DATE '2030-01-01'
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "left" : "\"INT\"",
+    "right" : "\"DATE\"",
+    "sqlExpr" : "\"(current_date < DATE '2030-01-01')\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 63,
+    "stopIndex" : 94,
+    "fragment" : "current_date < DATE '2030-01-01'"
+  } ]
+}
+
+
+-- !query
+SET spark.sql.caseSensitive=true
+-- !query analysis
+SetCommand (spark.sql.caseSensitive,Some(true))
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `CURRENT_DATE`) ORDER BY current_date, a
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `CURRENT_DATE`) ORDER BY CURRENT_DATE, a
+-- !query analysis
+Project [a#x]
++- Sort [CURRENT_DATE#x ASC NULLS FIRST, a#x ASC NULLS FIRST], true
+   +- Project [a#x, CURRENT_DATE#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, CURRENT_DATE#x]
+
+
+-- !query
+RESET spark.sql.caseSensitive
+-- !query analysis
+ResetCommand spark.sql.caseSensitive
+
+
+-- !query
+SET spark.sql.ansi.enabled=true
+-- !query analysis
+SetCommand (spark.sql.ansi.enabled,Some(true))
+
+
+-- !query
+SET spark.sql.ansi.enforceReservedKeywords=true
+-- !query analysis
+SetCommand (spark.sql.ansi.enforceReservedKeywords,Some(true))
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`) ORDER BY current_date, a
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT a FROM VALUES (2, 10), (1, 20) AS t(a, `current_date`) ORDER BY `current_date`, a
+-- !query analysis
+Project [a#x]
++- Sort [current_date#x ASC NULLS FIRST, a#x ASC NULLS FIRST], true
+   +- Project [a#x, current_date#x]
+      +- SubqueryAlias t
+         +- LocalRelation [a#x, current_date#x]
+
+
+-- !query
+RESET spark.sql.ansi.enforceReservedKeywords
+-- !query analysis
+ResetCommand spark.sql.ansi.enforceReservedKeywords
+
+
+-- !query
+RESET spark.sql.ansi.enabled
+-- !query analysis
+ResetCommand spark.sql.ansi.enabled
+
+
+-- !query
 SET spark.sql.legacy.literalFunctionBeforeMissingColumn=true
 -- !query analysis
 SetCommand (spark.sql.legacy.literalFunctionBeforeMissingColumn,Some(true))
@@ -355,6 +483,12 @@ ORDER BY current_date, a
 
 -- !query
 SELECT a FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) CLUSTER BY current_date
+-- !query analysis
+[Analyzer test output redacted due to nondeterminism]
+
+
+-- !query
+SELECT a FROM VALUES (1, 20) AS t(a, `current_date`) ORDER BY current_date < DATE '2030-01-01'
 -- !query analysis
 [Analyzer test output redacted due to nondeterminism]
 
