@@ -135,6 +135,10 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
     }
   }
 
+  /**
+   * Returns a function that parses a decimal in the format of `locale`. Threads can share it, such
+   * as those of queries that share an expression.
+   */
   def getDecimalParser(locale: Locale): String => java.math.BigDecimal = {
     if (locale == Locale.US) { // Special handling the default locale for backward compatibility
       (s: String) => new java.math.BigDecimal(s.replace(",", ""))
@@ -143,7 +147,9 @@ object ExprUtils extends EvalHelper with QueryErrorsBase {
       decimalFormat.setParseBigDecimal(true)
       (s: String) => {
         val pos = new ParsePosition(0)
-        val result = decimalFormat.parse(s, pos).asInstanceOf[java.math.BigDecimal]
+        // `DecimalFormat` changes its own state when it parses, so each call uses a copy.
+        val result = decimalFormat.clone().asInstanceOf[DecimalFormat].parse(s, pos)
+          .asInstanceOf[java.math.BigDecimal]
         if (pos.getIndex() != s.length() || pos.getErrorIndex() != -1) {
           throw QueryExecutionErrors.cannotParseDecimalError()
         } else {

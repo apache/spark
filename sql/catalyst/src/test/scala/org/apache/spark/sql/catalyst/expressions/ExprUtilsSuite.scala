@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.expressions
 
 import java.io.File
 import java.lang.reflect.Modifier
+import java.util.Locale
 import java.util.jar.JarFile
 
 import scala.jdk.CollectionConverters._
@@ -32,7 +33,7 @@ import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, BinaryType, BooleanType, ByteType, CalendarIntervalType, CharType, DataType, DateType, DayTimeIntervalType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, MapType, ShortType, SqlObjectType, StringType, StructField, StructType, TestUDT, TimestampLTZNanosType, TimestampNTZNanosType, TimestampNTZType, TimestampType, TimeType, VarcharType, VariantType, YearMonthIntervalType}
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
-import org.apache.spark.util.{SparkErrorUtils, Utils}
+import org.apache.spark.util.{SparkErrorUtils, ThreadUtils, Utils}
 
 class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
 
@@ -65,6 +66,18 @@ class ExprUtilsSuite extends SparkFunSuite with SQLHelper {
 
   private def evalEach(t: DataType, values: Seq[Any])(build: Expression => Expression): Unit =
     evalRows((t, values))(c => build(c(0)))
+
+  test("SPARK-63546: threads can share a decimal parser") {
+    Seq(Locale.US -> "1234.5", Locale.GERMANY -> "1.234,5").foreach { case (locale, text) =>
+      val parse = ExprUtils.getDecimalParser(locale)
+      // Each thread parses a number of its own, so that it notices the digits of another thread.
+      val results = ThreadUtils.parmap((1 to 8).toSeq, "decimal-parser-test", 8) { digit =>
+        val expected = new java.math.BigDecimal(s"${digit}1234.5")
+        (1 to 20000).count(_ => scala.util.Try(parse(s"$digit$text")).toOption != Some(expected))
+      }
+      assert(results.sum === 0, s"wrong results with $locale")
+    }
+  }
 
   test("canEvaluateUnconditionally: allowlisted total expressions") {
     assert(ExprUtils.canEvaluateUnconditionally(a))
