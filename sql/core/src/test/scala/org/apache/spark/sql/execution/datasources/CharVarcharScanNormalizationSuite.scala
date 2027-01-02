@@ -361,6 +361,27 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
     }
   }
 
+  test("unpersist across read modes handles a nested CHAR with a quoted field name") {
+    withSQLConf(
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+      withRawFileTable(sql("SELECT named_struct('a.b', 'ab') AS s"), "s STRUCT<`a.b`: CHAR(5)>") {
+        val cached = withSQLConf(scanOn) { spark.table("t").cache() }
+        try {
+          checkAnswer(cached, Row(Row("ab   ")))
+          val cacheManager = spark.sharedState.cacheManager
+          assert(cacheManager.lookupCachedData(cached).isDefined)
+          withSQLConf(scanOff) {
+            spark.table("t").unpersist()
+          }
+          assert(cacheManager.lookupCachedData(cached).isEmpty)
+        } finally {
+          spark.catalog.clearCache()
+        }
+      }
+    }
+  }
+
   test("Dataset.unpersist reaches a cache entry built under the other flag value") {
     val cacheManager = spark.sharedState.cacheManager
     withTable("ut") {
@@ -2498,6 +2519,43 @@ class CharVarcharScanNormalizationSuite extends QueryTest with SharedSparkSessio
   private def withDsv2Table(name: String, schema: String)(f: => Unit): Unit = {
     sql(s"CREATE TABLE testcat.$name ($schema) USING foo")
     try f finally sql(s"DROP TABLE testcat.$name")
+  }
+
+  test("a DSv2 read pads a nested CHAR with a quoted field name under both flags") {
+    withSQLConf(
+        SQLConf.CHAR_AS_VARCHAR.key -> "false",
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false") {
+      withDsv2Table("src", "s STRUCT<`a.b`: CHAR(5)>") {
+        // Store a short value so the read, not the write, has to pad it.
+        withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+          sql("INSERT INTO testcat.src SELECT named_struct('a.b', 'ab')")
+          sql("INSERT INTO testcat.src VALUES (NULL)")
+        }
+        Seq(scanOff, scanOn).foreach { flag =>
+          withSQLConf(flag) {
+            checkAnswer(sql("SELECT s.`a.b`, s IS NULL FROM testcat.src"),
+              Seq(Row("ab   ", false), Row(null, true)))
+          }
+        }
+      }
+    }
+  }
+
+  test("DSv2 overwrite and delete filters handle a nested VARCHAR with a quoted field name") {
+    withSQLConf(
+        SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+        SQLConf.LEGACY_NO_CHAR_PADDING_IN_OVERWRITE_CONDITION.key -> "false") {
+      val t = "testcat.quoted_delete"
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id INT, s STRUCT<`a.b`: VARCHAR(5)>) USING foo PARTITIONED BY (s)")
+        sql(s"INSERT INTO $t SELECT 1, named_struct('a.b', 'ab')")
+        sql(s"INSERT INTO $t VALUES (2, NULL)")
+        sql(s"INSERT INTO $t REPLACE WHERE s IS NULL VALUES (3, NULL)")
+        checkAnswer(sql(s"SELECT * FROM $t"), Seq(Row(1, Row("ab")), Row(3, null)))
+        sql(s"DELETE FROM $t WHERE s IS NULL")
+        checkAnswer(sql(s"SELECT * FROM $t"), Row(1, Row("ab")))
+      }
+    }
   }
 
   test("a V1 CTAS reads a CHAR column of a DSv2 table under both flags") {
