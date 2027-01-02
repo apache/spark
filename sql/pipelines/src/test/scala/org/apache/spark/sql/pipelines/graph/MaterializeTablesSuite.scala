@@ -1934,6 +1934,63 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       assert(loadTableFromRecordingCatalog("t").properties().get("p.stale") == "old")
     }
   }
+
+  /** Runs the pipeline that `sqlText` defines, as a full refresh of all its tables or not. */
+  private def runSqlPipeline(sqlText: String, fullRefresh: Boolean): Unit = {
+    val context = TestPipelineUpdateContext(
+      spark,
+      unresolvedDataflowGraphFromSql(sqlText),
+      storageRoot,
+      fullRefreshTables = if (fullRefresh) AllTables else NoTables)
+    context.pipelineExecution.startPipeline()
+    context.pipelineExecution.awaitCompletion()
+  }
+
+  for (streaming <- Seq(true, false)) {
+    test("SPARK-63184: a rejected change of the partition columns of a " +
+        (if (streaming) "streaming table on a full refresh" else "materialized view") +
+        " leaves every table and checkpoint as it was") {
+      withTable("part_src") {
+        sql("CREATE TABLE part_src USING parquet AS SELECT id AS a, id AS b FROM range(3)")
+        val (create, from) = if (streaming) {
+          ("CREATE STREAMING TABLE", "FROM STREAM")
+        } else {
+          ("CREATE MATERIALIZED VIEW", "FROM")
+        }
+        // `part_1` keeps its definition. It is materialized before `part_2`, which reads it.
+        def pipeline(column: String): String =
+          s"""$create part_1 AS SELECT a, b $from default.part_src;
+             |$create part_2 PARTITIONED BY ($column) AS SELECT a, b $from part_1;
+             |""".stripMargin
+        def checkRows(count: Int): Unit = Seq("part_1", "part_2").foreach { name =>
+          checkAnswer(
+            sql(s"SELECT a, b FROM ${TestGraphRegistrationContext.DEFAULT_DATABASE}.$name"),
+            (0 until count).map(i => Row(i, i)))
+        }
+        runSqlPipeline(pipeline("b"), fullRefresh = false)
+        checkRows(3)
+
+        val ex = intercept[TableMaterializationException] {
+          runSqlPipeline(pipeline("a"), fullRefresh = streaming)
+        }
+        assert(ex.getMessage.contains("part_2"))
+        checkError(
+          exception = ex.cause.asInstanceOf[AnalysisException],
+          condition = "CANNOT_UPDATE_PARTITION_COLUMNS",
+          sqlState = Some("42000"),
+          parameters = Map(
+            "existingPartitionColumns" -> "identity(b)",
+            "requestedPartitionColumns" -> "identity(a)"))
+        checkRows(3)
+
+        // From a new checkpoint, the stream would read all the rows as its first batch, which the
+        // file sink skips as already committed.
+        sql("INSERT INTO part_src VALUES (3, 3)")
+        runSqlPipeline(pipeline("b"), fullRefresh = false)
+        checkRows(4)
+      }
+    }
+  }
 }
 
 /**
