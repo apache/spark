@@ -27,14 +27,14 @@ import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.expressions.variant.{VariantGet, VariantPathParser}
 import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, SpecialDatetimeValues}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.connector.catalog.CatalogV2Util.hasObjectType
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, Extract => V2Extract, FieldReference, GeneralScalarExpression, GetArrayItem => V2GetArrayItem, LiteralValue, NullOrdering, SortDirection, SortValue, UserDefinedScalarFunc, VariantGet => V2VariantGet}
 import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg, Count, CountStar, GeneralAggregateFunc, Max, Min, Sum, UserDefinedAggregateFunc}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate => V2Predicate}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, DecimalType,
-  IntegerType, MapType, SqlObjectType, StringType, StructType, TimestampNTZNanosType,
-  TimestampNTZType, UuidType}
+  IntegerType, MapType, StringType, StructType, TimestampNTZNanosType, TimestampNTZType, UuidType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -55,17 +55,22 @@ import org.apache.spark.unsafe.types.UTF8String
  *                         the same reason as `checkTimeZone`.
  * @param objectsAsStructs whether an OBJECT that is cast to another type, or that is the value of
  *                         `e`, has the type STRUCT in the V2 expression, as a connector may not
- *                         know the OBJECT type. Push-down keeps the default, which refuses such
- *                         expressions. DDL metadata conversions pass `true`, so that a constant
- *                         keeps its value: without a V2 form, a write would read the SQL text
- *                         again, for example in another time zone.
+ *                         know the OBJECT type. Push-down keeps the default. DDL metadata
+ *                         conversions pass `true`, so that a constant keeps its value: without a
+ *                         V2 form, a write would read the SQL text again, for example in another
+ *                         time zone.
+ * @param acceptsObjects whether the connector that gets the V2 expression accepts the OBJECT type,
+ *                       see `CatalogV2Util.acceptsObjectType`. Otherwise, an expression with an
+ *                       OBJECT literal, a cast from an OBJECT or the extraction of an OBJECT from a
+ *                       VARIANT is refused, unless `objectsAsStructs` applies.
  */
 class V2ExpressionBuilder(
     e: Expression,
     isPredicate: Boolean = false,
     checkTimeZone: Boolean = true,
     checkResultScale: Boolean = true,
-    objectsAsStructs: Boolean = false) extends Logging  {
+    objectsAsStructs: Boolean = false,
+    acceptsObjects: Boolean = false) extends Logging  {
 
   // The legacy conf restores the zone-ignoring translation for every caller.
   private val guardTimeZone: Boolean =
@@ -182,9 +187,6 @@ class V2ExpressionBuilder(
     case _ => false
   }
 
-  private def hasObjectType(dataType: DataType): Boolean =
-    dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
-
   private def translateLiteral(l: Literal): V2Expression = l match {
     case Literal(true, BooleanType) => new AlwaysTrue()
     case Literal(false, BooleanType) => new AlwaysFalse()
@@ -193,8 +195,7 @@ class V2ExpressionBuilder(
 
   private def generateExpression(
       expr: Expression, isPredicate: Boolean = false): Option[V2Expression] = expr match {
-    // A connector may not know the OBJECT type.
-    case Literal(_, dataType) if hasObjectType(dataType) => None
+    case Literal(_, dataType) if !acceptsObjects && hasObjectType(dataType) => None
     case literal: Literal => Some(translateLiteral(literal))
     case _ if expr.contextIndependentFoldable && foldExpressions =>
       // If the expression is context independent foldable, we can convert it to a literal.
@@ -219,7 +220,7 @@ class V2ExpressionBuilder(
     // not change its value there.
     case KnownNotNull(col @ ColumnOrField(_)) =>
       generateExpression(col, isPredicate)
-    case InSet(child, _) if hasObjectType(child.dataType) => None
+    case InSet(child, _) if !acceptsObjects && hasObjectType(child.dataType) => None
     case InSet(child, hset) =>
       generateCharPadInSet(child, hset).orElse {
         generateExpression(child).map { v =>
@@ -281,8 +282,9 @@ class V2ExpressionBuilder(
     // text instead.
     case Cast(_, target, _, _) if hasObjectType(target) => None
     case Cast(child, target, _, _) if hasObjectType(child.dataType) &&
-        (!objectsAsStructs || target.existsRecursively(_.isInstanceOf[StructType])) => None
-    case Cast(child, dataType, _, evalMode) if hasObjectType(child.dataType) &&
+        (!(objectsAsStructs || acceptsObjects) ||
+          target.existsRecursively(_.isInstanceOf[StructType])) => None
+    case Cast(child, dataType, _, evalMode) if objectsAsStructs && hasObjectType(child.dataType) &&
         (evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType)) =>
       generateObjectAsStruct(child).map { v =>
         new V2Cast(v, DataTypeUtils.objectsAsStructs(child.dataType), dataType)
@@ -487,7 +489,7 @@ class V2ExpressionBuilder(
         case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys = false)
         case _ => false
       } => None
-    case v: VariantGet if hasObjectType(v.targetType) => None
+    case v: VariantGet if !acceptsObjects && hasObjectType(v.targetType) => None
     case v: VariantGet if v.path.foldable && !v.hasWildcardPath =>
       (Option(v.path.eval()).map(_.toString), generateExpression(v.child)) match {
         case (Some(path), Some(colRef: FieldReference))

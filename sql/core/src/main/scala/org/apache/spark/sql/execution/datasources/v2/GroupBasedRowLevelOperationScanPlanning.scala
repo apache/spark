@@ -53,7 +53,7 @@ object GroupBasedRowLevelOperationScanPlanning extends Rule[LogicalPlan] with Pr
       val partitionPredicateFields = PushDownUtils.getPartitionPredicateSchema(relation)
 
       val (pushedFilters, evaluatedFilters, postScanFilters) =
-        pushFilters(cond, relation.output, scanBuilder, partitionPredicateFields)
+        pushFilters(cond, relation, scanBuilder, partitionPredicateFields)
 
       val pushedFiltersStr = if (pushedFilters.isLeft) {
         pushedFilters.swap
@@ -129,15 +129,16 @@ object GroupBasedRowLevelOperationScanPlanning extends Rule[LogicalPlan] with Pr
   //   (such filters can overlap with pushed down filters, e.g. Parquet row group filtering)
   private def pushFilters(
       cond: Expression,
-      tableAttrs: Seq[AttributeReference],
+      relation: DataSourceV2Relation,
       scanBuilder: ScanBuilder,
       partitionPredicateFields: Option[Seq[PartitionPredicateField]])
   : (Either[Seq[Filter], Seq[V2Filter]], Seq[Expression], Seq[Expression]) = {
 
-    val (filtersWithSubquery, filtersWithoutSubquery) = findTableFilters(cond, tableAttrs)
+    val (filtersWithSubquery, filtersWithoutSubquery) = findTableFilters(cond, relation.output)
 
     val (pushedFilters, postScanFiltersWithoutSubquery) =
-      PushDownUtils.pushFilters(scanBuilder, filtersWithoutSubquery, partitionPredicateFields)
+      PushDownUtils.pushFilters(
+        scanBuilder, filtersWithoutSubquery, partitionPredicateFields, relation.acceptsObjectType)
 
     val postScanFilterSetWithoutSubquery = ExpressionSet(postScanFiltersWithoutSubquery)
     val evaluatedFilters = filtersWithoutSubquery.filterNot { filter =>

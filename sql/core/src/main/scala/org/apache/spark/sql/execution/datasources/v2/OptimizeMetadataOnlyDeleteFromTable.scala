@@ -45,7 +45,7 @@ object OptimizeMetadataOnlyDeleteFromTable extends Rule[LogicalPlan] with Predic
         case table: SupportsDeleteV2 if !SubqueryExpression.hasSubquery(cond) =>
           val predicates = splitConjunctivePredicates(cond)
           val normalizedPredicates = DataSourceStrategy.normalizeExprs(predicates, relation.output)
-          val filtersOpt = tryTranslateToV2(normalizedPredicates)
+          val filtersOpt = tryTranslateToV2(relation, normalizedPredicates)
           if (filtersOpt.exists(table.canDeleteWhere)) {
             logDebug(s"Switching to delete with filters: " +
               s"${filtersOpt.get.mkString("[", ", ", "]")}")
@@ -89,7 +89,7 @@ object OptimizeMetadataOnlyDeleteFromTable extends Rule[LogicalPlan] with Predic
       // None if no partition predicates created
       partPredicates <- Option.when(candidatePredicates.nonEmpty)(candidatePredicates)
       // None if any remaining filter cannot be translated to V2
-      dataV2Filters <- tryTranslateToV2(remainingFilters)
+      dataV2Filters <- tryTranslateToV2(relation, remainingFilters)
       combined = partPredicates.toArray ++ dataV2Filters
       if table.canDeleteWhere(combined)
     } yield {
@@ -100,9 +100,11 @@ object OptimizeMetadataOnlyDeleteFromTable extends Rule[LogicalPlan] with Predic
   }
 
   /** Translates all expressions to V2 filters, or returns [[None]] if any fail. */
-  private def tryTranslateToV2(predicates: Seq[Expression]): Option[Array[Predicate]] = {
+  private def tryTranslateToV2(
+      relation: DataSourceV2Relation,
+      predicates: Seq[Expression]): Option[Array[Predicate]] = {
     val filters = predicates.flatMap { p =>
-      val filter = DataSourceV2Strategy.translateFilterV2(p)
+      val filter = DataSourceV2Strategy.translateFilterV2(p, relation.acceptsObjectType)
       if (filter.isEmpty) {
         logDebug(s"Cannot translate expression to data source filter: $p")
       }

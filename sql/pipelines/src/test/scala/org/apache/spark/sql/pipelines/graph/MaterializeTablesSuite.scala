@@ -1412,6 +1412,17 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
           }.resolveToDataflowGraph(),
           storageRoot = storageRoot)
 
+        // The table keeps its schema and its data then.
+        def checkUnsupported(f: => Unit): Unit = {
+          val before = spark.table(table).collect()
+          val cause = intercept[TableMaterializationException](f).cause
+            .asInstanceOf[SparkThrowable]
+          assert(cause.getCondition === "UNSUPPORTED_FEATURE.TABLE_OPERATION")
+          assert(cause.getMessageParameters.get("operation") ===
+            "a schema change in a pipeline with the OBJECT type")
+          assert(spark.table(table).collect() === before)
+        }
+
         materialize("SELECT 1 AS x")
         Seq(
           "named_struct('a', 1)" -> "struct<a:int>",
@@ -1421,20 +1432,45 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
           assert(spark.table(table).schema("x").dataType.simpleString === dt)
         }
 
-        // The marker of an OBJECT cannot be added or removed. The table keeps its data then.
+        // The marker of an OBJECT cannot be added or removed.
+        materialize("SELECT named_struct('a', 1) AS x")
+        sql(s"INSERT INTO $table SELECT named_struct('a', 1)")
+        val structSchema = spark.table(table).schema
+        Seq("object('a', 1) AS x", "named_struct('a', 1) AS x, object('a', 1) AS y").foreach {
+          columns => checkUnsupported(materialize(s"SELECT $columns"))
+        }
+        assert(spark.table(table).schema === structSchema)
         Seq("object('a', 1)", "array(object('a', 1))").foreach { obj =>
           sql(s"DROP TABLE $table")
           materialize(s"SELECT $obj AS x")
+          assert(!loadTableFromRecordingCatalog(table).columns().head.dataType()
+            .existsRecursively(_.isInstanceOf[SqlObjectType]))
           val before = spark.table(table).schema
+          assert(before("x").dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
           sql(s"INSERT INTO $table SELECT $obj")
           Seq("1", "array(1)", "named_struct('a', 1)", "object('b', 1)").foreach { expr =>
-            val e = intercept[TableMaterializationException](materialize(s"SELECT $expr AS x"))
-            assert(e.cause.asInstanceOf[SparkThrowable].getCondition ===
-              "UNSUPPORTED_FEATURE.TABLE_OPERATION")
+            checkUnsupported(materialize(s"SELECT $expr AS x"))
             assert(spark.table(table).schema === before)
             assert(spark.table(table).count() === 1)
           }
         }
+      }
+    }
+  }
+
+  test("SPARK-63486: add an OBJECT to a streaming table in a catalog without the type") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withRecordingCatalog {
+        val schema = new StructType().add("id", IntegerType)
+        materializeStreamingTable("t", schema, Map.empty)
+        val e = intercept[TableMaterializationException] {
+          materializeStreamingTable("t",
+            schema.add("o", SqlObjectType(Array(StructField("a", IntegerType)))), Map.empty)
+        }
+        assert(e.cause.asInstanceOf[SparkThrowable].getCondition ===
+          "UNSUPPORTED_FEATURE.TABLE_OPERATION")
+        assert(loadTableFromRecordingCatalog("t").columns().map(_.name()) === Array("id"))
+        assert(recordingCatalog.recordedAlters.isEmpty)
       }
     }
   }

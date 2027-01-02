@@ -201,7 +201,8 @@ object PrepareExternalLookupJoin extends Rule[LogicalPlan] with PredicateHelper
     PushDownUtils.pushFilters(
       scanBuilder,
       DataSourceStrategy.normalizeExprs(lookupPlan.filtersPushDown, relation.output),
-      partitionFields = None)
+      partitionFields = None,
+      relation.acceptsObjectType)
     val offeredPredicates = offeredCandidates.map { candidate =>
       new V2Predicate(candidate.comparison.predicateName, Array[V2Expression](
         FieldReference.column(columnNames(candidate.projectedField)),

@@ -91,7 +91,7 @@ object ResolveSchemaEvolution extends Rule[LogicalPlan] {
       ident: Identifier,
       schema: StructType,
       changes: Seq[TableChange]): Unit = {
-    CatalogV2Util.checkObjectTypeInChanges(catalog, ident, schema, changes)
+    CatalogV2Util.checkObjectTypeInChanges("schema evolution", catalog, ident, schema, changes)
     try {
       catalog.alterTable(ident, changes: _*)
     } catch {

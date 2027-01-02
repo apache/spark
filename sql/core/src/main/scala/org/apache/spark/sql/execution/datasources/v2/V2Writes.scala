@@ -65,7 +65,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
         r: DataSourceV2Relation, deleteExpr, query, options, _, _, None, _, _) =>
       // fail if any filter cannot be converted. correctness depends on removing all matching data.
       val predicates = splitConjunctivePredicates(deleteExpr).flatMap { pred =>
-        val predicate = DataSourceV2Strategy.translateFilterV2(pred)
+        val predicate = DataSourceV2Strategy.translateFilterV2(pred, r.acceptsObjectType)
         if (predicate.isEmpty) {
           throw QueryCompilationErrors.cannotTranslateExpressionToSourceFilterError(pred)
         }

@@ -41,7 +41,7 @@ import org.apache.spark.sql.catalyst.trees.TreePatternBits
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CharVarcharUtils, MapData}
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier, SupportsRead, Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.{CatalogPlugin, CatalogV2Util, Identifier, SupportsRead, Table, TableCapability}
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -587,7 +587,9 @@ private[sql] object StreamingV2ScanPushDown
     // These builders also get the other filters that all the reads apply and that cannot fail
     // (see `ExprUtils.canEvaluateUnconditionally`), wherever they are, after the leading ones.
     // `PushDownUtils.pushFilters` decides which filters the builder gets in the same way.
-    def gets(filter: Expression): Boolean = PushDownUtils.getsFilter(builder, filter)
+    val acceptsObjects = CatalogV2Util.hasObjectColumn(table)
+    def gets(filter: Expression): Boolean =
+      PushDownUtils.getsFilter(builder, filter, acceptsObjects)
     val filters = known.filter(_ => pushesFilters)
       .map { r =>
         builder match {
@@ -613,7 +615,8 @@ private[sql] object StreamingV2ScanPushDown
         // Each micro-batch checks that its plan applies these filters to all the rows that it
         // reads from the source, see `checkPushedFilters`, so the scan may apply any of them, in
         // any form.
-        val (pushed, _) = PushDownUtils.pushFilters(builder, filters, partitionFields = None)
+        val (pushed, _) = PushDownUtils.pushFilters(
+          builder, filters, partitionFields = None, acceptsObjects)
         val taken = pushed.fold(_.mkString(", "), _.mkString(", "))
         logInfo(log"The scan builder of the streaming table " +
           log"${MDC(LogKeys.STREAMING_TABLE, table)} took the filters " +
