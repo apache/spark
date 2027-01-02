@@ -597,6 +597,16 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
     withOrdersAndTotals { (orders, totals) =>
       val dropped = orders.join(totals, orders("id") === totals("id"), "left").drop(totals("id"))
       assert(dropped.drop(totals("id")).columns === Array("id", "amount", "total"))
+
+      // The other copies of the column stay, even if only one of them is left.
+      def dropTwice(df: DataFrame): Array[String] =
+        df.drop(orders("id")).drop(orders("id")).columns
+      val big = orders.where($"amount" > 9)
+      val joined = big.join(totals, big("id") === totals("id"))
+      assert(dropTwice(joined) === Array("amount", "id", "total"))
+      assert(dropTwice(joined.crossJoin(totals)) === Array("amount", "id", "total", "id", "total"))
+      assert(dropTwice(orders.crossJoin(orders)) === Array("amount", "id", "amount"))
+      assert(joined.drop(big("id")).drop(orders("id")).columns === Array("amount", "id", "total"))
     }
   }
 
@@ -620,6 +630,10 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
       // Neither copy of `totals` has the expression ID of the reference.
       val twice = orders.join(totals, orders("id") === totals("id"), "left").crossJoin(totals)
       assertAmbiguousSelfJoin(twice.drop(totals("id")))
+      // One copy was dropped before, which does not tell that the reference means the other one.
+      val rest = orders.join(totals, orders("id") === totals("id"), "left").drop(totals("id"))
+        .crossJoin(totals.filter($"total" > 0))
+      assertAmbiguousSelfJoin(rest.drop(totals("id")))
     }
   }
 
@@ -633,6 +647,9 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
         val joined = orders.join(totals, orders("id") === totals("id"), joinType)
         assert(joined.drop(orders("id")).columns === Array("amount"))
         assert(joined.drop(totals("id")).columns === Array("id", "amount"))
+        // Only `big` outputs the column of `orders`.
+        val hidden = Seq(1).toDF("x").join(orders, $"x" > 0, joinType).crossJoin(big)
+        assert(hidden.drop(orders("id")).columns === Array("x", "amount"))
       }
     }
   }

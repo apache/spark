@@ -176,8 +176,8 @@ object DetectAmbiguousSelfJoin extends Rule[LogicalPlan] {
    * where `df2` is made from `df`, the analyzer gives new IDs to the columns of `df2`, and the old
    * ID of `df2("id")` is that of the column of `df`.
    *
-   * @throws org.apache.spark.sql.AnalysisException if several columns match and none has the
-   *                                                expression ID of `a`.
+   * @throws org.apache.spark.sql.AnalysisException if several columns match, none has the
+   *                                                expression ID of `a`, and `plan` outputs one.
    */
   private[sql] def resolveColumnReference(
       a: AttributeReference,
@@ -186,25 +186,29 @@ object DetectAmbiguousSelfJoin extends Rule[LogicalPlan] {
     if (!plan.resolved || !isColumnReference(a) || toColumnReference(a).colPos < 0) return Some(a)
 
     val ref = toColumnReference(a)
-    val datasetPlans = findDatasetPlans(ref.datasetId, plan)
-    val columns = datasetPlans.flatMap(_.output.lift(ref.colPos)).filter(plan.outputSet.contains)
+    val found = findColumns(ref, plan)
+    val columns = found.flatten
+    // A column that `plan` does not output any more still counts as a match. Otherwise, dropping a
+    // column twice would drop another one.
     columns match {
-      case _ if datasetPlans.isEmpty => Some(a)
-      case Seq() => None
-      case Seq(column) => Some(column)
+      case _ if found.isEmpty => Some(a)
       // For example `df.join(df).drop(df("id"))`, which refers to the left side.
       case _ if columns.exists(_.exprId == a.exprId) => Some(a)
+      case Seq(column) => Some(column).filter(plan.outputSet.contains)
+      case _ if !columns.exists(plan.outputSet.contains) => None
       case _ => throw QueryCompilationErrors.ambiguousAttributesInSelfJoinError(Seq(a))
     }
   }
 
   /**
-   * Returns the nodes of `plan` that are the plan of the given Dataset. If an input that `plan`
-   * outputs is that Dataset, the other inputs are left out, as they can only be made from it.
+   * Returns the column that `ref` stands for in each node of `plan` that is the plan of its
+   * Dataset, or None for a node below an input that has no column in the output, such as the right
+   * side of a semi join. If an input that `plan` outputs is that Dataset, the other inputs are left
+   * out, as they can only be made from it.
    */
-  private def findDatasetPlans(datasetId: Long, plan: LogicalPlan): Seq[LogicalPlan] = {
+  private def findColumns(ref: ColumnReference, plan: LogicalPlan): Seq[Option[Attribute]] = {
     def isDataset(p: LogicalPlan): Boolean =
-      p.getTagValue(Dataset.DATASET_ID_TAG).exists(_.contains(datasetId))
+      p.getTagValue(Dataset.DATASET_ID_TAG).exists(_.contains(ref.datasetId))
 
     def joinSides(p: LogicalPlan): Seq[LogicalPlan] = p match {
       case _: Join | _: AsOfJoin | _: NearestByJoin => p.children
@@ -223,7 +227,7 @@ object DetectAmbiguousSelfJoin extends Rule[LogicalPlan] {
     def isOutput(input: LogicalPlan): Boolean = input.outputSet.exists(plan.outputSet.contains)
 
     if (isDataset(plan)) {
-      Seq(plan)
+      Seq(plan.output.lift(ref.colPos))
     } else {
       val inputs = if (joinSides(plan).nonEmpty) {
         joinInputs(plan)
@@ -233,7 +237,10 @@ object DetectAmbiguousSelfJoin extends Rule[LogicalPlan] {
         plan.children
       }
       val exact = inputs.filter(p => isDataset(p) && isOutput(p))
-      if (exact.nonEmpty) exact else inputs.flatMap(findDatasetPlans(datasetId, _))
+      (if (exact.nonEmpty) exact else inputs).flatMap { input =>
+        val columns = findColumns(ref, input)
+        if (isOutput(input)) columns else columns.map(_ => None)
+      }
     }
   }
 
