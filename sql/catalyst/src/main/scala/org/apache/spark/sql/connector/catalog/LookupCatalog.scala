@@ -157,10 +157,10 @@ private[sql] trait LookupCatalog extends Logging {
         case CatalogAndMultipartIdentifier(None, names)
           if CatalogV2Util.isSessionCatalog(currentCatalog) =>
           namesToTableIdentifier(names)
-        case CatalogAndMultipartIdentifier(Some(catalog), names)
-          if CatalogV2Util.isSessionCatalog(catalog) &&
-             CatalogV2Util.isSessionCatalog(currentCatalog) =>
-          namesToTableIdentifier(names)
+        case CatalogAndMultipartIdentifier(Some(catalog), Seq(database, name))
+          if CatalogV2Util.isSessionCatalog(catalog) =>
+          // insertInto resolves the identifier again, so keep the explicit session catalog.
+          Some(TableIdentifier(name, Some(database), Some(catalog.name())))
         case _ => None
       }
     }
