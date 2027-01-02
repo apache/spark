@@ -60,10 +60,10 @@ public abstract class DelegatingCatalogExtension implements CatalogExtension {
    * {@link TableCatalogCapability#SUPPORTS_OBJECT_TYPE}.
    * This class passes a {@link TableInfo} on through the {@code Column[]} overloads, which cannot
    * carry a requested write distribution and ordering. A subclass that overrides each
-   * {@link TableInfo} overload it can be reached through may add the capability back; see
-   * {@link TableCatalogCapability#SUPPORTS_CREATE_TABLE_WITH_WRITE_DISTRIBUTION_AND_ORDERING}.
-   * A subclass usually has tables of its own, so it has to declare itself that it can handle the
-   * OBJECT type.
+   * {@link TableInfo} overload it can be reached through may add
+   * {@link TableCatalogCapability#SUPPORTS_CREATE_TABLE_WITH_WRITE_DISTRIBUTION_AND_ORDERING} back.
+   * A subclass usually has tables of its own, so it must add
+   * {@link TableCatalogCapability#SUPPORTS_OBJECT_TYPE} itself if they can store the OBJECT type.
    */
   @Override
   public Set<TableCatalogCapability> capabilities() {

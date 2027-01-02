@@ -26,6 +26,7 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.Resolver
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.connector.catalog.{Table => CatalogTable, TableCatalog}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.ColumnsHelper
 import org.apache.spark.sql.pipelines.autocdc.{AutoCdcReservedNames, Scd1BatchProcessor,
@@ -354,7 +355,8 @@ object AutoCdcAuxiliaryTable {
       expectedKeyFields.exists { expected =>
         recordedKeyFields.find(rf => resolver(rf.name, expected.name)) match {
           case None => true
-          case Some(recorded) => !recorded.dataType.sameType(expected.dataType)
+          case Some(recorded) =>
+            !DataTypeUtils.sameTypeAsNullable(recorded.dataType, expected.dataType)
         }
       }
 
@@ -444,7 +446,8 @@ object AutoCdcAuxiliaryTable {
       .map(_.dataType)
 
     recordedSequencingType.foreach { recordedType =>
-      if (!recordedType.sameType(expectedSequencingType)) {
+      // The pipeline creates the target with an inferred, nullable schema.
+      if (!DataTypeUtils.sameTypeAsNullable(recordedType, expectedSequencingType)) {
         throw new AnalysisException(
           errorClass = "AUTOCDC_INVALID_STATE.SEQUENCING_TYPE_DRIFT",
           messageParameters = Map(

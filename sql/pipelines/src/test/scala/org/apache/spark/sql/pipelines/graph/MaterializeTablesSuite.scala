@@ -28,6 +28,7 @@ import org.apache.spark.sql.connector.catalog.{
   InMemoryTableCatalog,
   Table => V2Table,
   TableCatalog,
+  TableCatalogCapability,
   TableChange
 }
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, FieldReference}
@@ -1326,6 +1327,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
 
   private val recordingCatalogName = "recording_cat"
   private val recordingNamespace = "rec_ns"
+  private val objectCatalogName = "object_cat"
 
   /**
    * Registers [[RecordingInMemoryTableCatalog]] under `recordingCatalogName`, creates
@@ -1352,7 +1354,8 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   private def materializeStreamingTable(
       name: String,
       schema: StructType,
-      properties: Map[String, String]): Unit = {
+      properties: Map[String, String],
+      catalogName: String = recordingCatalogName): Unit = {
     // All nulls dummy row, compatible with any schema type
     val row = Row.fromSeq(Seq.fill(schema.length)(null))
     val df = spark.createDataFrame(spark.sparkContext.parallelize(Seq(row)), schema)
@@ -1363,7 +1366,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
           query = Option(dfFlowFunc(df)),
           specifiedSchema = Option(schema),
           properties = properties,
-          catalog = Option(recordingCatalogName),
+          catalog = Option(catalogName),
           database = Option(recordingNamespace)
         )
       }.resolveToDataflowGraph(),
@@ -1454,6 +1457,25 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
             assert(spark.table(table).count() === 1)
           }
         }
+      }
+    }
+  }
+
+  test("SPARK-63486: a table and a schema change in a catalog with the OBJECT type") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        s"spark.sql.catalog.$objectCatalogName" -> classOf[ObjectInMemoryTableCatalog].getName) {
+      val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
+      Seq(
+        new StructType().add("o", objectType),
+        new StructType().add("o", objectType).add("o2", objectType)
+      ).foreach { schema =>
+        materializeStreamingTable("t", schema, Map.empty, objectCatalogName)
+        val columns = spark.sessionState.catalogManager.catalog(objectCatalogName)
+          .asInstanceOf[TableCatalog]
+          .loadTable(Identifier.of(Array(recordingNamespace), "t")).columns()
+        assert(columns.map(c => (c.name(), c.dataType(), c.metadataInJSON())) ===
+          schema.map(f => (f.name, f.dataType, null)))
       }
     }
   }
@@ -2026,4 +2048,10 @@ class RecordingInMemoryTableCatalog extends InMemoryTableCatalog {
     recordedAlters += changes.toSeq
     super.alterTable(ident, changes: _*)
   }
+}
+
+/** A catalog that supports the OBJECT type. */
+class ObjectInMemoryTableCatalog extends InMemoryTableCatalog {
+  override def capabilities: java.util.Set[TableCatalogCapability] =
+    (super.capabilities.asScala.toSet + TableCatalogCapability.SUPPORTS_OBJECT_TYPE).asJava
 }

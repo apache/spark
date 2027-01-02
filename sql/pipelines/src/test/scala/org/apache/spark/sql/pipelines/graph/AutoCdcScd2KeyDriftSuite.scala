@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.SQLConf
@@ -466,6 +467,22 @@ class AutoCdcScd2KeyDriftSuite
         "recordedScdType" -> ScdType.Type1.label
       )
     )
+  }
+
+  test("SPARK-63486: another nullability in an OBJECT key is not a drift") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val stream = MemoryStream[(Int, Long)]
+      // The attribute is nullable in the first run, and NOT NULL in the second.
+      Seq(1L -> "nullif(a, 0)", 2L -> "a").foreach { case (version, attribute) =>
+        stream.addData((1, version))
+        val source = stream.toDF().toDF("a", "version")
+          .selectExpr(s"object('a', $attribute) AS o", "version")
+        runPipeline(buildPipeline("flow", source, Seq("o")))
+        checkAnswer(
+          spark.sql(s"SELECT o, version FROM $catalog.$namespace.target"),
+          (1L to version).map(v => Row(Row(1), v)))
+      }
+    }
   }
 
   /**

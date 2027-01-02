@@ -573,9 +573,14 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     // When the field coexists with real extractions the struct has >= 2 slots and is not collapsed,
     // so this is scoped to the sole-field case. Runs before the IsNull/IsNotNull injection so
     // presence-only references, which legitimately shred to a placeholder, are unaffected.
+    // Also drop a variant with an extraction of an OBJECT, unless the connector accepts the type.
+    // Spark then needs the whole value, so other extractions of this variant would save nothing.
+    val acceptsObjects = sHolder.acceptsObjectType
     variants.mapping.values.foreach { pathToFields =>
       pathToFields.filterInPlace { case (_, fields) =>
-        !(fields.size == 1 && fields.head._1.targetType.isInstanceOf[VariantType])
+        !(fields.size == 1 && fields.head._1.targetType.isInstanceOf[VariantType]) &&
+          (acceptsObjects ||
+            !fields.keysIterator.exists(f => CatalogV2Util.hasObjectType(f.targetType)))
       }
     }
     variants.mapping.filterInPlace { case (_, pathToFields) => pathToFields.nonEmpty }
@@ -655,13 +660,6 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     // variant reads, casts to variant/string) that are safe regardless of deferral support.
     if (hasCompanionExtraction && !builder.supportsDeferCastError()) {
       // Set the sentinel like the other early returns, else the leaf is re-visited (double-visit).
-      sHolder.pushedVariants = Some(new VariantInRelation())
-      return originalPlan
-    }
-
-    // An extraction names its target type, and the connector may not know the OBJECT type.
-    if (extractionInfo.exists(e => CatalogV2Util.hasObjectType(e._3.targetType)) &&
-        !sHolder.acceptsObjectType) {
       sHolder.pushedVariants = Some(new VariantInRelation())
       return originalPlan
     }
