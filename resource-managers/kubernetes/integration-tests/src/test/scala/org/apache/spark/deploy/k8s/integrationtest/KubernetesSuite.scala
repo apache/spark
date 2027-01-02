@@ -482,8 +482,8 @@ class KubernetesSuite extends SparkFunSuite
     if (patienceInterval.value.toSeconds.toInt > 0) {
       // If we're testing decommissioning we an executors, but we should have an executor
       // at some point.
-      Eventually.eventually(TIMEOUT, patienceInterval) {
-        execPods.values.nonEmpty should be (true)
+      Eventually.eventually(patienceTimeout, patienceInterval) {
+        assert(execPods.values.nonEmpty, "The driver did not request an executor pod.")
       }
     }
     execPods.values.foreach(executorPodChecker(_))
