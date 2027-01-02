@@ -59,8 +59,10 @@ import org.apache.spark.unsafe.types.CalendarInterval
  *                           restored checkpoint keeps, turns it off.
  * @param inexactTermsAsExact the cutoffs count whole days and casts to numbers as exact, see
  *                            `spark.sql.streaming.join.legacy.countInexactCutoffTermsAsExact`.
- * @param seesThroughUnixTimeFunctions the cutoffs see through unix_seconds, unix_millis and
- *                                     unix_micros; `spark.sql.streaming.join.legacy.
+ * @param seesThroughUnixTimeFunctions the cutoffs see through unix_seconds, unix_millis,
+ *                                     unix_micros, unix_timestamp and to_unix_timestamp, and
+ *                                     read TIMESTAMP literals inside a cast of a TIMESTAMP
+ *                                     to a number; `spark.sql.streaming.join.legacy.
  *                                     deriveNoCutoffThroughUnixTimeFunctions` turns it off.
  * @param wholeInputFallback an input with its own watermark whose condition bounds none of the
  *                           columns that eviction accepts is still evicted by its event time,
@@ -676,8 +678,9 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    * @param inexactTermsAsExact           whether to count whole days and casts to numbers as
    *                                      exact, as before SPARK-61381; see [[collectTerms]]
    * @param seesThroughUnixTimeFunctions  whether to derive cutoffs through the unix time
-   *                                      functions of [[timestampToNumber]], which give none
-   *                                      before SPARK-62662
+   *                                      functions of [[timestampToNumber]] and through a cast
+   *                                      of a TIMESTAMP literal to a number, both of which
+   *                                      give none before Spark 4.5 (SPARK-62662, SPARK-62899)
    * @param cutoffConjuncts               which conjuncts give a cutoff
    * @return state value watermark in milliseconds, is possible.
    */
@@ -1258,11 +1261,14 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    *   minute.
    *
    * With `seesThroughUnixTimeFunctions`, the terms see through the unix time functions of a
-   * TIMESTAMP; see [[timestampToNumber]]. A number in the expression is in the unit of the
-   * TIMESTAMPs it converts, so it gives no terms when it converts them to numbers of different
-   * units. A number cast to TIMESTAMP is in seconds. unix_seconds, unix_millis, unix_timestamp
-   * and to_unix_timestamp round to their unit, so each adds one unit, a second or a millisecond,
-   * to the most in microseconds, whatever `inexactTermsAsExact` is.
+   * TIMESTAMP (see [[timestampToNumber]]) and read a non-null TIMESTAMP literal inside one
+   * of those functions or inside a cast of a TIMESTAMP to a number as its microseconds;
+   * otherwise, a TIMESTAMP literal inside a cast gives no terms, as a bare literal does. A
+   * number in the expression is in the unit of the TIMESTAMPs it converts, so it gives no
+   * terms when it converts them to numbers of different units. A number cast to TIMESTAMP
+   * is in seconds. unix_seconds, unix_millis, unix_timestamp and to_unix_timestamp round
+   * to their unit, so each adds one unit, a second or a millisecond, to the most in
+   * microseconds, whatever `inexactTermsAsExact` is.
    */
   private def collectTerms(
       exprToCollectFrom: Expression,
