@@ -142,10 +142,15 @@ public class VariantBuilder {
     }
   }
 
+  // Access to every element of an array (`[*]`).
+  public static final class ArrayWildcardSegment extends PathSegment {}
+
   // Return a new variant with the field or array element at `segments` removed. If the path does
   // not match (missing key, out-of-range index, or incompatible container type), a semantically
-  // equivalent variant is returned. The result is always rebuilt with fresh metadata, so the
-  // binary representation may differ even when nothing is deleted. `segments` must be non-empty.
+  // equivalent variant is returned. A `[*]` segment applies the rest of the path to every element
+  // of the array, and as the last segment it removes every element. The result is always rebuilt
+  // with fresh metadata, so the binary representation may differ even when nothing is deleted.
+  // `segments` must be non-empty.
   public static Variant deleteAtPath(Variant v, PathSegment[] segments) {
     if (segments.length == 0) {
       throw new IllegalArgumentException("Segments must be non-empty");
@@ -209,9 +214,10 @@ public class VariantBuilder {
 
   // Return a new variant keeping only the substructures at `paths`. A kept object field stays
   // nested under its parent objects; kept array elements are compacted into a new array in their
-  // original order. Missing keys, out-of-range indices, and type mismatches are skipped, dropping
-  // any parent left with nothing. The top-level object/array shape is preserved (possibly empty);
-  // a scalar, variant null, or root `$` returns v unchanged.
+  // original order. A `[*]` segment applies the rest of the path to every element of the array.
+  // Missing keys, out-of-range indices, and type mismatches are skipped, dropping any parent left
+  // with nothing. The top-level object/array shape is preserved (possibly empty); a scalar,
+  // variant null, or root `$` returns v unchanged.
   public static Variant pickAtPaths(Variant v, List<PathSegment[]> paths) {
     return pickAtPaths(v, buildPickTree(paths));
   }
@@ -1071,13 +1077,16 @@ public class VariantBuilder {
         finishWritingObject(start, fields);
         return null;
       });
-    } else if (seg instanceof ArrayIndexSegment && basicType == ARRAY) {
-      int index = ((ArrayIndexSegment) seg).index;
+    } else if ((seg instanceof ArrayIndexSegment || seg instanceof ArrayWildcardSegment)
+        && basicType == ARRAY) {
+      // `[*]` targets every element.
+      boolean isWildcard = seg instanceof ArrayWildcardSegment;
+      int index = isWildcard ? -1 : ((ArrayIndexSegment) seg).index;
       handleArray(value, pos, (size, offsetSize, offsetStart, dataStart) -> {
         ArrayList<Integer> offsets = new ArrayList<>(size);
         int start = writePos;
         for (int i = 0; i < size; ++i) {
-          boolean isTarget = i == index;
+          boolean isTarget = isWildcard || i == index;
           if (!(isTarget && isLast)) {
             int offset = readUnsigned(value, offsetStart + offsetSize * i, offsetSize);
             int elementPos = dataStart + offset;
@@ -1465,6 +1474,9 @@ public class VariantBuilder {
     // only the map matching the actual value is used.
     private HashMap<String, PickNode> objectChildren = null;
     private HashMap<Integer, PickNode> arrayChildren = null;
+    // The node of the `[*]` paths, which applies to every array element without a node of its own
+    // in `arrayChildren`. A node in `arrayChildren` also holds every path of `wildcardChild`.
+    private PickNode wildcardChild = null;
 
     // Insert the path suffix `path[depth..]` under this node.
     private void add(PathSegment[] path, int depth) {
@@ -1477,22 +1489,51 @@ public class VariantBuilder {
         // Drop children from narrower paths added earlier; keepAll subsumes them.
         objectChildren = null;
         arrayChildren = null;
+        wildcardChild = null;
         return;
       }
       PathSegment seg = path[depth];
-      PickNode child;
       if (seg instanceof ObjectKeySegment) {
         if (objectChildren == null) {
           objectChildren = new HashMap<>();
         }
-        child = objectChildren.computeIfAbsent(((ObjectKeySegment) seg).key, k -> new PickNode());
-      } else {
+        objectChildren.computeIfAbsent(((ObjectKeySegment) seg).key, k -> new PickNode())
+            .add(path, depth + 1);
+      } else if (seg instanceof ArrayIndexSegment) {
         if (arrayChildren == null) {
           arrayChildren = new HashMap<>();
         }
-        child = arrayChildren.computeIfAbsent(((ArrayIndexSegment) seg).index, k -> new PickNode());
+        arrayChildren.computeIfAbsent(((ArrayIndexSegment) seg).index,
+            k -> wildcardChild == null ? new PickNode() : wildcardChild.copy())
+            .add(path, depth + 1);
+      } else {
+        if (wildcardChild == null) {
+          wildcardChild = new PickNode();
+        }
+        wildcardChild.add(path, depth + 1);
+        if (arrayChildren != null) {
+          for (PickNode child : arrayChildren.values()) {
+            child.add(path, depth + 1);
+          }
+        }
       }
-      child.add(path, depth + 1);
+    }
+
+    private PickNode copy() {
+      PickNode node = new PickNode();
+      node.keepAll = keepAll;
+      if (objectChildren != null) {
+        node.objectChildren = new HashMap<>();
+        objectChildren.forEach((key, child) -> node.objectChildren.put(key, child.copy()));
+      }
+      if (arrayChildren != null) {
+        node.arrayChildren = new HashMap<>();
+        arrayChildren.forEach((index, child) -> node.arrayChildren.put(index, child.copy()));
+      }
+      if (wildcardChild != null) {
+        node.wildcardChild = wildcardChild.copy();
+      }
+      return node;
     }
   }
 
@@ -1554,10 +1595,13 @@ public class VariantBuilder {
       return handleArray(value, pos, (size, offsetSize, offsetStart, dataStart) -> {
         ArrayList<Integer> offsets = new ArrayList<>();
         int start = writePos;
-        // No array-index children here: skip the whole element scan.
-        if (node.arrayChildren != null) {
+        // No array children here: skip the whole element scan.
+        if (node.arrayChildren != null || node.wildcardChild != null) {
           for (int i = 0; i < size; ++i) {
-            PickNode child = node.arrayChildren.get(i);
+            PickNode child = node.arrayChildren == null ? null : node.arrayChildren.get(i);
+            if (child == null) {
+              child = node.wildcardChild;
+            }
             if (child != null) {
               int offset = readUnsigned(value, offsetStart + offsetSize * i, offsetSize);
               int elementOffset = writePos - start;
